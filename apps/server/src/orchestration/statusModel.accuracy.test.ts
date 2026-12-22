@@ -8,11 +8,12 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { decideStatusSet } from "./statusDecider.ts";
 import { describe, expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import {
   acceptsEvidence,
   affectedRows,
   parseChanges,
+  statusOutput,
   statusWrite,
   validatedChanges,
   type Evidence,
@@ -74,7 +75,6 @@ describe("plain progress from untrusted reports", () => {
           id: row.id,
           title: row.title,
           statusKind: row.kind,
-          outcomes: tested,
           summary: "The team reported test results.",
           update: "The team reported test results.",
         },
@@ -101,9 +101,7 @@ describe("plain progress from untrusted reports", () => {
           );
           expect(change, text).toMatchObject({ title: row.title, statusKind: row.kind });
           const write = statusWrite(row, change!);
-          expect(
-            write && "outcomes" in write.change ? write.change.outcomes : row.outcomes,
-          ).toEqual(text.includes("retest passed") ? tested : row.outcomes);
+          expect(write?.change).not.toHaveProperty("outcomes");
           expect(write?.change).not.toHaveProperty("waitingOn");
           expect(
             JSON.stringify([
@@ -129,7 +127,7 @@ describe("plain progress from untrusted reports", () => {
       expect(change?.waitingOn).toBe(stored.waitingOn);
       expect(change?.signal).toBe(stored.signal);
       const write = statusWrite(stored, change!);
-      if (stored.kind !== "done") expect(write?.change).toMatchObject({ outcomes: tested });
+      expect(write?.change).not.toHaveProperty("outcomes");
       if (stored.kind === "done")
         expect(write?.change).toEqual({ kind: "upsert", id: row.id, update: change?.update });
     }
@@ -144,35 +142,35 @@ describe("plain progress from untrusted reports", () => {
   ])("withholds Tested with or without an edit for %s", (text) => {
     for (const proposals of [[], [active]]) {
       const [change] = validatedChanges([row], [report(text)], proposals);
-      expect(change?.outcomes?.find((o) => o.label === "Tested")?.complete).not.toBe(true);
+      expect(change?.outcomes).toBeUndefined();
     }
   });
 
-  it("updates only Tested from the latest unambiguous check, including across a packaging hold", () => {
+  it("keeps test news in text without ticking or clearing coordinator outcomes", () => {
     const passed = report("Calendar links passed tests.", 1);
     const failed = report("The rerun failed.", 2);
     const held = report("Packaging is blocked by review.", 4);
-    const wait = { ...unsafe, statusKind: "waiting" as const };
-    expect(validatedChanges([row], [held, passed], [wait])[0]?.outcomes).toEqual(tested);
-    expect(
-      validatedChanges([{ ...row, outcomes: tested }], [held, failed, passed], [wait])[0]?.outcomes,
-    ).toEqual(row.outcomes);
-    expect(
-      validatedChanges([row], [held, failed, passed, report("The rerun passed.")], [wait])[0]
-        ?.outcomes,
-    ).toEqual(tested);
-    expect(
-      validatedChanges([row], [held, passed, report("Checks failed.", 1)], [wait])[0]?.outcomes,
-    ).toBeUndefined();
-    const withdrawn = report("Those results were withdrawn. Packaging is blocked by review.");
-    const [hold] = validatedChanges([row], [passed, withdrawn], [wait]);
-    expect(hold?.statusKind).toBe("waiting");
-    expect(hold?.outcomes).toBeUndefined();
-    const last = {
-      ...row,
-      outcomes: done.outcomes.map((o) => ({ ...o, complete: o.label !== "Tested" })),
-    };
-    expect(validatedChanges([last], [passed], [unsafe])[0]?.outcomes).toBeUndefined();
+    for (const outcomes of [row.outcomes!, tested]) {
+      const stored = { ...row, outcomes };
+      const proposal = { ...active, outcomes: outcomes === tested ? row.outcomes! : tested };
+      expect(statusWrite(stored, proposal)?.change).not.toHaveProperty("outcomes");
+      for (const proposals of [[], [proposal]]) {
+        const [news] = validatedChanges([stored], [passed], proposals);
+        expect(news?.update).toBe("The team reported test results.");
+        expect(news).not.toHaveProperty("outcomes");
+      }
+      const [problem] = validatedChanges([stored], [passed, failed], [proposal]);
+      expect(problem?.update).toBe("The team reported a problem with checks.");
+      expect(problem).not.toHaveProperty("outcomes");
+      for (const events of [
+        [held, passed],
+        [held, failed, passed],
+      ]) {
+        const [hold] = validatedChanges([stored], events, [{ ...proposal, statusKind: "waiting" }]);
+        expect(hold?.statusKind).toBe("waiting");
+        expect(hold).not.toHaveProperty("outcomes");
+      }
+    }
   });
   it("does not launder milestone claims through a blocker or a new title", () => {
     const [hold] = validatedChanges(
@@ -206,6 +204,93 @@ describe("plain progress from untrusted reports", () => {
     expect(validatedChanges([row], [report("No change since the last report.")], [])).toEqual([]);
     expect(acceptsEvidence(row.id, row.updatedAt, [{ ...build, turnOnly: true }])).toBe(false);
   });
+  it.effect(
+    "shows ordinary sentences and discards protected claims before row and history writes",
+    () =>
+      Effect.gen(function* () {
+        const progress = "The missing license arrived. Checks resumed.";
+        const protectedClaims = "Completed, merged, included in the build and released.";
+        const response = {
+          id: row.id,
+          title: row.title,
+          statusKind: "in-progress",
+          progress,
+          protectedClaims,
+        } as const;
+        const raw = Schema.encodeSync(Schema.fromJsonString(statusOutput))({ changes: [response] });
+        const { changes } = yield* parseChanges(raw);
+        expect(changes[0]).not.toHaveProperty("protectedClaims");
+        for (const stored of [
+          row,
+          { ...row, kind: "done" as const },
+          { ...row, kind: "your-move" as const },
+        ]) {
+          const [change] = validatedChanges(
+            [stored],
+            [report("The license arrived. Checks have resumed.")],
+            changes,
+          );
+          const write = statusWrite(stored, change!)?.change;
+          expect(write?.update).toBe(progress);
+          expect(JSON.stringify([change, write])).not.toContain(protectedClaims);
+          if (stored === row)
+            expect(write).toMatchObject({ summary: "The missing license arrived." });
+          else expect(write).toEqual({ kind: "upsert", id: row.id, update: progress });
+        }
+      }),
+  );
+  it.effect("ordinary prose has no authority over stages or coordinator outcomes", () =>
+    Effect.gen(function* () {
+      for (const outcomes of [row.outcomes!, tested]) {
+        const stored = { ...row, outcomes };
+        for (const statusKind of ["done", "waiting", "queued", "in-progress"]) {
+          const response = {
+            id: row.id,
+            title: row.title,
+            statusKind,
+            progress: "Work is complete. Merged and released in the build.",
+          };
+          const { changes } = yield* parseChanges(JSON.stringify({ changes: [response] }));
+          const [change] = validatedChanges([stored], [build], changes);
+          const write = statusWrite(stored, change!)?.change;
+          expect(write).toMatchObject({ statusKind: stored.kind });
+          expect(write).not.toHaveProperty("outcomes");
+          expect(change).not.toHaveProperty("outcomes");
+          expect(validatedChanges([], [build], changes)).toEqual([]);
+        }
+      }
+    }),
+  );
+  it.effect("keeps blocker details in progress and ignores malformed or unsplit wording", () =>
+    Effect.gen(function* () {
+      const progress = "Checks failed because the license is missing. Renew it to resume.";
+      const request = {
+        id: row.id,
+        title: row.title,
+        statusKind: "waiting",
+        progress,
+        signal: "hold",
+      };
+      const { changes } = yield* parseChanges(
+        JSON.stringify({
+          changes: [request, { ...request, progress: "One. Two. Three." }, unsafe],
+        }),
+      );
+      const [change] = validatedChanges(
+        [row],
+        [report("Checks failed. Work is blocked.")],
+        changes,
+      );
+      expect(change).toMatchObject({ update: progress, statusKind: "waiting", signal: "hold" });
+      expect(changes[1]).not.toHaveProperty("progress");
+      expect(changes[2]).toEqual({
+        id: row.id,
+        title: unsafe.title,
+        statusKind: "done",
+        signal: "risk",
+      });
+    }),
+  );
   it.effect("retains a valid batch when a proposed summary is long", () =>
     Effect.gen(function* () {
       const { changes } = yield* parseChanges(
@@ -328,6 +413,42 @@ it.effect(
         commandId: CommandId.make("mcp-status:finish"),
         createdAt: report("", 4).at,
       } as const;
+      for (const outcomes of [row.outcomes!, tested]) {
+        const stored = { ...row, outcomes };
+        const { changes } = yield* parseChanges(
+          JSON.stringify({
+            changes: [
+              {
+                id: row.id,
+                title: row.title,
+                statusKind: "done",
+                progress: "All work is complete. The feature shipped.",
+                protectedClaims: "Merged into main.",
+              },
+            ],
+          }),
+        );
+        const [change] = validatedChanges([stored], [build], changes);
+        const write = {
+          type: command.type,
+          actor: "status-model",
+          projectId,
+          commandId: CommandId.make("status-model:checks"),
+          createdAt: command.createdAt,
+          ...statusWrite(stored, change!)!,
+        } as const;
+        const event = yield* decideStatusSet(model(stored), write);
+        expect(event).toMatchObject({
+          payload: { status: { kind: stored.kind, outcomes } },
+        });
+        expect(JSON.stringify(event)).not.toContain("Merged into main.");
+        yield* Effect.flip(
+          decideStatusSet(model(stored), {
+            ...write,
+            change: { ...write.change, outcomes: outcomes === tested ? row.outcomes! : tested },
+          }),
+        );
+      }
       const finish = yield* decideStatusSet(model(row), {
         ...command,
         change: { kind: "upsert", ...done },
@@ -370,7 +491,6 @@ it.effect(
         kind: "upsert",
         id: row.id,
         statusKind: "in-progress",
-        outcomes: tested,
         summary: "The team reported test results.",
         update: "The team reported test results.",
       });

@@ -695,21 +695,16 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
         "statusKind",
         "waitingOn",
         "signal",
-        "outcomes",
       ]);
       if (
         command.actorThreadId !== undefined ||
         command.remoteActor ||
         change.kind !== "upsert" ||
-        Object.keys(change).some((key) => !allowed.has(key)) ||
-        (change.outcomes &&
-          (!stored?.outcomes ||
-            change.outcomes.length !== stored.outcomes.length ||
-            change.outcomes.some((o, i) => o.label !== stored.outcomes?.[i]?.label)))
+        Object.keys(change).some((key) => !allowed.has(key))
       )
         return yield* invariant(
           command.type,
-          "The status model can only update work and existing progress.",
+          "The status model cannot change outcomes or other coordinator fields.",
         );
     } else if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
       return yield* invariant(
