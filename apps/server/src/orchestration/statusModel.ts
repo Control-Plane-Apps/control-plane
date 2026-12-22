@@ -465,6 +465,10 @@ function activityIn(row: ProjectStatus, body: string) {
         .replace(/^(?:@row|it|the (?:feature|change)):? /, "")
         .replace(/[.!]$/, "")
         .replace(/^the (?:latest|most recent|current) /, "the ");
+      packaging =
+        /^(?:(?:build )?packaging (?:is )?(?:still )?(?:under ?way|in progress|started|began)|is being packaged(?: now)?|the team is assembling the build(?: now)?)$/.test(
+          predicate,
+        );
       if (
         /^(?:has |have )?(?:passed|cleared) (?:(?:the|all|its|every) )?(?:tests?|checks?|verification|rerun)$/.test(
           predicate,
@@ -495,22 +499,28 @@ function activityIn(row: ProjectStatus, body: string) {
       )
         checks = "failed";
       else {
-        // Look for the subject anywhere in an unparsed clause. Unknown
-        // results must also prevent borrowing a pass from an earlier event.
-        if (
-          /\b(?:(?:re-?)?test(?:s|ing|ed)?|checks?|verification|(?:re-?)?runs?|suites?|results?|pass(?:ed|ing)?|fail(?:s|ed|ing)?|withdrawn|invalid)\b/.test(
-            predicate,
+        // Only a separate work topic can accompany a pass. Unresolved
+        // fragments also prevent a hold from borrowing an earlier pass.
+        const context =
+          packaging ||
+          /^(?:the |all )?(?:current |entire )?(?:packaging|package|build|work|assignment|job|review|sample)\b/.test(
+            clause,
           ) ||
-          (checks !== undefined && /^(?:that|those|this|these)\b/.test(clause)) ||
-          (/\bcorrection\b/.test(predicate) && (checks !== undefined || predicate !== "correction"))
+          /^(?:it |are |is |was |nothing else )[^?]*\b(?:build|assignment)\b/.test(clause) ||
+          /^(?:it was|is) \w+ed[.!]?$/.test(clause) ||
+          (!checks &&
+            (clause.includes("@row") ||
+              predicate === "correction" ||
+              /\b(?:old|prior) failure$/.test(predicate)));
+        if (
+          !context ||
+          /\b(?:(?:re-?)?test(?:s|ing|ed)?|checks?|verification|(?:re-?)?runs?|suites?|results?|pass(?:ed|ing)?|fail(?:s|ed|ing)?|withdrawn|retracted|invalid(?:ated)?|not|never|if|unless|might|may|could|would)\b|\?/.test(
+            predicate,
+          )
         )
           ambiguousChecks = true;
         if (!clause.includes("@row")) scoped = false;
       }
-      packaging =
-        /^(?:(?:build )?packaging (?:is )?(?:still )?(?:under ?way|in progress|started|began)|is being packaged(?: now)?|the team is assembling the build(?: now)?)$/.test(
-          predicate,
-        );
     }
   }
   if (ambiguousChecks && (!checks || checks === "reported")) checks = "uncertain";
