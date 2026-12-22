@@ -103,7 +103,7 @@ import {
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { handOverResults } from "./resultHandover.ts";
-import { agentStartBlock, messagesSinceCrash } from "./sessionStop.ts";
+import { agentStartBlock } from "./sessionStop.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -1052,11 +1052,10 @@ export const make = Effect.gen(function* () {
       });
     }
     // Nothing an agent sent restarts an agent that was stopped, or runs past an
-    // approval, nor does an old request after its provider crashed. It stays in the
-    // thread and starts once the agent runs again or the user has answered.
+    // approval. It stays in the thread and starts once the agent runs again or
+    // the user has answered.
     const agentSent = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery));
     const held = agentSent ? yield* agentStartBlock(sql, recipientId, false) : null;
-    const sinceCrash = agentSent ? yield* messagesSinceCrash(sql, recipientId) : null;
     // A stopped manager's results go to the coordinator and never come back to it.
     if (held?.reason === "stopped" && project) {
       const coordinator = yield* getThread(project.assistant.coordinatorThreadId);
@@ -1074,16 +1073,7 @@ export const make = Effect.gen(function* () {
     if (held?.reason === "waiting") parkedDeliveries.add(projectId);
     // The query orders both first attempts and retries by append order.
     const pending = deliveries.filter(
-      (delivery) =>
-        !delivery.handled &&
-        !(
-          fromAgent(delivery) &&
-          (held ||
-            // A result is news, so it still reaches a manager whose provider crashed.
-            (sinceCrash &&
-              !delivery.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) &&
-              !sinceCrash.has(delivery.messageId)))
-        ),
+      (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
     );
     for (const [index, head] of pending.entries()) {
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;

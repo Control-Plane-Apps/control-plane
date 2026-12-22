@@ -1,10 +1,4 @@
-import {
-  crashedTurn,
-  haltDetail,
-  isAsleep,
-  isResting,
-  sessionHalt,
-} from "../orchestration/sessionStop.ts";
+import { haltDetail, isAsleep, isResting, sessionHalt } from "../orchestration/sessionStop.ts";
 import { instructionBlock } from "../orchestration/coordinatorInstruction.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
@@ -2690,8 +2684,7 @@ const make = Effect.gen(function* () {
       const revision = input.revisionOf
         ? { revisionOf: input.revisionOf, revisionPlacement: placementIdentity(latest) }
         : {};
-      const down = view.settledAt ?? crashedTurn(view);
-      const waking = down === null ? {} : { wakes: down };
+      const waking = view.settledAt === null ? {} : { wakes: view.settledAt };
       const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
       const limits = linkedPeerLimits(requested, shell);
       if (input.peer) {
@@ -2968,7 +2961,7 @@ const make = Effect.gen(function* () {
         return yield* placementChanged();
       const prefix = REMOTE_SEND_PREFIX + current.threadId + ":instruction-";
       const instruction = next.messageId.startsWith(prefix);
-      // Whether the owner wrote again after this settle or crash.
+      // Whether the owner wrote again after this settle.
       const woken = (down: string | null | undefined) =>
         down != null && current.queuedSends.some((send) => send.wakes === down);
       const settledAt =
@@ -3010,12 +3003,11 @@ const make = Effect.gen(function* () {
         if (reason) return yield* new RemoteAgentError({ detail: reason + " Nothing was sent." });
       });
       if (instruction) yield* recheck;
-      // A queued request waits behind a Stop, a settle or a provider crash. Only a
-      // message sent after that wakes the agent.
+      // A queued request waits behind a Stop or a settle. Only a message sent
+      // after a settle wakes the agent.
       if (!isQueuedResult(current, next)) {
         if (sessionHalt(view)) return;
-        const down = settledAt ?? crashedTurn(view);
-        if (down != null && !woken(down)) return;
+        if (settledAt !== null && !woken(settledAt)) return;
       }
       if (next.decision || instruction) {
         if (

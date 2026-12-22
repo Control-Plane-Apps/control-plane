@@ -58,7 +58,7 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
   /** The owner's later message replaced this one. It never starts, and its sender is told. */
   superseded: Schema.optionalKey(Schema.Literal(true)),
-  /** The settle time or crashed turn this was sent after. Only such a message may wake the agent. */
+  /** The settle time this was sent after. Only such a message may wake the agent. */
   wakes: Schema.optionalKey(Schema.String),
   /** This result goes to the coordinator, because its manager was stopped or settled first. */
   handover: Schema.optionalKey(Schema.Literals(["stopped", "settled"])),

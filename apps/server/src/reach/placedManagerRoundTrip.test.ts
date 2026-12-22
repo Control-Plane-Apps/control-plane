@@ -1672,7 +1672,42 @@ it.effect("a new message wakes a settled linked manager past an older queued one
   ),
 );
 
-for (const state of ["crashed", "stopped", "settled"] as const)
+for (const sender of ["coordinator", "manager"] as const)
+  it.effect(
+    `a message queued before a linked agent crashed starts once by itself (${sender})`,
+    () =>
+      withTeam(
+        sender === "manager"
+          ? { manager: "home", worker: "peer" }
+          : { manager: "peer", worker: "home" },
+        (team, link) =>
+          Effect.gen(function* () {
+            const target = sender === "manager" ? team.worker : team.manager;
+            if (sender === "manager")
+              yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+            else yield* team.human(team.manager, "Own work");
+            yield* team.begin(team.manager, "again");
+            yield* sender === "manager"
+              ? team.asManager(team.managerTools.send({ threadId: target, message: "Old task" }))
+              : link.home(team.owner.send({ threadId: target, message: "Old task" }));
+            yield* team.poll;
+            const before = yield* team.starts(target);
+            yield* team.sleep(target);
+            yield* team.poll;
+            yield* team.poll;
+            expect((yield* team.starts(target)) - before).toBe(1);
+            expect(yield* team.received(target, "Old task")).toBe(1);
+            yield* team.begin(target, "old");
+            yield* team.finish(target, "old", "Old done");
+            yield* team.poll;
+            yield* team.poll;
+            // Neither it nor the message the crashed turn had taken runs again.
+            expect((yield* team.starts(target)) - before).toBe(1);
+          }),
+      ),
+  );
+
+for (const state of ["stopped", "settled"] as const)
   it.effect(`an old queued message never restarts a ${state} linked worker`, () =>
     withTeam({ manager: "home", worker: "peer" }, (team, link) =>
       Effect.gen(function* () {
@@ -1688,7 +1723,7 @@ for (const state of ["crashed", "stopped", "settled"] as const)
         if (state === "settled") {
           yield* team.finish(team.worker, "own", "Done");
           yield* team.settle(team.worker);
-        } else yield* team.sleep(team.worker);
+        }
         const before = yield* team.starts(team.worker);
         yield* team.poll;
         yield* team.poll;
@@ -1703,7 +1738,7 @@ for (const state of ["crashed", "stopped", "settled"] as const)
         const reply = yield* team.asManager(
           team.managerTools.send({ threadId: team.worker, message: "New task" }),
         );
-        expect(reply.dropped).toEqual(state === "settled" ? ["Old task"] : undefined);
+        expect(reply.dropped).toEqual(["Old task"]);
         yield* team.poll;
         expect((yield* team.starts(team.worker)) - before).toBe(1);
         yield* team.begin(team.worker, "next");
@@ -1711,8 +1746,7 @@ for (const state of ["crashed", "stopped", "settled"] as const)
         yield* team.poll;
         yield* team.poll;
         expect(yield* team.received(team.worker, "New task")).toBe(1);
-        // Settling closed the old request. A crash did not.
-        expect(yield* team.received(team.worker, "Old task")).toBe(state === "settled" ? 0 : 1);
+        expect(yield* team.received(team.worker, "Old task")).toBe(0);
       }),
     ),
   );

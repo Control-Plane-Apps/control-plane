@@ -75,15 +75,6 @@ export const sessionHalt = (thread: SessionView): "stopped" | "unknown" | null =
   return thread.session?.status === "stopped" || cutOff(thread) ? "unknown" : null;
 };
 
-/**
- * The turn that ended without a Stop because its provider went down. A new
- * message wakes the agent. One queued before the crash never does on its own.
- */
-export const crashedTurn = (thread: SessionView) =>
-  thread.sessionStop === "idle" && thread.latestTurn?.state === "interrupted"
-    ? thread.latestTurn.turnId
-    : null;
-
 /** `machine` is null for an agent on this server. */
 export const haltDetail = (halt: "stopped" | "unknown", title: string, machine: string | null) => {
   const where = machine ? ` on ${machine}` : "";
@@ -124,40 +115,4 @@ export const agentStartBlock = Effect.fnUntraced(function* (
           ? `"${title}" awaits approval or user input. Ask the user to answer it, then send this again.`
           : `"${title}" was settled, so a result cannot reopen it.`) + " Nothing was sent.",
   };
-});
-
-/**
- * For an agent whose provider crashed during its latest turn, the messages that
- * arrived after the crash. Only those may start it again. Null for any other
- * agent and for the coordinator. Retention leaves a thread with a waiting
- * message alone, so without a recorded crash nothing older is waiting.
- */
-export const messagesSinceCrash = Effect.fnUntraced(function* (
-  sql: SqlClient.SqlClient,
-  threadId: string,
-) {
-  const [crash] = yield* sql<{ sequence: number }>`
-    SELECT COALESCE(
-      (SELECT MIN(down.sequence) FROM orchestration_events down
-        WHERE down.aggregate_kind='thread' AND down.stream_id=t.thread_id
-          AND down.event_type='thread.session-set'
-          AND down.sequence>COALESCE((SELECT MAX(sequence) FROM orchestration_events
-            WHERE aggregate_kind='thread' AND stream_id=t.thread_id
-              AND event_type='thread.turn-start-requested'),0)
-          AND json_extract(down.payload_json,'$.session.status') IN ('stopped','interrupted')),
-      (SELECT MAX(sequence) FROM orchestration_events
-        WHERE aggregate_kind='thread' AND stream_id=t.thread_id
-          AND event_type='thread.history-restored'),
-      0) AS sequence
-    FROM projection_threads t
-    JOIN projection_turns turn ON turn.thread_id=t.thread_id AND turn.turn_id=t.latest_turn_id
-    LEFT JOIN projection_projects p ON p.project_id=t.project_id
-    WHERE t.thread_id=${threadId} AND turn.state='interrupted'
-      AND json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT t.thread_id`;
-  if (!crash) return null;
-  const rows = yield* sql<{ id: string }>`
-    SELECT json_extract(payload_json,'$.messageId') AS id FROM orchestration_events
-    WHERE aggregate_kind='thread' AND stream_id=${threadId}
-      AND event_type='thread.message-sent' AND sequence>${crash.sequence}`;
-  return new Set(rows.map((row) => row.id));
 });
