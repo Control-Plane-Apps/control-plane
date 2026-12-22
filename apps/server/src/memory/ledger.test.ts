@@ -7,6 +7,8 @@ import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+
 import { processGeneration } from "../processGeneration.ts";
 import { DEFAULT_INDEX_BUDGET_BYTES, renderIndex } from "./ledgerIndex.ts";
 import {
@@ -505,7 +507,7 @@ describe("writer lock", () => {
       child.kill();
     }
   };
-  const started = (pid: number) => processGeneration(NodeOS.platform(), pid);
+  const started = (pid: number) => processGeneration(HostProcessPlatform.defaultValue(), pid);
   const expectKept = async (lock: object) => {
     await heldBy(lock);
     await expect(open()).rejects.toBeInstanceOf(LedgerLockedError);
@@ -581,7 +583,7 @@ describe("writer lock", () => {
     };
     const first = await real();
     expect(first).toEqual(await real());
-    if (NodeOS.platform() === "darwin")
+    if (HostProcessPlatform.defaultValue() === "darwin")
       expect(first).toMatchObject({ machine: expect.stringMatching(/^[0-9a-f]{16}$/) });
   });
 });
