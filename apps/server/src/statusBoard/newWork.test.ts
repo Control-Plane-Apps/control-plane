@@ -69,6 +69,20 @@ describe("matching without a model", () => {
   ])("%s", (_name, input, id) => {
     expect(matchNewWork(input, board())).toEqual(id ? { kind: "line", id } : { kind: "unknown" });
   });
+  it("does nothing for work that matches a closed line, unless an open one matches too", () => {
+    const held = { kind: "held" };
+    expect(matchNewWork(agent("a", "Sidebar icon"), board())).toEqual(held);
+    expect(matchNewWork(agent("a", "Go", { firstMessage: "[status:sidebar]" }), board())).toEqual(
+      held,
+    );
+    const closedPr = { rows: boardRows, pullRequests: new Map([["sidebar", [pr]]]) };
+    expect(matchNewWork(agent("a", "Fix it", { pullRequests: [pr] }), closedPr)).toEqual(held);
+    const again = { ...boardRows[3]!, id: "sidebar-2", title: "Sidebar icons" };
+    expect(matchNewWork(agent("a", "Sidebar icons"), board([...boardRows, again]))).toEqual({
+      kind: "line",
+      id: "sidebar-2",
+    });
+  });
   it("holds an agent tagged for a line the app must not change", () => {
     expect(
       matchNewWork(agent("a", "Dark mode", { firstMessage: "[status:logo]" }), board()),

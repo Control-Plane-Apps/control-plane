@@ -23,7 +23,9 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import {
+  isClosedLine,
   isOpenLine,
+  isSameWork,
   isShownLine,
   writeBoardChanges,
   type BoardChange,
@@ -33,6 +35,7 @@ import {
 
 /** How long the coordinator has to link its own agent first. */
 export const NEW_WORK_WAIT_MS = 45_000;
+const LOOK_AGAIN_MS = 60_000;
 const ASK_AGAIN_MS = 5 * 60_000;
 const ASKS_MAX = 3;
 const HANDLED_MAX = 2_000;
@@ -61,7 +64,7 @@ const heading = (title: string) =>
 
 export type NewWorkMatch =
   | { readonly kind: "line"; readonly id: string }
-  /** It names a line the app must not change now. Nobody should guess another. */
+  /** Its line is closed or waits on the user. Nobody should guess another or repeat it. */
   | { readonly kind: "held" }
   | { readonly kind: "unknown" };
 
@@ -79,14 +82,17 @@ export function matchNewWork(agent: NewWorkAgent, board: NewWorkBoard): NewWorkM
   const only = (matches: readonly ProjectStatus[]) =>
     matches.length === 1 && isOpenLine(matches[0]!) ? matches[0]!.id : undefined;
   const shown = rows.filter(isShownLine);
+  const shares = (row: ProjectStatus) =>
+    board.pullRequests.get(row.id)?.some((url) => agent.pullRequests.includes(url)) === true;
   const id =
     only(shown.filter((row) => heading(row.title) === heading(agent.title))) ??
-    only(
-      shown.filter((row) =>
-        board.pullRequests.get(row.id)?.some((url) => agent.pullRequests.includes(url)),
-      ),
-    );
-  return id ? { kind: "line", id } : { kind: "unknown" };
+    only(shown.filter(shares));
+  if (id) return { kind: "line", id };
+  const same = (row: ProjectStatus) =>
+    shares(row) || isSameWork(heading(row.title), heading(agent.title));
+  return !shown.some(same) && rows.some((row) => isClosedLine(row) && same(row))
+    ? { kind: "held" }
+    : { kind: "unknown" };
 }
 
 /** Agents already dealt with, kept across restarts. */
@@ -131,7 +137,8 @@ export const handledAgentsFile = Effect.fnUntraced(function* (filePath: string) 
 interface Waiting {
   readonly projectId: ProjectId;
   readonly agent: NewWorkAgent;
-  readonly dueAt: number;
+  /** When to look at the board for it next. */
+  dueAt: number;
   /** The exact matches ran and found nothing, so the model decides. */
   open: boolean;
   asks: number;
@@ -227,6 +234,7 @@ export const makeNewWork = <E, R>(ports: {
           board,
         );
         entry.open = match.kind === "unknown";
+        if (match.kind !== "line") entry.dueAt = now + LOOK_AGAIN_MS;
         if (match.kind === "line") lines.set(match.id, [...(lines.get(match.id) ?? []), agent]);
       }
       if (already.length) yield* finish(already);

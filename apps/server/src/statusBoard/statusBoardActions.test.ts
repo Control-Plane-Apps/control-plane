@@ -269,10 +269,49 @@ describe("new lines", () => {
   it("adds nothing for an agent", () => {
     expect(add("Add a line for keyboard shortcuts.", "Keyboard shortcuts", "agent")).toEqual([]);
   });
-  it.each(["dark modes", "calendar link", "the login page refresh", "sidebar icon", "PDF export"])(
-    "refuses a near duplicate, shipped and dismissed lines included: %s",
+  it.each(["dark modes", "calendar link", "the login page refresh", "PDF export"])(
+    "refuses a near duplicate: %s",
     (name) => expect(add(`Add a line for ${name}.`, name)).toEqual([]),
   );
+  it("brings closed work back only as a new line somebody asks for", () => {
+    const request = "Add a new line for sidebar icons.";
+    expect(add(request, "Sidebar icons")).toMatchObject([
+      {
+        statusId: "sidebar-icons",
+        expectedRevision: null,
+        track: { kind: "add", nextDeploy: false },
+      },
+    ]);
+    expect(add(request, "Sidebar icons", "agent")).toEqual([]);
+    for (const text of [
+      "Add sidebar icons to the next deploy.",
+      "Should we add a new line for sidebar icons?",
+      "Reopen Sidebar icons.",
+      "Move Sidebar icons to the next deploy.",
+    ])
+      expect(add(text, "Sidebar icons"), text).toEqual([]);
+    // Finished but still on the board: that line is the one to use.
+    expect(add("Add a new line for login page refresh.", "Login page refresh")).toEqual([]);
+  });
+  it("never sets a version, even when the quote names one", () => {
+    for (const text of [
+      "Move Dark mode to 0.0.144.",
+      "Move Dark mode to the next deploy, 0.0.144.",
+      "Move Dark mode to the next deploy.",
+      "Add a line for version 0.0.144 notes to the next deploy.",
+    ]) {
+      const { changes } = checkBoardActions({
+        actions: parseBoardActions([
+          { action: "move", id: "dark", to: "next-deploy", quote: text, deployVersion: "0.0.144" },
+          { action: "add", title: "Notes", quote: text, deployVersion: "0.0.144" },
+        ]),
+        evidence: [user(text)],
+        rows: boardRows,
+        history: empty,
+      });
+      for (const { track } of changes) expect(Object.keys(track)).not.toContain("deployVersion");
+    }
+  });
   it("tells different work apart", () => {
     expect(isSameWork("Calendar links", "Calendar link")).toBe(true);
     expect(isSameWork("Calender links", "Calendar links")).toBe(true);

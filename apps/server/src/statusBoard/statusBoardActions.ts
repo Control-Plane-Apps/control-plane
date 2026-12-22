@@ -243,11 +243,14 @@ const waitsOnUser = (row: ProjectStatus) => {
   );
 };
 
+/** Shipped, closed or dismissed. It still counts as a match, but nothing may touch or reopen it. */
+export const isClosedLine = (row: ProjectStatus) => row.dismissedAt !== undefined;
+
 /** Why the app must leave this line alone. */
 function closed(row: ProjectStatus | undefined) {
   if (!row) return "No such line.";
   if (row.scheduleId !== undefined) return "The line belongs to a schedule.";
-  if (row.dismissedAt !== undefined || isDone(row)) return "The line is finished.";
+  if (isClosedLine(row) || isDone(row)) return "The line is finished.";
   if (waitsOnUser(row)) return "The line waits on the user.";
 }
 
@@ -520,7 +523,8 @@ interface Sentence {
   readonly moves: readonly { readonly row: number; readonly tab: Tab }[];
   /** A line, or "last" for whichever line the app just moved. */
   readonly undo?: number | "last";
-  readonly adds?: { readonly object: string; readonly tab: Tab };
+  /** `line` when it asks for a line by that word, which may repeat closed work. */
+  readonly adds?: { readonly object: string; readonly tab: Tab; readonly line: boolean };
 }
 interface Message {
   readonly evidence: BoardEvidence;
@@ -725,6 +729,7 @@ function readMessage(evidence: BoardEvidence, rows: readonly ProjectStatus[]): M
               (_, char: string) => rows[char.charCodeAt(0) - NAMES]!.title,
             ),
             tab: next ? "next-deploy" : "everything-else",
+            line: index < 2,
           };
         }
       }
@@ -985,7 +990,10 @@ export function checkBoardActions(input: {
         change.track.kind === "add" ? [{ id: change.statusId, title: change.track.title }] : [],
       ),
     ].filter((row) => isSameWork(row.title, title));
-    if (twins.length) {
+    // Closed work may come back only as a new line somebody asked for in so many words.
+    const again =
+      stated?.line === true && twins.every((row) => "state" in row && isClosedLine(row));
+    if (twins.length && !again) {
       const open = twins.filter((row) => !("state" in row) || isShownLine(row));
       const why = agent && open.length === 1 ? link(open[0]!.id, agent) : undefined;
       return agent && open.length === 1 ? why : "A line for this already exists.";
