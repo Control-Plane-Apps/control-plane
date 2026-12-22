@@ -5,6 +5,7 @@ import {
   LINK_HOLDER_ID_PATTERN,
 } from "../agentMachines/linkToken.ts";
 import { Reach } from "../reach/Reach.ts";
+import { AgentNotes, withAgentNotes } from "../statusBoard/agentNotes.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
@@ -449,10 +450,15 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          // Only a linked machine's token carries exactly these scopes. Clients get no notes.
+          const linked =
+            principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes]);
+          const notes = yield* AgentNotes;
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
             Effect.map((snapshot) => ({
               ...snapshot,
+              ...(linked ? { threads: withAgentNotes(snapshot.threads, notes) } : {}),
               projectPeerMessageLimits: true,
               projectRequiredModel: true,
               projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,

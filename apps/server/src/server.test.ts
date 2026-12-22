@@ -1,3 +1,5 @@
+import { makePeerThread } from "./agentMachines/testFixtures.ts";
+import { AgentNotes, makeAgentNotes } from "./statusBoard/agentNotes.ts";
 import * as Legacy from "./reach/status139.fixture.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
@@ -6036,6 +6038,61 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       );
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
+
+  it.effect("adds agent notes to the shell a linked machine polls, never to a client's", () => {
+    const notes = makeAgentNotes();
+    const agent = makePeerThread("agent-1", {
+      createdByThreadId: ThreadId.make("manager"),
+      // Waiting on its user counts as running, and needs no session here.
+      hasPendingUserInput: true,
+    });
+    notes.record({
+      type: "thread.message-sent",
+      metadata: {},
+      occurredAt: agent.createdAt,
+      payload: {
+        threadId: agent.id,
+        messageId: "message-1",
+        role: "assistant",
+        text: "The totals now add up.",
+        streaming: false,
+      },
+    } as unknown as OrchestrationEvent);
+    return Effect.gen(function* () {
+      yield* buildAppUnderTest({
+        layers: {
+          projectionSnapshotQuery: {
+            getShellSnapshot: () =>
+              Effect.succeed({
+                snapshotSequence: 1,
+                projects: [],
+                threads: [agent],
+                updatedAt: agent.createdAt,
+              }),
+          },
+        },
+      });
+      const note = Effect.fnUntraced(function* (scope?: string) {
+        const token = yield* exchangeAccessToken(
+          defaultDesktopBootstrapToken,
+          scope ? { scope } : undefined,
+        );
+        const response = yield* HttpClient.get("/api/orchestration/shell", {
+          headers: { authorization: `Bearer ${token.body.access_token ?? ""}` },
+        });
+        const shell = yield* responseJsonEffect<{
+          readonly threads: ReadonlyArray<{ readonly agentNote?: { readonly text: string } }>;
+        }>(response);
+        assert.equal(shell.threads.length, 1);
+        return shell.threads[0]?.agentNote?.text;
+      });
+      assert.equal(
+        yield* note("orchestration:read orchestration:operate"),
+        "The totals now add up.",
+      );
+      assert.equal(yield* note(), undefined);
+    }).pipe(Effect.provideService(AgentNotes, notes), Effect.provide(NodeHttpServer.layerTest));
+  });
 
   it.effect("an orchestration link cannot select a Claude plan", () =>
     Effect.gen(function* () {

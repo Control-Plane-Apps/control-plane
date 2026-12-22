@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { makeAgentNotes } from "../../statusBoard/agentNotes.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -1451,6 +1452,55 @@ describe("ProviderRuntimeIngestion", () => {
     expect(message?.text).toBe("hello world");
     expect(message?.streaming).toBe(false);
   });
+
+  it.each(["codex", "claudeAgent"])(
+    "completes each %s text block mid-turn, so its note is ready before the turn ends",
+    async (driver) => {
+      const harness = await createHarness();
+      const base = {
+        provider: ProviderDriverKind.make(driver),
+        createdAt: "2026-01-01T00:00:00.000Z",
+        threadId: asThreadId("thread-1"),
+        turnId: asTurnId("turn-notes"),
+      };
+      const says = (item: string, words: string[]) => [
+        ...words.map((delta, index) => ({
+          ...base,
+          type: "content.delta" as const,
+          eventId: asEventId(`evt-${item}-${index}`),
+          itemId: asItemId(item),
+          payload: { streamKind: "assistant_text" as const, delta },
+        })),
+        {
+          ...base,
+          type: "item.completed" as const,
+          eventId: asEventId(`evt-${item}-done`),
+          itemId: asItemId(item),
+          payload: { itemType: "assistant_message" as const, status: "completed" as const },
+        },
+      ];
+      await harness.emitAndDrain([
+        { ...base, type: "turn.started", eventId: asEventId("evt-notes-start"), payload: {} },
+        ...says("first", ["The import ", "dropped rows."]),
+        {
+          ...base,
+          type: "item.started",
+          eventId: asEventId("evt-notes-tool"),
+          itemId: asItemId("tool"),
+          payload: { itemType: "command_execution", status: "inProgress" },
+        },
+        ...says("second", ["The totals ", "now add up."]),
+      ]);
+      const notes = makeAgentNotes();
+      const seen = new Set<string>();
+      for (const event of await harness.readAllEvents()) {
+        notes.record(event);
+        const note = notes.get("thread-1");
+        if (note) seen.add(note.text);
+      }
+      expect([...seen]).toEqual(["The import dropped rows.", "The totals now add up."]);
+    },
+  );
 
   it("streams reasoning deltas into a finalized reasoning message", async () => {
     const harness = await createHarness();
