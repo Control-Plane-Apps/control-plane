@@ -26,7 +26,9 @@ import {
   isClosedLine,
   isOpenLine,
   isSameWork,
+  checkBoardActions,
   isShownLine,
+  parseBoardActions,
   writeBoardChanges,
   type BoardChange,
   type BoardTrackCommand,
@@ -224,6 +226,14 @@ export const makeNewWork = <E, R>(ports: {
     });
   });
 
+  const write = Effect.fnUntraced(function* (
+    projectId: ProjectId,
+    changes: readonly BoardChange[],
+  ) {
+    const written = yield* writeBoardChanges({ projectId, changes, dispatch: ports.dispatch });
+    yield* finish(written.flatMap(({ track }) => track.agents));
+  });
+
   const sweep = Effect.fnUntraced(function* () {
     if (!waiting.size) return;
     const now = DateTime.toEpochMillis(yield* DateTime.now);
@@ -263,12 +273,8 @@ export const makeNewWork = <E, R>(ports: {
         statusId,
         expectedRevision: board.rows.find((row) => row.id === statusId)!.updatedAt,
         track: { kind: "link", agents: agents.map((agent) => agent.agent) },
-        source: `link:${agents.map((agent) => agent.agent).join(",")}`,
       }));
-      yield* settle({
-        written: yield* writeBoardChanges({ projectId, changes, dispatch: ports.dispatch }),
-        ignored: [],
-      });
+      yield* write(projectId, changes);
       const unanswered = entries.filter(
         (entry) =>
           entry.open &&
@@ -295,22 +301,25 @@ export const makeNewWork = <E, R>(ports: {
         firstMessage: agent.firstMessage,
       }));
 
-  /** Marks what `applyBoardActions` wrote or ignored, so no agent is placed twice. */
-  const settle = (result: {
-    readonly written: readonly BoardChange[];
-    readonly ignored: readonly string[];
-  }) =>
-    finish([
-      ...result.ignored,
-      ...result.written.flatMap(({ track }) => (track.kind === "move" ? [] : track.agents)),
-    ]);
+  /** The model's raw `actions`, whatever they hold. Only agents `pending` lists can be placed. */
+  const apply = Effect.fnUntraced(function* (projectId: ProjectId, actions: unknown) {
+    const newAgents = pending(projectId);
+    const parsed = newAgents.length ? parseBoardActions(actions) : [];
+    if (!parsed.length) return;
+    // Read again: the coordinator may have linked an agent while the model worked.
+    const board = yield* ports.board(projectId);
+    if (!board) return;
+    const checked = checkBoardActions({ actions: parsed, rows: board.rows, newAgents });
+    yield* write(projectId, checked.changes);
+    yield* finish(checked.ignored);
+  });
 
   const run = sweep().pipe(
     Effect.catchCause((cause) => Effect.logDebug("new work sweep failed", { cause })),
     Effect.andThen(Effect.sleep("5 seconds")),
     Effect.forever,
   );
-  return { report, pullRequest, sweep, pending, settle, run };
+  return { report, pullRequest, sweep, pending, apply, run };
 };
 
 /**

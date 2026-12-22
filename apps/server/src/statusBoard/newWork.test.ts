@@ -11,7 +11,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -30,14 +29,9 @@ import {
   type NewWorkAgent,
   type NewWorkBoard,
 } from "./newWork.ts";
-import {
-  applyBoardActions,
-  readBoardHistory,
-  type BoardTrackCommand,
-} from "./statusBoardActions.ts";
-import { boardRows } from "./statusBoardStatements.fixture.ts";
+import type { BoardTrackCommand } from "./statusBoardActions.ts";
+import { boardRows } from "./boardRows.fixture.ts";
 
-const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const projectId = ProjectId.make("acme");
 const pr = "https://github.com/acme/app/pull/1";
 const agent = (
@@ -185,7 +179,7 @@ describe("new work", () => {
         { agent: "a", title: "Something new", firstMessage: "Please start." },
       ]);
       expect(work.pending(ProjectId.make("other"))).toEqual([]);
-      yield* work.settle({ written: [], ignored: ["a"] });
+      yield* work.apply(projectId, [{ action: "ignore", agent: "a" }]);
       expect(work.pending(projectId)).toEqual([]);
     }),
   );
@@ -206,6 +200,82 @@ describe("new work", () => {
       expect(sent).toHaveLength(1);
       expect(work.pending(projectId)).toMatchObject([{ agent: "a" }]);
     }),
+  );
+
+  it.effect("places what the model answers once, on a board read again", () =>
+    Effect.gen(function* () {
+      const { work, sent, state, seen } = setup([
+        agent("a", "Keyboard shortcuts"),
+        agent("b", "Contrast fixes"),
+        agent("c", "Voice search"),
+      ]);
+      const answer = [
+        { action: "add", agent: "a", title: "Keyboard shortcuts" },
+        { action: "link", agent: "b", id: "dark" },
+        { action: "add", agent: "c", title: "Voice search" },
+        { action: "move", id: "calendar", to: "everything-else", quote: "Drop Calendar links." },
+      ];
+      for (const id of ["a", "b", "c"]) yield* work.report(projectId, id);
+      // Not listed for the model yet, so nothing it says about them counts.
+      yield* work.apply(projectId, answer);
+      expect(sent).toEqual([]);
+      yield* TestClock.adjust(NEW_WORK_WAIT_MS);
+      yield* work.sweep();
+      // The coordinator linked one while the model worked.
+      state.rows = boardRows.map((row) =>
+        row.id === "search" ? { ...row, agents: [ThreadId.make("c")] } : row,
+      );
+      yield* work.apply(ProjectId.make("other"), answer);
+      yield* work.apply(projectId, answer);
+      yield* work.apply(projectId, answer);
+      yield* work.apply(projectId, "nonsense");
+      expect(sent).toMatchObject([
+        { statusId: "keyboard-shortcuts", expectedRevision: null, track: { agents: ["a"] } },
+        { statusId: "dark", track: { kind: "link", agents: ["b"] } },
+      ]);
+      expect(seen).toEqual(new Set(["a", "b"]));
+      expect(sent.every((command) => command.commandId.startsWith("status-model:board:"))).toBe(
+        true,
+      );
+    }),
+  );
+
+  it.effect("writes what the track decider accepts", () =>
+    Effect.gen(function* () {
+      const model = {
+        projects: [
+          {
+            id: projectId,
+            deletedAt: null,
+            assistant: { coordinatorThreadId: "owner", statuses: boardRows },
+          },
+        ],
+        threads: ["a", "b"].map((id) => ({ id, projectId, deletedAt: null })),
+      } as unknown as OrchestrationReadModel;
+      const saved: unknown[] = [];
+      const agents = [agent("a", "Keyboard shortcuts"), agent("b", "Dark mode")];
+      const work = makeNewWork({
+        describe: (_project, id) => Effect.succeed(agents.find((entry) => entry.agent === id)),
+        board: () => Effect.succeed(board()),
+        dispatch: (command) =>
+          decideStatusTrack(model, command as never).pipe(
+            Effect.tap(({ payload }) =>
+              Effect.sync(() => saved.push("status" in payload && payload.status)),
+            ),
+          ),
+        ask: () => Effect.succeed(true),
+        handled: { since: 0, has: () => false, add: () => Effect.void },
+      });
+      yield* work.report(projectId, "a");
+      yield* work.report(projectId, "b");
+      yield* TestClock.adjust(NEW_WORK_WAIT_MS);
+      yield* work.sweep();
+      yield* work.apply(projectId, [{ action: "add", agent: "a", title: "Keyboard shortcuts" }]);
+      expect(saved).toMatchObject([
+        { id: "dark", nextDeploy: false, agents: ["b"] },
+        { id: "keyboard-shortcuts", kind: "in-progress", agents: ["a"] },
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("forgets an agent nobody placed in time, and asks seldom without a model", () =>
@@ -282,104 +352,7 @@ it.layer(NodeServices.layer)("handled agents file", (it) => {
   );
 });
 
-it.layer(SqlitePersistenceMemory)("reading and writing", (it) => {
-  const event = Effect.fnUntraced(function* (
-    n: number,
-    commandId: string,
-    status: Partial<ProjectStatus> | null,
-    occurredAt = `1970-01-01T00:0${n}:00.000Z`,
-    project = projectId,
-  ) {
-    const sql = yield* SqlClient.SqlClient;
-    yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,
-      event_type,occurred_at,command_id,actor_kind,payload_json,metadata_json)
-      VALUES (${`${project}${n}`},'project',${project},${n},'project.status-updated',${occurredAt},${commandId},
-      'server',${encodeJson({ projectId, statusId: "calendar", status })},'{}')`;
-  });
-
-  it.effect("reads edits and moves, then writes what the track decider accepts", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* event(1, "mcp-status:1", { nextDeploy: false });
-      yield* event(2, "status-model:x", { nextDeploy: false });
-      yield* event(3, "status-model:board:x", { nextDeploy: true });
-      yield* event(4, "server:answer", { nextDeploy: true });
-      const history = yield* readBoardHistory(sql, projectId);
-      expect([...history.edits]).toEqual([["calendar", "1970-01-01T00:01:00.000Z"]]);
-      expect([...history.moves]).toEqual([
-        ["calendar", { at: "1970-01-01T00:03:00.000Z", nextDeploy: true, byApp: true }],
-      ]);
-
-      const model = {
-        projects: [
-          {
-            id: projectId,
-            deletedAt: null,
-            assistant: { coordinatorThreadId: "owner", statuses: boardRows },
-          },
-        ],
-        threads: [{ id: "a", projectId, deletedAt: null }],
-      } as unknown as OrchestrationReadModel;
-      const saved: Array<ProjectStatus | null> = [];
-      const quote = "Drop Calendar links from the next deploy.";
-      const run = (at: string) =>
-        applyBoardActions({
-          projectId,
-          actions: [
-            {
-              action: "move",
-              id: "calendar",
-              to: "everything-else",
-              quote,
-              reason: "It needs more work.",
-            },
-            { action: "add", agent: "a", title: "Keyboard shortcuts", summary: "", reason: "" },
-            { action: "move", id: "logo", to: "everything-else", quote, reason: "" },
-          ],
-          evidence: [{ speaker: "user", text: quote, at }],
-          rows: boardRows,
-          newAgents: [agent("a", "Keyboard shortcuts")],
-          sql,
-          dispatch: (command) =>
-            decideStatusTrack(model, command as never).pipe(
-              Effect.tap((planned) =>
-                Effect.sync(() => {
-                  if ("status" in planned.payload)
-                    saved.push(planned.payload.status as ProjectStatus | null);
-                }),
-              ),
-            ),
-        });
-      yield* TestClock.adjust("10 minutes");
-      // Older than the last move: only the agent's line is written.
-      expect((yield* run("1970-01-01T00:02:30.000Z")).written.map((c) => c.statusId)).toEqual([
-        "keyboard-shortcuts",
-      ]);
-      saved.length = 0;
-      const { written } = yield* run("1970-01-01T00:05:00.000Z");
-      expect(written.map((change) => change.statusId)).toEqual(["calendar", "keyboard-shortcuts"]);
-      expect(saved).toMatchObject([
-        { id: "calendar", nextDeploy: false },
-        { id: "keyboard-shortcuts", nextDeploy: false, agents: ["a"] },
-      ]);
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
-  it.effect("says how far back it read on a busy board", () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const busy = ProjectId.make("busy");
-      const at = (n: number) => DateTime.formatIso(DateTime.makeUnsafe(n * 1_000));
-      for (let n = 1; n <= 501; n++)
-        yield* event(n, "server:fact", { nextDeploy: false }, at(n), busy);
-      const history = yield* readBoardHistory(sql, busy);
-      // The first event it read may have been a move, so it counts as an edit.
-      expect(history.since).toBe(at(2));
-      expect([...history.edits]).toEqual([["calendar", at(2)]]);
-      expect(history.moves.size).toBe(0);
-    }),
-  );
-
+it.layer(SqlitePersistenceMemory)("reading agents", (it) => {
   it.effect("describes only threads another thread started", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
