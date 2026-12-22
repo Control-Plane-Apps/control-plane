@@ -1,6 +1,6 @@
 import {
-  CommandId,
   ProjectStatus,
+  TaskId,
   type RemoteAgentRecord,
   type ThreadPullRequestLink,
 } from "@cp/contracts";
@@ -27,6 +27,7 @@ import { PublishedReleases, ReleaseLookupError } from "./releaseFacts.ts";
 import { lineAtTime, make, type LookedSink } from "./releaseFactsReactor.ts";
 import {
   AGENT,
+  OWNER,
   PROJECT,
   T0,
   expectFast,
@@ -256,17 +257,29 @@ test(
       agents: [AGENT],
     });
     const at = (minute: number) => `2030-01-01T00:0${minute}:00.000Z`;
+    /** The user's own move, carrying the release the way a move back does. */
     const move = (nextDeploy: boolean, minute: number, statusId: string) =>
       Effect.gen(function* () {
         yield* engine.dispatch({
-          type: "project.status.track",
-          commandId: CommandId.make(`status-model:board:${id()}`),
+          type: "project.status.action",
+          commandId: id(),
           projectId: PROJECT,
+          coordinatorThreadId: OWNER,
           statusId,
+          version: (yield* line(statusId)).updatedAt,
+          action: nextDeploy ? "next-deploy" : "everything-else",
+          taskId: TaskId.make("task"),
           createdAt: at(minute),
-          expectedRevision: (yield* line(statusId)).updatedAt,
-          track: { kind: "move", nextDeploy, reason: "Moved between the tabs." },
         });
+        if (nextDeploy && !(yield* line(statusId)).deployVersion)
+          yield* engine.dispatch({
+            type: "project.status.set",
+            commandId: id(),
+            projectId: PROJECT,
+            actorThreadId: OWNER,
+            change: { kind: "upsert", id: statusId, deployVersion: "9.4.0" },
+            createdAt: at(minute),
+          });
       });
     yield* shipLine({ ...done, agents: [], deployVersion: "9.4.0" });
     yield* setLine({
@@ -418,34 +431,6 @@ test(
     yield* run.later;
     expect((yield* history).toSorted()).toEqual(["Installed on Attic.", ...said]);
     expect((yield* line()).closed?.as).toBe("shipped");
-  }),
-);
-
-test(
-  "a move back restores no release that is already out",
-  Effect.gen(function* () {
-    const engine = yield* OrchestrationEngineService;
-    yield* linkLocally(merged(7));
-    const move = (nextDeploy: boolean) =>
-      Effect.gen(function* () {
-        yield* engine.dispatch({
-          type: "project.status.track",
-          commandId: CommandId.make(`status-model:board:${id()}`),
-          projectId: PROJECT,
-          statusId: "ship",
-          createdAt: T0,
-          expectedRevision: (yield* line()).updatedAt,
-          track: { kind: "move", nextDeploy, reason: "Moved between the tabs." },
-        });
-        return yield* line();
-      });
-    yield* shipLine({ nextDeploy: true, deployVersion: "9.4.0" });
-    expect(yield* move(false)).toMatchObject({ removedDeploy: { version: "9.4.0" } });
-    expect(yield* move(true)).toMatchObject({ deployVersion: "9.4.0" });
-    const run = yield* server({ tags: ["9.4.0"] });
-    yield* run.check;
-    yield* move(false);
-    expect((yield* move(true)).deployVersion).toBeUndefined();
   }),
 );
 
