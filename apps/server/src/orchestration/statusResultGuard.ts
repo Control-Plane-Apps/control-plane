@@ -7,6 +7,7 @@ import {
   type RemoteAgentRecord,
   SCHEDULE_MESSAGE_PREFIX,
   STATUS_MESSAGE_PREFIX,
+  isAgentPeerMessageId,
   isAgentPushMessageId,
   statusKindOf,
   type OrchestrationCommand,
@@ -280,6 +281,87 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
   return current ? true : refused;
 });
 
+/** Fields a routine line may carry. Questions, user actions, pins and schedules stay out. */
+const routineFields = new Set([
+  "kind",
+  "id",
+  "title",
+  "statusKind",
+  "state",
+  "summary",
+  "detail",
+  "update",
+  "waitingOn",
+  "signal",
+  "outcomes",
+  "agents",
+  "nextDeploy",
+  "deployVersion",
+]);
+
+const isRoutineRow = (row: ProjectStatus) =>
+  !row.decision &&
+  !row.questions?.length &&
+  !["decide", "your-move", "done"].includes(statusKindOf(row));
+
+// A peer message never speaks for the user, so a turn it started carries no
+// approval, whatever the message quotes. The coordinator still owns its board:
+// it may write routine lines there. Rows that hold a question, a user action or
+// a finished result stay closed, and so does any row someone else has written
+// since the message was sent.
+const permitsPeerTurnWrite = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { projectId, change }: Extract<OrchestrationCommand, { type: "project.status.set" }>,
+  coordinator: ThreadId,
+  start: { readonly messageId: string; readonly sequence: number },
+) {
+  const refused =
+    "A message from another agent started this turn. It can write routine lines on this board, but not questions, user actions, finished rows or a row changed since that message." as const;
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  if (
+    board?.coordinatorThreadId !== coordinator ||
+    board.scope === "global" ||
+    board.archivedAt ||
+    board.retiredAt
+  )
+    return false;
+  const row = board.statuses?.find((s) => s.id === change.id);
+  if (
+    change.kind !== "upsert" ||
+    Object.entries(change).some(([key, value]) => value !== undefined && !routineFields.has(key)) ||
+    ["decide", "your-move", "done"].includes(change.statusKind ?? "") ||
+    ["needs-you", "done"].includes(change.state ?? "") ||
+    change.signal === "clear" ||
+    (row && !isRoutineRow(row))
+  )
+    return refused;
+  // The projection and the original event must both name the sending agent. A
+  // lost source proves nothing about who wrote the message.
+  const [message] = yield* sql<{ sequence: number }>`
+    SELECT original.sequence FROM projection_thread_messages m
+    JOIN orchestration_events original ON original.aggregate_kind='thread'
+      AND original.stream_id=m.thread_id AND original.event_type='thread.message-sent'
+      AND json_extract(original.payload_json,'$.messageId')=m.message_id
+    WHERE m.thread_id=${coordinator} AND m.message_id=${start.messageId} AND m.role='user'
+      AND original.sequence<${start.sequence}
+      AND json_extract(m.source_json,'$.kind')='agent'
+      AND json_extract(original.payload_json,'$.source.kind')='agent'
+      AND json_extract(m.source_json,'$.threadId') IS NOT NULL
+      AND json_extract(m.source_json,'$.threadId')=json_extract(original.payload_json,'$.source.threadId')
+      AND NOT EXISTS (SELECT 1 FROM orchestration_events stop WHERE stop.aggregate_kind='thread'
+        AND stop.stream_id=m.thread_id AND stop.sequence>${start.sequence}
+        AND stop.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested'))
+    ORDER BY original.sequence LIMIT 1`;
+  if (!message) return false;
+  const [newer] = yield* sql`SELECT 1 FROM orchestration_events
+    WHERE aggregate_kind='project' AND stream_id=${projectId}
+      AND event_type='project.status-updated' AND sequence>${message.sequence}
+      AND json_extract(payload_json,'$.statusId')=${change.id}
+      AND json_extract(metadata_json,'$.statusAuthor') IS NOT ${coordinator} LIMIT 1`;
+  return newer ? refused : true;
+});
+
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
 export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
@@ -353,6 +435,8 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
         start.messageId,
         placements,
       );
+    if (!permitted && session?.status === "running" && isAgentPeerMessageId(start.messageId))
+      return yield* permitsPeerTurnWrite(sql, model, command, actorThreadId, start);
     return !!permitted;
   }
   const [delivery] = yield* sql<{ sender: string | null }>`

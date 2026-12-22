@@ -2957,6 +2957,8 @@ export const OrchestrationEventMetadata = Schema.Struct({
       peerCreatedAt: IsoDateTime,
     }),
   ),
+  /** Server-stamped local agent that wrote a Status row, so its own later writes are not mistaken for someone else's. */
+  statusAuthor: Schema.optionalKey(ThreadId),
   /** Authenticated local toolkit sender, never inferred from message contents. */
   localAgentSender: Schema.optionalKey(ThreadId),
   remoteManager: Schema.optionalKey(RemoteManagerIdentity),

@@ -1633,11 +1633,22 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                           yield* statusPlacements.pipe(Effect.mapError(() => staleStatus())),
                         ).pipe(Effect.mapError(() => staleStatus()))
                       : undefined;
+                const statusAuthor =
+                  statusCommand &&
+                  statusCommand.actor !== "status-model" &&
+                  !statusCommand.remoteActor &&
+                  nextEvent.type === "project.status-updated"
+                    ? statusCommand.actorThreadId
+                    : undefined;
                 const savedEvent = yield* eventStore.append(
-                  assignment
+                  assignment || statusAuthor
                     ? {
                         ...nextEvent,
-                        metadata: { ...nextEvent.metadata, statusAssignment: assignment },
+                        metadata: {
+                          ...nextEvent.metadata,
+                          ...(assignment ? { statusAssignment: assignment } : {}),
+                          ...(statusAuthor ? { statusAuthor } : {}),
+                        },
                       }
                     : nextEvent,
                 );
