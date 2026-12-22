@@ -268,6 +268,8 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
     "A handoff notice can only update the row for its own request, unchanged since the notice. Record receipts with cp_agent_receipt." as const;
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   if (board?.coordinatorThreadId !== coordinator) return refused;
+  // Closing is a routine line, with every check those have.
+  if (change.kind === "upsert" && change.close !== undefined) return refused;
   const handoff = yield* noticeHandoff(sql, yield* placements, notice, projectId, coordinator);
   if (!handoff) return refused;
   const exact = board.statuses?.filter((s) => s.id === handoff.assignment) ?? [];
@@ -280,8 +282,9 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
       AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
         WHERE aggregate_kind='project' AND stream_id=${projectId}
           AND event_type='project.status-updated'
-          -- The status model only rewords progress, often while the notice waits.
-          AND command_id NOT GLOB 'status-model:*'
+          -- App updates often land while the notice waits. Only one that closed the row counts.
+          AND (command_id NOT GLOB 'status-model:*'
+            OR json_extract(payload_json,'$.status.closed') IS NOT NULL)
           AND json_extract(payload_json,'$.statusId')=${row.id})`;
   return current ? AGENT_RESULT : refused;
 });
@@ -338,6 +341,7 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
 ) {
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   const row = board?.statuses?.find((s) => s.id === change.id);
+  const close = change.kind === "upsert" ? change.close : undefined;
   if (row?.userDoneFrom || row?.taskAddedFrom)
     return "The user marked this row done or added it to Tasks. Leave it as it is unless they ask for a change." as const;
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
@@ -371,7 +375,10 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
       WHERE aggregate_kind='project' AND stream_id=${projectId}
         AND event_type='project.status-updated'
         AND json_extract(payload_json,'$.statusId')=${change.id}
-        AND command_id NOT GLOB 'status-model:*' AND command_id NOT GLOB 'status-expire:*'
+        AND command_id NOT GLOB 'status-expire:*'
+        -- The app may close a row under the status model's name. That is news.
+        AND (command_id NOT GLOB 'status-model:*'
+          OR json_extract(payload_json,'$.status.closed') IS NOT NULL)
     ), judged AS (
       SELECT author IS NOT NULL AS authored,
         sequence > ${start?.message ?? 0}
@@ -390,7 +397,11 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   if (changes.length && expectedRevision === undefined)
     return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
   // Checking a row off keeps its revision, so a matching one cannot show it.
-  if (row.dismissedAt && !finishes(change)) {
+  if (
+    row.dismissedAt &&
+    row.dismissedAt !== row.closed?.at &&
+    (!finishes(change) || close === "reopen")
+  ) {
     const [hidden] = yield* sql<{ expired: number }>`
       SELECT command_id GLOB 'status-expire:*' AS expired FROM orchestration_events
       WHERE aggregate_kind='project' AND stream_id=${projectId}
@@ -405,7 +416,7 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   if (
     row.agents?.length &&
     finishes(change) &&
-    (change.kind === "remove" || row.state !== "done")
+    (change.kind === "remove" || close !== undefined || row.state !== "done")
   ) {
     const open = yield* Effect.forEach(
       row.agents,

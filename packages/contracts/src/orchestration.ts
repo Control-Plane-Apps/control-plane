@@ -38,6 +38,7 @@ import {
   StatusResponse,
   ProjectStatusChange,
   ProjectStatusUpdate,
+  ProjectStatusClosedAs,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
   StatusRemoteAgent,
@@ -2347,14 +2348,16 @@ const ProjectStatusActionCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-/** Server sweep only. A null version denotes a timed dismissal outside Next deploy. */
-const ProjectStatusExpireCommand = Schema.Struct({
-  type: Schema.Literal("project.status.expire"),
+/** The app closes finished work a confirmed release contains. Server only. */
+const ProjectStatusCloseCommand = Schema.Struct({
+  type: Schema.Literal("project.status.close"),
   commandId: CommandId,
   projectId: ProjectId,
   statusId: ProjectStatusId,
   updatedAt: IsoDateTime,
-  deployVersion: Schema.NullOr(TrimmedNonEmptyString),
+  as: ProjectStatusClosedAs,
+  /** The line kept in the row's history. */
+  text: TrimmedNonEmptyString,
   createdAt: IsoDateTime,
 });
 
@@ -2546,7 +2549,7 @@ const InternalOrchestrationCommand = Schema.Union([
   TaskAgentHandoffCommand,
   TaskSyncApplyCommand,
   ProjectStatusSetCommand,
-  ProjectStatusExpireCommand,
+  ProjectStatusCloseCommand,
   ProjectStatusDeadlineCommand,
   ProjectStatusActionCommand,
   ProjectScheduleRecordCommand,

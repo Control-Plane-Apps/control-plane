@@ -1,3 +1,4 @@
+import { readStatusUpdates } from "../../../orchestration/statusUpdates.ts";
 import packageJson from "../../../../package.json" with { type: "json" };
 import * as Deferred from "effect/Deferred";
 import { quietStatus } from "../../../orchestration/quietStatus.ts";
@@ -29,6 +30,7 @@ import {
   EnvironmentId,
   MessageId,
   ProjectId,
+  ProjectStatus,
   ProviderInstanceId,
   ThreadId,
   TurnId,
@@ -38,6 +40,7 @@ import {
   type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type OrchestrationReadModel,
+  TaskId,
   type ProjectAssistant,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -61,7 +64,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "../../../orchestration
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as StatusDeadlineReactor from "../../../orchestration/StatusDeadlineReactor.ts";
-import { statusReplyEvents } from "../../../orchestration/statusDecider.ts";
+import { decideStatusDismiss, statusReplyEvents } from "../../../orchestration/statusDecider.ts";
 import * as ThreadBackgroundLiveness from "../../../orchestration/ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../../../orchestration/ThreadPlanProgress.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -1864,6 +1867,11 @@ describe("StatusDeadlineReactor", () => {
   );
 });
 
+const encodeRows = Schema.encodeEffect(Schema.Array(ProjectStatus));
+/** How a client released before `closed` existed reads the board. */
+const { closed: _closed, ...olderFields } = ProjectStatus.fields;
+const readRowsAsOlderClient = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct(olderFields)));
+
 describe("checking off finished workstreams", () => {
   it.effect("never clears finished Next deploy work by this app's own version", () =>
     withSeededEngine(
@@ -1904,29 +1912,389 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("expires once at 24 hours across restarts, preserves history and reopens", () =>
+  const payouts = Effect.map(readMarker(PROJECT_ID), (marker) => statusOf(marker, "payouts"));
+  const historyOf = Effect.gen(function* () {
+    const { updates } = yield* readStatusUpdates(yield* SqlClient.SqlClient, {
+      projectId: PROJECT_ID,
+      statusId: "payouts",
+    });
+    return updates.map((update) => update.text);
+  });
+  const closeByRelease = (updatedAt: string) =>
+    Effect.flatMap(DateTime.now, (now) =>
+      dispatch({
+        type: "project.status.close",
+        commandId: nextCommandId(),
+        projectId: PROJECT_ID,
+        statusId: "payouts",
+        updatedAt,
+        as: "shipped",
+        text: "Shipped in the release now running everywhere.",
+        createdAt: DateTime.formatIso(now),
+      }),
+    );
+
+  it.effect("keeps finished work listed until it is shipped, and can undo that", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        yield* tools.set(COORDINATOR, DONE);
+        yield* TestClock.adjust("4 days");
+        yield* reactor.sweep;
+        const listed = Effect.map(tools.list(COORDINATOR), ({ statuses }) => statuses.length);
+        expect((yield* payouts).dismissedAt).toBeUndefined();
+        expect(yield* listed).toBe(1);
+
+        for (const as of ["shipped", "closed"] as const) {
+          yield* TestClock.adjust("1 minute");
+          const at = DateTime.formatIso(yield* DateTime.now);
+          yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: as });
+          expect(yield* listed).toBe(0);
+          const hidden = yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true });
+          expect(hidden.statuses[0]).toMatchObject({
+            kind: "done",
+            dismissedAt: at,
+            closed: { at, as, by: "coordinator" },
+          });
+          // A later write that does not close or reopen leaves the record alone.
+          yield* TestClock.adjust("1 minute");
+          yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", summary: "Paid " + as });
+          expect(yield* payouts).toMatchObject({ dismissedAt: at, closed: { at, as } });
+          yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "reopen" });
+          expect((yield* payouts).closed).toBeUndefined();
+          expect(yield* listed).toBe(1);
+        }
+        expect((yield* historyOf).toReversed()).toEqual([
+          DONE.summary,
+          "Shipped.",
+          "Paid shipped",
+          "Back on the board.",
+          "Closed.",
+          "Paid closed",
+          "Back on the board.",
+        ]);
+
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "in-progress", summary: "Resumed" });
+        expect((yield* payouts).closed).toBeUndefined();
+        expect((yield* payouts).dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("closes only finished work, and only for its coordinator or a confirmed release", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...DONE, kind: "in-progress" });
+        const early = tools.set(COORDINATOR, {
+          id: "payouts",
+          kind: "in-progress",
+          close: "shipped",
+        });
+        expect((yield* early.pipe(Effect.flip)).message).toContain(
+          "Only work already saved as done",
+        );
+        expect(
+          (yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip)).message,
+        ).toContain("cannot be closed by a release");
+        yield* TestClock.adjust("1 minute");
+        yield* tools.set(COORDINATOR, DONE);
+        const done = yield* payouts;
+        const model = dispatch({
+          type: "project.status.set",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          actor: "status-model",
+          expectedRevision: done.updatedAt,
+          change: { kind: "upsert", id: "payouts", close: "shipped" },
+          createdAt: done.updatedAt,
+        });
+        expect((yield* model.pipe(Effect.flip)).message).toContain("status model cannot change");
+        yield* closeByRelease(NOW).pipe(Effect.flip);
+        expect(yield* payouts).toEqual(done);
+
+        yield* closeByRelease(done.updatedAt);
+        const closed = yield* payouts;
+        expect(closed.closed).toMatchObject({ as: "shipped", by: "release" });
+        expect(Date.parse(closed.updatedAt)).toBeGreaterThan(Date.parse(done.updatedAt));
+        expect((yield* historyOf)[0]).toBe("Shipped in the release now running everywhere.");
+        yield* closeByRelease(closed.updatedAt).pipe(Effect.flip);
+        // The user's Undo puts the row back without the release's record.
+        yield* dismiss(false, closed.updatedAt);
+        expect((yield* payouts).closed).toBeUndefined();
+        expect((yield* payouts).dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("lets only the coordinator change closed work, while the user can still undo", () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, DONE);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        const closed = yield* payouts;
+        for (const change of [
+          { kind: "in-progress", summary: "Resumed" },
+          { kind: "done", summary: "Paid" },
+          { kind: "done", remove: true },
+        ] as const) {
+          const refused = yield* tools
+            .set(ASSISTANT, { projectId: PROJECT_ID, id: "payouts", ...change })
+            .pipe(Effect.flip);
+          expect(refused.message).toContain("can change shipped or closed work");
+        }
+        const model = yield* dispatch({
+          type: "project.status.set",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          actor: "status-model",
+          expectedRevision: closed.updatedAt,
+          change: { kind: "upsert", id: "payouts", statusKind: "in-progress", summary: "Resumed" },
+          createdAt: NOW,
+        }).pipe(Effect.flip);
+        expect(model.message).toContain("can change shipped or closed work");
+        expect(yield* payouts).toEqual(closed);
+        yield* dismiss(false, closed.updatedAt);
+        expect((yield* payouts).closed).toBeUndefined();
+        expect((yield* payouts).dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("never closes unfinished work or open questions in the save that finishes them", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const close = tools.set(COORDINATOR, { ...DONE, close: "shipped" }).pipe(Effect.flip);
+        const refused = Effect.gen(function* () {
+          expect((yield* close).message).toContain("Only work already saved as done");
+        });
+        yield* refused;
+        for (const open of [
+          { ...DONE, kind: "in-progress", state: "working" },
+          { ...DONE, kind: "your-move", state: "needs-you", action: "Sign in" },
+          {
+            ...DONE,
+            kind: "decide",
+            state: "needs-you",
+            question: "Ship it?",
+            recommendation: "Yes",
+            answer: "Ship it",
+          },
+        ] as const) {
+          yield* tools.set(COORDINATOR, open);
+          const before = yield* payouts;
+          yield* refused;
+          expect(yield* payouts).toEqual(before);
+        }
+      }),
+    ),
+  );
+
+  it.effect("moves a line between releases in the turn the user asked for it", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const outcomes = ["Built", "Tested", "In the build"].map((label) => ({
+          label,
+          complete: false,
+        }));
+        yield* tools.set(COORDINATOR, {
+          ...DONE,
+          kind: "in-progress",
+          outcomes,
+          nextDeploy: false,
+        });
+        yield* userMessage("Put payouts in the next deploy");
+        const move = (change: { nextDeploy?: boolean; deployVersion?: string }) =>
+          tools
+            .set(COORDINATOR, { id: "payouts", kind: "in-progress", ...change })
+            .pipe(Effect.andThen(payouts));
+        expect(yield* move({ nextDeploy: true, deployVersion: "1.2.3" })).toMatchObject({
+          nextDeploy: true,
+          deployVersion: "1.2.3",
+        });
+        expect((yield* move({ deployVersion: "1.3.0" })).deployVersion).toBe("1.3.0");
+        const out = yield* move({ nextDeploy: false });
+        expect(out.nextDeploy).toBe(false);
+        expect(out).not.toHaveProperty("deployVersion");
+      }),
+    ),
+  );
+
+  it.effect("reopens only what was closed, never what the user checked off", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const close = (as: "shipped" | "closed" | "reopen") =>
+          tools.set(COORDINATOR, { id: "payouts", kind: "done", close: as });
+        const refused = Effect.gen(function* () {
+          expect((yield* close("reopen").pipe(Effect.flip)).message).toContain("can be reopened");
+        });
+        yield* tools.set(COORDINATOR, DONE);
+        yield* refused;
+        yield* dismiss(true, (yield* payouts).updatedAt);
+        const { dismissedAt } = yield* payouts;
+        yield* refused;
+        yield* TestClock.adjust("1 minute");
+        yield* close("shipped");
+        expect((yield* payouts).dismissedAt).toBe(dismissedAt);
+        yield* refused;
+        yield* dismiss(false, (yield* payouts).updatedAt);
+        // Correcting how a row was closed leaves it possible to reopen.
+        yield* close("shipped");
+        yield* TestClock.adjust("1 minute");
+        yield* close("closed");
+        yield* close("reopen");
+        expect((yield* payouts).dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("keeps the user's Undo of a finished action after the coordinator closes it", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const act = (action: "done" | "undo-done", version: string) =>
+          Effect.flatMap(DateTime.now, (now) =>
+            dispatch({
+              type: "project.status.action",
+              commandId: nextCommandId(),
+              projectId: PROJECT_ID,
+              coordinatorThreadId: COORDINATOR,
+              statusId: "payouts",
+              version,
+              action,
+              taskId: TaskId.make("undo-task"),
+              createdAt: DateTime.formatIso(now),
+            }),
+          );
+        const move = { action: "Sign in", url: "https://example.com/sign-in" };
+        yield* tools.set(COORDINATOR, { ...DONE, kind: "your-move", state: "needs-you", ...move });
+        const version = (yield* payouts).kindSince!;
+        yield* TestClock.adjust("1 minute");
+        yield* act("done", version);
+        yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        // An edit after closing keeps it too.
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Live everywhere." });
+        expect((yield* payouts).closed?.as).toBe("shipped");
+        yield* TestClock.adjust("1 minute");
+        yield* act("undo-done", version);
+        const restored = yield* payouts;
+        expect(restored).toMatchObject({ kind: "your-move", state: "needs-you", ...move });
+        for (const key of ["closed", "dismissedAt", "userDoneFrom", "doneAt"])
+          expect(restored).not.toHaveProperty(key);
+      }),
+    ),
+  );
+
+  it.effect("keeps the task of an action the user added to Tasks after closing it", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const taskId = TaskId.make("added-task");
+        yield* tools.set(COORDINATOR, {
+          ...DONE,
+          kind: "your-move",
+          state: "needs-you",
+          action: "Sign in",
+        });
+        const version = (yield* payouts).kindSince!;
+        for (const action of ["prepare-task", "task-added"] as const)
+          yield* dispatch({
+            type: "project.status.action",
+            commandId: nextCommandId(),
+            projectId: PROJECT_ID,
+            coordinatorThreadId: COORDINATOR,
+            statusId: "payouts",
+            version,
+            action,
+            taskId,
+            createdAt: version,
+          });
+        yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Live everywhere." });
+        const closed = yield* payouts;
+        expect(closed).toMatchObject({ taskId, taskAddedFrom: version, closed: { as: "shipped" } });
+        expect(closed).not.toHaveProperty("userDoneFrom");
+      }),
+    ),
+  );
+
+  it.effect("skips scheduled rows, retired boards and rows the user finished on a release", () =>
+    Effect.gen(function* () {
+      const row: ProjectStatus = {
+        id: "payouts",
+        title: "Payouts",
+        summary: "Ready",
+        state: "done",
+        kind: "done",
+        updatedAt: NOW,
+      };
+      const release = (status: ProjectStatus, retiredAt?: string) =>
+        decideStatusDismiss(
+          {
+            projects: [
+              {
+                id: PROJECT_ID,
+                deletedAt: null,
+                assistant: {
+                  coordinatorThreadId: COORDINATOR,
+                  statuses: [status],
+                  ...(retiredAt ? { retiredAt } : {}),
+                },
+              },
+            ],
+            threads: [],
+          } as unknown as OrchestrationReadModel,
+          {
+            type: "project.status.close",
+            commandId: nextCommandId(),
+            projectId: PROJECT_ID,
+            statusId: "payouts",
+            updatedAt: NOW,
+            as: "shipped",
+            text: "Shipped.",
+            createdAt: NOW,
+          },
+        );
+      yield* release(row);
+      for (const skipped of [
+        release({ ...row, scheduleId: "daily" }),
+        release({ ...row, userDoneFrom: NOW }),
+        release({ ...row, taskId: TaskId.make("added"), taskAddedFrom: NOW }),
+        release(row, NOW),
+      ])
+        expect((yield* skipped.pipe(Effect.flip)).message).toContain(
+          "cannot be closed by a release",
+        );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("hides closed work from older clients, whose writes keep the record", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, DONE);
-        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
-        yield* TestClock.adjust("86399999 millis");
-        yield* reactor.sweep;
-        expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
-        yield* TestClock.adjust("1 millis");
-        const restarted = yield* StatusDeadlineReactor.make.pipe(
-          Effect.provide(ProjectionProjectRepositoryLive),
-        );
-        yield* restarted.sweep;
-        yield* reactor.sweep;
-        const hidden = yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true });
-        expect(hidden.statuses[0]?.dismissedAt).toBe("2026-10-29T12:00:00.000Z");
-        const sql = yield* SqlClient.SqlClient;
-        expect(
-          yield* sql`SELECT text FROM projection_status_updates WHERE status_id='payouts' AND text LIKE 'Cleared%'`,
-        ).toHaveLength(1);
-        yield* tools.set(COORDINATOR, { id: "payouts", kind: "in-progress", summary: "Resumed" });
-        expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, id: "other", title: "Other" });
+        const marker = yield* readMarker(PROJECT_ID);
+        const encoded = yield* encodeRows(marker!.statuses!);
+        const read = yield* readRowsAsOlderClient(encoded);
+        expect(read.map((row) => row.id)).toEqual(["payouts", "other"]);
+        expect(read[0]).not.toHaveProperty("closed");
+        expect(read.filter((row) => !row.dismissedAt).map((row) => row.id)).toEqual(["other"]);
+        const { closed } = yield* payouts;
+        expect(closed).toBeDefined();
+        // An older client acts through commands, never by sending the row back.
+        yield* dismiss(true, read[0]!.updatedAt).pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Checked again." });
+        expect((yield* payouts).closed).toEqual(closed);
       }),
     ),
   );
@@ -2657,7 +3025,7 @@ describe("Stalled rows", () => {
 });
 
 describe("board hygiene on tool calls", () => {
-  it.effect("retains thirty auto-hidden rows when admitting a new workstream", () =>
+  it.effect("retains thirty closed rows when admitting a new workstream", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -2669,6 +3037,7 @@ describe("board hygiene on tool calls", () => {
             summary: "Shipped",
             state: "done",
           });
+          yield* tools.set(COORDINATOR, { kind: "done", id: `d${index}`, close: "shipped" });
         }
         yield* TestClock.adjust("24 hours");
         yield* tools.set(COORDINATOR, {
@@ -2731,7 +3100,7 @@ describe("board hygiene on tool calls", () => {
   );
 
   it.effect(
-    "preserves the completion time, retrieves auto-hidden work and supports pinning and reopening",
+    "preserves the completion time, retrieves closed work and supports pinning and reopening",
     () =>
       withSeededEngine(
         Effect.gen(function* () {
@@ -2750,8 +3119,8 @@ describe("board hygiene on tool calls", () => {
             summary: "Published",
           });
           expect(edited.status?.doneAt).toBe(NOW);
-          expect((yield* tools.list(COORDINATOR)).statuses).toHaveLength(0);
-          yield* TestClock.adjust("1 hour");
+          expect((yield* tools.list(COORDINATOR)).statuses).toHaveLength(1);
+          yield* tools.set(COORDINATOR, { kind: "done", id: "pdf", close: "shipped" });
           expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
           expect(
             (yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true })).statuses[0]?.id,
