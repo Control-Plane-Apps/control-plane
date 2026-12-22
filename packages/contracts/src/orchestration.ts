@@ -1170,6 +1170,12 @@ export const OrchestrationThreadShell = Schema.Struct({
   titleRegeneration: Schema.optional(Schema.NullOr(ThreadTitleRegeneration)),
   titleState: Schema.optional(Schema.NullOr(ThreadTitleState)),
   session: Schema.NullOr(OrchestrationSession),
+  /**
+   * Why a `stopped` session is stopped: put to sleep while idle, or a recorded
+   * Stop. Derived on read. Absent when it is not stopped, when nothing recorded
+   * proves the reason, or from servers before 0.0.142: never assume sleep.
+   */
+  sessionStop: Schema.optional(Schema.Literals(["idle", "requested"])),
   latestUserMessageAt: Schema.NullOr(IsoDateTime),
   hasPendingApprovals: Schema.Boolean,
   hasPendingUserInput: Schema.Boolean,
