@@ -741,6 +741,7 @@ export const make = Effect.gen(function* () {
               error.message.length > 0
                 ? error.message
                 : "The operation failed on the linked machine.",
+            ...("unsent" in error && error.unsent === true ? { unsent: true as const } : {}),
           }),
         ),
         Effect.catchDefect((defect) =>

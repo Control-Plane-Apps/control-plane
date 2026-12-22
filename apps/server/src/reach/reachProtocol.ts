@@ -13,13 +13,16 @@ export { REACH_ROUTE_PATH } from "../agentMachines/AgentMachineClient.ts";
 
 class ReachOpError extends Schema.TaggedError<ReachOpError>()("ReachOpError", {
   detail: Schema.String,
+  unsent: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
   }
 }
 
-export const opFailed = (detail: string) => new ReachOpError({ detail });
+/** `unsent`: the operation was refused before anything was delivered, so it may be repeated. */
+export const opFailed = (detail: string, unsent = false) =>
+  new ReachOpError({ detail, ...(unsent ? { unsent: true } : {}) });
 
 /** Who on the calling server makes the call. A claim made by a holder of an operate token. */
 export const ReachCaller = Schema.Struct({
@@ -113,7 +116,12 @@ export type ReachRequest = typeof ReachRequest.Type;
 
 export const ReachResponse = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(true), result: Schema.Unknown }),
-  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+  Schema.Struct({
+    ok: Schema.Literal(false),
+    error: Schema.String,
+    /** Nothing was delivered. Absent from servers before 0.0.142: treat as uncertain. */
+    unsent: Schema.optionalKey(Schema.Literal(true)),
+  }),
 ]);
 export type ReachResponse = typeof ReachResponse.Type;
 

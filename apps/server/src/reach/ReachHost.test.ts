@@ -75,6 +75,7 @@ import {
   ThreadFindResult,
   ThreadSendResult,
   type ReachOp,
+  ReachResponse,
 } from "./reachProtocol.ts";
 import { makeScriptedReach } from "./testReach.ts";
 import { noteSent, reachInputHash } from "./reachSent.ts";
@@ -1780,4 +1781,17 @@ describe("ReachHost", () => {
       }),
     ),
   );
+});
+
+describe("proof that nothing was sent", () => {
+  const decode = Schema.decodeUnknownSync(ReachResponse);
+  // The failure branch as servers before 0.0.142 declare it.
+  const legacy = Schema.Struct({ ok: Schema.Literal(false), error: Schema.String });
+
+  it("reads and writes across versions", () => {
+    const current = { ok: false, error: "Refused", unsent: true };
+    expect(decode(current)).toEqual(current);
+    expect(decode({ ok: false, error: "Refused" })).toEqual({ ok: false, error: "Refused" });
+    expect(Schema.decodeUnknownSync(legacy)(current)).toEqual({ ok: false, error: "Refused" });
+  });
 });

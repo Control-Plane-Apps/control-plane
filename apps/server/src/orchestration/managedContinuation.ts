@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { agentDeliveryStartId, capacityWaitId } from "./agentProtocol.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
+import { isResting } from "./sessionStop.ts";
 
 export const recoveredDelivery = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
@@ -20,22 +21,29 @@ export const recoveredDelivery = Effect.fnUntraced(function* (
   return !!match;
 });
 
+/**
+ * Whether `request` is still the target's latest, finished assignment.
+ * `mayWake` accepts a settled target: only new content from its owner may
+ * reopen it, never an automatic continuation.
+ */
 export const completedAssignment = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   owner: ThreadId,
   target: OrchestrationThreadShell,
   request: string,
+  mayWake = false,
 ) {
   const latest = target.latestTurn;
   if (
     !latest ||
     latest.state !== "completed" ||
     target.archivedAt ||
-    target.settledAt ||
+    (target.settledAt && !mayWake) ||
     target.hasPendingApprovals ||
     target.hasPendingUserInput ||
     target.backgroundLiveness ||
-    target.session?.status !== "ready" ||
+    !target.session ||
+    !isResting(target) ||
     target.session.activeTurnId ||
     (yield* makeAgentPushQueries(sql).hasHeldDelivery(target.id))
   )
@@ -50,7 +58,10 @@ export const completedAssignment = Effect.fnUntraced(function* (
       AND json_extract(e.payload_json,'$.source.replyTo')=${owner}
       AND NOT EXISTS (SELECT 1 FROM orchestration_events later WHERE later.aggregate_kind='thread'
         AND later.stream_id IN (${owner},${target.id}) AND later.sequence>e.sequence AND (
-          later.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested','thread.settled',
+          (later.event_type='thread.session-stop-requested'
+            AND (later.command_id GLOB 'session-stop-for-settle:*') IS NOT 1)
+          OR (later.event_type='thread.settled' AND (${mayWake ? 0 : 1}=1 OR later.stream_id=${owner}))
+          OR later.event_type IN ('thread.turn-interrupt-requested',
             'thread.archived','thread.deleted','thread.unpinned','thread.created')
           OR (later.stream_id=t.thread_id AND later.event_type='thread.message-sent'
             AND json_extract(later.payload_json,'$.role')='user')))`;

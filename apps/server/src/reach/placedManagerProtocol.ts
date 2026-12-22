@@ -25,6 +25,8 @@ export const PlacedManagerOperation = Schema.Union([
       assignmentContext: Schema.optionalKey(AssignmentContext),
       replyPath: Schema.Array(ThreadId),
       adoptedMessageId: Schema.optional(TrimmedNonEmptyString),
+      /** A new attempt after a proven refusal, which needs a new delivery id. */
+      retryId: Schema.optional(TrimmedNonEmptyString),
     }),
   }),
 ]);

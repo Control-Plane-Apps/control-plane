@@ -102,6 +102,7 @@ import {
   type OwedResult,
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
+import { sessionStopReason } from "./sessionStop.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -632,6 +633,11 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  const wasStopped = (threadId: ThreadId) =>
+    sql<{ stopped: number }>`
+      SELECT 1 AS stopped FROM projection_thread_sessions s WHERE s.thread_id=${threadId}
+        AND ${sessionStopReason(sql, "s")}='requested'`.pipe(Effect.map((rows) => rows.length > 0));
+
   /** The recipient if it can still take the result, else the coordinator. */
   const resolveTarget = Effect.fn("AgentCompletionReactor.resolveTarget")(function* (
     project: ActiveProject,
@@ -672,10 +678,13 @@ export const make = Effect.gen(function* () {
       recipient.archivedAt === null &&
       recipient.projectId === project.id &&
       (requested === coordinatorId ||
-        canManageAgent(project, managedThread(recipient), {
-          ...managedThread(agent),
-          createdByThreadId: creator,
-        }));
+        // An automatic result never reopens a manager that was settled or stopped.
+        (recipient.settledAt === null &&
+          !(yield* wasStopped(recipient.threadId)) &&
+          canManageAgent(project, managedThread(recipient), {
+            ...managedThread(agent),
+            createdByThreadId: creator,
+          })));
     return {
       manager,
       target: usable ? requested : coordinatorId,
