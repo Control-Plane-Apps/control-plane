@@ -1,4 +1,4 @@
-import { currentHandoffs, recoveryWake } from "./handoffRecovery.ts";
+import { currentHandoffs, handoffStatus, recoveryWake } from "./handoffRecovery.ts";
 import { assignmentEvidence, reportAssignment } from "./assignmentReceipts.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
@@ -1607,5 +1607,154 @@ it.effect("records a stopped phase as not needed without accepting or dispatchin
     assert.deepStrictEqual(yield* sql`SELECT accepted,stopped FROM manager_phases`, [
       { accepted: 0, stopped: "Cancelled" },
     ]);
+  }).pipe(Effect.provide(EngineLayer)),
+);
+
+for (const stopped of [true, false]) {
+  it.effect(
+    stopped
+      ? "closes a stopped linked scope after its route is released"
+      : "a cancelled result permits a fresh approval but cannot satisfy a dependency",
+    () =>
+      Effect.gen(function* () {
+        yield* setup;
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const scope = { version: 2, criteria: ["review"], nextAction: "Review" };
+        const worker = ThreadId.make("linked-review");
+        const grant = {
+          ...approval,
+          scope,
+          coordinatorId: COORDINATOR,
+          decisionId: "review",
+          nextWorkerId: worker,
+          results: [],
+          destinationId: "a",
+          linkedWorker: { title: "Review", alternateDestinationIds: [] },
+        };
+        const requestId = yield* phases.approve(grant);
+        if (!requestId) return assert.fail("missing phase");
+        const source = {
+          kind: "agent",
+          threadId: managerId,
+          replyTo: managerId,
+          replyPath: [managerId],
+          backlog: requirements,
+        } as const;
+        assert.isTrue(yield* phases.bind(requestId, PROJECT, worker, grant.action, source));
+        yield* sql`UPDATE manager_phases SET linked_route='{"scopeVersion":2}' WHERE request_id=${requestId}`;
+        const close = {
+          requestId,
+          scopeVersion: 2,
+          revision: stopped ? 1 : 2,
+          state: "not-needed",
+          evidence: "Replaced the review",
+        } as const;
+        if (stopped) {
+          yield* phases.stop(requestId, "Cancelled");
+          assert.deepStrictEqual(yield* sql`SELECT linked_route FROM manager_phases`, [
+            { linked_route: null },
+          ]);
+          assert.isFalse(yield* phases.receipt(PROJECT, managerId, { ...close, scopeVersion: 1 }));
+          assert.isFalse(yield* phases.receipt(PROJECT, COORDINATOR, close));
+        } else {
+          yield* sql`UPDATE manager_phases SET accepted=1,receipt_state='delivered',linked_completed=${NOW} WHERE request_id=${requestId}`;
+        }
+        const replacement = {
+          ...grant,
+          decisionId: "fresh",
+          nextWorkerId: ThreadId.make("replacement-worker"),
+          phaseId: "fresh",
+          scope: { ...scope, version: 3 },
+        };
+        if (!stopped) assert.isNull(yield* phases.approve(replacement));
+        assert.isTrue(yield* phases.receipt(PROJECT, managerId, close));
+        assert.isTrue(yield* managerPhases(sql).receipt(PROJECT, managerId, close));
+        const dependent = yield* phases.approve({
+          ...grant,
+          assignmentId: "dependent",
+          nextWorkerId: ThreadId.make("dependent-worker"),
+        });
+        if (!dependent) return assert.fail("missing dependent");
+        assert.isTrue(
+          yield* phases.bind(dependent, PROJECT, ThreadId.make("dependent-worker"), grant.action, {
+            ...source,
+            backlog: { ...requirements, dependsOn: [requestId] },
+          }),
+        );
+        assert.strictEqual(yield* phases.reason(dependent), "Waiting for approved dependencies");
+        assert.isNotNull(yield* phases.approve(replacement));
+        assert.strictEqual(yield* phases.reason(dependent), "Waiting for approved dependencies");
+      }).pipe(Effect.provide(EngineLayer)),
+  );
+}
+
+it.effect("a running approved local phase stays in progress until accepted work returns", () =>
+  Effect.gen(function* () {
+    yield* setup;
+    const sql = yield* SqlClient.SqlClient;
+    const phases = managerPhases(sql);
+    const requestId = yield* phases.approve({
+      ...approval,
+      coordinatorId: COORDINATOR,
+      decisionId: "running",
+      scope: { version: 1, criteria: ["checked"], nextAction: "Review" },
+    });
+    if (!requestId) return assert.fail("missing phase");
+    assert.isTrue(
+      yield* phases.bind(requestId, PROJECT, managerId, approval.action, {
+        kind: "agent",
+        threadId: COORDINATOR,
+        replyTo: COORDINATOR,
+        replyPath: [COORDINATOR],
+      }),
+    );
+    yield* sql`UPDATE manager_phases SET accepted=1,receipt_state='delivered',adopted_turn_id='live' WHERE request_id=${requestId}`;
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+ VALUES(${managerId},'live',${requestId},'running',${NOW},'[]')`;
+    const check = Effect.gen(function* () {
+      const rows = yield* currentHandoffs(sql, [], PROJECT);
+      const row = rows[0];
+      assert.ok(row);
+      assert.isUndefined(recoveryWake(row, Date.parse(row.since) + 1000000, 1));
+      assert.strictEqual(
+        handoffStatus(
+          {
+            id: "task",
+            title: "Review",
+            summary: "Review",
+            agents: [managerId],
+            state: "queued",
+            kind: "queued",
+            updatedAt: NOW,
+          },
+          rows,
+        ).kind,
+        "in-progress",
+      );
+    });
+    yield* check;
+    assert.isTrue(
+      yield* phases.receipt(PROJECT, managerId, {
+        requestId,
+        scopeVersion: 1,
+        revision: 2,
+        state: "accepted",
+        evidence: "Reviewing",
+      }),
+    );
+    yield* check;
+    yield* sql`UPDATE projection_turns SET state='completed',completed_at=${NOW} WHERE turn_id='live'`;
+    yield* sql`UPDATE projection_threads SET settled_at=${NOW} WHERE thread_id=${managerId}`;
+    assert.isTrue(
+      yield* phases.receipt(PROJECT, COORDINATOR, {
+        requestId,
+        scopeVersion: 1,
+        revision: 3,
+        state: "verified",
+        evidence: "Reviewed result",
+      }),
+    );
+    assert.deepStrictEqual(yield* currentHandoffs(sql, [], PROJECT), []);
   }).pipe(Effect.provide(EngineLayer)),
 );

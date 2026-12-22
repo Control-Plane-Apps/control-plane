@@ -153,6 +153,8 @@ for (const scenario of [
       yield* check(now + 300000, []);
       expect(yield* starts).toHaveLength(scenario === "provider" ? 1 : 0);
       yield* deadline.sweep;
+      // A fresh deadline reactor has no in-memory deduplication history.
+      yield* (yield* Deadline.make).sweep;
       const restarted = yield* makeQuietChecks;
       yield* restarted(now + 600000, []);
       expect(yield* starts).toHaveLength(scenario === "provider" ? 1 : 0);

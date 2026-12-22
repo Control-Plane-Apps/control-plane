@@ -192,12 +192,15 @@ export function managerPhases(sql: SqlClient.SqlClient) {
       const linked = grant.linkedWorker ? yield* encodePhaseValue(grant.linkedWorker) : null;
       if (mode === "approve") {
         // A changed scope needs a new phase and a fresh decision. Never supersede
-        // an outstanding delivery or an unverified writer with a newer version.
-        const conflict = yield* sql`SELECT 1 FROM manager_phases
+        // a still-open writer. Cancellation closes it without satisfying dependencies.
+        const conflict = yield* sql`SELECT 1 FROM manager_phases q
           WHERE project_id=${projectId} AND assignment_id=${assignmentId} AND request_id<>${id}
             AND ((scope_version=${grant.scope?.version ?? 1} AND (manager_id<>${managerId} OR coordinator_id<>${coordinatorId}))
               OR scope_version>${grant.scope?.version ?? 1} OR (scope_version<${grant.scope?.version ?? 1}
-              AND receipt_state IS NOT 'verified' AND NOT (stopped IS NOT NULL AND accepted=0 AND linked_sent=0))) LIMIT 1`;
+              AND receipt_state IS NOT 'verified'
+              AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r WHERE r.request_id=q.request_id
+                AND r.scope_version=q.scope_version AND r.revision=q.receipt_revision AND r.state='not-needed')
+              AND NOT (stopped IS NOT NULL AND accepted=0 AND linked_sent=0))) LIMIT 1`;
         if (conflict.length) return null;
         yield* sql`INSERT INTO manager_phases(request_id,project_id,assignment_id,phase_id,decision_id,manager_id,coordinator_id,destination_id,action,results_json,next_worker_id,approved_sequence,blocker,linked_grant,scope_version,scope_json)
    VALUES(${id},${projectId},${assignmentId},${phaseId},${decisionId},${managerId},${coordinatorId},${destinationId},${action},${encoded},${grant.nextWorkerId ?? null},
@@ -390,7 +393,9 @@ export function managerPhases(sql: SqlClient.SqlClient) {
           AND q.scope_version=${scopeVersion} AND q.receipt_state IS NOT NULL
           AND NOT EXISTS(SELECT 1 FROM manager_phases newer WHERE newer.project_id=q.project_id
             AND newer.assignment_id=q.assignment_id AND newer.scope_version>q.scope_version)
-          AND (q.linked_grant IS NULL OR COALESCE(json_extract(q.linked_route,'$.scopeVersion'),1)=q.scope_version)
+          AND (q.linked_grant IS NULL OR COALESCE(json_extract(q.linked_route,'$.scopeVersion'),1)=q.scope_version
+            OR (${state === "not-needed" ? 1 : 0}=1 AND q.linked_route IS NULL AND q.stopped IS NOT NULL
+              AND q.accepted=0 AND q.linked_sent IN (0,2,3) AND q.manager_id=${reporter}))
           AND (q.linked_grant IS NULL OR ${reporter}=q.manager_id OR (
             ${remote?.creatorThreadId ?? null}=q.manager_id AND ${remote?.machineId ?? null}=json_extract(q.linked_route,'$.machineId')
             AND ${remote?.peerProjectId ?? null}=json_extract(q.linked_route,'$.peerProjectId')
@@ -482,6 +487,8 @@ export function managerPhases(sql: SqlClient.SqlClient) {
       SELECT 1 FROM manager_phases d LEFT JOIN projection_turns v ON v.thread_id=d.next_worker_id
        AND v.pending_message_id=d.request_id AND v.turn_id=d.adopted_turn_id AND v.state='completed'
       WHERE d.project_id=q.project_id AND d.manager_id=q.manager_id AND d.request_id=dependency.value
+        AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r WHERE r.request_id=d.request_id
+          AND r.scope_version=d.scope_version AND r.revision=d.receipt_revision AND r.state='not-needed')
         AND (d.linked_completed IS NOT NULL OR (d.linked_grant IS NULL AND v.turn_id IS NOT NULL)) AND d.accepted=1 AND d.stopped IS NULL AND d.hold IS NULL
    )) THEN 'Waiting for approved dependencies'
    WHEN json_extract(q.source_json,'$.backlog.exclusiveWriter') IS NOT NULL AND EXISTS (

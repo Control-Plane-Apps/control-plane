@@ -30,7 +30,7 @@ export type Handoff = {
   state: "queued" | "delivered" | "accepted" | "working" | "blocked" | "verified";
   since: string;
   reason: string | null;
-  running?: boolean;
+  running?: boolean | number;
   held: number;
   completed: number;
   machine: string | null;
@@ -51,7 +51,7 @@ export const readHandoffs = (
     COALESCE(q.next_worker_id,q.manager_id) AS target,q.request_id AS request,
     q.assignment_id AS assignment,q.phase_id AS phase,q.scope_version AS version,
     q.receipt_revision AS revision,q.receipt_state AS state,q.receipt_evidence AS evidence,
-    r.recorded_at AS since,
+    r.recorded_at AS since, (v.state='running') IS TRUE AS running,
     CASE WHEN q.receipt_state='queued' THEN q.blocker END AS queueBlocker,
     json_extract(q.linked_route,'$.machineId') AS machine,
     json_extract(q.linked_route,'$.peerProjectId') AS peerProject,
