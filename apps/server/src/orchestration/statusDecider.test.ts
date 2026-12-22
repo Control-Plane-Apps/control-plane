@@ -10,6 +10,7 @@ import {
 } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
+import * as Legacy from "../reach/status139.fixture.ts";
 import { applyStatusUpsert, decideStatusAction } from "./statusDecider.ts";
 
 const NOW = "2026-11-10T12:00:00.000Z";
@@ -303,6 +304,8 @@ describe("a line moved out of Next deploy", () => {
           const { removedDeploy: _none, ...bare } = line();
           const moved = yield* out[leaving]({ ...bare, ...restored });
           expect(moved).toMatchObject({ nextDeploy: false, removedDeploy });
+          // A phone or linked machine on an older version still reads the line.
+          expect(Legacy.decodeStatus(moved)).toMatchObject({ id: "release", nextDeploy: false });
           for (const key of ["deployVersion", "deployVersionExplicit"])
             expect(moved).not.toHaveProperty(key);
           const edited = yield* save(moved, { summary: "Nearly done" });
