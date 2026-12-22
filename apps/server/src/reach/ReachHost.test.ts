@@ -744,74 +744,92 @@ describe("ReachHost", () => {
     ),
   );
 
-  it.effect("keeps a local Stop on a partial answer through coordinator restart", () =>
-    Effect.gen(function* () {
-      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
-        prefix: "status-stop-",
-      });
-      const db = NodePath.join(dir, "test.sqlite");
-      const pending = Effect.gen(function* () {
-        return yield* makeAgentPushQueries(
-          yield* SqlClient.SqlClient,
-        ).listProjectsWithHeldDeliveries();
-      });
-      yield* Effect.gen(function* () {
-        yield* seed(false);
-        yield* dispatch({
-          type: "project.status.set",
-          commandId: cid(),
-          projectId: ACME,
-          actorThreadId: ACME_COORD,
-          createdAt: AT,
-          change: {
-            kind: "upsert",
-            id: "ship",
-            title: "Ship",
-            summary: "Waiting",
-            questions: ["First?", "Second?"].map((question) => ({
-              question,
-              recommendation: "Yes",
-              answer: "Yes",
-            })),
-          },
+  for (const source of ["local", "linked"]) {
+    it.effect(`keeps a ${source} Stop on a partial answer through coordinator restart`, () =>
+      Effect.gen(function* () {
+        const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "status-stop-",
         });
-        const project = Option.getOrThrow(
-          yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
-        );
-        const openedAt = project.assistant!.statuses![0]!.decision!.openedAt;
-        expect(
-          (yield* call(
-            "status.submit",
-            {
-              environmentId: SELF,
-              projectId: ACME,
-              coordinatorThreadId: ACME_COORD,
-              statusId: "ship",
-              answers: [{ openedAt, response: "Yes" }],
+        const db = NodePath.join(dir, "test.sqlite");
+        const pending = Effect.gen(function* () {
+          return yield* makeAgentPushQueries(
+            yield* SqlClient.SqlClient,
+          ).listProjectsWithHeldDeliveries();
+        });
+        yield* Effect.gen(function* () {
+          yield* seed(false);
+          yield* dispatch({
+            type: "project.status.set",
+            commandId: cid(),
+            projectId: ACME,
+            actorThreadId: ACME_COORD,
+            createdAt: AT,
+            change: {
+              kind: "upsert",
+              id: "ship",
+              title: "Ship",
+              summary: "Waiting",
+              questions: ["First?", "Second?"].map((question) => ({
+                question,
+                recommendation: "Yes",
+                answer: "Yes",
+              })),
             },
-            AssistantNeedsYouReplyResult,
-          )).ok,
-        ).toBe(true);
-        expect(yield* pending).toEqual([ACME]);
-        yield* dispatch({
-          type: "thread.turn.start",
-          commandId: cid(),
-          threadId: ACME_COORD,
-          createdAt: AT,
-          message: {
-            messageId: MessageId.make("stop"),
-            role: "user",
-            text: "Stop",
-            attachments: [],
-          },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-        });
-        expect(yield* pending).toEqual([]);
-      }).pipe(Effect.provide(testLayer(db)));
-      expect(yield* pending.pipe(Effect.provide(testLayer(db)))).toEqual([]);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  );
+          });
+          const project = Option.getOrThrow(
+            yield* (yield* ProjectionProjectRepository).getById({ projectId: ACME }),
+          );
+          const openedAt = project.assistant!.statuses![0]!.decision!.openedAt;
+          expect(
+            (yield* call(
+              "status.submit",
+              {
+                environmentId: SELF,
+                projectId: ACME,
+                coordinatorThreadId: ACME_COORD,
+                statusId: "ship",
+                answers: [{ openedAt, response: "Yes" }],
+              },
+              AssistantNeedsYouReplyResult,
+            )).ok,
+          ).toBe(true);
+          expect(yield* pending).toEqual([ACME]);
+          if (source === "linked") {
+            expect(
+              yield* call(
+                "status.hold",
+                {
+                  environmentId: SELF,
+                  projectId: ACME,
+                  coordinatorThreadId: ACME_COORD,
+                  statusId: "ship",
+                  openedAt,
+                },
+                StatusHoldResult,
+              ),
+            ).toMatchObject({ ok: true, value: { recorded: true } });
+          } else {
+            yield* dispatch({
+              type: "thread.turn.start",
+              commandId: cid(),
+              threadId: ACME_COORD,
+              createdAt: AT,
+              message: {
+                messageId: MessageId.make("stop"),
+                role: "user",
+                text: "Stop",
+                attachments: [],
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            });
+          }
+          expect(yield* pending).toEqual([]);
+        }).pipe(Effect.provide(testLayer(db)));
+        expect(yield* pending.pipe(Effect.provide(testLayer(db)))).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+  }
 
   it.effect(
     "submits a subset once over a verified link and refuses stale or conflicting answers",
