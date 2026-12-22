@@ -63,7 +63,7 @@ type StatusDismissCommand = Extract<
 >;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
-function invariant(commandType: string, detail: string) {
+export function invariant(commandType: string, detail: string) {
   return new OrchestrationCommandInvariantError({ commandType, detail });
 }
 
@@ -80,7 +80,7 @@ function optionalText(value: string | undefined, stored: string | undefined): st
   return trimmed.length === 0 ? undefined : trimmed;
 }
 
-function validStatusUpdate(text: string): boolean {
+export function validStatusUpdate(text: string): boolean {
   return (
     text.trim().length > 0 &&
     text.length <= PROJECT_STATUS_DETAIL_MAX &&
@@ -226,6 +226,10 @@ export function rowVersion(status: ProjectStatus | undefined) {
     ...(status?.questions ?? []).map((q) => q.openedAt),
   );
 }
+
+/** The coordinator's release from before the app moved this line, for a move back. */
+const restoredDeploy = (status: ProjectStatus | undefined) =>
+  status?.removedDeploy?.explicit ? status.removedDeploy.version : undefined;
 
 function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
   return (
@@ -493,12 +497,14 @@ export function applyStatusUpsert(input: {
   // Only the coordinator names a release. Older servers filled in this app's own
   // next version on every board, so a target they stored is dropped.
   const deployVersion = nextDeploy
-    ? (change.deployVersion ?? (stored?.deployVersionExplicit ? stored.deployVersion : undefined))
+    ? (change.deployVersion ??
+      (stored?.deployVersionExplicit ? stored.deployVersion : restoredDeploy(stored)))
     : undefined;
   const next: ProjectStatus = {
     ...(deployVersion ? { deployVersion } : {}),
     ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
+    ...(!nextDeploy && stored?.removedDeploy ? { removedDeploy: stored.removedDeploy } : {}),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
     kind,
@@ -1173,11 +1179,17 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
       );
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
-    const { deployVersion, deployVersionExplicit, ...rest } = status;
+    const { deployVersion, deployVersionExplicit, removedDeploy, ...rest } = status;
+    const release =
+      status.nextDeploy && deployVersionExplicit ? deployVersion : restoredDeploy(status);
     const target =
-      command.action === "next-deploy" && status.nextDeploy && deployVersionExplicit
-        ? { ...(deployVersion ? { deployVersion } : {}), deployVersionExplicit }
-        : {};
+      command.action === "everything-else"
+        ? removedDeploy
+          ? { removedDeploy }
+          : {}
+        : release
+          ? { deployVersion: release, deployVersionExplicit: true }
+          : {};
     return yield* statusEvent(command, status.id, {
       ...rest,
       ...target,
