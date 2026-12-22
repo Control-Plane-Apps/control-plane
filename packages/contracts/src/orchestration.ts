@@ -1202,6 +1202,12 @@ export const OrchestrationThreadShell = Schema.Struct({
       }),
     ),
   ),
+  /**
+   * The last thing a running agent finished saying, in plain words. Only in the
+   * snapshot a linked machine polls, never in client updates. Absent from
+   * servers before 0.0.143.
+   */
+  agentNote: Schema.optional(Schema.Struct({ text: Schema.String, at: IsoDateTime })),
 });
 export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 

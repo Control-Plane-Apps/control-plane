@@ -104,7 +104,7 @@ const clip = (text: string, max: number) =>
 
 // Only show single, human-readable plan steps. Logs, commands, identifiers
 // and a manager's last prose response are not progress evidence.
-function publicPhrase(value: string) {
+export function publicPhrase(value: string) {
   const line = value.trim().replace(/[.!?]+$/, "");
   if (
     !line ||
