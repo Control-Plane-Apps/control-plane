@@ -342,9 +342,9 @@ const PeerReadTool = Tool.make("cp_agent_peer_read", {
 
 const AgentReceiptTool = Tool.make("cp_agent_receipt", {
   description:
-    "Record an assignment or approved phase receipt without messaging peers or granting permission. Read cp_agent_peers first and use the exact requestId, scopeVersion and current revision. The assigned target explicitly accepts before working or reports a blocker. Only the assigning thread verifies completed work with evidence. Reconcile uncertain responses before continuing.",
+    "Record an assignment or approved phase receipt without messaging peers or granting permission. Read cp_agent_peers first and use the exact requestId, scopeVersion and current revision. The assigned target explicitly accepts before working or reports a blocker. Only the assigning thread verifies completed results with evidence, including after settlement, or records not-needed with a cancellation, replacement or stand-down reason. Reconcile uncertain responses before continuing.",
   parameters: ManagerPhaseReceipt,
-  success: Schema.Struct({ recorded: Schema.Boolean }),
+  success: Schema.Struct({ recorded: Schema.Boolean, reason: Schema.optionalKey(Schema.String) }),
   failure: AgentMessageToolError,
   dependencies,
 })

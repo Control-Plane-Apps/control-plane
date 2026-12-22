@@ -1,4 +1,8 @@
-import { assignmentEvidence, reportAssignment } from "../orchestration/assignmentReceipts.ts";
+import {
+  assignmentEvidence,
+  assignmentDecision,
+  receiptResult,
+} from "../orchestration/assignmentReceipts.ts";
 import { managerPhases } from "../orchestration/managerPhases.ts";
 import {
   ManagerPhaseReceipt,
@@ -152,8 +156,8 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
                     (caller.manager && r.creatorThreadId === caller.threadId)),
               ),
           ];
-          return {
-            recorded: yield* reportAssignment(
+          return receiptResult(
+            yield* assignmentDecision(
               sql,
               engine,
               project.id,
@@ -161,21 +165,22 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
               records,
               input.receipt,
             ),
-          };
+          );
         }
-        return {
-          recorded: yield* managerPhases(sql).receipt(
+        return receiptResult(
+          yield* managerPhases(sql).receiptDecision(
             project.id,
             ThreadId.make(caller.threadId),
             input.receipt,
             caller,
           ),
-        };
+        );
       }
       const local = snapshot.threads.filter(
         (t) => t.projectId === project.id && t.archivedAt === null && t.settledAt === null,
       );
-      const linked = (yield* remote.list(project.id)).filter(
+      const placements = yield* remote.list(project.id);
+      const linked = placements.filter(
         ({ record }) =>
           record.homeProjectId === project.id &&
           record.threadId !== caller.threadId &&
@@ -207,7 +212,11 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
           ...(yield* managerPhases(sql).evidence(project.id, viewer)),
           ...(yield* assignmentEvidence(sql, project.id, viewer, [
             caller,
-            ...linked.map(({ record }) => record),
+            ...placements
+              .map(({ record }) => record)
+              .filter(
+                (r) => r.threadId !== caller.threadId && r.creatorThreadId === caller.threadId,
+              ),
           ])),
         ];
         return {

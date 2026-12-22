@@ -400,6 +400,7 @@ export const AgentSettleInput = Schema.Struct({
 export type AgentSettleInput = typeof AgentSettleInput.Type;
 
 export const AgentSettleResult = Schema.Struct({
+  receiptReminder: Schema.optionalKey(Schema.String),
   threadId: ThreadId,
   settled: Schema.Literal(true),
   archived: Schema.Boolean,

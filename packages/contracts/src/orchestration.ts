@@ -1753,7 +1753,7 @@ export const ManagerPhaseReceipt = Schema.Struct({
   requestId: TrimmedNonEmptyString,
   scopeVersion: PositiveInt,
   revision: NonNegativeInt,
-  state: Schema.Literals(["accepted", "working", "blocked", "verified"]),
+  state: Schema.Literals(["accepted", "working", "blocked", "verified", "not-needed"]),
   evidence: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
 });
 export type ManagerPhaseReceipt = typeof ManagerPhaseReceipt.Type;

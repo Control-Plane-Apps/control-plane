@@ -1,3 +1,4 @@
+import { currentHandoffs } from "../../../orchestration/handoffRecovery.ts";
 import { hasProgressOrigin } from "../../progressAuthority.ts";
 import {
   type AssignmentContext,
@@ -1395,6 +1396,27 @@ export const makeAgentHandlers = Effect.gen(function* () {
       Effect.gen(function* () {
         const manager = yield* requireManager();
         const target = yield* requireTarget(manager, input.agent);
+        const targetId = target.kind === "remote" ? target.record.threadId : target.thread.id;
+        const closure = Option.isSome(sql)
+          ? yield* currentHandoffs(
+              sql.value,
+              (yield* remote.list(manager.project.id)).map(({ record }) => record),
+              manager.project.id,
+            ).pipe(
+              Effect.map((rows) => {
+                const row = rows.find((item) => item.target === targetId);
+                return row
+                  ? {
+                      receiptReminder: `Settlement does not verify work. The assigning owner should review ${row.request} (scope ${row.version}, revision ${row.revision}) with cp_agent_receipt. Verify with evidence or record not-needed with the cancellation, replacement or stand-down reason.`,
+                    }
+                  : {};
+              }),
+              Effect.orElseSucceed(() => ({
+                receiptReminder:
+                  "Check outstanding requests in cp_agent_peers. Settlement does not verify work.",
+              })),
+            )
+          : {};
         if (input.dismiss === true) {
           if (manager.role !== "coordinator")
             return yield* new AgentToolFailedError({
@@ -1410,6 +1432,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
           return {
             threadId: ThreadId.make(target.record.threadId),
             settled: true as const,
+            ...closure,
             archived: false,
             dismissed: true as const,
           };
@@ -1421,6 +1444,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
             return {
               threadId: ThreadId.make(record.threadId),
               settled: true as const,
+              ...closure,
               archived: record.archiveConfirmed === true,
             };
           // A stale hold, phase or unconfirmed Stop is rechecked against the original machine.
@@ -1432,6 +1456,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
           return {
             threadId: ThreadId.make(record.threadId),
             settled: true as const,
+            ...closure,
             archived: settled.archived,
           };
         }
@@ -1501,6 +1526,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
         return {
           threadId: agent.id,
           settled: true as const,
+          ...closure,
           archived: input.archive === true,
         };
       }),

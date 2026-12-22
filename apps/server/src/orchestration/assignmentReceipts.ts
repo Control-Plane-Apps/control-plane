@@ -40,6 +40,7 @@ interface Assignment {
   targetId: ThreadId;
   action: string;
   model: string | null;
+  running?: number;
   delivered: number;
   hold: string | null;
   stopped: string | null;
@@ -89,6 +90,8 @@ export const assignmentEvidence = (
       m.message_id AS requestId,first.message_id AS assignmentId,w.created_by_thread_id AS managerId,
       w.thread_id AS targetId,m.text AS action,json_extract(first.source_json,'$.requiredModel') AS model,
       EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id
+        AND v.turn_id IS NOT NULL AND v.state='running') AS running,
+      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id
         AND v.turn_id IS NOT NULL AND v.state IN ('running','completed')) AS delivered,
       CASE WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 OR s.pending_approval_count>0 OR s.pending_user_input_count>0 THEN 'Waiting for input' END AS hold,
       CASE WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.stream_id IN (w.thread_id,w.created_by_thread_id) AND e.aggregate_kind='thread'
@@ -103,7 +106,7 @@ export const assignmentEvidence = (
       AND json_extract(m.source_json,'$.replyTo')=w.created_by_thread_id
       AND (m.message_id=first.message_id OR json_extract(m.source_json,'$.assignmentFollowUp')=1)
     WHERE w.project_id=${project} AND (${recovery ? 1 : 0}=1 AND (json_extract(first.source_json,'$.assignmentVersion')=1 OR m.message_id<>first.message_id)
-      OR ${recovery ? 1 : 0}=0 AND w.deleted_at IS NULL AND w.archived_at IS NULL AND w.settled_at IS NULL AND w.settled_override IS NOT 'settled'
+      OR ${recovery ? 1 : 0}=0 AND w.deleted_at IS NULL AND w.archived_at IS NULL AND (${viewer}=w.created_by_thread_id OR (w.settled_at IS NULL AND w.settled_override IS NOT 'settled'))
       AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.settled_at IS NULL AND s.settled_override IS NOT 'settled')
       AND NOT EXISTS(SELECT 1 FROM manager_phases q WHERE q.project_id=w.project_id AND q.request_id=m.message_id)
       AND ((s.thread_id IS NULL AND w.created_by_thread_id IN (SELECT value FROM json_each(${encodeId(placed)}))) OR s.pinned_at IS NOT NULL OR w.created_by_thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
@@ -121,7 +124,11 @@ export const assignmentEvidence = (
         !first ||
         !first.startsWith(AGENT_FIRST_MESSAGE_PREFIX) ||
         first.slice(AGENT_FIRST_MESSAGE_PREFIX.length).includes(":" + MANAGER_PHASE_PREFIX) ||
-        (recovery ? !r.assignment : r.state !== "open" && r.state !== "pending") ||
+        (recovery
+          ? !r.assignment
+          : r.state !== "open" &&
+            r.state !== "pending" &&
+            !(viewer === r.creatorThreadId && r.state === "settled" && !r.archiveConfirmed)) ||
         (!recovery && viewer !== r.threadId && viewer !== r.creatorThreadId)
       )
         continue;
@@ -273,7 +280,7 @@ export const assignmentEvidence = (
     });
   });
 
-export const reportAssignment = (
+export const assignmentDecision = (
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,
   project: ProjectId,
@@ -282,27 +289,37 @@ export const reportAssignment = (
   input: ManagerPhaseReceipt,
 ) =>
   Effect.gen(function* () {
-    if ((yield* projectMoveFenceOwner(sql, project)) !== null) return false;
+    if ((yield* projectMoveFenceOwner(sql, project)) !== null) return "Project move in progress.";
     const rows = (yield* assignmentEvidence(sql, project, viewer, records)).filter(
       (q) => q.requestId === input.requestId,
     );
     const q = rows[0];
+    const closing = input.state === "verified" || input.state === "not-needed";
+    if (!q || rows.length !== 1)
+      return "Request missing, superseded or ambiguous. Check the current request ID.";
+    if (input.scopeVersion !== q.scopeVersion)
+      return "Scope changed. Read the current scope before reporting.";
+    if (viewer !== (closing ? q.managerId : q.targetId))
+      return closing
+        ? "Only the assigning owner may close this request."
+        : "Only the assigned target may report progress.";
+    if (q.hold) return q.hold;
+    if (q.stopped && input.state !== "not-needed") return q.stopped;
     if (
-      !q ||
-      rows.length !== 1 ||
-      input.scopeVersion !== q.scopeVersion ||
-      q.stopped ||
-      q.reason ||
-      q.hold ||
-      !q.delivered ||
-      viewer !== (input.state === "verified" ? q.managerId : q.targetId)
+      q.reason &&
+      !(closing && q.reason === "Owner settled before verification") &&
+      !(
+        input.state === "not-needed" &&
+        ["Provider failed to start", "Owner turn failed"].includes(q.reason)
+      )
     )
-      return false;
+      return q.reason;
+    if (!q.delivered && input.state !== "not-needed") return "Delivery has not been confirmed.";
     const placement = records.find((r) => r.threadId === q.targetId);
     const manager = records.find((r) => r.threadId === q.managerId);
     if (placement?.creatorPlacement) {
-      if (!manager || !(yield* currentManagerCreator(sql, records, placement, manager)))
-        return false;
+      if (!manager || !(yield* currentManagerCreator(sql, records, placement, manager, closing)))
+        return "Manager or worker placement changed or unavailable.";
     } else if (placement) {
       const [owner] =
         yield* sql`SELECT 1 FROM projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
@@ -312,7 +329,7 @@ export const reportAssignment = (
         AND (t.thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId') OR t.pinned_at IS NOT NULL)
         AND NOT EXISTS(SELECT 1 FROM projection_threads w WHERE w.thread_id=${q.targetId})`;
       if (!owner || manager || placement.unreachableSince || placement.lastPhase === "stale")
-        return false;
+        return "Assigning owner unavailable, held or placement stale.";
     }
     const id =
       "cp-assignment-receipt:" +
@@ -323,14 +340,25 @@ export const reportAssignment = (
       AND json_extract(payload_json,'$.evidence')=${input.evidence} AND json_extract(payload_json,'$.reporter')=${viewer}`.pipe(
         Effect.map((rows) => rows.length === 1),
       );
-    if (input.revision < q.revision) return yield* matches();
+    if (input.revision < q.revision)
+      return (yield* matches()) || "Revision already used with different evidence or state.";
     if (
       input.revision !== q.revision ||
       q.receiptState === "verified" ||
+      q.receiptState === "not-needed" ||
       (input.state === "accepted" && q.consent) ||
       (input.state === "working" && !q.consent)
     )
-      return false;
+      return "Revision or transition invalid. Check the current state and acceptance.";
+    if (
+      input.state === "not-needed" &&
+      (placement?.inFlight ||
+        placement?.queuedSends.length ||
+        (!placement &&
+          (yield* sql`SELECT 1 FROM projection_turns WHERE thread_id=${q.targetId}
+       AND pending_message_id=${q.requestId} AND state IN ('running','pending')`).length))
+    )
+      return "Work is still pending. Reconcile or stop it before closing.";
     const [result] =
       yield* sql`SELECT 1 FROM projection_thread_messages WHERE thread_id=${q.managerId}
       AND message_id=${agentPushId(q.targetId, q.requestId)} AND json_extract(source_json,'$.threadId')=${q.targetId}
@@ -352,7 +380,7 @@ export const reportAssignment = (
       manager &&
       prior &&
       q.completed &&
-      boundManagerPlacement(placement, manager) &&
+      boundManagerPlacement(placement, manager, closing) &&
       managerReport(manager, delivery) === q.targetId &&
       !manager.queuedSends.some((item) => item.messageId === delivery) &&
       prior.threadId === placement.threadId &&
@@ -369,17 +397,18 @@ export const reportAssignment = (
       !prior &&
       !manager.queuedSends.some((item) => item.messageId === delivery);
     if (
-      input.state === "verified"
-        ? !(placement?.creatorPlacement ? linked : placedLocal || result) ||
-          q.receiptState !== "working"
-        : !!result || !!q.completed
+      input.state === "verified" &&
+      !(placement?.creatorPlacement ? linked : placedLocal || result)
     )
-      return false;
+      return "No completed result matches this request, recipient and placement.";
+    if (!closing && (result || q.completed))
+      return "Result already returned. The assigning owner must review it.";
     if (
+      input.state !== "not-needed" &&
       (yield* sql`SELECT 1 FROM orchestration_command_receipts WHERE status='accepted' AND command_id=${agentStopId(q.managerId, q.targetId, q.requestId)}`)
         .length
     )
-      return false;
+      return "Request stopped.";
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* engine.dispatch({
       type: "thread.activity.append",
@@ -402,5 +431,21 @@ export const reportAssignment = (
         createdAt,
       },
     });
-    return yield* matches();
+    return (
+      (yield* matches()) || "Receipt conflicted with another write. Read the current revision."
+    );
   });
+
+export const reportAssignment = (...args: Parameters<typeof assignmentDecision>) =>
+  assignmentDecision(...args).pipe(Effect.map((decision) => decision === true));
+
+export const receiptResult = (decision: boolean | string) =>
+  decision === true
+    ? { recorded: true }
+    : {
+        recorded: false,
+        reason:
+          typeof decision === "string"
+            ? decision
+            : "Phase was not recorded. Check the owner, scope, revision, holds and result evidence.",
+      };

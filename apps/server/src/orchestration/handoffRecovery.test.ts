@@ -8,6 +8,7 @@ import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { agentCreateIds } from "./agentProtocol.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import {
+  alreadyNotified,
   currentHandoffs,
   handoffStatus,
   readHandoffs,
@@ -52,30 +53,28 @@ const status: ProjectStatus = {
 };
 
 it("keeps delivery separate from consent, activity and verification on the board", () => {
-  for (const [state, kind, detail] of [
-    ["queued", "queued", "Queued"],
-    ["delivered", "queued", "Delivered, awaiting explicit acceptance"],
-    ["accepted", "queued", "Explicitly accepted"],
-    ["working", "in-progress", "Working"],
-    ["blocked", "waiting", "Blocked"],
-    ["verified", "queued", "Verified"],
+  const readable = { ...status, detail: "Testing the updated build." };
+  for (const state of [
+    "queued",
+    "delivered",
+    "accepted",
+    "working",
+    "blocked",
+    "verified",
   ] as const) {
-    const result = handoffStatus(status, [
-      { ...row, state, reason: state === "blocked" ? "Rejected" : null },
+    const result = handoffStatus(readable, [
+      { ...row, state, evidence: "internal", reason: state === "blocked" ? "Rejected" : null },
     ]);
-    expect(result.kind).toBe(kind);
-    expect(result.detail).toContain(detail);
-    expect(result.detail).toContain("scope v2");
+    expect(result.detail).toBe(readable.detail);
   }
-  expect(handoffStatus(status, [{ ...row, state: "working", completed: 1 }]).detail).toContain(
-    "awaiting verification",
-  );
+  const child = { ...row, target: ThreadId.make("child"), assignment: "other", running: true };
+  expect(
+    handoffStatus({ ...readable, kind: "queued" }, [{ ...row, completed: 1 }, child]).kind,
+  ).toBe("in-progress");
   const decision = { ...status, kind: "decide" as const, state: "needs-you" as const };
   expect(handoffStatus(decision, [row])).toBe(decision);
   const unrelated = { ...status, id: "other" };
-  expect(handoffStatus(unrelated, [{ ...row, state: "verified", held: 1 }]).detail).toContain(
-    "Verified",
-  );
+  expect(handoffStatus(unrelated, [{ ...row, state: "verified", held: 1 }])).toBe(unrelated);
   expect(handoffStatus(unrelated, [row, { ...row, assignment: "second" }])).toBe(unrelated);
 });
 
@@ -85,6 +84,7 @@ it("reuses the stall receipt after restart and invalidates it on progress or cha
   const original = recoveryWake(row, at, 1);
   expect(original).toBeDefined();
   expect(recoveryWake({ ...row }, at + 50000, 1)).toEqual(original);
+  expect(recoveryWake({ ...row, reason: "New reason" }, at, 1)?.id).toBe(original?.id);
   expect(recoveryWake({ ...row, version: 3 }, at, 1)?.id).not.toBe(original?.id);
   expect(recoveryWake({ ...row, revision: 3 }, at, 1)?.id).not.toBe(original?.id);
   expect(recoveryWake({ ...row, since: "2026-12-21T10:01:00.000Z" }, at, 1)).toBeUndefined();
@@ -121,6 +121,16 @@ it.effect(
       expect(failed?.reason).toBe("Provider failed to start");
       if (!failed) return expect.fail("missing home request");
       const failedWake = recoveryWake(failed, now, 0);
+      const legacy = failedWake!.id.slice(0, -3) + encodeURIComponent(',"delivered","Old reason"]');
+      yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+        VALUES (${legacy},'thread','coordinator',${since},1,'accepted')`;
+      expect(yield* alreadyNotified(sql, failedWake!.id)).toBe(true);
+      expect(
+        yield* alreadyNotified(
+          sql,
+          recoveryWake({ ...failed, revision: failed.revision + 1 }, now, 0)!.id,
+        ),
+      ).toBe(false);
       expect(failedWake?.text).toContain("Provider failed to start");
       expect(recoveryWake(failed, now + 60000, 0)).toEqual(failedWake);
       const phase = { ...failed, request: "phase" };
@@ -140,16 +150,14 @@ it.effect(
       });
       expect(yield* wake).toBeUndefined();
       yield* sql`UPDATE manager_phases SET blocker='Waiting for approved dependencies'`;
-      expect(handoffStatus(status, yield* readHandoffs(sql)).detail).toContain(
-        "Waiting for approved dependencies",
-      );
+      expect(handoffStatus(status, yield* readHandoffs(sql)).detail).toBeUndefined();
       expect(yield* wake).toBeUndefined();
       yield* sql`UPDATE manager_phases SET blocker='Missing linked receipt. Reconcile before retry'`;
       expect((yield* wake)?.text).toContain("Delivery requires reconciliation");
       yield* sql`UPDATE manager_phases SET blocker=NULL`;
       yield* sql`UPDATE projection_threads SET settled_at=${since} WHERE thread_id='manager'`;
       const settled = yield* wake;
-      expect(settled?.text).toContain("settled before verification");
+      expect(settled).toBeUndefined();
       expect(yield* wake).toEqual(settled);
       yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES ('project','move')`;
       expect(yield* wake).toBeUndefined();
