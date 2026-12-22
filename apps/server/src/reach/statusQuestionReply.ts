@@ -16,6 +16,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { statusQuestions } from "../orchestration/quietStatus.ts";
 import { pendingStatusAnswers } from "../orchestration/pendingStatusAnswers.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -136,15 +137,15 @@ export const makeStatusAnswerHold = Effect.gen(function* () {
       if (input.environmentId !== (yield* environment.getEnvironmentId)) return { recorded: false };
       const project = Option.getOrUndefined(yield* snapshots.getProjectShellById(input.projectId));
       const board = project?.assistant;
-      const decision = board?.statuses?.find((row) => row.id === input.statusId)?.decision;
+      const status = board?.statuses?.find((row) => row.id === input.statusId);
+      const decision = status && statusQuestions(status).find((q) => q.openedAt === input.openedAt);
       if (
         !board ||
         board.archivedAt ||
         board.retiredAt ||
         board.scope ||
         board.coordinatorThreadId !== input.coordinatorThreadId ||
-        !decision?.answerMessageId ||
-        decision.openedAt !== input.openedAt
+        !decision?.answerMessageId
       )
         return { recorded: false };
       const requestId = decision.answerMessageId;
