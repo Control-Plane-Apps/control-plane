@@ -8,6 +8,7 @@ import {
   managerRows,
   projectMenuAgents,
   managerRunState,
+  spokenAgent,
   settledProjectMenuAgents,
   visibleWorkers,
   type AgentRunState,
@@ -79,6 +80,25 @@ describe("managerRunState", () => {
     }
   });
 
+  it("shows and announces a worker's request or failure while a sibling runs", () => {
+    for (const [state, label] of [
+      ["needs-you", "Needs you"],
+      ["failed", "Failed"],
+    ] as const) {
+      for (const own of [null, "working", "offline"] as const) {
+        const rollup = managerRunState(own, [{ state: "working" }, { state }], stateOf);
+        expect(rollup).toBe(state);
+        expect(spokenAgent("Release", rollup)).toBe(`Release, ${label}`);
+      }
+    }
+  });
+
+  it("keeps a manager's own lost connection ahead of worker activity, but not a worker's", () => {
+    const rollup = managerRunState("offline", [{ state: "working" }], stateOf);
+    expect(spokenAgent("Release", rollup)).toBe("Release, Offline");
+    expect(managerRunState("working", [{ state: "offline" }], stateOf)).toBe("working");
+  });
+
   it("is working while the manager or any worker works", () => {
     expect(managerRunState(null, [{ state: "finished" }, { state: "working" }], stateOf)).toBe(
       "working",
@@ -87,8 +107,11 @@ describe("managerRunState", () => {
     expect(managerRunState("working", [], stateOf)).toBe("working");
   });
 
-  it("keeps its own state when no worker works", () => {
-    expect(managerRunState(null, [{ state: "finished" }, { state: null }], stateOf)).toBe(null);
+  it("shows an unread result anywhere in the group when nothing works", () => {
+    expect(managerRunState(null, [{ state: "finished" }, { state: null }], stateOf)).toBe(
+      "finished",
+    );
+    expect(managerRunState(null, [{ state: null }], stateOf)).toBe(null);
     expect(managerRunState("finished", [{ state: null }], stateOf)).toBe("finished");
   });
 });
@@ -351,5 +374,107 @@ describe("projectMenuAgents", () => {
       { manager: { id: worker ? manager : id }, workers: worker ? [{ id }] : [] },
     ]);
     expect(rows(completedAt)).toEqual([{ idleCount: 1 }]);
+  });
+});
+
+describe("linked managers that lost their live state", () => {
+  const createdAt = "2026-12-01T09:00:00Z";
+  const completedAt = "2026-12-01T10:00:00Z";
+  const unreachableSince = "2026-12-01T10:01:00Z";
+  const home = EnvironmentId.make("home");
+  const linked = EnvironmentId.make("linked");
+  const projectId = ProjectId.make("project");
+  type Placement = NonNullable<EnvironmentProject["remoteAgents"]>[number];
+
+  const shell = (id: string, overrides: Partial<EnvironmentThreadShell> = {}) =>
+    ({
+      environmentId: linked,
+      id: ThreadId.make(id),
+      projectId: ProjectId.make("destination"),
+      title: id,
+      archivedAt: null,
+      session: null,
+      latestTurn: null,
+      backgroundLiveness: null,
+      updatedAt: completedAt,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      ...overrides,
+    }) as EnvironmentThreadShell;
+  const placement = (id: string, overrides: Partial<Placement> = {}): Placement => ({
+    threadId: ThreadId.make(id),
+    machineId: linked,
+    machineLabel: "Office machine",
+    title: id,
+    createdAt,
+    lastActivityAt: completedAt,
+    endedAt: null,
+    state: "open",
+    phase: "idle",
+    ...overrides,
+  });
+  const menu = (
+    remoteAgents: ReadonlyArray<Placement>,
+    threads: ReadonlyArray<EnvironmentThreadShell>,
+    visited = createdAt,
+  ) => {
+    const project: EnvironmentProject = {
+      environmentId: home,
+      id: projectId,
+      title: "Project",
+      workspaceRoot: "/project",
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt,
+      updatedAt: completedAt,
+      assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+      remoteAgents,
+    };
+    const stateOf = (thread: EnvironmentThreadShell) => menuRunState(thread, visited, project);
+    const agents = projectMenuAgents(project, [project], threads);
+    return managerRows(groupProjectManagers(agents, stateOf), stateOf).map((row) =>
+      "idleCount" in row
+        ? row
+        : {
+            id: String(row.manager.id),
+            state: managerRunState(stateOf(row.manager), row.workers, stateOf),
+          },
+    );
+  };
+  const unread = { state: "completed", completedAt } as EnvironmentThreadShell["latestTurn"];
+
+  it.each([
+    ["running", shell("manager")],
+    ["waiting_for_input", shell("manager", { hasPendingUserInput: true })],
+    ["completed", shell("manager", { latestTurn: unread })],
+  ] as const)("keeps one offline for over 60 seconds after %s out of idle", (phase, worker) => {
+    expect(menu([placement("manager", { phase, unreachableSince })], [worker])).toEqual([
+      { id: "manager", state: "offline" },
+    ]);
+  });
+
+  it("keeps one that needs verification out of idle", () => {
+    expect(
+      menu([placement("manager", { phase: "running", verificationRequired: true })], []),
+    ).toEqual([{ id: "manager", state: "needs-verification" }]);
+  });
+
+  it.each([
+    ["offline", { unreachableSince }],
+    ["needs-verification", { verificationRequired: true }],
+  ] as const)("keeps an idle manager out of idle when a worker is %s", (state, overrides) => {
+    const manager = shell("manager", { environmentId: home, projectId });
+    const worker = placement("worker", { createdByThreadId: manager.id, ...overrides });
+    expect(menu([worker], [manager])).toEqual([{ id: "manager", state }]);
+  });
+
+  it("still groups a reachable manager with nothing to report as idle", () => {
+    expect(
+      menu(
+        [placement("manager", { phase: "completed" })],
+        [shell("manager", { latestTurn: unread })],
+        completedAt,
+      ),
+    ).toEqual([{ idleCount: 1 }]);
   });
 });

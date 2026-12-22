@@ -1,5 +1,4 @@
 import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
-import { SIDEBAR_TITLE_LABEL } from "@cp/client-runtime/state/thread-status";
 import { SymbolView } from "../../components/AppSymbol";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
@@ -14,6 +13,8 @@ import {
   menuRunState,
   managerRows,
   managerRunState,
+  RUN_STATE_LABEL,
+  spokenAgent,
   visibleWorkers,
   type AgentRunState,
 } from "./projectManagers.logic";
@@ -54,17 +55,10 @@ function updateOpen(projectKey: string, update: (state: OpenState) => OpenState)
 }
 
 function RunDot(props: { readonly state: AgentRunState }) {
-  if (props.state === "needs-you" || props.state === "failed")
-    return (
-      <Text className="text-[13px] text-foreground-muted">{SIDEBAR_TITLE_LABEL[props.state]}</Text>
-    );
+  if (props.state === null) return null;
   if (props.state === "working") return <StatusDot size={8} />;
   if (props.state === "finished") return <StatusDot state="done" size={8} />;
-  return null;
-}
-
-function spoken(title: string, state: AgentRunState) {
-  return state ? `${title}, ${SIDEBAR_TITLE_LABEL[state]}` : title;
+  return <Text className="text-[13px] text-foreground-muted">{RUN_STATE_LABEL[props.state]}</Text>;
 }
 
 export function ProjectManagersSection(props: {
@@ -130,7 +124,7 @@ export function ProjectManagersSection(props: {
           <View key={id}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={spoken(manager.title, state)}
+              accessibilityLabel={spokenAgent(manager.title, state)}
               accessibilityHint={
                 expandable ? "Shows its workers. Long press opens the manager." : undefined
               }
@@ -150,9 +144,7 @@ export function ProjectManagersSection(props: {
               <Text
                 className={cn(
                   "min-w-0 flex-1 text-[17px] leading-[22px]",
-                  state === null && !workers.some((worker) => stateOf(worker) !== null)
-                    ? "text-ink-40"
-                    : "text-foreground",
+                  state === null ? "text-ink-40" : "text-foreground",
                 )}
                 numberOfLines={1}
               >
@@ -171,7 +163,7 @@ export function ProjectManagersSection(props: {
                     <Pressable
                       key={String(worker.id)}
                       accessibilityRole="button"
-                      accessibilityLabel={spoken(worker.title, workerState)}
+                      accessibilityLabel={spokenAgent(worker.title, workerState)}
                       className="min-h-[42px] flex-row items-center gap-2.5 rounded-xl px-2"
                       onPress={() => onOpenThread(worker)}
                       style={({ pressed }) => ({ opacity: pressed ? 0.6 : 1 })}

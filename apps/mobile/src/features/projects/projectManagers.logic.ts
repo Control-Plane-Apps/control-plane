@@ -2,6 +2,7 @@
 // (boards Clean-Phone-1 to 4).
 
 import {
+  isRemoteAgentOffline,
   partitionAssistants,
   sectionAssistantAgents,
   type AssistantAgentSectionInput,
@@ -10,6 +11,7 @@ import {
 import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   resolveSidebarTitleState,
+  SIDEBAR_TITLE_LABEL,
   type SidebarTitleState,
 } from "@cp/client-runtime/state/thread-status";
 
@@ -25,15 +27,35 @@ export function projectMenuAgents(
   return project ? (partitionAssistants([project], threads, null).assistants[0]?.agents ?? []) : [];
 }
 
-export type AgentRunState = Exclude<SidebarTitleState, "idle"> | null;
+export type AgentRunState =
+  | Exclude<SidebarTitleState, "idle">
+  | "offline"
+  | "needs-verification"
+  | null;
 
+export const RUN_STATE_LABEL: Readonly<Record<Exclude<AgentRunState, null>, string>> = {
+  ...SIDEBAR_TITLE_LABEL,
+  offline: "Offline",
+  "needs-verification": "Needs verification",
+};
+
+export function spokenAgent(title: string, state: AgentRunState): string {
+  return state ? `${title}, ${RUN_STATE_LABEL[state]}` : title;
+}
+
+/**
+ * An offline or unverified linked row has lost its live state, so an idle title
+ * state only means nothing is known. Offline replaces the state, as on Home.
+ */
 export function menuRunState(
   thread: Parameters<typeof resolveSidebarTitleState>[0],
   lastVisitedAt: string | undefined,
   project: Parameters<typeof resolveSidebarTitleState>[3],
 ): AgentRunState {
+  if (thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now())) return "offline";
   const state = resolveSidebarTitleState(thread, lastVisitedAt, false, project);
-  return state === "idle" ? null : state;
+  if (state !== "idle") return state;
+  return thread.remoteAgent?.verificationRequired ? "needs-verification" : null;
 }
 
 /** Keep the disclosure in place when the list expands below it. */
@@ -77,10 +99,17 @@ export function readCreatedByThreadId(thread: ManagedThread): string | null {
 /** How many workers an open manager shows before "N more". */
 export const MANAGER_WORKER_LIMIT = 4;
 
-const RUN_ORDER = { failed: 0, "needs-you": 0, finished: 1, working: 2 } as const;
+const RUN_ORDER = {
+  failed: 0,
+  "needs-you": 0,
+  offline: 1,
+  "needs-verification": 1,
+  finished: 2,
+  working: 3,
+} as const;
 
 function runRank(state: AgentRunState): number {
-  return state === null ? 3 : RUN_ORDER[state];
+  return state === null ? 4 : RUN_ORDER[state];
 }
 
 /**
@@ -139,15 +168,21 @@ export function groupProjectManagers<T extends ManagedThread>(
 }
 
 /**
- * Manager attention takes priority over worker activity in both the row and its spoken label.
+ * The most urgent state in the group, for the manager's row and its spoken label.
+ * A failure or request anywhere comes first. A manager's own lost connection
+ * outranks its workers' activity, but a worker's does not.
  */
 export function managerRunState<T>(
   own: AgentRunState,
   workers: ReadonlyArray<T>,
   stateOf: (thread: T) => AgentRunState,
 ): AgentRunState {
-  if (own === "needs-you" || own === "failed" || own === "working") return own;
-  return workers.some((worker) => stateOf(worker) === "working") ? "working" : own;
+  const states = new Set([own, ...workers.map(stateOf)]);
+  if (states.has("failed")) return "failed";
+  if (states.has("needs-you")) return "needs-you";
+  if (own === "offline" || own === "needs-verification") return own;
+  const rest = ["working", "offline", "needs-verification", "finished"] as const;
+  return rest.find((state) => states.has(state)) ?? null;
 }
 
 /**
