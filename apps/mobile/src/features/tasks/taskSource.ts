@@ -1,11 +1,12 @@
-import type {
-  Task,
-  TaskDeleteScope,
-  TaskHandoff,
-  TaskHorizon,
-  TaskId,
-  TaskPatch,
-  TaskSyncStatus,
+import {
+  isProposedTask,
+  type Task,
+  type TaskDeleteScope,
+  type TaskHandoff,
+  type TaskHorizon,
+  type TaskId,
+  type TaskPatch,
+  type TaskSyncStatus,
 } from "@cp/contracts";
 import type { HandoffDelivery } from "@cp/client-runtime/state/projects";
 import type { LocalTaskInput } from "@cp/shared/taskSync/localTasks";
@@ -39,6 +40,19 @@ export function selectTaskSource(cloudActive: boolean): MobileTaskSource {
 }
 
 /**
+ * The Mac's proposal record for a task the phone's copy also has. A proposal
+ * syncs only once added, so an older Mac record that still waits is out of date
+ * (the Mac is away or catching up): offering Add again would fail. A newer one
+ * was put back to waiting after it synced, and does wait.
+ */
+function layeredProposal(cloud: Task, mac: Task): Task["proposal"] {
+  if (mac.proposal === undefined || !isProposedTask(mac)) return mac.proposal;
+  return Date.parse(cloud.updatedAt) > Date.parse(mac.updatedAt)
+    ? { ...mac.proposal, acceptedAt: cloud.updatedAt }
+    : mac.proposal;
+}
+
+/**
  * Cloud tasks with the Mac's Control Plane-only fields laid back on, plus the
  * Mac's proposals (and proposals it accepted that have not reached the cloud
  * yet), which exist only on the Mac. Mac copies of synced tasks never replace
@@ -59,7 +73,7 @@ export function layerMacFields(
       ...task,
       ...(known.links !== undefined ? { links: known.links } : {}),
       ...(known.handoff !== undefined ? { handoff: known.handoff } : {}),
-      ...(known.proposal !== undefined ? { proposal: known.proposal } : {}),
+      ...(known.proposal !== undefined ? { proposal: layeredProposal(task, known) } : {}),
       ...(known.importSource !== undefined ? { importSource: known.importSource } : {}),
       ...(known.completionPromptDismissedAt !== undefined
         ? { completionPromptDismissedAt: known.completionPromptDismissedAt }

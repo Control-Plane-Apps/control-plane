@@ -1,19 +1,26 @@
 import {
   CommandId,
+  isProposedTask,
   ORCHESTRATION_WS_METHODS,
+  OrchestrationDispatchCommandError,
   type ClientOrchestrationCommand,
 } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import type { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   type EnvironmentRpcFailure,
   type EnvironmentRpcSuccess,
   type EnvironmentRpcUnavailableError,
+  isRpcClientError,
+  RECONNECT_REQUEST_GRACE_MS,
   request,
   subscribe,
 } from "../rpc/client.ts";
@@ -183,6 +190,23 @@ function taskCommand<
   }) as (input: CommandInput<T>) => CommandEffect;
 }
 
+/** The server's shell right now, waiting out a reconnect; none if it does not answer in time. */
+const readShell = Effect.fn("EnvironmentCommands.readShell")(function* (timeout: Duration.Input) {
+  // Right after a drop this can still reach the closed session, which interrupts it.
+  return yield* subscribe(
+    ORCHESTRATION_WS_METHODS.subscribeShell,
+    {},
+    { restartAfter: "250 millis" },
+  ).pipe(
+    Stream.filter((item) => item.kind === "snapshot"),
+    Stream.map((item) => item.snapshot),
+    Stream.runHead,
+    Effect.timeoutOption(timeout),
+    Effect.map(Option.flatten),
+    Effect.orElseSucceed(() => Option.none()),
+  );
+});
+
 /** The user's own task writes. Coordinators can only propose, through their MCP tool. */
 const dispatchTaskCreate = taskCommand("task.create");
 export const createTask = Effect.fn("EnvironmentCommands.createTask")(function* ({
@@ -198,18 +222,9 @@ export const createTask = Effect.fn("EnvironmentCommands.createTask")(function* 
     Effect.catch((failure) =>
       Effect.gen(function* () {
         // Task Sync may already have applied the task here, without a local create receipt.
-        const current = yield* subscribe(ORCHESTRATION_WS_METHODS.subscribeShell, {}).pipe(
-          Stream.filter((item) => item.kind === "snapshot"),
-          Stream.runHead,
-          Effect.timeoutOption("4 seconds"),
-          Effect.map(Option.flatten),
-          Effect.orElseSucceed(() => Option.none()),
-        );
-        if (
-          Option.isSome(current) &&
-          current.value.snapshot.tasks?.some((task) => task.id === input.taskId)
-        )
-          return { sequence: current.value.snapshot.snapshotSequence };
+        const current = yield* readShell("4 seconds");
+        if (Option.isSome(current) && current.value.tasks?.some((task) => task.id === input.taskId))
+          return { sequence: current.value.snapshotSequence };
         return yield* Effect.fail(failure);
       }),
     ),
@@ -217,7 +232,62 @@ export const createTask = Effect.fn("EnvironmentCommands.createTask")(function* 
 });
 export const updateTask = taskCommand("task.update");
 export const deleteTask = taskCommand("task.delete");
-export const respondToTaskProposal = taskCommand("task.proposal.respond");
+
+const isDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
+const sendProposalAnswer = taskCommand("task.proposal.respond");
+
+/**
+ * Adds or dismisses a proposed task. An answer that already took effect counts
+ * as done: its response can be lost with the connection, and a second tap is
+ * refused by the server because the proposal no longer waits. So a refused or
+ * unconfirmed answer is checked against the server's own task list, which works
+ * whatever the server's version.
+ */
+export const respondToTaskProposal = Effect.fn("EnvironmentCommands.respondToTaskProposal")(
+  function* (input: RespondToTaskProposalInput) {
+    // Every send shares one command id, so the server applies it at most once.
+    const command = { ...input, ...(yield* timestampedCommandMetadata(input)) };
+    const answer = (resend: boolean): CommandEffect =>
+      sendProposalAnswer(command).pipe(
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            const error = Cause.squash(cause);
+            // A session that closes mid-request fails it or interrupts it.
+            const unconfirmed = isRpcClientError(error) || Cause.hasInterruptsOnly(cause);
+            if (!unconfirmed && !isDispatchCommandError(error)) {
+              return yield* Effect.failCause(cause);
+            }
+            const shell = yield* readShell(RECONNECT_REQUEST_GRACE_MS);
+            if (Option.isSome(shell) && shell.value.tasks !== undefined) {
+              const { tasks, snapshotSequence: sequence } = shell.value;
+              const task = tasks.find((entry) => entry.id === input.taskId);
+              if (task === undefined) {
+                if (!input.accept) return { sequence };
+                return yield* new OrchestrationDispatchCommandError({
+                  message:
+                    "This suggestion was dismissed, withdrawn or deleted, so it was not added.",
+                });
+              }
+              if (!isProposedTask(task)) {
+                if (input.accept) return { sequence };
+                return yield* new OrchestrationDispatchCommandError({
+                  message:
+                    "This suggestion was already added to your tasks. Delete the task if you don't want it.",
+                });
+              }
+              if (unconfirmed && resend) return yield* answer(false);
+            }
+            if (!unconfirmed) return yield* Effect.failCause(cause);
+            return yield* new OrchestrationDispatchCommandError({
+              message:
+                "The connection dropped before this was confirmed, so it may have gone through. It is safe to try again.",
+            });
+          }),
+        ),
+      );
+    return yield* answer(true);
+  },
+);
 export const handOffTask = taskCommand("task.handoff");
 export const setTaskIntent = taskCommand("task.intent.set");
 /** Undoes every task change the Assistant made in one turn of its thread. */
