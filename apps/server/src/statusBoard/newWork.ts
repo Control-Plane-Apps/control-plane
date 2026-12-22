@@ -23,16 +23,18 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import {
-  isClosedLine,
+  isClosedWork,
   isOpenLine,
   isSameWork,
   checkBoardActions,
   isShownLine,
   parseBoardActions,
+  taggedLines,
   writeBoardChanges,
   type BoardChange,
   type BoardTrackCommand,
   type NewAgent,
+  type NewAgentWork,
 } from "./statusBoardActions.ts";
 
 /** How long the coordinator has to link its own agent first. */
@@ -48,10 +50,8 @@ const HANDLED_MAX = 2_000;
 const PULL_REQUESTS_MAX = 1_000;
 const FIRST_MESSAGE_MAX = 1_200;
 
-export interface NewWorkAgent extends NewAgent {
+export interface NewWorkAgent extends NewAgentWork {
   readonly startedAt: string;
-  /** Pull request URLs. */
-  readonly pullRequests: readonly string[];
 }
 
 export interface NewWorkBoard {
@@ -70,18 +70,14 @@ const heading = (title: string) =>
 
 export type NewWorkMatch =
   | { readonly kind: "line"; readonly id: string }
-  /** Its line is closed or waits on the user. Nobody should guess another or repeat it. */
+  /** Its line just closed or waits on the user. Nobody should guess another or repeat it. */
   | { readonly kind: "held" }
   | { readonly kind: "unknown" };
 
 /** The line an agent's own words or pull request prove. Pure. */
-export function matchNewWork(agent: NewWorkAgent, board: NewWorkBoard): NewWorkMatch {
+export function matchNewWork(agent: NewWorkAgent, board: NewWorkBoard, now: number): NewWorkMatch {
   const { rows } = board;
-  const tagged = new Set(
-    [...agent.firstMessage.matchAll(/\[status:([a-z0-9-]{1,40})(?:@\d{1,16})?\]/g)].map(
-      (match) => match[1]!,
-    ),
-  );
+  const tagged = taggedLines(agent.firstMessage);
   const byTag = rows.filter((row) => tagged.has(row.id));
   if (byTag.length === 1)
     return isOpenLine(byTag[0]!) ? { kind: "line", id: byTag[0]!.id } : { kind: "held" };
@@ -96,9 +92,13 @@ export function matchNewWork(agent: NewWorkAgent, board: NewWorkBoard): NewWorkM
   if (id) return { kind: "line", id };
   const same = (row: ProjectStatus) =>
     shares(row) || isSameWork(heading(row.title), heading(agent.title));
-  return !shown.some(same) && rows.some((row) => isClosedLine(row) && same(row))
-    ? { kind: "held" }
-    : { kind: "unknown" };
+  const closed = (row: ProjectStatus) =>
+    isClosedWork(row, agent, {
+      titles: [heading(agent.title)],
+      pullRequests: board.pullRequests.get(row.id),
+      now,
+    });
+  return !shown.some(same) && rows.some(closed) ? { kind: "held" } : { kind: "unknown" };
 }
 
 /** Agents already dealt with, kept across restarts. */
@@ -151,7 +151,8 @@ export const handledAgentsFile = Effect.fnUntraced(function* (filePath: string) 
 
 interface Waiting {
   readonly projectId: ProjectId;
-  readonly agent: NewWorkAgent;
+  /** As last read. */
+  agent: NewWorkAgent;
   readonly startedAt: number;
   /** When to look at the board for it next. */
   dueAt: number;
@@ -202,6 +203,11 @@ export const makeNewWork = <E, R>(ports: {
         ],
       ]),
     ),
+  });
+
+  const withOwnReported = (agent: NewWorkAgent): NewWorkAgent => ({
+    ...agent,
+    pullRequests: [...agent.pullRequests, ...(reported.get(agent.agent) ?? [])],
   });
 
   const tooOld = (startedAt: number, now: number) =>
@@ -265,18 +271,14 @@ export const makeNewWork = <E, R>(ports: {
           continue;
         }
         // Read it again: a pull request often appears after the start.
-        const agent = yield* ports.describe(projectId, entry.agent.agent);
-        if (!agent) {
+        const found = yield* ports.describe(projectId, entry.agent.agent);
+        if (!found) {
           waiting.delete(entry.agent.agent);
           continue;
         }
-        const match = matchNewWork(
-          {
-            ...agent,
-            pullRequests: [...agent.pullRequests, ...(reported.get(agent.agent) ?? [])],
-          },
-          board,
-        );
+        const agent = withOwnReported(found);
+        entry.agent = agent;
+        const match = matchNewWork(agent, board, now);
         entry.open = match.kind === "unknown";
         if (match.kind === "line") {
           // One agent per line at a time, so a refused one never holds back another.
@@ -308,25 +310,29 @@ export const makeNewWork = <E, R>(ports: {
     }
   });
 
-  /** For the status prompt: agents the model should place now. */
-  const pending = (projectId: ProjectId): NewAgent[] =>
+  const unplaced = (projectId: ProjectId) =>
     [...waiting.values()]
       .filter((entry) => entry.projectId === projectId && entry.open)
-      .map(({ agent }) => ({
-        agent: agent.agent,
-        title: agent.title,
-        firstMessage: agent.firstMessage,
-      }));
+      .map((entry) => withOwnReported(entry.agent));
+
+  /** For the status prompt: agents the model should place now. */
+  const pending = (projectId: ProjectId): NewAgent[] =>
+    unplaced(projectId).map(({ agent, title, firstMessage }) => ({ agent, title, firstMessage }));
 
   /** The model's raw `actions`, whatever they hold. Only agents `pending` lists can be placed. */
   const apply = Effect.fnUntraced(function* (projectId: ProjectId, actions: unknown) {
-    const newAgents = pending(projectId);
+    const newAgents = unplaced(projectId);
     const parsed = newAgents.length ? parseBoardActions(actions) : [];
     if (!parsed.length) return;
     // Read again: the coordinator may have linked an agent while the model worked.
-    const board = yield* ports.board(projectId);
-    if (!board) return;
-    const checked = checkBoardActions({ actions: parsed, rows: board.rows, newAgents });
+    const known = yield* ports.board(projectId);
+    if (!known) return;
+    const checked = checkBoardActions({
+      ...withReported(known),
+      actions: parsed,
+      newAgents,
+      now: DateTime.toEpochMillis(yield* DateTime.now),
+    });
     yield* write(projectId, checked.changes);
     yield* finish(checked.ignored);
   });

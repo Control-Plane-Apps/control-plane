@@ -29,7 +29,7 @@ import {
   type NewWorkAgent,
   type NewWorkBoard,
 } from "./newWork.ts";
-import type { BoardTrackCommand } from "./statusBoardActions.ts";
+import { CLOSED_TITLE_MS, type BoardTrackCommand } from "./statusBoardActions.ts";
 import { boardRows } from "./boardRows.fixture.ts";
 
 const projectId = ProjectId.make("acme");
@@ -51,6 +51,10 @@ const board = (rows: readonly ProjectStatus[] = boardRows): NewWorkBoard => ({
   pullRequests: new Map([["billing", [pr]]]),
 });
 
+const closedAt = Date.parse(boardRows.find((row) => row.id === "sidebar")!.dismissedAt!);
+const match = (input: NewWorkAgent, known: NewWorkBoard, now = closedAt) =>
+  matchNewWork(input, known, now);
+
 describe("matching without a model", () => {
   it.each<[string, NewWorkAgent, unknown]>([
     ["a tag", agent("a", "Dark mode", { firstMessage: "Go. [status:calendar@123]" }), "calendar"],
@@ -65,26 +69,35 @@ describe("matching without a model", () => {
     ["a similar title", agent("a", "Dark modes"), undefined],
     ["a finished line's title", agent("a", "Login page refresh"), undefined],
   ])("%s", (_name, input, id) => {
-    expect(matchNewWork(input, board())).toEqual(id ? { kind: "line", id } : { kind: "unknown" });
+    expect(match(input, board())).toEqual(id ? { kind: "line", id } : { kind: "unknown" });
   });
   it("does nothing for work that matches a closed line, unless an open one matches too", () => {
     const held = { kind: "held" };
-    expect(matchNewWork(agent("a", "Sidebar icon"), board())).toEqual(held);
-    expect(matchNewWork(agent("a", "Go", { firstMessage: "[status:sidebar]" }), board())).toEqual(
-      held,
-    );
+    expect(match(agent("a", "Sidebar icon"), board())).toEqual(held);
+    expect(match(agent("a", "Go", { firstMessage: "[status:sidebar]" }), board())).toEqual(held);
     const closedPr = { rows: boardRows, pullRequests: new Map([["sidebar", [pr]]]) };
-    expect(matchNewWork(agent("a", "Fix it", { pullRequests: [pr] }), closedPr)).toEqual(held);
+    expect(match(agent("a", "Fix it", { pullRequests: [pr] }), closedPr)).toEqual(held);
     const again = { ...boardRows[3]!, id: "sidebar-2", title: "Sidebar icons" };
-    expect(matchNewWork(agent("a", "Sidebar icons"), board([...boardRows, again]))).toEqual({
+    expect(match(agent("a", "Sidebar icons"), board([...boardRows, again]))).toEqual({
       kind: "line",
       id: "sidebar-2",
     });
   });
+  it("forgets a closed line's title after a week, but not its tag or pull request", () => {
+    const named = agent("a", "Sidebar icons");
+    const edge = closedAt + CLOSED_TITLE_MS;
+    expect(match(named, board(), edge)).toEqual({ kind: "held" });
+    expect(match(named, board(), edge + 1)).toEqual({ kind: "unknown" });
+    const old = closedAt + 100 * CLOSED_TITLE_MS;
+    const tagged = agent("a", "Go", { firstMessage: "[status:sidebar]" });
+    expect(match(tagged, board(), old)).toEqual({ kind: "held" });
+    const closedPr = { rows: boardRows, pullRequests: new Map([["sidebar", [pr]]]) };
+    expect(match(agent("a", "Go", { pullRequests: [pr] }), closedPr, old)).toEqual({
+      kind: "held",
+    });
+  });
   it("holds an agent tagged for a line the app must not change", () => {
-    expect(
-      matchNewWork(agent("a", "Dark mode", { firstMessage: "[status:logo]" }), board()),
-    ).toEqual({
+    expect(match(agent("a", "Dark mode", { firstMessage: "[status:logo]" }), board())).toEqual({
       kind: "held",
     });
   });
@@ -355,6 +368,21 @@ describe("new work", () => {
       expect(state.refused).toBe(3);
       expect(seen).toEqual(new Set(["a"]));
       expect(work.pending(projectId)).toEqual([]);
+    }),
+  );
+
+  it.effect("gives new work its own line although an old one had the name", () =>
+    Effect.gen(function* () {
+      const start = DateTime.formatIso(DateTime.makeUnsafe(closedAt + CLOSED_TITLE_MS + 1));
+      const { work, sent } = setup([agent("a", "Sidebar icons", { startedAt: start })]);
+      yield* TestClock.setTime(Date.parse(start));
+      yield* work.report(projectId, "a");
+      yield* TestClock.adjust(NEW_WORK_WAIT_MS);
+      yield* work.sweep();
+      yield* work.apply(projectId, [{ action: "add", agent: "a", title: "Sidebar icons" }]);
+      expect(sent).toMatchObject([
+        { statusId: "sidebar-icons", track: { kind: "add", title: "Sidebar icons" } },
+      ]);
     }),
   );
 

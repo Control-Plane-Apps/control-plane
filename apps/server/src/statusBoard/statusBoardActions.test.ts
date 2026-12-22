@@ -3,20 +3,28 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { boardRows } from "./boardRows.fixture.ts";
 import {
+  CLOSED_TITLE_MS,
   checkBoardActions,
   isSameWork,
   isSmallCheck,
   parseBoardActions,
-  type NewAgent,
+  type NewAgentWork,
 } from "./statusBoardActions.ts";
 
-const agent = (id: string, title: string): NewAgent => ({
+const agent = (id: string, title: string): NewAgentWork => ({
   agent: id as ThreadId,
   title,
   firstMessage: "",
+  pullRequests: [],
 });
-const check = (actions: unknown, newAgents: readonly NewAgent[], rows = boardRows) =>
-  checkBoardActions({ actions: parseBoardActions(actions), rows, newAgents });
+const closedAt = Date.parse(boardRows.find((row) => row.id === "sidebar")!.dismissedAt!);
+const check = (
+  actions: unknown,
+  newAgents: readonly NewAgentWork[],
+  rows = boardRows,
+  now = closedAt,
+  pullRequests: ReadonlyMap<string, readonly string[]> = new Map(),
+) => checkBoardActions({ actions: parseBoardActions(actions), rows, newAgents, now, pullRequests });
 
 describe("reading the reply", () => {
   it("keeps good actions beside bad ones and tolerates case and wrappers", () => {
@@ -106,6 +114,30 @@ describe("placing new agents", () => {
         [],
       ),
   );
+
+  it("lets new work carry the name of a line that closed over a week ago", () => {
+    const add = [{ action: "add", agent: "a", title: "Sidebar icons" }];
+    const fresh = agent("a", "Sidebar icons");
+    const edge = closedAt + CLOSED_TITLE_MS;
+    expect(check(add, [fresh], boardRows, edge).changes).toEqual([]);
+    const rows = [...boardRows, { ...boardRows[9]!, id: "sidebar-icons" }];
+    expect(check(add, [fresh], rows, edge + 1).changes).toMatchObject([
+      { statusId: "sidebar-icons-2", expectedRevision: null, track: { kind: "add" } },
+    ]);
+  });
+
+  it("knows closed work by its tag or pull request, however old", () => {
+    const old = closedAt + 100 * CLOSED_TITLE_MS;
+    const add = [{ action: "add", agent: "a", title: "Voice search" }];
+    const voice = agent("a", "Voice search");
+    const urls = new Map([["sidebar", ["pr"]]]);
+    const tagged = { ...voice, firstMessage: "Continue. [status:sidebar@12]" };
+    expect(check(add, [voice], boardRows, old, urls).changes).toHaveLength(1);
+    expect(check(add, [tagged], boardRows, old).changes).toEqual([]);
+    expect(check(add, [{ ...voice, pullRequests: ["pr"] }], boardRows, old, urls).changes).toEqual(
+      [],
+    );
+  });
 
   it("sees the same work behind another name", () => {
     const renamed = { ...agent("a", "Manager: sidebar icons"), firstMessage: "Redraw the set." };

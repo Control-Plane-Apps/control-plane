@@ -29,6 +29,11 @@ export interface NewAgent {
   readonly firstMessage: string;
 }
 
+export interface NewAgentWork extends NewAgent {
+  /** Pull request URLs. */
+  readonly pullRequests: readonly string[];
+}
+
 /** The part of `project.status.track` used here. A new line starts outside Next deploy. */
 export type BoardTrack = Extract<ProjectStatusTrack, { readonly kind: "link" | "add" }>;
 
@@ -177,8 +182,40 @@ const waitsOnUser = (row: ProjectStatus) => {
   );
 };
 
-/** Shipped, closed or dismissed. It still counts as a match, but no agent joins or reopens it. */
-export const isClosedLine = (row: ProjectStatus) => row.dismissedAt !== undefined;
+/** The lines a message's status tags name. */
+export const taggedLines = (message: string) =>
+  new Set(
+    [...message.matchAll(/\[status:([a-z0-9-]{1,40})(?:@\d{1,16})?\]/g)].map((match) => match[1]!),
+  );
+
+/** How long a similar title alone still means the work that just left the board. */
+export const CLOSED_TITLE_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Whether a line that shipped, closed or was dismissed is this agent's work. No
+ * agent joins or reopens such a line, and it gets no copy. A tag or a shared
+ * pull request always proves it. A title does only for a while, since new work
+ * may well carry an old name.
+ */
+export function isClosedWork(
+  row: ProjectStatus,
+  agent: NewAgentWork,
+  input: {
+    /** The agent's title, and any other name for the work. */
+    readonly titles: readonly string[];
+    /** Pull request URLs of the line's agents. */
+    readonly pullRequests: readonly string[] | undefined;
+    readonly now: number;
+  },
+): boolean {
+  if (row.dismissedAt === undefined) return false;
+  return (
+    taggedLines(agent.firstMessage).has(row.id) ||
+    input.pullRequests?.some((url) => agent.pullRequests.includes(url)) === true ||
+    (input.now - Date.parse(row.dismissedAt) <= CLOSED_TITLE_MS &&
+      input.titles.some((title) => isSameWork(row.title, title)))
+  );
+}
 
 /** A line the app may link agents to. */
 export const isOpenLine = (row: ProjectStatus) => isShownLine(row) && !waitsOnUser(row);
@@ -259,10 +296,15 @@ export function checkBoardActions(input: {
   readonly actions: readonly BoardAction[];
   /** Every line, with shipped, dismissed and scheduled ones. */
   readonly rows: readonly ProjectStatus[];
-  readonly newAgents: readonly NewAgent[];
+  readonly newAgents: readonly NewAgentWork[];
+  /** Pull request URLs of each line's agents, by line id. */
+  readonly pullRequests: ReadonlyMap<string, readonly string[]>;
+  readonly now: number;
 }): CheckedActions {
   const { rows } = input;
-  const agents = new Map<string, NewAgent>(input.newAgents.map((agent) => [agent.agent, agent]));
+  const agents = new Map<string, NewAgentWork>(
+    input.newAgents.map((agent) => [agent.agent, agent]),
+  );
   const placed = new Set<string>(rows.flatMap((row) => row.agents ?? []));
   const changes = new Map<string, BoardChange>();
   const ignored = new Set<ThreadId>();
@@ -291,7 +333,7 @@ export function checkBoardActions(input: {
 
   const add = (
     action: Extract<BoardAction, { action: "add" }>,
-    agent: NewAgent,
+    agent: NewAgentWork,
   ): string | undefined => {
     const own = agent.title.replace(/^\s*manager:\s*/i, "");
     const title = titleFrom(action.title, `${own} ${agent.firstMessage}`) ?? objectTitle(own);
@@ -300,14 +342,22 @@ export function checkBoardActions(input: {
     const same = (known: string) => isSameWork(known, title) || isSameWork(known, own);
     const twins = [
       ...rows
-        .filter((row) => same(row.title))
+        .filter((row) =>
+          row.dismissedAt === undefined
+            ? same(row.title)
+            : isClosedWork(row, agent, {
+                titles: [title, own],
+                pullRequests: input.pullRequests.get(row.id),
+                now: input.now,
+              }),
+        )
         .map((row) => ({ id: row.id as string, shown: isShownLine(row) })),
       ...[...changes.values()].flatMap(({ statusId, track }) =>
         track.kind === "add" && same(track.title) ? [{ id: statusId, shown: true }] : [],
       ),
     ];
     if (twins.length) {
-      // Closed work never comes back this way. The coordinator can add a line for it.
+      // Work that just closed never comes back this way. The coordinator can add a line for it.
       const shown = twins.filter((twin) => twin.shown);
       return shown.length === 1 ? link(shown[0]!.id, agent) : "A line for this already exists.";
     }
