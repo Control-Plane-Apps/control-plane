@@ -15,7 +15,6 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import * as Legacy from "../reach/status139.fixture.ts";
 import { withStatus } from "./statusDecider.ts";
 import { decideStatusTrack, statusTrackAgents } from "./statusTrackDecider.ts";
 
@@ -72,23 +71,19 @@ const add = (fields: Partial<Extract<ProjectStatusTrack, { kind: "add" }>> = {})
     kind: "add",
     title: "New work",
     summary: "Started",
-    nextDeploy: false,
     agents: [agent(1)],
     reason: "An agent started this.",
     ...fields,
   }) as const;
 const link = { kind: "link", agents: [agent(1)] } as const;
-const move = (nextDeploy: boolean) =>
-  ({ kind: "move", nextDeploy, reason: "This belongs in the next release." }) as const;
 const fact = { kind: "fact", text: "The pull request is merged." } as const;
 
 const run = (
   read: OrchestrationReadModel,
   input: ReturnType<typeof command>,
   placements?: Parameters<typeof decideStatusTrack>[2],
-  restorable?: boolean,
 ) =>
-  decideStatusTrack(read, input, placements, restorable).pipe(
+  decideStatusTrack(read, input, placements).pipe(
     Effect.map((event) => {
       const payload = event.payload as typeof ProjectStatusUpdatedPayload.Type;
       if (!payload.status) throw new Error("Expected a Status event");
@@ -106,11 +101,18 @@ const decodeClient = Schema.decodeUnknownOption(ClientOrchestrationCommand);
 const decodeAny = Schema.decodeUnknownOption(OrchestrationCommand);
 
 it("cannot be sent by a client, and decodes as a server command", () => {
-  for (const track of [fact, link, add(), move(true)]) {
+  for (const track of [fact, link, add()]) {
     const wire = command(track);
     expect(decodeClient(wire)._tag).toBe("None");
     expect(decodeAny(wire)._tag).toBe("Some");
   }
+  // Only the coordinator and the user move a line.
+  const move = {
+    kind: "move",
+    nextDeploy: true,
+    reason: "Moved.",
+  } as unknown as ProjectStatusTrack;
+  expect(decodeAny(command(move, before))._tag).toBe("None");
   expect(statusTrackAgents(command(link))).toEqual([agent(1)]);
   expect(statusTrackAgents(command(fact))).toEqual([]);
 });
@@ -139,53 +141,31 @@ it.effect("refuses text the board would hide", () =>
   }),
 );
 
-it.effect("refuses link and move on stale and hidden lines", () =>
+it.effect("refuses a link on a stale, waiting, done or hidden line", () =>
   Effect.gen(function* () {
-    for (const track of [link, move(true)]) {
-      const check = (stored: ProjectStatus) => refusal(model([stored]), command(track));
-      expect(yield* refusal(model([line]), command(track, now))).toContain("changed");
-      expect(yield* refusal(model([line]), command(track, null))).toContain("changed");
-      expect(yield* check({ ...line, dismissedAt: before })).toContain("no longer on the board");
-      expect(yield* check({ ...line, scheduleId: "daily" })).toContain("schedule");
-      expect(yield* refusal(model([]), command(track))).toContain("no workstream");
-    }
-    expect(yield* refusal(model([{ ...line, scheduleId: "daily" }]), command(fact))).toContain(
-      "schedule",
-    );
-  }),
-);
-
-it.effect("links nothing to a waiting or done line, and moves one without touching the rest", () =>
-  Effect.gen(function* () {
-    const decide: ProjectStatus = {
-      ...line,
-      kind: "decide",
-      state: "needs-you",
-      decision: question,
-    };
-    const done: ProjectStatus = { ...line, kind: "done", state: "done", doneAt: before };
-    const lines: [ProjectStatus, string][] = [
-      [decide, "waits on the user"],
-      [{ ...decide, questions: [question] }, "waits on the user"],
-      [{ ...line, kind: "your-move", state: "needs-you", action: "Sign in" }, "waits on the user"],
-      [done, "done"],
-    ];
-    for (const [stored, reason] of lines) {
-      expect(yield* refusal(model([stored]), command(link))).toContain(reason);
-      const { status } = yield* run(model([stored]), command(move(true)));
-      expect(status).toEqual({
-        ...stored,
-        nextDeploy: true,
-        updatedAt: status.updatedAt,
-      });
-      expect(status.updatedAt > stored.updatedAt).toBe(true);
-    }
+    const check = (stored: ProjectStatus) => refusal(model([stored]), command(link));
+    expect(yield* refusal(model([line]), command(link, now))).toContain("changed");
+    expect(yield* refusal(model([line]), command(link, null))).toContain("changed");
+    expect(
+      yield* check({ ...line, kind: "decide", state: "needs-you", decision: question }),
+    ).toContain("waits on the user");
+    expect(yield* check({ ...line, questions: [question] })).toContain("waits on the user");
+    expect(
+      yield* check({ ...line, kind: "your-move", state: "needs-you", action: "Sign in" }),
+    ).toContain("waits on the user");
+    expect(yield* check({ ...line, kind: "done", state: "done" })).toContain("done");
+    expect(yield* check({ ...line, dismissedAt: before })).toContain("no longer on the board");
+    expect(yield* refusal(model([]), command(link))).toContain("no workstream");
+    for (const track of [link, fact])
+      expect(yield* refusal(model([{ ...line, scheduleId: "daily" }]), command(track))).toContain(
+        "schedule",
+      );
   }),
 );
 
 it.effect("refuses every write to an archived, moved, deleted or global board", () =>
   Effect.gen(function* () {
-    for (const track of [fact, link, add(), move(true)]) {
+    for (const track of [fact, link, add()]) {
       const input = command(track, undefined, track.kind === "add" ? "new" : "ship");
       const boards = [
         model([line], { archivedAt: before }),
@@ -234,13 +214,13 @@ it.effect("links a verified agent on another machine only", () =>
   }),
 );
 
-it.effect("adds a line once, without any release target", () =>
+it.effect("adds a line once, outside Next deploy and without a release", () =>
   Effect.gen(function* () {
-    const next = yield* run(model([line]), command(add({ nextDeploy: true }), null, "new"));
+    const next = yield* run(model([line]), command(add(), null, "new"));
     expect(next.status).toMatchObject({
       id: "new",
       kind: "in-progress",
-      nextDeploy: true,
+      nextDeploy: false,
       agents: [agent(1)],
     });
     // Another Project must never inherit this app's own version.
@@ -259,35 +239,6 @@ it.effect("adds a line once, without any release target", () =>
   }),
 );
 
-it.effect("restores the release a coordinator named when a line moves out and back", () =>
-  Effect.gen(function* () {
-    const stored: ProjectStatus = {
-      ...line,
-      nextDeploy: true,
-      deployVersion: "4.2.0",
-      deployVersionExplicit: true,
-    };
-    const out = (yield* run(model([stored]), command(move(false)))).status;
-    expect(out).not.toHaveProperty("deployVersion");
-    expect(out).not.toHaveProperty("deployVersionExplicit");
-    const back = yield* run(model([out]), command(move(true), out.updatedAt));
-    expect(back.status).toEqual({ ...stored, updatedAt: back.status.updatedAt });
-    expect(back.update?.text).toBe("This belongs in the next release.");
-    // Neither comes back once that release is out.
-    const late = yield* run(model([out]), command(move(true), out.updatedAt), [], false);
-    expect(late.status).toEqual({ ...line, nextDeploy: true, updatedAt: late.status.updatedAt });
-    // A phone or linked machine on an older version reads the moved line and keeps its history.
-    expect(Legacy.decodeStatus(out)).toMatchObject({ id: "ship", title: "Ship" });
-    expect(Legacy.decodeStatus(out)).not.toHaveProperty("removedDeploy");
-
-    // A release no coordinator named, left by an older server, does not come back.
-    const { deployVersionExplicit: _explicit, ...automatic } = stored;
-    const left = (yield* run(model([automatic]), command(move(false)))).status;
-    const again = (yield* run(model([left]), command(move(true), left.updatedAt))).status;
-    expect(again).not.toHaveProperty("deployVersion");
-  }),
-);
-
 it.effect("never puts an agent on a second line", () =>
   Effect.gen(function* () {
     const other: ProjectStatus = { ...line, id: "other", title: "Other", agents: [agent(1)] };
@@ -298,19 +249,5 @@ it.effect("never puts an agent on a second line", () =>
     // A line that left the board no longer holds its agents.
     const gone = { ...other, dismissedAt: before };
     expect((yield* run(model([line, gone]), command(link))).status.agents).toEqual([agent(1)]);
-  }),
-);
-
-it.effect("moves a line in with no target, and refuses a move that changes nothing", () =>
-  Effect.gen(function* () {
-    const { status } = yield* run(model([line]), command(move(true)));
-    expect(status.nextDeploy).toBe(true);
-    expect(status).not.toHaveProperty("deployVersion");
-    expect(withStatus({ coordinatorThreadId: owner }, "ship", status).statuses).toEqual([status]);
-    expect(yield* refusal(model([line]), command(move(false)))).toContain("already on that tab");
-    const outcomes = ["Built", "Checked", "Written"].map((label) => ({ label, complete: false }));
-    expect(yield* refusal(model([{ ...line, outcomes }]), command(move(true)))).toContain(
-      "outcomes must end with",
-    );
   }),
 );

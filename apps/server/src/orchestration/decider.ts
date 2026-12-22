@@ -329,7 +329,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   remoteManager,
   managerSettlement,
   placements,
-  statusReleasePublished,
   verifiedManager,
 }: {
   readonly verifiedManager?: VerifiedManager | undefined;
@@ -338,8 +337,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readonly remoteManager?: RemoteManagerIdentity;
   readonly managerSettlement?: boolean;
   readonly placements?: readonly StatusPlacement[];
-  /** The release a Status move would restore is already out. */
-  readonly statusReleasePublished?: boolean;
   readonly heldAnswers?: readonly string[];
   readonly handoffActivities?: ReadonlyArray<OrchestrationThreadActivity>;
   readonly userInputActivity?: OrchestrationThreadActivity;
@@ -721,7 +718,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return yield* decideStatusSet(readModel, command, placements);
 
     case "project.status.track":
-      return yield* decideStatusTrack(readModel, command, placements, !statusReleasePublished);
+      return yield* decideStatusTrack(readModel, command, placements);
 
     case "project.status.deadline":
       return yield* decideStatusDeadline(readModel, command);

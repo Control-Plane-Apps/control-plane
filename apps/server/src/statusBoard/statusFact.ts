@@ -31,18 +31,6 @@ export const acceptedUnder = (sql: SqlClient.SqlClient, prefix: string) =>
     Effect.map((rows) => rows.length > 0),
   );
 
-/** Whether any line of this Project already saw `version` published. */
-export const releaseFactRecorded = Effect.fnUntraced(function* (
-  sql: SqlClient.SqlClient,
-  projectId: string,
-  version: string,
-) {
-  return (
-    (yield* acceptedUnder(sql, releaseFactPrefix(projectId, version))) ||
-    (yield* acceptedUnder(sql, shippedFactPrefix(projectId, version)))
-  );
-});
-
 export const recordFact = (
   engine: Pick<OrchestrationEngineShape, "dispatch">,
   sql: SqlClient.SqlClient,

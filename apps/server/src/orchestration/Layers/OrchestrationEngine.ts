@@ -108,7 +108,6 @@ import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
 import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreator.ts";
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { statusTrackAgents } from "../statusTrackDecider.ts";
-import { releaseFactRecorded } from "../../statusBoard/statusFact.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
@@ -788,22 +787,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             }
           }
         }
-        const restoring =
-          trackCommand?.track.kind === "move" && trackCommand.track.nextDeploy
-            ? commandReadModelStore
-                .getProject(trackCommand.projectId)
-                ?.assistant?.statuses?.find((status) => status.id === trackCommand.statusId)
-                ?.removedDeploy?.version
-            : undefined;
-        const statusReleasePublished =
-          trackCommand !== null &&
-          restoring !== undefined &&
-          (yield* releaseFactRecorded(sql, trackCommand.projectId, restoring).pipe(
-            // Unread history proves nothing, so the line comes back without a release.
-            Effect.orElseSucceed(() => true),
-          ));
         const eventBase = yield* decideOrchestrationCommand({
-          ...(statusReleasePublished ? { statusReleasePublished } : {}),
           heldAnswers,
           ...(envelope.remoteManager ? { remoteManager: envelope.remoteManager } : {}),
           managerSettlement,

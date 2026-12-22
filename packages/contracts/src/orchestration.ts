@@ -2340,7 +2340,10 @@ const ProjectStatusSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-/** One write by the app itself, for `project.status.track`. */
+/**
+ * One write by the app itself, for `project.status.track`. Only the coordinator
+ * and the user move a line, so `add` always starts outside Next deploy.
+ */
 export const ProjectStatusTrack = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("fact"), text: TrimmedNonEmptyString }),
   Schema.Struct({ kind: Schema.Literal("link"), agents: Schema.Array(ThreadId) }),
@@ -2348,13 +2351,7 @@ export const ProjectStatusTrack = Schema.Union([
     kind: Schema.Literal("add"),
     title: TrimmedNonEmptyString,
     summary: TrimmedNonEmptyString,
-    nextDeploy: Schema.Boolean,
     agents: Schema.Array(ThreadId),
-    reason: TrimmedNonEmptyString,
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("move"),
-    nextDeploy: Schema.Boolean,
     reason: TrimmedNonEmptyString,
   }),
 ]);
@@ -2364,7 +2361,7 @@ export type ProjectStatusTrack = typeof ProjectStatusTrack.Type;
  * The app's own write to a Status line: a fact it observed, or routine upkeep.
  * Server only, so no client, tool or linked machine can send it. `fact` adds
  * history and never changes the line, so it is not refused for a changed
- * `expectedRevision`. `link` and `move` are. `add` expects null.
+ * `expectedRevision`. `link` is. `add` expects null.
  */
 const ProjectStatusTrackCommand = Schema.Struct({
   type: Schema.Literal("project.status.track"),

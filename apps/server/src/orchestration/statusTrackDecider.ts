@@ -1,8 +1,8 @@
 /**
  * `project.status.track`: the app's own writes to a Status line. Pure and
  * server only. A fact is history and leaves the line exactly as it is, also
- * after it shipped. A move changes the tab and its release, on any line. No
- * write touches a question, an answer, a user action or an outcome.
+ * after it shipped. The app never moves a line between tabs, and no write
+ * touches a question, an answer, a user action or an outcome.
  */
 import {
   PROJECT_STATUS_AGENTS_MAX,
@@ -48,36 +48,11 @@ function waitsOnUser(status: ProjectStatus) {
   );
 }
 
-/**
- * Moves a line and changes nothing else on it. A release the coordinator named
- * is kept, and comes back with the line unless it went out in the meantime.
- */
-function moved(stored: ProjectStatus, nextDeploy: boolean, restorable: boolean): ProjectStatus {
-  const { deployVersion, deployVersionExplicit, removedDeploy, ...rest } = stored;
-  if (!nextDeploy)
-    return {
-      ...rest,
-      nextDeploy,
-      ...(deployVersion && deployVersionExplicit
-        ? { removedDeploy: { version: deployVersion, explicit: true } }
-        : {}),
-    };
-  // Without one there is no target. Only a coordinator names a release.
-  return {
-    ...rest,
-    nextDeploy,
-    ...(removedDeploy?.explicit && restorable
-      ? { deployVersion: removedDeploy.version, deployVersionExplicit: true }
-      : {}),
-  };
-}
-
 /** The line and history entry one track command produces, or why it is refused. */
 function track(
   readModel: OrchestrationReadModel,
   command: StatusTrackCommand,
   placements: readonly StatusPlacement[],
-  restorable: boolean,
 ): { readonly status: ProjectStatus; readonly text?: string } | string {
   const project = readModel.projects.find((entry) => entry.id === command.projectId);
   const board = project?.assistant;
@@ -119,13 +94,11 @@ function track(
         title: change.title,
         summary: change.summary,
         statusKind: "in-progress",
-        nextDeploy: change.nextDeploy,
+        nextDeploy: false,
         ...(change.agents.length ? { agents: change.agents } : {}),
       },
     });
-    if (typeof added === "string") return added;
-    const { deployVersion: _version, deployVersionExplicit: _explicit, ...status } = added;
-    return { status, text: change.reason };
+    return typeof added === "string" ? added : { status: added, text: change.reason };
   }
 
   if (!stored) return `There is no workstream '${command.statusId}'.`;
@@ -135,51 +108,33 @@ function track(
 
   if (command.expectedRevision !== stored.updatedAt)
     return "The workstream changed during this update.";
-
-  if (change.kind === "link") {
-    if (waitsOnUser(stored)) return "This workstream waits on the user.";
-    if (stored.state === "done" || stored.kind === "done") return "This workstream is done.";
-    const agents = [...new Set([...(stored.agents ?? []), ...change.agents])];
-    const added = agents.slice(new Set(stored.agents).size);
-    if (!added.length) return "Those agents are already on this workstream.";
-    if (agents.length > PROJECT_STATUS_AGENTS_MAX)
-      return `A workstream lists at most ${PROJECT_STATUS_AGENTS_MAX} agents.`;
-    // Check only the new agents: one already listed may have finished and gone since.
-    const checked = applyStatusUpsert({
-      ...upsert,
-      change: { kind: "upsert", id: stored.id, agents: added },
-    });
-    return typeof checked === "string"
-      ? checked
-      : { status: { ...stored, agents, updatedAt: checked.updatedAt } };
-  }
-
-  if ((stored.nextDeploy ?? false) === change.nextDeploy)
-    return "The workstream is already on that tab.";
+  if (waitsOnUser(stored)) return "This workstream waits on the user.";
+  if (stored.state === "done" || stored.kind === "done") return "This workstream is done.";
+  const agents = [...new Set([...(stored.agents ?? []), ...change.agents])];
+  const added = agents.slice(new Set(stored.agents).size);
+  if (!added.length) return "Those agents are already on this workstream.";
+  if (agents.length > PROJECT_STATUS_AGENTS_MAX)
+    return `A workstream lists at most ${PROJECT_STATUS_AGENTS_MAX} agents.`;
+  // Check only the new agents: one already listed may have finished and gone since.
   const checked = applyStatusUpsert({
     ...upsert,
-    change: { kind: "upsert", id: stored.id, nextDeploy: change.nextDeploy },
+    change: { kind: "upsert", id: stored.id, agents: added },
   });
   return typeof checked === "string"
     ? checked
-    : {
-        status: { ...moved(stored, change.nextDeploy, restorable), updatedAt: checked.updatedAt },
-        text: change.reason,
-      };
+    : { status: { ...stored, agents, updatedAt: checked.updatedAt } };
 }
 
 export const decideStatusTrack = Effect.fn("decideStatusTrack")(function* (
   readModel: OrchestrationReadModel,
   command: StatusTrackCommand,
   placements: readonly StatusPlacement[] = [],
-  /** False when the release a move would restore is already published. */
-  restorable = true,
 ): Effect.fn.Return<
   PlannedOrchestrationEvent,
   OrchestrationCommandInvariantError | PlatformError.PlatformError,
   Crypto.Crypto
 > {
-  const next = track(readModel, command, placements, restorable);
+  const next = track(readModel, command, placements);
   if (typeof next === "string")
     return yield* new OrchestrationCommandInvariantError({
       commandType: command.type,
