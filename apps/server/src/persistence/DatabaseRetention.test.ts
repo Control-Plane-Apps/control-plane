@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -2182,6 +2183,76 @@ describe("DatabaseRetention", () => {
       ]);
     }).pipe(
       Effect.provide(makeTestLayer(tmpDir, dbPath, true)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
+
+  it.effect.each([
+    { name: "within one tick", clockStepMs: 0 },
+    { name: "when the budget runs out during every search", clockStepMs: 50 },
+  ])("finds the same old rows in short searches $name", ({ clockStepMs }) => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-search-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+      yield* seedProject(sql, "proj-1", oldIso);
+      // Old work sits on both sides of the search steps, among threads with nothing old.
+      const withOldWork = new Set([0, 9, 10, 27, 34]);
+      for (let i = 0; i < 35; i += 1) {
+        const threadId = `thread-${String(i).padStart(2, "0")}`;
+        const at = withOldWork.has(i) ? oldIso : recentIso;
+        yield* seedThread(sql, {
+          threadId,
+          projectId: "proj-1",
+          createdAt: at,
+          updatedAt: at,
+          archivedAt: null,
+        });
+        for (const [index, eventType] of [
+          "thread.created",
+          "thread.activity-appended",
+          "thread.activity-appended",
+        ].entries())
+          yield* seedEvent(sql, {
+            eventId: `${threadId}-${index}`,
+            streamId: threadId,
+            streamVersion: index + 1,
+            eventType,
+            occurredAt: at,
+            payloadJson: encodeJson({ activity: { kind: "tool.completed" } }),
+          });
+      }
+      yield* seedProjectorStates(sql, 1000, nowIso);
+
+      const clock = yield* Clock.Clock;
+      let elapsedMs = 0;
+      const sweep = retention
+        .runSweep({ now, skipReclamation: true, policyOverride: { tickBudgetMs: 500 } })
+        .pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillis: Effect.sync(() => (elapsedMs += clockStepMs)),
+          }),
+        );
+      let sweeps = 0;
+      let exhausted = false;
+      while (!exhausted && sweeps < 60) {
+        exhausted = (yield* sweep).exhausted;
+        sweeps += 1;
+      }
+      expect(exhausted).toBe(true);
+
+      const kept = yield* sql<{ readonly eventId: string }>`
+        SELECT event_id AS "eventId" FROM orchestration_events ORDER BY event_id
+      `;
+      const expected = Array.from({ length: 35 }, (_, i) =>
+        [0, 1, 2]
+          .filter((index) => index === 0 || !withOldWork.has(i))
+          .map((index) => `thread-${String(i).padStart(2, "0")}-${index}`),
+      ).flat();
+      expect(kept.map((row) => row.eventId)).toEqual(expected);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir, undefined, true)),
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
     );
   });
