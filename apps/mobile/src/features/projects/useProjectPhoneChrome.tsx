@@ -1,5 +1,5 @@
 import { StatusToggle } from "../status/PhoneStatusIcons";
-import { phoneBoard } from "../status/phoneStatus.logic";
+import { phoneBoard, phoneHeaderTarget } from "../status/phoneStatus.logic";
 import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
 import { assistantThreadRole, type ThreadId } from "@cp/contracts";
@@ -22,7 +22,9 @@ export interface ProjectPhoneChrome {
 export function useProjectPhoneChrome(input: {
   readonly project: EnvironmentProject | null;
   readonly threadId: ThreadId | null;
-  readonly openStatus: () => void;
+  readonly openStatus: (
+    target: import("@cp/client-runtime/state/projectSummary").StatusCardTarget,
+  ) => void;
 }): ProjectPhoneChrome | null {
   const { project } = input;
   const { usesSplitView } = useAdaptiveWorkspaceLayout().layout;
@@ -46,12 +48,13 @@ export function useProjectPhoneChrome(input: {
         onPress: () => setMenuOpen(true),
       }),
     ];
+    const lines = phoneBoard(statuses ?? []);
     const iosRightItems: NativeStackHeaderItem[] = [
       {
         type: "custom",
         identifier: "project-status",
         hidesSharedBackground: true,
-        element: <StatusToggle lines={phoneBoard(statuses ?? [])} toggle={() => openStatus()} />,
+        element: <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />,
       },
     ];
     return { iosLeftItems, iosRightItems };

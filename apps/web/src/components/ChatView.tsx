@@ -6603,6 +6603,26 @@ export default function ChatView(props: ChatViewProps) {
     !quoteReplyDraft &&
     composerHasUnsentContent &&
     quietDraftChanged(quiet, draftRevision);
+  const decisionWarning =
+    updatedQuestion || changedDraft ? (
+      <div className="pb-2 text-[13px] text-(--text-2)" role="status">
+        {updatedQuestion
+          ? "This question changed. "
+          : "The decision list changed while you were typing. "}
+        {quiet?.decisions.length || updatedQuestion ? (
+          <button
+            type="button"
+            className="cursor-pointer font-medium text-(--text) underline"
+            onClick={() => {
+              if (updatedQuestion) startStatusReply(updatedQuestion);
+              switchRevision();
+            }}
+          >
+            {updatedQuestion ? "Answer the new one" : "Use the current questions"}
+          </button>
+        ) : null}
+      </div>
+    ) : null;
   const snoozeNow = new Date().toISOString();
   const activeThreadSnoozed =
     activeThreadShell !== null &&
@@ -10731,7 +10751,10 @@ export default function ChatView(props: ChatViewProps) {
     ) : renderedRightPanelSurface?.kind === "status" && globalAssistantChrome ? (
       globalAssistantChrome.statusBoard
     ) : renderedRightPanelSurface?.kind === "status" && statusBoardEnabled ? (
-      statusCard.card
+      <>
+        {decisionWarning}
+        {statusCard.card}
+      </>
     ) : renderedRightPanelSurface?.kind === "status" && agentSummaryAvailable ? (
       <AgentSummary
         changes={agentSummaryChanges(gitStatusQuery.data ?? null)}
@@ -11267,27 +11290,8 @@ export default function ChatView(props: ChatViewProps) {
                       </div>
                     </div>
                   ) : null}
-                  {statusCard.shortcut}
-                  <DecisionDeckSlot className="pb-2.5" />
-                  {updatedQuestion || changedDraft ? (
-                    <div className="pb-2 text-[13px] text-(--text-2)" role="status">
-                      {updatedQuestion
-                        ? "This question changed. "
-                        : "The decision list changed while you were typing. "}
-                      {quiet?.decisions.length || updatedQuestion ? (
-                        <button
-                          type="button"
-                          className="cursor-pointer font-medium text-(--text) underline"
-                          onClick={() => {
-                            if (updatedQuestion) startStatusReply(updatedQuestion);
-                            switchRevision();
-                          }}
-                        >
-                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
-                        </button>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  {!projectCoordinator && <DecisionDeckSlot className="pb-2.5" />}
+                  {!projectCoordinator && decisionWarning}
                   <div
                     className="relative"
                     style={

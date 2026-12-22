@@ -4,9 +4,9 @@ import {
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
 import { useEffect, useMemo, useState } from "react";
-import { Keyboard, KeyboardAvoidingView, Modal, Platform, Pressable } from "react-native";
+import { KeyboardAvoidingView, Modal, Platform } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { AppText as Text } from "../../components/AppText";
+
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
 import { DecisionDeck } from "../assistant/MakeDecisions";
 import { useNeedsYouActions, type NeedsYouItem } from "../assistant/useNeedsYouActions";
@@ -24,7 +24,6 @@ type Selection = { key: string; next: boolean; id?: string; openedAt?: string | 
 export function usePhoneStatus(
   timeline: AssistantFeedTimeline | null | undefined,
   key: string,
-
   target: StatusCardTarget | undefined,
   consume: () => void,
 ) {
@@ -51,8 +50,7 @@ export function usePhoneStatus(
   }, [handled, target, consume]);
   const open = !!project && selected?.key === key;
   const colors = useStatusColors();
-  const waiting = lines.find((l) => l.questions.length);
-  const question = waiting?.questions[0];
+
   const selectedLine = open ? lines.find((l) => l.status.id === selected.id) : undefined;
   const line = selectedLine && {
     ...selectedLine,
@@ -95,33 +93,20 @@ export function usePhoneStatus(
     ) : null;
   return {
     open,
-    shortcut:
-      waiting && question ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => {
-            Keyboard.dismiss();
-            setSelected({ key, next: waiting.next, id: waiting.status.id });
-          }}
-          style={{ paddingHorizontal: 20, paddingVertical: 6 }}
-        >
-          <Text numberOfLines={1} style={{ color: colors.ink, fontSize: 14 }}>
-            <Text style={{ color: colors.question, fontWeight: "700" }}>? </Text>
-            {question.question}
-          </Text>
-        </Pressable>
+    isCoordinator: !!project,
+    screen: (warning: React.ReactNode) =>
+      open ? (
+        <Modal presentationStyle="fullScreen" onRequestClose={hide} animationType="slide">
+          <SafeAreaView style={{ flex: 1, backgroundColor: colors.paper }}>
+            <KeyboardAvoidingView
+              style={{ flex: 1 }}
+              behavior={Platform.OS === "ios" ? "padding" : "height"}
+            >
+              {warning}
+              {content}
+            </KeyboardAvoidingView>
+          </SafeAreaView>
+        </Modal>
       ) : null,
-    screen: open ? (
-      <Modal presentationStyle="fullScreen" onRequestClose={hide} animationType="slide">
-        <SafeAreaView style={{ flex: 1, backgroundColor: colors.paper }}>
-          <KeyboardAvoidingView
-            style={{ flex: 1 }}
-            behavior={Platform.OS === "ios" ? "padding" : "height"}
-          >
-            {content}
-          </KeyboardAvoidingView>
-        </SafeAreaView>
-      </Modal>
-    ) : null,
   };
 }

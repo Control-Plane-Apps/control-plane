@@ -65,15 +65,15 @@ export function StatusToggle({
               position: "absolute",
               right: 0,
               top: 0,
-              width: 17,
-              height: 17,
-              borderRadius: 9,
+              width: 19,
+              height: 19,
+              borderRadius: 10,
               alignItems: "center",
               justifyContent: "center",
               backgroundColor: attention.color,
             }}
           >
-            <Text style={{ color: "white", fontSize: 13, fontWeight: "700" }}>
+            <Text style={{ color: "white", fontSize: 15, fontWeight: "700" }}>
               {attention.symbol}
             </Text>
           </View>

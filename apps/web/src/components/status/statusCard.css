@@ -399,35 +399,15 @@
   width: 34px;
   height: 34px;
 }
-.sc-toggle span,
-.sc-shortcut strong {
+.sc-toggle span {
   display: inline-grid;
   place-items: center;
   color: white;
-  background: #ea7500;
   border-radius: 50%;
-  width: 16px;
-  height: 16px;
-  font: bold 12px/1 system-ui;
-}
-.sc-toggle span {
+  width: 18px;
+  height: 18px;
+  font: bold 14px/1 system-ui;
   position: absolute;
-  right: 0;
-  top: 0;
-}
-.sc-shortcut {
-  display: block;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 4px 8px;
-  margin-bottom: 4px;
-  text-align: left;
-  font-size: 13px;
-  color: var(--text);
-  cursor: pointer;
-}
-.sc-shortcut:hover {
-  text-decoration: underline;
+  right: -1px;
+  top: -1px;
 }

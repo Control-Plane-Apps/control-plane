@@ -13,7 +13,7 @@ import {
   phoneLineLabel,
   phoneStatusPageKey,
   phoneBoard,
-  phoneHasQuestions,
+  phoneHeaderTarget,
   phoneInactiveDot,
   phoneLine,
   selectedAnswers,
@@ -243,18 +243,18 @@ it("shows the same outcome progress for release and unslated work", () => {
   }
 });
 
-it("lights the composer stack for a decision in the other tab until answered", () => {
-  const slated = status("export", { nextDeploy: true });
+it("opens the pending question across tabs even when an action takes the header mark", () => {
+  const action = status("login", { nextDeploy: true, kind: "your-move" });
   const other = status("choice", { kind: "decide", questions: [first] });
-  expect(phoneHasQuestions(phoneBoard([slated, other]))).toBe(true);
+  expect(phoneHeaderTarget(phoneBoard([action, other]))).toEqual({
+    statusId: "choice",
+    openedAt: first.openedAt,
+  });
   expect(
-    phoneHasQuestions(
-      phoneBoard([slated, { ...other, questions: [{ ...first, answeredAt: later }] }]),
+    phoneHeaderTarget(
+      phoneBoard([action, { ...other, questions: [{ ...first, answeredAt: later }] }]),
     ),
-  ).toBe(false);
-  expect(phoneHasQuestions(phoneBoard([slated, status("login", { kind: "your-move" })]))).toBe(
-    false,
-  );
+  ).toEqual({});
 });
 
 it.each([true, false])(

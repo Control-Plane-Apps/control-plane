@@ -88,8 +88,9 @@ export function legacyQuestion(line: PhoneLine | undefined) {
     : undefined;
 }
 
-export function phoneHasQuestions(lines: readonly PhoneLine[]) {
-  return lines.some((line) => line.questions.length > 0);
+export function phoneHeaderTarget(lines: readonly PhoneLine[]) {
+  const waiting = lines.find((line) => line.questions.length);
+  return waiting ? { statusId: waiting.status.id, openedAt: waiting.questions[0]?.openedAt } : {};
 }
 
 export function phoneInactiveDot(lines: readonly PhoneLine[], next: boolean) {

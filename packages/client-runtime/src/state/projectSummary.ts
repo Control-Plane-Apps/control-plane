@@ -477,7 +477,7 @@ export function agentSummarySubagents(
 export function statusAttention(stages: readonly string[]) {
   if (stages.includes("stuck")) return { symbol: "!", label: "Action needed", color: "#dc2626" };
   if (stages.includes("question"))
-    return { symbol: "?", label: "Question waiting", color: "#ea7500" };
+    return { symbol: "?", label: "Question waiting", color: "#bd5100" };
   return null;
 }
 

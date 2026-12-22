@@ -511,29 +511,18 @@ export function useStatusCard(
   const available = !!lines.length || !!panel;
   const attention = statusAttention(lines.map((l) => l.state));
   const waiting = lines.find((l) => l.questions.length);
-  const question = waiting?.questions[0];
-  const shortcut =
-    waiting && question ? (
-      <button
-        type="button"
-        className="sc-shortcut"
-        onClick={() => {
-          setPage({ scope, next: !!waiting.row.nextDeploy, id: waiting.row.id });
-          panel?.show();
-        }}
-      >
-        <strong>?</strong> {question.question}
-      </button>
-    ) : null;
   const toggle = () => {
     if (visible) hide();
     else {
-      setPage({ scope, next: defaultNext });
+      setPage(
+        waiting
+          ? { scope, next: !!waiting.row.nextDeploy, id: waiting.row.id }
+          : { scope, next: defaultNext },
+      );
       panel?.show();
     }
   };
 
-  const pending = lines.some((l) => l.questions.length);
   if (page && page.scope !== scope) setPage(undefined);
   useEffect(() => {
     if (!available) return;
@@ -590,7 +579,7 @@ export function useStatusCard(
           width="17"
           height="8.5"
           rx="3.5"
-          {...(pending && attention?.symbol === "?"
+          {...(attention?.symbol === "?"
             ? { stroke: "var(--sc-question, #f97316)", fill: "var(--sc-question, #f97316)" }
             : {})}
         />
@@ -627,7 +616,7 @@ export function useStatusCard(
         />
       </div>
     );
-    return { card, button, shortcut, hide, line: line.row };
+    return { card, button, hide, line: line.row };
   }
   const dot = inactiveStatusDot(lines, (l) => (!!l.row.nextDeploy !== next ? l.state : undefined));
   const card = visible ? (
@@ -687,5 +676,5 @@ export function useStatusCard(
       )}
     </ProjectStatusPanel>
   ) : null;
-  return { card, button, shortcut, hide, line: line?.row };
+  return { card, button, hide, line: line?.row };
 }

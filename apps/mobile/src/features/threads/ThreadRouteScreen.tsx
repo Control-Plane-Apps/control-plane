@@ -1,3 +1,4 @@
+import { phoneHeaderTarget, phoneBoard } from "../status/phoneStatus.logic";
 import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
@@ -1026,7 +1027,10 @@ function ThreadRouteContent(
       actions.push({
         accessibilityLabel: "Status",
         icon: "checkmark.circle",
-        onPress: () => openStatus(),
+        onPress: () =>
+          openStatus(
+            phoneHeaderTarget(phoneBoard(selectedThreadProject?.assistant?.statuses ?? [])),
+          ),
       });
     if (props.onReturnToThread) {
       actions.push({
@@ -1062,6 +1066,7 @@ function ThreadRouteContent(
     return actions;
   }, [
     coordinatorBoard,
+    selectedThreadProject?.assistant?.statuses,
     openStatus,
     assistantHeader.androidActions,
     showGitControls,

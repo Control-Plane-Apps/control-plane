@@ -978,6 +978,29 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     !reply &&
     !!props.draftMessage.trim() &&
     quietDraftChanged(quietContext?.state, quietContext?.draftRevision);
+  const decisionWarning =
+    quietContext && (updatedQuestion || changedDraft) ? (
+      <View className="px-5">
+        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
+          {updatedQuestion
+            ? "This question changed."
+            : "The decision list changed while you were typing."}
+        </Text>
+        {updatedQuestion || quietContext.state.decisions.length ? (
+          <Pressable
+            accessibilityRole="button"
+            className="min-h-11 justify-center"
+            onPress={() => {
+              if (updatedQuestion)
+                setStatusReplyTag(selectedThreadKey, statusReplyTagFor(updatedQuestion, "answer"));
+              switchQuietDraft(selectedThreadKey, quietContext.state.revision);
+            }}
+          >
+            <Text>{updatedQuestion ? "Answer the new one" : "Use the current questions"}</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ) : null;
   useQuietRead(
     props.environmentId,
     props.selectedThread.id,
@@ -1056,6 +1079,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
 
   return (
     <View className="flex-1">
+      {statusCard.screen(decisionWarning)}
       {showContent ? (
         <View
           style={{
@@ -1206,38 +1230,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     />
                   </Animated.View>
                 ) : null}
-                {quietContext && (updatedQuestion || changedDraft) ? (
-                  <View className="px-5">
-                    <Text
-                      accessibilityLiveRegion="polite"
-                      className="text-[15px] text-foreground-muted"
-                    >
-                      {updatedQuestion
-                        ? "This question changed."
-                        : "The decision list changed while you were typing."}
-                    </Text>
-                    {updatedQuestion || quietContext.state.decisions.length ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        className="min-h-11 justify-center"
-                        onPress={() => {
-                          if (updatedQuestion)
-                            setStatusReplyTag(
-                              selectedThreadKey,
-                              statusReplyTagFor(updatedQuestion, "answer"),
-                            );
-                          switchQuietDraft(selectedThreadKey, quietContext.state.revision);
-                        }}
-                      >
-                        <Text>
-                          {updatedQuestion ? "Answer the new one" : "Use the current questions"}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
-                {statusCard.screen}
-                {activeUserInputRequestId === null && !props.replaceComposer && statusCard.shortcut}
+                {!statusCard.isCoordinator && decisionWarning}
                 {props.composerAccessory && activeUserInputRequestId === null ? (
                   <View
                     className="shrink-0 px-5 pb-1"
