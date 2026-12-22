@@ -1672,6 +1672,71 @@ it.effect("a new message wakes a settled linked manager past an older queued one
   ),
 );
 
+it.effect("an old answer never blocks a settled linked worker of a home manager", () =>
+  withTeam({ manager: "home", worker: "peer" }, (team, link) =>
+    Effect.gen(function* () {
+      const send = (message: string) =>
+        team.asManager(team.managerTools.send({ threadId: team.worker, message }));
+      yield* team.finish(team.worker, "draft", "Draft corrected");
+      yield* team.poll;
+      yield* team.begin(team.manager, "review");
+      yield* team.human(team.worker, "Later work");
+      yield* team.begin(team.worker, "later");
+      yield* send("Old answer");
+      const store = yield* RemoteAgentStore;
+      const record = Option.getOrThrow(yield* store.get(team.worker));
+      expect(record.queuedSends).toMatchObject([{ text: assignmentAnswer("Old answer") }]);
+      yield* team.finish(team.worker, "later", "Later done");
+      yield* team.settle(team.worker);
+      yield* team.poll;
+      yield* team.finish(team.manager, "review", "Reviewed");
+      yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+      yield* team.begin(team.manager, "again");
+      yield* send("First new task");
+      yield* send("Second new task");
+      yield* team.poll;
+      yield* team.begin(team.worker, "first");
+      yield* team.finish(team.worker, "first", "First done");
+      yield* team.poll;
+      yield* team.begin(team.worker, "second");
+      yield* team.finish(team.worker, "second", "Second done");
+      yield* team.poll;
+      expect(yield* team.received(team.worker, "First new task")).toBe(1);
+      expect(yield* team.received(team.worker, "Second new task")).toBe(1);
+      expect(yield* team.received(team.worker, "Old answer")).toBe(0);
+    }),
+  ),
+);
+
+for (const archive of [true, false])
+  it.effect(`a stop still reports a message that was replaced (archive ${archive})`, () =>
+    withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const send = (message: string) =>
+          link.home(team.owner.send({ threadId: team.manager, message }));
+        yield* team.poll;
+        yield* team.human(team.manager, "Own work");
+        yield* team.begin(team.manager, "own");
+        yield* send("Old task");
+        yield* team.finish(team.manager, "own", "Done");
+        yield* team.settle(team.manager);
+        yield* team.finish(coordinator, "plan", "Planned");
+        yield* team.human(coordinator, "Go on");
+        yield* team.begin(coordinator, "again");
+        yield* send("New task");
+        // Stopped before the home's next poll.
+        yield* link.home(team.owner.stop(team.manager, archive));
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.notices).toMatchObject([
+          { payload: { detail: expect.stringContaining("Old task") } },
+        ]);
+        const store = yield* RemoteAgentStore;
+        expect(Option.getOrThrow(yield* store.get(team.manager)).queuedSends).toEqual([]);
+      }),
+    ),
+  );
+
 for (const sender of ["coordinator", "manager"] as const)
   it.effect(
     `a message queued before a linked agent crashed starts once by itself (${sender})`,

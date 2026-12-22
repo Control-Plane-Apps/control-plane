@@ -932,7 +932,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             queuedSends: latest.queuedSends.filter((item) => item.messageId !== send.messageId),
           }));
         }
-        return Option.getOrNull(yield* store.get(record.threadId));
       }),
     );
 
@@ -1248,11 +1247,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const thread = candidate?.archivedAt === null ? candidate : undefined;
       if (record.unreachableSince) {
         yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
-      }
-      if (record.queuedSends.some((send) => send.superseded)) {
-        const current = yield* dropSuperseded(record);
-        if (!current || !samePlacement(current, record)) continue;
-        record = current;
       }
       if (record.manager && nextResult(record)) {
         // Its owner's newer message reopens it, and the result then follows.
@@ -1664,6 +1658,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         yield* handOverQueued(record.threadId).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("waiting results not handed over", {
+              agentThreadId: record.threadId,
+              cause: String(cause),
+            }),
+          ),
+        );
+      if (record.queuedSends.some((send) => send.superseded))
+        yield* dropSuperseded(record).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("replaced messages not reported", {
               agentThreadId: record.threadId,
               cause: String(cause),
             }),

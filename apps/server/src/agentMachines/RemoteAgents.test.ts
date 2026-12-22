@@ -3616,6 +3616,8 @@ describe("user decision delivery", () => {
     "stop",
     "hold",
     "same sender",
+    "settled, then a new message",
+    "settled, then sent again",
   ] as const) {
     it.effect(scenario, () => {
       const evidence: Array<NonNullable<OrchestrationThreadDetailPage["agentTurns"]>[number]> = [];
@@ -3725,6 +3727,36 @@ describe("user decision delivery", () => {
           expect(queued.queuedSends.findIndex((q) => q.text === "Approved")).toBe(blocked ? 33 : 0);
           if (blocked) return;
           expect(yield* send).toMatchObject({ duplicate: true });
+          if (scenario.startsWith("settled")) {
+            const settled = { ...view, settledAt: TEST_NOW };
+            peer.threads.set(view.id, settled);
+            const start = (shell: typeof view) =>
+              Effect.gen(function* () {
+                yield* remote.startQueued(yield* get, shell);
+                yield* store.update(record.threadId, (r) => ({ ...r, inFlight: null }));
+              });
+            // The settle alone holds the user's answer.
+            yield* start(settled);
+            expect(peer.commands).toEqual([]);
+            const again = scenario === "settled, then sent again";
+            const sent = yield* again
+              ? send
+              : remote.send(yield* get, {
+                  text: "New task",
+                  sender,
+                  replyTo: sender.id,
+                  runtimeMode: "approval-required",
+                });
+            expect(sent.dropped ?? []).not.toContain("Approved");
+            yield* start(settled);
+            expect(peer.commands).toMatchObject([{ message: { text: "Approved" } }]);
+            peer.threads.set(view.id, view);
+            yield* start(view);
+            expect(
+              peer.commands.map((c) => (c.type === "thread.turn.start" ? c.message.text : c.type)),
+            ).toEqual(again ? ["Approved"] : ["Approved", "New task"]);
+            return;
+          }
           const saved = decodeRemoteAgent({
             ...queued,
             queuedSends: [...queued.queuedSends, ...peers.slice(33)],

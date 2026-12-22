@@ -119,27 +119,42 @@ const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
 /**
  * What stays queued once a manager is closed. Its requests are cancelled. A
  * finished worker's result is receipted here only, so the bridge sends it to
- * the coordinator.
+ * the coordinator. A replaced message stays until its sender has been told.
  */
 const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled") =>
   record.queuedSends
-    .filter((send) => isQueuedResult(record, send))
-    .map((send) => ({ ...send, handover: send.handover ?? reason }));
+    .filter((send) => isQueuedResult(record, send) || send.superseded)
+    .map((send) => (send.superseded ? send : { ...send, handover: send.handover ?? reason }));
 
 /**
  * Marks requests that waited through a settle as out of date. Results still
- * count, and an attempt that may have arrived needs reconciling instead.
+ * count, and an attempt that may have arrived needs reconciling instead. A
+ * user's decision is never dropped: it wakes the agent ahead of the new message,
+ * while its assignment is still the current one.
  */
-const supersede = (current: RemoteAgentRecord, seen: RemoteAgentRecord): RemoteAgentRecord => ({
-  ...current,
-  queuedSends: current.queuedSends.map((send) =>
-    send.baselineTurnId === undefined &&
-    !isQueuedResult(current, send) &&
-    seen.queuedSends.some((old) => old.messageId === send.messageId)
-      ? { ...send, superseded: true as const }
-      : send,
-  ),
-});
+const supersede = (
+  current: RemoteAgentRecord,
+  seen: RemoteAgentRecord,
+  settledAt: string,
+): RemoteAgentRecord => {
+  const attempted = current.queuedSends.filter((send) => send.baselineTurnId !== undefined);
+  const waiting = current.queuedSends.filter((send) => send.baselineTurnId === undefined);
+  return {
+    ...current,
+    queuedSends: [
+      ...attempted,
+      ...waiting.filter((send) => send.decision).map((send) => ({ ...send, wakes: settledAt })),
+      ...waiting
+        .filter((send) => !send.decision)
+        .map((send) =>
+          !isQueuedResult(current, send) &&
+          seen.queuedSends.some((old) => old.messageId === send.messageId)
+            ? { ...send, superseded: true as const }
+            : send,
+        ),
+    ],
+  };
+};
 
 const replaced = (record: RemoteAgentRecord) => {
   const dropped = record.queuedSends
@@ -2674,12 +2689,19 @@ const make = Effect.gen(function* () {
           prior ||
           latest.deliveredDecision === userDecision.answer ||
           latest.reconciledDecisions?.includes(messageId)
-        )
+        ) {
+          const { settledAt } = view;
+          // Sent again after a settle, the waiting decision wakes the agent.
+          if (prior && settledAt !== null && !input.peer)
+            yield* store
+              .update(record.threadId, (current) => supersede(current, latest, settledAt))
+              .pipe(Effect.mapError(storeFailed));
           return {
             queued: !!prior,
             duplicate: true,
             ...(prior ? { messageId: prior.messageId } : {}),
           };
+        }
       }
       const revision = input.revisionOf
         ? { revisionOf: input.revisionOf, revisionPlacement: placementIdentity(latest) }
@@ -2799,12 +2821,12 @@ const make = Effect.gen(function* () {
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
       // Nothing queued may wake a settled agent, so its owner's new message goes
-      // first and whatever waits follows it.
-      const wakes = view.settledAt !== null && !input.peer;
+      // first and whatever waits follows it. Only a user's decision precedes it.
+      const wakes = input.peer ? null : view.settledAt;
       if (
         (busy ||
           userDecision ||
-          (latest.queuedSends.length > 0 && !wakes) ||
+          latest.queuedSends.some((send) => wakes === null || send.decision) ||
           (input.revisionOf && isContinuation(input.text))) &&
         !answering
       ) {
@@ -2830,7 +2852,7 @@ const make = Effect.gen(function* () {
             const enqueue = wakes ? enqueueWaking : enqueueDecision;
             return {
               ...current,
-              queuedSends: enqueue(wakes ? supersede(current, latest) : current, {
+              queuedSends: enqueue(wakes ? supersede(current, latest, wakes) : current, {
                 ...(userDecision ? { decision: userDecision } : {}),
                 ...managed,
                 ...waking,
@@ -2875,7 +2897,7 @@ const make = Effect.gen(function* () {
       });
       if (wakes && latest.queuedSends.length) {
         const saved = yield* store
-          .update(record.threadId, (current) => supersede(current, latest))
+          .update(record.threadId, (current) => supersede(current, latest, wakes))
           .pipe(Effect.mapError(storeFailed));
         return { queued: false, ...(Option.isSome(saved) ? replaced(saved.value) : {}) };
       }
