@@ -46,6 +46,8 @@ import {
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
   type RemoteAgentRecord,
+  statusLineMessageId,
+  statusReplyText,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -1327,6 +1329,7 @@ describe("Status writes during mixed coordinator turns", () => {
     "stopped after acknowledgment",
     "peer with confirmed steer",
     "user first",
+    "status line reply",
     "result first",
     "queued",
     "synthetic",
@@ -1435,6 +1438,18 @@ describe("Status writes during mixed coordinator turns", () => {
           if (scenario === "projection only before adoption")
             yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.message-sent'`;
           assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          return;
+        }
+        if (scenario === "status line reply") {
+          yield* write();
+          yield* f.startTurn(
+            COORDINATOR,
+            M(statusLineMessageId(PROJECT, "different", "98ab3cee-99ac-47d9-b102-b8613b300cd2")),
+            undefined,
+            statusReplyText("Plan", "What changed?", { statusId: "different" }),
+          );
+          yield* f.beginTurn(COORDINATOR, turn);
+          yield* write();
           return;
         }
         if (scenario === "user first") {

@@ -161,7 +161,7 @@ export const carriedStatusAssignment = (
 const directMessage = (sql: SqlClient.SqlClient) => sql`
   m.role='user' AND m.message_id NOT GLOB 'agent-*' AND m.message_id NOT GLOB 'server:*'
   AND (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
-    OR m.message_id GLOB 'cp-status:*:question:*')
+    OR m.message_id GLOB 'cp-status:*:question:*' OR m.message_id GLOB 'cp-status:*:line:*')
   AND EXISTS (SELECT 1 FROM orchestration_events original
     WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
       AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
