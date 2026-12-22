@@ -32,6 +32,7 @@ import { allowAllAdmission } from "../agentMachines/admission.testHelper.ts";
 import {
   statusReminderMessageId,
   statusStallMessageId,
+  taskHandoffDeliveryId,
   CommandId,
   EventId,
   ProviderDriverKind,
@@ -64,7 +65,8 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import { agentDeliveryStartId, agentPushId } from "./agentProtocol.ts";
-import { recoveryPrefix } from "./handoffRecovery.ts";
+import { reportAssignment } from "./assignmentReceipts.ts";
+import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -1595,25 +1597,28 @@ describe("Status writes in turns the server starts", () => {
         interactionMode: "default",
         createdAt: NOW,
       });
-    const write = f.dispatch({
-      type: "project.status.set",
-      actorThreadId: COORDINATOR,
-      projectId: PROJECT,
-      commandId: CommandId.make("test:server-turn-write"),
-      createdAt: NOW,
-      change: {
-        kind: "upsert",
-        id: "plan",
-        title: "Plan",
-        summary: "Ready for review",
-        statusKind: "in-progress",
-        state: "working",
-      },
-    });
+    const set = (id: string, extra: { readonly agents?: ReadonlyArray<ThreadId> } = {}) =>
+      f.dispatch({
+        type: "project.status.set",
+        actorThreadId: COORDINATOR,
+        projectId: PROJECT,
+        commandId: CommandId.make(f.nextId("server-turn-write")),
+        createdAt: NOW,
+        change: {
+          kind: "upsert",
+          id,
+          title: id,
+          summary: "Ready for review",
+          statusKind: "in-progress",
+          state: "working",
+          ...extra,
+        },
+      });
+    const write = set("plan");
     const refused = Effect.gen(function* () {
       assert.include(String(yield* Effect.flip(write)), "Cannot verify this result");
     });
-    return { ...f, sql, append, start, write, refused };
+    return { ...f, sql, append, start, set, write, refused };
   });
 
   for (const [name, id, source] of [
@@ -1637,14 +1642,138 @@ describe("Status writes in turns the server starts", () => {
   }
 
   test(
-    "allows a handoff notice",
+    "allows a task the user handed over, but not one an agent did",
     Effect.gen(function* () {
       const f = yield* makeServerTurns;
-      const id = M(`${recoveryPrefix}request`);
+      const id = M(taskHandoffDeliveryId(COORDINATOR, "user"));
+      yield* f.append(id);
+      yield* f.withReactor((drain) => drain);
+      assert.strictEqual(yield* f.turnStartsOf(id), 1);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.write;
+      yield* f.endTurn(COORDINATOR, TURN, "Updated");
+      const agents = M(taskHandoffDeliveryId(COORDINATOR, "agent"));
+      yield* f.append(agents, PEER);
+      yield* f.start(agents);
+      yield* f.beginTurn(COORDINATOR, T("agent-handover"));
+      assert.include(String(yield* Effect.flip(f.set("plan"))), "Cannot verify this result");
+    }),
+  );
+
+  /** Two rows, and a handoff notice for the worker on "plan" running as its own turn. */
+  const makeHandoffTurn = Effect.gen(function* () {
+    const f = yield* makeServerTurns;
+    const engine = yield* OrchestrationEngineService;
+    const requestId = M(`cp-agent-message:${COORDINATOR}:review`);
+    yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+    yield* f.set("plan", { agents: [REPORTER] });
+    yield* f.set("other");
+    yield* f.startTurn(REPORTER, requestId, {
+      kind: "agent",
+      threadId: COORDINATOR,
+      replyTo: COORDINATOR,
+      assignmentVersion: 1,
+    });
+    yield* f.beginTurn(REPORTER, T("review"));
+    const report = (
+      viewer: ThreadId,
+      revision: number,
+      state: "accepted" | "blocked" | "not-needed",
+    ) =>
+      reportAssignment(f.sql, engine, PROJECT, viewer, [], {
+        requestId,
+        scopeVersion: 1,
+        revision,
+        state,
+        evidence: state,
+      });
+    assert.isTrue(yield* report(REPORTER, 0, "accepted"));
+    assert.isTrue(yield* report(REPORTER, 1, "blocked"));
+    // A review is only due once the owner's turn is over.
+    yield* f.setSession(REPORTER, "ready", null);
+    const [handoff] = yield* currentHandoffs(f.sql, [], PROJECT);
+    const wake = recoveryWake(handoff!, Date.parse(NOW), 0);
+    assert.notInclude(wake!.text, "cp_status_set");
+    const notice = M(wake!.id);
+    yield* f.append(notice, NOTICE);
+    const begin = Effect.gen(function* () {
+      yield* f.withReactor((drain) => drain);
+      assert.strictEqual(yield* f.turnStartsOf(notice), 1);
+      yield* f.beginTurn(COORDINATOR, TURN);
+    });
+    const refusedRow = (id: string, extra?: Parameters<typeof f.set>[1]) =>
+      Effect.gen(function* () {
+        assert.include(
+          String(yield* Effect.flip(f.set(id, extra))),
+          "A handoff notice can only update the row for its own request",
+        );
+      });
+    return { ...f, begin, report, refusedRow };
+  });
+
+  test(
+    "lets a handoff notice update only its own row, once",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      yield* f.begin;
+      yield* f.refusedRow("other");
+      yield* f.refusedRow("other", { agents: [REPORTER] });
+      yield* f.refusedRow("brand-new");
+      yield* f.set("plan");
+      // That write is itself a newer revision.
+      yield* f.refusedRow("plan");
+    }),
+  );
+
+  test(
+    "refuses a handoff notice a row revised after it was written",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      // The user's own turn edits the row while the notice waits.
+      yield* f.startTurn(COORDINATOR, M("user"));
+      yield* f.beginTurn(COORDINATOR, T("user-turn"));
+      yield* f.set("plan");
+      yield* f.endTurn(COORDINATOR, T("user-turn"), "Edited");
+      yield* f.begin;
+      yield* f.refusedRow("plan");
+    }),
+  );
+
+  test(
+    "refuses a handoff notice whose owner is on two rows",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      yield* f.startTurn(COORDINATOR, M("user"));
+      yield* f.beginTurn(COORDINATOR, T("user-turn"));
+      yield* f.set("other", { agents: [REPORTER] });
+      yield* f.endTurn(COORDINATOR, T("user-turn"), "Edited");
+      yield* f.begin;
+      yield* f.refusedRow("plan");
+      yield* f.refusedRow("other");
+    }),
+  );
+
+  test(
+    "records a receipt in a handoff turn and still updates the row",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      yield* f.begin;
+      assert.isTrue(yield* f.report(COORDINATOR, 2, "not-needed"));
+      yield* f.set("plan");
+    }),
+  );
+
+  test(
+    "refuses a handoff notice whose request cannot be found",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      const id = M(
+        recoveryPrefix + encodeURIComponent(`["${PROJECT}","${COORDINATOR}","gone",1,0]`),
+      );
       yield* f.append(id, NOTICE);
       yield* f.start(id);
       yield* f.beginTurn(COORDINATOR, TURN);
-      yield* f.write;
+      yield* f.refused;
     }),
   );
 
@@ -1660,17 +1789,7 @@ describe("Status writes in turns the server starts", () => {
       yield* f.endTurn(COORDINATOR, TURN, "Updated");
       yield* f.start(REMINDER, "server:after-compaction:2");
       yield* f.beginTurn(COORDINATOR, T("replayed"));
-      const again = yield* Effect.flip(
-        f.dispatch({
-          type: "project.status.set",
-          actorThreadId: COORDINATOR,
-          projectId: PROJECT,
-          commandId: CommandId.make("test:replayed-write"),
-          createdAt: NOW,
-          change: { kind: "remove", id: "plan" },
-        }),
-      );
-      assert.include(String(again), "Cannot verify this result");
+      assert.include(String(yield* Effect.flip(f.set("plan"))), "Cannot verify this result");
     }),
   );
 

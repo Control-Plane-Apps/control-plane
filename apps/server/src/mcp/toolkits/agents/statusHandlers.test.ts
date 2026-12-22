@@ -1089,8 +1089,8 @@ describe("StatusDeadlineReactor", () => {
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
   );
 
-  /** Starts a sent notice as the completion reactor does, then has the coordinator update the board. */
-  const updateOnNotice = (messageId: MessageId) =>
+  /** Starts a sent notice as the completion reactor does, in its own coordinator turn. */
+  const startNotice = (messageId: MessageId) =>
     Effect.gen(function* () {
       yield* dispatch({
         type: "thread.turn.start",
@@ -1117,13 +1117,6 @@ describe("StatusDeadlineReactor", () => {
         },
         createdAt: NOW,
       });
-      yield* (yield* statusTools).set(COORDINATOR, {
-        kind: "in-progress",
-        id: "followed-up",
-        title: "Followed up",
-        summary: "The coordinator acted on the notice.",
-      });
-      expect(statusOf(yield* readMarker(PROJECT_ID), "followed-up").state).toBe("working");
     });
 
   it.effect("wakes home once for a linked start failure without replaying the assignment", () =>
@@ -1142,6 +1135,15 @@ describe("StatusDeadlineReactor", () => {
           assignment: { requestId, action: "Review", since: NOW, outcome: "failed" },
         });
         yield* store.put(record);
+        const tools = yield* statusTools;
+        const lost = {
+          kind: "in-progress",
+          id: "lost",
+          title: "Lost",
+          summary: "Starting.",
+          agents: [ThreadId.make(record.threadId)],
+        } as const;
+        yield* tools.set(COORDINATOR, lost);
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* reactor.sweep;
         yield* reactor.sweep;
@@ -1154,7 +1156,12 @@ describe("StatusDeadlineReactor", () => {
         expect(notices[0]?.text).toContain("Provider failed to start");
         expect(notices[0]?.text).toContain(requestId);
         expect(yield* store.list).toEqual([record]);
-        yield* updateOnNotice(notices[0]!.messageId);
+        yield* startNotice(notices[0]!.messageId);
+        const elsewhere = { kind: "in-progress", id: "new", title: "New", summary: "New" } as const;
+        expect((yield* tools.set(COORDINATOR, elsewhere).pipe(Effect.flip)).message).toContain(
+          "can only update the row for its own request",
+        );
+        yield* tools.set(COORDINATOR, { ...lost, summary: "It never started." });
       }),
     ),
   );
@@ -1234,11 +1241,22 @@ describe("StatusDeadlineReactor", () => {
         expect(decision?.deadlineHandled?.outcome).toBe("reminded");
         // Still waiting on the user: a reminder never answers the question.
         expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").state).toBe("needs-you");
-        // The turn may update the board, and the question is still the user's.
-        yield* updateOnNotice(sent[0]!.messageId);
+        // The turn may update the row but cannot record an answer for the user.
+        yield* startNotice(sent[0]!.messageId);
+        const confirm = {
+          kind: "decide",
+          id: "payouts",
+          confirmAnswer: { messageId: sent[0]!.messageId, openedAt: decision!.openedAt },
+        } as const;
+        expect((yield* tools.set(COORDINATOR, confirm).pipe(Effect.flip)).message).toContain(
+          "Review the current answer before confirming receipt.",
+        );
+        yield* tools.set(COORDINATOR, { kind: "decide", id: "payouts", summary: "Still waiting." });
         const open = statusOf(yield* readMarker(PROJECT_ID), "payouts");
-        expect(open.state).toBe("needs-you");
+        expect(open).toMatchObject({ state: "needs-you", summary: "Still waiting." });
         expect(open.decision?.answeredAt).toBeUndefined();
+        expect(open.decision?.answeredWith).toBeUndefined();
+        expect(open.decision?.answerMessageId).toBeUndefined();
       }),
     ),
   );
@@ -1351,7 +1369,13 @@ describe("StatusDeadlineReactor", () => {
         expect(
           statusOf(yield* readMarker(PROJECT_ID), "payouts").decision?.deadlineHandled,
         ).toMatchObject({ outcome: "accepted" });
-        yield* updateOnNotice(sent!.messageId);
+        yield* startNotice(sent!.messageId);
+        const acted = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "payouts",
+          summary: "Piloting with 5 inspectors.",
+        });
+        expect(acted.status?.state).toBe("working");
       }),
     ),
   );

@@ -212,6 +212,37 @@ export const currentHandoffs = (
 
 export const recoveryPrefix = STATUS_MESSAGE_PREFIX + "handoff:";
 
+// The notice id names its request and scope. Resolve them against the receipts
+// that produced it, so the notice's text is never read as evidence. A replaced
+// scope or a request with no single owner resolves to nothing.
+export const noticeHandoff = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[],
+  id: string,
+  project: ProjectId,
+  coordinator: ThreadId,
+) {
+  const phases = yield* readHandoffs(sql, project, true);
+  const ordinary = yield* assignmentEvidence(sql, project, coordinator, records, true);
+  const [match, extra] = [
+    ...phases,
+    ...ordinary.map((q) => ({
+      request: q.requestId,
+      version: q.scopeVersion,
+      target: q.targetId,
+      assignment: q.assignmentId,
+    })),
+  ].filter((row) =>
+    id.startsWith(
+      recoveryPrefix +
+        encodeURIComponent(
+          JSON.stringify([project, coordinator, row.request, row.version]).slice(0, -1) + ",",
+        ),
+    ),
+  );
+  return extra ? undefined : match;
+});
+
 // Older IDs appended the state and reason. A changed explanation does not
 // create another outstanding request, even after the server restarts.
 export const alreadyNotified = (sql: SqlClient.SqlClient, id: string) => {

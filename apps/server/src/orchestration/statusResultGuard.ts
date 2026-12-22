@@ -22,6 +22,7 @@ import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.t
 import { isActiveManager, remotePhase, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
+import { noticeHandoff, recoveryPrefix } from "./handoffRecovery.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
 import {
   AGENT_DELIVERY_START_PREFIX,
@@ -170,15 +171,14 @@ const directMessage = (sql: SqlClient.SqlClient) => sql`
         OR (json_extract(m.source_json,'$.kind')='remote-user'
           AND json_extract(original.payload_json,'$.source.kind')='remote-user')))`;
 
-// A schedule, deadline reminder, handoff notice or stall nudge this server wrote
-// for the coordinator. It may update Status but is never the user speaking, so
-// keep it out of directMessage and acceptedDirectSteer. The id proves nothing:
-// clients choose their own message and command ids. Only the internal append
-// command stamps deferredTurn, and every agent or peer append names its sender.
+// A schedule, deadline reminder, handoff notice, stall nudge or task the user
+// handed over, written by this server for the coordinator. It may update Status
+// but is never the user speaking, so keep it out of directMessage and
+// acceptedDirectSteer. The id proves nothing: clients choose their own message
+// and command ids. Only the internal append stamps deferredTurn under the
+// message's own command id, and every agent or peer append names its sender.
 const serverNotice = (sql: SqlClient.SqlClient) => sql`
-  m.role='user' AND (m.message_id GLOB ${SCHEDULE_MESSAGE_PREFIX + "*"}
-    OR m.message_id GLOB ${STATUS_MESSAGE_PREFIX + "*"})
-  AND json_extract(m.source_json,'$.kind')='agent' AND json_type(m.source_json,'$.threadId') IS NULL
+  m.role='user'
   AND EXISTS (SELECT 1 FROM orchestration_events original
     WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
       AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
@@ -186,8 +186,15 @@ const serverNotice = (sql: SqlClient.SqlClient) => sql`
       AND json_extract(original.metadata_json,'$.deferredTurn')=1
       AND json_extract(original.payload_json,'$.messageId')=m.message_id
       AND json_extract(original.payload_json,'$.role')='user'
-      AND json_extract(original.payload_json,'$.source.kind')='agent'
-      AND json_type(original.payload_json,'$.source.threadId') IS NULL)
+      AND (((m.message_id GLOB ${SCHEDULE_MESSAGE_PREFIX + "*"}
+          OR m.message_id GLOB ${STATUS_MESSAGE_PREFIX + "*"})
+        AND json_extract(m.source_json,'$.kind')='agent'
+        AND json_type(m.source_json,'$.threadId') IS NULL
+        AND json_extract(original.payload_json,'$.source.kind')='agent'
+        AND json_type(original.payload_json,'$.source.threadId') IS NULL)
+      -- An agent's handover names its sender. The user's has no source.
+      OR (m.message_id GLOB 'cp-send:*:task-handoff:*' AND m.source_json IS NULL
+        AND json_type(original.payload_json,'$.source') IS NULL)))
   AND (request.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id
     -- Compaction reissues a start it held. A notice that already ran cannot return.
     OR (request.command_id GLOB 'server:after-compaction:*'
@@ -242,6 +249,36 @@ const acceptedDirectSteer = (
               json_extract(transition.payload_json,'$.session.status') IS NOT 'running'
               OR json_extract(transition.payload_json,'$.session.activeTurnId') IS NOT ${turn}))))
     LIMIT 1`.pipe(Effect.map((rows) => rows.length > 0));
+
+// A handoff notice grants no authority. It may update only the row for its own
+// request, and only at the revision that stood when the notice was written.
+const permitsHandoffWrite = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { projectId, change }: Extract<OrchestrationCommand, { type: "project.status.set" }>,
+  coordinator: ThreadId,
+  notice: string,
+  placements: Effect.Effect<readonly RemoteAgentRecord[], RemoteAgentStoreError>,
+) {
+  const refused =
+    "A handoff notice can only update the row for its own request, unchanged since the notice. Record receipts with cp_agent_receipt." as const;
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  if (board?.coordinatorThreadId !== coordinator) return refused;
+  const handoff = yield* noticeHandoff(sql, yield* placements, notice, projectId, coordinator);
+  if (!handoff) return refused;
+  const exact = board.statuses?.filter((s) => s.id === handoff.assignment) ?? [];
+  // A thread link alone cannot distinguish concurrent assignments.
+  const [row, extra] = exact.length ? exact : openStatusesForAgent(board.statuses, handoff.target);
+  if (!row || extra || row.id !== change.id || row.decision) return refused;
+  const [current] = yield* sql`SELECT 1 FROM orchestration_events notice
+    WHERE notice.aggregate_kind='thread' AND notice.stream_id=${coordinator}
+      AND notice.event_type='thread.message-sent' AND notice.command_id=${notice}
+      AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
+        WHERE aggregate_kind='project' AND stream_id=${projectId}
+          AND event_type='project.status-updated'
+          AND json_extract(payload_json,'$.statusId')=${row.id})`;
+  return current ? true : refused;
+});
 
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
@@ -307,6 +344,15 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
         AND m.message_id=json_extract(request.payload_json,'$.messageId')
       WHERE request.sequence=${start.sequence}
         AND ((${directMessage(sql)}) OR (${serverNotice(sql)}))`;
+    if (permitted && start.messageId.startsWith(recoveryPrefix))
+      return yield* permitsHandoffWrite(
+        sql,
+        model,
+        command,
+        actorThreadId,
+        start.messageId,
+        placements,
+      );
     return !!permitted;
   }
   const [delivery] = yield* sql<{ sender: string | null }>`
