@@ -1,9 +1,12 @@
+import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   groupProjectManagers,
   menuRunState,
   managerRows,
+  projectMenuAgents,
   managerRunState,
   settledProjectMenuAgents,
   visibleWorkers,
@@ -69,6 +72,12 @@ describe("groupProjectManagers", () => {
 
 describe("managerRunState", () => {
   const stateOf = (worker: { state: AgentRunState }) => worker.state;
+
+  it("keeps manager attention visible and announced while a worker runs", () => {
+    for (const own of ["needs-you", "failed"] as const) {
+      expect(managerRunState(own, [{ state: "working" }], stateOf)).toBe(own);
+    }
+  });
 
   it("is working while the manager or any worker works", () => {
     expect(managerRunState(null, [{ state: "finished" }, { state: "working" }], stateOf)).toBe(
@@ -267,5 +276,76 @@ describe("phone manager rows", () => {
         null,
       ),
     ).toBe("failed");
+  });
+});
+
+describe("projectMenuAgents", () => {
+  it.each([true, false])("keeps an unread linked result outside idle (worker: %s)", (worker) => {
+    const before = "2026-12-01T09:00:00Z";
+    const completedAt = "2026-12-01T10:00:00Z";
+    const home = EnvironmentId.make("home");
+    const linked = EnvironmentId.make("linked");
+    const manager = ThreadId.make("manager");
+    const id = ThreadId.make("result");
+    const project = {
+      environmentId: home,
+      id: ProjectId.make("project"),
+      title: "Project",
+      workspaceRoot: "/project",
+      assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+      remoteAgents: [
+        {
+          threadId: id,
+          machineId: linked,
+          machineLabel: "Linked",
+          title: "Result",
+          createdAt: before,
+          lastActivityAt: completedAt,
+          endedAt: null,
+          state: "open",
+          phase: "completed",
+          ...(worker ? { createdByThreadId: manager } : {}),
+        },
+      ],
+    } as EnvironmentProject;
+    const local = {
+      environmentId: home,
+      id: manager,
+      projectId: project.id,
+      archivedAt: null,
+      session: null,
+      latestTurn: null,
+      backgroundLiveness: null,
+      updatedAt: before,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+    } as EnvironmentThreadShell;
+    const remote = {
+      ...local,
+      environmentId: linked,
+      id,
+      projectId: ProjectId.make("destination"),
+      updatedAt: completedAt,
+      latestTurn: { state: "completed", completedAt },
+    } as EnvironmentThreadShell;
+    const agents = projectMenuAgents(
+      project,
+      [{ ...project, environmentId: linked, remoteAgents: [] }, project],
+      [
+        ...(worker ? [local] : []),
+        remote,
+        { ...local, id, environmentId: EnvironmentId.make("other") },
+        { ...local, environmentId: linked },
+        { ...local, projectId: ProjectId.make("other") },
+      ],
+    );
+    const rows = (visited: string) => {
+      const stateOf = (thread: EnvironmentThreadShell) => menuRunState(thread, visited, project);
+      return managerRows(groupProjectManagers(agents, stateOf), stateOf);
+    };
+    expect(rows(before)).toMatchObject([
+      { manager: { id: worker ? manager : id }, workers: worker ? [{ id }] : [] },
+    ]);
+    expect(rows(completedAt)).toEqual([{ idleCount: 1 }]);
   });
 });

@@ -1,4 +1,3 @@
-import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import { StackActions } from "@react-navigation/native";
 import { useMemo } from "react";
@@ -11,7 +10,7 @@ import { PhoneSideMenu, PhoneSideMenuRow, type PhoneSideMenuAction } from "../la
 import { useAppNavigation } from "../threads/sidebar-navigation-shell";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 import { ProjectManagersSection } from "./ProjectManagersSection";
-import { settledProjectMenuAgents } from "./projectManagers.logic";
+import { projectMenuAgents, settledProjectMenuAgents } from "./projectManagers.logic";
 import { projectSideMenuCapabilities } from "./projectPhoneChrome.logic";
 import { useProjectActions } from "./useProjectActions";
 
@@ -42,12 +41,7 @@ export function ProjectSideMenu(props: {
   // Only computed while open: the partition walks every shell.
   const { agents, settled } = useMemo(() => {
     if (!props.open) return NO_AGENTS;
-    const scoped = projects.filter((p) => p.environmentId === project.environmentId);
-    const scopedThreads = threads.filter((t) => t.environmentId === project.environmentId);
-    const entry = partitionAssistants(scoped, scopedThreads, null).assistants.find(
-      (candidate) => candidate.project.id === project.id,
-    );
-    const all = entry?.agents ?? [];
+    const all = projectMenuAgents(project, projects, threads);
     // Settled agents live on the Settled screen, as on Home; the menu lists the rest.
     return {
       agents: all,
@@ -57,15 +51,7 @@ export function ProjectSideMenu(props: {
         supportsSettlement: capabilities.settlement.has(project.environmentId),
       }),
     };
-  }, [
-    capabilities.settlement,
-    capabilities.snooze,
-    project.environmentId,
-    project.id,
-    projects,
-    threads,
-    props.open,
-  ]);
+  }, [capabilities.settlement, capabilities.snooze, project, projects, threads, props.open]);
   const listedCount = agents.length - settled.size;
 
   const actions = useMemo<PhoneSideMenuAction[]>(

@@ -2,14 +2,28 @@
 // (boards Clean-Phone-1 to 4).
 
 import {
+  partitionAssistants,
   sectionAssistantAgents,
   type AssistantAgentSectionInput,
 } from "@cp/client-runtime/state/assistants";
 
+import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import {
   resolveSidebarTitleState,
   type SidebarTitleState,
 } from "@cp/client-runtime/state/thread-status";
+
+export function projectMenuAgents(
+  selected: Pick<EnvironmentProject, "environmentId" | "id">,
+  projects: readonly EnvironmentProject[],
+  threads: readonly EnvironmentThreadShell[],
+) {
+  const project = projects.find(
+    (p) => p.environmentId === selected.environmentId && p.id === selected.id,
+  );
+  // Keep linked shells for unread turns. The partition matches placements by machine and thread.
+  return project ? (partitionAssistants([project], threads, null).assistants[0]?.agents ?? []) : [];
+}
 
 export type AgentRunState = Exclude<SidebarTitleState, "idle"> | null;
 
@@ -125,15 +139,14 @@ export function groupProjectManagers<T extends ManagedThread>(
 }
 
 /**
- * A manager row's dot: working while it or any of its workers is working,
- * otherwise its own state. Finished workers do not light the manager.
+ * Manager attention takes priority over worker activity in both the row and its spoken label.
  */
 export function managerRunState<T>(
   own: AgentRunState,
   workers: ReadonlyArray<T>,
   stateOf: (thread: T) => AgentRunState,
 ): AgentRunState {
-  if (own === "working") return own;
+  if (own === "needs-you" || own === "failed" || own === "working") return own;
   return workers.some((worker) => stateOf(worker) === "working") ? "working" : own;
 }
 
