@@ -2094,6 +2094,37 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
+  it.effect("moves a line between releases in the turn the user asked for it", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const outcomes = ["Built", "Tested", "In the build"].map((label) => ({
+          label,
+          complete: false,
+        }));
+        yield* tools.set(COORDINATOR, {
+          ...DONE,
+          kind: "in-progress",
+          outcomes,
+          nextDeploy: false,
+        });
+        yield* userMessage("Put payouts in the next deploy");
+        const move = (change: { nextDeploy?: boolean; deployVersion?: string }) =>
+          tools
+            .set(COORDINATOR, { id: "payouts", kind: "in-progress", ...change })
+            .pipe(Effect.andThen(payouts));
+        expect(yield* move({ nextDeploy: true, deployVersion: "1.2.3" })).toMatchObject({
+          nextDeploy: true,
+          deployVersion: "1.2.3",
+        });
+        expect((yield* move({ deployVersion: "1.3.0" })).deployVersion).toBe("1.3.0");
+        const out = yield* move({ nextDeploy: false });
+        expect(out.nextDeploy).toBe(false);
+        expect(out).not.toHaveProperty("deployVersion");
+      }),
+    ),
+  );
+
   it.effect("reopens only what was closed, never what the user checked off", () =>
     withSeededEngine(
       Effect.gen(function* () {
