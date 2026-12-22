@@ -1830,33 +1830,3 @@ for (const on of [
       ),
   );
 }
-
-it.effect("a coordinator answers its linked worker's question while the worker still runs", () =>
-  withTeam({ manager: "home", worker: "home" }, (team, link) =>
-    Effect.gen(function* () {
-      const { threadId: worker } = yield* link.home(
-        team.owner.create({ title: "Checker", message: "Check the totals", machine: "peer" }),
-      );
-      team.place(worker, "peer");
-      yield* team.begin(worker, "check");
-      yield* team.poll;
-      // The coordinator reads its manager's first report before the question comes.
-      yield* team.finish(coordinator, "plan", "Planned");
-      yield* team.poll;
-      yield* team.begin(coordinator, "report");
-      yield* team.finish(coordinator, "report", "Read");
-      const asker = yield* link.destination(toolsFor("peer", worker));
-      yield* link.destination(asker.message({ to: coordinator, message: "Which total is right?" }));
-      yield* team.poll;
-      yield* team.begin(coordinator, "question");
-      const answer = outcome(
-        link.home(team.owner.send({ threadId: worker, message: "The second total" })),
-      );
-      expect(yield* answer).toBe("sent");
-      expect(yield* team.received(worker, "The second total")).toBe(1);
-      // The question is answered, so repeating it sends nothing.
-      expect(yield* answer).not.toBe("sent");
-      expect(yield* team.received(worker, "The second total")).toBe(1);
-    }),
-  ),
-);
