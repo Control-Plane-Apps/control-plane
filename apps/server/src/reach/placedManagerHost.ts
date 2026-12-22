@@ -15,7 +15,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { isActivePlacement, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
-import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import { couldNotCheck, RemoteAgents } from "../agentMachines/RemoteAgents.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { makeAgentHandlers } from "../mcp/toolkits/agents/handlers.ts";
 import {
@@ -185,7 +185,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         (error) =>
           new AgentsUnavailableError(
             isPeerError(error)
-              ? { detail: `Could not verify the linked manager. ${error.detail}` }
+              ? {
+                  detail: `Could not verify the linked manager on ${request.caller.label}. ${error.detail} Try again once that machine answers.`,
+                }
               : {},
           ),
       ),
@@ -197,7 +199,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
     };
 
     const send = Effect.fn("PlacedManager.send")(function* (target: Send) {
-      const { caller, project } = yield* authority.validate;
+      const { caller, project } = yield* authority.validate.pipe(
+        Effect.mapError((error) => opFailed(error.message, true)),
+      );
       const denied = opFailed("Only a one-off agent you manage can receive this request.", true);
       const attempt = (id: string) => (target.retryId ? `${id}:retry:${target.retryId}` : id);
       const settledAlready = (title: string) =>
@@ -307,7 +311,19 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           (record.state !== "open" && record.state !== "settled")
         )
           return yield* denied;
-        const shell = yield* machines.shell(record.machineId, { fresh: true });
+        const shell = yield* machines
+          .shell(record.machineId, { fresh: true })
+          .pipe(
+            Effect.mapError((error) =>
+              opFailed(
+                couldNotCheck(
+                  record.title,
+                  `Could not reach ${record.machineLabel}: ${error.detail}`,
+                ),
+                true,
+              ),
+            ),
+          );
         const worker = shell.threads.find(
           (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
         );
@@ -352,18 +368,20 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             return yield* notLatest(record.title);
           const latest =
             !ordinary &&
-            (yield* remote.verifyRevision(
-              record,
-              {
-                requestId: MessageId.make(assignment),
-                turnId: worker.latestTurn.turnId,
-                recipient: caller.id,
-                machineId: record.machineId,
-                projectId: worker.projectId,
-                peerCreatedAt: worker.createdAt,
-              },
-              true,
-            ));
+            (yield* remote
+              .verifyRevision(
+                record,
+                {
+                  requestId: MessageId.make(assignment),
+                  turnId: worker.latestTurn.turnId,
+                  recipient: caller.id,
+                  machineId: record.machineId,
+                  projectId: worker.projectId,
+                  peerCreatedAt: worker.createdAt,
+                },
+                true,
+              )
+              .pipe(Effect.mapError((error) => opFailed(error.detail, true))));
           if (!latest && !answer) return yield* notLatest(record.title);
           ordinary = !latest;
         }

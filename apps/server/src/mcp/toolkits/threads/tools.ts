@@ -119,10 +119,11 @@ export type ThreadSendResult = typeof ThreadSendResult.Type;
 
 export class PeerMessagingUnavailableError extends Schema.TaggedError<PeerMessagingUnavailableError>()(
   "PeerMessagingUnavailableError",
-  {},
+  /** Set when the Project could not be checked, which proves nothing about it. */
+  { detail: Schema.optionalKey(Schema.String) },
 ) {
   override get message(): string {
-    return "Only threads in a Control Plane Project can message its agents.";
+    return this.detail ?? "Only threads in a Control Plane Project can message its agents.";
   }
 }
 

@@ -133,6 +133,10 @@ const unavailable = (label: string, error: PeerError) =>
           : `Could not reach ${label}: ${error.detail}`,
   });
 
+/** The machine did not answer a check that comes before a send, which proves nothing about the agent. */
+export const couldNotCheck = (title: string, detail: string) =>
+  `Control Plane could not check the latest work of "${title}". ${detail} Nothing was sent. Send it again once that machine answers.`;
+
 const placementIdentity = (record: RemoteAgentRecord) => ({
   createdAt: record.createdAt,
   peerCreatedAt: record.peerCreatedAt ?? record.createdAt,
@@ -393,12 +397,16 @@ export interface RemoteAgentsShape {
     { readonly phase: AgentPhase; readonly turns: ReadonlyArray<RemoteReadTurn> },
     RemoteAgentError
   >;
-  /** Re-read the original assignment after its delivery, never the most recent turn by implication. */
+  /**
+   * Re-read the original assignment after its delivery, never the most recent turn by implication.
+   * False means the machine answered and it does not match. A failed read is an error that
+   * proves nothing was sent.
+   */
   readonly verifyRevision: (
     record: RemoteAgentRecord,
     binding: NonNullable<OrchestrationAgentMessageSource["linkedResult"]>,
     resume?: boolean,
-  ) => Effect.Effect<boolean>;
+  ) => Effect.Effect<boolean, RemoteAgentError>;
   readonly stop: (
     record: RemoteAgentRecord,
     options: LifecycleOptions,
@@ -3139,7 +3147,9 @@ const make = Effect.gen(function* () {
           return false;
         // Thread detail does not say why a session stopped. Only the shell does.
         if (resume && detail.thread.session && detail.thread.session.status !== "ready") {
-          const shell = yield* machines.shell(record.machineId, { fresh: true });
+          const shell = yield* machines
+            .shell(record.machineId, { fresh: true })
+            .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
           const live = livePlacement(shell, record);
           if (!live || !isAsleep(live)) return false;
         }
@@ -3167,7 +3177,15 @@ const make = Effect.gen(function* () {
                 : t.verifiedEdit === true),
           ) === true
         );
-      }).pipe(Effect.orElseSucceed(() => false)),
+      }).pipe(
+        Effect.mapError(
+          (error) =>
+            new RemoteAgentError({
+              detail: couldNotCheck(record.title, error.detail),
+              turnRefused: true,
+            }),
+        ),
+      ),
     stop: (record, options) =>
       write(
         record.homeProjectId,

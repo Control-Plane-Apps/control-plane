@@ -664,6 +664,7 @@ export const make = Effect.gen(function* () {
       if (machine === undefined) {
         return yield* opFailed(
           `This machine has not linked ${request.caller.label} back, so it cannot confirm who is asking. On ${request.caller.label}, use Settings, Connections, Agent machines, Add machine with "Let that machine reach this one too" on, or "Let this machine reach ${request.caller.label}" on its row.`,
+          true,
         );
       }
       if (wasAccepted(machine.id, request.requestId, DateTime.toEpochMillis(yield* DateTime.now))) {
@@ -687,11 +688,15 @@ export const make = Effect.gen(function* () {
           Effect.mapError((error) =>
             opFailed(
               `Could not confirm with ${machine.label} that it sent this request, so nothing was done: ${error.detail}`,
+              true,
             ),
           ),
         );
       if (!answer.sent) {
-        return yield* opFailed(`${machine.label} did not send this request, so nothing was done.`);
+        return yield* opFailed(
+          `${machine.label} did not send this request, so nothing was done.`,
+          true,
+        );
       }
       // Spent only once confirmed: a link back that relinks first confirms again over the new link.
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);

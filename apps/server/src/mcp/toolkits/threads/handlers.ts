@@ -44,6 +44,7 @@ import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { hasCheckpointedEdit } from "../../../orchestration/ActivityPayloadProjection.ts";
@@ -158,7 +159,9 @@ const provenUnsent = (error: object) =>
   ("unsent" in error && error.unsent === true) ||
   ("_tag" in error &&
     (error._tag === "AgentCapacityDeferred" ||
-      error._tag === "OrchestrationCommandInvariantError"));
+      error._tag === "OrchestrationCommandInvariantError" ||
+      // The call to the manager's home was never made.
+      error._tag === "AgentsUnavailableError"));
 
 const encodeManagedSendKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -695,6 +698,13 @@ const make = Effect.gen(function* () {
           },
         };
     }
+    // An unanswered check happens before any delivery, so the same message may be sent again.
+    const held = reservation;
+    const checkRevision = (...args: Parameters<typeof remote.verifyRevision>) =>
+      remote.verifyRevision(...args).pipe(
+        Effect.tapError(() => (held ? releaseRefused(sender.id, held) : Effect.void)),
+        Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+      );
     const source = trigger?.source;
     if (
       !explicit &&
@@ -1038,7 +1048,7 @@ const make = Effect.gen(function* () {
           binding.recipient === sender.id &&
           managedRequest.threadId === target &&
           managedRequest.homeProjectId === sender.projectId &&
-          (yield* remote.verifyRevision(managedRequest, binding, continuing))
+          (yield* checkRevision(managedRequest, binding, continuing))
         )
           editTurn = binding.turnId;
       }
@@ -1075,7 +1085,7 @@ const make = Effect.gen(function* () {
           binding.projectId === owned.peerProjectId &&
           binding.peerCreatedAt === (owned.peerCreatedAt ?? owned.createdAt)
         ) {
-          const latest = yield* remote.verifyRevision(owned, binding, true);
+          const latest = yield* checkRevision(owned, binding, true);
           ordinary = !latest && !reservation;
           if (latest || ordinary) completed = binding.turnId;
         } else if (
@@ -1487,11 +1497,17 @@ const make = Effect.gen(function* () {
                 peer: { ...peer, machine: peer.machine ?? machine.label },
               })),
             ),
-            Effect.orElseSucceed(() => []),
+            Effect.result,
           ),
         { concurrency: 2 },
       );
-      return groups.flat();
+      const homes = groups.flatMap((group) => (Result.isSuccess(group) ? group.success : []));
+      // Without a known home every link is asked, and a refusal there only means
+      // that machine is not the home. Silence never means that.
+      const failure = groups
+        .flatMap((group) => (Result.isFailure(group) ? [group.failure] : []))
+        .find((error) => homeId || error.kind !== "refused");
+      return { homes, ...(failure ? { unchecked: failure } : {}) };
     });
 
   const placementHomeOf = (sender: OrchestrationThreadShell) =>
@@ -1530,6 +1546,7 @@ const make = Effect.gen(function* () {
     // Resolve once for this operation. Only list discovery can fall back to
     // the original home. Never replay a send on an ambiguous response.
     let homes: readonly HomePeer[] = [];
+    let unchecked: ReachError | undefined;
     if (placed?.machineId && placed.projectId && Option.isSome(workerSql)) {
       const [direct] = yield* workerSql.value<DirectHome>`
         SELECT origin, home, destination, target, move_id FROM worker_return_routes
@@ -1537,12 +1554,20 @@ const make = Effect.gen(function* () {
           AND origin=${placed.machineId} AND home=${placed.projectId}`.pipe(
         Effect.mapError((cause) => new ThreadSendFailedError({ cause })),
       );
-      if (direct) homes = yield* homePeers(sender, direct.destination, direct);
+      if (direct) ({ homes, unchecked } = yield* homePeers(sender, direct.destination, direct));
     }
-    if (!homes.length && placed) homes = yield* homePeers(sender, placed.machineId);
+    if (!homes.length && placed) {
+      const original = yield* homePeers(sender, placed.machineId);
+      homes = original.homes;
+      unchecked = original.unchecked ?? unchecked;
+    }
     const scope = peerScopeOf(sender, project);
     if (homes.length > 0 || placed || scope === null) {
       const coordinator = homes.find((item) => item.peer.role === "coordinator");
+      if (!coordinator && unchecked)
+        return yield* new PeerMessagingUnavailableError({
+          detail: `Control Plane could not check this agent's Project with ${unchecked.machineLabel}, so nothing was done. ${unchecked.detail} Try again once that machine answers.`,
+        });
       if (!coordinator || homes.some((item) => item.machine.id !== coordinator.machine.id))
         return yield* new PeerMessagingUnavailableError({});
       return {
@@ -1692,7 +1717,10 @@ const make = Effect.gen(function* () {
       });
       if (reply.completedAnswer) {
         const manager = sql && (yield* verifiedRemoteManager(sql, sender.id));
-        if (!manager) return yield* followUpDenied();
+        if (!manager) {
+          if (reply.revision) yield* releaseRevision(sender.id, reply.revision);
+          return yield* followUpDenied();
+        }
         const sent = yield* callManagerHome(
           reach,
           sender,
@@ -2339,17 +2367,17 @@ const make = Effect.gen(function* () {
             );
           }
           if (input.followUp) return yield* followUpDenied();
-          return yield* toSendFailure(
-            Effect.gen(function* () {
-              const { scope, homes } = yield* requirePeerScope();
-              const target = yield* resolvePeer(scope, ref, homes);
-              const result = yield* sendPeer(scope, target, input.message, true);
-              return {
-                threadId: result.threadId,
-                threadTitle: result.title,
-                queued: result.queued,
-              };
-            }),
+          return yield* Effect.gen(function* () {
+            const { scope, homes } = yield* requirePeerScope();
+            const target = yield* resolvePeer(scope, ref, homes);
+            const result = yield* sendPeer(scope, target, input.message, true);
+            return {
+              threadId: result.threadId,
+              threadTitle: result.title,
+              queued: result.queued,
+            };
+          }).pipe(
+            Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.message })),
           );
         }
         const localTitleMatch =
