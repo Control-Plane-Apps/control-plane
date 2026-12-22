@@ -19,6 +19,8 @@ import {
   type Evidence,
 } from "./statusModel.ts";
 
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeOutput = Schema.decodeSync(Schema.fromJsonString(statusOutput));
 const row: ProjectStatus = {
   id: "feature",
   title: "Calendar links",
@@ -99,12 +101,10 @@ describe("plain progress from untrusted reports", () => {
             [{ ...report(text), from }],
             [{ ...unsafe, statusKind }],
           );
+          // Nothing usable was said, so the row keeps its own wording.
+          if (!change) continue;
           expect(change, text).toMatchObject({ title: row.title, statusKind: row.kind });
-          const write = statusWrite(row, change!);
-          if (!write) {
-            expect(change?.update).toContain("The team reported progress.");
-            continue;
-          }
+          const write = statusWrite(row, change)!;
           expect(write.change).not.toHaveProperty("outcomes");
           expect(write?.change).not.toHaveProperty("waitingOn");
           expect(
@@ -305,6 +305,92 @@ describe("plain progress from untrusted reports", () => {
       expect(validatedChanges([row], [build], changes)[0]?.update).toBe("Checks passed.");
     }),
   );
+  it.effect("drops or repairs one malformed change without losing the rest of the batch", () =>
+    Effect.gen(function* () {
+      const other = { ...row, id: "search", title: "Search" };
+      const good = {
+        id: other.id,
+        title: other.title,
+        statusKind: "in-progress",
+        progress: "Search highlights matched words.",
+      };
+      const progress = "Checks failed because the license is missing.";
+      const change = { id: row.id, title: row.title, statusKind: "waiting", progress };
+      const events = [
+        report("Checks failed. The license is missing."),
+        { ...report("Search highlights matched words."), ids: [other.id] },
+      ];
+      for (const [slip, fixed] of [
+        [{ statusKind: "hold" }, { statusKind: "waiting", signal: "hold" }],
+        [
+          { statusKind: "risk", signal: "It failed." },
+          { statusKind: "waiting", signal: "risk" },
+        ],
+        [{ signal: "The license is missing." }, { statusKind: "waiting" }],
+        [{ signal: null, protectedClaims: null }, { statusKind: "waiting" }],
+        [{ statusKind: "blocked" }, undefined],
+        [{ statusKind: "decide" }, undefined],
+        [{ statusKind: "your-move" }, undefined],
+        [{ question: "Renew it?" }, undefined],
+        [{ progress: "" }, undefined],
+      ] as const) {
+        const raw = encodeJson({ changes: [{ ...change, ...slip }, good] });
+        for (const reply of [raw, "```json\n" + raw + "\n```"]) {
+          const { changes } = yield* parseChanges(reply);
+          expect(changes, raw).toStrictEqual([
+            ...(fixed ? [{ id: row.id, title: row.title, progress, ...fixed }] : []),
+            good,
+          ]);
+          expect(validatedChanges([row, other], events, changes).at(-1)?.update).toBe(
+            good.progress,
+          );
+        }
+        const provider = decodeOutput(raw);
+        expect(provider.changes).toHaveLength(fixed ? 2 : 1);
+      }
+    }),
+  );
+  it.effect("gives a repaired hold no more authority than the evidence supports", () =>
+    Effect.gen(function* () {
+      const { changes } = yield* parseChanges(
+        encodeJson({
+          changes: [{ id: row.id, title: row.title, statusKind: "hold", progress: "Links open." }],
+        }),
+      );
+      const [change] = validatedChanges([row], [report("Links open in the app.")], changes);
+      expect(change).toMatchObject({ statusKind: "in-progress", update: "Links open." });
+      expect(change).not.toHaveProperty("signal");
+      for (const kind of ["done", "your-move"] as const) {
+        const stored = { ...row, kind };
+        const [guarded] = validatedChanges([stored], [report("Links open in the app.")], changes);
+        expect(statusWrite(stored, guarded!)?.change).toEqual({
+          kind: "upsert",
+          id: row.id,
+          update: "Links open.",
+        });
+      }
+    }),
+  );
+  it("keeps the current summary when the proposed wording cannot be used", () => {
+    const rejected = { ...active, progress: "Receipt abcdef012 (scope v2)." };
+    for (const kind of ["in-progress", "queued", "waiting"] as const)
+      expect(
+        validatedChanges(
+          [{ ...row, kind }],
+          [report("The importer handles more files.")],
+          [{ ...rejected, statusKind: kind }],
+        ),
+      ).toEqual([]);
+    // A stock activity phrase goes to history without replacing the summary.
+    expect(
+      validatedChanges([row], [report("Calendar links are being tested.")], [rejected]),
+    ).toMatchObject([{ summary: row.summary, update: "The change is being tested." }]);
+    const progress =
+      "Links from shared calendars now open in the right account on every supported device.";
+    expect(
+      validatedChanges([row], [report("Shared links work.")], [{ ...active, progress }]),
+    ).toMatchObject([{ summary: row.summary, update: progress }]);
+  });
   it("lets named corrections supersede assigned work without an agent or status tag", () => {
     const board = [{ ...row, agents: [ThreadId.make("worker")] }];
     const release = report(
@@ -317,9 +403,7 @@ describe("plain progress from untrusted reports", () => {
       expect(affectedRows(board, ["coordinator"], text)).toEqual([row.id]);
       const correction = { ...report(text, 4), ids: [], from: "Coordinator" };
       for (const earlier of [build, release]) {
-        expect(validatedChanges(board, [correction, earlier], [done])[0]?.statusKind).toBe(
-          "in-progress",
-        );
+        expect(validatedChanges(board, [correction, earlier], [done])).toEqual([]);
       }
     }
   });
