@@ -1,7 +1,7 @@
 /**
  * `project.status.track`: the app's own writes to a Status line. Pure and
- * server only. A fact is history and leaves the line exactly as it is, also
- * after it shipped. The app never moves a line between tabs, and no write
+ * server only. A fact is history and leaves the line exactly as it is. A line
+ * that shipped or was closed takes nothing more. The app never moves a line between tabs, and no write
  * touches a question, an answer, a user action or an outcome.
  */
 import {
@@ -103,6 +103,7 @@ function track(
 
   if (!stored) return `There is no workstream '${command.statusId}'.`;
   if (stored.scheduleId !== undefined) return "That workstream belongs to a schedule.";
+  if (stored.closed !== undefined) return "That workstream is closed.";
   if (change.kind === "fact") return { status: stored, text: change.text };
   if (stored.dismissedAt !== undefined) return "That workstream is no longer on the board.";
 

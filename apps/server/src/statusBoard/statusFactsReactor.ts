@@ -46,8 +46,6 @@ export const make = Effect.gen(function* () {
   ) {
     const { current, route } = change;
     if (current.source === "stack-dismissed") return;
-    // This server's own agents are compared with their stored state instead.
-    if (change.baseline && change.machineId === null) return;
     const key = threadPullRequestKey(change.threadId, current);
     let previous: PullRequestState | null = change.previous?.snapshot ?? null;
     if (!change.baseline && change.previous === null) {
