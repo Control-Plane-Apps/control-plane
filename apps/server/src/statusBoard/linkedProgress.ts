@@ -374,6 +374,11 @@ export type RoutedPullRequestChange = AgentPullRequestChange & { readonly route:
 export interface StatusProgressSink {
   readonly progress?: (progress: RoutedAgentProgress) => Effect.Effect<void>;
   readonly pullRequest?: (change: RoutedPullRequestChange) => Effect.Effect<void>;
+  /**
+   * Every agent on this machine was read once and this sink took what they had,
+   * so an agent it heard no pull request from has none. Never called after a gap.
+   */
+  readonly looked?: (machineId: string) => void;
 }
 
 /** One set per server. The bridge is built before the reactors that listen. */
@@ -442,6 +447,8 @@ interface Outbox {
   readonly held: Map<string, Held>;
   /** Set when the sink did not answer. A failure delays only the change it was about. */
   notBefore: number;
+  /** Machines read in full whose pull requests this sink may still be owed. */
+  readonly looks: Set<string>;
 }
 const FRESH = { tries: 0, notBefore: Number.NEGATIVE_INFINITY };
 
@@ -538,17 +545,36 @@ export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
   const put = (outbox: Outbox, key: string, held: Held) => {
     outbox.held.delete(key);
     outbox.held.set(key, held);
-    if (outbox.held.size > MAX_HELD) outbox.held.delete(outbox.held.keys().next().value!);
+    if (outbox.held.size > MAX_HELD) drop(outbox, outbox.held.keys().next().value!);
+  };
+  /** Gives up on a change. A lost pull request must not read as "there is none". */
+  const drop = (outbox: Outbox, key: string) => {
+    const lost = outbox.held.get(key);
+    outbox.held.delete(key);
+    if (lost?.type === "pullRequest" && lost.item.change.machineId !== null)
+      outbox.looks.delete(lost.item.change.machineId);
+  };
+  const tellLooked = (sink: StatusProgressSink, { held, looks }: Outbox) => {
+    if (!looks.size) return;
+    const owed = new Set(
+      [...held.values()].map((h) => (h.type === "pullRequest" ? h.item.change.machineId : null)),
+    );
+    for (const machineId of looks)
+      if (!owed.has(machineId)) {
+        looks.delete(machineId);
+        sink.looked?.(machineId);
+      }
   };
 
-  const collect = (changes: ObservedChanges) => {
+  const collect = (changes: ObservedChanges, looks: readonly string[]) => {
     for (const sink of outboxes.keys()) if (!sinks.has(sink)) outboxes.delete(sink);
     for (const sink of sinks) {
       let outbox = outboxes.get(sink);
       if (!outbox) {
-        outbox = { held: new Map(), notBefore: Number.NEGATIVE_INFINITY };
+        outbox = { held: new Map(), notBefore: Number.NEGATIVE_INFINITY, looks: new Set() };
         outboxes.set(sink, outbox);
       }
+      if (sink.looked) for (const machineId of looks) outbox.looks.add(machineId);
       if (sink.progress)
         for (const item of changes.progress) {
           const agent = agentKey(item.change);
@@ -622,7 +648,8 @@ export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
       const next = (yield* Clock.currentTimeMillis) + RETRY_MS;
       entry.notBefore = next;
       // The others go first next time, so one bad change can't use up all the time again.
-      if (held.delete(key) && entry.tries < MAX_TRIES) held.set(key, entry);
+      if (entry.tries >= MAX_TRIES) drop(outbox, key);
+      else if (held.delete(key)) held.set(key, entry);
       if (taken === "stuck") {
         yield* Effect.logWarning("Status progress listener did not answer");
         outbox.notBefore = next;
@@ -710,13 +737,21 @@ export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
   ) {
     // The first look after a start is a baseline, except for an agent placed since.
     const first = !machinesSeen.has(machineId);
-    for (const agent of linkedAgents(machineId, threads, records)) {
+    const agents = linkedAgents(machineId, threads, records);
+    let whole =
+      agents.length < MAX_AGENTS_PER_MACHINE &&
+      agents.every((agent) => agent.thread.pullRequests.length <= MAX_PULL_REQUESTS);
+    for (const agent of agents) {
       const { id, settledAt } = agent.thread;
       if (!placed.has(id) && !(yield* ownedBy(machineId, id))) continue;
       const silent = settledAt !== null || (first && Date.parse(agent.placedAt) <= startedAt);
-      yield* guarded(Effect.sync(() => observer.observe(agent, now, silent, out)));
+      yield* guarded(
+        Effect.sync(() => observer.observe(agent, now, silent, out)),
+        () => void (whole = false),
+      );
     }
     machinesSeen.add(machineId);
+    return first && whole;
   });
 
   const drain = Effect.gen(function* () {
@@ -733,6 +768,7 @@ export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
         const dirty = [...locals];
         locals.clear();
         const out: ObservedChanges = { progress: [], pullRequests: [] };
+        const looks: string[] = [];
         const route = makeRouter(records);
 
         if (!lookedBack && sinks.size && retryAt === undefined) {
@@ -750,7 +786,11 @@ export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
             for (const [id, owner] of owners) if (owner === machineId) owners.delete(id);
           }
         for (const [machineId, threads] of polled)
-          yield* guarded(lookLinked(machineId, threads, records, placed, out, now));
+          yield* guarded(
+            lookLinked(machineId, threads, records, placed, out, now).pipe(
+              Effect.map((whole) => void (whole && looks.push(machineId))),
+            ),
+          );
         const elsewhere = new Set(records.filter((r) => r.state !== "lost").map((r) => r.threadId));
         for (const id of dirty) {
           // A placed agent speaks through its own machine, never an old local copy.
@@ -766,11 +806,15 @@ export const makeLinkedProgress = Effect.fnUntraced(function* <E>(
           );
         }
         observer.flush(now, out);
-        collect(out);
-        yield* Effect.forEach(outboxes, ([sink, outbox]) => deliver(sink, outbox, route), {
-          concurrency: "unbounded",
-          discard: true,
-        });
+        collect(out, looks);
+        yield* Effect.forEach(
+          outboxes,
+          ([sink, outbox]) =>
+            deliver(sink, outbox, route).pipe(
+              Effect.andThen(guarded(Effect.sync(() => tellLooked(sink, outbox)))),
+            ),
+          { concurrency: "unbounded", discard: true },
+        );
       }),
       retry,
     );
