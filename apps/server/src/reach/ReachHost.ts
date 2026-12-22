@@ -687,7 +687,7 @@ export const make = Effect.gen(function* () {
         .pipe(
           Effect.mapError((error) =>
             opFailed(
-              `Could not confirm with ${machine.label} that it sent this request, so nothing was done: ${error.detail}`,
+              `Could not confirm with ${machine.label} that it sent this request, so nothing was sent or done: ${error.detail}`,
               true,
             ),
           ),

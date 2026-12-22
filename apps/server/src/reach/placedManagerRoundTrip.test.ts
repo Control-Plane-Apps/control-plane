@@ -189,7 +189,7 @@ const connect = Effect.fn("connect")(function* (
   // Runs once on the peer, after the home's checks and before the peer admits the next turn.
   const race: { next?: Effect.Effect<void> } = {};
   // Reads that get no answer. "worker" fails only after the manager itself was checked.
-  const silent: { read?: "manager" | "worker" | "history" | "home"; shells: number } = {
+  const silent: { read?: "manager" | "worker" | "history" | "home" | "answer"; shells: number } = {
     shells: 0,
   };
   const timeout = new PeerError({
@@ -316,6 +316,14 @@ const connect = Effect.fn("connect")(function* (
               }),
           ),
         );
+        // The home finished the request, but its answer never came back.
+        if (silent.read === "answer")
+          return yield* new ReachError({
+            kind: "offline",
+            machineId: machine.id,
+            machineLabel: machine.label,
+            detail: `The connection to ${machine.label} dropped before it answered. It is unknown whether the message arrived.`,
+          });
         return yield* Schema.decodeUnknownEffect(result)(response).pipe(Effect.orDie);
       }),
   };
@@ -957,7 +965,7 @@ for (const { read, first, retry } of [
         expect(told).toMatch(/did not answer in time/);
         expect(told).toMatch(/again once that machine answers/);
         expect(told).toContain(read === "home" ? "Home" : "Peer");
-        expect(told).toMatch(/Nothing was sent|nothing was done|Could not verify/);
+        expect(told).toMatch(/[Nn]othing was sent/);
         delete link.silent.read;
         // The same turn can send it again, once.
         expect(yield* attempt(retry)).toBe("sent");
@@ -967,6 +975,35 @@ for (const { read, first, retry } of [
       }).pipe(Effect.provide(server(dir, "home")));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+it.effect("a message whose answer was lost is reported as uncertain and never repeated", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-lost-" });
+    yield* Effect.gen(function* () {
+      const createProject = yield* initializeHome(dir);
+      const link = yield* connect(dir);
+      const { child, client, query } = yield* reportedWorker(link, createProject, {
+        relay: false,
+        linked: false,
+        state: "awake",
+      });
+      const message = "Correct the total";
+      const send = outcome(link.destination(client.send({ threadId: child, message })));
+      link.silent.read = "answer";
+      const told = yield* send;
+      expect(told).toContain("It is unknown whether the message arrived");
+      expect(told).not.toMatch(/nothing was sent/i);
+      delete link.silent.read;
+      expect(yield* send).not.toBe("sent");
+      expect(yield* outcome(link.destination(client.message({ to: child, message })))).not.toBe(
+        "sent",
+      );
+      const { messages } = Option.getOrThrow(yield* query.getThreadDetailSnapshot(child)).thread;
+      expect(messages).toHaveLength(2);
+    }).pipe(Effect.provide(server(dir, "home")));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 for (const { relay, linked, state } of [
   { relay: false, linked: false, state: "awake" },

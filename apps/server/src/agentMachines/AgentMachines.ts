@@ -72,6 +72,7 @@ import {
   fetchPeerWorkspace,
   fetchPeerThread,
   PeerError,
+  NOT_SENT,
   postPeerReach,
   renewPeerToken,
   sendClaudePlanAssignment,
@@ -2118,24 +2119,36 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => []),
     ),
     reach: (machineId, body, options) =>
-      Effect.gen(function* () {
-        const failed = health.get(machineId);
-        const now = yield* nowMs;
-        // After a timeout the next call still goes out: a move's abort or commit must not be held back.
-        if (
-          failed !== undefined &&
-          failed.status !== "connected" &&
-          failed.timedOut !== true &&
-          options?.fresh !== true &&
-          now - failed.checkedAtMs < REACH_OFFLINE_TTL_MS
-        ) {
-          return yield* new PeerError({
-            kind: failed.status === "needs-relink" ? "unauthorized" : "unreachable",
-            detail: failed.detail ?? "The linked machine is unavailable.",
-          });
-        }
-        return yield* withPeer(machineId, ({ baseUrl, token }) =>
-          postPeerReach(baseUrl, token, body, options?.timeout),
+      Effect.suspend(() => {
+        let posted = false;
+        return Effect.gen(function* () {
+          const failed = health.get(machineId);
+          const now = yield* nowMs;
+          // After a timeout the next call still goes out: a move's abort or commit must not be held back.
+          if (
+            failed !== undefined &&
+            failed.status !== "connected" &&
+            failed.timedOut !== true &&
+            options?.fresh !== true &&
+            now - failed.checkedAtMs < REACH_OFFLINE_TTL_MS
+          ) {
+            return yield* new PeerError({
+              kind: failed.status === "needs-relink" ? "unauthorized" : "unreachable",
+              detail: failed.detail ?? "The linked machine is unavailable.",
+            });
+          }
+          return yield* withPeer(machineId, ({ baseUrl, token }) =>
+            Effect.suspend(() => {
+              posted = true;
+              return postPeerReach(baseUrl, token, body, options?.timeout);
+            }),
+          );
+        }).pipe(
+          Effect.mapError((error) =>
+            posted || error.code
+              ? error
+              : new PeerError({ kind: error.kind, detail: error.detail, code: NOT_SENT }),
+          ),
         );
       }),
     peerHostResources: (machineId, options) =>

@@ -186,7 +186,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           new AgentsUnavailableError(
             isPeerError(error)
               ? {
-                  detail: `Could not verify the linked manager on ${request.caller.label}. ${error.detail} Try again once that machine answers.`,
+                  detail: `Could not verify the linked manager on ${request.caller.label}. ${error.detail} Nothing was sent. Try again once that machine answers.`,
                 }
               : {},
           ),

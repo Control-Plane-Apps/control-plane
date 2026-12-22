@@ -27,6 +27,7 @@ import {
   TURN_DISPATCH_TIMEOUT,
   PeerError,
   classifyPeerFailure,
+  NOT_SENT,
   CREATE_REFUSED,
   dispatchPeerCommand,
   exchangePairingCredential,
@@ -184,6 +185,21 @@ describe("classifyPeerFailure", () => {
     ]) {
       expect(kindOf(error)).toBe("unreachable");
     }
+  });
+
+  it("proves a request was not sent only when no connection was made", () => {
+    const failed = (code: string) =>
+      classifyPeerFailure({
+        _tag: "HttpClientError",
+        reason: {
+          _tag: "TransportError",
+          cause: new TypeError("fetch failed", { cause: { code } }),
+        },
+      });
+    expect(failed("ECONNREFUSED")).toMatchObject({ kind: "unreachable", code: NOT_SENT });
+    // The other machine may already have acted before it dropped these.
+    expect(failed("ECONNRESET").code).toBeUndefined();
+    expect(failed("UND_ERR_SOCKET").code).toBeUndefined();
   });
 
   it("passes a PeerError through unchanged", () => {

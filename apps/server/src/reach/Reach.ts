@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
+import { NOT_SENT } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type MachineHealth } from "../agentMachines/AgentMachines.ts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { noteSent, reachInputHash } from "./reachSent.ts";
@@ -225,7 +226,10 @@ export const make = Effect.gen(function* () {
         typeof value === "object" &&
         value !== null &&
         "action" in value &&
-        value.action === "message";
+        (value.action === "message" ||
+          (value.action === "manage" &&
+            "operation" in value &&
+            (value.operation as { readonly op?: unknown } | null)?.op === "send"));
       const relay =
         op === "agent.peerRelay" &&
         typeof input === "object" &&
@@ -245,6 +249,11 @@ export const make = Effect.gen(function* () {
               : undefined;
       const budget =
         seconds && !options?.timeout ? { ...options, timeout: Duration.seconds(seconds) } : options;
+      // Only a request that never left, or a refused token, proves nothing was sent.
+      // A connection that dropped later may have delivered it.
+      const uncertain = seconds
+        ? "It is unknown whether the message arrived. Check the agent with cp_agent_read before sending it again."
+        : "It may still finish what was asked.";
       const raw = yield* agentMachines.reach(machine.id, body, budget).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
@@ -253,11 +262,15 @@ export const make = Effect.gen(function* () {
               case "unreachable": {
                 const health = yield* agentMachines.healthOf(machine.id);
                 const kind = error.kind === "unauthorized" ? "relink" : "offline";
+                const unsent = kind === "relink" || error.code === NOT_SENT;
                 return yield* new ReachError({
                   kind,
                   machineId: machine.id,
                   machineLabel: machine.label,
-                  detail: reachFailureDetail(machine.label, kind, health.lastSeenAt),
+                  detail: unsent
+                    ? reachFailureDetail(machine.label, kind, health.lastSeenAt)
+                    : `The connection to ${machine.label} dropped before it answered. ${uncertain}`,
+                  ...(unsent ? { unsent } : {}),
                 });
               }
               case "timeout":
@@ -265,7 +278,12 @@ export const make = Effect.gen(function* () {
                   kind: "timeout",
                   machineId: machine.id,
                   machineLabel: machine.label,
-                  detail: `${machine.label} did not answer in time. It may still finish what was asked.`,
+                  ...(error.code === NOT_SENT
+                    ? {
+                        detail: `${machine.label} did not answer in time. Nothing was sent; try again.`,
+                        unsent: true as const,
+                      }
+                    : { detail: `${machine.label} did not answer in time. ${uncertain}` }),
                 });
               default:
                 // It answered: say what it said, never that it is offline.

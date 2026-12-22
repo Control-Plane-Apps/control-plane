@@ -1576,7 +1576,7 @@ const make = Effect.gen(function* () {
       const coordinator = homes.find((item) => item.peer.role === "coordinator");
       if (!coordinator && unchecked)
         return yield* new PeerMessagingUnavailableError({
-          detail: `Control Plane could not check this agent's Project with ${unchecked.machineLabel}, so nothing was done. ${unchecked.detail} Try again once that machine answers.`,
+          detail: `Control Plane could not check this agent's Project with ${unchecked.machineLabel}, so nothing was sent. ${unchecked.detail} Try again once that machine answers.`,
         });
       if (!coordinator || homes.some((item) => item.machine.id !== coordinator.machine.id))
         return yield* new PeerMessagingUnavailableError({});

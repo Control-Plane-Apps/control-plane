@@ -90,6 +90,7 @@ const SELF = "env-macbook";
 const MINI = { environmentId: "env-mini", label: "Mac mini" };
 
 let confirms = true;
+let confirmFailure: string | undefined;
 let assistantOnMini = true;
 const confirmsAsked: Array<unknown> = [];
 // The Mac mini, as this server's own link reaches it: it vouches for its requests.
@@ -107,6 +108,7 @@ const scripted = makeScriptedReach([
         };
       }
       if (op === "confirm") {
+        if (confirmFailure) throw new Error(confirmFailure);
         confirmsAsked.push(input);
         return { sent: confirms };
       }
@@ -1613,6 +1615,33 @@ describe("ReachHost", () => {
           label: "Stranger",
         });
         expect(read.ok).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("proves nothing was sent when the calling machine does not answer the check", () =>
+    run(
+      Effect.gen(function* () {
+        const host = yield* makeReachHost;
+        const ask = host.handle(
+          {
+            op: "thread.send",
+            requestId: "silent1234",
+            caller: { ...MINI, threadId: "mini-assistant", threadTitle: "Assistant" },
+            input: { threadId: ACME_COORD, message: "hi" },
+          },
+          { subject: "agent-machine:env-mini" },
+        );
+        confirmFailure = "timeout: no answer";
+        const refused = yield* ask;
+        confirmFailure = undefined;
+        expect(refused).toMatchObject({
+          ok: false,
+          unsent: true,
+          error: expect.stringMatching(/Mac mini.*nothing was sent/),
+        });
+        // Nothing was spent, so the same request goes through once it answers.
+        expect((yield* ask).ok).toBe(true);
       }),
     ),
   );

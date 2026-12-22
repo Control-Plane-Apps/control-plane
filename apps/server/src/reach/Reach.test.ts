@@ -8,7 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Schema from "effect/Schema";
 
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
-import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { NOT_SENT, PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { ServerConfig } from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { make as makeReach } from "./Reach.ts";
@@ -72,10 +72,38 @@ describe("Reach.call", () => {
 
   it.effect("says offline only when the machine could not be reached", () =>
     Effect.gen(function* () {
-      const error = yield* failure(new PeerError({ kind: "unreachable", detail: "down" }));
-      expect(error.kind).toBe("offline");
+      const error = yield* failure(
+        new PeerError({ kind: "unreachable", detail: "down", code: NOT_SENT }),
+      );
+      expect(error).toMatchObject({ kind: "offline", unsent: true });
       expect(error.detail).toContain("Mac mini is offline, last seen 10:42");
     }),
+  );
+
+  it.effect("never claims a message was not sent when its connection dropped", () =>
+    Effect.gen(function* () {
+      const reach = yield* makeReach;
+      const message = { action: "message" };
+      for (const [op, input] of [
+        ["agent.peers", message],
+        // How a placed manager's cp_thread_send reaches its home.
+        ["agent.peers", { action: "manage", operation: { op: "send", input: {} } }],
+        ["agent.movedPeers", message],
+        ["agent.peerRelay", { original: { input: message } }],
+        ["thread.send", {}],
+      ] as const)
+        for (const kind of ["unreachable", "timeout"] as const) {
+          next = () => Effect.fail(new PeerError({ kind, detail: "socket hang up" }));
+          const error = yield* reach
+            .call(machine, op, input, caller, Schema.Number)
+            .pipe(Effect.flip);
+          expect(error.unsent).toBeUndefined();
+          expect(error.detail).toContain("Mac mini");
+          expect(error.detail).toContain("It is unknown whether the message arrived");
+          expect(error.detail).toContain("cp_agent_read");
+          expect(error.detail).not.toMatch(/nothing was sent/i);
+        }
+    }).pipe(Effect.provide(TestLayer)),
   );
 
   it.effect("reports what a machine that answered said, never that it is offline", () =>

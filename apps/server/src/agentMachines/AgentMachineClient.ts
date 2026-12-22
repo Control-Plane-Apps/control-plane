@@ -138,6 +138,27 @@ const bearer = (token: string) => ({ authorization: `Bearer ${token}` });
 
 const isPeerError = Schema.is(PeerError);
 
+/** `PeerError.code` when the request never left this machine, so it may be repeated. */
+export const NOT_SENT = "not-sent";
+const CONNECT_FAILURES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+/** Whether no connection was made. A reset can follow a delivered request, so it does not count. */
+const neverConnected = (error: unknown): boolean => {
+  for (let cause = error, depth = 0; cause && depth < 6; depth++) {
+    const { code, cause: next, reason } = cause as Record<"code" | "cause" | "reason", unknown>;
+    if (typeof code === "string" && CONNECT_FAILURES.has(code)) return true;
+    cause = next ?? reason;
+  }
+  return false;
+};
+
 /** Maps any transport or HTTP failure to a `PeerError`. Peer dispatch errors are opaque 500s. */
 export function classifyPeerFailure(error: unknown): PeerError {
   if (isPeerError(error)) return error;
@@ -180,7 +201,11 @@ export function classifyPeerFailure(error: unknown): PeerError {
   if (tag.startsWith("Environment")) {
     return new PeerError({ kind: "rejected", detail: "The linked machine rejected the request." });
   }
-  return new PeerError({ kind: "unreachable", detail: "Could not reach the linked machine." });
+  return new PeerError({
+    kind: "unreachable",
+    detail: "Could not reach the linked machine.",
+    ...(neverConnected(error) ? { code: NOT_SENT } : {}),
+  });
 }
 
 const call = <A, E, R>(effect: Effect.Effect<A, E, R>, timeout = PEER_REQUEST_TIMEOUT) =>
