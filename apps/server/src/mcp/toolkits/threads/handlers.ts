@@ -12,6 +12,7 @@ import {
   reportedTurn,
   recoveredDelivery,
 } from "../../../orchestration/managedContinuation.ts";
+import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
 import { haltDetail, sessionHalt } from "../../../orchestration/sessionStop.ts";
 import { answerClaim } from "../../../orchestration/managedClarification.ts";
 import {
@@ -151,6 +152,13 @@ const revisionClaim = (
   proof: { editTurn: TurnId } | { result: MessageId },
 ): string =>
   "editTurn" in proof ? `cp-revision:${target}:${proof.editTurn}` : `cp-resume:${proof.result}`;
+
+const isDeferred = Schema.is(AgentCapacityDeferred);
+
+/** A message to an agent that awaits the user is held until the answer. */
+const awaitsUser = (project: OrchestrationProjectShell, thread: OrchestrationThreadShell) =>
+  project.assistant?.coordinatorThreadId !== thread.id &&
+  (thread.hasPendingApprovals || thread.hasPendingUserInput);
 
 /** Only a refusal recorded before anything was accepted proves the message was not sent. */
 const provenUnsent = (error: object) =>
@@ -1314,7 +1322,9 @@ const make = Effect.gen(function* () {
     return {
       project,
       replyTo,
-      idle: isDeliveryIdle(target.session, Option.getOrNull(pendingStart), now),
+      idle:
+        isDeliveryIdle(target.session, Option.getOrNull(pendingStart), now) &&
+        !awaitsUser(project, target),
     };
   });
 
@@ -1935,7 +1945,9 @@ const make = Effect.gen(function* () {
     const pendingStart = yield* turns
       .getPendingTurnStartByThreadId({ threadId: recipient.id })
       .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
-    const idle = isDeliveryIdle(recipient.session, Option.getOrNull(pendingStart), createdAt);
+    const idle =
+      isDeliveryIdle(recipient.session, Option.getOrNull(pendingStart), createdAt) &&
+      !awaitsUser(scope.project, recipient);
     const id = agentPeerMessageId(
       recipient.id,
       sender.id,
@@ -2121,6 +2133,11 @@ const make = Effect.gen(function* () {
 
   const toSendFailure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
+      // Its text is written for the sender: what holds the agent, and what to do.
+      Effect.catchIf(
+        (error): error is E & AgentCapacityDeferred => isDeferred(error),
+        (error) => Effect.fail(new ThreadSendFailedError({ cause: error, detail: error.detail })),
+      ),
       Effect.catchCause((cause) =>
         Cause.hasInterruptsOnly(cause)
           ? Effect.interrupt

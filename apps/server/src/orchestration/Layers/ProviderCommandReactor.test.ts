@@ -1169,11 +1169,11 @@ describe("ProviderCommandReactor", () => {
       yield* start;
       if (timing === "scope mismatch") {
         expect(yield* Deferred.await(outcome)).toBe("failed");
-        expect(yield* sql`SELECT kind FROM projection_thread_activities
+        expect(
+          yield* sql`SELECT kind FROM projection_thread_activities
           WHERE json_extract(payload_json,'$.requestId')=${messageId}
-            AND json_extract(payload_json,'$.refusedBeforeSend')=1`).toEqual([
-          { kind: "provider.turn.start.failed" },
-        ]);
+            AND json_extract(payload_json,'$.refusedBeforeSend')=1`,
+        ).toEqual([{ kind: "provider.turn.start.failed" }]);
         expect(harness.sendTurn).not.toHaveBeenCalled();
         return { adapterCalls: 0, pendingTurns: 0, attempt: 1, claimCount: 1 };
       }
@@ -2336,7 +2336,7 @@ describe("ProviderCommandReactor", () => {
         });
         const first = asMessageId(scenario === "result" ? agentPushId(manager, "job") : "first");
         const now = "2026-01-01T00:00:00.000Z";
-        const start = (messageId: MessageId) =>
+        const start = (messageId: MessageId, human = scenario === "human") =>
           harness.engine.dispatch({
             type: "thread.turn.start",
             commandId: CommandId.make("starting-" + messageId),
@@ -2346,7 +2346,7 @@ describe("ProviderCommandReactor", () => {
               role: "user",
               text: messageId,
               attachments: [],
-              ...(scenario === "human"
+              ...(human
                 ? {}
                 : {
                     source: {
@@ -2388,7 +2388,10 @@ describe("ProviderCommandReactor", () => {
         if (canceled) {
           expect(harness.sendTurn).not.toHaveBeenCalled();
           expect(harness.stopSession).toHaveBeenCalledTimes(scenario === "interrupt" ? 0 : 1);
-          yield* start(asMessageId("independent"));
+          // Only a person resumes a stopped agent.
+          const refused = yield* start(asMessageId("agent-follow-up")).pipe(Effect.flip);
+          expect(refused).toMatchObject({ _tag: "AgentCapacityDeferred" });
+          yield* start(asMessageId("independent"), true);
           yield* Effect.promise(harness.drain);
         }
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
@@ -2542,14 +2545,29 @@ describe("ProviderCommandReactor", () => {
           return;
         }
         expect(current.session?.status).toBe("ready");
+        // The next result waits until a person resumes the agent.
         yield* append("independent");
         yield* Effect.promise(deliver);
-        expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([{ threadId }]);
+        expect(yield* Effect.promise(harness.readPendingTurnStarts)).toEqual([]);
+        yield* harness.engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("resume"),
+          threadId,
+          message: {
+            messageId: asMessageId("resume"),
+            role: "user",
+            text: "Carry on",
+            attachments: [],
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        });
         yield* Deferred.await(sent);
         yield* Effect.promise(harness.drain);
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
         expect(harness.sendTurn).toHaveBeenCalledWith(
-          expect.objectContaining({ input: expect.stringContaining("Result independent") }),
+          expect.objectContaining({ input: expect.stringContaining("Carry on") }),
         );
       }),
   );

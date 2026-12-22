@@ -1,4 +1,5 @@
 import { instructionBlock } from "../coordinatorInstruction.ts";
+import { agentStartBlock } from "../sessionStop.ts";
 import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
@@ -1035,6 +1036,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       detail: reason + " Nothing was sent.",
                     });
                   }
+                }
+
+                // The sender's own check can be stale by now, or predate this rule.
+                // A deferral leaves no receipt, so the same delivery can start later.
+                const sender = command.message.source;
+                if (
+                  command.type === "thread.turn.start" &&
+                  sender?.kind === "agent" &&
+                  !sender.scheduleId &&
+                  !recovery &&
+                  !phaseTurn
+                ) {
+                  const blocked = yield* agentStartBlock(
+                    sql,
+                    command.threadId,
+                    isAgentPushMessageId(id) ||
+                      id.startsWith(`cp-remote-send:${command.threadId}:result:`),
+                  );
+                  if (blocked) return yield* new AgentCapacityDeferred({ detail: blocked.detail });
                 }
 
                 const [prior] = yield* sql<{ text: string; message_id: string }>`

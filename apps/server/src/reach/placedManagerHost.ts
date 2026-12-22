@@ -428,7 +428,10 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const pending = Option.getOrNull(
         yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
       );
-      const idle = isDeliveryIdle(thread.session, pending, createdAt);
+      const idle =
+        isDeliveryIdle(thread.session, pending, createdAt) &&
+        !thread.hasPendingApprovals &&
+        !thread.hasPendingUserInput;
       const recovered =
         managerRecovered ||
         (assignment && !answer && (yield* recoveredDelivery(sql, thread.id, assignment)));

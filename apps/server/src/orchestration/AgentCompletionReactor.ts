@@ -102,7 +102,7 @@ import {
   type OwedResult,
 } from "./agentPushes.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
-import { sessionStopReason } from "./sessionStop.ts";
+import { agentStartBlock } from "./sessionStop.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -633,11 +633,6 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const wasStopped = (threadId: ThreadId) =>
-    sql<{ stopped: number }>`
-      SELECT 1 AS stopped FROM projection_thread_sessions s WHERE s.thread_id=${threadId}
-        AND ${sessionStopReason(sql, "s")}='requested'`.pipe(Effect.map((rows) => rows.length > 0));
-
   /** The recipient if it can still take the result, else the coordinator. */
   const resolveTarget = Effect.fn("AgentCompletionReactor.resolveTarget")(function* (
     project: ActiveProject,
@@ -1011,6 +1006,8 @@ export const make = Effect.gen(function* () {
     source.replyPath[0] === threadId &&
     source.replyPath[1] === source.threadId;
 
+  const fromAgent = ({ source }: AgentDelivery) => source?.kind === "agent" && !source.scheduleId;
+
   const scope = yield* Effect.scope;
   const cooling = new Set<MessageId>();
   // A controller recovery does not necessarily produce a domain event.
@@ -1048,18 +1045,16 @@ export const make = Effect.gen(function* () {
         createdAt,
       });
     }
-    // A result never restarts a manager that was stopped. It stays in the
-    // thread and starts once the owner's next message has run.
-    const holdResults =
-      project !== null &&
-      recipientId !== project.assistant.coordinatorThreadId &&
-      deliveries.some((delivery) => delivery.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)) &&
-      (yield* wasStopped(recipientId));
+    // Nothing an agent sent restarts an agent that was stopped, or runs past an
+    // approval. It stays in the thread and starts once the user has answered.
+    const held = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery))
+      ? yield* agentStartBlock(sql, recipientId, false)
+      : null;
+    // Resuming an agent runs a turn, which starts a pass. Answering may not.
+    if (held?.reason === "waiting") parkedDeliveries.add(projectId);
     // The query orders both first attempts and retries by append order.
     const pending = deliveries.filter(
-      (delivery) =>
-        !delivery.handled &&
-        !(holdResults && delivery.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)),
+      (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
     );
     for (const [index, head] of pending.entries()) {
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
