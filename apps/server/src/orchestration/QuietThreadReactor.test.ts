@@ -1,13 +1,29 @@
+import * as Fiber from "effect/Fiber";
+import * as Hash from "effect/Hash";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { expandedPayloadBytes } from "../quietThreads/codec.ts";
-import { compactQuietSnapshots } from "../quietThreads/compact.ts";
+import {
+  expandedPayloadBytes,
+  expandQuietPayload,
+  packQuietPayload,
+} from "../quietThreads/codec.ts";
+import { reclaimQuietPages } from "../quietThreads/compact.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import { QuietStore } from "../quietThreads/store.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
+import {
+  CommandId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  ThreadMetaUpdatedPayload,
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -17,6 +33,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { AgentCompletionReactor } from "./AgentCompletionReactor.ts";
 import * as recovery from "./interruptedRecoveryFixture.ts";
 import {
+  cleanQuietStorage,
   layer,
   QuietThreadReactor,
   makeQuietChecks,
@@ -26,6 +43,7 @@ import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { readMovePage } from "../reach/projectMoveRead.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
@@ -437,6 +455,17 @@ it.effect("backfills an equal-revision 139 sidecar before the live receipts roll
   ),
 );
 
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeOlder = Schema.decodeUnknownSync(ThreadMetaUpdatedPayload);
+
+// Repeated filler would compress unrealistically well.
+function variedText(length: number, seed: number) {
+  let text = "";
+  for (let i = 0; text.length < length; i++)
+    text += Hash.string(seed + ":" + i).toString(36) + (i % 9 ? " " : ". ");
+  return text.slice(0, length);
+}
+
 it.effect(
   "bounds busy coordinator events while retaining replay and duplicate receipts",
   () =>
@@ -463,7 +492,7 @@ it.effect(
             statusId: "build",
             kind: "progress",
             updatedAt: NOW,
-            text: "a".repeat(16500),
+            text: variedText(1500, revision),
           },
         ],
       }));
@@ -480,7 +509,7 @@ it.effect(
           at: NOW,
           source: "Worker",
           action: "Reported",
-          result: "x".repeat(340),
+          result: variedText(1000, i),
         })),
         answerReceipts: [
           {
@@ -494,13 +523,18 @@ it.effect(
           },
         ],
       };
+      const stateAt = (activeCount: number) => ({
+        ...state,
+        activeCount,
+        activity: state.activity.map((item, i) => ({ ...item, id: String(activeCount + i) })),
+      });
       const publish = (activeCount: number) =>
         engine.dispatch({
           type: "thread.quiet.publish",
           commandId: CommandId.make("busy-" + activeCount),
           threadId: COORDINATOR,
           createdAt: NOW,
-          quietThread: { ...state, activeCount, activity: state.activity.map((item, i) => ({ ...item, id: String(activeCount+i) })) },
+          quietThread: stateAt(activeCount),
         });
       const first = yield* publish(0);
       for (let i = 1; i < 64; i++) yield* publish(i);
@@ -527,34 +561,56 @@ it.effect(
       FROM orchestration_events WHERE sequence>=${first.sequence} AND stream_id=${COORDINATOR} AND event_type='thread.meta-updated'`;
       const { bytes, count } = rows[0]!;
       expect(count).toBe(65);
-      expect(bytes).toBeLessThan(300_000);
-      expect(rows[0]!.expanded).toBeGreaterThan(15_000_000);
+      expect(rows[0]!.expanded).toBeGreaterThan(count * 200_000);
+      expect(bytes).toBeLessThan(rows[0]!.expanded * 0.75);
       const events = yield* Stream.runCollect(engine.readEvents(first.sequence - 1, 100));
       const snapshots = events.flatMap((e) =>
         e.type === "thread.meta-updated" && e.payload.quietThread ? [e.payload.quietThread] : [],
       );
-      expect(snapshots).toHaveLength(65);
-      expect(snapshots[0]).toEqual({ ...state, activeCount: 0 });
-      expect(snapshots.at(-1)).toMatchObject({ activeCount: 63, readRevision: 11 });
-      const page = yield* Stream.runCollect(engine.readThreadEvents({
-        threadId: COORDINATOR, fromSequenceExclusive: first.sequence+29,
-        toSequenceInclusive: accepted.sequence, limit: 3,
-      }));
-      expect(page.map(event => event.type === "thread.meta-updated" && event.payload.quietThread?.activeCount)).toEqual([30,31,32]);
+      // Every earlier state reaches clients exactly as it was published.
+      expect(snapshots).toEqual([
+        ...Array.from({ length: 64 }, (_, i) => stateAt(i)),
+        { ...stateAt(63), readRevision: 11 },
+      ]);
+      expect(JSON.stringify(events)).not.toContain("quietThreadZstd");
+      const page = yield* Stream.runCollect(
+        engine.readThreadEvents({
+          threadId: COORDINATOR,
+          fromSequenceExclusive: first.sequence + 29,
+          toSequenceInclusive: accepted.sequence,
+          limit: 3,
+        }),
+      );
+      expect(
+        page.map(
+          (event) => event.type === "thread.meta-updated" && event.payload.quietThread?.activeCount,
+        ),
+      ).toEqual([30, 31, 32]);
+      // A Project move sends expanded states and sizes its pages the same way
+      // as a version without packing, so either side can be older.
+      const moved = yield* readMovePage(
+        sql,
+        engine,
+        COORDINATOR,
+        first.sequence - 1,
+        accepted.sequence,
+      );
+      expect(moved).toEqual(events.slice(0, moved.length));
+      expect(moved.length).toBeGreaterThan(1);
+      const encoded = events.reduce((n, e) => n + Buffer.byteLength(JSON.stringify(e.payload)), 0);
+      expect(rows[0]!.expanded).toBe(encoded);
       const db = new NodeSqlite.DatabaseSync(":memory:");
       try {
         yield* recoverQuietEvidence(sql, new QuietStore(db), COORDINATOR, PROJECT);
         expect(db.prepare("SELECT count(*) n FROM quiet_activity").get()?.n).toBe(263);
         expect(db.prepare("SELECT count(*) n FROM quiet_answers").get()?.n).toBe(1);
-      } finally { db.close(); }
+      } finally {
+        db.close();
+      }
       const projection = yield* sql<{
         state: string;
       }>`SELECT quiet_thread_json state FROM projection_threads WHERE thread_id=${COORDINATOR}`;
-      expect(
-        yield* Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))(
-          projection[0]!.state,
-        ),
-      ).toEqual(snapshots.at(-1));
+      expect(yield* decodeJson(projection[0]!.state)).toEqual(snapshots.at(-1));
     }).pipe(Effect.provide(BaseEngineLayer)),
   30000,
 );
@@ -577,40 +633,141 @@ it("leaves unchanged quiet rounds untouched and persists deadline changes", () =
   }
 });
 
-it.live(
-  "resumes legacy cleanup after interruption without losing recovered pages or mixed metadata",
-  () =>
-    Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const db = new NodeSqlite.DatabaseSync(":memory:");
-      yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
-      yield* sql`WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<35)
+const legacyRows = (sql: SqlClient.SqlClient, thread: string, first: number, last: number) =>
+  sql`WITH RECURSIVE ids(n) AS (VALUES(${first}) UNION ALL SELECT n+1 FROM ids WHERE n<${last})
     INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
-    SELECT 'legacy'||n,'thread',${COORDINATOR},n,'thread.meta-updated',${NOW},'system',
+    SELECT ${thread}||n,'thread',${thread},n,'thread.meta-updated',${NOW},'system',
       json_object('title','kept','quietThread',json_object('revision',n,'padding',hex(zeroblob(2048)),'activity',
         json_array(json_object('id','event'||n,'at',${NOW},'source','Worker','action','Reported')))),'{}'
     FROM ids`;
-      yield* recoverQuietEvidence(sql, new QuietStore(db), COORDINATOR, PROJECT);
-      yield* sql`CREATE TRIGGER interrupt_cleanup BEFORE UPDATE ON orchestration_events WHEN OLD.sequence=20
-    BEGIN SELECT RAISE(ABORT,'interrupt'); END`;
-      const count = sql`SELECT count(*) n FROM orchestration_events WHERE json_type(payload_json,'$.quietThread.revision')='integer'`;
-      expect(yield* Effect.flip(compactQuietSnapshots(sql, COORDINATOR))).toBeDefined();
-      expect(yield* count).toEqual([{ n: 23 }]);
-      yield* sql`DROP TRIGGER interrupt_cleanup`;
-      for (let pass = 0; pass < 2; pass++) {
-        yield* compactQuietSnapshots(sql, COORDINATOR);
-        db.exec("DELETE FROM quiet_activity; DELETE FROM quiet_recovery_cursor");
-        const store = new QuietStore(db);
-        yield* recoverQuietEvidence(sql, store, COORDINATOR, PROJECT);
-        expect(yield* count).toEqual([{ n: 0 }]);
-        expect(
-          yield* sql`SELECT count(json_extract(payload_json,'$.quietThread.zstdV1')) revision,
-      count(json_extract(payload_json,'$.title')) titles FROM orchestration_events`,
-        ).toEqual([{ revision: 35, titles: 35 }]);
-        expect(store.activity(COORDINATOR, 30, 10)).toHaveLength(5);
-      }
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(SqlitePersistenceMemory.pipe(Layer.provide(NodeServices.layer))),
-    ),
+const coordinatorRow = (sql: SqlClient.SqlClient, thread: string, project: string) =>
+  sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,runtime_mode,created_at,updated_at,quiet_thread_json)
+    VALUES (${thread},${project},'Coordinator','{}','full-access',${NOW},${NOW},'{}')`;
+const packedRows = (sql: SqlClient.SqlClient) =>
+  sql<{ thread: string; full: number; packed: number }>`SELECT stream_id AS thread,
+    count(json_extract(payload_json,'$.quietThread.revision')) AS full,
+    count(json_extract(payload_json,'$.quietThreadZstd.data')) AS packed
+    FROM orchestration_events WHERE json_valid(payload_json) GROUP BY stream_id ORDER BY stream_id`;
+
+it.live("packs old copies after an interruption and recovers a lost sidecar from them", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const db = new NodeSqlite.DatabaseSync(":memory:");
+    yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+    const store = new QuietStore(db);
+    yield* coordinatorRow(sql, "c", PROJECT);
+    yield* legacyRows(sql, "c", 1, 35);
+    yield* sql`CREATE TRIGGER interrupt_cleanup BEFORE UPDATE ON orchestration_events WHEN OLD.sequence=20
+      BEGIN SELECT RAISE(ABORT,'interrupt'); END`;
+    yield* cleanQuietStorage(sql, store);
+    expect(yield* packedRows(sql)).toEqual([{ thread: "c", full: 23, packed: 12 }]);
+    yield* sql`DROP TRIGGER interrupt_cleanup`;
+    yield* cleanQuietStorage(sql, store);
+    expect(yield* packedRows(sql)).toEqual([{ thread: "c", full: 0, packed: 35 }]);
+    // A version without packing can run in between and leave newer full copies.
+    yield* legacyRows(sql, "c", 36, 37);
+    yield* sql`UPDATE orchestration_events SET payload_json='{"quietThreadZstd":{"data":"bad","bytes":1}}' WHERE sequence=5`;
+    yield* cleanQuietStorage(sql, store);
+    expect(yield* packedRows(sql)).toEqual([{ thread: "c", full: 0, packed: 37 }]);
+    db.exec("DELETE FROM quiet_activity; DELETE FROM quiet_recovery_cursor");
+    // History imported by a Project move wraps the original event.
+    yield* sql`UPDATE orchestration_events SET event_type='thread.history-restored',
+      payload_json=json_object('event',json_object('type','thread.meta-updated','payload',
+        json_object('quietThread',json_object('activity',json_array(json_object('id','imported'))))))
+      WHERE sequence=1`;
+    yield* recoverQuietEvidence(sql, store, "c", PROJECT);
+    expect(store.activity("c", 0, 100)).toHaveLength(36);
+    expect(store.activity("c", 0, 100)).toContainEqual({ id: "imported" });
+    expect(
+      yield* sql`SELECT count(json_extract(payload_json,'$.title')) titles FROM orchestration_events`,
+    ).toEqual([{ titles: 35 }]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(SqlitePersistenceMemory.pipe(Layer.provide(NodeServices.layer))),
+  ),
 );
+
+it.effect("leaves a moving Project untouched until its move ends without delaying others", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const db = new NodeSqlite.DatabaseSync(":memory:");
+    yield* Effect.addFinalizer(() => Effect.sync(() => db.close()));
+    yield* coordinatorRow(sql, "a", "moving");
+    yield* coordinatorRow(sql, "b", "settled");
+    yield* legacyRows(sql, "a", 1, 6);
+    yield* legacyRows(sql, "b", 1, 6);
+    yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES ('moving','move')`;
+    const cleanup = yield* Effect.forkChild(cleanQuietStorage(sql, new QuietStore(db)));
+    yield* TestClock.adjust("30 seconds");
+    expect(yield* packedRows(sql)).toEqual([
+      { thread: "a", full: 6, packed: 0 },
+      { thread: "b", full: 0, packed: 6 },
+    ]);
+    yield* sql`DELETE FROM project_move_fences`;
+    yield* TestClock.adjust("2 minutes");
+    yield* Fiber.join(cleanup);
+    expect((yield* packedRows(sql))[0]).toEqual({ thread: "a", full: 0, packed: 6 });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(SqlitePersistenceMemory.pipe(Layer.provide(NodeServices.layer))),
+  ),
+);
+
+it.live("finishes shrinking the file after an interrupted attempt", () =>
+  Effect.gen(function* () {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "quiet-shrink-"));
+    const filename = NodePath.join(directory, "state.sqlite");
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => NodeFS.rmSync(directory, { recursive: true })),
+    );
+    const seed = new NodeSqlite.DatabaseSync(filename);
+    seed.exec(`PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE filler(data);
+      WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<40)
+      INSERT INTO filler SELECT zeroblob(262144) FROM ids; DELETE FROM filler`);
+    seed.close();
+    const before = NodeFS.statSync(filename).size;
+    const free = Effect.flatMap(SqlClient.SqlClient, (sql) =>
+      sql<{ freelist_count: number }>`PRAGMA freelist_count`.pipe(
+        Effect.map((rows) => rows[0]!.freelist_count),
+      ),
+    );
+    const connection = NodeSqliteClient.layer({ filename });
+    const remaining = yield* Effect.gen(function* () {
+      const shrink = yield* Effect.forkChild(reclaimQuietPages(yield* SqlClient.SqlClient), {
+        startImmediately: true,
+      });
+      yield* Fiber.interrupt(shrink);
+      return yield* free;
+    }).pipe(Effect.provide(connection));
+    expect(remaining).toBeGreaterThan(0);
+    yield* Effect.gen(function* () {
+      yield* reclaimQuietPages(yield* SqlClient.SqlClient);
+      expect(yield* free).toBe(0);
+    }).pipe(Effect.provide(connection));
+    expect(NodeFS.statSync(filename).size).toBeLessThan(before / 10);
+  }).pipe(Effect.scoped),
+);
+
+it("reads as an ordinary metadata update on versions without packing", () => {
+  const event = {
+    threadId: "c",
+    updatedAt: NOW,
+    quietThread: {
+      revision: 1,
+      updatedAt: NOW,
+      items: [],
+      decisions: [],
+      activity: [{ id: "a", at: NOW, source: "Worker", action: variedText(3000, 1) }],
+      activeCount: 0,
+      readRevision: 0,
+      alertIds: [],
+      history: [],
+    },
+  };
+  const packed = packQuietPayload(event);
+  // 0.0.141 decodes the stored row directly, without expanding it first.
+  const older = decodeOlder(packed);
+  expect(older).toEqual({ threadId: "c", updatedAt: NOW });
+  expect(expandQuietPayload(packed)).toEqual(event);
+  expect(expandQuietPayload({ ...packed, quietThreadZstd: { data: "bad", bytes: 1 } })).toBeNull();
+});

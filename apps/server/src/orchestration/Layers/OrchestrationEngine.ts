@@ -3,6 +3,7 @@ import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
 import { pendingStatusAnswers } from "../pendingStatusAnswers.ts";
 import * as NodeUtil from "node:util";
+import { hasQuietState } from "../../quietThreads/codec.ts";
 import { isNudgeMessageId } from "../../quietThreads/coordinatorNudge.ts";
 import { correctedAnswers } from "../quietStatus.ts";
 import { answerClaim, verifyManagedAnswer, type ManagedAnswer } from "../managedClarification.ts";
@@ -1312,7 +1313,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   const [existing] = yield* sql<{ sequence: number }>`
                     SELECT sequence FROM orchestration_events
                     WHERE aggregate_kind='thread' AND stream_id=${command.threadId}
-                      AND event_type='thread.meta-updated' AND json_type(payload_json,'$.quietThread')='object'
+                      AND event_type='thread.meta-updated' AND ${sql.literal(hasQuietState)}
                     ORDER BY sequence DESC LIMIT 1`;
                   if (existing) {
                     yield* commandReceiptRepository.upsert({

@@ -1,4 +1,8 @@
-import { expandedPayloadBytes, packQuietPayload, expandQuietPayload } from "../../quietThreads/codec.ts";
+import {
+  expandedPayloadBytes,
+  packQuietPayload,
+  expandQuietPayload,
+} from "../../quietThreads/codec.ts";
 import {
   CommandId,
   EventId,
@@ -33,16 +37,9 @@ import {
 } from "../Services/OrchestrationEventStore.ts";
 
 const encodeProjectIcon = Schema.encodeSync(ProjectIconOverride);
-const decode = Schema.decodeUnknownEffect(OrchestrationEvent);
-function decodeEvent(row: typeof OrchestrationEventPersistedRowSchema.Type) {
-  if (row.type !== "thread.meta-updated") return decode(row);
-  try {
-    return decode({ ...row, payload: expandQuietPayload(row.payload) });
-  } catch {
-    // Fail through the ordinary persisted-event schema error channel.
-    return decode({ ...row, payload: null });
-  }
-}
+const decodeStoredEvent = Schema.decodeUnknownEffect(OrchestrationEvent);
+const decodeEvent = (row: typeof OrchestrationEventPersistedRowSchema.Type) =>
+  decodeStoredEvent({ ...row, payload: expandQuietPayload(row.payload) });
 const UnknownFromJsonString = Schema.fromJsonString(Schema.Unknown);
 const EventMetadataFromJsonString = Schema.fromJsonString(OrchestrationEventMetadata);
 
@@ -279,7 +276,7 @@ const makeEventStore = Effect.gen(function* () {
       payloadJson:
         "projectIcon" in event.payload && event.payload.projectIcon
           ? { ...event.payload, projectIcon: encodeProjectIcon(event.payload.projectIcon) }
-          : event.type === "thread.meta-updated" ? packQuietPayload(event.payload) : event.payload,
+          : packQuietPayload(event.payload),
       metadataJson: event.metadata,
     }).pipe(
       Effect.mapError(
