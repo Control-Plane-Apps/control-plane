@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Struct from "effect/Struct";
 import * as TestClock from "effect/testing/TestClock";
@@ -119,7 +120,7 @@ const world = <A, E>(
     local?: OrchestrationThreadShell[];
     machines?: (machineId: string) => Effect.Effect<OrchestrationThreadShell[], string>;
   },
-  test: (w: World) => Effect.Effect<A, E>,
+  test: (w: World) => Effect.Effect<A, E, Scope.Scope>,
 ) =>
   Effect.gen(function* () {
     const events = yield* Queue.unbounded<OrchestrationEvent>();
@@ -613,6 +614,43 @@ describe("the first look after a start", () => {
         }).pipe(Effect.scoped),
     ),
   );
+
+  it.effect("says a machine was read only after its pull requests were taken", () => {
+    const heard: string[] = [];
+    let failures = 1;
+    const linked = running("linked", undefined, { pullRequests: [pullRequest("merged")] });
+    return world(
+      {
+        projects: [project("project-1", [line("pricing", "linked", "gone")])],
+        records: [
+          makeRecord({ threadId: "linked" }),
+          makeRecord({ threadId: "gone", machineId: "tower" }),
+        ],
+      },
+      ({ poll }) =>
+        Effect.gen(function* () {
+          yield* addStatusProgressSink({
+            pullRequest: () =>
+              failures-- > 0 ? Effect.die("busy") : Effect.sync(() => void heard.push("change")),
+            looked: (machineId) => void heard.push(machineId),
+          });
+          yield* poll("mini", linked);
+          expect(heard).toEqual([]);
+          yield* TestClock.adjust("20 seconds");
+          yield* poll("mini", linked);
+          yield* poll("mini", linked);
+          expect(heard).toEqual(["change", "mini"]);
+          // Given up on: the listener must never take the silence for an answer.
+          failures = Number.POSITIVE_INFINITY;
+          const lost = running("gone", undefined, { pullRequests: [pullRequest("open")] });
+          for (let i = 0; i < 5; i++) {
+            yield* poll("tower", lost);
+            yield* TestClock.adjust("20 seconds");
+          }
+          expect(heard).toEqual(["change", "mini"]);
+        }),
+    );
+  });
 
   it.effect("starts with the first listener and asks an offline machine again later", () => {
     let online = false;
