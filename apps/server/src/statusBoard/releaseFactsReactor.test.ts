@@ -24,7 +24,7 @@ import {
   type StatusProgressSink,
 } from "./linkedProgress.ts";
 import { PublishedReleases, ReleaseLookupError } from "./releaseFacts.ts";
-import { make, type LookedSink } from "./releaseFactsReactor.ts";
+import { lineAtTime, make, type LookedSink } from "./releaseFactsReactor.ts";
 import {
   AGENT,
   PROJECT,
@@ -49,6 +49,7 @@ const failed = (retryAtMs?: number) => Effect.fail(new ReleaseLookupError({ retr
 /** One server run against a made-up code host: restart by opening another. */
 const server = (host: {
   tags?: string[];
+  publishedAt?: string;
   /** Pull request numbers the release contains. */
   contains?: number[];
   error?: Effect.Effect<never, ReleaseLookupError> | undefined;
@@ -68,7 +69,12 @@ const server = (host: {
       Effect.provideService(PublishedReleases, {
         tags: ({ repository }) => {
           lookups.push(repository);
-          return host.error ?? Effect.succeed(new Set(host.tags ?? []));
+          return (
+            host.error ??
+            Effect.succeed(
+              new Map((host.tags ?? []).map((tag) => [tag, host.publishedAt ?? T0] as const)),
+            )
+          );
         },
         contains: ({ repository }, tag, number) => {
           proofs.push(`${repository}#${number}@${tag}`);
@@ -232,6 +238,55 @@ test(
     yield* run.later;
     expect((yield* line()).closed?.as).toBe("shipped");
     expect((yield* line("other")).dismissedAt).toBeUndefined();
+  }),
+);
+
+test(
+  "ships a line without pull requests only if it was in that release when it went out",
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* linkLocally(merged(7));
+    yield* setLine({
+      id: "other",
+      title: "Other",
+      summary: "Building",
+      statusKind: "in-progress",
+      nextDeploy: true,
+      deployVersion: "9.4.0",
+      agents: [AGENT],
+    });
+    const at = (minute: number) => `2030-01-01T00:0${minute}:00.000Z`;
+    const move = (nextDeploy: boolean, minute: number, statusId: string) =>
+      Effect.gen(function* () {
+        yield* engine.dispatch({
+          type: "project.status.track",
+          commandId: CommandId.make(`status-model:board:${id()}`),
+          projectId: PROJECT,
+          statusId,
+          createdAt: at(minute),
+          expectedRevision: (yield* line(statusId)).updatedAt,
+          track: { kind: "move", nextDeploy, reason: "Moved between the tabs." },
+        });
+      });
+    yield* shipLine({ ...done, agents: [], deployVersion: "9.4.0" });
+    yield* setLine({
+      ...done,
+      id: "kept",
+      title: "Kept",
+      summary: "Ready",
+      deployVersion: "9.4.0",
+    });
+    // One is out when the release goes out, the other is back in time.
+    yield* move(false, 1, "ship");
+    yield* move(false, 1, "kept");
+    yield* move(true, 2, "kept");
+    yield* move(true, 4, "ship");
+    expect(yield* line()).toMatchObject({ nextDeploy: true, deployVersion: "9.4.0" });
+    const run = yield* server({ tags: ["9.4.0"], publishedAt: "2030-01-01T00:03:00Z" });
+    yield* run.later;
+    yield* run.later;
+    expect((yield* line("kept")).closed?.as).toBe("shipped");
+    expect((yield* line()).dismissedAt).toBeUndefined();
   }),
 );
 
@@ -409,7 +464,17 @@ test(
     }).pipe(Effect.flatMap((of) => of(ship)));
     expect((yield* read).pullRequests.size).toBeGreaterThan(500);
     yield* expectFast(50, read);
+    yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+      INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,
+        occurred_at,command_id,actor_kind,payload_json,metadata_json)
+      SELECT 'big-' || i,'project',${PROJECT},1000+i,'project.status-updated',${T0},'big-' || i,'server',
+        '{"statusId":"line-' || (i%50) || '","status":{"summary":"' || hex(randomblob(1300)) || '"}}','{}' FROM n`;
+    // The slowest case: the line is nowhere in the stretch it reads.
+    const missing = lineAtTime(sql, PROJECT, "nowhere", T0);
+    expect(yield* missing).toEqual([]);
+    yield* expectFast(50, missing);
     for (const query of [
+      `SELECT payload_json FROM orchestration_events WHERE aggregate_kind='project' AND stream_id='acme' AND event_type='project.status-updated' AND occurred_at<='a' ORDER BY stream_version DESC LIMIT 2000`,
       `SELECT thread_id FROM projection_threads WHERE project_id='acme'`,
       `SELECT host FROM projection_thread_pull_requests WHERE thread_id IN ('a','b')`,
       `SELECT 1 FROM orchestration_command_receipts WHERE command_id>='a' AND command_id<'b' AND status='accepted' ORDER BY command_id`,

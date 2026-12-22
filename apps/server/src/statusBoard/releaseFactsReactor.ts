@@ -45,6 +45,7 @@ import {
   RELEASE_RETRY_MS,
   isReleaseVersion,
   releaseTag,
+  type PublishedTags,
   type ReleaseLookupError,
 } from "./releaseFacts.ts";
 import {
@@ -77,6 +78,29 @@ const boardOf = (assistant: ProjectAssistant | null | undefined) =>
       ? (assistant.statuses ?? []).map((line) => [line.id, line] as const)
       : [],
   );
+
+/**
+ * How a line stood at a moment in the past. Reads a bounded stretch of the
+ * board's history, newest first, and finds nothing beyond it.
+ */
+export const lineAtTime = (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  statusId: string,
+  at: string,
+) =>
+  sql<{ nextDeploy: number | null; explicit: number | null; version: string | null }>`
+    SELECT json_extract(payload_json,'$.status.nextDeploy') AS nextDeploy,
+      json_extract(payload_json,'$.status.deployVersionExplicit') AS explicit,
+      json_extract(payload_json,'$.status.deployVersion') AS version
+    FROM (
+      SELECT sequence, payload_json FROM orchestration_events
+      WHERE aggregate_kind='project' AND stream_id=${projectId}
+        AND event_type='project.status-updated' AND occurred_at <= ${at}
+      ORDER BY stream_version DESC LIMIT 2000
+    )
+    WHERE json_extract(payload_json,'$.statusId')=${statusId}
+    ORDER BY sequence DESC LIMIT 1`;
 
 interface ReleaseFactsShape {
   readonly start: Effect.Effect<void, never, Scope.Scope>;
@@ -115,7 +139,7 @@ export const make = Effect.gen(function* () {
 
   // ── The code host, asked as little as possible ───────────────────
 
-  const published = new Map<string, ReadonlySet<string>>();
+  const published = new Map<string, PublishedTags>();
   const verdicts = new Map<string, boolean>();
   const nextLookup = new Map<string, number>();
   /** After an error, ask that repository nothing until this time. */
@@ -132,14 +156,14 @@ export const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     const key = repositoryKey(repository);
-    const known = releaseTag(published.get(key) ?? new Set(), version);
+    const known = releaseTag(published.get(key) ?? new Map(), version);
     if (known || (nextLookup.get(key) ?? 0) > nowMs || (paused.get(key) ?? 0) > nowMs) return known;
     nextLookup.set(key, nowMs + RELEASE_CHECK_MS);
     yield* releases.tags(repository).pipe(
       Effect.tap((tags) => Effect.sync(() => published.set(key, tags))),
       Effect.catch(pause(key, nowMs)),
     );
-    return releaseTag(published.get(key) ?? new Set(), version);
+    return releaseTag(published.get(key) ?? new Map(), version);
   });
 
   /** Whether `tag` contains all of a line's work. An unanswered question is a no. */
@@ -163,6 +187,28 @@ export const make = Effect.gen(function* () {
       if (!verdicts.get(id)) return false;
     }
     return true;
+  });
+
+  /**
+   * Whether the line was already aimed at `version` when it was published. A
+   * line dropped from a release and moved back afterwards carries the same
+   * version, but was left out.
+   */
+  const aimedAt = Effect.fnUntraced(function* (
+    projectId: string,
+    line: ProjectStatus,
+    version: string,
+    publishedAt: string | undefined,
+  ) {
+    const at = publishedAt === undefined ? Number.NaN : Date.parse(publishedAt);
+    if (Number.isNaN(at)) return false;
+    const id = `${projectId}\n${line.id}\n${version}\n${at}`;
+    const known = verdicts.get(id);
+    if (known !== undefined) return known;
+    const [then] = yield* lineAtTime(sql, projectId, line.id, iso(at));
+    const verdict = then?.nextDeploy === 1 && then.explicit === 1 && then.version === version;
+    verdicts.set(id, verdict);
+    return verdict;
   });
 
   // ── Lines ────────────────────────────────────────────────────────
@@ -217,7 +263,15 @@ export const make = Effect.gen(function* () {
         const shipped = `${shippedFactPrefix(projectId, version)}${line.id}:`;
         // Closed once already, then put back on the board. Leave it there.
         if (yield* acceptedUnder(sql, shipped)) return;
-        const proven = hasWork ? yield* contains(work, tag, nowMs) : work.complete;
+        const proven = hasWork
+          ? yield* contains(work, tag, nowMs)
+          : work.complete &&
+            (yield* aimedAt(
+              projectId,
+              line,
+              version,
+              published.get(repositoryKey(repository))?.get(tag),
+            ));
         if (proven) return yield* close(projectId, line, version, nowMs);
       }
       if (own && !noted)

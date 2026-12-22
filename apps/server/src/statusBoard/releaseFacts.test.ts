@@ -37,7 +37,7 @@ it.effect("counts published releases and never drafts", () =>
         {"tag_name":"2.0.2","draft":false,"published_at":null}]`),
       calls,
     );
-    expect([...tags]).toEqual(["v2.0.0"]);
+    expect([...tags]).toEqual([["v2.0.0", "2026-12-01T00:00:00Z"]]);
     expect(releaseTag(tags, "2.0.0")).toBe("v2.0.0");
     expect(releaseTag(tags, "2.0.1")).toBeUndefined();
     expect(calls).toHaveLength(1);

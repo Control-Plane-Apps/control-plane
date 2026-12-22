@@ -25,12 +25,13 @@ export class ReleaseLookupError extends Data.TaggedError("ReleaseLookupError")<{
   readonly retryAtMs?: number | undefined;
 }> {}
 
+/** Published tags, each with when it was published. */
+export type PublishedTags = ReadonlyMap<string, string>;
+
 export class PublishedReleases extends Context.Service<
   PublishedReleases,
   {
-    readonly tags: (
-      repository: Repository,
-    ) => Effect.Effect<ReadonlySet<string>, ReleaseLookupError>;
+    readonly tags: (repository: Repository) => Effect.Effect<PublishedTags, ReleaseLookupError>;
     /** Whether `tag` includes the commit that merged this pull request. */
     readonly contains: (
       repository: Repository,
@@ -40,7 +41,7 @@ export class PublishedReleases extends Context.Service<
   }
 >()("t3/statusBoard/releaseFacts/PublishedReleases") {}
 
-export const releaseTag = (tags: ReadonlySet<string>, version: string) =>
+export const releaseTag = (tags: PublishedTags, version: string) =>
   [`v${version}`, version].find((tag) => tags.has(tag));
 
 const decodeReleases = Schema.decodeUnknownEffect(
@@ -96,15 +97,17 @@ export const layer = Layer.effect(
               Effect.flatMap(decodeReleases),
               Effect.map(
                 (releases) =>
-                  new Set(
+                  new Map(
                     releases.flatMap((release) =>
-                      !release.draft && release.published_at ? [release.tag_name] : [],
+                      !release.draft && release.published_at
+                        ? [[release.tag_name, release.published_at] as const]
+                        : [],
                     ),
                   ),
               ),
               failed,
             )
-          : Effect.succeed(new Set<string>()),
+          : Effect.succeed(new Map<string, string>()),
       contains: (target, tag, number) =>
         isReadable(target)
           ? Effect.gen(function* () {
