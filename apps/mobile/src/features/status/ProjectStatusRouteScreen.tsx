@@ -1,45 +1,24 @@
-import { Platform, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, ScrollView, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { SUMMARY_SHEET_TOP } from "./summarySheet.logic";
+import { useEffect } from "react";
 import { LinkedBoard } from "../assistant/AssistantBoardSections";
 import { useMobileStatusOverview } from "../assistant/useMobileNeedsYou";
 import { useNeedsYouActions } from "../assistant/useNeedsYouActions";
-import { projectSourceLabel } from "@cp/contracts";
-import { Gesture, GestureDetector } from "react-native-gesture-handler";
-import Animated, {
-  runOnJS,
-  useAnimatedStyle,
-  useSharedValue,
-  withSpring,
-} from "react-native-reanimated";
-import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
+import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { scopeProjectRef } from "@cp/client-runtime/environment";
 import { EnvironmentId, ProjectId, type ThreadId } from "@cp/contracts";
-import {
-  summaryPageBackLabel,
-  summaryPageParent,
-  type SummaryPage,
-} from "@cp/client-runtime/state/projectSummary";
-import { useCallback, useState } from "react";
-
-import { useSafeAreaInsets } from "react-native-safe-area-context";
-
 import { AppText as Text } from "../../components/AppText";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useProject } from "../../state/entities";
 import { getComposerDraftSnapshot, setComposerDraftText } from "../../state/use-composer-drafts";
 import { summaryCoordinatorAction } from "./summaryNavigation";
-import { ProjectSummaryPhone } from "./ProjectSummaryPhone";
+
 import type { StatusReplyTag } from "./projectStatus.logic";
 import { setStatusReplyTag } from "./statusReplyStore";
-import { ProjectStatusRefreshButton } from "./StatusRefreshButton";
-import { FloatingHeader, HeaderCircleButton } from "./statusUi";
 
-import {
-  SUMMARY_SHEET_TOP,
-  clampSummarySheetDragOffset,
-  shouldDismissSummarySheet,
-  computeSummarySheetBackdropOpacity,
-} from "./summarySheet.logic";
+import { FloatingHeader, HeaderCircleButton } from "./statusUi";
 
 export const isSummarySheet = Platform.OS === "ios" && !Platform.isPad;
 
@@ -47,6 +26,8 @@ type ProjectStatusRouteParams = {
   readonly environmentId: string;
   readonly projectId: string;
   readonly homeId?: string;
+  readonly statusId?: string;
+  readonly openedAt?: string | undefined;
 };
 
 /** Opens a Status reply in the coordinator composer, preserving existing draft text. */
@@ -67,7 +48,7 @@ export function prepareStatusReply(
 
 export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectStatusRouteParams>) {
   const navigation = useNavigation();
-  const insets = useSafeAreaInsets();
+
   const project = useProject(
     scopeProjectRef(
       EnvironmentId.make(route.params.environmentId),
@@ -84,152 +65,59 @@ export function ProjectStatusRouteScreen({ route }: StaticScreenProps<ProjectSta
       board.projectId === route.params.projectId,
   );
   const actions = useNeedsYouActions();
-  const returnToThread = useCallback(
-    (threadId: ThreadId, decisionsOpen = false) => {
-      if (project === null) return;
-      navigation.dispatch(
-        summaryCoordinatorAction(
-          navigation.getState(),
-          project.environmentId,
-          threadId,
-          decisionsOpen,
-        ),
-      );
-    },
-    [navigation, project],
-  );
-
-  const dragY = useSharedValue(0);
-  const { height } = useWindowDimensions();
-  const backdrop = useAnimatedStyle(() => ({
-    opacity: computeSummarySheetBackdropOpacity(dragY.value, height - SUMMARY_SHEET_TOP),
-  }));
-  const close = useCallback(() => navigation.goBack(), [navigation]);
-  const swipeToClose = Gesture.Pan()
-    .activeOffsetY(12)
-    .failOffsetX([-20, 20])
-    .onUpdate((event) => {
-      dragY.value = clampSummarySheetDragOffset(event.translationY);
-    })
-    .onEnd((event, success) => {
-      if (success && shouldDismissSummarySheet(event.translationY, event.velocityY)) {
-        runOnJS(close)();
-      } else {
-        dragY.value = withSpring(0);
-      }
-    });
-  const followFinger = useAnimatedStyle(() => ({ transform: [{ translateY: dragY.value }] }));
-  // One row opens one thing; the left button leads back while a page is open.
-  const [page, setPage] = useState<SummaryPage | null>(null);
-
+  const { environmentId, homeId, statusId, openedAt } = route.params;
+  const coordinator = project?.assistant?.coordinatorThreadId;
+  const direct =
+    !homeId || (!!coordinator && overview.directIds.has(EnvironmentId.make(environmentId)));
+  useEffect(() => {
+    if (!direct || !coordinator) return;
+    navigation.dispatch(
+      summaryCoordinatorAction(navigation.getState(), environmentId, coordinator, false, {
+        statusId,
+        openedAt,
+      }),
+    );
+  }, [direct, coordinator, navigation, environmentId, statusId, openedAt]);
+  const insets = useSafeAreaInsets();
+  const close = () => navigation.goBack();
+  if (direct && coordinator) return null;
   const content = (
-    <Animated.View
+    <View
       className={
         isSummarySheet ? "flex-1 overflow-hidden rounded-t-[38px] bg-screen" : "flex-1 bg-screen"
       }
-      style={[
-        isSummarySheet ? { marginTop: SUMMARY_SHEET_TOP } : { paddingTop: insets.top },
-        followFinger,
-      ]}
+      style={isSummarySheet ? { marginTop: SUMMARY_SHEET_TOP } : { paddingTop: insets.top }}
       accessibilityViewIsModal={isSummarySheet}
       onAccessibilityEscape={isSummarySheet ? close : undefined}
     >
-      {linked && (project === null || !overview.directIds?.has(linked.environmentId)) ? (
-        <ScrollView>
-          <FloatingHeader
-            left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />}
-            title="Summary"
-          />
+      <ScrollView>
+        <FloatingHeader
+          left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />}
+          title="Summary"
+        />
+        {!direct && linked ? (
           <LinkedBoard board={linked} actions={actions} overview={overview} />
-        </ScrollView>
-      ) : project === null ? (
-        isSummarySheet ? (
-          <FloatingHeader
-            left={<HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />}
-            title="Summary"
-          />
-        ) : null
-      ) : (
-        <>
-          <GestureDetector gesture={swipeToClose}>
-            <View>
-              <FloatingHeader
-                left={
-                  page === null ? (
-                    <HeaderCircleButton label="Close Summary" glyph="close" onPress={close} />
-                  ) : (
-                    <HeaderCircleButton
-                      label={`Back to ${summaryPageBackLabel(page)}`}
-                      icon="chevron.left"
-                      onPress={() => setPage(summaryPageParent(page))}
-                    />
-                  )
-                }
-                title={
-                  page === null ? (
-                    <Text
-                      accessibilityRole="header"
-                      accessibilityLabel={`${projectSourceLabel(project)} Summary`}
-                      className="text-[17px] leading-[22px] font-t3-semibold"
-                    >
-                      Summary
-                    </Text>
-                  ) : (
-                    ""
-                  )
-                }
-                right={
-                  page === null ? (
-                    <ProjectStatusRefreshButton project={project} variant="circle" />
-                  ) : (
-                    <HeaderCircleButton label="Close" glyph="close" onPress={close} />
-                  )
-                }
-              />
-            </View>
-          </GestureDetector>
-          <ProjectSummaryPhone
-            project={project}
-            page={page}
-            onOpen={setPage}
-            onDecide={
-              isSummarySheet && project.assistant?.scope !== "global"
-                ? (id) => returnToThread(id, true)
-                : undefined
-            }
-            onReply={(tag, draft) => {
-              const threadId = prepareStatusReply(project, tag, draft);
-              if (threadId !== null) returnToThread(threadId);
-            }}
-            onOpenThread={(threadId) => {
-              navigation.goBack();
-              navigation.dispatch(
-                StackActions.push("Thread", {
-                  environmentId: String(project.environmentId),
-                  threadId: String(threadId),
-                }),
-              );
-            }}
-          />
-        </>
-      )}
+        ) : (
+          <Text className="p-4 text-foreground-muted">Waiting for the Project board.</Text>
+        )}
+      </ScrollView>
       {isSummarySheet && (
         <View
           pointerEvents="none"
           className="absolute inset-0 rounded-t-[38px] border border-hairline"
         />
       )}
-    </Animated.View>
+    </View>
   );
   if (!isSummarySheet) return content;
   return (
     <View className="flex-1">
-      <Animated.View
+      <Pressable
+        accessible={false}
         className="absolute inset-0"
-        style={[{ backgroundColor: "rgba(0,0,0,0.18)" }, backdrop]}
-      >
-        <Pressable accessible={false} className="flex-1" onPress={close} />
-      </Animated.View>
+        style={{ backgroundColor: "rgba(0,0,0,0.18)" }}
+        onPress={close}
+      />
       {content}
     </View>
   );

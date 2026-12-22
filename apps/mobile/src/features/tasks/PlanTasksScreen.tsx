@@ -306,8 +306,15 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
   const listTasks = useMemo(() => withLingeringTasks(tasks, lingering), [tasks, lingering]);
   const taskById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
 
-  const context: PlanTaskRowContext = useMemo(
-    () => ({
+  const context: PlanTaskRowContext = useMemo(() => {
+    const openStatus = (project: EnvironmentProject, status: ProjectStatus) =>
+      navigation.navigate("ProjectStatus", {
+        environmentId: String(project.environmentId),
+        projectId: String(project.id),
+        statusId: status.id,
+        openedAt: status.decision?.openedAt,
+      });
+    return {
       today,
       actions,
       projects,
@@ -324,11 +331,7 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         setSelectedIds(new Set([task.id]));
       },
       onHandToAssistant: (task: Task) => void handToAssistant([task]),
-      onOpenStatus: (project: EnvironmentProject) =>
-        navigation.navigate("ProjectStatus", {
-          environmentId: String(project.environmentId),
-          projectId: String(project.id),
-        }),
+      onOpenStatus: openStatus,
       onAnswerStatus: (project: EnvironmentProject, status: ProjectStatus) => {
         const coordinatorId = project.assistant?.coordinatorThreadId;
         if (coordinatorId === undefined || status.decision === undefined) return;
@@ -343,9 +346,8 @@ export function PlanTasksScreen({ route }: StaticScreenProps<PlanTasksParams>) {
         if (threadId !== null) openThread(project, threadId);
       },
       onOpenThread: openThread,
-    }),
-    [actions, handToAssistant, linger, navigation, openThread, projects, showUndo, today],
-  );
+    };
+  }, [actions, handToAssistant, linger, navigation, openThread, projects, showUndo, today]);
 
   const lifecycleProjects = projects as ReadonlyArray<TaskLifecycleProject>;
   const visible = useCallback(

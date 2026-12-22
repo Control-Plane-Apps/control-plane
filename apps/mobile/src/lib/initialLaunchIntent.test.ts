@@ -70,7 +70,7 @@ describe("iPhone initial launch", () => {
         },
         assistant,
       ),
-    ).toEqual({ url: "controlplane://projects/env/p1/status", intent: "target" });
+    ).toEqual({ url: "controlplane://projects/env/p1/status?statusId=s1", intent: "target" });
   });
   it("ignores a notification without a target", () => {
     expect(

@@ -1,8 +1,7 @@
 import type { ProjectStatus, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { formatAgentResult } from "./agentPushes.ts";
-import { agentStatusReminder, openStatusesForAgent, statusStaleReason } from "./statusFreshness.ts";
+import { openStatusesForAgent, statusStaleReason } from "./statusFreshness.ts";
 
 const AGENT = "thread-pdf" as ThreadId;
 const row = (overrides: Partial<ProjectStatus>): ProjectStatus => ({
@@ -15,7 +14,7 @@ const row = (overrides: Partial<ProjectStatus>): ProjectStatus => ({
   ...overrides,
 });
 
-describe("agentStatusReminder", () => {
+describe("openStatusesForAgent", () => {
   it("names the open rows that list the agent", () => {
     const statuses = [
       row({}),
@@ -27,28 +26,6 @@ describe("agentStatusReminder", () => {
       "pdf",
       "fonts",
     ]);
-    const text = agentStatusReminder(statuses, AGENT, "finished");
-    expect(text).toContain("This agent finished");
-    expect(text).toContain('"Report PDF export" [status:pdf] (working)');
-    expect(text).toContain('"Fonts" [status:fonts] (queued)');
-    expect(text).toContain("cp_status_set");
-  });
-
-  it("says nothing when no open row lists the agent", () => {
-    expect(agentStatusReminder([row({ state: "done" })], AGENT, "stopped")).toBeUndefined();
-    expect(agentStatusReminder(undefined, AGENT, "settled")).toBeUndefined();
-  });
-
-  it("travels with the agent's delivered result", () => {
-    const text = formatAgentResult({
-      agentTitle: "PDF agent",
-      agentThreadId: AGENT,
-      outcome: { kind: "failed", lastError: "boom" },
-      text: "Partial.",
-      questions: [],
-      statusNote: agentStatusReminder([row({})], AGENT, "failed"),
-    });
-    expect(text.split("\n\n").at(-1)).toMatch(/^Status: This agent's turn failed/);
   });
 });
 
@@ -63,20 +40,17 @@ describe("statusStaleReason", () => {
       decision,
       updatedAt: "2026-11-17T12:00:00.000Z",
     });
-    expect(statusStaleReason(waiting, [], start + 3 * day - 1, false)).toBeUndefined();
-    expect(statusStaleReason(waiting, [], start + 3 * day, false)).toBe(
-      "Decision open for 3+ days",
-    );
+    expect(statusStaleReason(waiting, [], start + 3 * day - 1)).toBeUndefined();
+    expect(statusStaleReason(waiting, [], start + 3 * day)).toBe("Decision open for 3+ days");
     expect(
       statusStaleReason(
         { ...waiting, decision: { ...decision, answeredAt: updatedAt } },
         [],
         start + 3 * day,
-        false,
       ),
     ).toBeUndefined();
-    expect(statusStaleReason(row({}), [], start + 3 * day - 1, false)).toBeUndefined();
-    expect(statusStaleReason(row({}), [], start + 3 * day, false)).toBe("No update for 3+ days");
+    expect(statusStaleReason(row({}), [], start + 3 * day - 1)).toBeUndefined();
+    expect(statusStaleReason(row({}), [], start + 3 * day)).toBe("No update for 3+ days");
   });
 
   it("requires positive completion evidence for every linked thread", () => {
@@ -98,7 +72,7 @@ describe("statusStaleReason", () => {
         completedAt: updatedAt,
       },
     };
-    expect(statusStaleReason(row({}), [settled, complete], start, false)).toBe(
+    expect(statusStaleReason(row({}), [settled, complete], start)).toBe(
       "All linked agents settled or completed",
     );
     for (const other of [
@@ -107,21 +81,16 @@ describe("statusStaleReason", () => {
       { ...complete, latestTurn: { ...complete.latestTurn, state: "error" } },
       { ...complete, backgroundLiveness: "working" as const },
     ]) {
-      expect(statusStaleReason(row({}), [settled, other], start, false)).toBeUndefined();
+      expect(statusStaleReason(row({}), [settled, other], start)).toBeUndefined();
     }
   });
 
-  it("excludes every done and schedule-linked row and flags visible overflow", () => {
+  it("excludes every done and schedule-linked row", () => {
     const done = row({ state: "done", pinned: true });
-    expect(statusStaleReason(done, [], start + day - 1, false)).toBeUndefined();
-    expect(statusStaleReason(done, [], start + day, true)).toBeUndefined();
-    expect(
-      statusStaleReason(row({ scheduleId: "daily" }), [], start + 5 * day, true),
-    ).toBeUndefined();
-    expect(statusStaleReason({ ...done, pinned: false }, [], start + day, true)).toBeUndefined();
-    expect(
-      statusStaleReason({ ...done, dismissedAt: updatedAt }, [], start + day, true),
-    ).toBeUndefined();
-    expect(statusStaleReason(row({}), [], start, true)).toBe("Visible board exceeds 15 rows");
+    expect(statusStaleReason(done, [], start + day - 1)).toBeUndefined();
+    expect(statusStaleReason(done, [], start + day)).toBeUndefined();
+    expect(statusStaleReason(row({ scheduleId: "daily" }), [], start + 5 * day)).toBeUndefined();
+    expect(statusStaleReason({ ...done, pinned: false }, [], start + day)).toBeUndefined();
+    expect(statusStaleReason({ ...done, dismissedAt: updatedAt }, [], start + day)).toBeUndefined();
   });
 });

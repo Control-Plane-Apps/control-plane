@@ -17,7 +17,6 @@ import {
 // the coordinator through `cp_status_set`. Imports only baseSchemas so
 // assistants.ts can embed it without a cycle.
 
-export const PROJECT_STATUS_LIMIT = 30;
 export const PROJECT_STATUS_TITLE_MAX = 60;
 /** Longest stored text for older records and expanded-only fields. */
 export const PROJECT_STATUS_LINE_MAX = 240;
@@ -89,13 +88,32 @@ const kindFields = {
 export const ProjectStatusDeadlineOutcome = Schema.Literals(["reminded", "accepted"]);
 export type ProjectStatusDeadlineOutcome = typeof ProjectStatusDeadlineOutcome.Type;
 
+export const ProjectStatusRank = Schema.Literals(["deploy", "irreversible", "normal"]);
+export const ProjectStatusOutcome = Schema.Struct({
+  label: TrimmedNonEmptyString,
+  complete: Schema.Boolean,
+});
+export const ProjectStatusUpdate = Schema.Struct({
+  text: TrimmedNonEmptyString,
+  at: IsoDateTime,
+  actor: Schema.Literals(["coordinator", "assistant", "status-model"]),
+});
+export type ProjectStatusUpdate = typeof ProjectStatusUpdate.Type;
+
 /**
  * A question for the user on the workstream it blocks. `openedAt` names this
  * version: any change to the question, recommendation, answer label or
  * deadline restamps it, which drops the user's opt-in and owes a fresh
  * deadline handling.
  */
+export const StatusResponse = Schema.Struct({
+  openedAt: IsoDateTime,
+  response: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
+});
+
 export const ProjectStatusDecision = Schema.Struct({
+  rank: Schema.optionalKey(ProjectStatusRank),
+  response: Schema.optionalKey(TrimmedNonEmptyString),
   question: TrimmedNonEmptyString,
   /** The full recommended action; what "go with the recommendation" sends. */
   recommendation: TrimmedNonEmptyString,
@@ -183,6 +201,9 @@ export function statusRemoteAgentLabel(
 
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
+  nextDeploy: Schema.optionalKey(Schema.Boolean),
+  outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+  questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   kindSince: Schema.optional(IsoDateTime),
   id: ProjectStatusId,
@@ -221,6 +242,11 @@ export function statusKindOf(row: KindRow): ProjectStatusKind {
   return row.state === "working" ? "in-progress" : row.state;
 }
 
+/** Presentation only. A user action does not change the underlying stall state. */
+export function showsYourMoveAsStuck(row: KindRow): boolean {
+  return statusKindOf(row) === "your-move";
+}
+
 export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {
   if (kind === "decide" || kind === "your-move") return "needs-you";
   if (kind === "in-progress") return "working";
@@ -254,6 +280,20 @@ export const ProjectStatusChange = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("upsert"),
     statusKind: Schema.optional(ProjectStatusKind),
+    update: Schema.optionalKey(TrimmedNonEmptyString),
+    nextDeploy: Schema.optionalKey(Schema.Boolean),
+    outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+    questions: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          question: TrimmedNonEmptyString,
+          recommendation: TrimmedNonEmptyString,
+          answer: TrimmedNonEmptyString,
+          rank: Schema.optionalKey(ProjectStatusRank),
+        }),
+      ),
+    ),
+    rank: Schema.optionalKey(ProjectStatusRank),
     scheduleId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     action: Schema.optional(TrimmedNonEmptyString),
     url: Schema.optional(Schema.String),

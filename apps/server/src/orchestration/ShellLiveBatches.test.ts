@@ -112,6 +112,18 @@ describe("makeUnchangedThreadFilter", () => {
     };
     assert.deepStrictEqual(filter([removed]), [removed]);
     assert.deepStrictEqual(filter([upsert("b", "Two", 6)]).length, 1);
+    filter([
+      {
+        kind: "snapshot",
+        snapshot: {
+          snapshotSequence: 7,
+          projects: [],
+          threads: [],
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    ]);
+    assert.equal(filter([upsert("a", "Renamed", 8)]).length, 1);
     assert.deepStrictEqual(filter([{ kind: "synchronized" }]), [{ kind: "synchronized" }]);
   });
 });

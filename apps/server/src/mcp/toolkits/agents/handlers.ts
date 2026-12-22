@@ -83,10 +83,6 @@ import {
 } from "./agentScope.ts";
 import { makeScheduleHandlers } from "./scheduleHandlers.ts";
 import { makeStatusHandlers } from "./statusHandlers.ts";
-import {
-  agentStatusReminder,
-  type AgentLifecycleEvent,
-} from "../../../orchestration/statusFreshness.ts";
 import { OrchestrationEventStoreLive } from "../../../persistence/Layers/OrchestrationEventStore.ts";
 import { makeTaskHandlers } from "./taskHandlers.ts";
 import {
@@ -137,12 +133,6 @@ const pendingCreates = new WeakMap<Set<string>, Map<string, PendingCreate>>();
 
 const START_FAILED = "Could not start the agent.";
 
-/** The coordinator's prompt to update rows listing this agent; standing agents keep no Status. */
-const statusReminderFor = (manager: Manager, agentId: string, event: AgentLifecycleEvent) => {
-  if (manager.role !== "coordinator") return {};
-  const reminder = agentStatusReminder(manager.project.assistant?.statuses, agentId, event);
-  return reminder === undefined ? {} : { statusReminder: reminder };
-};
 const isPreviouslyRejected = Schema.is(OrchestrationCommandPreviouslyRejectedError);
 const isSettleBlocked = Schema.is(OrchestrationThreadSettleBlockedError);
 
@@ -1294,7 +1284,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
           return {
             threadId: ThreadId.make(target.record.threadId),
             ...stopped,
-            ...statusReminderFor(manager, target.record.threadId, "stopped"),
           };
         }
         const agent = yield* currentLocalTarget(manager, target.thread);
@@ -1399,7 +1388,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
           threadId: agent.id,
           stopped: working || held.length > 0,
           archived: input.archive === true,
-          ...statusReminderFor(manager, agent.id, "stopped"),
         };
       }),
 
@@ -1424,7 +1412,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
             settled: true as const,
             archived: false,
             dismissed: true as const,
-            ...statusReminderFor(manager, target.record.threadId, "settled"),
           };
         }
         if (target.kind === "remote") {
@@ -1446,7 +1433,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
             threadId: ThreadId.make(record.threadId),
             settled: true as const,
             archived: settled.archived,
-            ...statusReminderFor(manager, record.threadId, "settled"),
           };
         }
         const threadId = target.thread.id;
@@ -1516,7 +1502,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
           threadId: agent.id,
           settled: true as const,
           archived: input.archive === true,
-          ...statusReminderFor(manager, agent.id, "settled"),
         };
       }),
 

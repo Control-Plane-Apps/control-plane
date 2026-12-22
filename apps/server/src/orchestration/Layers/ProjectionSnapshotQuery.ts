@@ -1,4 +1,6 @@
 import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
+import { readQuietPage } from "../../quietThreads/store.ts";
+import { ServerConfig } from "../../config.ts";
 import { QuietThreadState } from "@cp/contracts";
 import { makeStatusOwnershipWithOptions, type StatusRecord } from "../statusOwnership.ts";
 import { projectRemoteAgent, withStatusPlacements } from "../../agentMachines/statusPlacements.ts";
@@ -587,6 +589,7 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
 }
 
 const makeProjectionSnapshotQuery = Effect.gen(function* () {
+  const dbPath = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig))?.dbPath;
   // Read-path status snapshots cache peer identity + manager proof with short
   // TTLs and a tight synchronous cap so slow/offline peers cannot stall shell
   // snapshots. Write paths (`OrchestrationEngine`) still use fresh uncached checks.
@@ -4051,6 +4054,12 @@ pending_approval_requests AS (
           ? null
           : yield* repositoryIdentityResolver.resolve(core.projectWorkspaceRoot);
 
+      const evidence =
+        core.threadRow.quietThread && dbPath && dbPath !== ":memory:"
+          ? yield* Effect.try(() =>
+              readQuietPage(dbPath + ".quiet", core.threadRow.threadId, core.messageRows),
+            ).pipe(Effect.orElseSucceed(() => undefined))
+          : undefined;
       const thread = {
         id: core.threadRow.threadId,
         projectId: core.threadRow.projectId,
@@ -4085,7 +4094,9 @@ pending_approval_requests AS (
         titleState: core.threadRow.titleState,
         deletedAt: null,
         messages: core.messageRows.map((row) => {
+          const quietEvidence = evidence?.get(row.messageId);
           const message = {
+            ...(quietEvidence ? { quietEvidence } : {}),
             ...(row.turnId &&
             core.agentTurnIds.has(row.turnId) &&
             (row.role === "assistant" || row.role === "reasoning")

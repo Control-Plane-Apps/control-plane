@@ -128,6 +128,7 @@ describe("pickSharedServerSettings", () => {
       "sidebarAutoSettleAfterDays",
       "sidebarAutoSettleOnMerge",
       "sourceControlWritingStyle",
+      "statusModelSelection",
       "textGenerationModelSelection",
     ]);
   });

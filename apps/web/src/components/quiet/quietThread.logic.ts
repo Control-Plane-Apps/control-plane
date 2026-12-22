@@ -1,5 +1,7 @@
 import {
   latestQuietState,
+  quietPageState,
+  foldedAnswers,
   quietAssignmentState,
   quietActivityLabel,
   quietMessageGroups,
@@ -12,35 +14,28 @@ import {
 import type { AssistantNeedsYouEntry, QuietDecision, QuietThreadState } from "@cp/contracts";
 import type { ChatMessage } from "../../types";
 import type { WorkLogEntry } from "../../session-logic";
-import {
-  isControlPlaneCoordinationCall,
-  isCoordinationReceipt,
-} from "@cp/client-runtime/work-log/presentation";
+import { isCoordinatorWork, isCoordinationReceipt } from "@cp/client-runtime/work-log/presentation";
 
-// Messages, sends, agent starts, status and memory calls are routine coordination
-// in any turn, including one a person steered. Failures, approvals and cards with
-// their own actions stay visible.
-const foldable = (e: WorkLogEntry, automated: ReadonlySet<string>) =>
-  e.tone !== "error" &&
-  e.toolLifecycleStatus !== "failed" &&
-  !e.sourceActivityKind?.startsWith("approval.") &&
-  !e.sourceActivityKind?.startsWith("user-input.") &&
-  e.sourceActivityKind !== "context-compaction" &&
+const foldable = (e: WorkLogEntry) =>
   !e.taskProposal &&
   !e.questionAnswer &&
   !e.assistantCard &&
-  ((e.turnId && automated.has(e.turnId)) ||
-    isCoordinationReceipt(e.sourceActivityKind, e.tone) ||
-    (!e.agentSpawn && isControlPlaneCoordinationCall(e)));
+  !e.sourceActivityKind?.startsWith("approval.") &&
+  !e.sourceActivityKind?.startsWith("user-input.") &&
+  (isCoordinatorWork(e.sourceActivityKind, e.tone) ||
+    e.tone === "thinking" ||
+    !!e.agentSpawn ||
+    (!e.sourceActivityKind && (e.tone === "tool" || !!e.toolTitle || !!e.toolData)));
 
 export function quietState(
   role: string | null,
   shell?: QuietThreadState,
   detail?: QuietThreadState,
+  messages?: readonly ChatMessage[],
 ) {
   if (role !== "coordinator") return;
   const state = latestQuietState(shell, detail);
-  return state && quietAssignmentState(state);
+  return state && quietAssignmentState(messages ? quietPageState(state, messages) : state);
 }
 
 // Never infer authorship from prose. A remote user and a user steering an
@@ -51,7 +46,11 @@ export function quietTimeline(
   work: readonly WorkLogEntry[],
   assistant = false,
 ) {
-  const { visible, hidden, automated } = quietMessageGroups({ quietThread: state, messages });
+  const { visible, hidden, automated } = quietMessageGroups({
+    quietThread: state,
+    messages,
+    coordinator: !assistant,
+  });
   if (!state) return { messages, work, hidden, automated };
   if (assistant)
     return {
@@ -69,7 +68,7 @@ export function quietTimeline(
   const receipts: WorkLogEntry[] = [];
   const remaining = new Map<string, ChatMessage>(hidden.map((m) => [m.id, m]));
   const seen = new Set<string>();
-  for (const event of state.activity) {
+  for (const event of [...state.activity, ...foldedAnswers(state)]) {
     // Pulse details already have a disclosure on the published line.
     if (event.action === "Direct steer" || event.id.startsWith("pulse:") || seen.has(event.id))
       continue;
@@ -117,7 +116,7 @@ export function quietTimeline(
   const normal: WorkLogEntry[] = [];
   const folded: WorkLogEntry[] = [];
   for (const entry of work) {
-    if (!foldable(entry, automated)) {
+    if (!foldable(entry)) {
       normal.push(entry);
       continue;
     }
@@ -127,21 +126,17 @@ export function quietTimeline(
     }
     folded.push(entry);
   }
-  const rows = [...folded, ...receipts]
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    // History can page in receipts older than the cached command window.
-    .filter(
-      (entry, index, all) =>
-        index >= all.length - 200 || isCoordinationReceipt(entry.sourceActivityKind, entry.tone),
-    );
+  const rows = [...folded, ...receipts].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const { before, tail } = quietIntervals(
-    visible,
+    [...visible, ...normal.map((e) => ({ id: e.id, role: "system", createdAt: e.createdAt }))].sort(
+      (a, b) => a.createdAt.localeCompare(b.createdAt),
+    ),
     rows,
-    (e) => e.toolLifecycleStatus === "inProgress",
+    undefined,
+    true,
   );
   const fold = (id: string, entries: readonly WorkLogEntry[], active: boolean): WorkLogEntry => {
-    // Count only this fold's own events: a running call joins the tail whatever
-    // its time, so a time window could count another fold's agents again.
+    // Count each agent only within the stretch containing its activity.
     const own = new Set(entries.map((e) => e.id));
     const events = state.activity.filter((e) => own.has("quiet:event:" + e.id));
     return {
@@ -149,12 +144,7 @@ export function quietTimeline(
       createdAt: entries[0]!.createdAt,
       turnId: null,
       tone: "tool",
-      label:
-        active && state.activeCount > 0
-          ? "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents")
-          : entries.some((e) => isCoordinationReceipt(e.sourceActivityKind, e.tone))
-            ? "Coordinating agents"
-            : quietFold(events),
+      label: active ? "Coordinating agents" : quietFold(events),
       quietReceipt: { entries, active },
     };
   };
@@ -166,10 +156,12 @@ export function quietTimeline(
   else if (state.activeCount > 0)
     inline.push({
       id: "quiet:tail",
-      createdAt: state.updatedAt,
+      createdAt: [state.updatedAt, visible.at(-1)?.createdAt ?? "", normal.at(-1)?.createdAt ?? ""]
+        .sort()
+        .at(-1)!,
       turnId: null,
       tone: "tool",
-      label: "Coordinating " + state.activeCount + (state.activeCount === 1 ? " agent" : " agents"),
+      label: "Coordinating agents",
       quietReceipt: { entries: [], active: true },
     });
   return {

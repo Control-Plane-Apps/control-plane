@@ -102,6 +102,7 @@ export const makeUnchangedThreadFilter = () => {
     items: ReadonlyArray<OrchestrationShellStreamItem>,
   ): ReadonlyArray<OrchestrationShellStreamItem> =>
     items.filter((item) => {
+      if (item.kind === "snapshot") lastSent.clear();
       if (item.kind === "thread-removed") {
         lastSent.delete(item.threadId);
         return true;

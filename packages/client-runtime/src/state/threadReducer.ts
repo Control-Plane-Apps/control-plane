@@ -7,6 +7,8 @@ import type {
   OrchestrationEvent,
   OrchestrationLatestTurn,
   OrchestrationMessage,
+  QuietThreadState,
+  QuietAnswerReceipt,
   OrchestrationSession,
   OrchestrationThread,
   OrchestrationThreadActivity,
@@ -21,6 +23,48 @@ export type ThreadDetailReducerResult =
   | { readonly kind: "updated"; readonly thread: OrchestrationThread }
   | { readonly kind: "deleted" }
   | { readonly kind: "unchanged" };
+
+// Retain evidence on loaded messages as the server's live window advances.
+// Older pages carry the same metadata from the durable index.
+function retainQuietEvidence(thread: OrchestrationThread, next: QuietThreadState) {
+  const old = thread.quietThread;
+  if (!old) return thread.messages;
+  const current = new Set(next.activity.map((e) => e.id));
+  const steered = new Set(
+    old.activity.flatMap((e) =>
+      e.action === "Direct steer" && e.turnId && !current.has(e.id) ? [e.turnId] : [],
+    ),
+  );
+  const events = new Map(
+    old.activity
+      .filter((e) => !current.has(e.id) && (e.action === "Agent turn" || e.action === "Reported"))
+      .map((e) => [e.id, e]),
+  );
+  const live = new Set(next.answerReceipts?.map((r) => r.messageId));
+  const answers = new Map<string, QuietAnswerReceipt[]>();
+  for (const r of old.answerReceipts ?? []) {
+    if (live.has(r.messageId)) continue;
+    const entries = answers.get(r.messageId) ?? [];
+    entries.push(r);
+    answers.set(r.messageId, entries);
+  }
+  if (!events.size && !answers.size && !steered.size) return thread.messages;
+  return thread.messages.map((m) => {
+    const activity = events.get(m.role === "user" ? m.id : "turn:" + m.turnId);
+    const receipts = answers.get(m.id);
+    const direct = m.turnId && steered.has(m.turnId);
+    if (!activity && !receipts && !direct) return m;
+    return {
+      ...m,
+      ...(direct ? { quiet: false } : {}),
+      quietEvidence: {
+        ...m.quietEvidence,
+        ...(activity ? { activity } : {}),
+        ...(receipts ? { answers: receipts } : {}),
+      },
+    };
+  });
+}
 
 /** Keep only a legacy route supplied by the server; detail events cannot resolve project hosts. */
 function withPullRequests(
@@ -256,7 +300,12 @@ export function applyThreadDetailEvent(
         kind: "updated",
         thread: {
           ...thread,
-          ...(event.payload.quietThread ? { quietThread: event.payload.quietThread } : {}),
+          ...(event.payload.quietThread
+            ? {
+                quietThread: event.payload.quietThread,
+                messages: retainQuietEvidence(thread, event.payload.quietThread),
+              }
+            : {}),
           ...(event.payload.title !== undefined ? { title: event.payload.title } : {}),
           ...(event.payload.titleState !== undefined
             ? { titleState: event.payload.titleState }

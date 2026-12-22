@@ -21,7 +21,11 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "../pathExpansion.ts";
 import { codexExecLaunchArgs, resolveCodexLaunchArgs } from "../provider/Layers/codexLaunchArgs.ts";
-import { makeCodexCoordinatorAnswer } from "./CodexCoordinatorAnswer.ts";
+import {
+  codexStatusPoolKey,
+  makeCodexCoordinatorAnswer,
+  makeCodexStatusProvider,
+} from "./CodexCoordinatorAnswer.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import {
   buildBranchNamePrompt,
@@ -419,6 +423,8 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     });
 
   return {
+    statusPoolKey: codexStatusPoolKey(codexConfig, resolvedEnvironment),
+    openStatusProvider: yield* makeCodexStatusProvider(codexConfig, resolvedEnvironment),
     generateCoordinatorAnswer: yield* makeCodexCoordinatorAnswer(codexConfig, resolvedEnvironment),
     generateCommitMessage,
     generatePrContent,

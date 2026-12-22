@@ -1,8 +1,5 @@
 import { partitionAssistants } from "@cp/client-runtime/state/assistants";
-import type {
-  EnvironmentProject,
-  EnvironmentThreadShell,
-} from "@cp/client-runtime/state/shell";
+import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import { StackActions } from "@react-navigation/native";
 import { useMemo } from "react";
 import { View } from "react-native";
@@ -19,7 +16,7 @@ import { projectSideMenuCapabilities } from "./projectPhoneChrome.logic";
 import { useProjectActions } from "./useProjectActions";
 
 // Fork-owned. The coordinator's left menu on the iPhone (boards
-// Phone-Coordinator-Menu, Clean-Phone-1 to 4): Summary, Memory, Schedules,
+// Phone-Coordinator-Menu, Clean-Phone-1 to 4): Memory, Schedules,
 // Project settings, then the Project's managers with their workers, and New thread.
 
 const NO_AGENTS: {
@@ -38,9 +35,7 @@ export function ProjectSideMenu(props: {
   const navigation = useAppNavigation();
   const projectActions = useProjectActions();
   const serverConfig = useEnvironmentServerConfig(project.environmentId);
-  const { canViewSummary, canSchedule } = projectSideMenuCapabilities(
-    serverConfig?.environment.capabilities,
-  );
+  const { canSchedule } = projectSideMenuCapabilities(serverConfig?.environment.capabilities);
   const projects = useProjects();
   const threads = useThreadShells();
   const capabilities = useHomeCapabilities();
@@ -75,20 +70,6 @@ export function ProjectSideMenu(props: {
 
   const actions = useMemo<PhoneSideMenuAction[]>(
     () => [
-      ...(canViewSummary
-        ? [
-            {
-              key: "summary",
-              label: "Summary",
-              icon: "status" as const,
-              onPress: () =>
-                navigation.navigate("ProjectStatus", {
-                  environmentId: String(project.environmentId),
-                  projectId: String(project.id),
-                }),
-            },
-          ]
-        : []),
       {
         key: "memory",
         label: "Memory",
@@ -112,7 +93,7 @@ export function ProjectSideMenu(props: {
         onPress: () => projectActions.openSettings(project),
       },
     ],
-    [canSchedule, canViewSummary, navigation, project, projectActions],
+    [canSchedule, project, projectActions],
   );
 
   const openAgent = (thread: EnvironmentThreadShell) => {

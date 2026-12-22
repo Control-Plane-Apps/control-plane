@@ -620,7 +620,7 @@ describe("RemoteAgentBridge delivery", () => {
           expect(push.message.messageId).toBe("cp-push:remote-1:cp-agent-message:coordinator:r1");
           expect(push.message.text).toContain('Result from agent "Pricing (on Mac Mini)"');
           expect(push.message.text).toContain("Plan B wins.");
-          expect(push.message.text).toContain('"Pricing" [status:pricing]');
+          expect(push.message.text).not.toContain("[status:pricing]");
           expect(push.message.source).toMatchObject({ kind: "agent", threadId: "remote-1" });
           // A pushed turn never owes a result of its own.
           expect(push.message.source).not.toHaveProperty("replyTo");

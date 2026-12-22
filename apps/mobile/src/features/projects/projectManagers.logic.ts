@@ -1,5 +1,5 @@
 // Fork-owned. Pure presentation for the phone Project menu's Managers section
-// (boards Clean-Phone-1 to 4) and the Summary badge in a thread header.
+// (boards Clean-Phone-1 to 4).
 
 import {
   sectionAssistantAgents,
@@ -132,10 +132,4 @@ export function visibleWorkers<T>(
 ): { readonly shown: ReadonlyArray<T>; readonly more: number } {
   if (showAll || workers.length <= limit) return { shown: workers, more: 0 };
   return { shown: workers.slice(0, limit), more: workers.length - limit };
-}
-
-/** The Summary button's spoken label, with the badge count when there is one. */
-export function summaryButtonLabel(decisions: number): string {
-  if (decisions <= 0) return "Summary";
-  return `Summary, ${decisions} ${decisions === 1 ? "decision" : "decisions"} waiting`;
 }

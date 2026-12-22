@@ -250,6 +250,7 @@ export const make = Effect.gen(function* () {
       assistants: true,
       projectSchedules: { scheduler: scheduleBackend.scheduler, timeZone: hostTimeZone.zone },
       projectStatus: true,
+      statusCard: true,
       assistantStatusActions: true,
       managerPhaseApprovals: true,
       assistantStatusQuestions: true,

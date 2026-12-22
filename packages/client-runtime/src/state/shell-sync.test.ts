@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  ProjectId,
   ORCHESTRATION_WS_METHODS,
   type OrchestrationShellSnapshot,
   type OrchestrationShellStreamItem,
@@ -48,10 +49,13 @@ const LIVE_SHELL_SNAPSHOT: OrchestrationShellSnapshot = {
   updatedAt: "2026-06-06T00:00:00.000Z",
 };
 
-function session(client: WsRpcProtocolClient): RpcSession.RpcSession {
+function session(client: WsRpcProtocolClient, shellStatusDeltas = false): RpcSession.RpcSession {
   return {
     client,
-    initialConfig: Effect.succeed({ shellResumeCompletionMarker: true } as never),
+    initialConfig: Effect.succeed({
+      shellResumeCompletionMarker: true,
+      shellStatusDeltas,
+    } as never),
     subscribeServerConfig: (input) => client.subscribeServerConfig(input),
     ready: Effect.void,
     probe: Effect.void,
@@ -336,10 +340,33 @@ describe("environment shell synchronization", () => {
       expect(yield* Ref.get(loaderCalls)).toBe(1);
 
       // A reconnect after the server confirmed the shell skips HTTP entirely.
-      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client, true)));
       const reconnectInput = yield* Queue.take(subscribeInputs);
       expect(reconnectInput.afterSequence).toBe(resetSnapshot.snapshotSequence);
       expect(yield* Ref.get(loaderCalls)).toBe(1);
+
+      expect(subscribeInput).not.toHaveProperty("statusDeltas");
+      expect(reconnectInput).toMatchObject({ statusDeltas: true });
+      yield* Queue.offer(events, {
+        kind: "project-status-changed",
+        projectId: ProjectId.make("missing"),
+        sequence: 10002,
+        baseSequence: 10001,
+        count: 0,
+        rows: [],
+        removed: [],
+      });
+      const fresh = yield* Queue.take(subscribeInputs);
+      expect(fresh).toEqual({ requestCompletionMarker: true, statusDeltas: true });
+      yield* Queue.offer(events, { kind: "snapshot", snapshot: LIVE_SHELL_SNAPSHOT });
+      yield* Queue.offer(events, { kind: "synchronized" });
+      yield* SubscriptionRef.changes(shellState).pipe(
+        Stream.filter(
+          (value) =>
+            value.status === "live" && Option.getOrNull(value.snapshot)?.snapshotSequence === 1,
+        ),
+        Stream.runHead,
+      );
     }),
   );
 

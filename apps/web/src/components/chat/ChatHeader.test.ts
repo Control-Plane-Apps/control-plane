@@ -11,12 +11,7 @@ vi.mock("../../state/environments", async (importOriginal) => ({
   useEnvironments: () => ({ environments: fixture.environments }),
 }));
 
-import {
-  ProjectStatusButton,
-  resolveRenameCommit,
-  shouldShowOpenInPicker,
-  ThreadMachineBadge,
-} from "./ChatHeader";
+import { resolveRenameCommit, shouldShowOpenInPicker, ThreadMachineBadge } from "./ChatHeader";
 
 describe("ThreadMachineBadge", () => {
   const laptop = { environmentId: "laptop", label: "Laptop", serverConfig: null };
@@ -119,38 +114,5 @@ describe("resolveRenameCommit", () => {
     expect(resolveRenameCommit({ title: " Old ", originalTitle: "Old" })).toEqual({
       action: "noop",
     });
-  });
-});
-
-describe("Project Summary button", () => {
-  const renderStatus = (needsCount: number, stale = false) =>
-    renderToStaticMarkup(
-      createElement(ProjectStatusButton, {
-        needsCount,
-        stale,
-        open: true,
-        onToggle: () => {},
-      }),
-    );
-
-  it.each([1, 12])("shows a live count of %i on the checklist", (needsCount) => {
-    const markup = renderStatus(needsCount);
-    expect(markup).toContain(
-      `aria-label="Summary, ${needsCount} ${needsCount === 1 ? "decision" : "decisions"} waiting"`,
-    );
-    expect(markup).toContain(`>${needsCount}</span>`);
-    expect(markup).toContain('aria-pressed="true"');
-  });
-
-  it("keeps the last known count while the board is stale", () => {
-    const markup = renderStatus(3, true);
-    expect(markup).toContain('aria-label="Summary, last known 3 decisions waiting"');
-    expect(markup).toContain(">3</span>");
-  });
-
-  it.each([false, true])("omits the badge when no items need attention (stale: %s)", (stale) => {
-    const markup = renderStatus(0, stale);
-    expect(markup).toContain('aria-label="Summary"');
-    expect(markup).not.toContain("border-[1.5px]");
   });
 });

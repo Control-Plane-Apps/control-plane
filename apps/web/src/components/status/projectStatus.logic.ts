@@ -1,6 +1,5 @@
 import { resolveSidebarThreadStatus } from "@cp/client-runtime/state/thread-status";
 import {
-  isStatusDecisionButtonBody,
   isAutoAcceptArmed,
   parseStatusReply,
   recommendedAnswerLabel,
@@ -277,7 +276,7 @@ export function recommendationKey(
   return `${status.id}@${Date.parse(decision.openedAt)}`;
 }
 
-/** Keys of versioned button replies to the current decisions among a thread's user messages. */
+/** Keys of all versioned replies to the current decisions among a thread's user messages. */
 export function sentRecommendationKeys(
   messages: ReadonlyArray<{ readonly role: string; readonly text: string }>,
   statuses: ReadonlyArray<Pick<ProjectStatus, "id" | "decision">>,
@@ -289,11 +288,7 @@ export function sentRecommendationKeys(
     const reply = parseStatusReply(message.text);
     if (reply?.statusId === undefined) continue;
     const decision = decisions.get(reply.statusId);
-    if (
-      decision &&
-      reply.revision === Date.parse(decision.openedAt) &&
-      isStatusDecisionButtonBody(reply.body, decision)
-    ) {
+    if (decision && reply.revision === Date.parse(decision.openedAt)) {
       keys.add(`${reply.statusId}@${reply.revision}`);
     }
   }
@@ -309,7 +304,7 @@ export function decisionKey(
 }
 
 /**
- * Whether this decision's "Go with recommendation" is waiting in the composer
+ * Whether any answer to this decision is waiting in the composer
  * queue. Matched by workstream id and question version, so a removed,
  * restored or failed message frees the button again.
  */
@@ -321,16 +316,12 @@ export function isRecommendationQueued(
   if (decision === undefined || decision.answeredAt !== undefined) return false;
   return queue.some(({ prompt }) => {
     const reply = parseStatusReply(prompt);
-    return (
-      reply?.statusId === status.id &&
-      reply.revision === Date.parse(decision.openedAt) &&
-      isStatusDecisionButtonBody(reply.body, decision)
-    );
+    return reply?.statusId === status.id && reply.revision === Date.parse(decision.openedAt);
   });
 }
 
 /**
- * Whether "Go with recommendation" is on its way for the decision as it
+ * Whether an answer is on its way for the decision as it
  * stands: queued, or already in the thread while the server has not marked
  * the decision answered yet.
  */

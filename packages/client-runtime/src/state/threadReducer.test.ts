@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  quietMessageGroups,
+  quietPageState,
   CheckpointRef,
   CommandId,
   ComposerContextId,
@@ -291,6 +293,68 @@ describe("applyThreadDetailEvent", () => {
   });
 
   describe("thread.meta-updated", () => {
+    it("retains a user steer after both turn markers leave the live page", () => {
+      const at = baseThread.updatedAt;
+      const turnId = TurnId.make("work");
+      const marker = {
+        id: "turn:work",
+        action: "Agent turn",
+        source: "Agent",
+        turnId,
+        threadId: "worker",
+        boardStatusId: "line",
+        at,
+      };
+      const next = {
+        revision: 0,
+        readRevision: 0,
+        decisions: [],
+        items: [],
+        activity: [],
+        history: [],
+        alertIds: [],
+        updatedAt: at,
+        activeCount: 0,
+      };
+      const result = applyThreadDetailEvent(
+        {
+          ...baseThread,
+          messages: [
+            {
+              id: MessageId.make("reply"),
+              turnId,
+              role: "assistant",
+              text: "Ready",
+              streaming: false,
+              createdAt: at,
+              updatedAt: at,
+            },
+          ],
+          quietThread: {
+            ...next,
+            activity: [marker, { id: "steer", action: "Direct steer", source: "User", at, turnId }],
+          },
+        },
+        {
+          ...baseEventFields,
+          sequence: 3,
+          occurredAt: at,
+          aggregateKind: "thread",
+          aggregateId: baseThread.id,
+          type: "thread.meta-updated",
+          payload: { threadId: baseThread.id, quietThread: next, updatedAt: at },
+        },
+      );
+      expect(result.kind).toBe("updated");
+      if (result.kind === "updated") {
+        const messages = result.thread.messages;
+        const quietThread = quietPageState(next, messages);
+        expect(quietThread.activity).toEqual([marker]);
+        expect(quietMessageGroups({ coordinator: true, quietThread, messages }).visible).toEqual(
+          messages,
+        );
+      }
+    });
     it.each(["f", null] as const)(
       "updates the active key to %s without activity",
       (activeOrderKey) => {

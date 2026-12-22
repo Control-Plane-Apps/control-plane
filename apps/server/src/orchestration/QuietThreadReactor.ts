@@ -5,11 +5,11 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
-  ThreadPullRequestSnapshot,
   isProjectInAssistantReach,
+  isThreadAlert,
   type OrchestrationEvent,
   type QuietActivity,
-  type ProjectStatus,
+  ProjectStatus,
   type AssistantStatusBoard,
   type ThreadId,
   type TurnId,
@@ -25,11 +25,9 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
-import { deployProgress } from "../quietThreads/deployProgress.ts";
+import { QuietStore } from "../quietThreads/store.ts";
 import { QuietThreadEngine } from "../quietThreads/engine.ts";
-import { activeWorkers, agentProgress } from "../quietThreads/agentProgress.ts";
 import {
-  materialRows,
   projectAgents,
   readPlacements,
   reconcileWork,
@@ -58,10 +56,136 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { AssistantNeedsYou } from "../reach/AssistantNeedsYou.ts";
 import { Reach } from "../reach/Reach.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { answerReceipts, assistantBoards, quietStatus } from "./quietStatus.ts";
+import {
+  answerReceipts,
+  assistantBoards,
+  automaticStatusId,
+  quietStatus,
+  statusQuestions,
+} from "./quietStatus.ts";
 
+// Each source advances independently. In particular, activity publications
+// advance the event sequence without changing the work or receipt revision.
+const pageSize = 32;
+function recoverPages<Row extends { sequence: number }, E>(
+  store: QuietStore,
+  thread: string,
+  source: "thread" | "revisions" | "project",
+  read: (through: number, before: number) => Effect.Effect<readonly Row[], E>,
+  write: (rows: readonly Row[]) => void,
+) {
+  return Effect.gen(function* () {
+    for (;;) {
+      const { through, head, before } = store.cursor(thread, source);
+      const rows = yield* read(through, before);
+      if (!rows.length && head === through) return;
+      const newest = Math.max(head, rows[0]?.sequence ?? -1);
+      store.transaction(() => {
+        write(rows);
+        if (rows.length < pageSize)
+          store.checkpoint(thread, source, newest, newest, Number.MAX_SAFE_INTEGER);
+        else store.checkpoint(thread, source, through, newest, rows[rows.length - 1]!.sequence);
+      });
+      yield* Effect.yieldNow;
+      // Probe above the completed range as well. A restart can bring newer
+      // records while a previous range still has pages left to recover.
+    }
+  });
+}
+
+export const recoverQuietEvidence = Effect.fn("recoverQuietEvidence")(function* (
+  sql: SqlClient.SqlClient,
+  store: QuietStore,
+  thread: string,
+  project: string,
+) {
+  let lastActivity: string | null = null;
+  let lastAnswers: string | null = null;
+  yield* recoverPages(
+    store,
+    thread,
+    "thread",
+    (through, before) =>
+      sql<{ sequence: number; activity: string | null; answers: string | null }>`
+      SELECT sequence, json_extract(payload_json,'$.quietThread.activity') AS activity,
+        json_extract(payload_json,'$.quietThread.answerReceipts') AS answers
+      FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${thread} AND event_type='thread.meta-updated'
+        AND sequence > ${through} AND sequence < ${before}
+      ORDER BY sequence DESC LIMIT ${pageSize}`,
+    (rows) => {
+      for (const row of rows) {
+        if (row.answers && row.answers !== lastAnswers) {
+          store.recoverAnswers(thread, row.answers);
+          lastAnswers = row.answers;
+        }
+        if (row.activity && row.activity !== lastActivity) {
+          store.recoverActivity(thread, row.activity);
+          lastActivity = row.activity;
+        }
+      }
+    },
+  );
+  yield* recoverPages(
+    store,
+    thread,
+    "revisions",
+    (through, before) => Effect.sync(() => store.revisionPage(thread, through, before, pageSize)),
+    (rows) => {
+      for (const row of rows) if (row.answers) store.recoverAnswers(thread, row.answers);
+    },
+  );
+  // Limit the source before joining. Even a long run of events without
+  // answers must pause between pages. Never cross coordinator ownership.
+  yield* recoverPages(
+    store,
+    thread,
+    "project",
+    (through, before) =>
+      sql<{ sequence: number; status: string | null; deliveries: string }>`
+    WITH page AS MATERIALIZED (
+      SELECT sequence,json_extract(payload_json,'$.status') AS status
+      FROM orchestration_events
+      WHERE aggregate_kind='project' AND stream_id=${project} AND event_type='project.status-updated'
+        AND sequence > ${through} AND sequence < ${before}
+      ORDER BY sequence DESC LIMIT ${pageSize}
+    )
+    SELECT page.sequence, CASE WHEN count(m.message_id)>0 THEN page.status END AS status,
+      json_group_object(m.message_id,t.state) FILTER (WHERE m.message_id IS NOT NULL) AS deliveries
+    FROM page LEFT JOIN json_each(coalesce(json_extract(page.status,'$.questions'),
+      json_array(json_extract(page.status,'$.decision')))) q
+    LEFT JOIN projection_thread_messages m
+      ON m.message_id=json_extract(q.value,'$.answerMessageId')
+      AND m.thread_id=${thread} AND m.role='user'
+    LEFT JOIN projection_turns t ON t.thread_id=m.thread_id AND t.turn_id=m.turn_id
+    GROUP BY page.sequence ORDER BY page.sequence DESC`,
+    (rows) => {
+      const statuses: ProjectStatus[] = [];
+      const delivery = new Map<string, string>();
+      for (const row of rows.toReversed()) {
+        if (!row.status) continue;
+        const status = Option.getOrUndefined(decodeStatus(row.status));
+        if (!status) continue;
+        const owned = decodeDeliveries(row.deliveries);
+        const questions = statusQuestions(status).filter((q) => {
+          const id = q.answerMessageId;
+          if (!id || !Object.hasOwn(owned, id)) return false;
+          if (owned[id]) delivery.set(id, owned[id]);
+          return true;
+        });
+        statuses.push({ ...status, questions });
+      }
+      for (const answer of answerReceipts(project, thread, [], statuses, delivery, []).toReversed())
+        store.recoverDecision(thread, answer);
+    },
+  );
+});
+
+const decodeDeliveries = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.NullOr(Schema.String))),
+);
+const decodeStatus = Schema.decodeUnknownOption(Schema.fromJsonString(ProjectStatus));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(ThreadPullRequestSnapshot));
 const decodePlan = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
@@ -69,47 +193,6 @@ const decodePlan = Schema.decodeUnknownOption(
     }),
   ),
 );
-
-// Threads and linked pull requests in one coordinator's reach, settled ones
-// included so merged work still counts toward its deploy.
-function loadProgress(
-  sql: SqlClient.SqlClient,
-  coordinator: string,
-  linkedManagers: readonly RemoteAgentRecord[],
-) {
-  return Effect.gen(function* () {
-    const managers = encodeJson(linkedManagers.map((r) => r.threadId));
-    const threads = (yield* sql<{
-      threadId: string;
-      creator: string | null;
-      title: string;
-      settled: number;
-    }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator,t.title,
-      (t.settled_override='settled' OR (t.settled_at IS NOT NULL AND coalesce(t.settled_override,'')!='active')) AS settled
-    FROM projection_threads t
-    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-    AND (t.thread_id=${coordinator} OR t.created_by_thread_id=${coordinator}
-      OR t.created_by_thread_id IN (SELECT value FROM json_each(${managers}))
-      OR t.created_by_thread_id IN (SELECT thread_id FROM projection_threads
-        WHERE created_by_thread_id=${coordinator} AND archived_at IS NULL AND deleted_at IS NULL))`).map(
-      (t) => ({ ...t, settled: !!t.settled }),
-    );
-    const ids = encodeJson(threads.map((t) => t.threadId));
-    const pullRequests = (yield* sql<{
-      threadId: string;
-      url: string;
-      number: number;
-      snapshot: string | null;
-    }>`SELECT thread_id AS "threadId",url,number,snapshot_json AS snapshot
-    FROM projection_thread_pull_requests
-    WHERE source!='stack-dismissed' AND thread_id IN (SELECT value FROM json_each(${ids}))
-    ORDER BY linked_at`).map((pr) => ({
-      ...pr,
-      snapshot: pr.snapshot ? Option.getOrNull(decodeSnapshot(pr.snapshot)) : null,
-    }));
-    return { threads, pullRequests };
-  });
-}
 
 function relevant(event: OrchestrationEvent) {
   switch (event.type) {
@@ -175,7 +258,9 @@ export const layer = Layer.effect(
       );
       const clock = yield* Clock.Clock;
       const now = () => clock.currentTimeMillisUnsafe();
-      const engine = new QuietThreadEngine(db, now);
+      const store = new QuietStore(db);
+      const engine = new QuietThreadEngine(store, now);
+      const recovered = new Set<string>();
       const queue = yield* Queue.unbounded<OrchestrationEvent | "refresh" | "deadline">();
       yield* Effect.forkScoped(
         commands.streamDomainEvents.pipe(
@@ -220,9 +305,6 @@ export const layer = Layer.effect(
         }
       });
       const activeCounts = new Map<ThreadId, number>();
-      // Last derived agent rows per coordinator, to skip coordinators whose
-      // agents did not change. In memory only: the engine owns what was shown.
-      const agentValues = new Map<ThreadId, string>();
       // Keep the last known ownership only for reconciling unverified work.
       let verified = true;
       let linkedRecords: readonly RemoteAgentRecord[] = [];
@@ -239,7 +321,6 @@ export const layer = Layer.effect(
         )
           yield* Queue.offer(queue, "deadline");
       });
-      const loadAgents = makeAgentReader(sql);
       const failedAnswers = new Map<ThreadId, string[]>();
       const retry = new Map<
         ThreadId,
@@ -291,7 +372,10 @@ export const layer = Layer.effect(
         for (const event of events) {
           if (typeof event === "string") continue;
           if (event.type === "project.status-updated") {
-            if (event.payload.status?.decision?.answerMessageId) {
+            if (
+              event.payload.status &&
+              statusQuestions(event.payload.status).some((q) => q.answerMessageId)
+            ) {
               const rows = answered.get(event.payload.projectId) ?? [];
               rows.push(event.payload.status);
               answered.set(event.payload.projectId, rows);
@@ -349,21 +433,33 @@ export const layer = Layer.effect(
             if (!turnId) continue;
             const [agent] = yield* sql<{
               source: string;
-            }>`SELECT coalesce(json_extract(m.source_json,'$.threadTitle'),'Agent') AS source
+              owner: string | null;
+            }>`SELECT CASE WHEN json_extract(m.source_json,'$.linkedResult') IS NULL
+              THEN json_extract(m.source_json,'$.threadId') END AS owner, coalesce(json_extract(m.source_json,'$.threadTitle'),'Agent') AS source
           FROM projection_turns t JOIN projection_thread_messages m
           ON t.thread_id=m.thread_id AND t.pending_message_id=m.message_id
           WHERE t.thread_id=${threadId} AND t.turn_id=${turnId}
           AND json_extract(m.source_json,'$.kind')='agent'
           AND json_extract(m.source_json,'$.quietOrigin')=1
           AND json_extract(m.source_json,'$.scheduleId') IS NULL`;
-            if (agent)
+            if (agent) {
+              const board = projects.find(
+                (p) => p.assistant?.coordinatorThreadId === threadId,
+              )?.assistant;
+              const boardStatusId =
+                agent.owner && board?.scope !== "global"
+                  ? automaticStatusId(board?.statuses ?? [], agent.owner)
+                  : undefined;
               add(threadId, {
                 id: "turn:" + turnId,
                 turnId,
                 at,
                 source: agent.source,
                 action: "Agent turn",
+                // Persist the exact board association at dispatch, never infer it from reply text.
+                ...(agent.owner && boardStatusId ? { threadId: agent.owner, boardStatusId } : {}),
               });
+            }
           }
         }
         const active = yield* sql<{
@@ -383,25 +479,6 @@ export const layer = Layer.effect(
           verified = read !== undefined;
           if (read) linkedRecords = read;
         }
-        // Running local workers, so a manager whose turn ended is not called finished.
-        const localWorkers = coordinatorIds.length
-          ? yield* sql<{
-              threadId: string;
-              creator: string;
-            }>`SELECT t.thread_id AS "threadId",t.created_by_thread_id AS creator
-        FROM projection_thread_sessions s JOIN projection_threads t ON t.thread_id=s.thread_id
-        WHERE s.status IN ('running','starting') AND t.deleted_at IS NULL AND t.archived_at IS NULL
-        AND t.created_by_thread_id IS NOT NULL`
-          : [];
-        const workers = activeWorkers(
-          localWorkers,
-          verified
-            ? linkedRecords.filter(
-                (r) => !r.stoppingAt && !r.unreachableSince && !r.waitId && !r.preservedMoveWaitId,
-              )
-            : [],
-        );
-        const local = yield* loadAgents(coordinatorIds, linkedRecords);
         for (const p of projects.toSorted(
           (a, b) => Number(!!a.assistant?.scope) - Number(!!b.assistant?.scope),
         )) {
@@ -413,36 +490,16 @@ export const layer = Layer.effect(
           const activeCount = active
             .filter((a) => boards.some((b) => b.id === a.project))
             .reduce((sum, a) => sum + a.count, 0);
-          const { agents, work }: ReturnType<typeof projectAgents> = global
-            ? { agents: [], work: [] }
-            : projectAgents(threadId, p.id, local, linkedRecords, workers, verified);
-          const progress = global
-            ? undefined
-            : (deployProgress({
-                coordinator: threadId,
-                projectId: p.id,
-                ...(yield* loadProgress(
-                  sql,
-                  threadId,
-                  linkedRecords.filter((r) => r.creatorThreadId === threadId && r.state === "open"),
-                )),
-                phases: new Map(local.map((row) => [row.threadId, row])),
-                records: linkedRecords,
-                verified,
-                self: { version: self.serverVersion, label: self.label },
-              }) ?? null);
-          const agentValue = encodeJson([agents, work, progress]);
           // A session change elsewhere should never fetch and rewrite every
           // coordinator's message history, thread shell and durable rollup.
           if (
             !reconnect &&
             activeCounts.get(threadId) === activeCount &&
-            agentValues.get(threadId) === agentValue &&
             !due.has(threadId) &&
             !activity.has(threadId) &&
             !(
               sessions.has(threadId) &&
-              p.assistant?.statuses?.some((s) => s.decision?.answerMessageId)
+              p.assistant?.statuses?.some((s) => statusQuestions(s).some((q) => q.answerMessageId))
             ) &&
             !requested.has(threadId) &&
             !boards.some((board) => dirty.has(board.id))
@@ -463,6 +520,11 @@ export const layer = Layer.effect(
               return;
             }
             const previous = current.quietThread;
+            if (!global && !recovered.has(threadId)) {
+              engine.seedEvidence(threadId, previous);
+              yield* recoverQuietEvidence(sql, store, threadId, p.id);
+              recovered.add(threadId);
+            }
             const pending = engine.reconcile(threadId, previous, global);
             const visible = new Set(previous?.items.map((item) => item.id));
             // Keep a newly completed item through the coalescing window, even
@@ -477,7 +539,9 @@ export const layer = Layer.effect(
                   .filter((r) => r.stage === "received" || r.stage === "queued")
                   .map((r) => r.messageId),
                 ...statuses.flatMap((row) =>
-                  row.decision?.answerMessageId ? [row.decision.answerMessageId] : [],
+                  statusQuestions(row).flatMap((q) =>
+                    q.answerMessageId ? [q.answerMessageId] : [],
+                  ),
                 ),
               ]),
             ];
@@ -557,48 +621,13 @@ export const layer = Layer.effect(
                   ),
                 ]
               : [];
-            const shown = new Set([
-              ...(previous?.items.map((item) => item.id) ?? []),
-              ...engine.agents(threadId).map((item) => item.id),
-            ]);
             const outcome = quietStatus(
               global ? shared : boards,
               global,
               visible,
               updates.changed,
               delivery,
-              now(),
             );
-            for (const item of outcome.items) {
-              if (global) continue;
-              const status = p.assistant?.statuses?.find((row) => row.id === item.statusId);
-              const owners = status?.agents ?? [];
-              const checkpoint = outcome.checkpoints.some((c) => c.statusId === item.statusId);
-              if (item.kind !== "in-progress" || checkpoint) {
-                if (["hold", "risk", "waiting", "your-move"].includes(item.kind) || checkpoint) {
-                  for (let index = work.length - 1; index >= 0; index--)
-                    if (owners.some((id) => id === work[index]?.id)) work.splice(index, 1);
-                }
-                continue;
-              }
-              const assigned = work.filter((w) => owners.some((id) => id === w.id));
-              if (assigned.length) {
-                // A confirmed objective update also advances its workers' check.
-                for (const w of assigned) {
-                  w.evidence += encodeJson([item.statusId, item.text]);
-                  if (Date.parse(item.updatedAt) > Date.parse(w.at)) w.at = item.updatedAt;
-                }
-                continue;
-              }
-              if (owners.length) continue;
-              work.push({
-                id: "status:" + item.statusId,
-                projectId: p.id,
-                title: item.title ?? item.text,
-                evidence: item.text,
-                at: item.updatedAt,
-              });
-            }
             const receipts = global
               ? []
               : answerReceipts(
@@ -610,7 +639,9 @@ export const layer = Layer.effect(
                   p.assistant?.statuses ?? [],
                 );
             if (!global) {
-              const failed = receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []));
+              const failed = [
+                ...new Set(receipts.flatMap((r) => (r.stage === "failed" ? [r.messageId] : []))),
+              ];
               if (!NodeUtil.isDeepStrictEqual(failedAnswers.get(threadId) ?? [], failed)) {
                 failedAnswers.set(threadId, failed);
                 dirty.add(p.id);
@@ -618,7 +649,7 @@ export const layer = Layer.effect(
             }
             const state = engine.sync(threadId, {
               ...outcome,
-              items: global ? outcome.items : materialRows(outcome.items, previous?.items ?? []),
+              items: global ? outcome.items : outcome.items.filter(isThreadAlert),
               answerReceipts: receipts,
               resume: true,
               ...(global
@@ -641,18 +672,15 @@ export const layer = Layer.effect(
               ...(global
                 ? {}
                 : {
-                    agents: materialRows(
-                      agentProgress(agents, shown, now(), p.assistant!.statuses ?? []),
-                      previous?.items ?? [],
-                    ),
-                    work,
-                    progress: progress ?? null,
+                    agents: [],
+                    immediateQuestions: true,
+                    progress: null,
+                    // No publication watch. Recovery reads placements independently.
                   }),
               activity: updates.activity,
               requested: updates.requested,
             });
             activeCounts.set(threadId, activeCount);
-            agentValues.set(threadId, agentValue);
             if (NodeUtil.isDeepStrictEqual(previous, state)) return;
             yield* commands.dispatch({
               type: "thread.quiet.publish",

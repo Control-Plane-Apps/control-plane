@@ -1,4 +1,4 @@
-import { QuietThreadState } from "./quietThread.ts";
+import { QuietThreadState, QuietEvidence } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
@@ -35,7 +35,9 @@ import {
 } from "./assistants.ts";
 import {
   ProjectStatus,
+  StatusResponse,
   ProjectStatusChange,
+  ProjectStatusUpdate,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
   StatusRemoteAgent,
@@ -728,6 +730,7 @@ export const OrchestrationMessageSource = Schema.Union([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const OrchestrationMessage = Schema.Struct({
+  quietEvidence: Schema.optionalKey(QuietEvidence),
   quiet: Schema.optionalKey(Schema.Boolean),
   id: MessageId,
   role: OrchestrationMessageRole,
@@ -1211,6 +1214,17 @@ export type OrchestrationShellSnapshot = typeof OrchestrationShellSnapshot.Type;
 
 export const OrchestrationShellStreamEvent = Schema.Union([
   Schema.Struct({
+    kind: Schema.Literal("project-status-changed"),
+    sequence: NonNegativeInt,
+    // Last delivered shell cursor. Coalescing legitimately skips event numbers.
+    baseSequence: NonNegativeInt,
+    projectId: ProjectId,
+    rows: Schema.Array(Schema.Struct({ index: NonNegativeInt, status: ProjectStatus })),
+    removed: Schema.Array(ProjectStatusId),
+    removedStatusVersion: Schema.optionalKey(IsoDateTime),
+    count: NonNegativeInt,
+  }),
+  Schema.Struct({
     kind: Schema.Literal("project-upserted"),
     sequence: NonNegativeInt,
     project: OrchestrationProjectShell,
@@ -1281,6 +1295,7 @@ export const OrchestrationSubscribeShellInput = Schema.Struct({
    * snapshot or catch-up replay and before it begins emitting live events.
    */
   requestCompletionMarker: Schema.optionalKey(Schema.Boolean),
+  statusDeltas: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationSubscribeShellInput = typeof OrchestrationSubscribeShellInput.Type;
 
@@ -2163,6 +2178,7 @@ const ThreadHistoryImportCommand = Schema.Struct({
  */
 const ThreadMessageUserAppendCommand = Schema.Struct({
   type: Schema.Literal("thread.message.user.append"),
+  statusAnswers: Schema.optionalKey(Schema.Array(StatusResponse)),
   commandId: CommandId,
   threadId: ThreadId,
   message: Schema.Struct({
@@ -2292,7 +2308,9 @@ const ProjectStatusSetCommand = Schema.Struct({
   type: Schema.Literal("project.status.set"),
   commandId: CommandId,
   projectId: ProjectId,
-  actorThreadId: ThreadId,
+  actorThreadId: Schema.optionalKey(ThreadId),
+  expectedRevision: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  actor: Schema.optionalKey(Schema.Literal("status-model")),
   /** The user's Assistant on a linked server; then `actorThreadId` is its thread there. */
   remoteActor: Schema.optional(ReachRemoteActor),
   change: ProjectStatusChange,
@@ -2307,7 +2325,14 @@ const ProjectStatusActionCommand = Schema.Struct({
   coordinatorThreadId: ThreadId,
   statusId: ProjectStatusId,
   version: IsoDateTime,
-  action: Schema.Literals(["done", "prepare-task", "task-added", "undo-done"]),
+  action: Schema.Literals([
+    "done",
+    "prepare-task",
+    "task-added",
+    "undo-done",
+    "next-deploy",
+    "everything-else",
+  ]),
   taskId: TaskId,
   createdAt: IsoDateTime,
 });
@@ -2628,6 +2653,7 @@ export const ProjectStatusUpdatedPayload = Schema.Struct({
   projectId: ProjectId,
   statusId: ProjectStatusId,
   status: Schema.NullOr(ProjectStatus),
+  update: Schema.optionalKey(ProjectStatusUpdate),
 });
 
 /** One task written or removed (`task: null`). */

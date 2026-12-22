@@ -77,7 +77,7 @@ export function routeForPushResponse(
       if (!SAFE_SEGMENT.test(data.projectId)) return { kind: "link", path: thread };
       return {
         kind: "link",
-        path: `/projects/${encodeURIComponent(data.environmentId)}/${encodeURIComponent(data.projectId)}/status`,
+        path: `/projects/${encodeURIComponent(data.environmentId)}/${encodeURIComponent(data.projectId)}/status?statusId=${encodeURIComponent(data.statusId)}${data.openedAt ? "&openedAt=" + encodeURIComponent(data.openedAt) : ""}`,
       };
     }
   }

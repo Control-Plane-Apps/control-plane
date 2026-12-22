@@ -171,23 +171,19 @@ describe("shouldShowProjectHeaderTitle", () => {
 });
 
 describe("projectSideMenuCapabilities", () => {
-  it("gates Summary on projectStatus === true and Schedules on projectSchedules !== undefined", () => {
+  it("only offers Schedules when supported, regardless of the Status capability", () => {
     expect(projectSideMenuCapabilities(undefined)).toEqual({
-      canViewSummary: false,
       canSchedule: false,
     });
     expect(projectSideMenuCapabilities({ projectStatus: false })).toEqual({
-      canViewSummary: false,
       canSchedule: false,
     });
     expect(projectSideMenuCapabilities({ projectStatus: true })).toEqual({
-      canViewSummary: true,
       canSchedule: false,
     });
     expect(
       projectSideMenuCapabilities({ projectStatus: true, projectSchedules: { maxCount: 10 } }),
     ).toEqual({
-      canViewSummary: true,
       canSchedule: true,
     });
   });

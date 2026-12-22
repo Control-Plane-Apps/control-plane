@@ -50,7 +50,6 @@ import { agentPushId } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { agentStatusReminder } from "../orchestration/statusFreshness.ts";
 import { forkParked } from "../serverActivation.ts";
 import { linkedQuestions as readLinkedQuestions } from "./linkedQuestions.ts";
 import { AgentMachines } from "./AgentMachines.ts";
@@ -90,12 +89,6 @@ export class RemoteAgentBridge extends Context.Service<
  * queue, counted from the first failed read. The notice goes out at one minute.
  */
 export const UNVERIFIED_RELEASE_MS = 5 * 60_000;
-
-/** An unverified result reminds about Status rows by what the peer reported. */
-const statusEvent = (outcome: AgentResultOutcome): "finished" | "stopped" | "failed" => {
-  const kind = outcome.kind === "unverified" ? outcome.reported : outcome.kind;
-  return kind === "finished" || kind === "stopped" ? kind : "failed";
-};
 
 const reportedKind = (outcome: AgentResultOutcome) =>
   outcome.kind === "finished" || outcome.kind === "stopped"
@@ -434,14 +427,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       text,
       questions: [],
       blockedManagerId: resolved.blockedManagerId,
-      statusNote:
-        resolved.target === resolved.project.assistant?.coordinatorThreadId
-          ? agentStatusReminder(
-              resolved.project.assistant.statuses,
-              record.threadId,
-              statusEvent(outcome),
-            )
-          : undefined,
+      statusNote: undefined,
     });
     const questions =
       linkedResult &&

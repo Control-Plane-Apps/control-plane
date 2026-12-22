@@ -1,6 +1,6 @@
 import * as DateTime from "effect/DateTime";
 import type * as NodeSqlite from "node:sqlite";
-import { quietAssignmentState } from "@cp/contracts";
+import { latestQuietState, quietAssignmentState } from "@cp/contracts";
 import type {
   QuietProgress,
   QuietActivity,
@@ -19,19 +19,10 @@ import {
 import { QuietStore } from "./store.ts";
 import { AGENT_ITEM_PREFIX } from "./agentProgress.ts";
 
-export interface QuietCheckpoint {
-  projectId: string;
-  statusId: string;
-  owner: string;
-  due: number;
-  nextCheck: string;
-  lastConfirmed: string;
-  disconnected?: boolean;
-}
-
 // Omitted collections are unchanged. The caller supplies authorized, complete
 // Status snapshots in deck order, and monotone sequence numbers for replay.
 export interface QuietSync {
+  immediateQuestions?: boolean;
   work?: readonly PulseWork[];
   answerReceipts?: QuietThreadState["answerReceipts"];
   activity?: readonly QuietActivity[];
@@ -40,7 +31,6 @@ export interface QuietSync {
   decisions?: readonly QuietDecision[];
   sequence?: number;
   blockingIds?: readonly string[];
-  checkpoints?: readonly QuietCheckpoint[];
   reconnect?: boolean;
   resume?: boolean;
   assistantRoutes?: ReadonlySet<string>;
@@ -80,7 +70,6 @@ interface Round {
   items: readonly QuietSummaryItem[];
   decisions: readonly QuietDecision[];
   blocking: readonly string[];
-  checkpoints: readonly QuietCheckpoint[];
   pending: Record<string, number>;
   offlineSince: number | null;
   offlineDelay: number;
@@ -157,7 +146,6 @@ function initial(now: number): Round {
     items: [],
     decisions: [],
     blocking: [],
-    checkpoints: [],
     pending: {},
     offlineSince: null,
     offlineDelay: 0,
@@ -166,11 +154,12 @@ function initial(now: number): Round {
 }
 
 export class QuietThreadEngine {
+  private readonly seeded = new Set<string>();
   private readonly store: QuietStore;
   private readonly now: () => number;
 
-  constructor(db: NodeSqlite.DatabaseSync, now: () => number = Date.now) {
-    this.store = new QuietStore(db);
+  constructor(db: NodeSqlite.DatabaseSync | QuietStore, now: () => number = Date.now) {
+    this.store = db instanceof QuietStore ? db : new QuietStore(db);
     this.now = now;
   }
 
@@ -220,10 +209,29 @@ export class QuietThreadEngine {
     return this.store.nextDeadline();
   }
 
+  // Delivery changes need not advance the work revision. Seed both live
+  // windows even when the work revisions match, before scanning older data.
+  seedEvidence(threadId: string, projected: QuietThreadState | undefined) {
+    if (this.seeded.has(threadId)) return;
+    const stored = this.store.load<Round>(threadId)?.state;
+    this.store.transaction(() => {
+      const latest = latestQuietState(stored, projected);
+      this.store.recordAnswers(threadId, latest?.answerReceipts ?? [], true);
+      for (const state of [stored, projected]) {
+        if (!state) continue;
+        if (state.answerReceipts !== latest?.answerReceipts)
+          this.store.recordAnswers(threadId, state.answerReceipts ?? [], true);
+        for (const event of state.activity) this.store.record(threadId, event.id, event);
+      }
+    });
+    this.seeded.add(threadId);
+  }
+
   // A restored main database can be ahead of its rebuildable sidecar.
   // Start from the revision clients already saw, before comparing live Status.
   reconcile(threadId: string, projected: QuietThreadState | undefined, assistant: boolean) {
     const stored = this.store.load<Round>(threadId);
+    if (!assistant) this.seedEvidence(threadId, projected);
     if (projected && (!stored || stored.state.revision < projected.revision)) {
       this.store.transaction(() => {
         const round = initial(this.now());
@@ -249,6 +257,7 @@ export class QuietThreadEngine {
             alertIds: [],
           });
         }
+        if (!assistant) this.store.recordAnswers(threadId, projected.answerReceipts ?? []);
         for (const event of projected.activity) this.store.record(threadId, event.id, event);
         for (const id of projected.alertIds) this.store.claim(id, threadId, this.now());
         this.save(threadId, round);
@@ -361,7 +370,6 @@ export class QuietThreadEngine {
           round.handoffs[id] = receipt;
         }
         round.blocking = input.blockingIds ?? round.blocking;
-        round.checkpoints = input.checkpoints ?? round.checkpoints;
         if (input.agents) {
           const prior = new Map(round.agents?.map((item) => [item.id, item]));
           round.agents = input.agents.map((item) => {
@@ -370,9 +378,13 @@ export class QuietThreadEngine {
           });
         }
       }
-      const receipts = routes ? [] : fresh ? input.answerReceipts : undefined;
+      const incoming = routes ? [] : fresh ? input.answerReceipts : undefined;
+      // Persist before trimming the live window, including batches larger than a page.
+      const receipts = incoming?.slice(-200);
       const deliveryChanged =
         receipts && JSON.stringify(receipts) !== JSON.stringify(previous.answerReceipts ?? []);
+      if (incoming?.length && (deliveryChanged || incoming.length > 200))
+        this.store.recordAnswers(threadId, incoming);
       round.state = {
         ...previous,
         ...(routes ? { alertIds: [] } : {}),
@@ -438,21 +450,6 @@ export class QuietThreadEngine {
           kind: stage,
           text: labels[stage] + ": " + text,
           updatedAt,
-        });
-      }
-      for (const check of round.checkpoints) {
-        const id = "checkpoint:" + key(check);
-        if (now < check.due && !check.disconnected) {
-          pending[id] = check.due;
-          continue;
-        }
-        items.push({
-          id,
-          projectId: check.projectId,
-          statusId: check.statusId,
-          kind: "delayed",
-          updatedAt: iso(check.due),
-          text: `${check.owner}: ${check.disconnected ? "Contact lost" : "Delayed"}. Last confirmed ${check.lastConfirmed}. Next check ${check.nextCheck}.`,
         });
       }
       const itemKey = (item: QuietSummaryItem) => JSON.stringify([key(item), item.id]);
@@ -532,7 +529,10 @@ export class QuietThreadEngine {
         const changed = !old || choiceValue(old) !== choiceValue(d);
         const escalated = blocking && !round.publishedBlocking.includes(d.id);
         if (changed || escalated) {
-          schedule("decision:" + key(d), now + (pulse || blocking || imminent ? 0 : 30000));
+          schedule(
+            "decision:" + key(d),
+            now + (pulse || input.immediateQuestions || blocking || imminent ? 0 : 30000),
+          );
           alerts.push(JSON.stringify([key(d), d.version, d.deadline, blocking]));
         }
       }
