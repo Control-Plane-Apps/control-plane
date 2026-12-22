@@ -6,6 +6,7 @@ import {
   ScrollView,
   Text as NativeText,
   TextInput,
+  useWindowDimensions,
   View,
 } from "react-native";
 import { parseMarkdownWithOptions } from "react-native-nitro-markdown/headless";
@@ -63,6 +64,7 @@ function SelectableText(props: {
   readonly bottomInset: number;
 }) {
   const { runs, textStyle } = props;
+  const { fontScale } = useWindowDimensions();
   const baseStyle = {
     color: textStyle.color,
     fontFamily: textStyle.fontFamily,
@@ -72,8 +74,9 @@ function SelectableText(props: {
   if (Platform.OS === "ios") {
     return (
       <TextInput
-        // A text input can keep old attributes when only a color or size changes.
-        key={`${textStyle.color}:${textStyle.fontSize}`}
+        // A text input can keep old attributes when only a color or size changes, and the
+        // system text size can change while the sheet is open.
+        key={`${textStyle.color}:${textStyle.fontSize}:${fontScale}`}
         multiline
         readOnly
         scrollEnabled
