@@ -15,7 +15,6 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { withStatus } from "./statusDecider.ts";
 import { decideStatusTrack, statusTrackAgents } from "./statusTrackDecider.ts";
 
 const before = "2026-12-21T00:00:00.000Z";
