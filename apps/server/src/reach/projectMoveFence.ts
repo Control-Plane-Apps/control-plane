@@ -1,8 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - compare the canonical roots owned by registered Projects.
 import { admit, drainingMessage } from "../serviceDrain.ts";
-import * as NodeChildProcess from "node:child_process";
 import { HostProcessPlatform } from "@cp/shared/hostProcess";
-import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { ProjectId } from "@cp/contracts";
@@ -11,6 +9,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { processGeneration } from "../processGeneration.ts";
 import { actualPath, workspaceRootsOverlap } from "./projectWorkspacePaths.ts";
 import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 
@@ -117,35 +116,6 @@ interface WriterRow {
   readonly kind: ProjectWriterKind;
 }
 
-// Prefer a kernel boot identifier plus start tick on Linux. Darwin's ps
-// reports a process start second. A matching or unavailable token is always
-// treated as live, including an ambiguous same-second PID reuse.
-function processGeneration(platform: NodeJS.Platform, pid: number): string | null {
-  try {
-    if (platform === "linux") {
-      const stat = NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const started = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
-      const bootId = NodeFS.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      return started && /^\d+$/.test(started) && bootId ? `${bootId}/${started}` : null;
-    }
-    if (platform === "darwin") {
-      const started = NodeChildProcess.execFileSync(
-        "/bin/ps",
-        ["-p", String(pid), "-o", "lstart="],
-        {
-          encoding: "utf8",
-          env: { LC_ALL: "C", TZ: "UTC" },
-          timeout: 1000,
-          stdio: ["ignore", "pipe", "ignore"],
-        },
-      ).trim();
-      return started || null;
-    }
-  } catch {
-    /* Unavailable process metadata never proves death. */
-  }
-  return null;
-}
 const ownGenerations = new Map<NodeJS.Platform, string | null>();
 function currentGeneration(platform: NodeJS.Platform) {
   if (!ownGenerations.has(platform))
