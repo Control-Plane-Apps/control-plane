@@ -1,0 +1,419 @@
+import {
+  CommandId,
+  ProjectStatus,
+  type RemoteAgentRecord,
+  type ThreadPullRequestLink,
+} from "@cp/contracts";
+import { expect } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+
+import packageJson from "../../package.json" with { type: "json" };
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { makeMemoryRemoteAgentStore, makeRecord } from "../agentMachines/testFixtures.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { InstalledVersions, appRepository, type InstalledVersion } from "./installedVersions.ts";
+import { linePullRequests, makeLinkedPullRequests } from "./linePullRequests.ts";
+import {
+  StatusProgressSinks,
+  type RoutedPullRequestChange,
+  type StatusProgressSink,
+} from "./linkedProgress.ts";
+import { PublishedReleases, ReleaseLookupError } from "./releaseFacts.ts";
+import { make, type LookedSink } from "./releaseFactsReactor.ts";
+import {
+  AGENT,
+  PROJECT,
+  T0,
+  expectFast,
+  fillDatabase,
+  history,
+  id,
+  link,
+  linkLocally,
+  queryPlan,
+  routed,
+  setLine,
+  shipLine,
+  test,
+} from "./statusFacts.fixture.ts";
+
+const OWN = appRepository(packageJson.repository.url)!.split("/").slice(1).join("/");
+const CLOSED = "Shipped in the published release.";
+const failed = (retryAtMs?: number) => Effect.fail(new ReleaseLookupError({ retryAtMs }));
+
+/** One server run against a made-up code host: restart by opening another. */
+const server = (host: {
+  tags?: string[];
+  /** Pull request numbers the release contains. */
+  contains?: number[];
+  error?: Effect.Effect<never, ReleaseLookupError> | undefined;
+  own?: string;
+  machines?: readonly InstalledVersion[];
+  records?: readonly RemoteAgentRecord[];
+}) =>
+  Effect.gen(function* () {
+    const sinks = new Set<StatusProgressSink>();
+    const lookups: string[] = [];
+    const proofs: string[] = [];
+    let machineReads = 0;
+    const store = yield* makeMemoryRemoteAgentStore;
+    for (const record of host.records ?? []) yield* store.put(record);
+    const scope = yield* Scope.make();
+    const reactor = yield* make.pipe(
+      Effect.provideService(PublishedReleases, {
+        tags: ({ repository }) => {
+          lookups.push(repository);
+          return host.error ?? Effect.succeed(new Set(host.tags ?? []));
+        },
+        contains: ({ repository }, tag, number) => {
+          proofs.push(`${repository}#${number}@${tag}`);
+          return host.error ?? Effect.succeed(host.contains?.includes(number) ?? false);
+        },
+      }),
+      Effect.provideService(InstalledVersions, {
+        own: Effect.succeed({ id: "here", label: "Laptop", version: host.own ?? "0.0.1" }),
+        linkedIds: Effect.succeed((host.machines ?? []).map((machine) => machine.id)),
+        linked: Effect.sync(() => {
+          machineReads += 1;
+          return host.machines ?? [];
+        }),
+      }),
+      Effect.provideService(RemoteAgentStore, store),
+      Effect.provideService(Scope.Scope, scope),
+    );
+    yield* reactor.start.pipe(
+      Effect.provideService(StatusProgressSinks, sinks),
+      Effect.provideService(Scope.Scope, scope),
+    );
+    return {
+      host,
+      lookups,
+      proofs,
+      machineReads: () => machineReads,
+      check: reactor.check,
+      later: TestClock.adjust("61 seconds").pipe(Effect.andThen(reactor.check)),
+      stop: Scope.close(scope, Exit.void),
+      looked: (machineId: string) => {
+        for (const sink of sinks as Set<LookedSink>) sink.looked!(machineId);
+      },
+      change: (current: ThreadPullRequestLink, fields: Partial<RoutedPullRequestChange>) =>
+        Effect.gen(function* () {
+          for (const sink of sinks) yield* sink.pullRequest!(routed(null, current, fields));
+        }),
+    };
+  });
+
+const decodeLines = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Array(ProjectStatus)));
+const line = (statusId = "ship") =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [row] = yield* sql<{ lines: string }>`SELECT json_extract(
+      assistant_json,'$.statuses') AS lines FROM projection_projects`;
+    return (yield* decodeLines(row!.lines)).find((status) => status.id === statusId)!;
+  });
+const merged = (number = 7, repository = "acme/app") => ({
+  ...link({ state: "merged" }, repository),
+  number,
+});
+const done = { statusKind: "done", nextDeploy: true } as const;
+
+test(
+  "ships a finished line once its merged work is in the published release",
+  Effect.gen(function* () {
+    yield* linkLocally(merged(7));
+    yield* linkLocally(merged(8));
+    yield* shipLine({ nextDeploy: true, deployVersion: "9.4.0" });
+    const run = yield* server({
+      tags: ["v9.3.0", "9.4.0-beta"],
+      contains: [7, 8],
+      own: "9.4.0",
+      machines: [{ id: "there", label: "Desk", version: "9.4.0" }],
+    });
+    yield* run.check;
+    yield* run.check;
+    expect(run.lookups).toEqual(["acme/app"]);
+    expect(yield* history).toEqual([]);
+
+    run.host.tags = ["v9.4.0"];
+    yield* run.later;
+    expect(yield* history).toEqual([
+      "The release is published. This work still needs its ready check.",
+    ]);
+    // Not finished, so nothing is proven and it stays.
+    expect(run.proofs).toEqual([]);
+    expect((yield* line()).dismissedAt).toBeUndefined();
+
+    const asked = run.lookups.length;
+    yield* shipLine(done);
+    yield* run.later;
+    yield* run.later;
+    expect((yield* line()).closed).toMatchObject({ as: "shipped", by: "release" });
+    expect((yield* history)[0]).toBe(CLOSED);
+    expect(run.proofs).toEqual(["acme/app#7@v9.4.0", "acme/app#8@v9.4.0"]);
+    // Found, so the host is not asked again. This app's version says nothing about that repository.
+    expect(run.lookups).toHaveLength(asked);
+    expect(run.machineReads()).toBe(0);
+  }),
+);
+
+test(
+  "keeps a line whose work is not all proven, and asks once per pull request",
+  Effect.gen(function* () {
+    yield* linkLocally(merged(7));
+    yield* linkLocally(merged(8));
+    yield* shipLine({ ...done, deployVersion: "9.4.0" });
+    const run = yield* server({ tags: ["9.4.0"], contains: [7] });
+    yield* run.later;
+    yield* run.later;
+    expect((yield* line()).dismissedAt).toBeUndefined();
+    expect(yield* history).toEqual(["The release is published."]);
+    expect(run.proofs).toEqual(["acme/app#7@9.4.0", "acme/app#8@9.4.0"]);
+    expect(run.lookups).toHaveLength(1);
+    // An open pull request needs no question at all.
+    yield* linkLocally({ ...link(), number: 9 });
+    yield* run.later;
+    expect(run.proofs).toHaveLength(2);
+  }),
+);
+
+test(
+  "ships a line without a release of its own through what it merged, never against its own",
+  Effect.gen(function* () {
+    yield* linkLocally(merged(7));
+    yield* shipLine(done);
+    const run = yield* server({ tags: ["9.4.0", "9.5.0"], contains: [7] });
+    yield* run.later;
+    // Nobody on this board named a release.
+    expect(run.lookups).toEqual([]);
+    yield* shipLine({ ...done, deployVersion: "9.6.0" });
+    yield* setLine({
+      id: "other",
+      title: "Other",
+      summary: "Building",
+      statusKind: "in-progress",
+      nextDeploy: true,
+      deployVersion: "9.4.0",
+    });
+    yield* run.later;
+    expect(run.proofs).toEqual([]);
+    expect((yield* line()).dismissedAt).toBeUndefined();
+
+    yield* shipLine({ ...done, nextDeploy: false });
+    yield* shipLine(done);
+    expect((yield* line()).deployVersion).toBeUndefined();
+    yield* run.later;
+    expect((yield* line()).closed?.as).toBe("shipped");
+  }),
+);
+
+test(
+  "ships a line without pull requests only on its own release",
+  Effect.gen(function* () {
+    yield* linkLocally(merged(7));
+    yield* setLine({
+      id: "other",
+      title: "Other",
+      summary: "Building",
+      statusKind: "in-progress",
+      nextDeploy: true,
+      deployVersion: "9.4.0",
+      agents: [AGENT],
+    });
+    yield* shipLine({ ...done, agents: [] });
+    const run = yield* server({ tags: ["9.4.0"] });
+    yield* run.later;
+    expect((yield* line()).dismissedAt).toBeUndefined();
+    yield* shipLine({ ...done, agents: [], deployVersion: "9.4.0" });
+    yield* run.later;
+    expect((yield* line()).closed?.as).toBe("shipped");
+    expect((yield* line("other")).dismissedAt).toBeUndefined();
+  }),
+);
+
+test(
+  "leaves a line alone after it was put back on the board, also after a restart",
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* linkLocally(merged(7));
+    yield* shipLine({ ...done, deployVersion: "9.4.0" });
+    const run = yield* server({ tags: ["9.4.0"], contains: [7] });
+    yield* run.check;
+    expect((yield* line()).closed?.as).toBe("shipped");
+    yield* engine.dispatch({
+      type: "project.status.dismiss",
+      commandId: id(),
+      projectId: PROJECT,
+      statusId: "ship",
+      updatedAt: (yield* line()).updatedAt,
+      dismissed: false,
+      createdAt: T0,
+    });
+    yield* run.later;
+    yield* run.stop;
+    const again = yield* server({ tags: ["9.4.0"], contains: [7] });
+    yield* again.later;
+    expect((yield* line()).dismissedAt).toBeUndefined();
+    expect(yield* history).toEqual([CLOSED]);
+  }),
+);
+
+test(
+  "waits for every linked machine before it calls a line's work complete",
+  Effect.gen(function* () {
+    const record = (threadId: string, machineId: string) =>
+      makeRecord({
+        threadId,
+        machineId,
+        homeProjectId: PROJECT,
+        creatorThreadId: AGENT,
+        state: "open",
+      });
+    yield* linkLocally(merged(7));
+    yield* shipLine({ ...done, deployVersion: "9.4.0" });
+    const run = yield* server({
+      tags: ["9.4.0"],
+      contains: [7, 8],
+      records: [record("far", "desk"), record("quiet", "attic")],
+    });
+    yield* run.later;
+    expect(run.proofs).toEqual([]);
+    const far = {
+      machineId: "desk",
+      threadId: "far",
+      baseline: true,
+      route: { kind: "routed", statusIds: ["ship"], via: AGENT },
+    } as const;
+    yield* run.change({ ...link(), number: 8 }, far);
+    run.looked("attic");
+    yield* run.later;
+    // Read now, and one of them is still open.
+    expect(run.proofs).toEqual([]);
+    yield* run.change(merged(8), far);
+    yield* run.later;
+    expect(run.proofs.toSorted()).toEqual(["acme/app#7@9.4.0", "acme/app#8@9.4.0"]);
+    expect((yield* line()).closed?.as).toBe("shipped");
+  }),
+);
+
+test(
+  "asks no host without a release line, a version or a single repository",
+  Effect.gen(function* () {
+    const run = yield* server({ own: "9.4.0", tags: ["9.4.0"] });
+    yield* shipLine();
+    yield* run.later;
+    // No pull requests on the board, so nothing says which repository to ask about.
+    yield* shipLine({ ...done, deployVersion: "9.4.0" });
+    yield* run.later;
+    yield* linkLocally(merged(7));
+    yield* linkLocally(merged(7, "acme/site"));
+    yield* run.later;
+    expect(run.lookups).toEqual([]);
+    expect(yield* history).toEqual([]);
+  }),
+);
+
+test(
+  "claims nothing after a provider error, and waits out a rate limit",
+  Effect.gen(function* () {
+    yield* linkLocally(merged(7));
+    yield* shipLine({ ...done, deployVersion: "9.4.0" });
+    const run = yield* server({
+      tags: ["9.4.0"],
+      contains: [7],
+      error: failed(60 * 60_000),
+    });
+    yield* run.check;
+    run.host.error = failed();
+    yield* TestClock.adjust("59 minutes");
+    yield* run.check;
+    expect(run.lookups).toHaveLength(1);
+    yield* TestClock.adjust("2 minutes");
+    yield* run.check;
+    expect(run.lookups).toHaveLength(2);
+    expect(yield* history).toEqual([]);
+    run.host.error = undefined;
+    yield* TestClock.adjust("6 minutes");
+    yield* run.check;
+    expect((yield* line()).closed?.as).toBe("shipped");
+  }),
+);
+
+test(
+  "says where this app's own release is installed, once per machine, also after it shipped",
+  Effect.gen(function* () {
+    const version = packageJson.version;
+    const machines = [
+      { id: "there", label: "Desk", version },
+      { id: "behind", label: "Attic", version: "0.0.1" },
+    ];
+    yield* linkLocally(merged(7, OWN));
+    yield* shipLine({ ...done, deployVersion: version });
+    const run = yield* server({ own: version, machines, tags: [`v${version}`], contains: [7] });
+    yield* run.later;
+    yield* run.later;
+    const said = ["Installed on Desk.", "Installed on Laptop.", CLOSED];
+    expect((yield* history).toSorted()).toEqual(said);
+    expect((yield* line()).closed?.as).toBe("shipped");
+    machines[1]!.version = version;
+    yield* run.later;
+    expect((yield* history).toSorted()).toEqual(["Installed on Attic.", ...said]);
+    expect((yield* line()).closed?.as).toBe("shipped");
+  }),
+);
+
+test(
+  "a move back restores no release that is already out",
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* linkLocally(merged(7));
+    const move = (nextDeploy: boolean) =>
+      Effect.gen(function* () {
+        yield* engine.dispatch({
+          type: "project.status.track",
+          commandId: CommandId.make(`status-model:board:${id()}`),
+          projectId: PROJECT,
+          statusId: "ship",
+          createdAt: T0,
+          expectedRevision: (yield* line()).updatedAt,
+          track: { kind: "move", nextDeploy, reason: "Moved between the tabs." },
+        });
+        return yield* line();
+      });
+    yield* shipLine({ nextDeploy: true, deployVersion: "9.4.0" });
+    expect(yield* move(false)).toMatchObject({ removedDeploy: { version: "9.4.0" } });
+    expect(yield* move(true)).toMatchObject({ deployVersion: "9.4.0" });
+    const run = yield* server({ tags: ["9.4.0"] });
+    yield* run.check;
+    yield* move(false);
+    expect((yield* move(true)).deployVersion).toBeUndefined();
+  }),
+);
+
+test(
+  "reads a line's pull requests fast on a large database",
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* shipLine();
+    yield* fillDatabase;
+    const ship = { id: "ship", agents: [AGENT] };
+    const read = linePullRequests(sql, {
+      projectId: PROJECT,
+      lines: [ship],
+      records: [],
+      linked: makeLinkedPullRequests(),
+    }).pipe(Effect.flatMap((of) => of(ship)));
+    expect((yield* read).pullRequests.size).toBeGreaterThan(500);
+    yield* expectFast(50, read);
+    for (const query of [
+      `SELECT thread_id FROM projection_threads WHERE project_id='acme'`,
+      `SELECT host FROM projection_thread_pull_requests WHERE thread_id IN ('a','b')`,
+      `SELECT 1 FROM orchestration_command_receipts WHERE command_id>='a' AND command_id<'b' AND status='accepted' ORDER BY command_id`,
+    ])
+      expect(yield* queryPlan(query)).not.toMatch(/^SCAN|TEMP B-TREE/m);
+  }),
+);
