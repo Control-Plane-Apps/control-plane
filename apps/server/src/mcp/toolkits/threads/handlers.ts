@@ -958,6 +958,18 @@ const make = Effect.gen(function* () {
         }
       }
     }
+    // A linked worker asked this from a turn that still runs. Only a guarded
+    // answer can reach that turn, and cp_agent_message sends one.
+    const asked =
+      valid && !push && from === target && managedRequest && managedRequest !== "local"
+        ? managedRequest.inFlight
+        : undefined;
+    if (asked && asked.messageId === assignment && asked.answeredPeerMessageId !== messageId) {
+      if (reservation) yield* releaseRefused(sender.id, reservation);
+      return yield* instructionDenied(
+        `"${title.trim() || target}" asked this while it works. Answer it with cp_agent_message instead of cp_thread_send.`,
+      );
+    }
     if (reservation && !childResult) {
       yield* releaseRefused(sender.id, reservation);
       return yield* instructionDenied("Cannot verify the outstanding manager question.");
