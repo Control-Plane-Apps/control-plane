@@ -282,6 +282,8 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
       AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
         WHERE aggregate_kind='project' AND stream_id=${projectId}
           AND event_type='project.status-updated'
+          -- The status model only rewords progress, often while the notice waits.
+          AND command_id NOT GLOB 'status-model:*'
           AND json_extract(payload_json,'$.statusId')=${row.id})`;
   return current ? AGENT_RESULT : refused;
 });
@@ -448,14 +450,14 @@ export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
     ),
   );
   const routine = isRoutineCoordinatorWrite(model, command);
-  const result = verified === AGENT_RESULT || Effect.isEffect(verified);
-  if (!result && (verified === true || !routine)) return verified;
+  const agentResult = typeof verified === "object";
+  if (!agentResult && (verified === true || !routine)) return verified;
   // Even a verified result can be older than what the user did to the row.
   const refused = yield* refusesRoutineWrite(sql, model, command);
   if (refused) return refused;
   // A verified result also renews its assignment on the new revision. Without
   // one the line is still saved.
-  if (!Effect.isEffect(verified)) return true;
+  if (typeof verified !== "object" || "agentResult" in verified) return true;
   return routine
     ? verified.pipe(
         Effect.orElseSucceed(() => undefined),
