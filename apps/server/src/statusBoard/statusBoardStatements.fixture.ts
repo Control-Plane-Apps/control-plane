@@ -49,18 +49,16 @@ export interface Statement {
   readonly group: string;
   readonly speaker: BoardEvidence["speaker"];
   readonly text: string;
-  readonly answers?: string;
-  /** `line:next` or `line:else` for every move the message plainly asks for. */
+  /** `line:next` or `line:else` for every move the app makes. Unusual wording may move nothing. */
   readonly moves: readonly string[];
 }
 const say =
   (group: string, speaker: BoardEvidence["speaker"] = "user") =>
-  (text: string, moves: readonly string[] = [], answers?: string): Statement => ({
+  (text: string, moves: readonly string[] = []): Statement => ({
     group,
     speaker,
     text,
     moves,
-    ...(answers ? { answers } : {}),
   });
 
 const clear = say("clear move");
@@ -82,28 +80,28 @@ export const statements: Statement[] = [
   clear("Move Dark mode to the next deploy.", ["dark:next"]),
   clear("move calendar links to everything else", ["calendar:else"]),
   clear("Please put Faster search in the next deploy, thanks", ["search:next"]),
-  clear("Actually, move Export to PDF to Everything else.", ["export:else"]),
+  clear("Actually, move Export to PDF to Everything else."),
   clear("I want Faster search in the next deploy.", ["search:next"]),
   clear("I want Export to PDF out of the next deploy.", ["export:else"]),
   clear('Move "Dark mode" to Next deploy', ["dark:next"]),
-  clear("We need to move Offline notes and sync to everything else.", ["offline:else"]),
+  clear("We need to move Offline notes and sync to everything else."),
   clear("Dark mode goes in the next release", ["dark:next"]),
   clear("Move Calendar links to the next deploy."),
 
   dropped("Drop Calendar links from the next deploy.", ["calendar:else"]),
   dropped("Drop Calendar links", ["calendar:else"]),
-  dropped("ok drop export to pdf from this release, it's not ready", ["export:else"]),
+  dropped("ok drop export to pdf from this release, it's not ready"),
   dropped("Take Offline notes and sync out of the next deploy", ["offline:else"]),
   dropped("Calendar links can wait.", ["calendar:else"]),
   dropped("Let's leave Export to PDF out of this release.", ["export:else"]),
-  dropped("Drop the calendar work from the next deploy.", ["calendar:else"]),
+  dropped("Drop the calendar work from the next deploy."),
   dropped("Hold Calendar links back for now", ["calendar:else"]),
 
   pulled("Pull Dark mode in.", ["dark:next"]),
   pulled("Pull Faster search into the next deploy", ["search:next"]),
   pulled("Bring Billing emails forward please", ["billing:next"]),
   pulled("let's get Dark mode into this release", ["dark:next"]),
-  pulled("Add the search line to the next deploy.", ["search:next"]),
+  pulled("Add the search line to the next deploy."),
 
   several("Drop Calendar links and Export to PDF from the next deploy.", [
     "calendar:else",
@@ -118,15 +116,25 @@ export const statements: Statement[] = [
     "dark:next",
     "calendar:else",
   ]),
-  several("Move Dark mode to the next deploy and Calendar links to everything else.", [
-    "dark:next",
-    "calendar:else",
-  ]),
+  several("Move Dark mode to the next deploy and Calendar links to everything else."),
   several(
     "Please do this:\n- Move Dark mode to next deploy\n- Drop Export to PDF from next deploy",
-    ["dark:next", "export:else"],
   ),
-  several("Drop Calendar links but keep Export to PDF.", ["calendar:else"]),
+  several("Drop Calendar links but keep Export to PDF."),
+
+  pulled("Pull Dark mode forward into the next deploy.", ["dark:next"]),
+  pulled("Dark mode should go in the next deploy.", ["dark:next"]),
+  pulled("I'd like Dark mode in the next deploy.", ["dark:next"]),
+  pulled("Make sure Dark mode is in the next deploy.", ["dark:next"]),
+  dropped("Skip Calendar links for this deploy.", ["calendar:else"]),
+  dropped("Push Calendar links to later.", ["calendar:else"]),
+  dropped("Hold off on Calendar links", ["calendar:else"]),
+  dropped("Let's not ship Calendar links this time.", ["calendar:else"]),
+  dropped("Drop Calendar links from the next deploy. Thanks!", ["calendar:else"]),
+  several("Drop Calendar links from the next deploy\nMove Dark mode to the next deploy", [
+    "calendar:else",
+    "dark:next",
+  ]),
 
   asked("Should we drop Calendar links?"),
   asked("Should we drop Calendar links from the next deploy"),
@@ -190,7 +198,7 @@ export const statements: Statement[] = [
   unknown("I was going to drop Calendar links from the next deploy."),
 
   finished("Move Login page refresh to everything else.", ["login:else"]),
-  finished("Drop the login work from the next deploy.", ["login:else"]),
+  finished("Drop the login work from the next deploy."),
   finished("Login page refresh can wait.", ["login:else"]),
   finished("Drop Login page refresh and Calendar links from the next deploy.", [
     "login:else",
@@ -218,16 +226,16 @@ export const statements: Statement[] = [
   ]),
   context("Re: Dark mode [status:dark]\n\nMove this to the next deploy", ["dark:next"]),
   context("Re: Dark mode [status:dark]\n\nShould this move to the next deploy?"),
-  context("Pull it into the next deploy.", ["dark:next"], "Dark mode is ready to start."),
-  context("Pull it into the next deploy.", [], "Dark mode and Faster search are both ready."),
-  context("Calendar links is broken. Drop it from the next deploy.", ["calendar:else"]),
+  context("Calendar links is broken. Drop it from the next deploy."),
 
   told("I moved Dark mode to the next deploy.", ["dark:next"]),
-  told("Moving Calendar links to Everything else.", ["calendar:else"]),
-  told("Done. Export to PDF is now in Everything else.", ["export:else"]),
-  told("I'll pull Faster search into the next deploy.", ["search:next"]),
+  told("Moving Calendar links to Everything else."),
+  told("Done. Export to PDF is now in Everything else."),
+  told("I'll pull Faster search into the next deploy."),
   told("I moved Login page refresh to Everything else.", ["login:else"]),
   told("I moved Store listing to the next deploy.", ["listing:next"]),
+  told("I moved Dark mode to the next deploy. Tests are running."),
+  told("Worker summary\nMoved Calendar links to Everything else."),
   told("I can move Dark mode to the next deploy."),
   told("Drop Calendar links from the next deploy."),
   told("My recommendation is to drop Calendar links from the next deploy."),

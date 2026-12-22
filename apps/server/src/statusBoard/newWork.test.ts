@@ -3,9 +3,11 @@ import {
   ThreadId,
   type OrchestrationReadModel,
   type ProjectStatus,
+  type RemoteAgentRecord,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -16,12 +18,14 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { decideStatusTrack } from "../orchestration/statusTrackDecider.ts";
 import {
+  NEW_WORK_MAX_AGE_MS,
   NEW_WORK_WAIT_MS,
   describeNewAgent,
   handledAgentsFile,
   linePullRequests,
   makeNewWork,
   matchNewWork,
+  startedAgents,
   type HandledAgents,
   type NewWorkAgent,
   type NewWorkBoard,
@@ -94,12 +98,13 @@ describe("matching without a model", () => {
 
 const setup = (
   agents: readonly NewWorkAgent[],
-  options: { ask?: boolean; handled?: Set<string> } = {},
+  options: { ask?: boolean; handled?: Set<string>; since?: number } = {},
 ) => {
   const sent: BoardTrackCommand[] = [];
   const state = { rows: boardRows, asks: 0, refuse: false };
   const seen = options.handled ?? new Set<string>();
   const handled: HandledAgents = {
+    since: options.since ?? 0,
     has: (id) => seen.has(id),
     add: (ids) => Effect.sync(() => ids.forEach((id) => seen.add(id))),
   };
@@ -171,7 +176,7 @@ describe("new work", () => {
       const { work, state } = setup([agent("a")]);
       yield* work.report(projectId, "a");
       expect(work.pending(projectId)).toEqual([]);
-      for (let n = 0; n < 500; n++) {
+      for (let n = 0; n < 300; n++) {
         yield* TestClock.adjust("5 seconds");
         yield* work.sweep();
       }
@@ -203,6 +208,42 @@ describe("new work", () => {
     }),
   );
 
+  it.effect("forgets an agent nobody placed in time, and asks seldom without a model", () =>
+    Effect.gen(function* () {
+      const { work, state } = setup([agent("a")], { ask: false });
+      yield* work.report(projectId, "a");
+      for (let n = 0; n < 720; n++) {
+        yield* TestClock.adjust("5 seconds");
+        yield* work.sweep();
+      }
+      expect(state.asks).toBeLessThan(31);
+      expect(work.pending(projectId)).toEqual([]);
+      yield* work.report(projectId, "a");
+      yield* work.sweep();
+      expect(work.pending(projectId)).toEqual([]);
+    }),
+  );
+
+  it.effect("ignores agents from before the first run, or too old", () =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust(NEW_WORK_MAX_AGE_MS * 2);
+      const minutesAgo = (minutes: number) =>
+        DateTime.formatIso(DateTime.makeUnsafe(NEW_WORK_MAX_AGE_MS * 2 - minutes * 60_000));
+      const { work, sent } = setup(
+        [
+          agent("old", "Dark mode", { startedAt: minutesAgo(31) }),
+          agent("before", "Dark mode", { startedAt: minutesAgo(20) }),
+          agent("undated", "Dark mode", { startedAt: "" }),
+          agent("new", "Dark mode", { startedAt: minutesAgo(5) }),
+        ],
+        { since: NEW_WORK_MAX_AGE_MS * 2 - 10 * 60_000 },
+      );
+      for (const id of ["old", "before", "undated", "new"]) yield* work.report(projectId, id);
+      yield* work.sweep();
+      expect(sent).toMatchObject([{ statusId: "dark", track: { agents: ["new"] } }]);
+    }),
+  );
+
   it.effect("does nothing for an agent handled before a restart, or one that is gone", () =>
     Effect.gen(function* () {
       const { work, sent, state } = setup([agent("a", "Dark mode")], { handled: new Set(["a"]) });
@@ -227,7 +268,16 @@ it.layer(NodeServices.layer)("handled agents file", (it) => {
       const second = yield* handledAgentsFile(file);
       expect([second.has("a"), second.has("b"), second.has("c")]).toEqual([true, true, false]);
       yield* fs.writeFileString(file, "{");
-      expect((yield* handledAgentsFile(file)).has("a")).toBe(false);
+      yield* TestClock.adjust(1_000);
+      const fresh = yield* handledAgentsFile(file);
+      expect([first.since, second.since, fresh.since, fresh.has("a")]).toEqual([
+        0,
+        0,
+        1_000,
+        false,
+      ]);
+      yield* TestClock.adjust(1_000);
+      expect((yield* handledAgentsFile(file)).since).toBe(1_000);
     }).pipe(Effect.scoped),
   );
 });
@@ -238,11 +288,12 @@ it.layer(SqlitePersistenceMemory)("reading and writing", (it) => {
     commandId: string,
     status: Partial<ProjectStatus> | null,
     occurredAt = `1970-01-01T00:0${n}:00.000Z`,
+    project = projectId,
   ) {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,
       event_type,occurred_at,command_id,actor_kind,payload_json,metadata_json)
-      VALUES (${`e${n}`},'project',${projectId},${n},'project.status-updated',${occurredAt},${commandId},
+      VALUES (${`${project}${n}`},'project',${project},${n},'project.status-updated',${occurredAt},${commandId},
       'server',${encodeJson({ projectId, statusId: "calendar", status })},'{}')`;
   });
 
@@ -299,6 +350,7 @@ it.layer(SqlitePersistenceMemory)("reading and writing", (it) => {
               ),
             ),
         });
+      yield* TestClock.adjust("10 minutes");
       // Older than the last move: only the agent's line is written.
       expect((yield* run("1970-01-01T00:02:30.000Z")).written.map((c) => c.statusId)).toEqual([
         "keyboard-shortcuts",
@@ -311,6 +363,21 @@ it.layer(SqlitePersistenceMemory)("reading and writing", (it) => {
         { id: "keyboard-shortcuts", nextDeploy: false, agents: ["a"] },
       ]);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("says how far back it read on a busy board", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const busy = ProjectId.make("busy");
+      const at = (n: number) => DateTime.formatIso(DateTime.makeUnsafe(n * 1_000));
+      for (let n = 1; n <= 501; n++)
+        yield* event(n, "server:fact", { nextDeploy: false }, at(n), busy);
+      const history = yield* readBoardHistory(sql, busy);
+      // The first event it read may have been a move, so it counts as an edit.
+      expect(history.since).toBe(at(2));
+      expect([...history.edits]).toEqual([["calendar", at(2)]]);
+      expect(history.moves.size).toBe(0);
+    }),
   );
 
   it.effect("describes only threads another thread started", () =>
@@ -338,6 +405,7 @@ it.layer(SqlitePersistenceMemory)("reading and writing", (it) => {
         yield* sql`INSERT INTO projection_threads ${sql.insert(row as never)}`;
       });
       yield* thread("child", "owner");
+      yield* thread("grandchild", "child");
       yield* thread("chat", null);
       yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
         VALUES ('m','child','user','Do it [status:dark]',0,'2026-01-01','2026-01-01')`;
@@ -350,6 +418,25 @@ it.layer(SqlitePersistenceMemory)("reading and writing", (it) => {
       });
       expect(yield* describeNewAgent(sql, [], projectId, "chat")).toBeUndefined();
       expect(yield* describeNewAgent(sql, [], ProjectId.make("other"), "child")).toBeUndefined();
+      const linked = (threadId: string, rest: object = {}) =>
+        ({
+          threadId,
+          homeProjectId: projectId,
+          creatorThreadId: "owner",
+          state: "open",
+          createdAt: "2026-01-02T00:00:00.000Z",
+          ...rest,
+        }) as unknown as RemoteAgentRecord;
+      const records = [
+        linked("remote"),
+        linked("worker", { creatorThreadId: "remote" }),
+        linked("elsewhere", { homeProjectId: "other" }),
+        linked("lost", { state: "lost" }),
+        linked("early", { createdAt: "2025-01-01T00:00:00.000Z" }),
+      ];
+      const started = (since: string) => startedAgents(sql, records, projectId, "owner", since);
+      expect(yield* started("2025-12-31T00:00:00.000Z")).toEqual(["child", "remote"]);
+      expect(yield* started("2026-01-01T12:00:00.000Z")).toEqual(["remote"]);
       const rows = [{ ...boardRows[0]!, agents: [ThreadId.make("child")] }];
       expect([...(yield* linePullRequests(sql, rows))]).toEqual([["calendar", [pr]]]);
     }),

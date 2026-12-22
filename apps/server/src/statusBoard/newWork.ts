@@ -38,6 +38,8 @@ export const NEW_WORK_WAIT_MS = 45_000;
 const LOOK_AGAIN_MS = 60_000;
 const ASK_AGAIN_MS = 5 * 60_000;
 const ASKS_MAX = 3;
+/** Older agents are left to the coordinator. */
+export const NEW_WORK_MAX_AGE_MS = 30 * 60_000;
 const HANDLED_MAX = 2_000;
 const PULL_REQUESTS_MAX = 1_000;
 const FIRST_MESSAGE_MAX = 1_200;
@@ -97,24 +99,38 @@ export function matchNewWork(agent: NewWorkAgent, board: NewWorkBoard): NewWorkM
 
 /** Agents already dealt with, kept across restarts. */
 export interface HandledAgents {
+  /** When this server first looked for new work. Agents from before then are not new. */
+  readonly since: number;
   readonly has: (agent: string) => boolean;
   readonly add: (agents: readonly string[]) => Effect.Effect<void>;
 }
 
-const HandledFile = Schema.fromJsonString(Schema.Array(Schema.String));
+const HandledFile = Schema.fromJsonString(
+  Schema.Struct({ since: Schema.Number, agents: Schema.Array(Schema.String) }),
+);
 const decodeHandled = Schema.decodeUnknownEffect(HandledFile);
 const encodeHandled = Schema.encodeEffect(HandledFile);
 
-/** One small file. A missing or damaged one reads as empty: the board still shows linked agents. */
+/** One small file. A missing or damaged one starts over from now, so no old agent returns. */
 export const handledAgentsFile = Effect.fnUntraced(function* (filePath: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const now = DateTime.toEpochMillis(yield* DateTime.now);
   const saved = yield* fs.readFileString(filePath).pipe(
     Effect.flatMap(decodeHandled),
-    Effect.orElseSucceed((): readonly string[] => []),
+    Effect.orElseSucceed(() => undefined),
   );
-  const handled = new Set(saved);
+  const since = saved?.since ?? now;
+  const handled = new Set(saved?.agents);
+  const save = Effect.suspend(() => encodeHandled({ since, agents: [...handled] })).pipe(
+    Effect.flatMap((contents) => writeFileStringAtomically({ filePath, contents })),
+    Effect.provideService(FileSystem.FileSystem, fs),
+    Effect.provideService(Path.Path, path),
+    Effect.catch((error) => Effect.logWarning("could not save handled agents", { error })),
+  );
+  if (!saved) yield* save;
   return {
+    since,
     has: (agent) => handled.has(agent),
     add: Effect.fnUntraced(function* (agents) {
       const fresh = agents.filter((agent) => !handled.has(agent));
@@ -124,12 +140,7 @@ export const handledAgentsFile = Effect.fnUntraced(function* (filePath: string) 
         if (handled.size <= HANDLED_MAX) break;
         handled.delete(agent);
       }
-      yield* encodeHandled([...handled]).pipe(
-        Effect.flatMap((contents) => writeFileStringAtomically({ filePath, contents })),
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-        Effect.catch((error) => Effect.logWarning("could not save handled agents", { error })),
-      );
+      yield* save;
     }),
   } satisfies HandledAgents;
 });
@@ -137,6 +148,7 @@ export const handledAgentsFile = Effect.fnUntraced(function* (filePath: string) 
 interface Waiting {
   readonly projectId: ProjectId;
   readonly agent: NewWorkAgent;
+  readonly startedAt: number;
   /** When to look at the board for it next. */
   dueAt: number;
   /** The exact matches ran and found nothing, so the model decides. */
@@ -187,17 +199,25 @@ export const makeNewWork = <E, R>(ports: {
     ),
   });
 
-  /** An unrouted top-level agent. Reporting the same one again is free. */
+  const tooOld = (startedAt: number, now: number) =>
+    !(startedAt >= ports.handled.since && now - startedAt < NEW_WORK_MAX_AGE_MS);
+
+  /**
+   * A top-level agent on no line, from an `unrouted` progress report or
+   * `startedAgents`. Reporting the same one again is free.
+   */
   const report = Effect.fnUntraced(function* (projectId: ProjectId, agent: string) {
     if (waiting.has(agent) || ports.handled.has(agent)) return;
     const found = yield* ports.describe(projectId, agent);
     if (!found || waiting.has(agent)) return;
     const startedAt = Date.parse(found.startedAt);
     const now = DateTime.toEpochMillis(yield* DateTime.now);
+    if (tooOld(startedAt, now)) return;
     waiting.set(agent, {
       projectId,
       agent: found,
-      dueAt: (Number.isFinite(startedAt) ? Math.min(startedAt, now) : now) + NEW_WORK_WAIT_MS,
+      startedAt,
+      dueAt: Math.min(startedAt, now) + NEW_WORK_WAIT_MS,
       open: false,
       asks: 0,
       askedAt: 0,
@@ -207,6 +227,7 @@ export const makeNewWork = <E, R>(ports: {
   const sweep = Effect.fnUntraced(function* () {
     if (!waiting.size) return;
     const now = DateTime.toEpochMillis(yield* DateTime.now);
+    for (const [agent, entry] of waiting) if (tooOld(entry.startedAt, now)) waiting.delete(agent);
     const due = [...waiting.values()].filter((entry) => entry.dueAt <= now);
     for (const [projectId, entries] of Map.groupBy(due, (entry) => entry.projectId)) {
       const known = yield* ports.board(projectId);
@@ -291,6 +312,38 @@ export const makeNewWork = <E, R>(ports: {
   );
   return { report, pullRequest, sweep, pending, settle, run };
 };
+
+/**
+ * Agents the coordinator started since a time, here and on linked machines.
+ * Progress reports miss an agent that has said nothing yet, so call this at
+ * startup, when a thread is created and when linked records change.
+ */
+export const startedAgents = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[],
+  projectId: ProjectId,
+  coordinatorThreadId: string,
+  since: string,
+) {
+  const local = yield* sql<{ thread_id: string }>`
+    SELECT thread_id FROM projection_threads
+    WHERE project_id=${projectId} AND created_by_thread_id=${coordinatorThreadId}
+      AND created_at >= ${since}
+      AND deleted_at IS NULL AND archived_at IS NULL AND settled_at IS NULL`;
+  return [
+    ...new Set([
+      ...local.map((thread) => thread.thread_id),
+      ...records.flatMap((record) =>
+        record.homeProjectId === projectId &&
+        record.state === "open" &&
+        record.creatorThreadId === coordinatorThreadId &&
+        record.createdAt >= since
+          ? [record.threadId as string]
+          : [],
+      ),
+    ]),
+  ];
+});
 
 /** Reads a new agent from this server's threads, or its placement on a linked machine. */
 export const describeNewAgent = Effect.fnUntraced(function* (
