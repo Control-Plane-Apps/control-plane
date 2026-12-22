@@ -269,8 +269,8 @@ it.each([true, false])(
       next: nextDeploy,
     });
     expect(phoneBoard([action, { ...other, nextDeploy }]).map((l) => l.stage)).toEqual([
-      "question",
       "stuck",
+      "question",
     ]);
   },
 );
@@ -316,6 +316,18 @@ it("prioritizes action over question across tabs and highlights the requested ve
   expect(attention(choice)).toBe("?");
   expect(attention(choice, status("login", { nextDeploy: true, kind: "your-move" }))).toBe("!");
   expect(attention({ ...choice, questions: [] })).toBeUndefined();
+  const board = phoneBoard([
+    choice,
+    status("work"),
+    status("login", { kind: "your-move" }),
+    status("deploy choice", { nextDeploy: true, kind: "decide", questions: [second] }),
+  ]);
+  expect(phoneHeaderTarget(board)).toEqual({ next: false });
+  expect(board.filter((line) => !line.next).map((line) => line.status.id)).toEqual([
+    "login",
+    "choice",
+    "work",
+  ]);
   expect(targetedQuestions([first, second], second.openedAt)).toEqual([second, first]);
 });
 

@@ -11,6 +11,7 @@ import * as Crypto from "expo-crypto";
 import { useSyncExternalStore, useEffect, useRef, useState } from "react";
 import { Alert, Keyboard, Linking, Pressable, ScrollView, View } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop, Path } from "react-native-svg";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
 import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
@@ -366,11 +367,12 @@ export function PhoneStatusCard({
         )}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Hide Status"
+          accessibilityLabel="Close Status"
           hitSlop={5}
           onPress={hide}
+          className="min-h-11 min-w-11 items-end justify-center"
         >
-          <Text style={header}>Hide</Text>
+          <AppGlyph name="close" size={18} colorClassName="accent-foreground-muted" />
         </Pressable>
       </View>
       <View style={{ flex: 1 }}>

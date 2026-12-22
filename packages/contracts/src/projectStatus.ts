@@ -311,8 +311,8 @@ export function statusDisplayUpdates(
 }
 
 export const statusMarkOrder = {
-  question: 0,
-  stuck: 1,
+  stuck: 0,
+  question: 1,
   working: 2,
   queued: 3,
   done: 4,
