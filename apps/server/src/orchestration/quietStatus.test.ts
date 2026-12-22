@@ -541,8 +541,9 @@ it("requires a single assignment and keeps disconnected workers out of the timel
     const risk = { ...delay, id: "risk", kind: "risk" };
     const current = { ...engine.read("owner")!, items: [delay, risk] };
     const filtered = coordinatorAlerts({ ...current, history: [current] });
-    expect(filtered.items).toEqual([risk]);
-    expect(filtered.history[0]?.items).toEqual([risk]);
+    expect(filtered.items).toEqual([]);
+    expect(filtered.history).toEqual([]);
+    expect(current.items).toEqual([delay, risk]);
   } finally {
     db.close();
   }

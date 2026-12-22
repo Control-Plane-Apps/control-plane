@@ -1,3 +1,4 @@
+import { statusCardHeight } from "@cp/client-runtime/state/projectSummary";
 import {
   recommendationReplyText,
   sentRecommendationKeys,
@@ -267,4 +268,17 @@ it("shows the same outcome progress for release and unslated work", () => {
     });
     expect(cardLines([item])[0]?.progress).toBeCloseTo(2 / 3);
   }
+});
+
+it("measures each opening once and only shrinks when space is lost", () => {
+  expect(statusCardHeight(undefined, 800, 150, 700)).toBe(400);
+  expect(statusCardHeight(undefined, 800, 950, 700)).toBe(700);
+  const first = statusCardHeight(undefined, 800, 563, 700);
+  expect(first).toBe(563);
+  for (const content of [120, 720, 300, 950, 750])
+    expect(statusCardHeight(first, 800, content, 700)).toBe(563);
+  const small = statusCardHeight(first, 600, 750, 280);
+  expect(small).toBe(280);
+  expect(statusCardHeight(small, 800, 750, 700)).toBe(280);
+  expect(statusCardHeight(undefined, 800, 750, 700)).toBe(700);
 });

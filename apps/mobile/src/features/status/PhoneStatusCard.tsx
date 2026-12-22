@@ -245,6 +245,7 @@ export function PhoneStatusCard({
   hide,
   maxHeight,
   openHeight,
+  onMeasure,
   actions,
 }: {
   lines: readonly PhoneLine[];
@@ -253,7 +254,8 @@ export function PhoneStatusCard({
   select: (next: boolean, id?: string) => void;
   hide: () => void;
   maxHeight: number;
-  openHeight: number;
+  openHeight: number | undefined;
+  onMeasure: (height: number) => void;
   actions: PhoneStatusActions;
 }) {
   const c = useStatusColors();
@@ -269,6 +271,12 @@ export function PhoneStatusCard({
   const scroll = useRef(0);
   const updateFade = () => setFade(content.current > height.current + scroll.current + 1);
   const multi = !!line && line.questions.length > 1;
+  const showSubmit = multi || line?.questions.some((q) => typeof picks[q.openedAt] === "object");
+  // Leave the header and at least one scrollable line above the reply controls.
+  const replyHeight = Math.max(
+    30,
+    Math.min(100, (openHeight ?? maxHeight) - (showSubmit ? 168 : 108)),
+  );
   const answers = selectedAnswers(line?.questions ?? [], picks);
   const run = async (action: () => Promise<void>) => {
     if (lock.current) return;
@@ -293,6 +301,9 @@ export function PhoneStatusCard({
   const header = { color: c.muted, fontSize: 15, fontWeight: "500" } as const;
   return (
     <View
+      onLayout={
+        openHeight === undefined ? (event) => onMeasure(event.nativeEvent.layout.height) : undefined
+      }
       style={{
         marginHorizontal: 12,
         marginBottom: 10,
@@ -359,7 +370,7 @@ export function PhoneStatusCard({
           <Text style={header}>Hide</Text>
         </Pressable>
       </View>
-      <View style={{ flex: 1 }}>
+      <View style={openHeight === undefined ? { flexShrink: 1 } : { flex: 1 }}>
         <ScrollView
           keyboardShouldPersistTaps="handled"
           nestedScrollEnabled
@@ -453,7 +464,7 @@ export function PhoneStatusCard({
           <AppTextInput
             multiline
             maxLength={20000}
-            style={{ ...body, color: c.ink, flex: 1, maxHeight: 100 }}
+            style={{ ...body, color: c.ink, flex: 1, maxHeight: replyHeight }}
             placeholder="Reply to coordinator"
             accessibilityLabel="Reply to coordinator"
             editable={reply.state !== "Sending"}
@@ -480,7 +491,7 @@ export function PhoneStatusCard({
           </Pressable>
         </View>
       )}
-      {multi || line?.questions.some((q) => typeof picks[q.openedAt] === "object") ? (
+      {showSubmit ? (
         <View
           style={{
             ...row,

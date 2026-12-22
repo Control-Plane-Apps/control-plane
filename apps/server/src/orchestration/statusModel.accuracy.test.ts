@@ -359,6 +359,22 @@ describe("plain progress from untrusted reports", () => {
     expect(change).toMatchObject({ statusKind: "waiting", signal: "hold" });
     expect(change?.update).not.toContain("Receipt");
   });
+  it("never takes a bare hold label as evidence", () => {
+    for (const text of [
+      "Work is blocked.",
+      "Blocked.",
+      "Waiting for Investigation.",
+      "Waiting for Blocker resolution.",
+      "Stopped.",
+    ]) {
+      const [result] = validatedChanges(
+        [row],
+        [report(text)],
+        [{ ...active, statusKind: "waiting", signal: "hold" }],
+      );
+      expect(result?.signal).not.toBe("hold");
+    }
+  });
   it("keeps routine waits calm even when a proposal claims risk", () => {
     for (const target of ["approval", "the test build"]) {
       const [change] = validatedChanges(

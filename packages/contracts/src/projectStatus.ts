@@ -251,6 +251,9 @@ export function showsYourMoveAsStuck(row: KindRow): boolean {
 export function isStatusProgress(text: string): boolean {
   return (
     !!text.trim() &&
+    !/^(?:waiting for )?(?:blocker resolution|investigation|work is blocked|blocked|on hold)[.!]?$/i.test(
+      text.trim(),
+    ) &&
     !/(?:#\d+|\b(?:PR|pull request)\s*#?\d+|\b(?:assignment|assignmentId|thread ID|commit ID|phase ID|request ID|status-model|cp_status_set|OrchestrationEngine)\b)/i.test(
       text,
     ) &&

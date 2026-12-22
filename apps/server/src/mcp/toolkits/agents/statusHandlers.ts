@@ -148,6 +148,8 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
   if (!input.kind)
     return "A Status write requires kind: decide, your-move, in-progress, waiting, queued or done.";
   if (input.remove === true) return { kind: "remove", id: input.id };
+  if (input.kind === "waiting" && input.waitingOn && !isStatusProgress(input.waitingOn))
+    return "Name the specific obstacle, what it prevents and what will happen next.";
   const deadline =
     input.deadline === undefined
       ? undefined

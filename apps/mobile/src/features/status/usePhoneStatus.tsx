@@ -1,5 +1,6 @@
 import {
   statusCardDestination,
+  statusCardHeight,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
 import { useEffect, useMemo, useState } from "react";
@@ -49,10 +50,8 @@ export function usePhoneStatus(
   const open = !!project && selected?.key === key;
   const { height } = useWindowDimensions();
   const [opening, setOpening] = useState<{ key: string; height: number }>();
-  if (open && opening?.key !== key) {
-    const rows = lines.filter((l) => l.next === selected.next).length;
-    setOpening({ key, height: Math.min(maxHeight, Math.max(height / 2, 60 + rows * 49)) });
-  } else if (!open && opening) setOpening(undefined);
+  if (opening && (!open || opening.key !== key)) setOpening(undefined);
+  else if (opening && opening.height > maxHeight) setOpening({ key, height: maxHeight });
   const line = open ? lines.find((l) => l.status.id === selected.id) : undefined;
   const actions = usePhoneStatusActions(available ? project : null);
   const decision = actions.legacyHost && legacyQuestion(line);
@@ -105,7 +104,13 @@ export function usePhoneStatus(
           hide={hide}
           actions={actions}
           maxHeight={maxHeight}
-          openHeight={opening?.height ?? maxHeight}
+          openHeight={opening?.height}
+          onMeasure={(content) =>
+            setOpening(
+              (old) =>
+                old ?? { key, height: statusCardHeight(undefined, height, content, maxHeight) },
+            )
+          }
         />
       ) : null,
   };

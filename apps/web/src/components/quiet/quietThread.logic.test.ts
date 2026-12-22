@@ -1,6 +1,7 @@
 import { assistantUpdateState, quietUpdates, insertQuietUpdates } from "./quietUpdates";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  coordinatorAlerts,
   quietReceiptLabel,
   MessageId,
   TurnId,
@@ -764,4 +765,24 @@ it("shows Retry for the current failed answer only while its receipt is live", (
   };
   expect(retry(state)).toBe(false);
   expect(retry({ ...state, answerReceipts: [receipt] })).toBe(true);
+});
+
+it("removes current and historical board posts while preserving reply failures and decisions", () => {
+  const items = ["hold", "release-hold", "risk", "blocked", "waiting", "your-move", "update"].map(
+    (kind) => ({
+      id: kind,
+      kind,
+      text: "Export needs a certificate.",
+      projectId: "one",
+      statusId: "export",
+      updatedAt: at,
+    }),
+  );
+  const raw = { ...state, items, decisions: [], history: [{ ...state, items, decisions: [] }] };
+  expect(quietUpdates(coordinatorAlerts(raw))).toEqual([]);
+  const failed = { ...items[0]!, kind: "failed", id: "handoff:export", answerMessageId: "answer" };
+  const shown = coordinatorAlerts({ ...raw, items: [...items, failed], decisions: [question] });
+  expect(shown.items).toEqual([failed]);
+  expect(shown.decisions).toEqual([question]);
+  expect(raw.history[0]?.items).toHaveLength(7);
 });

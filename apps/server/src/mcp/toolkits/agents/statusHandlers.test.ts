@@ -375,6 +375,26 @@ describe("status tool access", () => {
 });
 
 describe("cp_status_set", () => {
+  it.effect("requires a specific obstacle before recording a hold", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const waitingOn of ["Investigation", "Blocker resolution"]) {
+          const error = yield* tools
+            .set(COORDINATOR, {
+              kind: "waiting",
+              id: "export",
+              title: "Export",
+              summary: "Work is blocked.",
+              waitingOn,
+              signal: "hold",
+            })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ detail: expect.stringContaining("specific obstacle") });
+        }
+      }),
+    ),
+  );
   it.effect("keeps state and readable copy when a coordinator posts internal diagnostics", () =>
     withSeededEngine(
       Effect.gen(function* () {

@@ -331,16 +331,14 @@ it("places each coordinator update inline at its time and keeps decisions on the
   const reply = { ...message("reply", "user"), createdAt: t(10), turnId: TurnId.make("direct") };
   const history = quietMobileHistory(updates, [reply], []);
   const before = history.updates.before.get("reply") ?? [];
-  expect(before.map((u) => u.id)).toEqual(["quiet:update:1"]);
-  expect(before[0]?.decisions).toEqual([]);
-  expect(before[0]?.line.unread).toBe(false);
+  expect(before).toEqual([]);
   expect(history.updates.tail.map((u) => u.id)).toEqual(["quiet:update:3"]);
   expect(history.updates.tail[0]?.decisions).toEqual([decision]);
   expect(history.active).toBe(false);
   expect(quietMobileHistory({ ...updates, activeCount: 2 }, [reply], []).active).toBe(true);
 });
 
-it("places an update between a direct message and the coordinator's reply before that reply", () => {
+it("keeps grouped work and the current question without replaying status between direct messages", () => {
   const t = (minute: number) => `2026-12-19T21:${String(minute).padStart(2, "0")}:00.000Z`;
   const item = (id: string, text: string) => ({
     id,
@@ -390,9 +388,8 @@ it("places an update between a direct message and the coordinator's reply before
   const history = quietMobileHistory(updates, [ask, worker, reply, next], []);
   const ids = (key: string) => (history.updates.before.get(key) ?? []).map((u) => u.id);
   expect(ids("ask")).toEqual([]);
-  expect(ids("reply")).toEqual(["quiet:update:1"]);
-  // Stable ties keep publish order.
-  expect(ids("next")).toEqual(["quiet:update:3", "quiet:update:4", "quiet:update:5"]);
+  expect(ids("reply")).toEqual([]);
+  expect(ids("next")).toEqual([]);
   expect(history.updates.tail.map((u) => u.id)).toEqual(["quiet:update:6"]);
   // Decisions stay on the latest update only, and no row shows an unread dot.
   const all = [...history.updates.before.values()].flat().concat(history.updates.tail);
@@ -430,7 +427,7 @@ describe("open decisions in the coordinator feed", () => {
     };
     const rows = feed(latest);
     // The repeat is still folded into one row, which now carries the decision.
-    expect(rows.map((u) => u.id)).toEqual(["quiet:update:1"]);
+    expect(rows.map((u) => u.id)).toEqual(["quiet:update:2"]);
     expect(answerable(rows)).toHaveLength(1);
     expect(rows[0]?.decisions).toEqual([decision]);
     expect(cardForDecision(rows[0]!.line.decision ?? rows[0]!.decisions[0]!, [card])).toBe(card);
@@ -471,7 +468,7 @@ describe("open decisions in the coordinator feed", () => {
       history: [revision(1, 5, [decision]), revision(2, 8, [decision])],
     };
     const rows = feed(latest);
-    expect(rows.length).toBeGreaterThan(0);
+    expect(rows).toEqual([]);
     expect(answerable(rows)).toEqual([]);
   });
 });
@@ -684,7 +681,7 @@ it("folds turn receipts once without replaying unverified finishes or inferring 
   }
 });
 
-it("keeps the board hold when suppressing the synthetic bullet", () => {
+it("suppresses current and historical holds alongside synthetic bullets", () => {
   const pulse = {
     id: "agent:pulse",
     statusId: "agent:pulse",
@@ -702,11 +699,16 @@ it("keeps the board hold when suppressing the synthetic bullet", () => {
   };
   const overflow = { ...pulse, id: "other", text: "Checks passed. Review is next." };
   const view = quietMobileHistory(
-    { ...state, history: [], decisions: [], items: [pulse, hold, overflow] },
+    {
+      ...state,
+      history: [{ ...state, decisions: [], items: [hold] }],
+      decisions: [],
+      items: [pulse, hold, overflow],
+    },
     [],
     [],
   );
-  expect(view.updates.tail.map((entry) => entry.line.visibleText)).toEqual([hold.text]);
+  expect(view.updates.tail).toEqual([]);
 });
 
 it("suppresses automatic progress from every source after reload", () => {

@@ -207,10 +207,30 @@ export function isThreadAlert(item: QuietSummaryItem) {
 
 export function coordinatorAlerts(state: QuietThreadState): QuietThreadState {
   const { progress: _progress, ...rest } = state;
+  const items = state.items.filter((item) => item.kind === "failed" && !!item.answerMessageId);
+  // An unchanged question keeps its place when a later board update arrives.
+  const first =
+    !items.length && state.decisions.length
+      ? state.history.reduce(
+          (earliest, r) =>
+            r.revision < earliest.revision &&
+            r.decisions.length === state.decisions.length &&
+            r.decisions.every(
+              (d, i) =>
+                d.id === state.decisions[i]?.id && d.version === state.decisions[i]?.version,
+            )
+              ? r
+              : earliest,
+          state as QuietRevision,
+        )
+      : state;
   return {
     ...rest,
-    items: state.items.filter(isThreadAlert),
-    history: state.history.map((r) => ({ ...r, items: r.items.filter(isThreadAlert) })),
+    // This is a conversation projection only. Keep live reply failures and
+    // decisions, without replaying board revisions or their timestamps.
+    items,
+    updatedAt: first.updatedAt,
+    history: [],
   };
 }
 

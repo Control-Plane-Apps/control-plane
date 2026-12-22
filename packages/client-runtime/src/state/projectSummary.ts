@@ -473,6 +473,17 @@ export function agentSummarySubagents(
   ];
 }
 
+// The first layout measures the content. While open only a tighter space
+// constraint (such as the phone keyboard) can reduce the chosen height.
+export function statusCardHeight(
+  previous: number | undefined,
+  screen: number,
+  content: number,
+  available: number,
+) {
+  return Math.min(available, previous ?? Math.max(screen / 2, content));
+}
+
 export interface StatusCardTarget {
   readonly statusId?: string | undefined;
   readonly openedAt?: string | undefined;

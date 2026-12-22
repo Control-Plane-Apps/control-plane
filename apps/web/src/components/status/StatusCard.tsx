@@ -1,6 +1,7 @@
 import {
   statusReplies,
   statusCardDestination,
+  statusCardHeight,
   type StatusCardTarget,
 } from "@cp/client-runtime/state/projectSummary";
 import { randomUUID } from "../../lib/utils";
@@ -476,7 +477,22 @@ export function requestStatusCard(
 function sizeOnOpen(card: HTMLElement | null) {
   if (!card) return;
   // Only measure on mount. Changing tabs or opening a line should never move the header.
-  card.style.height = Math.max(window.innerHeight / 2, card.getBoundingClientRect().height) + "px";
+  let pinned = statusCardHeight(
+    undefined,
+    window.innerHeight,
+    card.getBoundingClientRect().height,
+    window.innerHeight,
+  );
+  card.style.height = pinned + "px";
+  const observer = new ResizeObserver(() => {
+    const available = card.getBoundingClientRect().height;
+    if (available > 0 && available < pinned) {
+      pinned = available;
+      card.style.height = pinned + "px";
+    }
+  });
+  observer.observe(card);
+  return () => observer.disconnect();
 }
 
 export function useStatusCard(

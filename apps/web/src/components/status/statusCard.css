@@ -25,7 +25,7 @@
   box-sizing: border-box;
   margin-bottom: 10px;
   min-height: 0;
-  max-height: calc(100dvh - 200px);
+  max-height: calc(100dvh - 64px);
   padding: 9px 18px 6px;
   border-radius: var(--r-composer);
   border: var(--card-border);
@@ -142,6 +142,8 @@
   list-style: none;
 }
 .sc-scroll {
+  min-height: 0;
+  flex: 1 1 auto;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -354,6 +356,7 @@
   }
 }
 .sc-reply {
+  flex-shrink: 0;
   display: flex;
   gap: 10px;
   align-items: center;
