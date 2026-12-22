@@ -4,7 +4,7 @@
  *
  * @module pullRequestFacts
  */
-import type { ThreadPullRequestLink, ThreadPullRequestSnapshot } from "@cp/contracts";
+import type { ThreadPullRequestSnapshot } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -27,24 +27,28 @@ export interface PullRequestFact {
   readonly after?: string;
 }
 
-/** The facts in `current` that `previous` did not already say. No previous state means newly seen. */
+/**
+ * The facts in `current` that `previous` did not already say. No previous
+ * state means newly seen. `several` is for a line with other pull requests,
+ * where "the pull request" would say too much.
+ */
 export function pullRequestFacts(
   previous: PullRequestState | null,
   current: PullRequestState | null,
+  several = false,
 ): PullRequestFact[] {
   if (!current) return [];
-  if (current.state === "merged")
-    return previous?.state === "merged"
-      ? []
-      : [{ aspect: "stage", state: "merged", text: "The pull request is merged." }];
-  if (current.state === "closed")
-    return previous?.state === "closed"
+  const it = several ? "One of the pull requests" : "The pull request";
+  const checks = several ? "Checks on one of the pull requests" : "The pull request's checks";
+  if (current.state !== "open")
+    return previous?.state === current.state
       ? []
       : [
           {
             aspect: "stage",
-            state: "closed",
-            text: "The pull request was closed without merging.",
+            state: current.state,
+            text:
+              current.state === "merged" ? `${it} is merged.` : `${it} was closed without merging.`,
           },
         ];
   const facts: PullRequestFact[] = [];
@@ -55,84 +59,142 @@ export function pullRequestFacts(
         : { aspect: "stage", state: "open", text: "A pull request is open." },
     );
   else if (previous.state !== "open")
-    facts.push({ aspect: "stage", state: "open", text: "The pull request was reopened." });
+    facts.push({ aspect: "stage", state: "open", text: `${it} was reopened.` });
   else if (previous.isDraft && !current.isDraft)
-    facts.push({ aspect: "stage", state: "open", text: "The pull request is ready for review." });
+    facts.push({ aspect: "stage", state: "open", text: `${it} is ready for review.` });
 
-  if (current.reviewDecision !== previous?.reviewDecision) {
+  // A host that does not report reviews leaves the field out, which says nothing.
+  if (current.reviewDecision !== undefined && current.reviewDecision !== previous?.reviewDecision) {
     if (current.reviewDecision === "approved")
-      facts.push({ aspect: "review", state: "approved", text: "The pull request is approved." });
+      facts.push({ aspect: "review", state: "approved", text: `${it} is approved.` });
     else if (current.reviewDecision === "changes-requested")
       facts.push({
         aspect: "review",
         state: "changes-requested",
-        text: "The review asked for changes to the pull request.",
+        text: `The review asked for changes to ${several ? "one of the pull requests" : "the pull request"}.`,
+      });
+    else
+      facts.push({
+        aspect: "review",
+        state: "needed",
+        text: `${it} needs review again.`,
+        after: "approved",
       });
   }
   if (current.checksState !== previous?.checksState) {
     if (current.checksState === "failing")
-      facts.push({
-        aspect: "checks",
-        state: "failing",
-        text: "The pull request's checks are failing.",
-      });
+      facts.push({ aspect: "checks", state: "failing", text: `${checks} are failing.` });
     else if (current.checksState === "passing")
       // Checks rerun through pending, so compare with what the line last said.
       facts.push({
         aspect: "checks",
         state: "passing",
-        text: "The pull request's checks are passing again.",
+        text: `${checks} are passing again.`,
         after: "failing",
       });
   }
   return facts;
 }
 
-export interface Repository {
+interface Repository {
   readonly host: string;
   readonly repository: string;
 }
+type PullRequestId = Repository & { readonly number: number };
 
-export const repositoryKey = ({ host, repository }: Repository) =>
-  `${host}/${repository}`.toLowerCase();
+const repositoryKey = ({ host, repository }: Repository) => `${host}/${repository}`.toLowerCase();
 
-export const pullRequestKey = (link: Repository & { readonly number: number }) =>
-  `${repositoryKey(link)}#${link.number}`;
+export const pullRequestKey = (link: PullRequestId) => `${repositoryKey(link)}#${link.number}`;
 
-export const threadPullRequestKey = (
-  threadId: string,
-  link: Repository & { readonly number: number },
-) => `${threadId}\n${pullRequestKey(link)}`;
+export const threadPullRequestKey = (threadId: string, link: PullRequestId) =>
+  `${threadId}\n${pullRequestKey(link)}`;
 
-export const pullRequestFactPrefix = (projectId: string, statusId: string) =>
+const pullRequestFactPrefix = (projectId: string, statusId: string) =>
   `${FACT_PREFIX}pr:${projectId}:${statusId}:`;
+
+/** A pull request as an agent's link or the host itself described it. */
+export interface SeenPullRequest extends PullRequestId {
+  readonly snapshot: (PullRequestState & Pick<ThreadPullRequestSnapshot, "syncedAt">) | null;
+}
 
 const aspectPrefix = (
   projectId: string,
   statusId: string,
-  link: ThreadPullRequestLink,
+  link: PullRequestId,
   aspect: PullRequestAspect,
 ) => `${pullRequestFactPrefix(projectId, statusId)}${pullRequestKey(link)}:${aspect}:`;
 
+/** Checks that flip all day say so once an hour. A refused fact also waits this long. */
+const REPEAT_MS = 60 * 60_000;
+
+/** Range reads on the receipts primary key. `~` sorts after every character used here. */
+const lastReceipts = (sql: SqlClient.SqlClient, prefix: string, accepted: boolean, limit = 1) =>
+  sql<{ id: string; at: string; status: string }>`
+    SELECT command_id AS id, accepted_at AS at, status FROM orchestration_command_receipts
+    WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"}
+      ${accepted ? sql`AND status='accepted'` : sql``}
+    ORDER BY command_id DESC LIMIT ${limit}`.pipe(
+    Effect.map((rows) =>
+      rows.map((row) => {
+        const [count, state] = row.id.slice(prefix.length).split(":");
+        return { count: Number(count), state: state!, at: Date.parse(row.at), status: row.status };
+      }),
+    ),
+  );
+
 /**
- * The command that records `fact`, or null when the line already says it. The
- * ID counts the states recorded so far, so a restart, a repeated event or a
- * second agent on the same pull request finds the earlier one and stops.
+ * The command that records `fact`, when to try again, or null when the line
+ * needs nothing. The ID counts the attempts so far, so a restart, a repeated
+ * event or a second agent on the same pull request finds the earlier one.
  */
 export const pullRequestFactCommand = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   projectId: string,
   statusId: string,
-  link: ThreadPullRequestLink,
+  link: PullRequestId,
   fact: PullRequestFact,
+  at: string,
 ) {
   const prefix = aspectPrefix(projectId, statusId, link, fact.aspect);
-  const [last] = yield* lastCommand(sql, prefix);
-  const recorded = last?.id.slice(prefix.length).split(":");
-  if (recorded?.[1] === fact.state) return null;
-  if (fact.after !== undefined && recorded?.[1] !== fact.after) return null;
-  const count = recorded ? Number(recorded[0]) + 1 : 1;
-  return `${prefix}${String(count).padStart(6, "0")}:${fact.state}`;
+  const now = Date.parse(at);
+  const said = yield* lastReceipts(sql, prefix, true, 2);
+  const [stage] =
+    fact.aspect === "stage"
+      ? said
+      : yield* lastReceipts(sql, aspectPrefix(projectId, statusId, link, "stage"), true);
+  // A merge is final.
+  if (stage?.state === "merged") return null;
+  if (said[0]?.state === fact.state) return null;
+  if (fact.after !== undefined && said[0]?.state !== fact.after) return null;
+  if (fact.state === "failing") {
+    const failed = said.find((earlier) => earlier.state === "failing");
+    if (failed && now < failed.at + REPEAT_MS) return { againAt: failed.at + REPEAT_MS };
+  }
+  const [last] = yield* lastReceipts(sql, prefix, false);
+  if (last && last.status !== "accepted" && last.state === fact.state && now < last.at + REPEAT_MS)
+    return null;
+  const count = String((last?.count ?? 0) + 1).padStart(6, "0");
+  return { commandId: `${prefix}${count}:${fact.state}` };
+});
+
+/** Whether a line has facts about a pull request other than this one. */
+export const hasOtherPullRequests = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  statusId: string,
+  link: PullRequestId,
+) {
+  const all = pullRequestFactPrefix(projectId, statusId);
+  const own = `${all}${pullRequestKey(link)}:`;
+  for (const [from, to] of [
+    [all, own],
+    [`${own}~`, `${all}~`],
+  ] as const) {
+    const rows = yield* sql`SELECT 1 FROM orchestration_command_receipts
+      WHERE command_id >= ${from} AND command_id < ${to} AND status='accepted' LIMIT 1`;
+    if (rows.length) return true;
+  }
+  return false;
 });
 
 /**
@@ -144,17 +206,16 @@ export const recordedPullRequest = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   projectId: string,
   statusId: string,
-  link: ThreadPullRequestLink,
+  link: SeenPullRequest,
 ) {
   if (!link.snapshot) return null;
   const said: Partial<Record<PullRequestAspect, string>> = {};
   let saidAt = Number.NEGATIVE_INFINITY;
   for (const aspect of ["stage", "review", "checks"] as const) {
-    const prefix = aspectPrefix(projectId, statusId, link, aspect);
-    const [last] = yield* lastCommand(sql, prefix);
+    const [last] = yield* lastReceipts(sql, aspectPrefix(projectId, statusId, link, aspect), true);
     if (!last) continue;
-    said[aspect] = last.id.slice(prefix.length).split(":")[1]!;
-    saidAt = Math.max(saidAt, Date.parse(last.at));
+    said[aspect] = last.state;
+    saidAt = Math.max(saidAt, last.at);
   }
   if (saidAt === Number.NEGATIVE_INFINITY) return null;
   // A merge is final, so it is true however old the read is.
@@ -167,13 +228,6 @@ export const recordedPullRequest = Effect.fnUntraced(function* (
     ...(checks === "failing" || checks === "passing" ? { checksState: checks } : {}),
   } satisfies PullRequestState;
 });
-
-/** Range reads on the receipts primary key. `~` sorts after every character used here. */
-const lastCommand = (sql: SqlClient.SqlClient, prefix: string) =>
-  sql<{ id: string; at: string }>`
-    SELECT command_id AS id, accepted_at AS at FROM orchestration_command_receipts
-    WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"}
-    ORDER BY command_id DESC LIMIT 1`;
 
 const BASELINE_PAGE = 1_000;
 

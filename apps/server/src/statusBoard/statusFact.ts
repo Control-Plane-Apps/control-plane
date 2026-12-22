@@ -18,19 +18,6 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
  */
 export const FACT_PREFIX = "status-model:fact:";
 
-/** The release comes before the line, so one range finds every line that saw it. */
-export const releaseFactPrefix = (projectId: string, version: string) =>
-  `${FACT_PREFIX}release:${projectId}:${version}:`;
-export const shippedFactPrefix = (projectId: string, version: string) =>
-  `${FACT_PREFIX}shipped:${projectId}:${version}:`;
-
-/** An accepted command under `prefix`. `~` sorts after every character used in these IDs. */
-export const acceptedUnder = (sql: SqlClient.SqlClient, prefix: string) =>
-  sql`SELECT 1 FROM orchestration_command_receipts
-    WHERE command_id >= ${prefix} AND command_id < ${prefix + "~"} AND status='accepted' LIMIT 1`.pipe(
-    Effect.map((rows) => rows.length > 0),
-  );
-
 export const recordFact = (
   engine: Pick<OrchestrationEngineShape, "dispatch">,
   sql: SqlClient.SqlClient,

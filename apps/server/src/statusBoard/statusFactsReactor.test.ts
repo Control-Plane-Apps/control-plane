@@ -22,6 +22,7 @@ import {
   type StatusProgressSink,
 } from "./linkedProgress.ts";
 import {
+  hasOtherPullRequests,
   pullRequestBaselinePage,
   pullRequestFactCommand,
   readPullRequestBaseline,
@@ -32,14 +33,14 @@ import {
   OWNER,
   PROJECT,
   T0,
-  expectFast,
+  expectIndexed,
   fillDatabase,
   history,
   id,
   link,
   linkLocally,
-  queryPlan,
   routed,
+  setLine,
   shipLine,
   snapshot,
   test,
@@ -86,7 +87,7 @@ test(
     yield* first.change(passing, failing, { threadId: "other-agent" });
     yield* first.change(failing, pending);
     yield* first.change(pending, passing);
-    yield* first.change(passing, failing);
+    yield* first.change(passing, failing, { at: "1970-01-01T02:00:00.000Z" });
     const said = [
       "A pull request is open.",
       "The pull request's checks are failing.",
@@ -140,7 +141,7 @@ test(
     const later = "2026-12-23T00:00:00.000Z";
     const run = yield* server();
     // Never mentioned on this line, so nothing says it is news.
-    yield* run.change(null, synced(later, { state: "merged" }), linked);
+    yield* run.change(null, link({ state: "merged" }, "acme/other"), linked);
     expect(yield* history).toEqual([]);
     yield* run.change(null, link(), { machineId: "desk" });
     yield* run.change(link(), link({ checksState: "failing" }), { machineId: "desk" });
@@ -190,6 +191,115 @@ test(
     yield* next.change(null, link({ state: "merged" }, "acme/other", old), { baseline: true, at });
     // History only reaches back a few days, so the opening is no longer in it.
     expect(yield* history).toEqual(["The pull request is merged."]);
+  }),
+);
+
+test(
+  "keeps a merge final and ignores an agent that is behind",
+  Effect.gen(function* () {
+    yield* shipLine();
+    const run = yield* server();
+    const read = (minute: number, fields: Partial<ThreadPullRequestSnapshot> = {}) =>
+      link({ syncedAt: `2026-12-22T00:${String(minute).padStart(2, "0")}:00.000Z`, ...fields });
+    const behind = { threadId: "behind" };
+    yield* run.change(null, read(10));
+    yield* run.change(read(1), read(5, { checksState: "failing" }), behind);
+    yield* run.change(null, read(6, { state: "closed" }), behind);
+    expect(yield* history).toEqual(["A pull request is open."]);
+    yield* run.change(read(6), read(7, { state: "merged" }), behind);
+    const said = ["The pull request is merged.", "A pull request is open."];
+    expect(yield* history).toEqual(said);
+    yield* run.change(read(10), read(20, { checksState: "failing", reviewDecision: "approved" }));
+    yield* run.change(read(20, { state: "merged" }), read(21));
+    expect(yield* history).toEqual(said);
+  }),
+);
+
+test(
+  "leaves a stack's other pull requests to their own agents, and says when there are several",
+  Effect.gen(function* () {
+    yield* shipLine();
+    const run = yield* server();
+    yield* run.change(null, link());
+    yield* run.change(null, { ...link({ state: "merged" }), number: 8, source: "stack" });
+    expect(yield* history).toEqual(["A pull request is open."]);
+    yield* run.change(null, { ...link(), number: 70 });
+    yield* run.change(link(), link({ state: "merged" }));
+    expect((yield* history)[0]).toBe("One of the pull requests is merged.");
+  }),
+);
+
+test(
+  "says flapping checks once an hour, and ends on the true state",
+  Effect.gen(function* () {
+    yield* shipLine();
+    const run = yield* server();
+    const failing = link({ checksState: "failing" });
+    const passing = link({ checksState: "passing" });
+    yield* run.change(null, link());
+    yield* run.change(link(), failing);
+    yield* run.change(failing, passing);
+    const said = [
+      "The pull request's checks are passing again.",
+      "The pull request's checks are failing.",
+      "A pull request is open.",
+    ];
+    for (let flip = 0; flip < 3; flip++) {
+      yield* run.change(passing, failing);
+      yield* run.change(failing, passing);
+    }
+    yield* TestClock.adjust("61 minutes");
+    yield* run.drain;
+    // It ended on passing, which the line already says.
+    expect(yield* history).toEqual(said);
+
+    const at = "1970-01-01T01:01:00.000Z";
+    yield* run.change(passing, failing, { at });
+    yield* run.change(failing, passing, { at });
+    yield* run.change(passing, failing, { at });
+    expect((yield* history)[0]).toBe(said[0]);
+    yield* TestClock.adjust("61 minutes");
+    yield* run.drain;
+    expect(yield* history).toEqual([said[1], said[0], said[1], ...said]);
+  }),
+);
+
+test(
+  "does not count a refused fact as said, and does not keep trying a closed line",
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* shipLine();
+    const run = yield* server();
+    yield* run.change(null, link());
+    yield* shipLine({ statusKind: "done" });
+    yield* setLine({ id: "ship", close: "closed" });
+    const merged = link({ state: "merged" });
+    for (let again = 0; again < 3; again++) yield* run.change(link(), merged);
+    const refused = sql<{ id: string }>`SELECT command_id AS id FROM orchestration_command_receipts
+      WHERE command_id GLOB 'status-model:fact:*' AND status='rejected'`;
+    expect(yield* refused).toHaveLength(1);
+    yield* setLine({ id: "ship", close: "reopen" });
+    yield* run.change(link(), merged, { at: "1970-01-01T02:00:00.000Z" });
+    expect(yield* history).toEqual(["The pull request is merged.", "A pull request is open."]);
+    expect(yield* refused).toHaveLength(1);
+  }),
+);
+
+test(
+  "asks for review again when an approval is dismissed",
+  Effect.gen(function* () {
+    yield* shipLine();
+    const run = yield* server();
+    const approved = link({ reviewDecision: "approved" });
+    const waiting = link({ reviewDecision: "review-required" });
+    yield* run.change(null, waiting);
+    expect(yield* history).toEqual(["A pull request is open."]);
+    yield* run.change(waiting, approved);
+    yield* run.change(approved, waiting);
+    expect((yield* history).slice(0, 2)).toEqual([
+      "The pull request needs review again.",
+      "The pull request is approved.",
+    ]);
   }),
 );
 
@@ -294,36 +404,18 @@ test(
 );
 
 test(
-  "keeps every read on a large database short and on an index",
+  "finds everything it reads on a large database through an index",
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* shipLine();
     yield* fillDatabase;
-    yield* expectFast(50, pullRequestBaselinePage(sql, 0));
+    yield* expectIndexed(pullRequestBaselinePage(sql, 0));
     expect((yield* readPullRequestBaseline(sql)).size).toBe(8000);
-    yield* expectFast(
-      5,
-      pullRequestFactCommand(sql, PROJECT, "ship", link(), {
-        aspect: "stage",
-        state: "merged",
-        text: "",
-      }),
-    );
-    yield* expectFast(
-      5,
+    const merged = { aspect: "stage", state: "merged", text: "" } as const;
+    yield* expectIndexed(pullRequestFactCommand(sql, PROJECT, "ship", link(), merged, T0));
+    yield* expectIndexed(hasOtherPullRequests(sql, PROJECT, "ship", link()));
+    yield* expectIndexed(
       recordedPullRequest(sql, PROJECT, "ship", link({ syncedAt: "2026-12-23T00:00:00.000Z" })),
     );
-    const run = yield* server();
-    let number = 100_000;
-    yield* expectFast(
-      250,
-      Effect.suspend(() => run.change(null, { ...link(), number: ++number })),
-    );
-
-    const receipts = yield* queryPlan(
-      `SELECT command_id FROM orchestration_command_receipts WHERE command_id>='a' AND command_id<'b' ORDER BY command_id DESC LIMIT 1`,
-    );
-    expect(receipts).toContain("SEARCH");
-    expect(receipts).not.toContain("TEMP B-TREE");
   }),
 );

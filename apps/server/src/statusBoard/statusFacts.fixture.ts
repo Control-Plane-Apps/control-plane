@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Statement from "effect/unstable/sql/Statement";
 
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
@@ -204,20 +205,27 @@ export const fillDatabase = Effect.gen(function* () {
       '{"state":"open","isDraft":false,"checksState":"passing","title":"' || hex(randomblob(200)) || '"}' FROM n`;
 });
 
-export const expectFast = <A, E, R>(limitMs: number, effect: Effect.Effect<A, E, R>) =>
-  Effect.gen(function* () {
-    const runs: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const from = performance.now();
-      yield* effect;
-      runs.push(performance.now() - from);
-    }
-    expect(runs.toSorted((a, b) => a - b)[2]!).toBeLessThan(limitMs);
-  });
-
-export const queryPlan = (query: string) =>
+/**
+ * Every read `effect` makes finds its rows through an index, so its time does
+ * not grow with the database. Holds on any machine, unlike a time limit.
+ */
+export const expectIndexed = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const rows = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
-    return rows.map((row) => row.detail).join("\n");
+    const reads: (readonly [string, readonly unknown[]])[] = [];
+    yield* effect.pipe(
+      Effect.provideService(Statement.CurrentTransformer, (statement) =>
+        Effect.sync(() => {
+          reads.push(statement.compile());
+          return statement;
+        }),
+      ),
+    );
+    expect(reads.length).toBeGreaterThan(0);
+    for (const [text, params] of reads) {
+      const rows = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params);
+      const plan = rows.map((row) => row.detail).join("\n");
+      expect(plan).toContain("SEARCH");
+      expect(plan).not.toMatch(/SCAN (orchestration_|projection_)|TEMP B-TREE/);
+    }
   });
