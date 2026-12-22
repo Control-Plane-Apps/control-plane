@@ -492,6 +492,7 @@ export function useStatusCard(
   const next = line ? !!line.row.nextDeploy : !!page?.next;
   const hide = () => setPage(undefined);
   const available = !!lines.length;
+  const defaultNext = lines.some((l) => l.row.nextDeploy);
 
   const pending = lines.some((l) => l.questions.length);
   if (page && page.scope !== scope) setPage(undefined);
@@ -500,12 +501,13 @@ export function useStatusCard(
     const key = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "g") {
         e.preventDefault();
-        if (!e.repeat) setPage((old) => (old?.scope === scope ? undefined : { scope, next: true }));
+        if (!e.repeat)
+          setPage((old) => (old?.scope === scope ? undefined : { scope, next: defaultNext }));
       }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [scope, available]);
+  }, [scope, available, defaultNext]);
   const request = useCardRequest((state) => (state?.threadKey === threadKey ? state : null));
   const [handled, setHandled] = useState<typeof request>(null);
   if (request && request !== handled) {
@@ -527,7 +529,7 @@ export function useStatusCard(
       className="sc-toggle"
       aria-label="Status"
       aria-expanded={visible}
-      onClick={() => (visible ? hide() : setPage({ scope, next: true }))}
+      onClick={() => (visible ? hide() : setPage({ scope, next: defaultNext }))}
     >
       <svg
         width="18"

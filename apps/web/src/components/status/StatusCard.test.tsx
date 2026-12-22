@@ -515,40 +515,43 @@ it("waits for the targeted coordinator, opens once and falls back to the list fo
   }
 });
 
-it("opens Next deploy and sends a separate reply on a completed line without leaving it", async () => {
-  vi.stubGlobal("window", new EventTarget());
-  const reply = vi.fn(async () => ({ queued: false }));
-  const done: ProjectStatus = { ...row, kind: "done", state: "done", questions: [] };
-  function Card() {
-    const { button, card } = useStatusCard(
-      [{ ...done, id: "other", nextDeploy: false }, done],
-      { updating: [], reply },
-      "free-reply",
-    );
-    return (
-      <>
-        {button}
-        {card}
-      </>
-    );
-  }
-  let view!: ReactTestRenderer;
-  try {
-    await act(async () => {
-      view = create(<Card />);
-    });
-    await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
-    await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
-    const input = () => view.root.findByType("textarea");
-    await act(async () => input().props.onChange({ target: { value: "What changed?" } }));
-    await act(async () =>
-      view.root.findByProps({ className: "sc-reply" }).findByType("button").props.onClick(),
-    );
-    expect(reply).toHaveBeenCalledWith(done, "What changed?", expect.any(String));
-    expect(input().props.value).toBe("");
-    expect(view.root.findByProps({ role: "status" }).children).toEqual(["Sent"]);
-  } finally {
-    await act(async () => view?.unmount());
-    vi.unstubAllGlobals();
-  }
-});
+it.each([true, false])(
+  "opens the populated tab and replies without leaving a completed line, nextDeploy %s",
+  async (nextDeploy) => {
+    vi.stubGlobal("window", new EventTarget());
+    const reply = vi.fn(async () => ({ queued: false }));
+    const done: ProjectStatus = { ...row, nextDeploy, kind: "done", state: "done", questions: [] };
+    function Card() {
+      const { button, card } = useStatusCard(
+        nextDeploy ? [{ ...done, id: "other", nextDeploy: false }, done] : [done],
+        { updating: [], reply },
+        "free-reply-" + nextDeploy,
+      );
+      return (
+        <>
+          {button}
+          {card}
+        </>
+      );
+    }
+    let view!: ReactTestRenderer;
+    try {
+      await act(async () => {
+        view = create(<Card />);
+      });
+      await act(async () => view.root.findByProps({ "aria-label": "Status" }).props.onClick());
+      await act(async () => view.root.findByType("ul").findByType("button").props.onClick());
+      const input = () => view.root.findByType("textarea");
+      await act(async () => input().props.onChange({ target: { value: "What changed?" } }));
+      await act(async () =>
+        view.root.findByProps({ className: "sc-reply" }).findByType("button").props.onClick(),
+      );
+      expect(reply).toHaveBeenCalledWith(done, "What changed?", expect.any(String));
+      expect(input().props.value).toBe("");
+      expect(view.root.findByProps({ role: "status" }).children).toEqual(["Sent"]);
+    } finally {
+      await act(async () => view?.unmount());
+      vi.unstubAllGlobals();
+    }
+  },
+);

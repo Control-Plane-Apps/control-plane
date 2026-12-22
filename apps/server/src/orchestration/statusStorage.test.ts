@@ -388,6 +388,12 @@ it("uses a planned release only on entry, retains its target and never binds leg
   };
   const planned = write([], { ...row, statusKind: "in-progress", outcomes });
   expect(planned.nextDeploy).toBe(true);
+  const research = ["Interviewed users", "Reviewed findings", "Shared recommendations"].map(
+    (label, i) => ({ label, complete: i < 2 }),
+  );
+  expect(
+    write([], { ...row, statusKind: "in-progress", nextDeploy: false, outcomes: research }),
+  ).toMatchObject({ nextDeploy: false, outcomes: research });
   expect(planned.deployVersion).toMatch(/^\d+\.\d+\.\d+$/);
   expect(plannedRelease("2.3.9")).toBe("2.3.10");
   expect(plannedRelease("unknown")).toBeUndefined();

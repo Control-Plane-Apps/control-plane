@@ -490,7 +490,7 @@ export function statusCardDestination(rows: readonly ProjectStatus[], target: St
       ))
   )
     return { id: row.id, next: !!row.nextDeploy };
-  return { next: true };
+  return { next: rows.some((row) => row.nextDeploy && !row.dismissedAt && !row.scheduleId) };
 }
 
 // The line page can unmount while its message is in flight. Keep the retry ID

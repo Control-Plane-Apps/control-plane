@@ -253,3 +253,18 @@ it("changes the same sign-in line from question to user action to progress on ei
     ]);
   }
 });
+
+it("shows the same outcome progress for release and unslated work", () => {
+  for (const nextDeploy of [true, false]) {
+    const labels = nextDeploy
+      ? ["Ready", "Tested", "In the build"]
+      : ["Planned", "Reviewed", "Shared"];
+    const item = row("guide", {
+      nextDeploy,
+      kind: "in-progress",
+      state: "working",
+      outcomes: labels.map((label, i) => ({ label, complete: i < 2 })),
+    });
+    expect(cardLines([item])[0]?.progress).toBeCloseTo(2 / 3);
+  }
+});

@@ -172,7 +172,9 @@ it("opens exact 139 and batch versions but falls back to the list for missing, h
       statusId: "one",
       openedAt: first.openedAt,
     }),
-  ).toEqual({ next: true });
+  ).toEqual({ next: false });
+  expect(statusCardDestination([legacy], {})).toEqual({ next: false });
+  expect(statusCardDestination(rows, {})).toEqual({ next: true });
 });
 
 it("keeps independent drafts and reuses only the unchanged retry id", async () => {
@@ -210,5 +212,20 @@ it("changes the same sign-in line from question to user action to progress on ei
       status("signin", { nextDeploy, kind: "in-progress", state: "working" }),
     ];
     expect(steps.map((item) => phoneLine(item).stage)).toEqual(["question", "stuck", "working"]);
+  }
+});
+
+it("shows the same outcome progress for release and unslated work", () => {
+  for (const nextDeploy of [true, false]) {
+    const labels = nextDeploy
+      ? ["Ready", "Tested", "In the build"]
+      : ["Planned", "Reviewed", "Shared"];
+    const item = status("guide", {
+      nextDeploy,
+      kind: "in-progress",
+      state: "working",
+      outcomes: labels.map((label, i) => ({ label, complete: i < 2 })),
+    });
+    expect(phoneLine(item).progress).toBeCloseTo(2 / 3);
   }
 });

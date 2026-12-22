@@ -71,7 +71,7 @@ export function usePhoneStatus(
           if (open) hide();
           else {
             Keyboard.dismiss();
-            setSelected({ key, next: true });
+            setSelected({ key, next: lines.some((l) => l.next) });
           }
         }}
       />
