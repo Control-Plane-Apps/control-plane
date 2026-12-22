@@ -44,6 +44,17 @@ function startsQuoteLine(bytes: Uint8Array, offset: number): boolean {
   return bytes[cursor] === 62;
 }
 
+/** Whether the line at `offset` holds text that `next`, the following block, does not start with. */
+function leavesTextUnparsed(
+  bytes: Uint8Array,
+  offset: number,
+  next: MarkdownNode | undefined,
+): boolean {
+  const line = new TextDecoder().decode(bytes.subarray(offset, nextLine(bytes, offset)));
+  if (line.trim().length === 0) return false;
+  return next?.beg === undefined || lineStart(bytes, next.beg) !== offset;
+}
+
 function endsInCode(node: MarkdownNode): boolean {
   const last = node.children?.at(-1);
   return node.type === "code_block" || (last !== undefined && endsInCode(last));
@@ -79,7 +90,7 @@ export function splitMarkdownQuotes(
     pending = [];
   };
 
-  for (const node of blocks) {
+  for (const [index, node] of blocks.entries()) {
     if (node.type !== "blockquote") {
       pending.push(node);
       continue;
@@ -98,6 +109,9 @@ export function splitMarkdownQuotes(
     if (endsInCode(node) && BARE_FENCE.test(decoder.decode(bytes.subarray(end, end + 8)))) {
       return null;
     }
+    // Syntax with no text of its own, such as a link's closing part, can sit alone on an
+    // unmarked line. Cutting there would break it.
+    if (leavesTextUnparsed(bytes, end, blocks[index + 1])) return null;
     parts.push({
       start,
       markdown: decoder.decode(bytes.subarray(start, end)),

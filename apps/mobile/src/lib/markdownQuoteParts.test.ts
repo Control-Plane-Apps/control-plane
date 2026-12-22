@@ -82,6 +82,21 @@ describe("splitMarkdownQuotes", () => {
     ).toBeUndefined();
   });
 
+  it("leaves the message whole when a quoted link closes on an unmarked line", () => {
+    const link = (markdown: string) =>
+      quote(markdown, "> [a", [
+        {
+          type: "paragraph",
+          children: [{ type: "link", children: [leaf(markdown, "a"), leaf(markdown, "b")] }],
+        },
+      ]);
+    const alone = "> [a\nb](http://x.com\n)";
+    expect(split(alone, link(alone))).toBeUndefined();
+    const followed = "> [a\nb](http://x.com\n)\n# After";
+    const heading = leaf(followed, "After", "heading");
+    expect(split(followed, link(followed), heading)).toBeUndefined();
+  });
+
   it("has nothing to split without a top-level quote", () => {
     const markdown = "- item\n  > inside";
     expect(split(markdown, { type: "list", children: [] })).toBeUndefined();

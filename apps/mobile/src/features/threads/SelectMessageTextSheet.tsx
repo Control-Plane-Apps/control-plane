@@ -1,50 +1,30 @@
 import { useMemo } from "react";
-import { Modal, Platform, Pressable, ScrollView, View } from "react-native";
+import {
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  Text as NativeText,
+  TextInput,
+  View,
+} from "react-native";
 import { parseMarkdownWithOptions } from "react-native-nitro-markdown/headless";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { renderCodexDirectivesForCopy } from "@cp/client-runtime/codex-markdown-directives";
 import { MarkdownTextPrimitive } from "@cp/mobile-markdown-text/primitive";
 import type { NativeMarkdownTextStyle } from "@cp/mobile-markdown-text/types";
 
 import { AppText as Text } from "../../components/AppText";
 import { FoundationSheetSurface } from "../../components/FoundationSurfaces";
-import { markdownPlainTextRuns, type PlainTextRun } from "../../lib/markdownPlainText";
-import { parseReviewCommentMessageSegments } from "../review/reviewCommentSelection";
+import type { PlainTextRun } from "../../lib/markdownPlainText";
 import { REVIEW_MONO_FONT_FAMILY } from "../review/reviewDiffRendering";
+import { selectableMessageRuns, type SelectableMessage } from "./selectableMessage";
 
 // Fork-owned. "Select text" from a message's long-press menu. The feed draws a message as
 // many text views, and a selection can't cross from one to the next. Here the whole message
 // is one text view, so any stretch of it can be selected and copied.
 
-/** The message as it read when the sheet opened; a reply still streaming does not move it. */
-export interface SelectableMessage {
-  readonly role: "user" | "assistant";
-  readonly text: string;
-}
-
-function selectableMessageRuns(message: SelectableMessage): ReadonlyArray<PlainTextRun> {
-  const markdownRuns = (markdown: string) =>
-    markdownPlainTextRuns(
-      parseMarkdownWithOptions(markdown, { gfm: true, html: true, math: false }),
-      { preserveSoftBreaks: message.role === "user" },
-    );
-  if (message.role === "assistant") {
-    return markdownRuns(renderCodexDirectivesForCopy(message.text));
-  }
-  // A review comment travels as markup; show what its card shows.
-  return parseReviewCommentMessageSegments(message.text)
-    .map((segment): ReadonlyArray<PlainTextRun> => {
-      if (segment.kind === "text") return markdownRuns(segment.text);
-      const { comment } = segment;
-      return [
-        { text: `${comment.filePath} (${comment.rangeLabel})`, bold: true },
-        ...(comment.text ? [{ text: `\n${comment.text}` }] : []),
-        ...(comment.diff.trim() ? [{ text: `\n${comment.diff.trimEnd()}`, code: true }] : []),
-      ];
-    })
-    .filter((runs) => runs.length > 0)
-    .flatMap((runs, index) => (index === 0 ? runs : [{ text: "\n\n" }, ...runs]));
-}
+const parseMessage = (markdown: string) =>
+  parseMarkdownWithOptions(markdown, { gfm: true, html: true, math: false });
 
 function runStyle(run: PlainTextRun, style: NativeMarkdownTextStyle) {
   const strong = run.heading || run.bold;
@@ -72,6 +52,64 @@ function runStyle(run: PlainTextRun, style: NativeMarkdownTextStyle) {
   };
 }
 
+/**
+ * The whole message as one selectable text. iOS uses a read-only multiline input because it is
+ * a UITextView that scrolls itself and draws only what is on screen. The feed's text view is as
+ * tall as its text and backs all of it with one bitmap, which a very long message can exhaust.
+ */
+function SelectableText(props: {
+  readonly runs: ReadonlyArray<PlainTextRun>;
+  readonly textStyle: NativeMarkdownTextStyle;
+  readonly bottomInset: number;
+}) {
+  const { runs, textStyle } = props;
+  const baseStyle = {
+    color: textStyle.color,
+    fontFamily: textStyle.fontFamily,
+    fontSize: textStyle.fontSize,
+    lineHeight: textStyle.lineHeight,
+  };
+  if (Platform.OS === "ios") {
+    return (
+      <TextInput
+        // A text input can keep old attributes when only a color or size changes.
+        key={`${textStyle.color}:${textStyle.fontSize}`}
+        multiline
+        readOnly
+        scrollEnabled
+        accessibilityLabel="Message text"
+        // UIKit adds the bottom safe area to the scroll range itself.
+        style={[baseStyle, { flex: 1, padding: 20 }]}
+      >
+        {runs.map((run, index) => (
+          // The runs are fixed for as long as the sheet is open.
+          <NativeText key={index} style={runStyle(run, textStyle)}>
+            {run.text}
+          </NativeText>
+        ))}
+      </TextInput>
+    );
+  }
+  return (
+    <ScrollView
+      className="flex-1"
+      contentContainerStyle={{ padding: 20, paddingBottom: Math.max(20, props.bottomInset) }}
+    >
+      <MarkdownTextPrimitive
+        selectable
+        selectionColorClassName="accent-primary/32"
+        style={baseStyle}
+      >
+        {runs.map((run, index) => (
+          <MarkdownTextPrimitive key={index} style={runStyle(run, textStyle)}>
+            {run.text}
+          </MarkdownTextPrimitive>
+        ))}
+      </MarkdownTextPrimitive>
+    </ScrollView>
+  );
+}
+
 export function SelectMessageTextSheet(props: {
   readonly message: SelectableMessage;
   readonly textStyle: NativeMarkdownTextStyle;
@@ -79,7 +117,7 @@ export function SelectMessageTextSheet(props: {
 }) {
   const { message, textStyle } = props;
   const insets = useSafeAreaInsets();
-  const runs = useMemo(() => selectableMessageRuns(message), [message]);
+  const runs = useMemo(() => selectableMessageRuns(message, parseMessage), [message]);
   return (
     <Modal
       animationType="slide"
@@ -106,31 +144,7 @@ export function SelectMessageTextSheet(props: {
             <Text className="text-foreground">Done</Text>
           </Pressable>
         </View>
-        <ScrollView
-          className="flex-1"
-          contentContainerStyle={{ padding: 20, paddingBottom: Math.max(20, insets.bottom) }}
-        >
-          <MarkdownTextPrimitive
-            // The native text view keeps old colors when only a color changes.
-            key={`${textStyle.color}:${textStyle.fontSize}`}
-            uiTextView
-            selectable
-            selectionColorClassName={Platform.OS === "android" ? "accent-primary/32" : undefined}
-            style={{
-              color: textStyle.color,
-              fontFamily: textStyle.fontFamily,
-              fontSize: textStyle.fontSize,
-              lineHeight: textStyle.lineHeight,
-            }}
-          >
-            {runs.map((run, index) => (
-              // The runs are fixed for as long as the sheet is open.
-              <MarkdownTextPrimitive key={index} style={runStyle(run, textStyle)}>
-                {run.text}
-              </MarkdownTextPrimitive>
-            ))}
-          </MarkdownTextPrimitive>
-        </ScrollView>
+        <SelectableText runs={runs} textStyle={textStyle} bottomInset={insets.bottom} />
       </FoundationSheetSurface>
     </Modal>
   );

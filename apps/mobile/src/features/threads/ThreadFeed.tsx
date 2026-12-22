@@ -237,11 +237,13 @@ import {
   QuoteReplyFeedContext,
   QuoteReplyHighlightContext,
   QuoteReplySwipeRow,
+  messageAccessibilityActions,
   showMessageActions,
   type QuoteReplyFeedActions,
 } from "./QuoteReplyFeed";
 import { setQuoteReply } from "./replyContextStore";
-import { SelectMessageTextSheet, type SelectableMessage } from "./SelectMessageTextSheet";
+import { SelectMessageTextSheet } from "./SelectMessageTextSheet";
+import type { SelectableMessage } from "./selectableMessage";
 import { TaskAskChip } from "./TaskAskChip";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
@@ -1474,8 +1476,6 @@ function useMarkdownStyles(
   ]);
 }
 
-const SELECT_TEXT_ACCESSIBILITY_ACTION = { name: "select-text", label: "Select text" };
-
 function ThreadAgentMessageRow(props: {
   readonly label: string;
   readonly text: string;
@@ -1500,6 +1500,15 @@ function ThreadAgentMessageRow(props: {
     selectableText.trim().length > 0
       ? () => props.onSelectText({ role: "user", text: selectableText })
       : null;
+  const actions = {
+    onReply: props.onReply ?? null,
+    onCopy:
+      body.length > 0
+        ? () => copyTextWithHaptic(body, { target: "thread-message", feedback: "selection" })
+        : null,
+    onSelectText: selectText,
+  };
+  const accessibility = messageAccessibilityActions(actions);
   return (
     <View className="mb-1 px-1">
       <Pressable
@@ -1508,27 +1517,17 @@ function ThreadAgentMessageRow(props: {
         accessibilityState={{ expanded }}
         accessibilityActions={[
           ...(replied ? [{ name: "open", label: `Open ${replied.presentation.displayName}` }] : []),
-          ...(selectText ? [SELECT_TEXT_ACCESSIBILITY_ACTION] : []),
+          ...accessibility.accessibilityActions,
         ]}
         onAccessibilityAction={(event) => {
           if (event.nativeEvent.actionName === "open") openReplier?.();
-          if (event.nativeEvent.actionName === "select-text") selectText?.();
+          accessibility.onAccessibilityAction(event);
         }}
         onPress={() => {
           if (body.length > 0) setExpanded((value) => !value);
         }}
         delayLongPress={350}
-        onLongPress={() =>
-          showMessageActions({
-            onReply: props.onReply ?? null,
-            onCopy:
-              body.length > 0
-                ? () =>
-                    copyTextWithHaptic(body, { target: "thread-message", feedback: "selection" })
-                : null,
-            onSelectText: selectText,
-          })
-        }
+        onLongPress={() => showMessageActions(actions)}
         className="min-h-11 flex-row items-center gap-2"
       >
         <AppGlyph
@@ -1864,6 +1863,11 @@ function renderFeedEntry(
       const selectUserText = hasVisibleText
         ? () => props.onSelectMessageText({ role: "user", text: visibleText })
         : null;
+      const userActions = {
+        onReply: entry.pendingMessage && !entry.acknowledged ? null : replyToMessage,
+        onCopy: message.text.trim().length > 0 ? copyUserMessage : null,
+        onSelectText: selectUserText,
+      };
       return (
         <QuoteReplySwipeRow messageId={message.id} iconColor={iconSubtleColor}>
           <View className="mb-[18px] items-end">
@@ -1925,20 +1929,9 @@ function renderFeedEntry(
             {showBubble ? (
               <Pressable
                 accessibilityHint="Long press to reply, copy or select text"
-                accessibilityActions={
-                  selectUserText ? [SELECT_TEXT_ACCESSIBILITY_ACTION] : undefined
-                }
-                onAccessibilityAction={(event) => {
-                  if (event.nativeEvent.actionName === "select-text") selectUserText?.();
-                }}
+                {...messageAccessibilityActions(userActions)}
                 delayLongPress={350}
-                onLongPress={() =>
-                  showMessageActions({
-                    onReply: entry.pendingMessage && !entry.acknowledged ? null : replyToMessage,
-                    onCopy: message.text.trim().length > 0 ? copyUserMessage : null,
-                    onSelectText: selectUserText,
-                  })
-                }
+                onLongPress={() => showMessageActions(userActions)}
                 className="min-w-0 gap-2 rounded-[22px] py-[10px]"
                 style={{
                   backgroundColor: userBubbleColor,
@@ -2039,6 +2032,11 @@ function renderFeedEntry(
     };
     const selectAssistantText = () =>
       props.onSelectMessageText({ role: "assistant", text: renderedText });
+    const assistantActions = {
+      onReply: message.streaming ? null : replyToMessage,
+      onCopy: copyAssistantMessage,
+      onSelectText: selectAssistantText,
+    };
     const markdownBody = (
       <MarkdownImageAvailableWidthContext value={props.markdownContentWidth}>
         <AssistantMarkdownContent
@@ -2060,18 +2058,9 @@ function renderFeedEntry(
           {renderedText.trim().length > 0 ? (
             <Pressable
               accessibilityHint="Long press to reply, copy or select text"
-              accessibilityActions={[SELECT_TEXT_ACCESSIBILITY_ACTION]}
-              onAccessibilityAction={(event) => {
-                if (event.nativeEvent.actionName === "select-text") selectAssistantText();
-              }}
+              {...messageAccessibilityActions(assistantActions)}
               delayLongPress={350}
-              onLongPress={() =>
-                showMessageActions({
-                  onReply: message.streaming ? null : replyToMessage,
-                  onCopy: copyAssistantMessage,
-                  onSelectText: selectAssistantText,
-                })
-              }
+              onLongPress={() => showMessageActions(assistantActions)}
             >
               {assistantTimeline?.globalAssistant && renderedText.includes("/threads/") ? (
                 <AssistantLinkedBrief text={renderedText} timeline={assistantTimeline}>
