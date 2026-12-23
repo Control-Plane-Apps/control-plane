@@ -13,6 +13,7 @@ import { managerPhases } from "../managerPhases.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { reconcileProviderSessions } from "../../serverRuntimeStartup.ts";
 import { CLAUDE_CONVERSATION_MISSING_DETAIL } from "../../provider/claudeResume.ts";
+import { rotationSourcePayload } from "../sessionRotation.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -74,6 +75,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { deriveServerPaths, ServerConfig } from "../../config.ts";
 import { TextGenerationError } from "@cp/contracts";
 import {
+  ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderValidationError,
   ProviderWorkspaceMissingError,
@@ -5502,6 +5504,55 @@ describe("ProviderCommandReactor", () => {
         );
       },
     );
+
+    it("stops with one clear error when it cannot tell which session holds the turn", async () => {
+      let failing = true;
+      const t = await rotationHarness({
+        kind: "cursor",
+        duringStart: () =>
+          failing
+            ? Effect.fail(
+                new ProviderAdapterProcessError({
+                  provider: "cursor",
+                  threadId,
+                  detail: "session/load failed",
+                }),
+              )
+            : Effect.void,
+      });
+      // The server died after marking the turn sent, before the provider answered.
+      await t.harness.runEffect(
+        t.harness.sessionDirectory.upsert({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          providerInstanceId: ProviderInstanceId.make("cursor"),
+          resumeCursor: cursorFor("cursor", "replacement-0"),
+          runtimePayload: rotationSourcePayload({
+            cursor: cursorFor("cursor", "source"),
+            sent: true,
+          }),
+        }),
+      );
+      await t.harness.runEffect(t.sql`INSERT INTO provider_session_rotation
+        (thread_id,session_key,started_at,handoff,prepared_at)
+        VALUES (${threadId},'["cursor","cursor","source"]',${now},'brief',${now})`);
+      t.crash();
+      const before = await t.state();
+      await t.send("next");
+      const [failure, ...more] = await t.failed(1);
+      expect(more).toEqual([]);
+      expect(failure).toContain("session/load failed");
+      expect(failure).toContain("cannot tell whether your last message was delivered");
+      expect(t.harness.startSession).toHaveBeenCalledTimes(1);
+      expect(t.delivered).toEqual([]);
+      expect(await t.state()).toEqual(before);
+      // A passing failure recovers on the next message, on the same session.
+      failing = false;
+      t.disk.add("replacement-0");
+      await t.send("later");
+      await waitFor(() => t.delivered.length === 1);
+      expect(t.delivered[0]?.id).toBe("replacement-0");
+    });
 
     it.each([true, false])(
       "handles a thread already stranded by an older version (source saved=%s)",

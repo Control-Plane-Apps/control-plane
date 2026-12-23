@@ -1716,7 +1716,30 @@ const make = Effect.gen(function* () {
                 : Effect.fail(error),
             ),
           )
-        : yield* startProviderSession(undefined);
+        : yield* startProviderSession(undefined).pipe(
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                // Other providers have no signal that means "never saved", so a
+                // failed resume proves nothing. Keep both sessions on record.
+                if (
+                  !binding ||
+                  activeSession ||
+                  !sameInstance ||
+                  binding.provider === "claudeAgent" ||
+                  !readRotationSource(binding.runtimePayload)?.sent ||
+                  !(yield* rotation.hasHandoff(threadId)) ||
+                  !(isProviderAdapterProcessError(error) || isProviderAdapterRequestError(error))
+                )
+                  return yield* error;
+                return yield* new ProviderAdapterRequestError({
+                  provider: binding.provider,
+                  method: "thread.turn.start",
+                  detail: `This thread was moving to a new session when it was interrupted, and that session could not be reopened (${error.detail}). Control Plane cannot tell whether your last message was delivered, so it was not sent again. Send a message to retry, or start a new thread if this keeps happening.`,
+                  cause: error,
+                });
+              }),
+            ),
+          );
     yield* bindSessionToThread(startedSession);
     return { manager };
   });
