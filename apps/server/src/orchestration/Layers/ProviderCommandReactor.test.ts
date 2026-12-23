@@ -12,6 +12,7 @@ import { AgentAdmission } from "../../agentMachines/admission.ts";
 import { managerPhases } from "../managerPhases.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { reconcileProviderSessions } from "../../serverRuntimeStartup.ts";
+import { CLAUDE_CONVERSATION_MISSING_DETAIL } from "../../provider/claudeResume.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -4784,17 +4785,22 @@ describe("ProviderCommandReactor", () => {
   describe("unfinished session rotation", () => {
     const threadId = ThreadId.make("thread-1");
     const now = "2026-01-01T00:00:00.000Z";
-    const missing = "No conversation found with session ID";
-    type Kind = "claudeAgent" | "codex";
+    const missing = CLAUDE_CONVERSATION_MISSING_DETAIL;
+    type Kind = "claudeAgent" | "codex" | "cursor";
     const cursorFor = (kind: Kind, id: string) =>
       kind === "codex"
         ? { threadId: id }
-        : id === "source"
-          ? { threadId, resume: id, resumeSessionAt: "last-reply", turnCount: 7 }
-          : { threadId, resume: id, turnCount: 0 };
+        : kind === "cursor"
+          ? { sessionId: id }
+          : id === "source"
+            ? { threadId, resume: id, resumeSessionAt: "last-reply", turnCount: 7 }
+            : { threadId, resume: id, turnCount: 0 };
     const idOf = (cursor: unknown) => {
-      const value = cursor as { resume?: string; threadId?: string } | null | undefined;
-      return value?.resume ?? value?.threadId;
+      const value = cursor as
+        | { resume?: string; threadId?: string; sessionId?: string }
+        | null
+        | undefined;
+      return value?.resume ?? value?.sessionId ?? value?.threadId;
     };
 
     /**
@@ -4816,7 +4822,8 @@ describe("ProviderCommandReactor", () => {
       const disk = options.disk ?? new Set(["source"]);
       const unsaved = new Set<string>();
       const delivered: Array<{ id: string; input: string }> = [];
-      const model = kind === "codex" ? "gpt-5-codex" : "claude-sonnet";
+      const model =
+        kind === "codex" ? "gpt-5-codex" : kind === "cursor" ? "default" : "claude-sonnet";
       let spawned = 0;
       const harness: Awaited<ReturnType<typeof createHarness>> = await createHarness({
         admission: admittedStart,
@@ -5441,6 +5448,58 @@ describe("ProviderCommandReactor", () => {
         expect(texts(restarted)[0]).toContain("after restart");
         expect(texts(restarted)[0]).not.toContain("before restart");
         if (!saved) expect(await restarted.state()).toEqual(atSource(kind));
+      },
+    );
+
+    it.each([true, false])(
+      "says when a new session replaces a lost conversation (source saved=%s)",
+      async (sourceSaved) => {
+        const t = await rotationHarness({ disk: new Set(sourceSaved ? ["source"] : []) });
+        await t.harness.runEffect(
+          t.harness.sessionDirectory.upsert({
+            threadId,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            resumeCursor: cursorFor("claudeAgent", "replacement-0"),
+          }),
+        );
+        await t.harness.runEffect(t.sql`INSERT INTO provider_session_rotation
+          (thread_id,session_key,started_at,handoff,prepared_at)
+          VALUES (${threadId},'["claudeAgent","claudeAgent","source"]',${now},'brief',${now})`);
+        t.crash();
+        await t.send("first");
+        if (sourceSaved) await waitFor(() => t.delivered.length === 1);
+        else expect(await t.failed(1)).toEqual([missing]);
+        // A stopped thread is idle, so its overdue rotation may run again.
+        await t.harness.runEffect(
+          t.harness.engine.dispatch({
+            type: "thread.session.stop",
+            commandId: CommandId.make("stop-before-next"),
+            threadId,
+            createdAt: now,
+          }),
+        );
+        await t.harness.drain();
+        await t.send("next");
+        await waitFor(() => t.delivered.at(-1)?.input.includes("next") === true);
+        await waitFor(async () => (await t.activities("session-rotation.")).length === 2);
+        expect(t.delivered.at(-1)).toEqual({
+          id: "replacement-1",
+          input: expect.stringContaining("<work_snapshot>"),
+        });
+        await t.harness.drain();
+        const notices = await t.activities("provider.conversation.replaced");
+        // Coordinator threads hide routine rows, so this one has to be an error.
+        expect(notices.map((item) => [item.tone, item.summary])).toEqual(
+          sourceSaved
+            ? []
+            : [
+                [
+                  "error",
+                  "The old conversation could not be continued. A new session was started from the work brief.",
+                ],
+              ],
+        );
       },
     );
 

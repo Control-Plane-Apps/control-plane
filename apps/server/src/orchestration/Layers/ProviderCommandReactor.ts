@@ -114,7 +114,10 @@ import {
   ProviderSessionDirectory,
   type ProviderRuntimeBinding,
 } from "../../provider/Services/ProviderSessionDirectory.ts";
-import { CLAUDE_CONVERSATION_MISSING } from "../../provider/claudeResume.ts";
+import {
+  CLAUDE_CONVERSATION_MISSING,
+  CLAUDE_CONVERSATION_MISSING_DETAIL,
+} from "../../provider/claudeResume.ts";
 import {
   formatProviderHandoff,
   MIN_PROVIDER_HANDOFF_CHARS,
@@ -853,6 +856,7 @@ const make = Effect.gen(function* () {
     };
     let started = false;
     let bound = false;
+    let sourceLost = false;
     let outcome: "cancelled" | "failed" | undefined;
     const append = (state: keyof typeof labels) =>
       Effect.gen(function* () {
@@ -880,10 +884,38 @@ const make = Effect.gen(function* () {
         return append("started");
       }),
       /** This turn's rotation bound a replacement that has not taken the turn yet. */
-      bind: () => {
+      bind: (lost: boolean) => {
         bound = true;
+        sourceLost = lost;
       },
       isBound: () => bound,
+      /** Coordinator threads only show error rows, and this one must be seen. */
+      reportLostSource: Effect.suspend(() => {
+        if (!sourceLost) return Effect.void;
+        return Effect.gen(function* () {
+          const createdAt = DateTime.formatIso(yield* DateTime.now);
+          const id = rotationId + ":source-lost";
+          yield* orchestrationEngine.dispatch({
+            type: "thread.activity.append",
+            commandId: CommandId.make("server:" + id),
+            threadId,
+            createdAt,
+            activity: {
+              id: EventId.make(id),
+              kind: "provider.conversation.replaced",
+              tone: "error",
+              summary:
+                "The old conversation could not be continued. A new session was started from the work brief.",
+              payload: {
+                detail:
+                  "The provider no longer has the old conversation saved. The messages above are still here, but the agent only has the work brief.",
+              },
+              turnId: null,
+              createdAt,
+            },
+          });
+        }).pipe(Effect.ignoreCause({ log: true, message: "Failed to record a lost conversation" }));
+      }),
       cancel: () => {
         outcome = "cancelled";
       },
@@ -1530,7 +1562,9 @@ const make = Effect.gen(function* () {
             const fresh = yield* spawnProviderSession({ fresh: true });
             yield* verify(fresh, false);
             yield* bindSessionToThread(fresh);
-            options?.rotationActivity?.bind();
+            options?.rotationActivity?.bind(
+              !activeSession && thread.session?.lastError === CLAUDE_CONVERSATION_MISSING_DETAIL,
+            );
           }).pipe(
             Effect.catch(() =>
               Effect.gen(function* () {
@@ -2996,7 +3030,13 @@ const make = Effect.gen(function* () {
       ),
       "provider",
     ).pipe(
-      Effect.onExit((exit) => (activity.isBound() ? activity.finish(exit) : Effect.void)),
+      Effect.onExit((exit) => {
+        if (!activity.isBound()) return Effect.void;
+        const refused = Exit.isFailure(exit) && (!dispatched || refusedBeforeDispatch(exit.cause));
+        return (refused ? Effect.void : activity.reportLostSource).pipe(
+          Effect.andThen(activity.finish(exit)),
+        );
+      }),
       Effect.tap((accepted) => {
         // A same-turn steer leaves projection_turns.pending_message_id on
         // the original prompt. Record only an acknowledged user message.
