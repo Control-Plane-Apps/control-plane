@@ -5158,6 +5158,39 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
+    it("starts a message that arrives during a rollback only once the source is back", async () => {
+      const paused = Promise.withResolvers<boolean>();
+      const t: Fixture = await rotationHarness({
+        duringSend: (id) =>
+          id === "source"
+            ? Effect.void
+            : Effect.fail(
+                new ProviderValidationError({
+                  operation: "ProviderService.sendTurn",
+                  issue: "synthetic refusal",
+                }),
+              ),
+      });
+      const stop = t.harness.stopSession.getMockImplementation()!;
+      t.harness.stopSession.mockImplementation((input, reason) =>
+        Effect.gen(function* () {
+          yield* stop(input, reason);
+          if (t.harness.sendTurn.mock.calls.length !== 1) return;
+          // The replacement is gone and the source is not back yet.
+          const starts = t.harness.startSession.mock.calls.length;
+          yield* Effect.promise(() => dispatchUserTurn(t.harness, { id: "next", text: "next" }));
+          // Long enough for an unguarded start to begin. A guarded one cannot.
+          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)));
+          paused.resolve(t.harness.startSession.mock.calls.length !== starts);
+        }),
+      );
+      await t.send("refused");
+      expect(await paused.promise).toBe(false);
+      await waitFor(() => t.delivered.length === 1);
+      expect(t.delivered).toEqual([{ id: "source", input: "next" }]);
+      expect(await t.state()).toEqual(atSource());
+    });
+
     it.each([
       ["agent result", "finished turn", true],
       ["agent result", "no turn", false],

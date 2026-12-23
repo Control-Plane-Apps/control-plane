@@ -43,7 +43,7 @@ import { claudeAccountHistoryMode } from "../../provider/Drivers/ClaudeAccountHi
 import { resolveClaudeHomePath } from "../../provider/Drivers/ClaudeHome.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { withProjectWriter } from "../../reach/projectMoveFence.ts";
-import { withWorkspaceLease } from "../../workspace/workspaceLease.ts";
+import { makeKeyedLease, withWorkspaceLease } from "../../workspace/workspaceLease.ts";
 import {
   type ChatAttachment,
   CommandId,
@@ -378,6 +378,9 @@ const make = Effect.gen(function* () {
     }
   >();
   const stoppingThreadIds = new Set<ThreadId>();
+  // A rollback runs in a forked send, so the thread's next start or send can
+  // overlap it and resume the replacement it is discarding.
+  const withRotationLease = makeKeyedLease();
 
   const appendProviderFailureActivity = (input: {
     readonly threadId: ThreadId;
@@ -933,41 +936,48 @@ const make = Effect.gen(function* () {
    * saved source lets the next start finish the restore.
    */
   const abandonRotation = (threadId: ThreadId, refused = false) =>
-    Effect.gen(function* () {
-      const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
-      const saved = readRotationSource(binding?.runtimePayload);
-      const live = (yield* providerService.listSessions()).find((s) => s.threadId === threadId);
-      if (
-        !binding ||
-        live?.activeTurnId ||
-        live?.status === "running" ||
-        (binding.provider === "claudeAgent" && claudeReplySaved(live?.resumeCursor))
-      )
-        return;
-      const undo = refused && saved?.sent && !saved.shared ? { ...saved, sent: false } : undefined;
-      const source = yield* rotation.unfinished(
-        undo ? { ...binding, runtimePayload: rotationSourcePayload(undo) } : binding,
-      );
-      if (!source || source.sent) return;
-      // Nothing is written until the replacement is known to be unused.
-      if (undo) yield* saveRotationSource(binding, undo);
-      if (live) yield* providerService.stopSession({ threadId }, "rotation");
-      yield* restoreRotationSource(binding, source);
-    }).pipe(Effect.ignoreCause({ log: true, message: "Failed to restore the rotation source" }));
+    withRotationLease(
+      threadId,
+      Effect.gen(function* () {
+        const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+        const saved = readRotationSource(binding?.runtimePayload);
+        const live = (yield* providerService.listSessions()).find((s) => s.threadId === threadId);
+        if (
+          !binding ||
+          live?.activeTurnId ||
+          live?.status === "running" ||
+          (binding.provider === "claudeAgent" && claudeReplySaved(live?.resumeCursor))
+        )
+          return;
+        const undo =
+          refused && saved?.sent && !saved.shared ? { ...saved, sent: false } : undefined;
+        const source = yield* rotation.unfinished(
+          undo ? { ...binding, runtimePayload: rotationSourcePayload(undo) } : binding,
+        );
+        if (!source || source.sent) return;
+        // Nothing is written until the replacement is known to be unused.
+        if (undo) yield* saveRotationSource(binding, undo);
+        if (live) yield* providerService.stopSession({ threadId }, "rotation");
+        yield* restoreRotationSource(binding, source);
+      }),
+    ).pipe(Effect.ignoreCause({ log: true, message: "Failed to restore the rotation source" }));
 
   /** Records that the replacement may hold a turn. Returns whether this call recorded it. */
-  const markRotationSent = Effect.fnUntraced(function* (threadId: ThreadId) {
-    const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
-    const source = readRotationSource(binding?.runtimePayload);
-    if (!binding || !source || source.shared) return false;
-    yield* saveRotationSource(
-      binding,
-      source.sent ? { ...source, shared: true } : { ...source, sent: true },
-    );
-    return !source.sent;
-  });
+  const markRotationSent = Effect.fnUntraced(
+    function* (threadId: ThreadId) {
+      const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+      const source = readRotationSource(binding?.runtimePayload);
+      if (!binding || !source || source.shared) return false;
+      yield* saveRotationSource(
+        binding,
+        source.sent ? { ...source, shared: true } : { ...source, sent: true },
+      );
+      return !source.sent;
+    },
+    (effect, threadId) => withRotationLease(threadId, effect),
+  );
 
-  const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
+  const startSessionForThread = Effect.fn("ensureSessionForThread")(function* (
     threadId: ThreadId,
     createdAt: string,
     options?: {
@@ -1676,6 +1686,8 @@ const make = Effect.gen(function* () {
     yield* bindSessionToThread(startedSession);
     return { manager };
   });
+  const ensureSessionForThread = (...input: Parameters<typeof startSessionForThread>) =>
+    withRotationLease(input[0], startSessionForThread(...input));
 
   /**
    * Prefix the conversation so far when the thread's provider still owes it.
