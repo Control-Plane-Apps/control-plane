@@ -1,0 +1,377 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ThreadId,
+  TurnId,
+  type ProviderSession,
+} from "@cp/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+
+import { ServerConfig } from "../../config.ts";
+import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
+import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
+import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
+import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
+import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
+import { ProviderAdapterRequestError, type ProviderServiceError } from "../../provider/Errors.ts";
+import { ProviderSessionDirectoryLive } from "../../provider/Layers/ProviderSessionDirectory.ts";
+import { ProviderAuthService } from "../../provider/Services/ProviderAuthService.ts";
+import { ProviderService } from "../../provider/Services/ProviderService.ts";
+import { makeProviderRegistryLayer } from "../../provider/testUtils/providerRegistryMock.ts";
+import { ServerSettingsService } from "../../serverSettings.ts";
+import { TextGeneration } from "../../textGeneration/TextGeneration.ts";
+import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
+import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { ProviderCommandReactor } from "../Services/ProviderCommandReactor.ts";
+import * as ThreadBackgroundLiveness from "../ThreadBackgroundLiveness.ts";
+import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
+import { OrchestrationEngineLive } from "./OrchestrationEngine.ts";
+import { OrchestrationProjectionPipelineLive } from "./ProjectionPipeline.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
+import { ProviderCommandReactorLive } from "./ProviderCommandReactor.ts";
+
+const createdAt = "2026-01-01T00:00:00.000Z";
+const provider = ProviderDriverKind.make("codex");
+const providerInstanceId = ProviderInstanceId.make("codex");
+
+const engineLayer = OrchestrationEngineLive.pipe(
+  Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+  Layer.provideMerge(ThreadBackgroundLiveness.layer),
+  Layer.provide(ThreadPlanProgress.layer),
+  Layer.provideMerge(OrchestrationProjectionPipelineLive),
+  Layer.provide(OrchestrationEventStoreLive),
+  Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+  Layer.provide(RepositoryIdentityResolver.layer),
+);
+
+/** Records provider calls in order. `onStart` and `onStop` inject each thread's provider behavior. */
+const makeProvider = (
+  options: {
+    readonly onStart?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
+    readonly onStop?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
+  } = {},
+) => {
+  const calls: string[] = [];
+  const sessions = new Map<string, ProviderSession>();
+  const waiting = new Map<string, Deferred.Deferred<void>>();
+  const signal = (call: string) => {
+    const deferred = waiting.get(call) ?? Deferred.makeUnsafe<void>();
+    waiting.set(call, deferred);
+    return deferred;
+  };
+  const record = (call: string) =>
+    Effect.suspend(() => {
+      calls.push(call);
+      return Deferred.succeed(signal(call), undefined);
+    });
+  const layer = Layer.mock(ProviderService)({
+    getInstanceInfo: (instanceId) =>
+      Effect.succeed({
+        instanceId,
+        driverKind: provider,
+        enabled: true,
+        displayName: undefined,
+        continuationIdentity: { driverKind: provider, continuationKey: "codex:synthetic" },
+      }),
+    getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" as const }),
+    listSessions: () => Effect.sync(() => [...sessions.values()]),
+    startSession: (threadId, input) =>
+      Effect.gen(function* () {
+        yield* record(`start ${threadId}`);
+        yield* options.onStart?.(threadId) ?? Effect.void;
+        yield* record(`started ${threadId}`);
+        const session: ProviderSession = {
+          threadId,
+          provider,
+          providerInstanceId,
+          runtimeMode: input.runtimeMode,
+          status: "ready",
+          createdAt,
+          updatedAt: createdAt,
+          resumeCursor: { threadId },
+          ...(input.cwd ? { cwd: input.cwd } : {}),
+        };
+        sessions.set(threadId, session);
+        return session;
+      }),
+    sendTurn: ({ threadId }) =>
+      record(`send ${threadId}`).pipe(
+        Effect.as({ threadId, turnId: TurnId.make(`turn-${threadId}`) }),
+      ),
+    stopSession: ({ threadId }) =>
+      Effect.gen(function* () {
+        yield* record(`stop ${threadId}`);
+        yield* options.onStop?.(threadId) ?? Effect.void;
+        sessions.delete(threadId);
+      }),
+  });
+  return { calls, layer, called: (call: string) => Deferred.await(signal(call)) };
+};
+
+const runtime = (fake: ReturnType<typeof makeProvider>) =>
+  ProviderCommandReactorLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        fake.layer,
+        Layer.mock(ProviderAuthService, { tryHandlePromptCommand: () => Effect.succeed(false) }),
+        makeProviderRegistryLayer(),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+        Layer.mock(TextGeneration)({}),
+        Layer.mock(VcsStatusBroadcaster)({}),
+        ServerSettingsService.layerTest({}),
+      ),
+    ),
+    Layer.provideMerge(engineLayer),
+    Layer.provideMerge(
+      ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer)),
+    ),
+    Layer.provideMerge(SqlitePersistenceMemory),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reactor-isolation-" })),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+/** Creates one Project per thread, so nothing but the reactor is shared between threads. */
+const createThread = (id: string, worktreePath: string | null = null) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    const projectId = ProjectId.make(`project-${id}`);
+    yield* engine.dispatch({
+      type: "project.create",
+      commandId: CommandId.make(`create-project-${id}`),
+      projectId,
+      title: id,
+      workspaceRoot: `/synthetic/${id}`,
+      createdAt,
+    });
+    yield* engine.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create-${id}`),
+      threadId: ThreadId.make(id),
+      projectId,
+      title: id,
+      modelSelection: { instanceId: providerInstanceId, model: "gpt-5-codex" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath,
+      createdAt,
+    });
+  });
+
+const sendMessage = (threadId: string, n = 1) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* engine.dispatch({
+      type: "thread.turn.start",
+      commandId: CommandId.make(`send-${threadId}-${n}`),
+      threadId: ThreadId.make(threadId),
+      message: {
+        messageId: MessageId.make(`message-${threadId}-${n}`),
+        role: "user",
+        text: "Continue",
+        attachments: [],
+      },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdAt,
+    });
+  });
+
+const stopThread = (threadId: string) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* engine.dispatch({
+      type: "thread.session.stop",
+      commandId: CommandId.make(`stop-${threadId}`),
+      threadId: ThreadId.make(threadId),
+      createdAt,
+    });
+  });
+
+const startFailure = new ProviderAdapterRequestError({
+  provider: "codex",
+  method: "startSession",
+  detail: "No conversation found",
+});
+
+describe("ProviderCommandReactor thread isolation", () => {
+  it.live("starts other threads while one provider start never returns", () => {
+    const fake = makeProvider({
+      onStart: (threadId) => (threadId === "stuck" ? Effect.never : Effect.void),
+    });
+    return Effect.gen(function* () {
+      yield* createThread("stuck");
+      yield* createThread("healthy");
+      yield* (yield* ProviderCommandReactor).start();
+      yield* sendMessage("stuck");
+      yield* fake.called("start stuck");
+      yield* sendMessage("healthy");
+      yield* fake.called("send healthy");
+      assert.deepStrictEqual(fake.calls, [
+        "start stuck",
+        "start healthy",
+        "started healthy",
+        "send healthy",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("keeps starting other threads after repeated quick start failures", () => {
+    const fake = makeProvider({
+      onStart: (threadId) => (threadId === "failing" ? Effect.fail(startFailure) : Effect.void),
+    });
+    return Effect.gen(function* () {
+      yield* createThread("failing");
+      yield* createThread("healthy");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      for (const n of [1, 2, 3]) yield* sendMessage("failing", n);
+      yield* sendMessage("healthy");
+      yield* fake.called("send healthy");
+      yield* fake.called("start failing");
+      yield* reactor.drain;
+      assert.lengthOf(
+        fake.calls.filter((call) => call === "start failing"),
+        3,
+      );
+      assert.notInclude(fake.calls, "send failing");
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("starts another thread while failing starts arrive faster than they clear", () =>
+    Effect.gen(function* () {
+      const entered = yield* Queue.unbounded<void>();
+      const permits = yield* Queue.unbounded<void>();
+      const fake = makeProvider({
+        onStart: (threadId) =>
+          threadId === "failing"
+            ? Queue.offer(entered, undefined).pipe(
+                Effect.andThen(Queue.take(permits)),
+                Effect.andThen(Effect.fail(startFailure)),
+              )
+            : Effect.void,
+      });
+      const failingStarts = () => fake.calls.filter((call) => call === "start failing").length;
+      yield* Effect.gen(function* () {
+        yield* createThread("failing");
+        yield* createThread("healthy");
+        const reactor = yield* ProviderCommandReactor;
+        yield* reactor.start();
+        // Two requests arrive for each one that fails, so the backlog only grows.
+        const rounds = 4;
+        for (let round = 1; round <= rounds; round++) {
+          yield* sendMessage("failing", round * 2 - 1);
+          yield* sendMessage("failing", round * 2);
+          yield* Queue.take(entered);
+          if (round < rounds) yield* Queue.offer(permits, undefined);
+        }
+        assert.strictEqual(failingStarts(), rounds);
+        yield* sendMessage("healthy");
+        yield* fake.called("send healthy");
+        // One start is still failing and the rest are queued behind it.
+        assert.strictEqual(failingStarts(), rounds);
+        for (let left = rounds + 1; left > 0; left--) yield* Queue.offer(permits, undefined);
+        yield* reactor.drain;
+        assert.strictEqual(failingStarts(), rounds * 2);
+        assert.notInclude(fake.calls, "send failing");
+      }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+    }),
+  );
+
+  it.live("keeps serving threads after a provider Stop is interrupted", () => {
+    const fake = makeProvider({
+      onStop: (threadId) => (threadId === "stopped" ? Effect.interrupt : Effect.void),
+    });
+    return Effect.gen(function* () {
+      yield* createThread("stopped");
+      yield* createThread("healthy");
+      yield* (yield* ProviderCommandReactor).start();
+      yield* sendMessage("stopped");
+      yield* fake.called("send stopped");
+      yield* stopThread("stopped");
+      yield* fake.called("stop stopped");
+      yield* sendMessage("healthy");
+      yield* fake.called("send healthy");
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("holds a Stop behind the same thread's start and keeps drain open", () => {
+    const release = Deferred.makeUnsafe<void>();
+    const fake = makeProvider({
+      onStart: (threadId) => (threadId === "first" ? Deferred.await(release) : Effect.void),
+    });
+    return Effect.gen(function* () {
+      yield* createThread("first");
+      yield* createThread("second");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      yield* sendMessage("first");
+      yield* fake.called("start first");
+      yield* stopThread("first");
+      yield* sendMessage("second");
+      yield* fake.called("send second");
+      const drained = yield* Effect.forkChild(reactor.drain);
+      yield* Effect.yieldNow;
+      assert.isUndefined(drained.pollUnsafe());
+      assert.notInclude(fake.calls, "stop first");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(drained);
+      assert.isBelow(fake.calls.indexOf("started first"), fake.calls.indexOf("stop first"));
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("still serializes starts that share a worktree", () => {
+    const release = Deferred.makeUnsafe<void>();
+    const fake = makeProvider({
+      onStart: (threadId) => (threadId === "owner" ? Deferred.await(release) : Effect.void),
+    });
+    return Effect.gen(function* () {
+      yield* createThread("owner", "/synthetic/shared-worktree");
+      yield* createThread("sharer", "/synthetic/shared-worktree");
+      yield* createThread("separate");
+      yield* (yield* ProviderCommandReactor).start();
+      yield* sendMessage("owner");
+      yield* fake.called("start owner");
+      yield* sendMessage("sharer");
+      // Accepted after the sharer, so the sharer had its chance to start.
+      yield* sendMessage("separate");
+      yield* fake.called("send separate");
+      assert.notInclude(fake.calls, "start sharer");
+      yield* Deferred.succeed(release, undefined);
+      yield* fake.called("send sharer");
+      assert.isBelow(fake.calls.indexOf("started owner"), fake.calls.indexOf("start sharer"));
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("never replays a turn that was committed before the reactor subscribed", () => {
+    const fake = makeProvider();
+    return Effect.gen(function* () {
+      yield* createThread("before");
+      yield* createThread("after");
+      yield* sendMessage("before");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      yield* sendMessage("after");
+      yield* fake.called("send after");
+      yield* reactor.drain;
+      assert.notInclude(fake.calls, "start before");
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(
+        yield* sql`SELECT thread_id, state FROM projection_turns
+          WHERE turn_id IS NULL AND thread_id = 'before'`,
+        [{ thread_id: "before", state: "pending" }],
+      );
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+});
