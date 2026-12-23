@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ServerConfig } from "../../config.ts";
@@ -247,6 +248,46 @@ describe("ProviderCommandReactor thread isolation", () => {
       assert.notInclude(fake.calls, "send failing");
     }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
   });
+
+  it.live("starts another thread while failing starts arrive faster than they clear", () =>
+    Effect.gen(function* () {
+      const entered = yield* Queue.unbounded<void>();
+      const permits = yield* Queue.unbounded<void>();
+      const fake = makeProvider({
+        onStart: (threadId) =>
+          threadId === "failing"
+            ? Queue.offer(entered, undefined).pipe(
+                Effect.andThen(Queue.take(permits)),
+                Effect.andThen(Effect.fail(startFailure)),
+              )
+            : Effect.void,
+      });
+      const failingStarts = () => fake.calls.filter((call) => call === "start failing").length;
+      yield* Effect.gen(function* () {
+        yield* createThread("failing");
+        yield* createThread("healthy");
+        const reactor = yield* ProviderCommandReactor;
+        yield* reactor.start();
+        // Two requests arrive for each one that fails, so the backlog only grows.
+        const rounds = 4;
+        for (let round = 1; round <= rounds; round++) {
+          yield* sendMessage("failing", round * 2 - 1);
+          yield* sendMessage("failing", round * 2);
+          yield* Queue.take(entered);
+          if (round < rounds) yield* Queue.offer(permits, undefined);
+        }
+        assert.strictEqual(failingStarts(), rounds);
+        yield* sendMessage("healthy");
+        yield* fake.called("send healthy");
+        // One start is still failing and the rest are queued behind it.
+        assert.strictEqual(failingStarts(), rounds);
+        for (let left = rounds + 1; left > 0; left--) yield* Queue.offer(permits, undefined);
+        yield* reactor.drain;
+        assert.strictEqual(failingStarts(), rounds * 2);
+        assert.notInclude(fake.calls, "send failing");
+      }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+    }),
+  );
 
   it.live("keeps serving threads after a provider Stop is interrupted", () => {
     const fake = makeProvider({
