@@ -78,7 +78,10 @@ import {
 } from "../../provider/Errors.ts";
 import { OrchestrationEventStoreLive } from "../../persistence/Layers/OrchestrationEventStore.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../persistence/Layers/OrchestrationCommandReceipts.ts";
-import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
+import {
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "../../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
 import { ProviderSessionDirectoryLive } from "../../provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderSessionDirectory } from "../../provider/Services/ProviderSessionDirectory.ts";
@@ -225,6 +228,8 @@ describe("ProviderCommandReactor", () => {
     readonly admission?: Layer.Layer<AgentAdmission>;
     readonly planFolders?: { old: string; next: string };
     readonly baseDir?: string;
+    /** Opens this database file, so a second harness can stand in for a restarted server. */
+    readonly database?: string;
     readonly initialTitle?: string;
     readonly deferReactorStart?: boolean;
     readonly threadModelSelection?: ModelSelection;
@@ -469,6 +474,9 @@ describe("ProviderCommandReactor", () => {
       },
     };
 
+    const persistence = input?.database
+      ? makeSqlitePersistenceLive(input.database).pipe(Layer.provide(NodeServices.layer))
+      : SqlitePersistenceMemory;
     const orchestrationLayer = OrchestrationEngineLive.pipe(
       Layer.provide(input?.admission ?? Layer.empty),
       Layer.provide(OrchestrationProjectionSnapshotQueryLive),
@@ -478,13 +486,13 @@ describe("ProviderCommandReactor", () => {
       Layer.provide(OrchestrationEventStoreLive),
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
-      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(persistence),
     );
     const projectionSnapshotLayer = OrchestrationProjectionSnapshotQueryLive.pipe(
       Layer.provide(ThreadBackgroundLiveness.layer),
       Layer.provide(ThreadPlanProgress.layer),
       Layer.provide(RepositoryIdentityResolver.layer),
-      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(persistence),
     );
     let titleRegenerationCompletionDispatchAttempts = 0;
     const reactorOrchestrationLayer = Layer.effect(
@@ -706,7 +714,7 @@ describe("ProviderCommandReactor", () => {
       Layer.provideMerge(
         ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer)),
       ),
-      Layer.provideMerge(SqlitePersistenceMemory),
+      Layer.provideMerge(persistence),
       Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
       Layer.provideMerge(NodeServices.layer),
     );
@@ -4765,6 +4773,212 @@ describe("ProviderCommandReactor", () => {
         createdAt: "2026-01-01T00:00:00.000Z",
       }),
     );
+  describe("unfinished session rotation", () => {
+    const threadId = ThreadId.make("thread-1");
+    const now = "2026-01-01T00:00:00.000Z";
+    const missing = "No conversation found with session ID";
+    type Kind = "claudeAgent" | "codex";
+    const cursorFor = (kind: Kind, id: string) =>
+      kind === "codex"
+        ? { threadId: id }
+        : id === "source"
+          ? { threadId, resume: id, resumeSessionAt: "last-reply", turnCount: 7 }
+          : { threadId, resume: id, turnCount: 0 };
+    const idOf = (cursor: unknown) => {
+      const value = cursor as { resume?: string; threadId?: string } | null | undefined;
+      return value?.resume ?? value?.threadId;
+    };
+
+    /**
+     * A provider that, like Claude, saves a conversation only once it has a
+     * message. Pass `disk` and `database` again to stand in for a restart.
+     */
+    async function rotationHarness(options: {
+      readonly kind?: Kind;
+      readonly disk?: Set<string>;
+      readonly database?: string;
+      readonly restarted?: boolean;
+      readonly placements?: RemoteAgentStore["Service"]["listForStatus"];
+      readonly duringStart?: (id: string) => Effect.Effect<void, ProviderServiceError>;
+      readonly duringSend?: (id: string) => Effect.Effect<void, ProviderServiceError>;
+    }) {
+      const kind = options.kind ?? "claudeAgent";
+      const provider = ProviderDriverKind.make(kind);
+      const instanceId = ProviderInstanceId.make(kind);
+      const disk = options.disk ?? new Set(["source"]);
+      const delivered: Array<{ id: string; input: string }> = [];
+      const model = kind === "codex" ? "gpt-5-codex" : "claude-sonnet";
+      let spawned = 0;
+      const harness: Awaited<ReturnType<typeof createHarness>> = await createHarness({
+        admission: admittedStart,
+        threadModelSelection: { instanceId, model },
+        ...(options.database ? { database: options.database } : {}),
+        placements: options.placements ?? Effect.succeed([]),
+        startSessionEffect: (session) =>
+          Effect.gen(function* () {
+            const [, request, flags] = harness.startSession.mock.calls.at(-1) as unknown as [
+              ThreadId,
+              { resumeCursor?: unknown; verifyClaudeResume?: boolean },
+              { fresh?: boolean } | undefined,
+            ];
+            const binding = Option.getOrUndefined(
+              yield* harness.sessionDirectory.getBinding(threadId),
+            );
+            const resume = flags?.fresh
+              ? undefined
+              : idOf(request.resumeCursor ?? binding?.resumeCursor);
+            if (resume && !disk.has(resume) && request.verifyClaudeResume)
+              return yield* new ProviderAdapterRequestError({
+                provider,
+                method: "claude.resume.missing",
+                detail: missing,
+              });
+            const id = resume ?? `replacement-${++spawned}`;
+            yield* prepareAssistantRuntime({
+              threadId,
+              projection: harness.snapshotQuery,
+              readFile: () => Effect.succeed(""),
+            });
+            const resumeCursor =
+              resume === undefined
+                ? cursorFor(kind, id)
+                : (request.resumeCursor ?? binding?.resumeCursor);
+            yield* harness.sessionDirectory.upsert({
+              threadId,
+              provider,
+              providerInstanceId: instanceId,
+              resumeCursor,
+            });
+            if (options.duringStart) yield* options.duringStart(id);
+            return { ...session, resumeCursor };
+          }),
+      });
+      harness.sendTurn.mockImplementation((raw) =>
+        Effect.gen(function* () {
+          const id = idOf(harness.runtimeSessions.at(-1)?.resumeCursor)!;
+          const resumed = !id.startsWith("replacement") || spawned === 0;
+          if (resumed && !disk.has(id))
+            return yield* new ProviderAdapterRequestError({
+              provider,
+              method: "turn/start",
+              detail: missing,
+            });
+          if (options.duringSend) yield* options.duringSend(id);
+          disk.add(id);
+          delivered.push({ id, input: (raw as { input: string }).input });
+          return { threadId, turnId: asTurnId(`turn-${delivered.length}`) };
+        }).pipe(Effect.orDie),
+      );
+      const sql = await harness.runEffect(Effect.service(SqlClient.SqlClient));
+      if (!options.restarted) {
+        const cursor = cursorFor(kind, "source");
+        await harness.runEffect(
+          harness.engine.dispatch({
+            type: "project.meta.update",
+            commandId: CommandId.make("coordinator"),
+            projectId: asProjectId("project-1"),
+            assistant: { coordinatorThreadId: threadId },
+          }),
+        );
+        await harness.runEffect(
+          prepareAssistantRuntime({
+            threadId,
+            projection: harness.snapshotQuery,
+            readFile: () => Effect.succeed(""),
+          }),
+        );
+        await harness.runEffect(
+          harness.sessionDirectory.upsert({
+            threadId,
+            provider,
+            providerInstanceId: instanceId,
+            runtimeMode: "approval-required",
+            resumeCursor: cursor,
+          }),
+        );
+        harness.runtimeSessions.push({
+          threadId,
+          provider,
+          providerInstanceId: instanceId,
+          status: "ready",
+          runtimeMode: "approval-required",
+          resumeCursor: cursor,
+          createdAt: now,
+          updatedAt: now,
+          cwd: "/tmp/provider-project",
+          model,
+        });
+        await harness.runEffect(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make("source-ready"),
+            threadId,
+            session: {
+              threadId,
+              status: "ready",
+              providerName: provider,
+              providerInstanceId: instanceId,
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          }),
+        );
+      }
+      return {
+        harness,
+        sql,
+        disk,
+        delivered,
+        send: async (id: string) => {
+          await dispatchUserTurn(harness, { id, text: id });
+          await harness.drain();
+        },
+        sentOnce: (count: number) => waitFor(() => delivered.length >= count),
+        failures: async () =>
+          ((await readThread(harness))?.activities ?? []).filter(
+            (item) => item.kind === "provider.turn.start.failed",
+          ),
+        state: async () => {
+          const binding = Option.getOrThrow(
+            await harness.runEffect(harness.sessionDirectory.getBinding(threadId)),
+          );
+          const [row] = await harness.runEffect(
+            sql<{ session_key: string; handoff: string | null }>`
+              SELECT session_key, handoff FROM provider_session_rotation
+              WHERE thread_id=${threadId}`,
+          );
+          return { cursor: binding.resumeCursor, handoff: row?.handoff ?? null };
+        },
+      };
+    }
+
+    it("restores the source conversation when a Stop refuses the first turn", async () => {
+      const t: Awaited<ReturnType<typeof rotationHarness>> = await rotationHarness({
+        duringStart: (id) =>
+          id === "source"
+            ? Effect.void
+            : t.harness.engine
+                .dispatch({
+                  type: "thread.session.stop",
+                  commandId: CommandId.make("stop-in-rotation"),
+                  threadId,
+                  createdAt: now,
+                })
+                .pipe(Effect.orDie, Effect.asVoid),
+      });
+      await t.send("refused");
+      expect(await t.state()).toEqual({
+        cursor: cursorFor("claudeAgent", "source"),
+        handoff: null,
+      });
+      expect((await readThread(t.harness))?.session?.status).toBe("stopped");
+      expect(t.delivered).toEqual([]);
+    });
+  });
+
   it.each(["model", "startup", "transport", "native"])(
     "records definitive assignment failures before send (%s)",
     async (scenario) => {
