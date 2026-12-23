@@ -4,7 +4,7 @@ import {
   type ProviderSession,
   type ThreadId,
 } from "@cp/contracts";
-import { AGENT_STOP_PREFIX } from "./agentProtocol.ts";
+import { AGENT_PUSH_MESSAGE_PREFIX, AGENT_STOP_PREFIX } from "./agentProtocol.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -218,6 +218,9 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
   `.pipe(Effect.asVoid);
   // The Stop handler may still be queued behind the start that spawned this
   // session. Consult durable intent, including a manager Stop receipt.
+  // This turn has no ID yet, so an interrupt that names one is for an earlier
+  // turn and never cancels an agent result, as without a rotation. For the
+  // user's own message it can be a Stop from a client that had not caught up.
   const reserved = (threadId: ThreadId, messageId: string, sequence: number) =>
     sql`SELECT 1 FROM projection_turns t JOIN projection_thread_messages m
          ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
@@ -227,8 +230,11 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
            WHERE a.thread_id=t.thread_id AND a.status='pending')
          AND NOT EXISTS (SELECT 1 FROM orchestration_events e
            WHERE e.aggregate_kind='thread' AND e.stream_id=t.thread_id AND e.sequence>${sequence}
-             AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested',
-                                  'thread.archived','thread.settled','thread.deleted'))
+             AND (e.event_type IN ('thread.session-stop-requested','thread.archived',
+                                   'thread.settled','thread.deleted')
+               OR (e.event_type='thread.turn-interrupt-requested'
+                 AND (t.pending_message_id NOT GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
+                   OR json_extract(e.payload_json,'$.turnId') IS NULL))))
          AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts c
            WHERE c.status='accepted' AND c.command_id=${AGENT_STOP_PREFIX} || json_extract(m.source_json,'$.replyTo')
              || ':' || m.thread_id || ':' || m.message_id)

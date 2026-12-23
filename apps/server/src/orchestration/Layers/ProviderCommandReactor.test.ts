@@ -5105,6 +5105,111 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
+    it.each([
+      ["agent result", "finished turn", true],
+      ["agent result", "no turn", false],
+      ["user message", "finished turn", false],
+    ] as const)(
+      "handles an interrupt between a start and its rotation (%s, names %s, delivered=%s)",
+      async (sender, target, delivers) => {
+        const finished = asTurnId("finished");
+        const worker = ThreadId.make("worker");
+        let armed = false;
+        // Reading placements is the last step before the rotation begins.
+        const t: Fixture = await rotationHarness({
+          placements: Effect.suspend(() => {
+            if (!armed) return Effect.succeed([]);
+            armed = false;
+            return t.harness.engine
+              .dispatch({
+                type: "thread.turn.interrupt",
+                commandId: CommandId.make("late-interrupt"),
+                threadId,
+                ...(target === "finished turn" ? { turnId: finished } : {}),
+                createdAt: now,
+              })
+              .pipe(Effect.orDie, Effect.as([]));
+          }),
+        });
+        const start = (messageId: MessageId) =>
+          t.harness.runEffect(
+            t.harness.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make(`start-${messageId}`),
+              threadId,
+              message: {
+                messageId,
+                role: "user",
+                text: "work arrived",
+                attachments: [],
+                ...(sender === "agent result"
+                  ? {
+                      source: {
+                        kind: "agent" as const,
+                        threadId: worker,
+                        threadTitle: "Worker",
+                        replyPath: [threadId, worker],
+                      },
+                    }
+                  : {}),
+              },
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+              createdAt: now,
+            }),
+          );
+        for (const status of ["running", "ready"] as const)
+          await t.harness.runEffect(
+            t.harness.engine.dispatch({
+              type: "thread.session.set",
+              commandId: CommandId.make(`earlier-${status}`),
+              threadId,
+              session: {
+                threadId,
+                status,
+                providerName: "claudeAgent",
+                providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+                runtimeMode: "approval-required",
+                activeTurnId: status === "running" ? finished : null,
+                lastError: null,
+                updatedAt: now,
+              },
+              createdAt: now,
+            }),
+          );
+        await t.harness.drain();
+        armed = true;
+        await start(asMessageId(sender === "agent result" ? agentPushId(worker, "job") : "typed"));
+        await t.harness.drain();
+        const order = await t.harness.runEffect(t.sql<{ step: string }>`
+          SELECT COALESCE(json_extract(payload_json,'$.activity.kind'),event_type) AS step
+          FROM orchestration_events WHERE stream_id=${threadId} AND (
+            event_type IN ('thread.turn-start-requested','thread.turn-interrupt-requested')
+            OR json_extract(payload_json,'$.activity.kind')='session-rotation.started')
+          ORDER BY sequence`);
+        expect(order.map(({ step }) => step)).toEqual([
+          "thread.turn-start-requested",
+          "thread.turn-interrupt-requested",
+          "session-rotation.started",
+        ]);
+        if (delivers) {
+          await waitFor(async () => (await t.state()).handoff === null);
+          expect(t.delivered).toEqual([
+            { id: "replacement-1", input: expect.stringContaining("work arrived") },
+          ]);
+          expect(idOf((await t.state()).cursor)).toBe("replacement-1");
+          expect(t.harness.interruptTurn).not.toHaveBeenCalled();
+          return;
+        }
+        await t.failed(1);
+        expect(t.delivered).toEqual([]);
+        expect(await t.state()).toEqual(atSource());
+        await t.send("next");
+        await waitFor(() => t.delivered.length === 1);
+        expect(t.delivered).toEqual([{ id: "source", input: "next" }]);
+      },
+    );
+
     it.each(["claudeAgent", "codex"] as const)(
       "restores the source when the provider refuses the send before dispatch (%s)",
       async (kind) => {
