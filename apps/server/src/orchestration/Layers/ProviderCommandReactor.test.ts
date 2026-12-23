@@ -5351,7 +5351,11 @@ describe("ProviderCommandReactor", () => {
         expect(note).toContain("first eligible review");
         expect(note).toContain("cp_agent_settle");
         expect(note).toContain("coordinator-only settlement");
-      } else expect(note).not.toContain("cp_agent_settle");
+        expect(note).not.toContain('reply only "No change."');
+      } else {
+        expect(note).not.toContain("cp_agent_settle");
+        expect(note).toContain('reply only "No change."');
+      }
       if (!standing && state === "linked") {
         expect(note).toContain("Visible links at delivery include build");
         expect(note).toContain("cp_status_list");
