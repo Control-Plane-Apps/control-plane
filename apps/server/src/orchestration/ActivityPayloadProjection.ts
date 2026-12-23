@@ -553,7 +553,7 @@ function projectActivityHint(payload: Record<string, unknown>, data: Record<stri
     const description = short(input.description);
     return description ? { activityHint: { description } } : {};
   }
-  if (typeof data.toolName !== "string" || !/^mcp__cplane__cp_agent_/.test(data.toolName))
+  if (typeof data.toolName !== "string" || !data.toolName.startsWith("mcp__cplane__cp_agent_"))
     return {};
   const agent = short(input.title ?? input.to ?? input.agent ?? input.threadId);
   return agent ? { activityHint: { agent } } : {};
