@@ -11,6 +11,7 @@ import { makeAdapterRegistryMock } from "../../provider/testUtils/providerAdapte
 import { AgentAdmission } from "../../agentMachines/admission.ts";
 import { managerPhases } from "../managerPhases.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
+import { reconcileProviderSessions } from "../../serverRuntimeStartup.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import {
@@ -56,6 +57,7 @@ import {
 } from "@cp/contracts";
 import { serializeAssistantCitation } from "@cp/shared/assistantCitations";
 import * as Effect from "effect/Effect";
+import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -167,6 +169,8 @@ describe("ProviderCommandReactor", () => {
     | ServerSettingsService
     | ProjectionSnapshotQuery
     | ProviderSessionDirectory
+    | ProviderService
+    | Crypto.Crypto
     | SqlClient.SqlClient,
     unknown
   > | null = null;
@@ -4945,6 +4949,31 @@ describe("ProviderCommandReactor", () => {
           await harness.drain();
         },
         crash: () => harness.runtimeSessions.splice(0),
+        coldStart: () =>
+          runtime!.runPromise(
+            AgentCompletionReactor.recoverUnadoptedAsks(new Set()).pipe(
+              Effect.andThen(reconcileProviderSessions),
+              Effect.scoped,
+            ),
+          ),
+        /** Everything that tells the user a message did not go through. */
+        reports: async () => {
+          const thread = await readThread(harness);
+          const pending = await harness.runEffect(
+            sql`SELECT pending_message_id FROM projection_turns
+              WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`,
+          );
+          return {
+            pending,
+            failures: (thread?.activities ?? []).filter(
+              (item) => item.kind === "provider.turn.start.failed",
+            ),
+            session: {
+              status: thread?.session?.status,
+              lastError: thread?.session?.lastError,
+            },
+          };
+        },
         failed: async (count: number) => {
           const read = async () =>
             ((await readThread(harness))?.activities ?? [])
@@ -5168,6 +5197,18 @@ describe("ProviderCommandReactor", () => {
         const left = await restarted.state();
         expect(idOf(left.cursor)).toBe("replacement-1");
         expect(left.handoff).not.toBeNull();
+        // The same steps a cold server runs. A second restart must not report again.
+        for (const _ of [1, 2]) await restarted.coldStart();
+        expect(await restarted.reports()).toEqual({
+          pending: [],
+          failures: [],
+          session: {
+            status: "error",
+            lastError: expect.stringContaining("did not survive a server restart"),
+          },
+        });
+        expect(restarted.delivered).toEqual([]);
+        expect(await restarted.state()).toEqual(left);
         await restarted.send("after restart");
         await waitFor(() => restarted.delivered.length === 1);
         expect(restarted.delivered[0]?.id).toBe(saved ? "replacement-1" : "source");
