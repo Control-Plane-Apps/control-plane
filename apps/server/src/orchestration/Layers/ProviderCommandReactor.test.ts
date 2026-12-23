@@ -4974,6 +4974,10 @@ describe("ProviderCommandReactor", () => {
             },
           };
         },
+        activities: async (prefix: string) =>
+          ((await readThread(harness))?.activities ?? []).filter((item) =>
+            item.kind.startsWith(prefix),
+          ),
         failed: async (count: number) => {
           const read = async () =>
             ((await readThread(harness))?.activities ?? [])
@@ -5155,6 +5159,37 @@ describe("ProviderCommandReactor", () => {
         expect(t.delivered[1]?.id).toBe("replacement-1");
         // The refused message carried the work brief, so it is still owed.
         expect(texts(t)[1]).toContain("<work_snapshot>");
+      },
+    );
+
+    it.each([
+      ["accepted", "completed"],
+      ["refused", "failed"],
+      ["uncertain", "failed"],
+    ] as const)(
+      "reports a rotation only once its first turn is settled (%s)",
+      async (result, outcome) => {
+        const during: string[] = [];
+        const t: Fixture = await rotationHarness({
+          duringSend: () =>
+            Effect.gen(function* () {
+              const seen = yield* Effect.promise(() => t.activities("session-rotation."));
+              during.push(...seen.map((item) => item.kind));
+              if (result === "uncertain") return yield* lost;
+              if (result === "refused")
+                return yield* new ProviderValidationError({
+                  operation: "ProviderService.sendTurn",
+                  issue: "synthetic refusal",
+                });
+            }),
+        });
+        await t.send("first");
+        await waitFor(async () => (await t.activities("session-rotation.")).length === 2);
+        expect(during).toEqual(["session-rotation.started"]);
+        expect((await t.activities("session-rotation.")).map((item) => item.kind)).toEqual([
+          "session-rotation.started",
+          `session-rotation.${outcome}`,
+        ]);
       },
     );
 
@@ -6486,7 +6521,6 @@ describe("ProviderCommandReactor", () => {
         (await readThread(harness))?.activities.filter((item) =>
           item.kind.startsWith("session-rotation."),
         ) ?? [];
-      const edges = await readRotation();
       const expected =
         scenario === "rotate" || scenario === "global"
           ? "completed"
@@ -6497,6 +6531,9 @@ describe("ProviderCommandReactor", () => {
                 scenario === "stop-failed"
               ? "failed"
               : undefined;
+      // The rotation ends when the forked send does, after the queue drains.
+      if (expected) await waitFor(async () => (await readRotation()).length === 2);
+      const edges = await readRotation();
       if (expected) {
         expect(edges.map((edge) => edge.kind)).toEqual([
           "session-rotation.started",

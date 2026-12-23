@@ -2781,7 +2781,10 @@ const make = Effect.gen(function* () {
       Effect.onError(() =>
         activity.isBound() ? abandonRotation(event.payload.threadId) : Effect.void,
       ),
-      Effect.onExit((exit) => activity.finish(exit)),
+      // A bound replacement is only a success once it accepts the turn below.
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit) && activity.isBound() ? Effect.void : activity.finish(exit),
+      ),
       Effect.map(Option.some),
       Effect.catchCause((cause) => {
         if (
@@ -2993,6 +2996,7 @@ const make = Effect.gen(function* () {
       ),
       "provider",
     ).pipe(
+      Effect.onExit((exit) => (activity.isBound() ? activity.finish(exit) : Effect.void)),
       Effect.tap((accepted) => {
         // A same-turn steer leaves projection_turns.pending_message_id on
         // the original prompt. Record only an acknowledged user message.
