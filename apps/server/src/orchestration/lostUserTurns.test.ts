@@ -18,6 +18,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
+import { DatabaseRetention, DatabaseRetentionLive } from "../persistence/DatabaseRetention.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { recoverUnadoptedAsks } from "./AgentCompletionReactor.ts";
@@ -36,6 +37,7 @@ const runtime = OrchestrationEngineLive.pipe(
   Layer.provide(OrchestrationEventStoreLive),
   Layer.provide(OrchestrationCommandReceiptRepositoryLive),
   Layer.provide(RepositoryIdentityResolver.layer),
+  Layer.provideMerge(DatabaseRetentionLive),
   Layer.provideMerge(SqlitePersistenceMemory),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-lost-user-turns-" })),
   Layer.provideMerge(NodeServices.layer),
@@ -73,7 +75,7 @@ const createThread = Effect.gen(function* () {
 });
 
 /** Commits a message the way a client does. No reactor runs, as if the process exited first. */
-const commitMessage = (id = messageId) =>
+const commitMessage = (id = messageId, at = createdAt) =>
   Effect.gen(function* () {
     const engine = yield* OrchestrationEngineService;
     yield* engine.dispatch({
@@ -83,16 +85,17 @@ const commitMessage = (id = messageId) =>
       message: { messageId: id, role: "user", text: "Continue", attachments: [] },
       runtimeMode: "full-access",
       interactionMode: "default",
-      createdAt,
+      createdAt: at,
     });
   });
 
+let sessions = 0;
 const setSession = (status: OrchestrationSessionStatus, activeTurnId: TurnId | null = null) =>
   Effect.gen(function* () {
     const engine = yield* OrchestrationEngineService;
     yield* engine.dispatch({
       type: "thread.session.set",
-      commandId: CommandId.make(`session-${status}`),
+      commandId: CommandId.make(`session-${status}-${++sessions}`),
       threadId,
       session: {
         threadId,
@@ -142,6 +145,28 @@ const appendActivity = (kind: string, requestId: string) =>
         summary: kind,
         payload: { requestId },
         turnId: null,
+        createdAt,
+      },
+      createdAt,
+    });
+  });
+
+/** Records a provider taking a message into its running turn, as the live server does. */
+const acceptSteer = (requestId: string, turnId: TurnId) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    const id = `server:user-steer:${requestId}`;
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      commandId: CommandId.make(id),
+      threadId,
+      activity: {
+        id: EventId.make(id),
+        tone: "info",
+        kind: "provider.user-steer.accepted",
+        summary: "Message accepted",
+        payload: { requestId },
+        turnId,
         createdAt,
       },
       createdAt,
@@ -287,7 +312,110 @@ describe("user messages left pending by an exited server", () => {
     );
   }
 
+  it.effect("never reports a message sent during a turn that has since ended", () =>
+    Effect.gen(function* () {
+      yield* createThread;
+      yield* commitMessage(one);
+      yield* setSession("running", TurnId.make("turn"));
+      // Older versions kept the slot of a message the running turn took in.
+      yield* commitMessage(two);
+      yield* setSession("ready");
+      yield* recoverUnadoptedAsks(new Set());
+      assert.deepStrictEqual((yield* inspect).failures, []);
+      yield* commitMessage(three);
+      yield* recoverUnadoptedAsks(new Set());
+      assert.deepStrictEqual((yield* inspect).failures, [three]);
+    }).pipe(Effect.provide(runtime)),
+  );
+
+  it.effect("reports a message sent during a turn the exit cut short", () =>
+    Effect.gen(function* () {
+      yield* createThread;
+      yield* commitMessage(one);
+      yield* setSession("running", TurnId.make("turn"));
+      yield* commitMessage(two);
+      yield* recoverUnadoptedAsks(new Set());
+      assert.deepStrictEqual((yield* inspect).failures, [two]);
+    }).pipe(Effect.provide(runtime)),
+  );
+
+  it.effect("trusts a receipt that arrives after its turn ended", () =>
+    Effect.gen(function* () {
+      const turnId = TurnId.make("turn");
+      yield* createThread;
+      yield* commitMessage(one);
+      yield* setSession("running", turnId);
+      yield* commitMessage(two);
+      yield* setSession("ready");
+      yield* acceptSteer(two, turnId);
+      const sql = yield* SqlClient.SqlClient;
+      // Leave the receipt as the only evidence.
+      yield* sql`DELETE FROM orchestration_events WHERE event_type = 'thread.session-set'`;
+      assert.deepStrictEqual((yield* inspect).pending, [two]);
+      yield* recoverUnadoptedAsks(new Set());
+      assert.deepStrictEqual((yield* inspect).failures, []);
+    }).pipe(Effect.provide(runtime)),
+  );
+
+  for (const receipt of ["provider.user-steer.accepted", "context-compaction"] as const) {
+    it.live(`never reports a delivered message whose ${receipt} was pruned`, () =>
+      Effect.gen(function* () {
+        const turnId = TurnId.make("turn");
+        yield* createThread;
+        yield* commitMessage(one);
+        yield* setSession("running", turnId);
+        if (receipt === "context-compaction") yield* setSession("ready");
+        yield* commitMessage(two);
+        if (receipt === "context-compaction") yield* appendActivity(receipt, two);
+        else {
+          yield* acceptSteer(two, turnId);
+          yield* setSession("ready");
+        }
+        const later = "2026-01-20T00:00:00.000Z";
+        yield* (yield* DatabaseRetention).runSweep({
+          now: new Date(later),
+          drainAll: true,
+          skipReclamation: true,
+        });
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepStrictEqual(
+          yield* sql`SELECT 1 FROM orchestration_events WHERE stream_id = ${threadId}
+            AND event_type IN ('thread.session-set', 'thread.activity-appended')
+            UNION ALL SELECT 1 FROM projection_thread_activities WHERE thread_id = ${threadId}`,
+          [],
+        );
+        yield* commitMessage(three, later);
+        yield* recoverUnadoptedAsks(new Set());
+        assert.deepStrictEqual((yield* inspect).failures, [three]);
+      }).pipe(Effect.provide(runtime)),
+    );
+  }
+
   for (const type of ["thread.session.stop", "thread.turn.interrupt"] as const) {
+    it.effect(`finishes a ${type} the exit cut short without a notice`, () =>
+      Effect.gen(function* () {
+        yield* createThread;
+        yield* setSession("ready");
+        yield* commitMessage(one);
+        const engine = yield* OrchestrationEngineService;
+        yield* engine.dispatch({ type, commandId: CommandId.make("halt"), threadId, createdAt });
+        assert.deepStrictEqual((yield* inspect).pending, [one]);
+        yield* recoverUnadoptedAsks(new Set([threadId]));
+        assert.deepStrictEqual((yield* inspect).pending, [one]);
+        yield* recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
+        assert.deepStrictEqual(yield* inspect, { failures: [], pending: [], starts: 1 });
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepStrictEqual(
+          yield* sql`SELECT 1 FROM projection_thread_activities WHERE thread_id = ${threadId}`,
+          [],
+        );
+        // A message sent after the Stop is not part of it.
+        yield* commitMessage(two);
+        yield* recoverUnadoptedAsks(new Set());
+        assert.deepStrictEqual((yield* inspect).failures, [two]);
+      }).pipe(Effect.provide(runtime)),
+    );
     it.effect(`never reports messages the user ended with ${type}`, () =>
       Effect.gen(function* () {
         yield* createThread;
