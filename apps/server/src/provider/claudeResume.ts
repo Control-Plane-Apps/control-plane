@@ -9,3 +9,15 @@ export const isMissingClaudeConversation = (cause: unknown) =>
   (cause instanceof Error ? cause.message : String(cause))
     .toLowerCase()
     .includes("no conversation found with session id");
+
+/**
+ * Stands in for turns a recovered cursor knows nothing about. Older cursors use
+ * null, which an undo may match to Claude's history. This one never matches.
+ */
+export const UNKNOWN_CLAUDE_TURNS = "unknown-turns";
+
+/** A cursor rebuilt from a saved session ID alone. An undo on it is always refused. */
+export const recoveredClaudeCursor = (resume: string) => ({
+  resume,
+  turnStartMessageIds: [UNKNOWN_CLAUDE_TURNS],
+});

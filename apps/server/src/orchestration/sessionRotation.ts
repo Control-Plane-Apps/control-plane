@@ -5,6 +5,7 @@ import {
   type ThreadId,
 } from "@cp/contracts";
 import { AGENT_PUSH_MESSAGE_PREFIX, AGENT_STOP_PREFIX } from "./agentProtocol.ts";
+import { recoveredClaudeCursor } from "../provider/claudeResume.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -102,10 +103,7 @@ function claudeCursorFromKey(key: string, instance: string, replacement: object)
   return {
     ...("threadId" in replacement ? { threadId: replacement.threadId } : {}),
     ...("claudeAccountId" in replacement ? { claudeAccountId: replacement.claudeAccountId } : {}),
-    resume,
-    // The key has no turn history. One unknown boundary makes an undo refuse
-    // instead of treating the next turn as the conversation's first.
-    turnStartMessageIds: [null],
+    ...recoveredClaudeCursor(resume),
   };
 }
 

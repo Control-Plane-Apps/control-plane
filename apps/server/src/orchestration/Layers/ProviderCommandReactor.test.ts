@@ -12,7 +12,10 @@ import { AgentAdmission } from "../../agentMachines/admission.ts";
 import { managerPhases } from "../managerPhases.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import { reconcileProviderSessions } from "../../serverRuntimeStartup.ts";
-import { CLAUDE_CONVERSATION_MISSING_DETAIL } from "../../provider/claudeResume.ts";
+import {
+  CLAUDE_CONVERSATION_MISSING_DETAIL,
+  recoveredClaudeCursor,
+} from "../../provider/claudeResume.ts";
 import { rotationSourcePayload } from "../sessionRotation.ts";
 import { ledgerMemoryDirs } from "../../provider/projectMemory.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
@@ -5628,7 +5631,7 @@ describe("ProviderCommandReactor", () => {
         ).toBe(false);
         expect(await t.state()).toEqual({
           // The turns before the recovery are unknown, not absent.
-          cursor: { threadId, resume: "source", turnStartMessageIds: [null] },
+          cursor: { threadId, ...recoveredClaudeCursor("source") },
           handoff: null,
         });
       },

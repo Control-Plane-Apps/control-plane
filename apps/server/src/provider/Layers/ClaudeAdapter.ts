@@ -120,6 +120,7 @@ import {
   CLAUDE_CONVERSATION_MISSING,
   CLAUDE_CONVERSATION_MISSING_DETAIL,
   isMissingClaudeConversation,
+  UNKNOWN_CLAUDE_TURNS,
 } from "../claudeResume.ts";
 import {
   ProviderAdapterProcessError,
@@ -5841,6 +5842,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           issue: "numTurns must be an integer >= 1.",
         });
       }
+      const boundaryUnavailable = new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "thread/rollback",
+        detail:
+          "The exact Claude turn boundary is unavailable, possibly after compaction or recovery of older history. Start a new thread instead.",
+      });
+      if (context.turnStartMessageIds.includes(UNKNOWN_CLAUDE_TURNS))
+        return yield* boundaryUnavailable;
       if (
         context.turnStartMessageIds.length > 0 &&
         context.turnStartMessageIds.every((id) => id !== null) &&
@@ -5952,12 +5961,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         boundaries.some((id) => id === null) ||
         (retainedCount > 0 && firstRemoved < 1)
       ) {
-        return yield* new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "thread/rollback",
-          detail:
-            "The exact Claude turn boundary is unavailable, possibly after compaction or recovery of older history. Start a new thread instead.",
-        });
+        return yield* boundaryUnavailable;
       }
       const rollbackAt = retainedCount > 0 ? messages[firstRemoved - 1]?.uuid : undefined;
       const retainedTurns = context.turns.slice(0, Math.max(0, context.turns.length - numTurns));

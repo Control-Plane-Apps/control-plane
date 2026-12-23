@@ -50,6 +50,7 @@ import {
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
+import { recoveredClaudeCursor } from "../claudeResume.ts";
 import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
 import { ProviderService } from "../Services/ProviderService.ts";
 import { makeAdapterRegistryMock } from "../testUtils/providerAdapterRegistryMock.ts";
@@ -1227,8 +1228,7 @@ describe("ClaudeAdapterLive", () => {
         runtimeMode: "full-access",
         resumeCursor: {
           threadId: THREAD_ID,
-          resume: CLAUDE_ORIGINAL_SESSION_ID,
-          turnStartMessageIds: [null],
+          ...recoveredClaudeCursor(CLAUDE_ORIGINAL_SESSION_ID),
         },
       });
       const done = yield* Stream.filter(
@@ -1252,6 +1252,76 @@ describe("ClaudeAdapterLive", () => {
       assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
     }).pipe(Effect.provide(harness.layer));
   });
+
+  // Claude's history shows one human message in every case.
+  for (const [name, origin] of [
+    ["refuses to empty a recovered conversation that shows only one message", "recovered"],
+    ["still undoes the only turn of a conversation saved by an older version", "older"],
+    ["still undoes the only turn sent in a normal conversation", "sent"],
+  ] as const) {
+    it.effect(name, () => {
+      const harness = makeHarness({
+        getSessionMessages: async () =>
+          [
+            {
+              type: "user" as const,
+              uuid: "11111111-1111-4111-8111-111111111111",
+              session_id: CLAUDE_ORIGINAL_SESSION_ID,
+              parent_tool_use_id: null,
+              message: { role: "user", content: "work" },
+            },
+          ] as never,
+      });
+      const resumeCursor = {
+        recovered: { ...recoveredClaudeCursor(CLAUDE_ORIGINAL_SESSION_ID), threadId: THREAD_ID },
+        older: { threadId: THREAD_ID, resume: CLAUDE_ORIGINAL_SESSION_ID, turnCount: 1 },
+        sent: undefined,
+      }[origin];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor,
+        });
+        if (origin === "sent") {
+          const done = yield* Stream.filter(
+            adapter.streamEvents,
+            (event) => event.type === "turn.completed",
+          ).pipe(Stream.runHead, Effect.forkChild);
+          yield* adapter.sendTurn({ threadId: THREAD_ID, input: "work", attachments: [] });
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            session_id: CLAUDE_ORIGINAL_SESSION_ID,
+            uuid: "result",
+          } as unknown as SDKMessage);
+          yield* Fiber.join(done);
+        }
+        const saved = (yield* adapter.listSessions())[0]?.resumeCursor;
+        // The marker has to survive the cursor being saved and loaded again.
+        yield* adapter.stopSession(THREAD_ID);
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: saved,
+        });
+        const spawned = harness.queries.length;
+        if (origin !== "recovered") {
+          yield* adapter.rollbackThread(THREAD_ID, 1);
+          assert.equal(harness.queries.length, spawned + 1);
+          assert.isUndefined(harness.getLastCreateQueryInput()?.options.resume);
+          return;
+        }
+        const error = yield* adapter.rollbackThread(THREAD_ID, 1).pipe(Effect.flip);
+        assert.include(error.message, "exact Claude turn boundary is unavailable");
+        assert.equal(harness.queries.length, spawned);
+        assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
 
   it.effect("reports a missing conversation once, in plain words", () => {
     const harness = makeHarness();
