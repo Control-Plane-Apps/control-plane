@@ -101,6 +101,10 @@ import { reachRouteLayer } from "./reach/route.ts";
 import { linkTokenRouteLayer } from "./agentMachines/linkTokenRoute.ts";
 import * as AgentCompletionReactor from "./orchestration/AgentCompletionReactor.ts";
 import * as StatusDeadlineReactor from "./orchestration/StatusDeadlineReactor.ts";
+import * as InstalledVersions from "./statusBoard/installedVersions.ts";
+import * as ReleaseFacts from "./statusBoard/releaseFacts.ts";
+import * as ReleaseFactsReactor from "./statusBoard/releaseFactsReactor.ts";
+import * as StatusFactsReactor from "./statusBoard/statusFactsReactor.ts";
 import * as TaskCommitmentRollover from "./orchestration/TaskCommitmentRollover.ts";
 import * as PushNotifier from "./push/PushNotifier.ts";
 import { pushActionRouteLayer, pushDevicesRouteLayer } from "./push/routes.ts";
@@ -269,9 +273,20 @@ const HttpServerLive = Layer.unwrap(
 
 const PlatformServicesLive = NodeServices.layer;
 
+const ReleaseFactsLive = ReleaseFactsReactor.layer.pipe(
+  Layer.provide(Layer.merge(ReleaseFacts.layer, InstalledVersions.installedVersionsLayer)),
+);
+
 const BaseReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(OrchestrationReactorLive),
-  Layer.provideMerge(Layer.merge(QuietThreadReactor.layer, StatusModelReactor.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(
+      QuietThreadReactor.layer,
+      StatusModelReactor.layer,
+      StatusFactsReactor.layer,
+      ReleaseFactsLive,
+    ),
+  ),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(CheckpointReactorLive),

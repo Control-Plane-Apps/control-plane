@@ -1,5 +1,6 @@
 import { QuietThreadState, QuietEvidence } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -38,6 +39,7 @@ import {
   StatusResponse,
   ProjectStatusChange,
   ProjectStatusUpdate,
+  ProjectStatusClosedAs,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
   StatusRemoteAgent,
@@ -1202,6 +1204,17 @@ export const OrchestrationThreadShell = Schema.Struct({
       }),
     ),
   ),
+  /**
+   * The last thing a running agent finished saying, in plain words. Only in the
+   * snapshot a linked machine polls, never in client updates. Absent from
+   * servers before 0.0.144. One that can't be read is left out, so it never
+   * costs the rest of the snapshot.
+   */
+  agentNote: Schema.optional(
+    Schema.Struct({ text: Schema.String, at: IsoDateTime }).pipe(
+      Schema.catchDecoding(() => Effect.succeed(Option.none())),
+    ),
+  ),
 });
 export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
@@ -2327,6 +2340,39 @@ const ProjectStatusSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/**
+ * One write by the app itself, for `project.status.track`. Only the coordinator
+ * and the user move a line, so `add` always starts outside Next deploy.
+ */
+export const ProjectStatusTrack = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("fact"), text: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literal("link"), agents: Schema.Array(ThreadId) }),
+  Schema.Struct({
+    kind: Schema.Literal("add"),
+    title: TrimmedNonEmptyString,
+    summary: TrimmedNonEmptyString,
+    agents: Schema.Array(ThreadId),
+    reason: TrimmedNonEmptyString,
+  }),
+]);
+export type ProjectStatusTrack = typeof ProjectStatusTrack.Type;
+
+/**
+ * The app's own write to a Status line: a fact it observed, or routine upkeep.
+ * Server only, so no client, tool or linked machine can send it. `fact` adds
+ * history and never changes the line, so it is not refused for a changed
+ * `expectedRevision`. `link` is. `add` expects null.
+ */
+const ProjectStatusTrackCommand = Schema.Struct({
+  type: Schema.Literal("project.status.track"),
+  commandId: CommandId,
+  projectId: ProjectId,
+  statusId: ProjectStatusId,
+  createdAt: IsoDateTime,
+  expectedRevision: Schema.NullOr(IsoDateTime),
+  track: ProjectStatusTrack,
+});
+
 /** A version-checked user action on a Status row. Server only. */
 const ProjectStatusActionCommand = Schema.Struct({
   type: Schema.Literal("project.status.action"),
@@ -2347,14 +2393,16 @@ const ProjectStatusActionCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-/** Server sweep only. A null version denotes a timed dismissal outside Next deploy. */
-const ProjectStatusExpireCommand = Schema.Struct({
-  type: Schema.Literal("project.status.expire"),
+/** The app closes finished work a confirmed release contains. Server only. */
+const ProjectStatusCloseCommand = Schema.Struct({
+  type: Schema.Literal("project.status.close"),
   commandId: CommandId,
   projectId: ProjectId,
   statusId: ProjectStatusId,
   updatedAt: IsoDateTime,
-  deployVersion: Schema.NullOr(TrimmedNonEmptyString),
+  as: ProjectStatusClosedAs,
+  /** The line kept in the row's history. */
+  text: TrimmedNonEmptyString,
   createdAt: IsoDateTime,
 });
 
@@ -2546,7 +2594,8 @@ const InternalOrchestrationCommand = Schema.Union([
   TaskAgentHandoffCommand,
   TaskSyncApplyCommand,
   ProjectStatusSetCommand,
-  ProjectStatusExpireCommand,
+  ProjectStatusCloseCommand,
+  ProjectStatusTrackCommand,
   ProjectStatusDeadlineCommand,
   ProjectStatusActionCommand,
   ProjectScheduleRecordCommand,
@@ -2957,6 +3006,8 @@ export const OrchestrationEventMetadata = Schema.Struct({
       peerCreatedAt: IsoDateTime,
     }),
   ),
+  /** The local thread whose `project.status.set` wrote this row. */
+  statusAuthor: Schema.optionalKey(ThreadId),
   /** Authenticated local toolkit sender, never inferred from message contents. */
   localAgentSender: Schema.optionalKey(ThreadId),
   remoteManager: Schema.optionalKey(RemoteManagerIdentity),

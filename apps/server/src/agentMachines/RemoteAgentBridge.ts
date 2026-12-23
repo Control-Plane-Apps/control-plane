@@ -76,6 +76,7 @@ import {
   resumedResult,
   remoteStartFailureDetail,
 } from "./remoteAgentState.ts";
+import { makeLinkedProgress } from "../statusBoard/linkedProgress.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
 
 export const BRIDGE_ACTIVE_INTERVAL = Duration.seconds(3);
@@ -133,6 +134,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const sql = Option.getOrNull(yield* Effect.serviceOption(SqlClient.SqlClient));
   const environment = Option.getOrNull(yield* Effect.serviceOption(ServerEnvironment));
   const context = yield* makePlacedAgentContextLoader;
+  const progress = yield* makeLinkedProgress((id) =>
+    machines.shell(id).pipe(Effect.map((shell) => shell.threads)),
+  );
   // Coalesce wakes without blocking result collection on linked placement.
   const wakes = yield* Queue.sliding<void>(1);
   const wakeBacklog = Effect.asVoid(Queue.offer(wakes, undefined));
@@ -1421,6 +1425,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }
     backoffMs.delete(machineId);
     nextPollAt.delete(machineId);
+    progress.observe(machineId, snapshot.success.threads);
 
     for (const observed of records) {
       let record = observed;
@@ -1942,6 +1947,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     start: () =>
       Effect.gen(function* () {
         yield* forkParked(Queue.take(wakes).pipe(Effect.andThen(drainBacklog), Effect.forever));
+        yield* forkParked(progress.run);
         yield* forkParked(loop);
       }),
     pollOnce,
