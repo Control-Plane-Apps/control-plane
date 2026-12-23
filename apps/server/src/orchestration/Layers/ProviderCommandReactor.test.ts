@@ -5453,6 +5453,47 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
+    it("reports a restart once when a message waits behind a rotating one", async () => {
+      const folder = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-rotation-"));
+      createdBaseDirs.add(folder);
+      const database = NodePath.join(folder, "state.sqlite");
+      let copied = false;
+      const t: Fixture = await rotationHarness({
+        duringStart: () =>
+          Effect.suspend(() => {
+            if (copied) return Effect.void;
+            copied = true;
+            return Effect.promise(() =>
+              dispatchUserTurn(t.harness, { id: "waiting", text: "waiting" }),
+            ).pipe(Effect.andThen(run(t, t.sql`VACUUM INTO ${database}`)), Effect.asVoid);
+          }),
+      });
+      await t.send("rotating");
+      await waitFor(() => copied && t.delivered.length > 0);
+      await closeHarness();
+      const restarted = await rotationHarness({ database, restarted: true });
+      // The waiting message took the thread's only pending slot.
+      expect((await restarted.reports()).pending).toEqual([
+        { pending_message_id: "user-message-waiting" },
+      ]);
+      for (const _ of [1, 2]) {
+        await restarted.coldStart();
+        // A thread caught while starting gets one error on its session, not one per message.
+        expect(await restarted.reports()).toEqual({
+          pending: [],
+          failures: [],
+          session: {
+            status: "error",
+            lastError: expect.stringContaining("did not survive a server restart"),
+          },
+        });
+      }
+      expect(restarted.delivered).toEqual([]);
+      await restarted.send("after restart");
+      await waitFor(() => restarted.delivered.length === 1);
+      expect(restarted.delivered).toEqual([{ id: "source", input: "after restart" }]);
+    });
+
     it.each([true, false])(
       "says when a new session replaces a lost conversation (source saved=%s)",
       async (sourceSaved) => {
