@@ -205,6 +205,7 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
       : {}),
     ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
     ...(input.clearDecision !== undefined ? { clearDecision: input.clearDecision } : {}),
+    ...(input.close !== undefined ? { close: input.close } : {}),
   };
 }
 
@@ -363,11 +364,13 @@ export const makeStatusCore = Effect.gen(function* () {
   ) =>
     Effect.gen(function* () {
       const nowMs = Date.parse(DateTime.formatIso(yield* DateTime.now));
+      const statuses = yield* readStatuses(projectId);
+      // Finished work stays listed until it is shipped or closed.
       const rows = (yield* inspectBoard(
         projectId,
-        yield* readStatuses(projectId),
+        input.includeHidden ? statuses : statuses.filter((s) => !s.dismissedAt && !s.scheduleId),
         nowMs,
-        input.includeHidden,
+        true,
       )).filter((row) => !input.stale || row.stale !== undefined);
       const stalled = rows.flatMap(({ status, stall }) =>
         stall ? [{ id: status.id, reason: stall.reason }] : [],
@@ -399,6 +402,7 @@ export const makeStatusCore = Effect.gen(function* () {
             projectId,
             actorThreadId,
             ...(writer.remoteActor !== undefined ? { remoteActor: writer.remoteActor } : {}),
+            ...(input.revision !== undefined ? { expectedRevision: input.revision } : {}),
             change,
             createdAt,
           },
@@ -547,11 +551,12 @@ export const makeStatusHandlers = Effect.gen(function* () {
           if (
             input.deployVersion !== undefined ||
             input.nextDeploy !== undefined ||
-            input.outcomes !== undefined
+            input.outcomes !== undefined ||
+            input.close !== undefined
           )
             return yield* new AgentToolFailedError({
               detail:
-                "Only the owning Project coordinator can set deployment membership or outcomes.",
+                "Only the owning Project coordinator can set deployment membership or outcomes, or close work.",
             });
           // Older hosts accept unrestricted status.set. Never retry with that op.
           const { assistant } = yield* settings.getSettings.pipe(Effect.mapError(readFailed));

@@ -199,12 +199,31 @@ export function statusRemoteAgentLabel(
   return `${agent.title} · ${state} · ${agent.machineLabel}`;
 }
 
+/** Why finished work left the board: it shipped, or there was nothing to deploy. */
+export const ProjectStatusClosedAs = Schema.Literals(["shipped", "closed"]);
+export type ProjectStatusClosedAs = typeof ProjectStatusClosedAs.Type;
+
+/** `release` is the app recording a release it confirmed. */
+export const ProjectStatusClosed = Schema.Struct({
+  at: IsoDateTime,
+  as: ProjectStatusClosedAs,
+  by: Schema.Literals(["coordinator", "release"]),
+});
+export type ProjectStatusClosed = typeof ProjectStatusClosed.Type;
+
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
   nextDeploy: Schema.optionalKey(Schema.Boolean),
   deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
   /** The coordinator chose `deployVersion`, so late work never moves it. */
   deployVersionExplicit: Schema.optionalKey(Schema.Boolean),
+  /** The target the app removed when it moved this line out of Next deploy. Moving it back restores it. */
+  removedDeploy: Schema.optionalKey(
+    Schema.Struct({
+      version: TrimmedNonEmptyString,
+      explicit: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
   outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
   questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
@@ -229,10 +248,12 @@ export const ProjectStatus = Schema.Struct({
   doneAt: Schema.optional(IsoDateTime),
   updatedAt: IsoDateTime,
   /**
-   * A manual or automatic dismissal hides this finished workstream, and
-   * any coordinator write that moves the record off `done` clears it.
+   * Hides this finished workstream: the user checked it off, or it was
+   * closed. Any coordinator write that moves the record off `done` clears it.
    */
   dismissedAt: Schema.optional(IsoDateTime),
+  /** Always set with `dismissedAt`, the only one of the two older clients read. */
+  closed: Schema.optionalKey(ProjectStatusClosed),
 });
 export type ProjectStatus = typeof ProjectStatus.Type;
 
@@ -413,6 +434,8 @@ export const ProjectStatusChange = Schema.Union([
     deadline: Schema.optional(Schema.NullOr(IsoDateTime)),
     pinned: Schema.optional(Schema.Boolean),
     clearDecision: Schema.optional(Schema.Boolean),
+    /** Takes a done row off the board, or puts it back. */
+    close: Schema.optionalKey(Schema.Literals(["shipped", "closed", "reopen"])),
   }),
   Schema.Struct({ kind: Schema.Literal("remove"), id: ProjectStatusId }),
 ]);
