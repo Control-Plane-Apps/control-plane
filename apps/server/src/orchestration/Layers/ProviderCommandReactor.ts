@@ -25,7 +25,16 @@ import {
 } from "../../agentMachines/linkedQuestions.ts";
 import { RemoteAgentStore, RemoteAgentStoreError } from "../../agentMachines/RemoteAgentStore.ts";
 import { buildRotationContext, readyWorkContext } from "../rotationContext.ts";
-import { rotationIdle, rotationPolicy, sessionKey, sessionRotation } from "../sessionRotation.ts";
+import {
+  claudeReplySaved,
+  readRotationSource,
+  type RotationSource,
+  rotationIdle,
+  rotationPolicy,
+  rotationSourcePayload,
+  sessionKey,
+  sessionRotation,
+} from "../sessionRotation.ts";
 import { ServerConfig } from "../../config.ts";
 import { ClaudePlanChoiceStore } from "../../claudePlans/choiceStore.ts";
 
@@ -100,7 +109,11 @@ import {
 } from "../../provider/assistantRuntime.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { ProviderRegistry } from "../../provider/Services/ProviderRegistry.ts";
-import { ProviderSessionDirectory } from "../../provider/Services/ProviderSessionDirectory.ts";
+import {
+  ProviderSessionDirectory,
+  type ProviderRuntimeBinding,
+} from "../../provider/Services/ProviderSessionDirectory.ts";
+import { CLAUDE_CONVERSATION_MISSING } from "../../provider/claudeResume.ts";
 import {
   formatProviderHandoff,
   MIN_PROVIDER_HANDOFF_CHARS,
@@ -188,6 +201,18 @@ function mapProviderSessionStatusToOrchestrationStatus(
     default:
       return "ready";
   }
+}
+
+/** Whether a failed send proves that the provider never received the turn. */
+function refusedBeforeDispatch(cause: Cause.Cause<unknown>) {
+  const only = cause.reasons.length === 1 ? cause.reasons[0] : undefined;
+  if (!only || !Cause.isFailReason(only)) return false;
+  return (
+    // ProviderService validates every send before it calls the adapter.
+    (isProviderValidationError(only.error) &&
+      only.error.operation === "ProviderService.sendTurn") ||
+    (isProviderAdapterValidationError(only.error) && only.error.modelRefusedBeforeSend === true)
+  );
 }
 
 const turnStartKeyForEvent = (event: ProviderIntentEvent): string =>
@@ -823,6 +848,7 @@ const make = Effect.gen(function* () {
       failed: "Coordinator session rotation failed",
     };
     let started = false;
+    let bound = false;
     let outcome: "cancelled" | "failed" | undefined;
     const append = (state: keyof typeof labels) =>
       Effect.gen(function* () {
@@ -849,6 +875,11 @@ const make = Effect.gen(function* () {
         started = true;
         return append("started");
       }),
+      /** This turn's rotation bound a replacement that has not taken the turn yet. */
+      bind: () => {
+        bound = true;
+      },
+      isBound: () => bound,
       cancel: () => {
         outcome = "cancelled";
       },
@@ -862,6 +893,69 @@ const make = Effect.gen(function* () {
       },
     };
   };
+
+  const saveRotationSource = (binding: ProviderRuntimeBinding, source: RotationSource | null) =>
+    sessionDirectory.upsert({
+      threadId: binding.threadId,
+      provider: binding.provider,
+      ...(binding.providerInstanceId !== undefined
+        ? { providerInstanceId: binding.providerInstanceId }
+        : {}),
+      runtimePayload: rotationSourcePayload(source),
+    });
+
+  /** Puts the binding back on the conversation a rotation was leaving. Sends nothing. */
+  const restoreRotationSource = Effect.fnUntraced(function* (
+    binding: ProviderRuntimeBinding,
+    source: { readonly key: string; readonly cursor: unknown },
+  ) {
+    yield* sessionDirectory.upsert({
+      threadId: binding.threadId,
+      provider: binding.provider,
+      ...(binding.providerInstanceId !== undefined
+        ? { providerInstanceId: binding.providerInstanceId }
+        : {}),
+      resumeCursor: source.cursor,
+      status: "stopped",
+      runtimePayload: rotationSourcePayload(null),
+    });
+    yield* rotation.cancel(binding.threadId, source.key);
+    yield* Effect.logWarning("Unfinished session rotation restored its source", {
+      threadId: binding.threadId,
+    });
+  });
+
+  /**
+   * Abandons a bound replacement whose first turn was certainly not delivered.
+   * `refused` covers a send the provider rejected before dispatch. If this
+   * fails, the saved source lets the next start finish the restore.
+   */
+  const abandonRotation = (threadId: ThreadId, refused = false) =>
+    Effect.gen(function* () {
+      const load = sessionDirectory.getBinding(threadId).pipe(Effect.map(Option.getOrUndefined));
+      let binding = yield* load;
+      const saved = readRotationSource(binding?.runtimePayload);
+      if (binding && saved?.sent && refused) {
+        yield* saveRotationSource(binding, { ...saved, sent: false });
+        binding = yield* load;
+      }
+      const source = binding && (yield* rotation.unfinished(binding));
+      if (!binding || !source || source.sent) return;
+      const live = (yield* providerService.listSessions()).find((s) => s.threadId === threadId);
+      // Another message may already be running on the replacement.
+      if (live?.activeTurnId || live?.status === "running") return;
+      if (live) yield* providerService.stopSession({ threadId }, "rotation");
+      yield* restoreRotationSource(binding, source);
+    }).pipe(Effect.ignoreCause({ log: true, message: "Failed to restore the rotation source" }));
+
+  /** Records that the replacement may hold a turn. Returns whether this call recorded it. */
+  const markRotationSent = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+    const source = readRotationSource(binding?.runtimePayload);
+    if (!binding || !source || source.sent) return false;
+    yield* saveRotationSource(binding, { ...source, sent: true });
+    return true;
+  });
 
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
     threadId: ThreadId,
@@ -937,7 +1031,23 @@ const make = Effect.gen(function* () {
     const preferredProvider: ProviderDriverKind = desiredDriverKind;
     // The binding, not the thread's model selection, records who holds the native
     // conversation: clients update the selection before the turn that switches.
-    const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+    let binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+    // A restart or a failed cleanup can leave the binding on a replacement
+    // that never took a turn. Return to the source before anything resumes it.
+    let unfinished =
+      binding && !activeSession && !moveRestart ? yield* rotation.unfinished(binding) : undefined;
+    if (binding && unfinished && !unfinished.sent) {
+      yield* restoreRotationSource(binding, unfinished);
+      unfinished = undefined;
+      binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
+    }
+    // A saved reply proves the replacement resumes by itself.
+    if (
+      binding &&
+      readRotationSource(binding.runtimePayload) &&
+      claudeReplySaved(binding.resumeCursor)
+    )
+      yield* saveRotationSource(binding, null);
     const project = yield* resolveProject(thread.projectId);
     const manager = project !== undefined && agentManagerRole(project, thread) !== null;
     const cursor = activeSession?.resumeCursor ?? binding?.resumeCursor;
@@ -1113,7 +1223,9 @@ const make = Effect.gen(function* () {
         Effect.catch((error) => {
           if (
             !isProviderAdapterRequestError(error) ||
-            error.method !== "claude.account.resume" ||
+            !accountChanged ||
+            (error.method !== "claude.account.resume" &&
+              error.method !== CLAUDE_CONVERSATION_MISSING) ||
             !binding
           ) {
             return Effect.fail(error);
@@ -1298,6 +1410,7 @@ const make = Effect.gen(function* () {
       ) &&
       sourceKey &&
       binding &&
+      !unfinished &&
       sameInstance &&
       !accountChanged &&
       binding.providerInstanceId === desiredInstanceId &&
@@ -1388,12 +1501,16 @@ const make = Effect.gen(function* () {
             ...binding,
             resumeCursor: cursor,
             status: "stopped",
+            runtimePayload: rotationSourcePayload(null),
           });
           yield* Effect.gen(function* () {
+            // Saved first, so a crash anywhere past this point can be undone.
+            yield* saveRotationSource(binding, { cursor, sent: false });
             if (live) yield* providerService.stopSession({ threadId }, "rotation");
             const fresh = yield* spawnProviderSession({ fresh: true });
             yield* verify(fresh, false);
             yield* bindSessionToThread(fresh);
+            options?.rotationActivity?.bind();
           }).pipe(
             Effect.catch(() =>
               Effect.gen(function* () {
@@ -1404,6 +1521,7 @@ const make = Effect.gen(function* () {
                     sourceKey
                 ) {
                   yield* verify(remaining, true);
+                  yield* saveRotationSource(binding, null);
                 } else {
                   if (remaining) {
                     if (
@@ -1525,7 +1643,26 @@ const make = Effect.gen(function* () {
       return { manager };
     }
 
-    const startedSession = yield* startProviderSession(undefined);
+    // The replacement may have taken its turn before a crash. Claude alone knows
+    // whether it was saved. Only a confirmed absence returns to the source, and
+    // a missing source stops with that error instead of starting empty.
+    const startedSession =
+      binding && unfinished && sameInstance && !accountChanged
+        ? yield* spawnProviderSession({ verifyClaudeResume: true }).pipe(
+            Effect.catch((error) =>
+              isProviderAdapterRequestError(error) && error.method === CLAUDE_CONVERSATION_MISSING
+                ? restoreRotationSource(binding, unfinished).pipe(
+                    Effect.andThen(
+                      spawnProviderSession({
+                        resumeCursor: unfinished.cursor,
+                        verifyClaudeResume: true,
+                      }),
+                    ),
+                  )
+                : Effect.fail(error),
+            ),
+          )
+        : yield* startProviderSession(undefined);
     yield* bindSessionToThread(startedSession);
     return { manager };
   });
@@ -2619,6 +2756,9 @@ const make = Effect.gen(function* () {
       interactionMode: event.payload.interactionMode,
       createdAt: event.payload.createdAt,
     }).pipe(
+      Effect.onError(() =>
+        activity.isBound() ? abandonRotation(event.payload.threadId) : Effect.void,
+      ),
       Effect.onExit((exit) => activity.finish(exit)),
       Effect.map(Option.some),
       Effect.catchCause((cause) => {
@@ -2653,6 +2793,8 @@ const make = Effect.gen(function* () {
         : [];
     const deliveringRotation = sendTurnRequest.value.acknowledgeRotation !== undefined;
     if (deliveringRotation) sendingRotation.add(thread.id);
+    let dispatched = false;
+    let markedSent = false;
     const send = withProjectWriter(
       sql,
       thread.projectId,
@@ -2804,6 +2946,8 @@ const make = Effect.gen(function* () {
             return yield* Effect.interrupt;
           }
         }
+        markedSent = yield* markRotationSent(thread.id);
+        dispatched = true;
         if (linked) resultDelivery = "uncertain";
         return yield* phaseAuthorized || requiredModel !== undefined
           ? providerService.sendTurn(input, {
@@ -2814,7 +2958,17 @@ const make = Effect.gen(function* () {
           : answerTurnId
             ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
             : providerService.sendTurn(input);
-      }),
+      }).pipe(
+        // An error after dispatch may still have delivered the turn. Keep the
+        // replacement then, and let the next start check what it saved.
+        Effect.onError((cause) => {
+          if (!activity.isBound()) return Effect.void;
+          if (!dispatched) return abandonRotation(thread.id);
+          return markedSent && refusedBeforeDispatch(cause)
+            ? abandonRotation(thread.id, true)
+            : Effect.void;
+        }),
+      ),
       "provider",
     ).pipe(
       Effect.tap((accepted) => {

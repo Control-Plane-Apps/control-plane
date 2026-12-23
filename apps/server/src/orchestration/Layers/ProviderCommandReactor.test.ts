@@ -174,7 +174,7 @@ describe("ProviderCommandReactor", () => {
   const createdStateDirs = new Set<string>();
   const createdBaseDirs = new Set<string>();
 
-  afterEach(async () => {
+  const closeHarness = async () => {
     if (scope) {
       await Effect.runPromise(Scope.close(scope, Exit.void));
     }
@@ -183,6 +183,10 @@ describe("ProviderCommandReactor", () => {
       await runtime.dispose();
     }
     runtime = null;
+  };
+
+  afterEach(async () => {
+    await closeHarness();
     for (const stateDir of createdStateDirs) {
       NodeFS.rmSync(stateDir, { recursive: true, force: true });
     }
@@ -4806,6 +4810,7 @@ describe("ProviderCommandReactor", () => {
       const provider = ProviderDriverKind.make(kind);
       const instanceId = ProviderInstanceId.make(kind);
       const disk = options.disk ?? new Set(["source"]);
+      const unsaved = new Set<string>();
       const delivered: Array<{ id: string; input: string }> = [];
       const model = kind === "codex" ? "gpt-5-codex" : "claude-sonnet";
       let spawned = 0;
@@ -4834,6 +4839,8 @@ describe("ProviderCommandReactor", () => {
                 detail: missing,
               });
             const id = resume ?? `replacement-${++spawned}`;
+            if (resume) unsaved.delete(id);
+            else unsaved.add(id);
             yield* prepareAssistantRuntime({
               threadId,
               projection: harness.snapshotQuery,
@@ -4853,21 +4860,22 @@ describe("ProviderCommandReactor", () => {
             return { ...session, resumeCursor };
           }),
       });
-      harness.sendTurn.mockImplementation((raw) =>
-        Effect.gen(function* () {
-          const id = idOf(harness.runtimeSessions.at(-1)?.resumeCursor)!;
-          const resumed = !id.startsWith("replacement") || spawned === 0;
-          if (resumed && !disk.has(id))
-            return yield* new ProviderAdapterRequestError({
-              provider,
-              method: "turn/start",
-              detail: missing,
-            });
-          if (options.duringSend) yield* options.duringSend(id);
-          disk.add(id);
-          delivered.push({ id, input: (raw as { input: string }).input });
-          return { threadId, turnId: asTurnId(`turn-${delivered.length}`) };
-        }).pipe(Effect.orDie),
+      harness.sendTurn.mockImplementation(
+        (raw) =>
+          Effect.gen(function* () {
+            const id = idOf(harness.runtimeSessions.at(-1)?.resumeCursor)!;
+            // The real process only finds out after the session looked ready.
+            if (!unsaved.has(id) && !disk.has(id))
+              return yield* new ProviderAdapterRequestError({
+                provider,
+                method: "turn/start",
+                detail: missing,
+              });
+            if (options.duringSend) yield* options.duringSend(id);
+            disk.add(id);
+            delivered.push({ id, input: (raw as { input: string }).input });
+            return { threadId, turnId: asTurnId(`turn-${delivered.length}`) };
+          }) as never,
       );
       const sql = await harness.runEffect(Effect.service(SqlClient.SqlClient));
       if (!options.restarted) {
@@ -4936,11 +4944,15 @@ describe("ProviderCommandReactor", () => {
           await dispatchUserTurn(harness, { id, text: id });
           await harness.drain();
         },
-        sentOnce: (count: number) => waitFor(() => delivered.length >= count),
-        failures: async () =>
-          ((await readThread(harness))?.activities ?? []).filter(
-            (item) => item.kind === "provider.turn.start.failed",
-          ),
+        crash: () => harness.runtimeSessions.splice(0),
+        failed: async (count: number) => {
+          const read = async () =>
+            ((await readThread(harness))?.activities ?? [])
+              .filter((item) => item.kind === "provider.turn.start.failed")
+              .map((item) => (item.payload as { detail: string }).detail);
+          await waitFor(async () => (await read()).length >= count);
+          return read();
+        },
         state: async () => {
           const binding = Option.getOrThrow(
             await harness.runEffect(harness.sessionDirectory.getBinding(threadId)),
@@ -4955,28 +4967,253 @@ describe("ProviderCommandReactor", () => {
       };
     }
 
-    it("restores the source conversation when a Stop refuses the first turn", async () => {
-      const t: Awaited<ReturnType<typeof rotationHarness>> = await rotationHarness({
-        duringStart: (id) =>
-          id === "source"
-            ? Effect.void
-            : t.harness.engine
-                .dispatch({
-                  type: "thread.session.stop",
-                  commandId: CommandId.make("stop-in-rotation"),
-                  threadId,
-                  createdAt: now,
-                })
-                .pipe(Effect.orDie, Effect.asVoid),
-      });
-      await t.send("refused");
-      expect(await t.state()).toEqual({
-        cursor: cursorFor("claudeAgent", "source"),
-        handoff: null,
-      });
-      expect((await readThread(t.harness))?.session?.status).toBe("stopped");
-      expect(t.delivered).toEqual([]);
+    type Fixture = Awaited<ReturnType<typeof rotationHarness>>;
+    const atSource = (kind: Kind = "claudeAgent") => ({
+      cursor: cursorFor(kind, "source"),
+      handoff: null,
     });
+    const texts = (t: Fixture) => t.delivered.map((turn) => turn.input);
+    const run = <A, E>(t: Fixture, effect: Effect.Effect<A, E, SqlClient.SqlClient>) =>
+      Effect.promise(() => t.harness.runEffect(effect));
+    const lost = new ProviderAdapterRequestError({
+      provider: "claudeAgent",
+      method: "turn/start",
+      detail: "synthetic connection loss",
+    });
+
+    it.each(["claudeAgent", "codex"] as const)("still completes a rotation (%s)", async (kind) => {
+      const t = await rotationHarness({ kind });
+      await t.send("first");
+      await waitFor(async () => (await t.state()).handoff === null);
+      expect(t.delivered).toEqual([
+        { id: "replacement-1", input: expect.stringContaining("<work_snapshot>") },
+      ]);
+      expect(texts(t)[0]).toContain("first");
+      expect(idOf((await t.state()).cursor)).toBe("replacement-1");
+    });
+
+    it("stays on the source when the rotation fails before it is prepared", async () => {
+      const t = await rotationHarness({
+        placements: Effect.fail(new RemoteAgentStoreError({ detail: "unavailable" })),
+      });
+      await t.send("first");
+      await waitFor(() => t.delivered.length === 1);
+      expect(t.delivered).toEqual([{ id: "source", input: "first" }]);
+      expect(await t.state()).toEqual(atSource());
+      expect(t.harness.startSession).not.toHaveBeenCalled();
+    });
+
+    it("stays on the source when work arrives after the rotation is prepared", async () => {
+      const t = await rotationHarness({});
+      await t.harness.runEffect(t.sql`CREATE TRIGGER hold_rotation
+        AFTER INSERT ON provider_session_rotation WHEN NEW.handoff IS NOT NULL BEGIN
+          UPDATE projection_threads SET pending_user_input_count=1 WHERE thread_id=NEW.thread_id;
+        END`);
+      await t.send("first");
+      await waitFor(() => t.delivered.length === 1);
+      expect(t.delivered).toEqual([{ id: "source", input: "first" }]);
+      expect(await t.state()).toEqual(atSource());
+    });
+
+    it.each(["stop", "approval", "newer message", "brief unavailable"] as const)(
+      "restores the source when the replacement is refused its first turn (%s)",
+      async (reason) => {
+        let interfere = true;
+        let bound = false;
+        const t: Fixture = await rotationHarness({
+          placements: Effect.suspend(() =>
+            reason === "brief unavailable" && bound && interfere
+              ? Effect.fail(new RemoteAgentStoreError({ detail: "unavailable" }))
+              : Effect.succeed([]),
+          ),
+          duringStart: (id) =>
+            Effect.gen(function* () {
+              if (id === "source" || !interfere) return;
+              bound = true;
+              if (reason === "stop")
+                yield* t.harness.engine
+                  .dispatch({
+                    type: "thread.session.stop",
+                    commandId: CommandId.make("stop-in-rotation"),
+                    threadId,
+                    createdAt: now,
+                  })
+                  .pipe(Effect.orDie);
+              if (reason === "approval")
+                yield* run(
+                  t,
+                  t.sql`INSERT INTO projection_pending_approvals
+                    (request_id,thread_id,status,created_at)
+                    VALUES ('hold',${threadId},'pending',${now})`,
+                );
+              if (reason === "newer message") {
+                interfere = false;
+                yield* Effect.promise(() =>
+                  dispatchUserTurn(t.harness, { id: "newer", text: "newer" }),
+                );
+              }
+            }),
+        });
+        await t.send("refused");
+        await t.failed(1);
+        if (reason !== "newer message") {
+          expect(await t.state()).toEqual(atSource());
+          expect(t.harness.runtimeSessions).toEqual([]);
+          expect(t.delivered).toEqual([]);
+          expect((await readThread(t.harness))?.session?.status).toBe(
+            reason === "stop" ? "stopped" : "error",
+          );
+          interfere = false;
+          await t.harness.runEffect(t.sql`DELETE FROM projection_pending_approvals`);
+          await t.send("newer");
+        }
+        await waitFor(() => t.delivered.length > 0);
+        expect(t.delivered).toHaveLength(1);
+        expect(texts(t)[0]).toContain("newer");
+        expect(texts(t)[0]).not.toContain("refused");
+        // A stopped thread is idle, so its overdue rotation runs again and completes.
+        expect(t.delivered[0]?.id).toBe(reason === "stop" ? "replacement-2" : "source");
+      },
+    );
+
+    it.each(["claudeAgent", "codex"] as const)(
+      "restores the source when the provider refuses the send before dispatch (%s)",
+      async (kind) => {
+        const t = await rotationHarness({
+          kind,
+          duringSend: (id) =>
+            id === "source"
+              ? Effect.void
+              : Effect.fail(
+                  new ProviderValidationError({
+                    operation: "ProviderService.sendTurn",
+                    issue: "synthetic refusal",
+                  }),
+                ),
+        });
+        await t.send("refused");
+        await t.failed(1);
+        expect(await t.state()).toEqual(atSource(kind));
+        await t.send("next");
+        await waitFor(() => t.delivered.length === 1);
+        expect(t.delivered).toEqual([{ id: "source", input: "next" }]);
+      },
+    );
+
+    it.each([false, true])(
+      "never resends a turn the replacement may have taken (saved=%s)",
+      async (saved) => {
+        let failing = true;
+        const t: Fixture = await rotationHarness({
+          duringSend: (id) =>
+            Effect.suspend(() => {
+              if (!failing) return Effect.void;
+              failing = false;
+              if (saved) t.disk.add(id);
+              return Effect.fail(lost);
+            }),
+        });
+        await t.send("uncertain");
+        await t.failed(1);
+        expect(idOf((await t.state()).cursor)).toBe("replacement-1");
+        expect((await t.state()).handoff).not.toBeNull();
+        t.crash();
+        await t.send("next");
+        await waitFor(() => t.delivered.length === 1);
+        expect(t.delivered[0]?.id).toBe(saved ? "replacement-1" : "source");
+        expect(texts(t)[0]).toContain("next");
+        expect(texts(t)[0]).not.toContain("uncertain");
+        await waitFor(async () => (await t.state()).handoff === null);
+      },
+    );
+
+    it("returns to the source when an accepted first turn was never saved", async () => {
+      const t = await rotationHarness({});
+      await t.send("accepted");
+      await waitFor(async () => (await t.state()).handoff === null && t.delivered.length === 1);
+      t.disk.delete("replacement-1");
+      t.crash();
+      await t.send("next");
+      await waitFor(() => t.delivered.length === 2);
+      expect(t.delivered[1]).toEqual({ id: "source", input: "next" });
+      expect(await t.state()).toEqual(atSource());
+    });
+
+    it.each([
+      ["claudeAgent", "before the first turn", false],
+      ["codex", "before the first turn", false],
+      ["claudeAgent", "during the first turn", false],
+      ["claudeAgent", "during the first turn", true],
+    ] as const)(
+      "recovers after a server restart (%s, %s, saved=%s)",
+      async (kind, point, saved) => {
+        const folder = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-rotation-"));
+        createdBaseDirs.add(folder);
+        const database = NodePath.join(folder, "state.sqlite");
+        // A copy taken mid-rotation is what a killed server leaves behind.
+        const snapshot = Effect.suspend(() => run(t, t.sql`VACUUM INTO ${database}`)).pipe(
+          Effect.asVoid,
+        );
+        const t: Fixture = await rotationHarness({
+          kind,
+          ...(point === "before the first turn"
+            ? { duringStart: () => snapshot }
+            : { duringSend: () => snapshot }),
+        });
+        await t.send("before restart");
+        await waitFor(() => t.delivered.length === 1);
+        await closeHarness();
+        const disk = new Set(saved ? ["source", "replacement-1"] : ["source"]);
+        const restarted = await rotationHarness({ kind, disk, database, restarted: true });
+        const left = await restarted.state();
+        expect(idOf(left.cursor)).toBe("replacement-1");
+        expect(left.handoff).not.toBeNull();
+        await restarted.send("after restart");
+        await waitFor(() => restarted.delivered.length === 1);
+        expect(restarted.delivered[0]?.id).toBe(saved ? "replacement-1" : "source");
+        expect(texts(restarted)[0]).toContain("after restart");
+        expect(texts(restarted)[0]).not.toContain("before restart");
+        if (!saved) expect(await restarted.state()).toEqual(atSource(kind));
+      },
+    );
+
+    it.each([true, false])(
+      "handles a thread already stranded by an older version (source saved=%s)",
+      async (sourceSaved) => {
+        const t = await rotationHarness({ disk: new Set(sourceSaved ? ["source"] : []) });
+        await t.harness.runEffect(
+          t.harness.sessionDirectory.upsert({
+            threadId,
+            provider: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            resumeCursor: cursorFor("claudeAgent", "replacement-0"),
+          }),
+        );
+        await t.harness.runEffect(t.sql`INSERT INTO provider_session_rotation
+          (thread_id,session_key,started_at,handoff,prepared_at)
+          VALUES (${threadId},'["claudeAgent","claudeAgent","source"]',${now},'brief',${now})`);
+        t.crash();
+        await t.send("next");
+        if (sourceSaved) {
+          await waitFor(() => t.delivered.length === 1);
+          expect(t.delivered).toEqual([{ id: "source", input: "next" }]);
+        } else {
+          expect(await t.failed(1)).toEqual([missing]);
+          expect(t.delivered).toEqual([]);
+          expect(t.harness.sendTurn).not.toHaveBeenCalled();
+        }
+        // Only resumes were tried. An empty conversation never replaces a lost one.
+        expect(
+          (t.harness.startSession.mock.calls as unknown[][]).some(
+            (call) => (call[2] as { fresh?: boolean } | undefined)?.fresh,
+          ),
+        ).toBe(false);
+        expect(await t.state()).toEqual({
+          cursor: { threadId, resume: "source" },
+          handoff: null,
+        });
+      },
+    );
   });
 
   it.each(["model", "startup", "transport", "native"])(

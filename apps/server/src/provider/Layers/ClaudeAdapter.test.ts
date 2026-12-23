@@ -1168,6 +1168,73 @@ describe("ClaudeAdapterLive", () => {
     );
   }
 
+  // The CLI answers a resume it cannot find with this result, then exits.
+  const refuseMissingConversation = (query: FakeClaudeQuery) => {
+    const text = `No conversation found with session ID: ${CLAUDE_ORIGINAL_SESSION_ID}`;
+    query.emit({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 0,
+      errors: [text],
+      session_id: CLAUDE_ORIGINAL_SESSION_ID,
+    } as unknown as SDKMessage);
+    query.fail(new Error(`Claude Code returned an error result: ${text}`));
+  };
+
+  for (const reason of ["missing", "signed out"] as const) {
+    it.effect(`tells a missing conversation from other resume failures (${reason})`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        harness.query.initializationResult = () => new Promise(() => {});
+        if (reason === "missing") refuseMissingConversation(harness.query);
+        else harness.query.fail(new Error("Not logged in"));
+        const error = yield* adapter
+          .startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            verifyClaudeResume: true,
+            resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderAdapterRequestError");
+        assert.equal(
+          error._tag === "ProviderAdapterRequestError" && error.method,
+          reason === "missing" ? "claude.resume.missing" : "claude.account.resume",
+        );
+        assert.isFalse(yield* adapter.hasSession(THREAD_ID));
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("reports a missing conversation once, in plain words", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "Continue", attachments: [] });
+      refuseMissingConversation(harness.query);
+      const errors = Array.from(yield* Fiber.join(events)).filter(
+        (event) => event.type === "runtime.error",
+      );
+      assert.equal(errors.length, 1);
+      assert.include(
+        errors[0]?.type === "runtime.error" ? errors[0].payload.message : "",
+        "Claude no longer has this conversation saved",
+      );
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("runs Claude SDK sessions with the configured CLAUDE_CONFIG_DIR", () => {
     const harness = makeHarness({ claudeConfig: { homePath: "~/.claude-work" } });
     return Effect.gen(function* () {
