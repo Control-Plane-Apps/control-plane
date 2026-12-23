@@ -8,7 +8,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { agentPushId } from "./agentProtocol.ts";
-import { rotationPolicy, sessionKey, sessionRotation } from "./sessionRotation.ts";
+import {
+  rotationPolicy,
+  rotationSourcePayload,
+  sessionKey,
+  sessionRotation,
+} from "./sessionRotation.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const threadId = ThreadId.make("manager");
@@ -138,6 +143,29 @@ it.layer(NodeSqliteClient.layerMemory())("reserved rotation turns", (it) => {
       yield* sql`INSERT INTO projection_pending_approvals (request_id,thread_id,status,created_at)
         VALUES ('hold',${threadId},'pending',${startedAt})`;
       assert.isFalse(yield* reserved(result, null));
+    }),
+  );
+});
+
+it.layer(NodeSqliteClient.layerMemory())("unfinished rotation", (it) => {
+  it.effect("never leaves a replacement whose cursor has a saved reply", () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const rotation = sessionRotation(yield* SqlClient.SqlClient);
+      const claude = ProviderDriverKind.make("claudeAgent");
+      const source = { threadId, resume: "source", resumeSessionAt: "last" };
+      const key = sessionKey(claude, "a", source)!;
+      yield* rotation.prepare(threadId, key, startedAt, "brief", startedAt);
+      const binding = {
+        threadId,
+        provider: claude,
+        providerInstanceId: "a",
+        resumeCursor: { threadId, resume: "replacement" },
+        runtimePayload: rotationSourcePayload({ cursor: source, sent: false }),
+      };
+      assert.deepEqual(yield* rotation.unfinished(binding), { key, cursor: source, sent: false });
+      const replied = { ...binding.resumeCursor, resumeSessionAt: "reply" };
+      assert.isUndefined(yield* rotation.unfinished({ ...binding, resumeCursor: replied }));
     }),
   );
 });

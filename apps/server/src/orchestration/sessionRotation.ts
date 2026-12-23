@@ -64,6 +64,8 @@ const ROTATION_SOURCE_KEY = "rotationSource";
 export interface RotationSource {
   readonly cursor: unknown;
   readonly sent: boolean;
+  /** A second message was sent, so refusing the first no longer proves the replacement unused. */
+  readonly shared?: boolean;
 }
 
 export const rotationSourcePayload = (source: RotationSource | null) => ({
@@ -74,7 +76,11 @@ export function readRotationSource(payload: unknown): RotationSource | undefined
   if (!payload || typeof payload !== "object" || !(ROTATION_SOURCE_KEY in payload)) return;
   const source = payload[ROTATION_SOURCE_KEY];
   return source && typeof source === "object" && "cursor" in source
-    ? { cursor: source.cursor, sent: !("sent" in source) || source.sent !== false }
+    ? {
+        cursor: source.cursor,
+        sent: !("sent" in source) || source.sent !== false,
+        ...("shared" in source && source.shared === true ? { shared: true } : {}),
+      }
     : undefined;
 }
 
@@ -181,7 +187,8 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
 
   /**
    * The conversation to return to when a binding names a replacement that never
-   * finished its first turn. Undefined when no rotation is unfinished. With
+   * finished its first turn. Undefined when no rotation is unfinished, or when
+   * the replacement has a saved reply and so holds the conversation. With
    * `sent`, the replacement may hold the turn, so use the source only once the
    * provider confirms the replacement was never saved.
    */
@@ -196,6 +203,7 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
     const cursor = binding.resumeCursor;
     const key = instance && sessionKey(binding.provider, instance, cursor);
     if (!key || !cursor || typeof cursor !== "object") return undefined;
+    if (binding.provider === "claudeAgent" && claudeReplySaved(cursor)) return undefined;
     const row = yield* read(binding.threadId);
     if (!row) return undefined;
     const saved = readRotationSource(binding.runtimePayload);
@@ -204,7 +212,7 @@ export function sessionRotation(sql: SqlClient.SqlClient) {
     if (saved && savedKey && savedKey === row.session_key && owed && !saved.sent)
       return { key: savedKey, ...saved };
     // Only Claude can name a conversation it never saved, and can confirm it.
-    if (binding.provider !== "claudeAgent" || claudeReplySaved(cursor)) return undefined;
+    if (binding.provider !== "claudeAgent") return undefined;
     if (saved && savedKey && savedKey !== key && (row.session_key === key || owed))
       return { key: savedKey, cursor: saved.cursor, sent: true };
     const rebuilt = owed ? claudeCursorFromKey(row.session_key, instance, cursor) : undefined;

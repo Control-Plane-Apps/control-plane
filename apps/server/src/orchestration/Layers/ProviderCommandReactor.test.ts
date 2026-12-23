@@ -5106,6 +5106,59 @@ describe("ProviderCommandReactor", () => {
     );
 
     it.each([
+      ["finished", "claudeAgent"],
+      ["finished", "codex"],
+      ["running", "claudeAgent"],
+      ["running", "codex"],
+    ] as const)(
+      "keeps a replacement that took a second message when the first is refused (%s, %s)",
+      async (second, kind) => {
+        let first = true;
+        const t: Fixture = await rotationHarness({
+          kind,
+          duringSend: () =>
+            Effect.gen(function* () {
+              if (!first) return;
+              first = false;
+              yield* Effect.promise(() => dispatchUserTurn(t.harness, { id: "b", text: "second" }));
+              yield* Effect.promise(() => waitFor(() => t.delivered.length === 1));
+              if (second === "running")
+                t.harness.runtimeSessions.push({
+                  ...t.harness.runtimeSessions.pop()!,
+                  status: "running",
+                  activeTurnId: asTurnId("turn-1"),
+                });
+              return yield* new ProviderValidationError({
+                operation: "ProviderService.sendTurn",
+                issue: "synthetic refusal",
+              });
+            }),
+        });
+        await t.send("first");
+        await t.failed(1);
+        expect(t.delivered.map((turn) => turn.id)).toEqual(["replacement-1"]);
+        expect(idOf((await t.state()).cursor)).toBe("replacement-1");
+        // The replacement goes away with its reply saved, as after a restart.
+        const replacement = cursorFor(kind, "replacement-1");
+        await t.harness.runEffect(
+          t.harness.sessionDirectory.upsert({
+            threadId,
+            provider: ProviderDriverKind.make(kind),
+            providerInstanceId: ProviderInstanceId.make(kind),
+            resumeCursor:
+              kind === "claudeAgent" ? { ...replacement, resumeSessionAt: "reply" } : replacement,
+          }),
+        );
+        t.crash();
+        await t.send("third");
+        await waitFor(() => t.delivered.length === 2);
+        expect(t.delivered[1]?.id).toBe("replacement-1");
+        // The refused message carried the work brief, so it is still owed.
+        expect(texts(t)[1]).toContain("<work_snapshot>");
+      },
+    );
+
+    it.each([
       ["agent result", "finished turn", true],
       ["agent result", "no turn", false],
       ["user message", "finished turn", false],

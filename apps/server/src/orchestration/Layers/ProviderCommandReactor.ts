@@ -928,23 +928,29 @@ const make = Effect.gen(function* () {
 
   /**
    * Abandons a bound replacement whose first turn was certainly not delivered.
-   * `refused` covers a send the provider rejected before dispatch. If this
-   * fails, the saved source lets the next start finish the restore.
+   * `refused` covers a send the provider rejected before dispatch, which undoes
+   * `sent` unless another message used the replacement too. If this fails, the
+   * saved source lets the next start finish the restore.
    */
   const abandonRotation = (threadId: ThreadId, refused = false) =>
     Effect.gen(function* () {
-      const load = sessionDirectory.getBinding(threadId).pipe(Effect.map(Option.getOrUndefined));
-      let binding = yield* load;
+      const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
       const saved = readRotationSource(binding?.runtimePayload);
-      if (binding && saved?.sent && refused) {
-        yield* saveRotationSource(binding, { ...saved, sent: false });
-        binding = yield* load;
-      }
-      const source = binding && (yield* rotation.unfinished(binding));
-      if (!binding || !source || source.sent) return;
       const live = (yield* providerService.listSessions()).find((s) => s.threadId === threadId);
-      // Another message may already be running on the replacement.
-      if (live?.activeTurnId || live?.status === "running") return;
+      if (
+        !binding ||
+        live?.activeTurnId ||
+        live?.status === "running" ||
+        (binding.provider === "claudeAgent" && claudeReplySaved(live?.resumeCursor))
+      )
+        return;
+      const undo = refused && saved?.sent && !saved.shared ? { ...saved, sent: false } : undefined;
+      const source = yield* rotation.unfinished(
+        undo ? { ...binding, runtimePayload: rotationSourcePayload(undo) } : binding,
+      );
+      if (!source || source.sent) return;
+      // Nothing is written until the replacement is known to be unused.
+      if (undo) yield* saveRotationSource(binding, undo);
       if (live) yield* providerService.stopSession({ threadId }, "rotation");
       yield* restoreRotationSource(binding, source);
     }).pipe(Effect.ignoreCause({ log: true, message: "Failed to restore the rotation source" }));
@@ -953,9 +959,12 @@ const make = Effect.gen(function* () {
   const markRotationSent = Effect.fnUntraced(function* (threadId: ThreadId) {
     const binding = Option.getOrUndefined(yield* sessionDirectory.getBinding(threadId));
     const source = readRotationSource(binding?.runtimePayload);
-    if (!binding || !source || source.sent) return false;
-    yield* saveRotationSource(binding, { ...source, sent: true });
-    return true;
+    if (!binding || !source || source.shared) return false;
+    yield* saveRotationSource(
+      binding,
+      source.sent ? { ...source, shared: true } : { ...source, sent: true },
+    );
+    return !source.sent;
   });
 
   const ensureSessionForThread = Effect.fn("ensureSessionForThread")(function* (
