@@ -110,6 +110,61 @@ import {
 } from "./Services/OrchestrationEngine.ts";
 
 /**
+ * User messages an exited server accepted but never recorded as started, oldest
+ * first. A thread keeps one pending slot and each new message replaces it, so
+ * the slot only finds the threads. Their messages come from the start requests
+ * after the last turn or Stop: an earlier one may have run inside that turn
+ * without a record of its own. Messages with any recorded outcome are left out.
+ */
+const lostUserMessages = (sql: SqlClient.SqlClient) =>
+  sql<{ threadId: string; requestId: string }>`
+    SELECT m.thread_id AS threadId, m.message_id AS requestId
+    FROM projection_turns p
+    JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    JOIN orchestration_events e ON e.aggregate_kind = 'thread' AND e.stream_id = p.thread_id
+      AND e.event_type = 'thread.turn-start-requested'
+      AND e.sequence > COALESCE((
+        SELECT ran.sequence FROM orchestration_events ran
+        WHERE ran.aggregate_kind = 'thread' AND ran.stream_id = p.thread_id
+          AND ran.event_type = 'thread.session-set'
+          AND json_extract(ran.payload_json, '$.session.status') IN ('running', 'stopped', 'interrupted')
+        ORDER BY ran.sequence DESC LIMIT 1
+      ), 0)
+      -- Settling and moving a thread also stop its session. Neither is a Stop.
+      AND e.sequence > COALESCE((
+        SELECT MAX(halt.sequence) FROM orchestration_events halt
+        WHERE halt.aggregate_kind = 'thread' AND halt.stream_id = p.thread_id
+          AND halt.event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+          AND (halt.command_id GLOB 'session-stop-for-settle:*'
+            OR halt.command_id GLOB 'cp-handoff-stop:*') IS NOT 1
+      ), 0)
+    JOIN projection_thread_messages m ON m.thread_id = p.thread_id
+      AND m.message_id = json_extract(e.payload_json, '$.messageId')
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
+      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND s.status IS NOT 'starting'
+      -- Retention drops old session events but keeps turns, so check those too.
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_turns ran
+        JOIN projection_thread_messages lm ON lm.message_id = ran.pending_message_id
+        WHERE ran.thread_id = m.thread_id AND ran.turn_id IS NOT NULL AND lm.rowid >= m.rowid
+      )
+      -- A message that still holds the slot was requested again after any failure.
+      AND (m.message_id = p.pending_message_id OR NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities done
+        WHERE done.thread_id = m.thread_id
+          AND done.kind IN ('provider.turn.start.failed', 'agent-send.dropped',
+            'provider.user-steer.accepted', 'context-compaction')
+          AND COALESCE(json_extract(done.payload_json, '$.requestId'),
+            json_extract(done.payload_json, '$.messageId')) = m.message_id
+      ))
+    GROUP BY m.thread_id, m.message_id
+    ORDER BY MIN(e.sequence)
+  `;
+
+/**
  * Cold process startup only, before any new starts can be dispatched. A
  * provider command accepted by the old process is not replayed. Fail that
  * request once instead of resending it or stealing a delayed live start.
@@ -119,6 +174,8 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
+  // Read before the recovery below releases any pending slot.
+  const lost = yield* lostUserMessages(sql);
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -281,18 +338,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   // The user's own messages are never replayed either: the start may have
   // reached the provider just before the exit. Say so on the message instead
   // of leaving it pending. A starting session is settled with its own error.
-  const messages = yield* sql<{ threadId: string; requestId: string }>`
-    SELECT p.thread_id AS threadId, p.pending_message_id AS requestId
-    FROM projection_turns p
-    JOIN projection_thread_messages m ON m.thread_id = p.thread_id AND m.message_id = p.pending_message_id
-    JOIN projection_threads t ON t.thread_id = p.thread_id
-    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
-    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
-      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
-      AND t.deleted_at IS NULL AND t.archived_at IS NULL
-      AND s.status IS NOT 'starting'
-  `;
-  for (const { threadId: thread, requestId } of messages) {
+  for (const { threadId: thread, requestId } of lost) {
     const threadId = ThreadId.make(thread);
     if (
       protectedThreads.has(threadId) ||
