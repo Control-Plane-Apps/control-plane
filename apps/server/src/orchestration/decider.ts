@@ -80,6 +80,7 @@ import {
   statusReplyEvents,
   requireOpenStatusQuestion,
 } from "./statusDecider.ts";
+import { decideStatusTrack } from "./statusTrackDecider.ts";
 import {
   decideTaskCreate,
   decideTaskDelete,
@@ -716,6 +717,9 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
     case "project.status.set":
       return yield* decideStatusSet(readModel, command, placements);
 
+    case "project.status.track":
+      return yield* decideStatusTrack(readModel, command, placements);
+
     case "project.status.deadline":
       return yield* decideStatusDeadline(readModel, command);
 
@@ -724,7 +728,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
 
     case "project.status.action":
       return yield* decideStatusAction(readModel, command);
-    case "project.status.expire":
+    case "project.status.close":
     case "project.status.dismiss":
       return yield* decideStatusDismiss(readModel, command);
 

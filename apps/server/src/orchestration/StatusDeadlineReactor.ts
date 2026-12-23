@@ -1,7 +1,3 @@
-import { FetchHttpClient } from "effect/unstable/http";
-import packageJson from "../../package.json" with { type: "json" };
-import { requirePeerIdentity } from "../agentMachines/AgentMachineClient.ts";
-import { includesRelease, statusExpiry } from "./statusDecider.ts";
 import {
   alreadyNotified,
   currentHandoffs,
@@ -30,7 +26,6 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   CommandId,
   isAutoAcceptArmed,
-  statusKindSince,
   MessageId,
   type OrchestrationEvent,
   type ProjectAssistant,
@@ -291,10 +286,6 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
   ].join("\n");
 }
 
-/** Every machine runs `target` or later. Null is a machine whose version could not be read. */
-export const fleetOnRelease = (target: string, versions: readonly (string | null)[]) =>
-  versions.every((version) => version !== null && includesRelease(version, target));
-
 export const make = Effect.gen(function* () {
   const linkedOwners = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
@@ -310,7 +301,6 @@ export const make = Effect.gen(function* () {
   let nextAtMs: number | null = null;
   let dirty = true;
   let nextRecovery = 0;
-  let nextDeployCheck = 0;
 
   const changedOwners = new Set<ThreadId>();
   let lastPaused = new Set<string>();
@@ -474,8 +464,7 @@ export const make = Effect.gen(function* () {
       paused.size !== lastPaused.size || fences.some((row) => !lastPaused.has(row.project_id));
     lastPaused = paused;
     // Receipt writes and linked settlement need not emit a local domain event.
-    const config = yield* settings.getSettings;
-    const stallMinutes = statusStallMinutesOf(config.statusStallMinutes);
+    const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
     // Status edits and routine progress receipts must not scan every assignment.
     const all = force || ownersChanged || nowMs >= nextRecovery;
     const changed = [...changedOwners];
@@ -539,67 +528,6 @@ export const make = Effect.gen(function* () {
     );
 
     nextAtMs = result.nextAtMs;
-    const schedule = (at: number) => {
-      nextAtMs = Math.min(nextAtMs ?? at, at);
-    };
-    const deploy: { projectId: ProjectId; status: ProjectStatus; version: string }[] = [];
-    const expire = (projectId: ProjectId, status: ProjectStatus, deployVersion: string | null) =>
-      isolated(
-        { projectId, status },
-        withProjectWriter(
-          sql,
-          projectId,
-          engine
-            .dispatch({
-              type: "project.status.expire",
-              commandId: CommandId.make(
-                `status-expire:${projectId}:${status.id}:${status.updatedAt}`,
-              ),
-              projectId,
-              statusId: status.id,
-              updatedAt: status.updatedAt,
-              deployVersion,
-              createdAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
-            })
-            .pipe(Effect.asVoid),
-          "status",
-        ),
-      );
-    for (const { projectId, assistant, deletedAt } of rows) {
-      if (deletedAt || !assistant || assistant.archivedAt || assistant.retiredAt || assistant.scope)
-        continue;
-      for (const status of assistant.statuses ?? []) {
-        if (status.state !== "done" || status.dismissedAt || status.scheduleId) continue;
-        const target = statusExpiry(status, nowMs);
-        if (target === null) yield* expire(projectId, status, null);
-        else if (target && includesRelease(packageJson.version, target))
-          deploy.push({ projectId, status, version: target });
-        else if (!status.nextDeploy) schedule(Date.parse(statusKindSince(status)) + 86_400_000);
-      }
-    }
-    // Later release targets are reconsidered at startup after a local update.
-    if (!deploy.length) return;
-    if (!force && nowMs < nextDeployCheck) {
-      schedule(nextDeployCheck);
-      return;
-    }
-    nextDeployCheck = nowMs + 60_000;
-    schedule(nextDeployCheck);
-    const machines = config.agentPlacement.machines;
-    const versions = yield* Effect.forEach(
-      Object.entries(machines),
-      ([id, { baseUrl }]) =>
-        requirePeerIdentity(baseUrl, id).pipe(
-          Effect.map((d) => d.serverVersion),
-          Effect.provide(FetchHttpClient.layer),
-          Effect.orElseSucceed(() => null),
-        ),
-      { concurrency: 4 },
-    );
-    const current = (yield* settings.getSettings).agentPlacement.machines;
-    if (Object.entries(current).some(([id, m]) => machines[id]?.baseUrl !== m.baseUrl)) return;
-    for (const { projectId, status, version } of deploy)
-      if (fleetOnRelease(version, versions)) yield* expire(projectId, status, version);
   });
 
   const runSweep = (force: boolean) =>

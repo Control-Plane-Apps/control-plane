@@ -134,6 +134,9 @@ Switch between **Next deploy** and **Everything else**, then select a workstream
 answer questions, or ask about that work. You can answer just some of the questions and
 return for the rest. Only the Project coordinator can post or change decisions.
 
+A checkmark means the work is finished and ready to ship, in the next deploy or a later one. It
+stays there until the coordinator marks it shipped, or closed if there was nothing to deploy.
+
 Opening a question from a notification or task takes you to that workstream. If the question
 has changed, choose the current one from the list. On older servers, use the single-question
 decision card. The Assistant’s **Summary** still brings together decisions across Projects.
