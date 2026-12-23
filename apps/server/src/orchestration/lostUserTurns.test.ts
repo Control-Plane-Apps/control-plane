@@ -11,6 +11,7 @@ import {
   TurnId,
   type OrchestrationSessionStatus,
 } from "@cp/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -373,7 +374,7 @@ describe("user messages left pending by an exited server", () => {
         }
         const later = "2026-01-20T00:00:00.000Z";
         yield* (yield* DatabaseRetention).runSweep({
-          now: new Date(later),
+          now: DateTime.toDateUtc(DateTime.makeUnsafe(later)),
           drainAll: true,
           skipReclamation: true,
         });

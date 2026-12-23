@@ -127,6 +127,28 @@ import { ServerActivation } from "../../serverActivation.ts";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 
+const leases = vi.hoisted(() => ({ onWait: undefined as ((key: string) => void) | undefined }));
+// The real lease, which also says when something has to wait for it.
+vi.mock("../../workspace/workspaceLease.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../workspace/workspaceLease.ts")>();
+  return {
+    ...actual,
+    makeKeyedLease: (): ReturnType<typeof actual.makeKeyedLease> => {
+      const lease = actual.makeKeyedLease();
+      const users = new Map<string, number>();
+      return (key, effect) =>
+        Effect.suspend(() => {
+          const ahead = users.get(key) ?? 0;
+          users.set(key, ahead + 1);
+          if (ahead > 0) leases.onWait?.(key);
+          return lease(key, effect).pipe(
+            Effect.ensuring(Effect.sync(() => users.set(key, users.get(key)! - 1))),
+          );
+        });
+    },
+  };
+});
+
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asApprovalRequestId = (value: string): ApprovalRequestId => ApprovalRequestId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
@@ -5206,8 +5228,13 @@ describe("ProviderCommandReactor", () => {
     );
 
     it("starts a message that arrives during a rollback only once the source is back", async () => {
-      const paused = Promise.withResolvers<boolean>();
+      const next = Promise.withResolvers<"waits" | "starts">();
+      let paused = false;
       const t: Fixture = await rotationHarness({
+        duringStart: () =>
+          Effect.sync(() => {
+            if (paused) next.resolve("starts");
+          }),
         duringSend: (id) =>
           id === "source"
             ? Effect.void
@@ -5224,15 +5251,18 @@ describe("ProviderCommandReactor", () => {
           yield* stop(input, reason);
           if (t.harness.sendTurn.mock.calls.length !== 1) return;
           // The replacement is gone and the source is not back yet.
-          const starts = t.harness.startSession.mock.calls.length;
+          paused = true;
+          leases.onWait = (key) => {
+            if (key === threadId) next.resolve("waits");
+          };
           yield* Effect.promise(() => dispatchUserTurn(t.harness, { id: "next", text: "next" }));
-          // Long enough for an unguarded start to begin. A guarded one cannot.
-          yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)));
-          paused.resolve(t.harness.startSession.mock.calls.length !== starts);
+          yield* Effect.promise(() => next.promise);
+          leases.onWait = undefined;
+          paused = false;
         }),
       );
       await t.send("refused");
-      expect(await paused.promise).toBe(false);
+      expect(await next.promise).toBe("waits");
       await waitFor(() => t.delivered.length === 1);
       expect(t.delivered).toEqual([{ id: "source", input: "next" }]);
       expect(await t.state()).toEqual(atSource());
