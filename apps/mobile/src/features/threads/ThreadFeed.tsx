@@ -52,6 +52,7 @@ import {
   codexArtifactTemplatePresentationLabel,
   type CodexArtifactTemplate,
 } from "@cp/client-runtime/codex-artifact-templates";
+import type { CoordinatorActivity } from "@cp/client-runtime/state/coordinator-activity";
 import { resolveAssetUrl } from "@cp/client-runtime/state/assets";
 import { formatAttachmentSize } from "@cp/client-runtime/state/attachments";
 import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
@@ -326,6 +327,7 @@ export interface ThreadFeedProps {
   readonly agentLabel: string;
   readonly latestTurn: ThreadFeedLatestTurn | null;
   readonly activeWorkStartedAt: string | null;
+  readonly coordinatorActivity: CoordinatorActivity | null;
   readonly listRef: RefObject<LegendListRef | null>;
   readonly freeze: SharedValue<boolean>;
   readonly anchorMessageId: MessageId | null;
@@ -1649,7 +1651,15 @@ function renderFeedEntry(
   }
 
   if (entry.type === "thinking") {
-    return <ThreadThinkingRow rowSizing={props.workRowSizing} iconSubtleColor={iconSubtleColor} />;
+    return (
+      <ThreadThinkingRow
+        // Keyed by turn, so a new turn never opens on the last one's label.
+        key={entry.createdAt}
+        activity={entry.activity ?? null}
+        rowSizing={props.workRowSizing}
+        iconSubtleColor={iconSubtleColor}
+      />
+    );
   }
 
   if (entry.type === "agent-spawn") {
@@ -2845,6 +2855,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
           expandedTurnIds,
           expandedWorkGroupIds,
           props.activeWorkStartedAt,
+          props.coordinatorActivity,
         ),
         props.feed,
         props.queuedMessages,
@@ -2854,6 +2865,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       expandedTurnIds,
       expandedWorkGroupIds,
       props.activeWorkStartedAt,
+      props.coordinatorActivity,
       props.feed,
       props.latestTurn,
     ],

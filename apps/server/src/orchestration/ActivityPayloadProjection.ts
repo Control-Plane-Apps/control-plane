@@ -537,6 +537,29 @@ function projectAcpContent(value: unknown): Record<string, unknown> | undefined 
 }
 
 /**
+ * The two inputs a coordinator's live line needs from calls whose input is
+ * otherwise dropped: a command's own short description, and which agent a
+ * Control Plane call addresses. Claude files `cp_agent_*` under subagents, so
+ * those never take the MCP path that keeps the input. Projection runs again on
+ * stored payloads, so an existing hint passes through.
+ */
+function projectActivityHint(payload: Record<string, unknown>, data: Record<string, unknown>) {
+  const stored = asRecord(data.activityHint);
+  if (stored) return { activityHint: stored };
+  const input = asRecord(data.input);
+  if (!input) return {};
+  const short = (value: unknown) => asTrimmedString(value)?.slice(0, 200);
+  if (payload.itemType === "command_execution") {
+    const description = short(input.description);
+    return description ? { activityHint: { description } } : {};
+  }
+  if (typeof data.toolName !== "string" || !/^mcp__cplane__cp_agent_/.test(data.toolName))
+    return {};
+  const agent = short(input.title ?? input.to ?? input.agent ?? input.threadId);
+  return agent ? { activityHint: { agent } } : {};
+}
+
+/**
  * Removes activity payload fields that no current client or server reader needs,
  * keeping display summaries and minimal file-change edit-corroboration evidence.
  */
@@ -570,7 +593,10 @@ export function projectActivityPayload(
     };
   }
 
-  const projectedData: Record<string, unknown> = { ...questionInput };
+  const projectedData: Record<string, unknown> = {
+    ...questionInput,
+    ...projectActivityHint(payload, data),
+  };
   const fileChangeEvidence = projectFileChangeEvidence(statusPayload, data);
   const item = projectCommandData(data);
   const mergedItem =
