@@ -1208,6 +1208,51 @@ describe("ClaudeAdapterLive", () => {
     });
   }
 
+  it.effect("refuses an undo when the turns before a recovered cursor are unknown", () => {
+    const earlier = "11111111-1111-4111-8111-111111111111";
+    const harness = makeHarness({
+      getSessionMessages: async () =>
+        [earlier, "22222222-2222-4222-8222-222222222222"].map((uuid) => ({
+          type: "user" as const,
+          uuid,
+          session_id: CLAUDE_ORIGINAL_SESSION_ID,
+          parent_tool_use_id: null,
+          message: { role: "user", content: "work" },
+        })) as never,
+    });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: {
+          threadId: THREAD_ID,
+          resume: CLAUDE_ORIGINAL_SESSION_ID,
+          turnStartMessageIds: [null],
+        },
+      });
+      const done = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runHead, Effect.forkChild);
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "after recovery", attachments: [] });
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: CLAUDE_ORIGINAL_SESSION_ID,
+        uuid: "result",
+      } as unknown as SDKMessage);
+      yield* Fiber.join(done);
+      const spawned = harness.queries.length;
+      const error = yield* adapter.rollbackThread(THREAD_ID, 1).pipe(Effect.flip);
+      assert.include(error.message, "exact Claude turn boundary is unavailable");
+      assert.equal(harness.queries.length, spawned);
+      assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("reports a missing conversation once, in plain words", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

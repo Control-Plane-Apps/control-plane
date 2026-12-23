@@ -103,6 +103,9 @@ function claudeCursorFromKey(key: string, instance: string, replacement: object)
     ...("threadId" in replacement ? { threadId: replacement.threadId } : {}),
     ...("claudeAccountId" in replacement ? { claudeAccountId: replacement.claudeAccountId } : {}),
     resume,
+    // The key has no turn history. One unknown boundary makes an undo refuse
+    // instead of treating the next turn as the conversation's first.
+    turnStartMessageIds: [null],
   };
 }
 

@@ -5441,7 +5441,8 @@ describe("ProviderCommandReactor", () => {
           ),
         ).toBe(false);
         expect(await t.state()).toEqual({
-          cursor: { threadId, resume: "source" },
+          // The turns before the recovery are unknown, not absent.
+          cursor: { threadId, resume: "source", turnStartMessageIds: [null] },
           handoff: null,
         });
       },
