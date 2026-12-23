@@ -13,7 +13,6 @@ import { Alert, Keyboard, Linking, Pressable, ScrollView, View } from "react-nat
 import Svg, { Defs, LinearGradient, Rect, Stop, Path } from "react-native-svg";
 import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { AppText as Text, AppTextInput } from "../../components/AppText";
-import { ShimmeringWorkContent } from "../threads/thread-work-log";
 import { Chevron, LineIcon, useStatusColors } from "./PhoneStatusIcons";
 import {
   phoneInactiveDot,
@@ -30,7 +29,6 @@ type Page = { updates: readonly ProjectStatusUpdate[]; before?: number };
 export interface PhoneStatusActions {
   scope: string;
   reply?: (row: ProjectStatus, text: string, questionId: string) => Promise<{ queued: boolean }>;
-  updating: ReadonlySet<string>;
   history: (status: ProjectStatus, before?: number) => Promise<Page>;
   move: (status: ProjectStatus, next: boolean) => Promise<void>;
   answer: (status: ProjectStatus, answers: ReturnType<typeof selectedAnswers>) => Promise<void>;
@@ -52,7 +50,6 @@ function History({ line, actions }: { line: PhoneLine; actions: PhoneStatusActio
   const [page, setPage] = useState<Page>();
   const [busy, setBusy] = useState(false);
   const { status } = line;
-  const updating = actions.updating.has(status.id);
   const history = actions.history;
   useEffect(() => {
     let active = true;
@@ -99,20 +96,12 @@ function History({ line, actions }: { line: PhoneLine; actions: PhoneStatusActio
           <Text style={{ ...body, color: c.ink }}>{status.action}</Text>
         )
       ) : null}
-      {updating ? (
-        <View style={{ gap: 8, paddingVertical: 5 }}>
-          <View style={{ height: 12, borderRadius: 6, backgroundColor: c.chip }} />
-          <View style={{ width: "68%", height: 12, borderRadius: 6, backgroundColor: c.chip }} />
-        </View>
-      ) : null}
       {updates.map((update, i) => (
         <View
           key={JSON.stringify([update.at, update.text])}
           style={{ flexDirection: "row", gap: 16 }}
         >
-          <Text style={{ ...body, flex: 1, color: i === 0 && !updating ? c.ink : c.muted }}>
-            {update.text}
-          </Text>
+          <Text style={{ ...body, flex: 1, color: i === 0 ? c.ink : c.muted }}>{update.text}</Text>
           <Text
             style={{ fontSize: 13, lineHeight: 23, color: c.soft, fontVariant: ["tabular-nums"] }}
           >
@@ -442,21 +431,9 @@ export function PhoneStatusCard({
                 >
                   <LineIcon line={l} />
                   <View style={{ flex: 1 }}>
-                    {actions.updating.has(l.status.id) ? (
-                      <ShimmeringWorkContent
-                        showIcon={false}
-                        iconSubtleColor={c.muted}
-                        themeAppearance={c.dark ? "dark" : "light"}
-                        label={l.status.title}
-                        textClassName="text-[16px] leading-[20px] font-medium text-foreground-secondary"
-                      />
-                    ) : (
-                      <Text
-                        style={{ fontSize: 16, lineHeight: 20, fontWeight: "500", color: c.ink }}
-                      >
-                        {l.status.title}
-                      </Text>
-                    )}
+                    <Text style={{ fontSize: 16, lineHeight: 20, fontWeight: "500", color: c.ink }}>
+                      {l.status.title}
+                    </Text>
                   </View>
                   <Chevron />
                 </Pressable>

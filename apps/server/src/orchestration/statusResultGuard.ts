@@ -290,7 +290,7 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   lineage: AgentLineageShape,
   peer: Pick<AgentMachinesShape, "thread" | "shell"> | undefined,
 ) {
-  if (command.remoteActor || command.actor === "status-model") return true;
+  if (command.remoteActor) return true;
   if (!command.actorThreadId) return false;
   const { actorThreadId, projectId, change } = command;
   const latestStart = (threadId: string, messageId?: string) => sql<{

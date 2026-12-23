@@ -597,7 +597,7 @@ function statusEvent(
       payload: {
         projectId: command.projectId,
         statusId,
-        status: update?.actor === "status-model" ? status : status && syncQuestion(status),
+        status: status && syncQuestion(status),
         ...(update ? { update } : {}),
       },
     }),
@@ -664,8 +664,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     actor.deletedAt === null &&
     actor.archivedAt === null &&
     actor.settledAt == null;
-  const model = command.actor === "status-model";
-  const owner = !model && local && agentManagerRole(project, actor) === "coordinator";
+  const owner = local && agentManagerRole(project, actor) === "coordinator";
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
@@ -675,42 +674,20 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       "Only the owning coordinator can set a deployment version.",
     );
   if (!owner) {
-    // A history entry must not advance the revision or change an outstanding request.
     const action = stored && statusKindOf(stored) === "your-move";
-    if (
-      model &&
-      stored &&
-      (action ||
-        stored.questions?.some((q) => !q.answeredAt) ||
-        (stored.decision && !stored.decision.answeredAt)) &&
-      command.actorThreadId === undefined &&
-      command.remoteActor === undefined &&
-      command.expectedRevision === stored.updatedAt &&
-      change.kind === "upsert" &&
-      change.update !== undefined &&
-      validStatusUpdate(change.update) &&
-      Object.keys(change).every((key) => key === "kind" || key === "id" || key === "update")
-    ) {
-      return yield* statusEvent(command, stored.id, stored, {
-        actor: "status-model",
-        at: command.createdAt,
-        text: change.update,
-      });
-    }
     // Check the current row before removal or a change of kind can discard it.
     if (
       stored?.questions?.some((question) => !question.answeredAt) ||
-      (stored?.decision !== undefined && (!model || !stored.decision.answeredAt)) ||
-      (stored?.kind === "decide" && (!model || !stored.decision?.answeredAt)) ||
+      stored?.decision !== undefined ||
+      stored?.kind === "decide" ||
       requestsStatusDecision(change)
     ) {
       return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
     }
     if (
-      !model &&
-      (change.kind === "upsert"
+      change.kind === "upsert"
         ? change.nextDeploy !== undefined || change.outcomes !== undefined
-        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined)
+        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined
     ) {
       return yield* invariant(
         command.type,
@@ -740,30 +717,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       command.remoteActor.threadId === command.actorThreadId &&
       actor === undefined &&
       project.assistant.scope !== "global";
-    if (model) {
-      if (command.expectedRevision !== (stored?.updatedAt ?? null))
-        return yield* invariant(command.type, "The workstream changed during this update.");
-      const allowed = new Set([
-        "kind",
-        "id",
-        "title",
-        "summary",
-        "update",
-        "statusKind",
-        "waitingOn",
-        "signal",
-      ]);
-      if (
-        command.actorThreadId !== undefined ||
-        command.remoteActor ||
-        change.kind !== "upsert" ||
-        Object.keys(change).some((key) => !allowed.has(key))
-      )
-        return yield* invariant(
-          command.type,
-          "The status model cannot change outcomes or other coordinator fields.",
-        );
-    } else if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
+    if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
       return yield* invariant(
         command.type,
         "Only the Project's coordinator or the user's Assistant can write Status.",
@@ -794,7 +748,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       ? {
           text,
           at: command.createdAt,
-          actor: model ? "status-model" : owner ? "coordinator" : "assistant",
+          actor: owner ? "coordinator" : "assistant",
         }
       : undefined,
   );

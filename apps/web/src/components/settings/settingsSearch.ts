@@ -466,13 +466,6 @@ export const SETTINGS_SEARCH_ITEMS = [
     desktopOnly: true,
   },
   {
-    id: "status-model",
-    title: "Model for status updates",
-    to: "/settings/general",
-    scope: "project-defaults",
-    searchTerms: ["project progress board Luna"],
-  },
-  {
     id: "text-generation-model",
     title: "Model for thread titles",
     to: "/settings/general",

@@ -2319,8 +2319,6 @@ const ProjectStatusSetCommand = Schema.Struct({
   commandId: CommandId,
   projectId: ProjectId,
   actorThreadId: Schema.optionalKey(ThreadId),
-  expectedRevision: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
-  actor: Schema.optionalKey(Schema.Literal("status-model")),
   /** The user's Assistant on a linked server; then `actorThreadId` is its thread there. */
   remoteActor: Schema.optional(ReachRemoteActor),
   change: ProjectStatusChange,

@@ -60,7 +60,6 @@ function Fixture({
   const { button, card } = useStatusCard(
     [status],
     {
-      updating: [],
       ...(legacy ? { legacy } : {}),
       ...(send ? { answer: send } : {}),
       ...(history ? { history } : {}),
@@ -513,7 +512,7 @@ it.each([true, false])(
     function Card() {
       const { button, card } = useStatusCard(
         nextDeploy ? [{ ...done, id: "other", nextDeploy: false }, done] : [done],
-        { updating: [], reply },
+        { reply },
         "free-reply-" + nextDeploy,
       );
       return (
@@ -571,7 +570,7 @@ it("keeps the amber header mark when only the other tab has a question", async (
           questions: resolved ? [] : [first],
         },
       ],
-      { updating: [] },
+      {},
       "tabs",
     );
     return (
@@ -602,7 +601,7 @@ it("marks only the other list, prioritizes actions and clears live without movin
   vi.stubGlobal("window", new EventTarget());
   let view!: ReactTestRenderer;
   function Tabs({ rows }: { rows: ProjectStatus[] }) {
-    const { card, button } = useStatusCard(rows, { updating: [] }, "dot");
+    const { card, button } = useStatusCard(rows, {}, "dot");
     return (
       <>
         {button}
@@ -686,7 +685,7 @@ it("opens a specific question in the controlled panel, keeps action priority and
         { ...row, questions: answered ? [] : row.questions! },
         { ...row, id: "login", kind: "your-move", questions: [], nextDeploy: false },
       ],
-      { updating: [], answer },
+      { answer },
       "controlled",
       "controlled",
       { open, show, close },
@@ -732,7 +731,7 @@ it("moves a sole action to the named destination and back without leaving detail
     const [nextDeploy, setNextDeploy] = useState(true);
     const { button, card } = useStatusCard(
       [{ ...action, nextDeploy }],
-      { updating: [], move: async (_, next) => setNextDeploy(next) },
+      { move: async (_, next) => setNextDeploy(next) },
       "move",
     );
     return (

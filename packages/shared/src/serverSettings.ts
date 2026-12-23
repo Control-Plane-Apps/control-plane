@@ -426,9 +426,6 @@ export function applyServerSettingsPatch(
           ),
         }
       : {}),
-    ...(patch.statusModelSelection !== undefined
-      ? { statusModelSelection: patch.statusModelSelection }
-      : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }
       : {}),

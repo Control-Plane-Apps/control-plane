@@ -7372,6 +7372,21 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("tells older clients that no Status row is being updated", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest();
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const first = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[WS_METHODS.subscribeStatusUpdating]({ projectId: defaultProjectId }).pipe(
+            Stream.runHead,
+          ),
+        ),
+      );
+      assert.deepStrictEqual(Option.getOrThrow(first), { ids: [] });
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect(
     "rejects server-only Status commands at websocket dispatch before reaching the engine",
     () =>

@@ -21,7 +21,6 @@ import {
 } from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_UNIFIED_SETTINGS,
-  statusModelDisabledReason,
   type DiffLayout,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
@@ -544,7 +543,6 @@ export function useSettingsRestore(onRestored?: () => void) {
         ? ["Confirm before deleting"]
         : []),
       ...(settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? ["Quit shortcut"] : []),
-      ...(settings.statusModelSelection ? ["Model for status updates"] : []),
       ...(isTextGenerationModelDirty ? ["Model for thread titles"] : []),
       ...getChangedBrowserSettingLabels(settings),
       ...(settings.enableAgentBrowserAccess !== DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess
@@ -553,7 +551,6 @@ export function useSettingsRestore(onRestored?: () => void) {
     ],
     [
       isTextGenerationModelDirty,
-      settings.statusModelSelection,
       isBackgroundActivityDirty,
       settings.browserDefaultViewport,
       settings.browserDefaultZoomFactor,
@@ -667,7 +664,6 @@ export function useSettingsRestore(onRestored?: () => void) {
       confirmThreadDelete: DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete,
       confirmThreadUnpin: DEFAULT_UNIFIED_SETTINGS.confirmThreadUnpin,
       confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
-      statusModelSelection: null,
       textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
       fontFamilySans: DEFAULT_UNIFIED_SETTINGS.fontFamilySans,
       fontFamilyComposer: DEFAULT_UNIFIED_SETTINGS.fontFamilyComposer,
@@ -1290,15 +1286,6 @@ export function GeneralSettingsPanel() {
   const backgroundActivityProfileOption = resolveBackgroundActivityProfileOption(settings);
   const mixedBackgroundActivity = useScopedSettingsMixed(["backgroundActivity"]);
   const mixedAddProjectBaseDirectory = useScopedSettingsMixed(["addProjectBaseDirectory"]);
-  const getStatusModelDisabledReason = (instanceId: ProviderInstanceId, model: string) => {
-    const entry = textGenerationModelInstanceEntries.find((item) => item.instanceId === instanceId);
-    return (
-      (entry && statusModelDisabledReason(entry.driverKind)) ??
-      textGenerationModelDisabledReason(instanceId, model)
-    );
-  };
-  const mixedStatusModel = useScopedSettingsMixed(["statusModelSelection"]);
-  const statusModel = settings.statusModelSelection;
   const mixedTextGenerationModel = useScopedSettingsMixed(["textGenerationModelSelection"]);
   const backgroundActivityDescription =
     backgroundActivityProfileOption === "advanced"
@@ -1498,48 +1485,6 @@ export function GeneralSettingsPanel() {
                   />
                 ) : null}
               </div>
-            )
-          }
-        />
-        <SettingsRow
-          serverScoped
-          settingKeys={["statusModelSelection"]}
-          {...searchableSetting("status-model")}
-          resetAction={
-            hasServerTargets && (mixedStatusModel || statusModel) ? (
-              <SettingResetButton
-                label="status model"
-                onClick={() => updateSettings({ statusModelSelection: null })}
-              />
-            ) : null
-          }
-          control={
-            !hasServerTargets || !hasTextGenerationProvider ? (
-              <span className="text-[13px] text-settings-muted">
-                No text generation providers available.
-              </span>
-            ) : (
-              <ProviderModelPicker
-                activeInstanceId={statusModel?.instanceId ?? textGenInstanceId}
-                model={statusModel?.model ?? textGenModel}
-                lockedProvider={null}
-                instanceEntries={textGenerationModelInstanceEntries}
-                modelOptionsByInstance={textGenerationModelOptionsByInstance}
-                triggerVariant="outline"
-                triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
-                {...(mixedStatusModel
-                  ? { triggerLabel: "Mixed" }
-                  : !statusModel
-                    ? { triggerLabel: "Automatic (latest Luna)" }
-                    : {})}
-                getModelDisabledReason={getStatusModelDisabledReason}
-                onInstanceModelChange={(instanceId, model) => {
-                  if (!getStatusModelDisabledReason(instanceId, model))
-                    updateSettings({
-                      statusModelSelection: createModelSelection(instanceId, model),
-                    });
-                }}
-              />
             )
           }
         />
