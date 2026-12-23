@@ -87,6 +87,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
+import { makeKeyedDrainableWorker } from "@cp/shared/KeyedDrainableWorker";
 
 import { resolveThreadWorkspaceCwd } from "../../checkpointing/Utils.ts";
 import { increment, orchestrationEventsProcessedTotal } from "../../observability/Metrics.ts";
@@ -3418,7 +3419,11 @@ const make = Effect.gen(function* () {
       }),
     );
 
-  const worker = yield* makeDrainableWorker(processDomainEventSafely);
+  // A provider start or Stop can hang, so one thread must never hold up another.
+  const worker = yield* makeKeyedDrainableWorker({
+    key: (event: ProviderIntentEvent) => event.payload.threadId,
+    process: processDomainEventSafely,
+  });
 
   // Only fresh, committed questions enter this path. Claim before calling
   // the isolated generator, never retry an uncertain generation on replay.
