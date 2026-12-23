@@ -278,6 +278,50 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
       },
     });
   }
+  // The user's own messages are never replayed either: the start may have
+  // reached the provider just before the exit. Say so on the message instead
+  // of leaving it pending. A starting session is settled with its own error.
+  const messages = yield* sql<{ threadId: string; requestId: string }>`
+    SELECT p.thread_id AS threadId, p.pending_message_id AS requestId
+    FROM projection_turns p
+    JOIN projection_thread_messages m ON m.thread_id = p.thread_id AND m.message_id = p.pending_message_id
+    JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
+      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND s.status IS NOT 'starting'
+  `;
+  for (const { threadId: thread, requestId } of messages) {
+    const threadId = ThreadId.make(thread);
+    if (
+      protectedThreads.has(threadId) ||
+      isScheduleMessageId(requestId) ||
+      isStatusMessageId(requestId)
+    )
+      continue;
+    const id = `cp-user-orphan:${requestId}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "error",
+        kind: "provider.turn.start.failed",
+        summary: "Message interrupted by restart",
+        payload: {
+          requestId,
+          detail:
+            "Control Plane restarted before this message was confirmed as started. It was not sent again. Check the conversation, then send it again if needed.",
+        },
+      },
+    });
+  }
 });
 
 export class AgentCompletionReactor extends Context.Service<

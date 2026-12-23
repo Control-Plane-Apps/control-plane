@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ServerConfig } from "../../config.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
@@ -309,6 +310,27 @@ describe("ProviderCommandReactor thread isolation", () => {
       yield* Deferred.succeed(release, undefined);
       yield* fake.called("send sharer");
       assert.isBelow(fake.calls.indexOf("started owner"), fake.calls.indexOf("start sharer"));
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("never replays a turn that was committed before the reactor subscribed", () => {
+    const fake = makeProvider();
+    return Effect.gen(function* () {
+      yield* createThread("before");
+      yield* createThread("after");
+      yield* sendMessage("before");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      yield* sendMessage("after");
+      yield* fake.called("send after");
+      yield* reactor.drain;
+      assert.notInclude(fake.calls, "start before");
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(
+        yield* sql`SELECT thread_id, state FROM projection_turns
+          WHERE turn_id IS NULL AND thread_id = 'before'`,
+        [{ thread_id: "before", state: "pending" }],
+      );
     }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
   });
 });
