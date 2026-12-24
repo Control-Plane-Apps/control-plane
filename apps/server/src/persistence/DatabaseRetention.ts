@@ -2,7 +2,7 @@
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { type ChatAttachment, type ProjectId } from "@cp/contracts";
+import type { ProjectId } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -16,15 +16,12 @@ import * as Path from "effect/Path";
 import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import {
-  attachmentRelativePath,
-  parseThreadSegmentFromAttachmentId,
-  toSafeThreadAttachmentSegment,
-} from "../attachmentStore.ts";
 import { ServerConfig } from "../config.ts";
 import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 import {
+  isMoveCleanupDeletion,
   ORCHESTRATION_PROJECTOR_NAMES,
+  readKeptAttachmentPaths,
   runAttachmentSideEffects,
 } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { ThreadDeletionReactor } from "../orchestration/Services/ThreadDeletionReactor.ts";
@@ -121,6 +118,12 @@ const SOFT_DELETED_CHILD_TABLES: ReadonlyArray<readonly [string, DeletedRowCount
   ["provider_session_runtime", "providerSessionRuntime"],
   ["provider_session_rotation", "providerSessionRotation"],
 ];
+
+/**
+ * A reverted thread whose files could not be cleaned has a `projection_state` row under this
+ * prefix. It outlives a restart and the revert event, which retention may delete.
+ */
+const ATTACHMENT_CLEANUP_RETRY_PREFIX = `${ATTACHMENT_CLEANUP_PROJECTOR_NAME}:`;
 
 /** Rows scanned per receipts window (receipts are paged by rowid; accepted_at has no index). */
 const RECEIPT_SCAN_WINDOW_MULTIPLIER = 4;
@@ -671,16 +674,6 @@ export const upsertProviderHistorySegmentSql = (
         thread_provider_history_index.pruned_activity_count + excluded.pruned_activity_count
   `.pipe(Effect.asVoid, Effect.orDie);
 
-function parseAttachments(raw: string | null | undefined): ReadonlyArray<ChatAttachment> {
-  if (!raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as ReadonlyArray<ChatAttachment>) : [];
-  } catch {
-    return [];
-  }
-}
-
 interface ThreadSnapshotForHistoryRow {
   readonly threadId: string;
   readonly projectId: string;
@@ -1177,6 +1170,42 @@ const make = Effect.gen(function* () {
       return { safeMaxSequence, cleanupSequence, missingProjectors };
     });
 
+  /** Remove the files a reverted thread no longer shows. False when that has to be tried again. */
+  const cleanRevertedThread = (threadId: string): Effect.Effect<boolean> =>
+    readKeptAttachmentPaths(sql, threadId).pipe(
+      Effect.flatMap((kept) =>
+        runAttachmentSideEffects({
+          deletedThreadIds: new Set(),
+          prunedThreadRelativePaths: new Map([[threadId, kept]]),
+        }),
+      ),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ServerConfig, serverConfig),
+      Effect.as(true),
+      Effect.catch((cause) =>
+        Effect.logWarning("database retention kept the files of a reverted thread", {
+          threadId,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+
+  const retryAttachmentCleanup = (): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const waiting = yield* sql<{ readonly projector: string }>`
+        SELECT projector
+        FROM projection_state
+        WHERE projector GLOB ${`${ATTACHMENT_CLEANUP_RETRY_PREFIX}*`}
+      `.pipe(Effect.catch(() => Effect.succeed([])));
+      for (const { projector } of waiting) {
+        const threadId = projector.slice(ATTACHMENT_CLEANUP_RETRY_PREFIX.length);
+        if (!(yield* cleanRevertedThread(threadId))) continue;
+        yield* sql`DELETE FROM projection_state WHERE projector = ${projector}`.pipe(Effect.orDie);
+      }
+    });
+
+  /** False when the range has to be drained again. One unreadable thread does not do that. */
   const drainAttachmentCleanupThrough = (
     fromSequenceExclusive: number,
     toSequenceInclusive: number,
@@ -1190,11 +1219,17 @@ const make = Effect.gen(function* () {
         readonly sequence: number;
         readonly eventType: string;
         readonly streamId: string;
+        readonly commandId: string | null;
+        readonly historyImport: number | null;
       }>`
         SELECT
           sequence,
           event_type AS "eventType",
-          stream_id AS "streamId"
+          stream_id AS "streamId",
+          command_id AS "commandId",
+          CASE
+            WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.historyImport')
+          END AS "historyImport"
         FROM orchestration_events
         WHERE sequence > ${fromSequenceExclusive}
           AND sequence <= ${toSequenceInclusive}
@@ -1205,45 +1240,25 @@ const make = Effect.gen(function* () {
             WHERE t.thread_id = stream_id AND t.deleted_at IS NULL
           ))
         ORDER BY sequence ASC
-      `.pipe(Effect.catch(() => Effect.succeed([])));
+      `.pipe(Effect.catch(() => Effect.succeed(null)));
+      if (events === null) return false;
 
       const deletedThreadIds = new Set<string>();
       const revertedThreadIds = new Set<string>();
       for (const event of events) {
         if (event.eventType === "thread.deleted") {
-          deletedThreadIds.add(event.streamId);
+          const { commandId } = event;
+          if (!isMoveCleanupDeletion({ commandId, historyImport: event.historyImport === 1 }))
+            deletedThreadIds.add(event.streamId);
         } else if (event.eventType === "thread.reverted") {
           revertedThreadIds.add(event.streamId);
         }
       }
 
-      if (deletedThreadIds.size > 0 || revertedThreadIds.size > 0) {
-        const prunedThreadRelativePaths = new Map<string, Set<string>>();
-        for (const threadId of revertedThreadIds) {
-          if (deletedThreadIds.has(threadId)) continue;
-          const threadSegment = toSafeThreadAttachmentSegment(threadId);
-          if (!threadSegment) continue;
-          const messageRows = yield* sql<{ readonly attachmentsJson: string | null }>`
-            SELECT attachments_json AS "attachmentsJson"
-            FROM projection_thread_messages
-            WHERE thread_id = ${threadId}
-              AND attachments_json IS NOT NULL
-          `.pipe(Effect.catch(() => Effect.succeed([])));
-          const retained = new Set<string>();
-          for (const row of messageRows) {
-            for (const attachment of parseAttachments(row.attachmentsJson)) {
-              const segment = parseThreadSegmentFromAttachmentId(attachment.id);
-              if (!segment || segment !== threadSegment) continue;
-              const rel = attachmentRelativePath(attachment);
-              if (rel) retained.add(rel);
-            }
-          }
-          prunedThreadRelativePaths.set(threadId, retained);
-        }
-
+      if (deletedThreadIds.size > 0) {
         const ok = yield* runAttachmentSideEffects({
           deletedThreadIds,
-          prunedThreadRelativePaths,
+          prunedThreadRelativePaths: new Map(),
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
@@ -1262,9 +1277,21 @@ const make = Effect.gen(function* () {
         }
       }
 
+      const done = [ATTACHMENT_CLEANUP_PROJECTOR_NAME];
+      for (const threadId of revertedThreadIds) {
+        if (deletedThreadIds.has(threadId) || (yield* cleanRevertedThread(threadId))) continue;
+        done.push(ATTACHMENT_CLEANUP_RETRY_PREFIX + threadId);
+      }
+
+      // One statement, so the range is never done without the retries it still needs.
       yield* sql`
-        INSERT INTO projection_state (projector, last_applied_sequence, updated_at)
-        VALUES (${ATTACHMENT_CLEANUP_PROJECTOR_NAME}, ${toSequenceInclusive}, ${nowIso})
+        INSERT INTO projection_state ${sql.insert(
+          done.map((projector) => ({
+            projector,
+            last_applied_sequence: toSequenceInclusive,
+            updated_at: nowIso,
+          })),
+        )}
         ON CONFLICT(projector) DO UPDATE SET
           last_applied_sequence = MAX(projection_state.last_applied_sequence, excluded.last_applied_sequence),
           updated_at = excluded.updated_at
@@ -1817,6 +1844,7 @@ const make = Effect.gen(function* () {
             }
           }
 
+          yield* retryAttachmentCleanup();
           if (targetSafeMaxSequence > projectorFloor.cleanupSequence) {
             const drainedCleanup = yield* drainAttachmentCleanupThrough(
               projectorFloor.cleanupSequence,
