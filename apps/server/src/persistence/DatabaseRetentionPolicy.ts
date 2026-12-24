@@ -6,8 +6,8 @@ export interface DatabaseRetentionPolicy {
   /** Rows per statement once the backlog is drained (steady state). */
   readonly batchRows: number;
   /**
-   * Rows per statement while a backlog is draining (the previous sweep was not
-   * exhausted). Larger batches clear a months-long backlog in hours instead of days;
+   * Rows per batch while a backlog is draining (the previous sweep left rows to
+   * delete). Larger batches clear a months-long backlog in hours instead of days;
    * each statement still stays short enough to interleave with the server's writes.
    */
   readonly backlogBatchRows: number;
@@ -15,7 +15,7 @@ export interface DatabaseRetentionPolicy {
   readonly batchPauseMs: number;
   readonly tickBudgetMs: number;
   readonly sweepIntervalMs: number;
-  /** Shortest rest between sweeps while a backlog is still draining (a sweep did work and was not exhausted). */
+  /** Shortest rest between sweeps while a backlog is still draining (a sweep deleted rows and left more). */
   readonly backlogSweepIntervalMs: number;
   readonly vacuumFreelistRatioThreshold: number;
   readonly vacuumFreelistMinBytes: number;

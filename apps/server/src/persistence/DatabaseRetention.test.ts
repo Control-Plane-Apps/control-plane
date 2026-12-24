@@ -2003,9 +2003,11 @@ describe("DatabaseRetention", () => {
       skippedReason: null,
       ticksExecuted: 1,
       exhausted: false,
+      moreToDelete: true,
     } as DatabaseRetentionSweepResult;
     expect(nextSweepDelayMs(policy, base)).toBe(5_000);
-    expect(nextSweepDelayMs(policy, { ...base, exhausted: true })).toBe(300_000);
+    // Not exhausted, but only because the search ran out of time.
+    expect(nextSweepDelayMs(policy, { ...base, moreToDelete: false })).toBe(300_000);
     expect(nextSweepDelayMs(policy, { ...base, skippedReason: "blocked_by_safety_fence" })).toBe(
       300_000,
     );
@@ -2016,13 +2018,15 @@ describe("DatabaseRetention", () => {
     // A slow sweep earns a longer rest, up to a minute.
     expect(nextSweepDelayMs(policy, base, 1_000)).toBe(20_000);
     expect(nextSweepDelayMs(policy, base, 60_000)).toBe(60_000);
-    expect(nextSweepDelayMs(policy, { ...base, exhausted: true }, 60_000)).toBe(300_000);
+    expect(nextSweepDelayMs(policy, { ...base, moreToDelete: false }, 60_000)).toBe(300_000);
   });
 
   it("halves slow steps and grows quick ones", () => {
-    expect(nextStepSize(100, 400)).toBe(50);
-    expect(nextStepSize(100, 20)).toBe(100);
-    expect(nextStepSize(100, 2)).toBe(200);
+    expect(nextStepSize(50, 400)).toBe(25);
+    expect(nextStepSize(50, 20)).toBe(50);
+    expect(nextStepSize(20, 2)).toBe(40);
+    // A cold disk may be next, so quick steps stop growing.
+    expect(nextStepSize(40, 2)).toBe(50);
     expect(nextStepSize(5, 400)).toBe(5);
   });
 
@@ -2033,6 +2037,7 @@ describe("DatabaseRetention", () => {
         skippedReason: null,
         ticksExecuted: 1,
         exhausted: false,
+        moreToDelete: true,
       } as DatabaseRetentionSweepResult;
       let load = 0;
       const sweeps: Array<number> = [];
@@ -2348,6 +2353,108 @@ describe("DatabaseRetention", () => {
           .map((index) => `thread-${String(i).padStart(2, "0")}-${index}`),
       ).flat();
       expect(kept.map((row) => row.eventId)).toEqual(expected);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
+
+  it.effect("a search that never fits the budget rests, resumes and reaches every thread", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-slow-search-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+      yield* seedProject(sql, "proj-1", oldIso);
+      const threadIds = Array.from(
+        { length: 61 },
+        (_, index) => `thread-${String(index).padStart(2, "0")}`,
+      );
+      let version = 0;
+      const event = (threadId: string, eventType: string, occurredAt: string) => {
+        version += 1;
+        return seedEvent(sql, {
+          eventId: `ev-${version}`,
+          streamId: threadId,
+          streamVersion: version,
+          eventType,
+          occurredAt,
+        });
+      };
+      for (const [index, threadId] of threadIds.entries()) {
+        yield* seedThread(sql, {
+          threadId,
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+        });
+        // The first 25 always look like candidates, for one old event that has to stay.
+        yield* event(threadId, "thread.created", index < 25 || index === 60 ? oldIso : nowIso);
+      }
+      yield* event("thread-60", "thread.meta-updated", oldIso);
+      yield* event("thread-60", "thread.meta-updated", oldIso);
+      yield* sql`INSERT INTO orchestration_command_receipts
+        (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+        VALUES ('old-receipt', 'thread', 'thread-59', ${oldIso}, 999, 'accepted')`;
+      yield* seedProjectorStates(sql, 1000, nowIso);
+
+      // Every look at the clock costs more than the whole budget.
+      let nowMs = 0;
+      const clock = yield* Clock.Clock;
+      const sweep = retention
+        .runSweep({ now, skipReclamation: true, policyOverride: { tickBudgetMs: 1 } })
+        .pipe(
+          Effect.provideService(Clock.Clock, {
+            ...clock,
+            currentTimeMillisUnsafe: () => (nowMs += 10),
+            currentTimeMillis: Effect.sync(() => (nowMs += 10)),
+          }),
+        );
+      const delay = (result: DatabaseRetentionSweepResult) =>
+        nextSweepDelayMs(DEFAULT_DATABASE_RETENTION_POLICY, result);
+
+      // The slow search does not keep receipts from being cleaned.
+      const first = yield* sweep;
+      expect(first.deletedRows.orchestrationCommandReceipts).toBe(1);
+      expect(first.exhausted).toBe(false);
+
+      // Ten threads per sweep at worst, so 61 threads take seven.
+      const later: Array<DatabaseRetentionSweepResult> = [];
+      for (let count = 0; count < 6; count += 1) later.push(yield* sweep);
+      expect(later.map((result) => result.deletedRows.orchestrationEvents)).toEqual([
+        0, 0, 0, 0, 0, 2,
+      ]);
+      expect(later.slice(0, 5).map(delay)).toEqual([300_000, 300_000, 300_000, 300_000, 300_000]);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir, undefined, true)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
+
+  it.effect("rows that turned old since the last sweep are not a backlog", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-trickle-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+      yield* seedProject(sql, "proj-1", oldIso);
+      yield* seedThread(sql, {
+        threadId: "thread-1",
+        projectId: "proj-1",
+        createdAt: oldIso,
+        updatedAt: oldIso,
+      });
+      for (let version = 1; version <= 120; version += 1) {
+        yield* seedEvent(sql, {
+          eventId: `ev-${version}`,
+          streamId: "thread-1",
+          streamVersion: version,
+          eventType: version === 1 ? "thread.created" : "thread.meta-updated",
+          occurredAt: oldIso,
+        });
+      }
+      yield* seedProjectorStates(sql, 1000, nowIso);
+      const result = yield* retention.runSweep({ now, skipReclamation: true });
+      expect(result.deletedRows.orchestrationEvents).toBe(119);
+      expect(nextSweepDelayMs(DEFAULT_DATABASE_RETENTION_POLICY, result)).toBe(300_000);
     }).pipe(
       Effect.provide(makeTestLayer(tmpDir, undefined, true)),
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),

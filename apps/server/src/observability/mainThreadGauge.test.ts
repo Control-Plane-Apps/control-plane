@@ -48,6 +48,17 @@ const makeHarness = Effect.gen(function* () {
     nowMs += ms;
     cpuMs += cpu;
   };
+  /** Statements hold the thread one after another, then the late tick. */
+  const block = (lengths: ReadonlyArray<number>, cpu: number) =>
+    observed(
+      Effect.forEach(lengths, (ms) =>
+        Effect.sync(() => pass(ms, cpu / lengths.length)).pipe(
+          Effect.withSpan("sql.execute", {
+            attributes: { "db.query.text": "SELECT *\n  FROM  big_table" },
+          }),
+        ),
+      ).pipe(Effect.withSpan("some.sweep")),
+    ).pipe(Effect.andThen(lateTick));
   return {
     messages,
     named: (name: string) => records.filter((record) => record.name === name),
@@ -60,16 +71,8 @@ const makeHarness = Effect.gen(function* () {
     /** Time passes with nothing running, then the late tick. */
     pause: (ms: number, cpu: number) =>
       Effect.sync(() => pass(ms, cpu)).pipe(Effect.andThen(lateTick)),
-    /** A statement holds the thread, then the late tick. */
-    statement: (ms: number, cpu: number) =>
-      observed(
-        Effect.sync(() => pass(ms, cpu)).pipe(
-          Effect.withSpan("sql.execute", {
-            attributes: { "db.query.text": "SELECT *\n  FROM  big_table" },
-          }),
-          Effect.withSpan("some.sweep"),
-        ),
-      ).pipe(Effect.andThen(lateTick)),
+    statement: (ms: number, cpu: number) => block([ms], cpu),
+    block,
   };
 });
 
@@ -99,6 +102,21 @@ it.effect("warns about every freeze, and only counts shorter stalls that come to
     ]);
     yield* gauge.statement(2_100, 2_000);
     expect(gauge.named("mainThread.stall")).toHaveLength(3);
+  }),
+);
+
+it.effect("reports one freeze once, with its whole length", () =>
+  Effect.gen(function* () {
+    const gauge = yield* makeHarness;
+    yield* gauge.idle(500);
+    // Two statements in one go. No timer runs between them, so people see one freeze.
+    yield* gauge.block([1_400, 1_600], 2_900);
+    yield* gauge.idle(20_000);
+    const stalls = gauge.named("mainThread.stall");
+    expect(stalls).toHaveLength(1);
+    expect(stalls[0]?.attributes["stallMs"]).toBeGreaterThanOrEqual(2_950);
+    expect(stalls[0]?.attributes["stallMs"]).toBeLessThanOrEqual(3_000);
+    expect(gauge.messages).toHaveLength(1);
   }),
 );
 

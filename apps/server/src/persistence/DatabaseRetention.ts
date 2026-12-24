@@ -34,7 +34,6 @@ import {
   computeRetentionCutoffIso,
   resolveDatabaseRetentionPolicy,
   type DatabaseRetentionPolicy,
-  MAX_DATABASE_RETENTION_BATCH_ROWS,
   allowsPinnedEventCompaction,
   pinnedEventCompactionCeiling,
 } from "./DatabaseRetentionPolicy.ts";
@@ -132,8 +131,13 @@ const RECEIPT_SCAN_WINDOW_MULTIPLIER = 4;
  * same rows cost milliseconds from memory and far more from a cold disk.
  */
 const STEP_TARGET_MS = 25;
-const FIRST_STEP_SIZE = 50;
+const FIRST_STEP_SIZE = 10;
 const MIN_STEP_SIZE = 5;
+/**
+ * A row costs about 5 ms when none of its pages or index entries are in memory. Quick
+ * steps must not grow so far that the first cold one freezes the server.
+ */
+const MAX_STEP_SIZE = 50;
 
 /**
  * The next step's size, from how long a step of `size` took. It only halves after a slow
@@ -141,7 +145,7 @@ const MIN_STEP_SIZE = 5;
  */
 export function nextStepSize(size: number, tookMs: number): number {
   if (tookMs > STEP_TARGET_MS) return Math.max(MIN_STEP_SIZE, Math.floor(size / 2));
-  return tookMs < STEP_TARGET_MS / 2 ? size * 2 : size;
+  return tookMs < STEP_TARGET_MS / 2 ? Math.min(MAX_STEP_SIZE, size * 2) : size;
 }
 
 /** While a backlog drains, rest this many times as long as the sweep took... */
@@ -154,8 +158,21 @@ const BUSY_RECHECK_MS = 5_000;
 /** A server that is always busy still sweeps after waiting this long, or its database would only grow. */
 const MAX_BUSY_WAIT_MS = 60_000;
 
+/** Old events read per statement, payloads included, to decide which can go. */
+const EVENT_WINDOW_ROWS = 200;
+/**
+ * Old events a thread gets through per turn even when the budget is spent. A server that
+ * is always busy, on a slow disk, then still deletes faster than new events arrive.
+ */
+const MIN_EVENTS_PER_TURN = 500;
 /** Live threads searched for old rows per statement. */
 const LIVE_SEARCH_THREADS = 10;
+/**
+ * Archived threads, and live threads, that a sweep gets through even when its budget is
+ * spent, unless it deletes rows. Otherwise slow threads early in a pass could use up every
+ * sweep and the later ones would never be reached.
+ */
+const MIN_THREADS_PER_SWEEP = 10;
 
 export const PROTECTED_RECEIPT_PREFIXES = [
   "cp-agent-",
@@ -311,24 +328,18 @@ export function checkFullVacuumDiskSpace(input: {
 }
 
 /**
- * True while a backlog is still draining: the sweep ran, did work or found work
- * left for later, and did not finish a clean pass. Blocked, skipped and failed
- * sweeps count as no backlog, so they fall back to the steady-state cadence.
+ * True while a backlog is still draining: the sweep deleted rows, and the pass it deleted
+ * them in is not finished. A sweep that only ran out of time searching is no backlog, and
+ * neither are the few rows that turn old between two sweeps.
  */
 export function isBacklogDraining(result: DatabaseRetentionSweepResult | null): boolean {
-  return (
-    result !== null &&
-    result.enabled &&
-    result.skippedReason === null &&
-    result.ticksExecuted > 0 &&
-    !result.exhausted
-  );
+  return result !== null && result.enabled && result.skippedReason === null && result.moreToDelete;
 }
 
 /**
  * Delay before the next background sweep: at least the backlog interval while a
  * backlog is still draining, longer when the sweep itself was slow, and the regular
- * interval once a sweep is exhausted, blocked, skipped or failed.
+ * interval once a sweep deleted nothing, finished its passes, was blocked or failed.
  */
 export function nextSweepDelayMs(
   policy: Pick<DatabaseRetentionPolicy, "sweepIntervalMs" | "backlogSweepIntervalMs">,
@@ -447,6 +458,8 @@ export interface DatabaseRetentionSweepResult {
   readonly prunedThroughSequenceAfter: number;
   readonly ticksExecuted: number;
   readonly exhausted: boolean;
+  /** Rows were deleted, and the pass that found them still has threads or rows to go. */
+  readonly moreToDelete: boolean;
   readonly pinnedThreadCount: number;
   readonly softDeletedThreadsPurged: number;
   readonly archivedOrSettledThreadsCompacted: number;
@@ -539,6 +552,7 @@ function emptySweepResult(params: {
       params.prunedThroughSequenceAfter ?? params.prunedThroughSequenceBefore ?? 0,
     ticksExecuted: 0,
     exhausted: false,
+    moreToDelete: false,
     pinnedThreadCount: 0,
     softDeletedThreadsPurged: 0,
     archivedOrSettledThreadsCompacted: 0,
@@ -747,9 +761,7 @@ const make = Effect.gen(function* () {
         const next = nextStepSize(step.length, yield* timed(remove(step)));
         // A short last step says nothing about whether a full one could be larger.
         if (next < deleteStepRows && next < step.length) deleteStepRows = next;
-        else if (step.length === deleteStepRows) {
-          deleteStepRows = Math.min(MAX_DATABASE_RETENTION_BATCH_ROWS, next);
-        }
+        else if (step.length === deleteStepRows) deleteStepRows = next;
       }
     });
 
@@ -1759,6 +1771,12 @@ const make = Effect.gen(function* () {
                   }),
                 );
 
+              // Whether to leave the thread at `index` of a step, and the rest, for a later tick.
+              const stopBefore = (index: number, stepDeleted: boolean) =>
+                index === 0 || (index < MIN_THREADS_PER_SWEEP && !stepDeleted)
+                  ? Effect.as(Effect.yieldNow, false)
+                  : overBudget();
+
               // 1. Ephemeral auth_sessions cleanup
               if (!(yield* overBudget())) {
                 const expiredSessions = yield* sql<{ readonly sessionId: string }>`
@@ -1983,8 +2001,8 @@ const make = Effect.gen(function* () {
                       `.pipe(Effect.catch(() => Effect.succeed([])));
 
                 let a1Stopped = false;
-                for (const candidate of softDeletedCandidates) {
-                  if (yield* overBudget()) {
+                for (const [index, candidate] of softDeletedCandidates.entries()) {
+                  if (index > 0 && (yield* overBudget())) {
                     a1Stopped = true;
                     break;
                   }
@@ -2160,7 +2178,7 @@ const make = Effect.gen(function* () {
               // 5. Sweep A2: Archived threads (older than cutoffIso).
               // Settled non-archived threads stay in Sweep B because agentPushes.ts
               // scans all rows with deleted_at IS NULL AND archived_at IS NULL.
-              if (!(yield* overBudget())) {
+              {
                 const a2Cursor = passCursors.archived;
                 const pinnedIdList = Array.from(pinnedThreads.keys());
                 const archivedCandidates =
@@ -2188,8 +2206,9 @@ const make = Effect.gen(function* () {
                       `.pipe(Effect.catch(() => Effect.succeed([])));
 
                 let a2Stopped = false;
-                for (const candidate of archivedCandidates) {
-                  if (yield* overBudget()) {
+                let a2Deleted = false;
+                for (const [index, candidate] of archivedCandidates.entries()) {
+                  if (yield* stopBefore(index, a2Deleted)) {
                     a2Stopped = true;
                     break;
                   }
@@ -2205,6 +2224,7 @@ const make = Effect.gen(function* () {
                   let threadPrunedMessages = 0;
                   let threadPrunedActivities = 0;
                   let threadMoreRemaining = false;
+                  const eventBatchRows = Math.min(policy.batchRows, MIN_EVENTS_PER_TURN);
 
                   // Prune events <= safeMaxSequence older than cutoffIso while preserving:
                   // - the latest thread.created sequence (ID-reuse boundary for getHandoffActivities),
@@ -2293,7 +2313,7 @@ const make = Effect.gen(function* () {
                                   )
                                 )
                               ORDER BY sequence ASC
-                              LIMIT ${policy.batchRows}
+                              LIMIT ${eventBatchRows}
                             `.pipe(Effect.catch(() => Effect.succeed([])))
                           : yield* sql<{ readonly sequence: number }>`
                               SELECT sequence
@@ -2313,7 +2333,7 @@ const make = Effect.gen(function* () {
                                   )
                                 )
                               ORDER BY sequence ASC
-                              LIMIT ${policy.batchRows}
+                              LIMIT ${eventBatchRows}
                             `.pipe(Effect.catch(() => Effect.succeed([])))
                         : [];
                     const deletableSeqs = eventRows
@@ -2325,7 +2345,7 @@ const make = Effect.gen(function* () {
                       threadDidWork = true;
                     }
                     eventAfterSequence = eventRows.at(-1)?.sequence ?? eventAfterSequence;
-                    if (eventRows.length >= policy.batchRows) anyFullBatch = true;
+                    if (eventRows.length >= eventBatchRows) anyFullBatch = true;
 
                     const oldMsgRows =
                       keepMessageIds.length > 0
@@ -2477,6 +2497,7 @@ const make = Effect.gen(function* () {
                     providerHistoryRowsUpserted += 1;
                     archivedOrSettledThreadsCompacted += 1;
                     didWork = true;
+                    a2Deleted = true;
                     markSweepWork(a2Cursor);
                     yield* pauseBetweenBatches();
                   }
@@ -2492,9 +2513,9 @@ const make = Effect.gen(function* () {
               }
 
               // 6. Sweep B: Live & non-archived settled thread compaction.
-              // Old events are read in sequence windows of batchRows; pins are resolved per
-              // window, so no statement scans a whole thread or deletes more than batchRows.
-              if (safeMaxSequence > 0 && !(yield* overBudget())) {
+              // Old events are read in short sequence windows; pins are resolved per window,
+              // so no statement scans a whole thread.
+              if (safeMaxSequence > 0) {
                 const bCursor = passCursors.live;
                 // Threads pinned only because they are busy or always-on (coordinators,
                 // running sessions) stay candidates: their old raw events are compacted
@@ -2591,7 +2612,11 @@ const make = Effect.gen(function* () {
                       LIMIT ${policy.threadBatchSize - liveThreadCandidates.length}
                     `.pipe(Effect.catch(() => Effect.succeed([])));
                     liveThreadCandidates.push(...found);
-                    searchedThrough = last.threadId;
+                    // A full batch may have cut this page short.
+                    searchedThrough =
+                      liveThreadCandidates.length < policy.threadBatchSize
+                        ? last.threadId
+                        : (found.at(-1)?.threadId ?? searchedThrough);
                     // Nothing to clean so far: a later tick resumes here, not from the start.
                     if (liveThreadCandidates.length === 0) bCursor.after = searchedThrough;
                   }
@@ -2604,10 +2629,9 @@ const make = Effect.gen(function* () {
                 }
 
                 let bStopped = false;
+                let bDeleted = false;
                 for (const [index, candidate] of liveThreadCandidates.entries()) {
-                  // The search may have spent the budget. Always work on its first thread, or
-                  // the next tick would only repeat the same search.
-                  if (index > 0 && (yield* overBudget())) {
+                  if (yield* stopBefore(index, bDeleted)) {
                     bStopped = true;
                     break;
                   }
@@ -2639,6 +2663,8 @@ const make = Effect.gen(function* () {
                   const anchors =
                     resume?.anchors ?? (yield* loadLiveThreadEventAnchors(candidate.threadId));
                   let afterSequence = resume?.afterSequence ?? 0;
+                  let eventsSeen = 0;
+                  const windowRows = Math.min(policy.batchRows, EVENT_WINDOW_ROWS);
                   const threadMaxSequence = eventsOnly
                     ? Math.min(safeMaxSequence, pinnedEventCompactionCeiling(anchors))
                     : safeMaxSequence;
@@ -2649,7 +2675,7 @@ const make = Effect.gen(function* () {
                       afterSequence,
                       safeMaxSequence: threadMaxSequence,
                       cutoffIso,
-                      limit: policy.batchRows,
+                      limit: windowRows,
                       anchors,
                       managerPhaseSequences,
                     });
@@ -2662,8 +2688,10 @@ const make = Effect.gen(function* () {
                       yield* pauseBetweenBatches();
                     }
                     afterSequence = window.lastSequence ?? afterSequence;
-                    if (window.scanned < policy.batchRows) break;
-                    if (yield* overBudget()) {
+                    if (window.scanned < windowRows) break;
+                    eventsSeen += window.scanned;
+                    if (eventsSeen < MIN_EVENTS_PER_TURN) yield* Effect.yieldNow;
+                    else if (yield* overBudget()) {
                       threadMoreRemaining = true;
                       liveEventResume = { threadId: candidate.threadId, afterSequence, anchors };
                       break;
@@ -2756,6 +2784,7 @@ const make = Effect.gen(function* () {
                     providerHistoryRowsUpserted += 1;
                     liveThreadsCompacted += 1;
                     didWork = true;
+                    bDeleted = true;
                     markSweepWork(bCursor);
                     yield* pauseBetweenBatches();
                   }
@@ -2765,21 +2794,22 @@ const make = Effect.gen(function* () {
                   }
                   bCursor.after = candidate.threadId;
                 }
-                if (
-                  !bStopped &&
-                  searchedAll &&
-                  liveThreadCandidates.length < policy.threadBatchSize
-                ) {
-                  wrapSweepPass(bCursor);
+                if (!bStopped) {
+                  if (searchedAll && liveThreadCandidates.length < policy.threadBatchSize) {
+                    wrapSweepPass(bCursor);
+                  } else {
+                    // The threads searched after the last candidate had nothing old.
+                    bCursor.after = searchedThrough;
+                  }
                 }
               }
 
               // 7. Command receipts cleanup (non-protected prefixes older than cutoffIso).
               // accepted_at has no index, so receipts are paged by rowid in bounded windows
-              // instead of sorting the whole table every tick.
+              // instead of sorting the whole table every tick. Every tick reads at least one.
               const receiptCursor = passCursors.receipts;
               const scanWindow = policy.batchRows * RECEIPT_SCAN_WINDOW_MULTIPLIER;
-              while (!(yield* overBudget())) {
+              do {
                 const afterRowId = receiptCursor.after === "" ? 0 : Number(receiptCursor.after);
                 const windowRows = yield* sql<{
                   readonly rowId: number;
@@ -2832,7 +2862,7 @@ const make = Effect.gen(function* () {
                   break;
                 }
                 receiptCursor.after = String(lastReceipt.rowId);
-              }
+              } while (!(yield* overBudget()));
 
               return { didWork, cutShort };
             });
@@ -2994,6 +3024,7 @@ const make = Effect.gen(function* () {
             prunedThroughSequenceAfter: prunedAfter,
             ticksExecuted,
             exhausted,
+            moreToDelete: wrote && Object.values(passCursors).some((cursor) => cursor.dirty),
             pinnedThreadCount: pinnedThreads.size,
             softDeletedThreadsPurged,
             archivedOrSettledThreadsCompacted,

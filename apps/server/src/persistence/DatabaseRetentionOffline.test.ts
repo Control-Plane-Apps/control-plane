@@ -165,6 +165,7 @@ const sweepResult = (
   prunedThroughSequenceAfter: 0,
   ticksExecuted: 1,
   exhausted: false,
+  moreToDelete: false,
   pinnedThreadCount: 0,
   softDeletedThreadsPurged: 0,
   archivedOrSettledThreadsCompacted: 0,
@@ -187,7 +188,7 @@ const sweepResult = (
 describe("DatabaseRetentionOffline", () => {
   it("uses backlog batches only while a backlog drains", () => {
     const policy = resolveDatabaseRetentionPolicy({ batchRows: 500, backlogBatchRows: 5_000 });
-    const draining = sweepResult({ exhausted: false });
+    const draining = sweepResult({ moreToDelete: true });
     const drained = sweepResult({ exhausted: true });
     const blocked = sweepResult({ skippedReason: "blocked_by_safety_fence", ticksExecuted: 0 });
 
