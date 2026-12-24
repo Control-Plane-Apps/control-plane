@@ -24,7 +24,11 @@ import { OrchestrationEventStoreLive } from "../../persistence/Layers/Orchestrat
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
-import { ProviderAdapterRequestError, type ProviderServiceError } from "../../provider/Errors.ts";
+import {
+  ProviderAdapterRequestError,
+  type ProviderServiceError,
+  ProviderValidationError,
+} from "../../provider/Errors.ts";
 import { ProviderSessionDirectoryLive } from "../../provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderAuthService } from "../../provider/Services/ProviderAuthService.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
@@ -60,6 +64,7 @@ const makeProvider = (
   options: {
     readonly onStart?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
     readonly onStop?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
+    readonly onSend?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
   } = {},
 ) => {
   const calls: string[] = [];
@@ -107,6 +112,7 @@ const makeProvider = (
       }),
     sendTurn: ({ threadId }) =>
       record(`send ${threadId}`).pipe(
+        Effect.andThen(options.onSend?.(threadId) ?? Effect.void),
         Effect.as({ threadId, turnId: TurnId.make(`turn-${threadId}`) }),
       ),
     interruptTurn: ({ threadId }, options) =>
@@ -410,6 +416,84 @@ describe("ProviderCommandReactor thread isolation", () => {
       assert.notInclude(fake.calls, "send first");
     }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
   });
+
+  it.live("keeps the waiting record of a message sent while an interrupted start cleans up", () => {
+    const release = Deferred.makeUnsafe<void>();
+    const cleaning = Deferred.makeUnsafe<void>();
+    const restarted = Deferred.makeUnsafe<void>();
+    let starts = 0;
+    const fake = makeProvider({
+      onStart: () =>
+        ++starts === 1
+          ? Effect.never.pipe(
+              Effect.onInterrupt(() =>
+                Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              ),
+            )
+          : Deferred.succeed(restarted, undefined).pipe(Effect.andThen(Effect.never)),
+    });
+    return Effect.gen(function* () {
+      yield* createThread("first");
+      yield* (yield* ProviderCommandReactor).start();
+      yield* sendMessage("first");
+      yield* fake.called("start first");
+      yield* interruptThread("first");
+      yield* Deferred.await(cleaning);
+      yield* sendMessage("first", 2);
+      yield* Deferred.succeed(release, undefined);
+      yield* Deferred.await(restarted);
+      const sql = yield* SqlClient.SqlClient;
+      assert.deepStrictEqual(
+        yield* sql`SELECT state, pending_message_id FROM projection_turns
+          WHERE thread_id = 'first'`,
+        [{ state: "pending", pending_message_id: "message-first-2" }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id = 'first'`,
+        [{ status: "starting" }],
+      );
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live(
+    "reports a message interrupted while it waited behind another change, and sends it once",
+    () => {
+      const interrupted = Deferred.makeUnsafe<void, ProviderServiceError>();
+      const fake = makeProvider({ onSend: () => Deferred.await(interrupted) });
+      return Effect.gen(function* () {
+        yield* createThread("first");
+        const reactor = yield* ProviderCommandReactor;
+        yield* reactor.start();
+        yield* sendMessage("first");
+        yield* fake.called("send first");
+        yield* interruptThread("first");
+        yield* fake.called("interrupt first");
+        yield* Deferred.fail(
+          interrupted,
+          new ProviderValidationError({
+            operation: "ProviderService.sendTurn",
+            issue: "The session was stopped while it was starting.",
+            stoppedWhileStarting: true,
+          }),
+        );
+        yield* reactor.drain;
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepStrictEqual(
+          yield* sql`SELECT summary FROM projection_thread_activities WHERE thread_id = 'first'`,
+          [{ summary: "Message was not sent" }],
+        );
+        assert.deepStrictEqual(
+          yield* sql`SELECT status, last_error FROM projection_thread_sessions
+          WHERE thread_id = 'first'`,
+          [{ status: "ready", last_error: null }],
+        );
+        assert.lengthOf(
+          fake.calls.filter((call) => call === "send first"),
+          1,
+        );
+      }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+    },
+  );
 
   it.live("still serializes starts that share a worktree", () => {
     const release = Deferred.makeUnsafe<void>();

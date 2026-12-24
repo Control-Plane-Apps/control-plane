@@ -614,16 +614,23 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly session: OrchestrationSession;
     readonly createdAt: string;
+    /** Skip the write if the thread got a newer start or Stop after this event. */
+    readonly unlessNewerThan?: number | undefined;
   }) =>
     serverCommandId("provider-session-set").pipe(
       Effect.flatMap((commandId) =>
-        orchestrationEngine.dispatch({
-          type: "thread.session.set",
-          commandId,
-          threadId: input.threadId,
-          session: input.session,
-          createdAt: input.createdAt,
-        }),
+        orchestrationEngine.dispatch(
+          {
+            type: "thread.session.set",
+            commandId,
+            threadId: input.threadId,
+            session: input.session,
+            createdAt: input.createdAt,
+          },
+          input.unlessNewerThan === undefined
+            ? undefined
+            : { canceledPushSequence: input.unlessNewerThan },
+        ),
       ),
     );
 
@@ -3355,6 +3362,13 @@ const make = Effect.gen(function* () {
               updatedAt: now,
             },
             createdAt: now,
+            // Writing "stopped" drops the waiting message. Still "starting" here
+            // means one arrived after this interrupt, and its start comes next.
+            unlessNewerThan:
+              event.type === "thread.turn-interrupt-requested" &&
+              thread.session?.status === "starting"
+                ? event.sequence
+                : undefined,
           }),
       }),
       Effect.ensuring(clearStopping),

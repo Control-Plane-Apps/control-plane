@@ -245,7 +245,7 @@ function compactAccessibilityForPrompt(
 /** How long a manual context compaction may run before ProviderService gives up on it. */
 const COMPACTION_COMPLETION_TIMEOUT = "10 minutes";
 /**
- * The longest one start or resume may take, not counting the wait for its turn.
+ * The longest one start, resume or rewind may take, not counting the wait for its turn.
  * The slowest step with its own limit is an ACP agent loading a long
  * conversation, at 90 seconds. This leaves over three minutes for the rest, so
  * it only ends an agent that will never answer.
@@ -1086,17 +1086,24 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
    * Run something that may start or replace the thread's agent. A stop
    * interrupts it instead of waiting for it, so a hung start stays stoppable.
    * Not reentrant: `change` must not call back into this for the same thread.
+   * `isSend` lets an interrupt end the wait too, for a send that is behind
+   * another change.
    */
   const changeSession = <A, E, R>(
     threadId: ThreadId,
     operation: string,
     change: Effect.Effect<A, E, R>,
+    isSend = false,
   ) =>
-    withSessionWork(threadId, operation, ({ stopped, checkStopped }) =>
-      Effect.raceFirst(
-        sessionLocks.withPermit(threadId, checkStopped.pipe(Effect.andThen(change))),
-        stopped,
-      ),
+    withSessionWork(
+      threadId,
+      operation,
+      ({ stopped, checkStopped }) =>
+        Effect.raceFirst(
+          sessionLocks.withPermit(threadId, checkStopped.pipe(Effect.andThen(change))),
+          stopped,
+        ),
+      isSend,
     );
   // Threads whose agent is being started or resumed right now, whichever
   // caller asked for it. Only the holder of the thread's session lock adds one.
@@ -1966,6 +1973,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               allowRecovery: true,
             });
           }),
+          true,
         );
         metricProvider = routed.adapter.provider;
         metricModel = input.modelSelection?.model;
@@ -2696,7 +2704,24 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       yield* changeSession(
         input.threadId,
         "ProviderService.rollbackConversation",
-        routed.adapter.rollbackThread(routed.threadId, input.numTurns),
+        routed.adapter.rollbackThread(routed.threadId, input.numTurns).pipe(
+          Effect.timeoutOrElse({
+            duration: `${SESSION_START_TIMEOUT_MINUTES} minutes`,
+            // Nothing says how far it got, so the next message resumes afresh.
+            orElse: () =>
+              Effect.uninterruptible(abandonStart(input.threadId)).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new ProviderAdapterProcessError({
+                      provider: routed.adapter.provider,
+                      threadId: input.threadId,
+                      detail: `The agent did not finish rewinding within ${SESSION_START_TIMEOUT_MINUTES} minutes, so it was stopped. Try again.`,
+                    }),
+                  ),
+                ),
+              ),
+          }),
+        ),
       );
       const session = (yield* routed.adapter.listSessions()).find(
         (session) => session.threadId === routed.threadId,

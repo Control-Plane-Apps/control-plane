@@ -94,6 +94,8 @@ const makeFakeAgents = () => {
     ThreadId,
     { readonly entered: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
   >();
+  /** Set `hang` to script a rewind that stalls with the agent still running. */
+  const rewind: { hang?: Effect.Effect<void> } = {};
   const starts: Array<ThreadId> = [];
   const sent: Array<ThreadId> = [];
   const notFound = (threadId: ThreadId) =>
@@ -170,6 +172,7 @@ const makeFakeAgents = () => {
     // Claude rewinds by replacing its process inside the adapter.
     rollbackThread: (threadId) =>
       Effect.gen(function* () {
+        if (rewind.hang) yield* rewind.hang;
         const previous = running.get(threadId);
         if (!previous) return yield* notFound(threadId);
         running.delete(threadId);
@@ -183,6 +186,7 @@ const makeFakeAgents = () => {
   return {
     adapter,
     running,
+    rewind,
     starts,
     sent,
     /** Pauses the next look at whether this thread's agent is running. */
@@ -615,6 +619,65 @@ describe("the start time limit", () => {
       yield* releaseLaunch(launch);
       yield* Fiber.join(resuming);
       yield* expectRunningWithCredential(agents, h, threadId);
+    }),
+  );
+});
+
+describe("a rewind that never finishes", () => {
+  const hangRewind = (agents: ReturnType<typeof makeFakeAgents>, h: Harness, threadId: ThreadId) =>
+    Effect.gen(function* () {
+      yield* h.start(threadId);
+      const entered = yield* Deferred.make<void>();
+      agents.rewind.hang = Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never));
+      const rewinding = yield* h.service
+        .rollbackConversation({ threadId, numTurns: 1 })
+        .pipe(Effect.flip, Effect.orDie, Effect.forkChild);
+      yield* Deferred.await(entered);
+      return rewinding;
+    });
+
+  lifecycleTest("is ended by the time limit, and the waiting message is sent once", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("rewind-limit");
+      const rewinding = yield* hangRewind(agents, h, threadId);
+      const token = agents.running.get(threadId)?.token;
+      const sending = yield* h.resume(threadId).pipe(Effect.forkChild({ startImmediately: true }));
+
+      yield* TestClock.adjust("4 minutes");
+      assert.isUndefined(rewinding.pollUnsafe());
+      yield* TestClock.adjust("1 minute");
+
+      const error = yield* Fiber.join(rewinding);
+      assert.include(error.message, "did not finish rewinding within 5 minutes");
+      yield* Fiber.join(sending);
+      assert.deepEqual(agents.sent, [threadId]);
+      // The agent caught mid-rewind was replaced, not reused.
+      assert.isFalse(yield* h.works(token));
+      assert.deepEqual(agents.starts, [threadId, threadId]);
+      yield* expectRunningWithCredential(agents, h, threadId);
+    }),
+  );
+
+  lifecycleTest("lets an interrupt end the message waiting for it", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("rewind-interrupt");
+      const rewinding = yield* hangRewind(agents, h, threadId);
+      const sending = yield* h
+        .resume(threadId)
+        .pipe(Effect.flip, Effect.orDie, Effect.forkChild({ startImmediately: true }));
+
+      yield* h.service.interruptTurn({ threadId }, { olderTurn: true });
+      yield* Effect.yieldNow;
+      assert.isUndefined(sending.pollUnsafe());
+      yield* h.service.interruptTurn({ threadId });
+
+      const error = yield* Fiber.join(sending);
+      // What the reactor turns into "Message was not sent".
+      assert.isTrue("stoppedWhileStarting" in error && error.stoppedWhileStarting);
+      assert.isUndefined(rewinding.pollUnsafe());
+      yield* h.service.stopSession({ threadId });
+      yield* Fiber.await(rewinding);
+      assert.deepEqual(agents.sent, []);
     }),
   );
 });
