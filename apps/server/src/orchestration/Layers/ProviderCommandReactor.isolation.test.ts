@@ -64,6 +64,7 @@ const makeProvider = (
   options: {
     readonly onStart?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
     readonly onStop?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
+    readonly isBusy?: () => boolean;
     readonly onSend?: (threadId: string) => Effect.Effect<void, ProviderServiceError>;
   } = {},
 ) => {
@@ -91,6 +92,7 @@ const makeProvider = (
       }),
     getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" as const }),
     listSessions: () => Effect.sync(() => [...sessions.values()]),
+    isSessionBusy: () => Effect.sync(() => options.isBusy?.() ?? false),
     startSession: (threadId, input) =>
       Effect.gen(function* () {
         yield* record(`start ${threadId}`);
@@ -177,7 +179,7 @@ const createThread = (id: string, worktreePath: string | null = null) =>
     });
   });
 
-const sendMessage = (threadId: string, n = 1) =>
+const sendMessage = (threadId: string, n = 1, text = "Continue", requiredModel?: string) =>
   Effect.gen(function* () {
     const engine = yield* OrchestrationEngineService;
     yield* engine.dispatch({
@@ -187,7 +189,10 @@ const sendMessage = (threadId: string, n = 1) =>
       message: {
         messageId: MessageId.make(`message-${threadId}-${n}`),
         role: "user",
-        text: "Continue",
+        text,
+        ...(requiredModel
+          ? { source: { kind: "agent" as const, scheduleId: "nightly", requiredModel } }
+          : {}),
         attachments: [],
       },
       runtimeMode: "full-access",
@@ -494,6 +499,127 @@ describe("ProviderCommandReactor thread isolation", () => {
       }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
     },
   );
+
+  /** Message 1's start is interrupted, and `during` runs while that start cleans up. */
+  const interruptedStart = (
+    during: Effect.Effect<unknown, unknown, OrchestrationEngineService>,
+    options: Pick<NonNullable<Parameters<typeof makeProvider>[0]>, "isBusy"> & {
+      readonly onRestart?: Effect.Effect<void>;
+    } = {},
+  ) => {
+    const release = Deferred.makeUnsafe<void>();
+    const cleaning = Deferred.makeUnsafe<void>();
+    let starts = 0;
+    const fake = makeProvider({
+      ...options,
+      onStart: () =>
+        ++starts === 1
+          ? Effect.never.pipe(
+              Effect.onInterrupt(() =>
+                Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              ),
+            )
+          : (options.onRestart ?? Effect.void),
+    });
+    const run = Effect.gen(function* () {
+      yield* createThread("first");
+      yield* (yield* ProviderCommandReactor).start();
+      yield* sendMessage("first");
+      yield* fake.called("start first");
+      yield* interruptThread("first");
+      yield* Deferred.await(cleaning);
+      yield* during.pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+    });
+    return { fake, run };
+  };
+  const firstThread = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return {
+      session: yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id = 'first'`,
+      waiting: yield* sql`SELECT pending_message_id AS id FROM projection_turns
+        WHERE thread_id = 'first'`,
+    };
+  });
+
+  // A scheduled command: agents cannot message a thread the user stopped, schedules can.
+  const unverifiable = sendMessage("first", 2, "/review", "gpt-5-codex");
+  for (const [name, refused] of [
+    ["/compact", sendMessage("first", 2, "/compact")],
+    ["a scheduled command with a required model", unverifiable],
+  ] as const) {
+    it.live(`leaves the thread stopped when ${name} is refused after an interrupted start`, () => {
+      const { fake, run } = interruptedStart(refused);
+      return Effect.gen(function* () {
+        yield* run;
+        yield* (yield* ProviderCommandReactor).drain;
+        assert.deepStrictEqual(yield* firstThread, {
+          session: [{ status: "stopped" }],
+          waiting: [],
+        });
+        // The thread is usable again.
+        yield* sendMessage("first", 3);
+        yield* fake.called("send first");
+      }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+    });
+  }
+
+  it.live("keeps a message that arrived after the refused one", () => {
+    const restarted = Deferred.makeUnsafe<void>();
+    const { fake, run } = interruptedStart(
+      unverifiable.pipe(Effect.andThen(sendMessage("first", 3))),
+      {
+        onRestart: Deferred.succeed(restarted, undefined).pipe(Effect.andThen(Effect.never)),
+      },
+    );
+    return Effect.gen(function* () {
+      yield* run;
+      yield* Deferred.await(restarted);
+      assert.deepStrictEqual(yield* firstThread, {
+        session: [{ status: "starting" }],
+        waiting: [{ id: "message-first-3" }],
+      });
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("does not stop a thread whose agent is being resumed when a message is refused", () => {
+    const { fake, run } = interruptedStart(sendMessage("first", 2, "/compact"), {
+      isBusy: () => true,
+    });
+    return Effect.gen(function* () {
+      yield* run;
+      yield* (yield* ProviderCommandReactor).drain;
+      assert.deepStrictEqual((yield* firstThread).session, [{ status: "starting" }]);
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("stops a thread whose agent reported ready just as its start was interrupted", () => {
+    const { fake, run } = interruptedStart(
+      Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        yield* engine.dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("late-ready"),
+          threadId: ThreadId.make("first"),
+          session: {
+            threadId: ThreadId.make("first"),
+            status: "ready",
+            providerName: provider,
+            providerInstanceId,
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: createdAt,
+          },
+          createdAt,
+        });
+      }),
+    );
+    return Effect.gen(function* () {
+      yield* run;
+      yield* (yield* ProviderCommandReactor).drain;
+      assert.deepStrictEqual((yield* firstThread).session, [{ status: "stopped" }]);
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
 
   it.live("still serializes starts that share a worktree", () => {
     const release = Deferred.makeUnsafe<void>();

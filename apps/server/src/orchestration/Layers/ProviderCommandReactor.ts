@@ -3297,6 +3297,34 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /**
+   * An interrupted start leaves its thread "starting" when a newer request is
+   * waiting, for that request to take over. If it was refused instead, nothing
+   * is left to run, so the thread is stopped.
+   */
+  const settleRefusedStart = (
+    event: Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>,
+  ) =>
+    Effect.gen(function* () {
+      const { threadId } = event.payload;
+      const session = (yield* resolveThreadShell(threadId))?.session;
+      if (
+        session?.status !== "starting" ||
+        compactingThreadIds.has(threadId) ||
+        turnsAfterCompaction.has(threadId) ||
+        (yield* providerService.isSessionBusy(threadId)) ||
+        (yield* providerService.listSessions()).some((live) => live.threadId === threadId)
+      )
+        return;
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      yield* setThreadSession({
+        threadId,
+        session: { ...session, status: "stopped", updatedAt: createdAt },
+        createdAt,
+        unlessNewerThan: event.sequence,
+      });
+    }).pipe(Effect.ignoreCause({ log: true, message: "failed to settle a refused start" }));
+
   const processSessionStopRequested = Effect.fn("processSessionStopRequested")(function* (
     event: Extract<
       ProviderIntentEvent,
@@ -3637,9 +3665,20 @@ const make = Effect.gen(function* () {
       }
       case "thread.turn-start-requested": {
         const thread = yield* resolveThreadShell(event.payload.threadId);
+        const process = processTurnStartRequested(event);
+        const start =
+          thread?.session?.status === "starting"
+            ? process.pipe(
+                Effect.onExit((exit) =>
+                  Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                    ? Effect.void
+                    : settleRefusedStart(event),
+                ),
+              )
+            : process;
         yield* thread?.worktreePath
-          ? withWorkspaceLease(path.resolve(thread.worktreePath), processTurnStartRequested(event))
-          : processTurnStartRequested(event);
+          ? withWorkspaceLease(path.resolve(thread.worktreePath), start)
+          : start;
         return;
       }
       case "thread.turn-interrupt-requested":
