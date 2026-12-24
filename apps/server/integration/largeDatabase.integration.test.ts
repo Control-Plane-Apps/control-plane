@@ -85,17 +85,29 @@ it.live("answers every delivery case correctly and drains old history", () =>
     const file = NodePath.join(directory, "state.sqlite");
     const manifest = yield* generateFixture(file, "small", 1);
     const report = yield* measureStalls(file, directory, manifest, {
-      limits: { statementMs: 250, stallMs: 500 },
+      limits: { statementMs: 250, stallMs: 500, emptySweepRestMs: 300_000 },
       warmRuns: 0,
       maxSweeps: 200,
       maxSweepSeconds: 100,
+      pacedSweeps: 3,
     });
     expect(report.wrongResults).toEqual([]);
     expect(report.sweeps.exhausted).toBe(true);
+    expect(report.firstDelete?.deletedRows).toBeGreaterThan(0);
+    expect(report.firstDelete?.checkpointMs).toBeGreaterThan(0);
+    expect(report.firstDelete?.commitMs).toBeGreaterThan(0);
+    expect(report.firstDelete?.protectedRowsAfter).toEqual(report.firstDelete?.protectedRows);
+    expect(Object.values(report.firstDelete?.protectedRows ?? {}).every((n) => n > 0)).toBe(true);
+    // Nothing is left to delete, so the server's own loop rests for its full interval.
+    expect(report.pace.map(({ deletedRows }) => deletedRows)).toEqual([0, 0, 0]);
+    expect(report.pace.every(({ restMs }) => restMs >= 300_000)).toBe(true);
     // Timing is judged only by the release check. This proves that time is recorded at all.
-    expect(stallFailures(report, { statementMs: 0, stallMs: 0 })).toEqual(
+    expect(
+      stallFailures(report, { statementMs: 0, stallMs: 0, emptySweepRestMs: 3_600_000 }),
+    ).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/^hasHeldDelivery long thread: one statement/),
+        expect.stringMatching(/^a retention sweep that deleted nothing ran again after 300 s/),
       ]),
     );
   }).pipe(Effect.scoped),

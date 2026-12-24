@@ -10,6 +10,9 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MessageId, ProjectId, ThreadId } from "@cp/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -21,8 +24,12 @@ import {
   DatabaseRetentionLive,
   type DatabaseRetentionSweepResult,
   nextSweepBatchRows,
+  PROTECTED_RECEIPT_PREFIXES,
 } from "../src/persistence/DatabaseRetention.ts";
-import { DEFAULT_DATABASE_RETENTION_POLICY } from "../src/persistence/DatabaseRetentionPolicy.ts";
+import {
+  computeRetentionCutoffIso,
+  DEFAULT_DATABASE_RETENTION_POLICY,
+} from "../src/persistence/DatabaseRetentionPolicy.ts";
 import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
 import {
   DELIVERY_CASES,
@@ -33,6 +40,8 @@ import {
 export interface StallLimits {
   readonly statementMs: number;
   readonly stallMs: number;
+  /** Shortest rest allowed after a background sweep that deleted nothing. */
+  readonly emptySweepRestMs: number;
 }
 
 interface StatementRun {
@@ -68,6 +77,14 @@ export interface StatementReport {
   readonly totalMs: number;
 }
 
+/** Counts of the rows retention must never delete, by kind. */
+type ProtectedRows = Readonly<Record<string, number>>;
+
+export interface SweepRest {
+  readonly deletedRows: number;
+  readonly restMs: number;
+}
+
 export interface StallReport {
   /** Opening the database and running any migration newer than the fixture. Not judged. */
   readonly startup: { readonly ms: number; readonly slowestStatementMs: number };
@@ -78,6 +95,24 @@ export interface StallReport {
     readonly exhausted: boolean;
     readonly deletedEvents: number;
   };
+  /** The first sweep that deleted rows, on its own. Null when none did. */
+  readonly firstDelete: {
+    /** Which sweep it was, counted from 1. */
+    readonly sweep: number;
+    readonly deletedRows: number;
+    readonly statementMs: number;
+    readonly slowestSql: string;
+    readonly stallMs: number;
+    /** The checkpoint that ended the sweep, or null when it ran none. */
+    readonly checkpointMs: number | null;
+    /** Its slowest commit. SQLite also checkpoints by itself inside one, leaving less for the last. */
+    readonly commitMs: number;
+    /** Rows retention must keep, before the first sweep and after this one. */
+    readonly protectedRows: ProtectedRows;
+    readonly protectedRowsAfter: ProtectedRows;
+  } | null;
+  /** How long the server's own retention loop rested after each sweep it ran. */
+  readonly pace: ReadonlyArray<SweepRest>;
   /** Wrong answers. A query that got fast by answering differently is not a fix. */
   readonly wrongResults: ReadonlyArray<string>;
 }
@@ -88,6 +123,10 @@ const shortSql = (sql: string) =>
     .replace(/\?(\s*,\s*\?)+/g, "?...")
     .replace(/\s+/g, " ")
     .trim();
+
+const nextTurn = Effect.callback<void>((resume) => {
+  setImmediate(() => resume(Effect.void));
+});
 
 /** Times every call into SQLite, and how long the event loop goes without a turn. */
 function makeProbe() {
@@ -121,9 +160,6 @@ function makeProbe() {
   prototype.all = timed(original.all as never) as never;
   prototype.run = timed(original.run as never) as never;
 
-  const nextTurn = Effect.callback<void>((resume) => {
-    setImmediate(() => resume(Effect.void));
-  });
   const measure = <A, E, R>(work: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       yield* nextTurn;
@@ -147,7 +183,9 @@ function makeProbe() {
     prototype.all = original.all;
     prototype.run = original.run;
   };
-  return { measure, restore };
+  /** Statements since the last `measure` began. */
+  const statementCount = () => statements.length;
+  return { measure, restore, statementCount };
 }
 
 /** The real clock, moved so that now is the fixture's present. */
@@ -166,6 +204,84 @@ const fixtureClock = Effect.map(Clock.Clock, (clock): Clock.Clock => {
   };
 });
 
+/** A sweep pauses for milliseconds between batches. Anything this long is a rest between sweeps. */
+const BETWEEN_SWEEPS_MS = 1_000;
+
+/**
+ * Reports each rest between sweeps instead of waiting for it, then goes back to `startMs`.
+ * Every sweep so sees the same moment, and no row turns old while the pace is watched.
+ */
+function restlessClock(clock: Clock.Clock, startMs: number, onRest: (ms: number) => void) {
+  let shift = startMs - clock.currentTimeMillisUnsafe();
+  const millis = () => clock.currentTimeMillisUnsafe() + shift;
+  const nanos = () => clock.currentTimeNanosUnsafe() + BigInt(shift) * 1_000_000n;
+  return {
+    currentTimeMillisUnsafe: millis,
+    currentTimeMillis: Effect.sync(millis),
+    currentTimeNanosUnsafe: nanos,
+    currentTimeNanos: Effect.sync(nanos),
+    monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+    monotonicTimeNanos: clock.monotonicTimeNanos,
+    sleep: (duration) =>
+      Effect.suspend(() => {
+        const ms = Duration.toMillis(duration);
+        if (ms < BETWEEN_SWEEPS_MS) return clock.sleep(duration);
+        onRest(ms);
+        shift = startMs - clock.currentTimeMillisUnsafe();
+        return nextTurn;
+      }),
+  } satisfies Clock.Clock;
+}
+
+/** Every table retention deletes history from. */
+const HISTORY_TABLES = [
+  "orchestration_events",
+  "orchestration_command_receipts",
+  "projection_thread_messages",
+  "projection_thread_activities",
+  "projection_turns",
+  "projection_threads",
+] as const;
+
+/** Counts rows over a connection of its own, so the counting is never measured. */
+const makeRowCounts = (database: string) => {
+  const db = new NodeSqlite.DatabaseSync(database, { readOnly: true });
+  const count = (sql: string, ...params: Array<string>) =>
+    Number(db.prepare(`SELECT COUNT(*) AS rows ${sql}`).get(...params)?.rows);
+  const keptThreads = "SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL";
+  const cutoff = computeRetentionCutoffIso(
+    DEFAULT_DATABASE_RETENTION_POLICY.retentionDays,
+    // An hour of margin, because the clock runs on while the sweeps do.
+    DateTime.makeUnsafe(FIXTURE_NOW_MS + 3_600_000),
+  );
+  return {
+    close: () => db.close(),
+    history: () => HISTORY_TABLES.reduce((sum, table) => sum + count(`FROM ${table}`), 0),
+    /** Recent rows of threads that are not deleted, and receipts that stop a double send. */
+    protected: (): ProtectedRows => ({
+      "recent events": count(
+        `FROM orchestration_events WHERE aggregate_kind = 'thread' AND occurred_at >= ?
+          AND stream_id IN (${keptThreads})`,
+        cutoff,
+      ),
+      "recent messages": count(
+        `FROM projection_thread_messages WHERE created_at >= ? AND thread_id IN (${keptThreads})`,
+        cutoff,
+      ),
+      "recent activities": count(
+        `FROM projection_thread_activities WHERE created_at >= ? AND thread_id IN (${keptThreads})`,
+        cutoff,
+      ),
+      "delivery receipts": count(
+        `FROM orchestration_command_receipts WHERE aggregate_id IN (${keptThreads})
+          AND (${PROTECTED_RECEIPT_PREFIXES.map(() => "command_id GLOB ?").join(" OR ")})`,
+        ...PROTECTED_RECEIPT_PREFIXES.map((prefix) => `${prefix}*`),
+      ),
+      threads: count("FROM projection_threads WHERE deleted_at IS NULL"),
+    }),
+  };
+};
+
 export interface StallOptions {
   readonly limits: StallLimits;
   /** Timed repeats of each delivery read after the first. */
@@ -173,6 +289,8 @@ export interface StallOptions {
   /** Stop sweeping after this many, or this long, even if a backlog is left. */
   readonly maxSweeps: number;
   readonly maxSweepSeconds: number;
+  /** Rests between sweeps to watch in the server's own retention loop. */
+  readonly pacedSweeps: number;
 }
 
 /**
@@ -193,6 +311,10 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
 
   const probe = yield* Effect.acquireRelease(Effect.sync(makeProbe), (held) =>
     Effect.sync(held.restore),
+  );
+  const rows = yield* Effect.acquireRelease(
+    Effect.sync(() => makeRowCounts(database)),
+    (held) => Effect.sync(held.close),
   );
   const config = Layer.effect(
     ServerConfig,
@@ -362,6 +484,18 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
     const sweepRuns: Array<Measurement<DatabaseRetentionSweepResult>> = [];
     let last: DatabaseRetentionSweepResult | null = null;
     let deletedEvents = 0;
+    let firstDelete: StallReport["firstDelete"] = null;
+    let frozen = false;
+    const protectedBefore = rows.protected();
+    const checkProtected = (when: string) => {
+      const after = rows.protected();
+      for (const [kind, before] of Object.entries(protectedBefore)) {
+        if (after[kind] !== before) {
+          wrongResults.push(`${when}: ${kind} went from ${before} to ${after[kind]}`);
+        }
+      }
+      return after;
+    };
     const sweepingSince = performance.now();
     while (
       last?.exhausted !== true &&
@@ -378,9 +512,31 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
       deletedEvents += last.deletedRows.orchestrationEvents;
       recordStatements("retention sweep", run.statements);
       sweepRuns.push(run);
+      const deletedRows = Object.values(last.deletedRows).reduce((sum, count) => sum + count, 0);
+      if (firstDelete === null && deletedRows > 0) {
+        const slowest = run.statements.reduce((worst, next) => (next.ms > worst.ms ? next : worst));
+        firstDelete = {
+          sweep: sweepRuns.length,
+          deletedRows,
+          statementMs: run.statementMs,
+          slowestSql: shortSql(slowest.sql),
+          stallMs: run.stallMs,
+          checkpointMs:
+            run.statements.findLast(({ sql }) => sql.startsWith("PRAGMA wal_checkpoint"))?.ms ??
+            null,
+          commitMs: run.statements.reduce(
+            (max, { sql, ms }) => (sql === "COMMIT" ? Math.max(max, ms) : max),
+            0,
+          ),
+          protectedRows: protectedBefore,
+          protectedRowsAfter: checkProtected("first deleting sweep"),
+        };
+      }
       // Every sweep would freeze like this one. Fail now rather than minutes from now.
-      if (run.stallMs > 10 * options.limits.stallMs) break;
+      frozen = run.stallMs > 10 * options.limits.stallMs;
+      if (frozen) break;
     }
+    checkProtected("all sweeps");
     // A sweep changes the database, so none can be repeated. The worst one counts.
     if (sweepRuns.length > 0) {
       const worst = (key: "statementMs" | "stallMs") =>
@@ -389,10 +545,43 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
       reportOperation("retention sweep, longest stall", [worst("stallMs")]);
     }
     if (deletedEvents === 0) wrongResults.push("retention sweeps deleted no old events");
-    return { count: sweepRuns.length, exhausted: last?.exhausted ?? false, deletedEvents };
+
+    // The server's own retention loop, without waiting for its rests. A sweep is the statements
+    // between two long rests, so this holds however the loop decides when to run again.
+    const pace: Array<SweepRest> = [];
+    const watchPace = Effect.gen(function* () {
+      const done = yield* Deferred.make<void>();
+      let restMs = 0;
+      let deletedRows: number | null = null;
+      let history = rows.history();
+      let seen = probe.statementCount();
+      const clock = restlessClock(yield* Clock.Clock, FIXTURE_NOW_MS, (ms) => {
+        if (probe.statementCount() > seen) {
+          // A sweep just ended, so the rest before it is complete.
+          if (deletedRows !== null) pace.push({ deletedRows, restMs });
+          if (pace.length >= options.pacedSweeps) Deferred.doneUnsafe(done, Effect.void);
+          const left = rows.history();
+          deletedRows = history - left;
+          history = left;
+          restMs = 0;
+          seen = probe.statementCount();
+        }
+        restMs += ms;
+      });
+      yield* retention.start.pipe(Effect.provideService(Clock.Clock, clock));
+      yield* Deferred.await(done);
+    }).pipe(Effect.scoped);
+    // A loop that freezes at every sweep already failed, and would take minutes to watch.
+    if (!frozen) yield* probe.measure(watchPace);
+
+    return {
+      sweeps: { count: sweepRuns.length, exhausted: last?.exhausted ?? false, deletedEvents },
+      firstDelete,
+      pace,
+    };
   });
 
-  const sweeps = yield* measured.pipe(
+  const retained = yield* measured.pipe(
     Effect.provide(opened.value),
     Effect.provideServiceEffect(Clock.Clock, fixtureClock),
   );
@@ -400,7 +589,7 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
     startup,
     operations,
     statements: [...statements.values()].toSorted((a, b) => b.maxMs - a.maxMs),
-    sweeps,
+    ...retained,
     wrongResults,
   } satisfies StallReport;
 }, Effect.scoped);
@@ -412,6 +601,17 @@ export function stallFailures(report: StallReport, limits: StallLimits): Readonl
     ...(report.sweeps.exhausted
       ? []
       : ["retention sweeps left a backlog, so not every sweep statement was measured"]),
+    ...report.pace
+      .filter(({ deletedRows, restMs }) => deletedRows === 0 && restMs < limits.emptySweepRestMs)
+      .slice(0, 1)
+      .map(
+        ({ restMs }) =>
+          `a retention sweep that deleted nothing ran again after ${Math.round(restMs / 1_000)} s` +
+          ` (limit ${limits.emptySweepRestMs / 1_000})`,
+      ),
+    ...(report.pace.some(({ deletedRows }) => deletedRows === 0)
+      ? []
+      : ["no retention sweep was seen deleting nothing, so its rest was not measured"]),
     ...report.operations.flatMap(({ name, statementMs, stallMs }) => [
       ...(statementMs > limits.statementMs
         ? [

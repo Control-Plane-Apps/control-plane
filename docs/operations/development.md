@@ -128,8 +128,9 @@ node apps/server/scripts/large-database-check.ts --dir ~/cp-large-db --size offi
 
 The first run writes a synthetic database into `--dir` and keeps it. Each run then sweeps a temporary copy,
 so allow twice the size in free disk. The check fails when one statement takes more than 250 ms, when the
-event loop gets no turn for more than 500 ms, or when a delivery query answers wrongly. Fix the query
-rather than raising a limit.
+event loop gets no turn for more than 500 ms, or when a delivery query answers wrongly. It also fails when
+retention loses a row it must keep, or sweeps again within five minutes of a sweep that deleted nothing. The
+first sweep that deletes rows is reported on its own. Fix the cause rather than raising a limit.
 
 Run it on a quiet machine at normal priority: other work, or a wrapper that lowers CPU or disk priority,
 inflates the times. The time to open the database, migrations included, is printed but not judged. To see what

@@ -20,6 +20,7 @@ import {
   type FixtureSize,
 } from "../integration/LargeDatabaseFixture.integration.ts";
 import { measureStalls, stallFailures } from "../integration/LargeDatabaseStalls.integration.ts";
+import { DEFAULT_DATABASE_RETENTION_POLICY } from "../src/persistence/DatabaseRetentionPolicy.ts";
 
 const { values } = NodeUtil.parseArgs({
   options: {
@@ -46,7 +47,11 @@ if (values.dir === undefined || !isSize(size)) {
 }
 const directory = NodePath.resolve(values.dir);
 const seed = number("seed");
-const limits = { statementMs: number("statement-ms"), stallMs: number("stall-ms") };
+const limits = {
+  statementMs: number("statement-ms"),
+  stallMs: number("stall-ms"),
+  emptySweepRestMs: DEFAULT_DATABASE_RETENTION_POLICY.sweepIntervalMs,
+};
 const maxSweepSeconds = number("sweep-seconds");
 const ms = (value: number) => value.toFixed(value < 10 ? 1 : 0);
 const seconds = (since: number) => ((performance.now() - since) / 1_000).toFixed(1);
@@ -74,6 +79,7 @@ const main = Effect.gen(function* () {
       warmRuns: 3,
       maxSweeps: 1_000,
       maxSweepSeconds,
+      pacedSweeps: 12,
     });
 
     console.log(
@@ -107,6 +113,24 @@ const main = Effect.gen(function* () {
     console.log(
       `Retention: ${sweeps.count} sweeps deleted ${sweeps.deletedEvents} events, backlog ` +
         (sweeps.exhausted ? "drained" : "NOT drained in time"),
+    );
+    const first = report.firstDelete;
+    if (first !== null) {
+      console.log(
+        `First deleting sweep (number ${first.sweep}): ${first.deletedRows} rows,` +
+          ` longest statement ${ms(first.statementMs)} ms, longest stall ${ms(first.stallMs)} ms,` +
+          ` checkpoint ${first.checkpointMs === null ? "none" : `${ms(first.checkpointMs)} ms`},` +
+          ` slowest commit ${ms(first.commitMs)} ms`,
+      );
+      console.log(`  slowest: ${first.slowestSql.slice(0, 120)}`);
+      console.log("  protected rows before:", first.protectedRows);
+      console.log("  protected rows after: ", first.protectedRowsAfter);
+    }
+    console.log(
+      "Rest after each background sweep:",
+      report.pace
+        .map((rest) => `${rest.deletedRows} rows, ${Math.round(rest.restMs / 1_000)} s`)
+        .join("; ") || "not measured",
     );
     const failures = stallFailures(report, limits);
     const load = NodeOS.loadavg()[0] ?? 0;
