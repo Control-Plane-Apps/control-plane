@@ -455,3 +455,61 @@ it("hides only a bare no-change reply to an agent in a coordinator conversation"
     2,
   );
 });
+
+it("keeps a no-change reply to a message sent into an agent's turn, even when no steer was recorded", () => {
+  const at = "2026-12-24T00:00:00Z";
+  const event = (turnId: string) => ({
+    id: turnId,
+    source: "Worker",
+    action: "Agent turn",
+    at,
+    turnId,
+  });
+  const quietThread: QuietThreadState = {
+    revision: 0,
+    readRevision: 0,
+    activeCount: 0,
+    items: [],
+    decisions: [],
+    history: [],
+    alertIds: [],
+    updatedAt: at,
+    activity: [event("t1"), event("t2")],
+  };
+  const report = (id: string) => ({
+    id,
+    role: "user",
+    source: { kind: "agent", quietOrigin: true },
+  });
+  const human = { id: "human", role: "user", turnId: null };
+  const says = (id: string, turnId: string, text: string) => ({
+    id,
+    role: "assistant",
+    turnId,
+    text,
+  });
+  const visible = (...messages: Parameters<typeof quietMessageGroups>[0]["messages"][number][]) =>
+    quietMessageGroups({ coordinator: true, quietThread, messages }).visible.map((m) => m.id);
+
+  const reply = says("reply", "t1", "No change.");
+  expect(visible(report("r1"), human, report("r2"), reply)).toEqual(["human", "reply"]);
+  // A first line before the tools does not settle it: the turn's last word still counts.
+  expect(
+    visible(report("r1"), human, says("first", "t1", "Checking now."), report("r2"), reply),
+  ).toEqual(["human", "first", "reply"]);
+  // Text from before the message is not an answer to it.
+  expect(
+    visible(report("r1"), says("early", "t1", "Working."), human, report("r2"), {
+      ...reply,
+      turnId: "t2",
+    }),
+  ).toEqual(["early", "human", "reply"]);
+  // Once answered, a later agent's turn is hidden again.
+  expect(
+    visible(report("r1"), human, reply, report("r2"), says("later", "t2", "No change.")),
+  ).toEqual(["human", "reply"]);
+  // An agent's note is not a person waiting for an answer.
+  expect(
+    visible({ id: "note", role: "user", source: { kind: "agent" } }, report("r1"), reply),
+  ).toEqual([]);
+});

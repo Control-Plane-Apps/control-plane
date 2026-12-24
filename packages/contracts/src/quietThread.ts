@@ -337,8 +337,18 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
   for (const id of direct) automated.delete(id);
   // False once a person or a schedule has written since the last agent report.
   let answersAgent = true;
+  // A message sent into a running turn has no turn ID, and its steer record can be
+  // missing. The first turn to write after it answers it, whatever reports came between.
+  let unanswered = false;
+  let answeringTurn: string | null | undefined;
   const visible = thread.messages.filter((message) => {
-    if (message.role === "user") answersAgent = !!receipt(message);
+    if (message.role === "user") {
+      answersAgent = !!receipt(message);
+      if (message.source?.kind !== "agent" || message.source.scheduleId) unanswered = true;
+    } else if (unanswered && message.role === "assistant" && message.text?.trim()) {
+      unanswered = false;
+      answeringTurn = message.turnId;
+    }
     if (thread.coordinator) {
       // A worker's result can start the turn that answers the user. Never hide a
       // coordinator's reply because of what started its turn, unless the whole
@@ -346,6 +356,7 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
       if (
         (answersAgent &&
           message.turnId &&
+          message.turnId !== answeringTurn &&
           automated.has(message.turnId) &&
           isNoChangeReply(message)) ||
         message.role === "reasoning" ||
