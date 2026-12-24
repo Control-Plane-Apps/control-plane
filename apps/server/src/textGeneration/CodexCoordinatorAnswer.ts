@@ -1,5 +1,3 @@
-import type { StatusProvider } from "./TextGeneration.ts";
-import * as Fiber from "effect/Fiber";
 import { type CodexSettings, TextGenerationError } from "@cp/contracts";
 import { getModelSelectionStringOptionValue } from "@cp/shared/model";
 import { resolveSpawnCommand } from "@cp/shared/shell";
@@ -72,7 +70,6 @@ const isIsolated = Schema.is(
   }),
 );
 
-const hasThreadId = Schema.is(Schema.Struct({ threadId: Schema.String }));
 const isTurn = Schema.is(Schema.Struct({ turn: Schema.Struct({ id: Schema.NonEmptyString }) }));
 const isCompleted = Schema.is(
   Schema.Struct({
@@ -96,20 +93,6 @@ function isolatable(config: CodexSettings, source: NodeJS.ProcessEnv) {
     source.OPENAI_API_KEY ||
     !source.HOME
   );
-}
-
-// Compare only inputs used by the isolated process. Never pool configurations
-// that would fail the launch checks, even if another instance is already open.
-export function codexStatusPoolKey(config: CodexSettings, source: NodeJS.ProcessEnv) {
-  if (!isolatable(config, source)) return undefined;
-  return JSON.stringify([
-    config.binaryPath || "codex",
-    config.homePath,
-    config.shadowHomePath,
-    source.HOME,
-    source.CODEX_HOME,
-    source.PATH,
-  ]);
 }
 
 export const makeCodexConnection = Effect.fnUntraced(function* (
@@ -252,89 +235,4 @@ export const makeCodexCoordinatorAnswer = Effect.fnUntraced(function* (
         : answerError("Codex isolated generation is unsupported, failed or timed out."),
     ),
   );
-});
-
-export const makeCodexStatusProvider = Effect.fnUntraced(function* (
-  config: CodexSettings,
-  source: NodeJS.ProcessEnv,
-) {
-  const connect = yield* makeCodexConnection(config, source);
-  return Effect.gen(function* () {
-    const { client, cwd } = yield* connect;
-    // The raw client exposes one queue, so route notifications before starting concurrent turns.
-    const notifications = yield* Stream.broadcast(client.raw.notifications, { capacity: 256 });
-    return {
-      open: Effect.fnUntraced(function* (input) {
-        const model = input.modelSelection.model;
-        const started = yield* client.raw.request("thread/start", {
-          cwd,
-          model,
-          ephemeral: true,
-          isolatedDynamicTools: true,
-          dynamicTools: [],
-          environments: [],
-          approvalPolicy: "never",
-          sandbox: "read-only",
-          allowProviderModelFallback: false,
-          baseInstructions: input.instructions,
-          developerInstructions: "Use only the supplied JSON and return only JSON.",
-        });
-        if (!isIsolated(started) || started.model !== model || started.thread.model !== model) {
-          return yield* answerError(
-            "Codex did not confirm an isolated thread with the selected model.",
-          );
-        }
-        const threadId = started.thread.id;
-
-        return {
-          close: client.raw.request("thread/unsubscribe", { threadId }).pipe(Effect.asVoid),
-          generate: Effect.fnUntraced(function* (prompt: string) {
-            const pending = yield* notifications.pipe(
-              Stream.filter(({ method, params }) => {
-                if (
-                  method !== "turn/completed" &&
-                  method !== "model/rerouted" &&
-                  method !== "error" &&
-                  !method.startsWith("hook/")
-                )
-                  return false;
-                return hasThreadId(params)
-                  ? params.threadId === threadId
-                  : method !== "turn/completed";
-              }),
-              Stream.runHead,
-              Effect.forkScoped({ startImmediately: true }),
-            );
-            const turn = yield* client.raw.request("turn/start", {
-              threadId,
-              environments: [],
-              input: [{ type: "text", text: prompt }],
-              effort: "low",
-            });
-            if (!isTurn(turn))
-              return yield* answerError("Codex did not confirm the isolated turn.");
-
-            const events = yield* Fiber.join(pending);
-            if (events._tag === "None" || events.value.method !== "turn/completed") {
-              return yield* answerError(
-                "Codex could not complete the isolated turn on the selected model.",
-              );
-            }
-            const result = events.value.params;
-            if (
-              !isCompleted(result) ||
-              result.threadId !== threadId ||
-              result.turn.id !== turn.turn.id
-            ) {
-              return yield* answerError("Codex returned an invalid isolated completion.");
-            }
-            const last = result.turn.items.at(-1);
-            if (last?.type !== "agentMessage" || !last.text)
-              return yield* answerError("Missing Codex answer.");
-            return last.text;
-          }, Effect.scoped),
-        };
-      }),
-    } satisfies StatusProvider;
-  });
 });

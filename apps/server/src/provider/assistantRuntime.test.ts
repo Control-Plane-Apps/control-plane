@@ -178,7 +178,7 @@ describe("buildAssistantRuntimeBlock", () => {
       `<memory path="${memoryPath}">\n- Route billing to Sales\n</memory>`,
     );
     expect(block?.pointer).toContain(`Read \`${memoryPath}\` before acting and keep it current.`);
-    expect(block?.pointer).toContain("Do not reply to acknowledgements.");
+    expect(block?.pointer).toContain('reply only "No change."');
     expect(block?.pointer).not.toContain("Route billing");
   });
 

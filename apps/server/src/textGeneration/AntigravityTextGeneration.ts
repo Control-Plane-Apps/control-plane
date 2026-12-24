@@ -1,4 +1,3 @@
-import { statusOutput } from "../orchestration/statusModel.ts";
 import { type ModelSelection, type ProviderSetupError, TextGenerationError } from "@cp/contracts";
 import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@cp/shared/git";
 import { extractJsonObject } from "@cp/shared/schemaJson";
@@ -406,19 +405,6 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
-    openStatusProvider: Effect.succeed({
-      open: (input: TextGeneration.StatusInput) =>
-        Effect.succeed({
-          close: Effect.void,
-          generate: (prompt: string) =>
-            runAntigravityJson({
-              operation: "generateThreadTitle",
-              outputSchema: statusOutput,
-              modelSelection: input.modelSelection,
-              prompt: input.instructions + "\n" + prompt,
-            }).pipe(Effect.map(Schema.encodeSync(Schema.fromJsonString(statusOutput)))),
-        }),
-    }),
     generateThreadTitle,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

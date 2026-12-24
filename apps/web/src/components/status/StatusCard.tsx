@@ -35,7 +35,6 @@ export interface CardActions {
     answer: (status: ProjectStatus, second?: boolean) => void;
     other: (status: ProjectStatus) => void;
   };
-  updating: readonly string[];
   history?: (
     id: string,
     before?: number,
@@ -157,15 +156,7 @@ function Chevron({ back = false }) {
   );
 }
 
-function History({
-  row,
-  history,
-  updating,
-}: {
-  row: ProjectStatus;
-  history: CardActions["history"];
-  updating: boolean;
-}) {
+function History({ row, history }: { row: ProjectStatus; history: CardActions["history"] }) {
   const [page, setPage] = useState<Awaited<ReturnType<NonNullable<typeof history>>>>();
   const [loading, setLoading] = useState(false);
   useEffect(() => {
@@ -186,16 +177,10 @@ function History({
   const updates = statusDisplayUpdates(row, page?.updates);
   return (
     <>
-      {updating && (
-        <div className="sc-bars" role="status" aria-label="Updating">
-          <span />
-          <span />
-        </div>
-      )}
       <ol className="sc-updates" aria-label="Updates">
         {updates.map(({ text, at }, i) => (
           <li key={at + text}>
-            <p style={{ color: i || updating ? "var(--text-2)" : "var(--text)" }}>{text}</p>
+            <p style={{ color: i ? "var(--text-2)" : "var(--text)" }}>{text}</p>
             <time dateTime={at}>
               {
                 new Date(at)
@@ -268,7 +253,6 @@ function Detail({
   }
   const answers = selectedAnswers(questions, choices);
   const multiple = questions.length > 1;
-  const updating = actions.updating.includes(row.id);
   async function submit(batch: typeof answers) {
     const draft = current();
     if (
@@ -304,7 +288,7 @@ function Detail({
       <div className="sc-scroll sc-detail" data-multiple={multiple}>
         <h2>
           <Mark line={line} />
-          <span className={updating ? "sc-live" : ""}>{row.title}</span>
+          <span>{row.title}</span>
         </h2>
         {line.yourMove && (row.action || actionUrl) && (
           <p className="sc-action">
@@ -318,7 +302,7 @@ function Detail({
           </p>
         )}
         {!questions.length ? (
-          <History key={row.updatedAt} row={row} history={actions.history} updating={updating} />
+          <History key={row.updatedAt} row={row} history={actions.history} />
         ) : (
           <ol className="sc-decisions" aria-label="Decisions">
             {questions.map((q) => {
@@ -595,7 +579,6 @@ export function useStatusCard(
           <button
             className="sc-move"
             type="button"
-            disabled={actions.updating.includes(line.row.id)}
             onClick={() => void actions.move?.(line.row, !next).catch(() => {})}
           >
             Move to {bucket(!next)}
@@ -620,9 +603,7 @@ export function useStatusCard(
               <li key={l.row.id}>
                 <button type="button" onClick={() => setPage({ scope, next, id: l.row.id })}>
                   <Mark line={l} />
-                  <span className={actions.updating.includes(l.row.id) ? "sc-live" : ""}>
-                    {l.row.title}
-                  </span>
+                  <span>{l.row.title}</span>
                   <Chevron />
                 </button>
               </li>

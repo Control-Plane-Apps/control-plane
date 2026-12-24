@@ -1,4 +1,3 @@
-import { StatusModelReactor } from "../StatusModelReactor.ts";
 import { QuietThreadReactor } from "../QuietThreadReactor.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -38,7 +37,6 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
   const storageCleanup = yield* StorageCleanup.StorageCleanup;
   const startQuietThreads = yield* QuietThreadReactor;
-  const startStatusModel = yield* StatusModelReactor;
   const pushNotifier = yield* PushNotifier;
   const databaseRetention = yield* DatabaseRetention;
 
@@ -53,7 +51,6 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
     yield* scheduleRunner.start();
     yield* scheduleHost.start();
     yield* statusDeadlineReactor.start();
-    yield* startStatusModel;
     yield* pushNotifier.start();
     yield* startQuietThreads.pipe(
       Effect.catchCause((cause) => Effect.logWarning("Quiet thread storage unavailable", cause)),

@@ -1,4 +1,3 @@
-import { clarifyStatus } from "../../../orchestration/StatusModelReactor.ts";
 /**
  * The `cp_status_*` handlers, spread into the agents toolkit. Fork-owned.
  *
@@ -405,13 +404,6 @@ export const makeStatusCore = Effect.gen(function* () {
           statusPeer ? { statusPeer } : undefined,
         )
         .pipe(Effect.catchCause(changeFailed));
-      if (writer.note === null)
-        clarifyStatus(
-          projectId,
-          input.id,
-          `mcp-status:${key}`,
-          input.remove ? undefined : input.clarification,
-        );
       if (writer.note !== null) {
         yield* noteCoordinator(writer, writer.note, change, createdAt);
       }

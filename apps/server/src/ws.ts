@@ -1,5 +1,4 @@
 import type { ProjectionRepositoryError } from "./persistence/Errors.ts";
-import { subscribeStatusUpdating } from "./statusLive.ts";
 import { admit, drainingMessage, serviceDrain } from "./serviceDrain.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
@@ -3088,7 +3087,9 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverStatusHistory]: (input) => assistantNeedsYou.statusHistory!(input),
         [WS_METHODS.serverStatusMove]: (input) => assistantNeedsYou.statusMove!(input),
         [WS_METHODS.serverStatusSubmit]: (input) => assistantNeedsYou.statusSubmit!(input),
-        [WS_METHODS.subscribeStatusUpdating]: (input) => subscribeStatusUpdating(input.projectId),
+        // Nothing updates Status in the background now. Older clients still subscribe.
+        [WS_METHODS.subscribeStatusUpdating]: () =>
+          Stream.concat(Stream.make({ ids: [] }), Stream.never),
         [WS_METHODS.serverAssistantStatusAction]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAssistantStatusAction,

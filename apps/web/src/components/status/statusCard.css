@@ -268,65 +268,6 @@
 .sc-card footer button {
   padding: 0 16px;
 }
-.sc-bars {
-  margin: 12px 16px 17px 29px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-.sc-bars span {
-  width: 84%;
-  height: 12px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--text) 10%, transparent);
-}
-.sc-bars span + span {
-  width: 46%;
-}
-.sc-card .sc-live {
-  color: var(--text-2);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .sc-card .sc-live {
-    background: linear-gradient(
-        90deg,
-        var(--text-2) 40%,
-        var(--shimmer-band) 50%,
-        var(--text-2) 60%
-      )
-      100% 0 / 300% 100%;
-    background-clip: text;
-    color: transparent;
-    animation: sc-shimmer 2.2s linear infinite;
-  }
-  .sc-bars span {
-    animation: sc-skeleton 2.4s infinite;
-  }
-}
-@keyframes sc-shimmer {
-  0% {
-    background-position: 100% 0;
-  }
-  70%,
-  100% {
-    background-position: 0 0;
-  }
-}
-@keyframes sc-skeleton {
-  0%,
-  42% {
-    opacity: 1;
-    animation-timing-function: steps(4);
-  }
-  50%,
-  92% {
-    opacity: 0.55;
-    animation-timing-function: steps(4);
-  }
-  100% {
-    opacity: 1;
-  }
-}
 .sc-reply {
   flex-shrink: 0;
   display: flex;
