@@ -59,8 +59,19 @@ const makeHarness = Effect.gen(function* () {
         ),
       ).pipe(Effect.withSpan("some.sweep")),
     ).pipe(Effect.andThen(lateTick));
+  /** A transaction whose BEGIN, statement and COMMIT take this long, then the late tick. */
+  const transaction = (begin: number, statement: number, commit: number) =>
+    observed(
+      Effect.sync(() => pass(begin, 1)).pipe(
+        Effect.andThen(Effect.sync(() => pass(statement, 1)).pipe(Effect.withSpan("sql.execute"))),
+        Effect.andThen(Effect.sync(() => pass(commit, 1))),
+        Effect.withSpan("sql.transaction"),
+        Effect.withSpan("some.sweep"),
+      ),
+    ).pipe(Effect.andThen(lateTick));
   return {
     messages,
+    transaction,
     named: (name: string) => records.filter((record) => record.name === name),
     /** An idle main thread. */
     idle: (ms: number) =>
@@ -132,6 +143,24 @@ it.effect("does not report machine sleep as a freeze", () =>
     // The same pause spent computing is this server's own.
     yield* gauge.pause(4_000, 3_900);
     expect(gauge.named("mainThread.stall")).toHaveLength(1);
+  }),
+);
+
+it.effect.each([
+  { part: "BEGIN", ms: [3_000, 1, 1] },
+  { part: "a statement", ms: [1, 3_000, 1] },
+  { part: "COMMIT", ms: [1, 1, 3_000] },
+] as const)("a slow disk during $part is a freeze, not machine sleep", ({ ms }) =>
+  Effect.gen(function* () {
+    const gauge = yield* makeHarness;
+    yield* gauge.idle(500);
+    yield* gauge.transaction(...ms);
+    expect(gauge.named("mainThread.machinePause")).toEqual([]);
+    expect(gauge.named("mainThread.stall")).toHaveLength(1);
+    expect(gauge.messages).toHaveLength(1);
+    // Sleep right after a finished transaction is still sleep.
+    yield* gauge.pause(60_000, 1);
+    expect(gauge.named("mainThread.machinePause")).toHaveLength(1);
   }),
 );
 

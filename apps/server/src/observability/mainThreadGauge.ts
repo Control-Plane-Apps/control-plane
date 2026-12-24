@@ -90,10 +90,22 @@ export interface MainThreadStall {
 
 const rounded = (value: number) => Math.round(value * 10) / 10;
 
+/** The outermost transaction a span belongs to, or else the statement it is. */
+const databaseWork = (span: Tracer.AnySpan | undefined): Tracer.Span | undefined => {
+  let work = span?._tag === "Span" && span.name === "sql.execute" ? span : undefined;
+  let current = span;
+  while (current?._tag === "Span") {
+    if (current.name === "sql.transaction") work = current;
+    current = Option.getOrUndefined(current.parent);
+  }
+  return work;
+};
+
 /**
  * Whether a long pause was the machine sleeping, or too starved to run this process. Both
- * use almost no CPU. So does a statement waiting on a slow disk, but then the same SQL
- * span is on both sides of the pause, because SQLite runs on this thread.
+ * use almost no CPU. So does SQLite waiting on a slow disk, but then the pause lies within
+ * one statement or one transaction, because SQLite runs on this thread. BEGIN and COMMIT
+ * have no span of their own, only the transaction's.
  */
 export function wasMachinePaused(
   stallMs: number,
@@ -102,11 +114,9 @@ export function wasMachinePaused(
 ): boolean {
   if (stallMs < FREEZE_MS || usedCpuMs >= stallMs * IDLE_CPU_SHARE) return false;
   const { before, after } = silence;
-  const inStatement =
-    before?._tag === "Span" &&
-    before.name === "sql.execute" &&
-    (after === undefined ? before.status._tag === "Started" : after === before);
-  return !inStatement;
+  const work = databaseWork(before);
+  if (work === undefined) return true;
+  return after === undefined ? work.status._tag !== "Started" : databaseWork(after) !== work;
 }
 
 const likelyWork = ({ workBefore, workAfter }: MainThreadStall) =>
