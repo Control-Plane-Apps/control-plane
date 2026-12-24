@@ -2512,6 +2512,11 @@ const make = Effect.gen(function* () {
                   let threadPrunedMessages = 0;
                   let threadPrunedActivities = 0;
                   let threadMoreRemaining = false;
+                  /** What it must keep cannot be read: nothing of it goes until a later sweep. */
+                  const leaveUnread = () => {
+                    keepChanged(candidate.threadId);
+                    a2Cursor.after = candidate.threadId;
+                  };
 
                   // Prune events <= safeMaxSequence older than cutoffIso while preserving:
                   // - the latest thread.created sequence (ID-reuse boundary for getHandoffActivities),
@@ -2528,7 +2533,11 @@ const make = Effect.gen(function* () {
                       WHERE aggregate_kind = 'thread'
                         AND stream_id = ${candidate.threadId}
                         AND event_type = 'thread.created'
-                    `.pipe(Effect.catch(() => Effect.succeed([])));
+                    `.pipe(Effect.catch(() => Effect.succeed(null)));
+                    if (latestCreatedRow === null) {
+                      leaveUnread();
+                      continue;
+                    }
                     const candidateSeq = latestCreatedRow[0]?.latestCreated;
                     if (typeof candidateSeq === "number" && Number.isFinite(candidateSeq)) {
                       latestCreatedSeq = candidateSeq;
@@ -2550,7 +2559,11 @@ const make = Effect.gen(function* () {
                       AND role = 'assistant'
                     ORDER BY created_at DESC, message_id DESC
                     LIMIT 1
-                  `.pipe(Effect.catch(() => Effect.succeed([])));
+                  `.pipe(Effect.catch(() => Effect.succeed(null)));
+                  if (latestAssistantRow === null) {
+                    leaveUnread();
+                    continue;
+                  }
                   const keepAssistantMessageId = latestAssistantRow[0]?.messageId ?? null;
 
                   // Keep the latest turn row (for sidebar latestTurn summary).
@@ -2569,7 +2582,11 @@ const make = Effect.gen(function* () {
                       CASE WHEN turn_id = ${snapshot.latestTurnId ?? ""} THEN 0 ELSE 1 END ASC,
                       row_id DESC
                     LIMIT 1
-                  `.pipe(Effect.catch(() => Effect.succeed([])));
+                  `.pipe(Effect.catch(() => Effect.succeed(null)));
+                  if (latestTurnRow === null) {
+                    leaveUnread();
+                    continue;
+                  }
                   const keepTurnRowId = latestTurnRow[0]?.rowId ?? null;
                   const keepMessageIds = [
                     keepAssistantMessageId,

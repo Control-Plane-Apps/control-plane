@@ -232,6 +232,8 @@ const run = <A, E>(
   body: (
     db: Effect.Success<typeof makeDb>,
   ) => Effect.Effect<A, E, DatabaseRetention | SqlClient.SqlClient>,
+  /** Changes the client of the sweep, not the one of the test. */
+  sweepClient: (sql: SqlClient.SqlClient) => SqlClient.SqlClient = (sql) => sql,
 ) =>
   Effect.suspend(() => {
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-recheck-"));
@@ -250,6 +252,9 @@ const run = <A, E>(
     return Effect.flatMap(makeDb, body).pipe(
       Effect.provide(
         DatabaseRetentionLive.pipe(
+          Layer.provide(
+            Layer.effect(SqlClient.SqlClient, Effect.map(SqlClient.SqlClient, sweepClient)),
+          ),
           Layer.provideMerge(SqlitePersistenceMemory),
           Layer.provideMerge(config),
           Layer.provideMerge(NodeServices.layer),
@@ -258,6 +263,28 @@ const run = <A, E>(
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true }))),
     );
   });
+
+/** The first `times` queries that contain `text` and are about `thread` fail. */
+const failQueries =
+  (text: string, thread: string, times: number) =>
+  (sql: SqlClient.SqlClient): SqlClient.SqlClient => {
+    let left = times;
+    return new Proxy(sql, {
+      apply: (target, self, args: ReadonlyArray<unknown>) => {
+        const [strings, ...values] = args;
+        if (
+          left > 0 &&
+          Array.isArray(strings) &&
+          strings.join("?").includes(text) &&
+          values.includes(thread)
+        ) {
+          left -= 1;
+          return target`SELECT 1 FROM unreadable`;
+        }
+        return Reflect.apply(target, self, args);
+      },
+    });
+  };
 
 const TRANSCRIPTS = "json_type(runtime_payload_json, '$.importedTranscripts') IS NOT NULL";
 
@@ -554,6 +581,128 @@ describe("retention rechecks a thread at every delete", () => {
         expect(NodeFS.existsSync(file("gone"))).toBe(false);
         expect(NodeFS.existsSync(file("again"))).toBe(true);
       }),
+    ),
+  );
+});
+
+describe("retention when it cannot read what an archived thread keeps", () => {
+  const READS = [
+    ["latest thread.created event", 'AS "latestCreated"'],
+    ["latest assistant message", "AND role = 'assistant'"],
+    ["latest turn", "CASE WHEN turn_id ="],
+  ] as const;
+  type Db = Effect.Success<typeof makeDb>;
+
+  const seedThread = ({ sql, seed }: Db, thread: string) =>
+    Effect.gen(function* () {
+      yield* seed.thread(thread, "archived");
+      yield* sql`INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id,
+          stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json)
+        VALUES (${`created-${thread}`}, 'thread', ${thread}, 0, 'thread.created', ${oldIso},
+          'client', '{}', '{}')`;
+      yield* seed.events(thread, 5);
+      yield* seed.receipts(thread, 5);
+      yield* seed.messages(thread, 5);
+      // The latest turn's answer is not the latest one, so each read keeps a message of its own.
+      for (const [id, at] of [
+        [`answer-${thread}`, oldIso],
+        [`last-${thread}`, "2026-04-02T12:00:00.000Z"],
+      ] as const)
+        yield* sql`INSERT INTO projection_thread_messages
+          (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+          VALUES (${id}, ${thread}, 'assistant', 'text', 0, ${at}, ${at})`;
+      yield* seed.activities(thread, 5);
+      yield* seed.turns(thread, 5);
+      yield* sql`UPDATE projection_turns SET assistant_message_id = ${`answer-${thread}`}
+        WHERE turn_id = ${`turn-${thread}-5`}`;
+      yield* seed.plans(thread, 5);
+      yield* seed.approvals(thread, 5);
+      yield* seed.transcripts(thread);
+    });
+
+  /** Every row of a thread, by table. */
+  const rowsOf = ({ sql }: Db, thread: string) =>
+    Effect.forEach(
+      [
+        ["orchestration_events", "stream_id"],
+        ["orchestration_command_receipts", "aggregate_id"],
+        ["projection_threads", "thread_id"],
+        ["projection_thread_messages", "thread_id"],
+        ["projection_thread_activities", "thread_id"],
+        ["projection_turns", "thread_id"],
+        ["projection_thread_proposed_plans", "thread_id"],
+        ["projection_pending_approvals", "thread_id"],
+        ["provider_session_runtime", "thread_id"],
+        ["thread_provider_history_index", "thread_id"],
+      ] as const,
+      ([table, column]) =>
+        sql.unsafe(`SELECT * FROM ${table} WHERE ${column} = '${thread}' ORDER BY rowid`),
+    );
+
+  const expectPruned = ({ sql, count }: Db, thread: string) =>
+    Effect.gen(function* () {
+      const events = yield* sql`SELECT event_id AS id FROM orchestration_events
+        WHERE stream_id = ${thread}`;
+      expect(events.map(({ id }) => id)).toEqual([`created-${thread}`]);
+      const messages = yield* sql`SELECT message_id AS id FROM projection_thread_messages
+        WHERE thread_id = ${thread} ORDER BY message_id`;
+      expect(messages.map(({ id }) => id)).toEqual([`answer-${thread}`, `last-${thread}`]);
+      const turns = yield* sql`SELECT turn_id AS id FROM projection_turns
+        WHERE thread_id = ${thread}`;
+      expect(turns.map(({ id }) => id)).toEqual([`turn-${thread}-5`]);
+      for (const table of [
+        "projection_thread_activities",
+        "projection_thread_proposed_plans",
+        "projection_pending_approvals",
+      ])
+        expect(yield* count(table, `thread_id = '${thread}'`)).toBe(0);
+      expect(
+        yield* count("provider_session_runtime", `thread_id = '${thread}' AND ${TRANSCRIPTS}`),
+      ).toBe(0);
+      expect(yield* count("thread_provider_history_index", `thread_id = '${thread}'`)).toBe(1);
+    });
+
+  it.effect.each(READS.map(([read, text]) => ({ read, text })))(
+    "leaves the thread for the next sweep when its $read cannot be read",
+    ({ text }) =>
+      run(
+        (db) =>
+          Effect.gen(function* () {
+            yield* seedThread(db, "a");
+            yield* seedThread(db, "b");
+            const before = yield* rowsOf(db, "a");
+            yield* db.sweep();
+            expect(yield* rowsOf(db, "a")).toEqual(before);
+            yield* expectPruned(db, "b");
+            yield* db.sweep();
+            yield* expectPruned(db, "a");
+          }),
+        failQueries(text, "a", 1),
+      ),
+  );
+
+  it.effect("a thread that stays unreadable holds up no other and is no backlog", () =>
+    run(
+      (db) =>
+        Effect.gen(function* () {
+          yield* seedThread(db, "a");
+          yield* seedThread(db, "b");
+          // Old receipts have a pass of their own.
+          yield* db.sql`DELETE FROM orchestration_command_receipts`;
+          const before = yield* rowsOf(db, "a");
+          // One thread per read, so the pass has to get past the unreadable one.
+          const policy = { threadBatchSize: 1 };
+          yield* db.sweep(policy);
+          yield* db.sweep(policy);
+          yield* expectPruned(db, "b");
+          for (let index = 0; index < 3; index += 1) {
+            const later = yield* db.sweep(policy);
+            expect(later.archivedOrSettledThreadsCompacted).toBe(0);
+            expect(later.moreToDelete).toBe(false);
+          }
+          expect(yield* rowsOf(db, "a")).toEqual(before);
+        }),
+      failQueries(READS[1][1], "a", Number.POSITIVE_INFINITY),
     ),
   );
 });
