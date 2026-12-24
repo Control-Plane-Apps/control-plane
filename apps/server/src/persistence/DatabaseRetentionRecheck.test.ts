@@ -164,12 +164,41 @@ const makeDb = Effect.gen(function* () {
             requested_at, checkpoint_files_json)
           VALUES (${agent}, 'turn', 'request', 'completed', ${oldIso}, '[]')`;
       }),
+    /**
+     * A request whose empty result was sent, after which `agent` answered in a turn no
+     * message started. That answer is owed too.
+     */
+    owedContinuation: (agent: string, asker: string) =>
+      Effect.gen(function* () {
+        const message = (id: string, role: string, text: string, turn: string | null) =>
+          sql`INSERT INTO projection_thread_messages (message_id, thread_id, turn_id, role, text,
+              source_json, is_streaming, created_at, updated_at)
+            VALUES (${id}, ${id.startsWith("cp-push:") ? asker : agent}, ${turn}, ${role}, ${text},
+              ${id === "request" ? `{"kind":"agent","replyTo":"${asker}"}` : null}, 0, ${oldIso}, ${oldIso})`;
+        yield* message("request", "user", "work", null);
+        yield* message(`cp-push:${agent}:request`, "user", "no final message", null);
+        yield* message("answer", "assistant", "done", "later-turn");
+        for (const id of [`cp-push:${agent}:request`, `cp-start:cp-push:${agent}:request`])
+          yield* sql`INSERT INTO orchestration_command_receipts
+            (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+            VALUES (${id}, 'thread', ${asker}, ${oldIso}, 99998, 'accepted')`;
+        for (const [turn, request] of [
+          ["turn", "request"],
+          ["later-turn", null],
+        ] as const)
+          yield* sql`INSERT INTO projection_turns (thread_id, turn_id, pending_message_id, state,
+              requested_at, checkpoint_files_json)
+            VALUES (${agent}, ${turn}, ${request}, 'completed', ${oldIso}, '[]')`;
+      }),
     phase: (id: string, thread: string) =>
       sql`INSERT INTO manager_phases (request_id, project_id, manager_id, coordinator_id,
           assignment_id, phase_id, decision_id, destination_id, action, results_json,
           approved_sequence, adopted_at, accepted)
         VALUES (${id}, 'proj-1', ${thread}, ${thread}, ${id}, ${id}, ${id}, ${thread},
           'dispatch', '[]', 99999, ${oldIso}, 1)`,
+    expiredSignIn: (id: string) =>
+      sql`INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at)
+        VALUES (${id}, 'u', 'owner', 'token', ${oldIso}, ${oldIso})`,
   };
 
   /** Applies `change` right after the sweep deletes its first row of `table` matching `when`. */
@@ -467,13 +496,31 @@ describe("retention rechecks a thread at every delete", () => {
     ),
   );
 
+  it.effect("keeps a manager phase that is taken up again meanwhile", () =>
+    run(({ seed, onDelete, count, sweep }) =>
+      Effect.gen(function* () {
+        for (let index = 0; index < 12; index += 1) {
+          const id = String(index).padStart(2, "0");
+          yield* seed.thread(`t-${id}`, "archived");
+          yield* seed.phase(`phase-${id}`, `t-${id}`);
+        }
+        yield* onDelete(
+          "manager_phases",
+          "OLD.request_id = 'phase-00'",
+          "UPDATE manager_phases SET accepted = 0, adopted_at = NULL WHERE request_id = 'phase-11'",
+        );
+        yield* sweep();
+        expect(yield* count("manager_phases", "1")).toBe(1);
+        expect(yield* count("manager_phases", "request_id = 'phase-11'")).toBe(1);
+      }),
+    ),
+  );
+
   it.effect("keeps a sign-in that is extended meanwhile", () =>
-    run(({ sql, onDelete, count, sweep }) =>
+    run(({ seed, onDelete, count, sweep }) =>
       Effect.gen(function* () {
         for (let index = 0; index < 12; index += 1)
-          yield* sql`INSERT INTO auth_sessions
-            (session_id, subject, scopes, method, issued_at, expires_at)
-            VALUES (${`s-${String(index).padStart(2, "0")}`}, 'u', 'owner', 'token', ${oldIso}, ${oldIso})`;
+          yield* seed.expiredSignIn(`s-${String(index).padStart(2, "0")}`);
         yield* onDelete(
           "auth_sessions",
           "OLD.session_id = 's-00'",
@@ -534,6 +581,26 @@ describe("retention holds", () => {
           expect(yield* count("orchestration_command_receipts", "aggregate_id = 'b'")).toBe(20);
         }),
       ),
+  );
+
+  it.effect("a Project move that starts during a sweep keeps the manager phases", () =>
+    run(({ seed, onDelete, count, sweep }) =>
+      Effect.gen(function* () {
+        yield* seed.thread("t", "archived");
+        yield* seed.phase("phase", "t");
+        // Sign-ins are the step before the phases.
+        yield* seed.expiredSignIn("s");
+        yield* onDelete(
+          "auth_sessions",
+          "1",
+          "INSERT OR IGNORE INTO project_move_fences (project_id, move_id) VALUES ('proj-1', 'move-1')",
+        );
+        const result = yield* sweep();
+        expect(result.blockedReasons).toEqual(["active_project_move_fence"]);
+        expect(yield* count("auth_sessions", "1")).toBe(0);
+        expect(yield* count("manager_phases", "1")).toBe(1);
+      }),
+    ),
   );
 
   it.effect("a Project move that starts during a sweep keeps the receipts", () =>
@@ -671,6 +738,48 @@ describe("retention holds", () => {
         }
       }),
     ),
+  );
+});
+
+describe("retention when owed results cannot be read", () => {
+  it.effect.each(["owedResult", "owedContinuation"] as const)(
+    "skips a Project whose %s fails to decode, and only that one",
+    (owed) =>
+      run(({ sql, seed, count, sweep }) =>
+        Effect.gen(function* () {
+          yield* seed.project("proj-2");
+          for (const [thread, project] of [
+            ["agent", "proj-1"],
+            ["asker", "proj-1"],
+            ["same-project", "proj-1"],
+            ["other-project", "proj-2"],
+          ] as const) {
+            yield* seed.thread(thread, "live", project);
+            yield* seed.events(thread, 3);
+          }
+          yield* seed[owed]("agent", "asker");
+          // The request is found, and then its path back is not a list of threads.
+          yield* sql`UPDATE projection_thread_messages
+            SET source_json = json_set(source_json, '$.replyPath', 'unknown')
+            WHERE message_id = 'request'`;
+          const queries = makeAgentPushQueries(sql);
+          const failed = (read: Effect.Effect<unknown, unknown>) =>
+            Effect.match(read, { onFailure: () => true, onSuccess: () => false });
+          expect(yield* failed(queries.listOwedResults(ProjectId.make("proj-1")))).toBe(
+            owed === "owedResult",
+          );
+          expect(yield* failed(queries.listOwedContinuations(ProjectId.make("proj-1")))).toBe(
+            owed === "owedContinuation",
+          );
+          yield* sweep();
+          for (const [thread, rows] of [
+            ["agent", 3],
+            ["same-project", 3],
+            ["other-project", 0],
+          ] as const)
+            expect(yield* count("orchestration_events", `stream_id = '${thread}'`)).toBe(rows);
+        }),
+      ),
   );
 });
 
