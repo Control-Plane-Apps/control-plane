@@ -3127,7 +3127,11 @@ export function makeOpenCodeAdapter(
                 openCodeSession: resolved.openCodeSession,
                 created: resolved.created,
               };
-            }).pipe(Effect.provideService(Scope.Scope, sessionScope)),
+            }).pipe(
+              Effect.provideService(Scope.Scope, sessionScope),
+              // An interrupted fiber never reaches the check below.
+              Effect.onInterrupt(() => Scope.close(sessionScope, Exit.void).pipe(Effect.ignore)),
+            ),
           );
           if (Exit.isFailure(startedExit)) {
             yield* Scope.close(sessionScope, Exit.void).pipe(Effect.ignore);

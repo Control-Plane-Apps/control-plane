@@ -455,6 +455,8 @@ describe("ProviderCommandReactor", () => {
           },
         });
       },
+      isSessionBusy: () => Effect.succeed(false),
+      stopIdleSession: () => unsupported(),
       rollbackConversation: () => unsupported(),
       uploadFeedback: () => unsupported(),
       get streamEvents() {
@@ -5483,6 +5485,7 @@ describe("ProviderCommandReactor", () => {
     "rollback-invalid-resume",
     "rollback-invalid-remaining",
     "rollback-cleanup-error",
+    "rollback-stopped",
     "busy",
     "pending",
     "background",
@@ -5616,6 +5619,12 @@ describe("ProviderCommandReactor", () => {
               detail: "synthetic start failure",
             });
           }
+          if (scenario === "rollback-stopped")
+            return yield* new ProviderValidationError({
+              operation: "ProviderService.startSession",
+              issue: "The session was stopped while it was starting.",
+              stoppedWhileStarting: true,
+            });
           yield* prepareAssistantRuntime({
             threadId,
             projection: projection!,
@@ -5862,6 +5871,8 @@ describe("ProviderCommandReactor", () => {
           await harness.runEffect(harness.sessionDirectory.getBinding(threadId)),
         );
         expect(restored.resumeCursor).toEqual(old.resumeCursor);
+        // Whatever stopped the replacement must not get the original back.
+        if (scenario === "rollback-stopped") expect(harness.startSession).toHaveBeenCalledTimes(1);
         expect(harness.stopSession).toHaveBeenCalledTimes(
           scenario === "rollback-cleanup-error" ? 2 : 1,
         );

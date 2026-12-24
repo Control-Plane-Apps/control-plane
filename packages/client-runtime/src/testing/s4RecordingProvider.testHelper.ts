@@ -78,6 +78,8 @@ export function makeRecordingProvider({
     interruptTurn: unsupported,
     stopSession: unsupported,
     assertConversationRollbackSupported: unsupported,
+    isSessionBusy: () => Effect.succeed(false),
+    stopIdleSession: unsupported,
     rollbackConversation: unsupported,
     uploadFeedback: unsupported,
     streamEvents: Stream.empty,

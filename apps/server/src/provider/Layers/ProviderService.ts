@@ -86,6 +86,7 @@ import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
 import * as ProviderAdapterRegistry from "../Services/ProviderAdapterRegistry.ts";
 import * as ProviderService from "../Services/ProviderService.ts";
 import * as ProviderSessionDirectory from "../Services/ProviderSessionDirectory.ts";
+import { makeKeyedSemaphore } from "./adapterMemoryBounds.ts";
 import { type EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "./ProviderEventLoggers.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
@@ -1012,6 +1013,62 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       }
       return credential;
     });
+
+  // One thread's agent is started, replaced and stopped by one caller at a
+  // time. Its credential is issued before the process exists and revoked after
+  // it is gone, so interleaving two of these leaves a live agent holding a
+  // revoked credential.
+  const sessionLocks = makeKeyedSemaphore<ThreadId>();
+  // Starts and sends in progress. Completing an entry tells it that a stop has
+  // taken over the thread. While a thread has entries it is never idle.
+  const sessionWork = new Map<ThreadId, Set<Deferred.Deferred<void>>>();
+  const withSessionWork = <A, E, R>(
+    threadId: ThreadId,
+    operation: string,
+    use: (stopped: Effect.Effect<never, ProviderValidationError>) => Effect.Effect<A, E, R>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const stop = Deferred.makeUnsafe<void>();
+        const work = sessionWork.get(threadId) ?? new Set();
+        sessionWork.set(threadId, work.add(stop));
+        return stop;
+      }),
+      (stop) =>
+        use(
+          Deferred.await(stop).pipe(
+            Effect.andThen(
+              Effect.fail(
+                new ProviderValidationError({
+                  operation,
+                  issue: "The session was stopped while it was starting.",
+                  stoppedWhileStarting: true,
+                }),
+              ),
+            ),
+          ),
+        ),
+      (stop) =>
+        Effect.sync(() => {
+          const work = sessionWork.get(threadId);
+          work?.delete(stop);
+          if (work?.size === 0) sessionWork.delete(threadId);
+        }),
+    );
+  /**
+   * Run something that may start or replace the thread's agent. A stop
+   * interrupts it instead of waiting for it, so a hung start stays stoppable.
+   * Not reentrant: `change` must not call back into this for the same thread.
+   */
+  const changeSession = <A, E, R>(
+    threadId: ThreadId,
+    operation: string,
+    change: Effect.Effect<A, E, R>,
+  ) =>
+    withSessionWork(threadId, operation, (stopped) =>
+      Effect.raceFirst(sessionLocks.withPermit(threadId, change), stopped),
+    );
+
   const clearMcpSession = (threadId: ThreadId) =>
     McpSessionRegistry.revokeActiveMcpThread(threadId).pipe(
       Effect.tap(() =>
@@ -1369,9 +1426,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       const persistedCwd = readPersistedCwd(input.binding.runtimePayload);
       const persistedModelSelection = readPersistedModelSelection(input.binding.runtimePayload);
 
-      yield* prepareMcpSession(input.binding.threadId, bindingInstanceId);
-      const resumed = yield* adapter
-        .startSession({
+      return yield* Effect.gen(function* () {
+        yield* prepareMcpSession(input.binding.threadId, bindingInstanceId);
+        const resumed = yield* adapter.startSession({
           threadId: input.binding.threadId,
           provider: input.binding.provider,
           providerInstanceId: bindingInstanceId,
@@ -1380,26 +1437,25 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
           ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
           runtimeMode: input.binding.runtimeMode ?? "full-access",
-        })
-        .pipe(Effect.onError(() => clearMcpSession(input.binding.threadId)));
-      if (resumed.provider !== adapter.provider) {
-        yield* clearMcpSession(input.binding.threadId);
-        return yield* toValidationError(
-          input.operation,
-          `Adapter/provider mismatch while recovering thread '${input.binding.threadId}'. Expected '${adapter.provider}', received '${resumed.provider}'.`,
-        );
-      }
+        });
+        if (resumed.provider !== adapter.provider) {
+          return yield* toValidationError(
+            input.operation,
+            `Adapter/provider mismatch while recovering thread '${input.binding.threadId}'. Expected '${adapter.provider}', received '${resumed.provider}'.`,
+          );
+        }
 
-      yield* upsertSessionBinding(
-        { ...resumed, providerInstanceId: bindingInstanceId },
-        input.binding.threadId,
-      );
-      yield* analytics.record("provider.session.recovered", {
-        provider: resumed.provider,
-        strategy: "resume-thread",
-        hasResumeCursor: resumed.resumeCursor !== undefined,
-      });
-      return { adapter, session: resumed } as const;
+        yield* upsertSessionBinding(
+          { ...resumed, providerInstanceId: bindingInstanceId },
+          input.binding.threadId,
+        );
+        yield* analytics.record("provider.session.recovered", {
+          provider: resumed.provider,
+          strategy: "resume-thread",
+          hasResumeCursor: resumed.resumeCursor !== undefined,
+        });
+        return { adapter, session: resumed } as const;
+      }).pipe(Effect.onError(() => abandonStart(input.binding.threadId)));
     }).pipe(
       withMetrics({
         counter: providerSessionsTotal,
@@ -1410,7 +1466,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     );
   });
 
-  const resolveRoutableSession = Effect.fn("resolveRoutableSession")(function* (input: {
+  /** Recovery starts an agent, so `allowRecovery` belongs inside `changeSession`. */
+  const routeSession = Effect.fn("routeSession")(function* (input: {
     readonly threadId: ThreadId;
     readonly operation: string;
     readonly allowRecovery: boolean;
@@ -1460,9 +1517,19 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     } as const;
   });
 
+  const resolveRoutableSession = (input: Parameters<typeof routeSession>[0]) =>
+    routeSession({ ...input, allowRecovery: false }).pipe(
+      Effect.flatMap((routed) =>
+        routed.isActive || !input.allowRecovery
+          ? Effect.succeed(routed)
+          : changeSession(input.threadId, input.operation, routeSession(input)),
+      ),
+    );
+
   const stopStaleSessionsForThread = Effect.fn("stopStaleSessionsForThread")(function* (input: {
     readonly threadId: ThreadId;
-    readonly currentInstanceId: ProviderInstanceId;
+    /** The instance to keep. Omit it to stop the thread's session everywhere. */
+    readonly currentInstanceId?: ProviderInstanceId;
   }) {
     const currentAdapters = yield* getAdapterEntries;
     yield* Effect.forEach(
@@ -1495,6 +1562,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     );
   });
 
+  // A start that does not complete may still have left an agent behind: the one
+  // it registered before it was interrupted, or the previous one, whose
+  // credential was revoked when this start was issued its own.
+  const abandonStart = (threadId: ThreadId) =>
+    stopStaleSessionsForThread({ threadId }).pipe(Effect.andThen(clearMcpSession(threadId)));
+
   const startSession: ProviderServiceMethod<"startSession"> = Effect.fn("startSession")(
     function* (threadId, rawInput, options) {
       const parsed = yield* decodeInputOrValidationError({
@@ -1514,7 +1587,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.thread_id": threadId,
         "provider.runtime_mode": parsed.runtimeMode,
       });
-      return yield* Effect.gen(function* () {
+      const start = Effect.gen(function* () {
         const instanceInfo = yield* registry.getInstanceInfo(resolvedInstanceId);
         const resolvedProvider = instanceInfo.driverKind;
         metricProvider = resolvedProvider;
@@ -1603,61 +1676,61 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }
         const adapter = yield* registry.getByInstance(resolvedInstanceId);
         yield* clearTurnAnalyticsSession(resolvedInstanceId, threadId);
-        yield* prepareMcpSession(threadId, resolvedInstanceId);
-        const session = yield* adapter
-          .startSession({
+        return yield* Effect.gen(function* () {
+          yield* prepareMcpSession(threadId, resolvedInstanceId);
+          const session = yield* adapter.startSession({
             ...input,
             providerInstanceId: resolvedInstanceId,
             ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
             ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
-          })
-          .pipe(Effect.onError(() => clearMcpSession(threadId)));
-
-        if (session.provider !== adapter.provider) {
-          yield* clearMcpSession(threadId);
-          return yield* toValidationError(
-            "ProviderService.startSession",
-            `Adapter/provider mismatch: requested '${adapter.provider}', received '${session.provider}'.`,
-          );
-        }
-        const sessionWithInstance = {
-          ...session,
-          providerInstanceId: resolvedInstanceId,
-        };
-
-        yield* stopStaleSessionsForThread({
-          threadId,
-          currentInstanceId: resolvedInstanceId,
-        });
-        yield* upsertSessionBinding(sessionWithInstance, threadId, {
-          modelSelection: input.modelSelection,
-        });
-        yield* analytics.record("provider.session.started", {
-          provider: sessionWithInstance.provider,
-          runtimeMode: input.runtimeMode,
-          hasResumeCursor: sessionWithInstance.resumeCursor !== undefined,
-          hasCwd: typeof effectiveCwd === "string" && effectiveCwd.trim().length > 0,
-          hasModel:
-            typeof input.modelSelection?.model === "string" &&
-            input.modelSelection.model.trim().length > 0,
-        });
-        timedOutNativeCompactions.delete(threadId);
-
-        // Changing runtime mode restarts the session, so the transition is only
-        // observable here, by diffing against the mode the previous session for
-        // this thread was bound to. Recording it separately is what makes the
-        // "started supervised, switched to full access" funnel answerable.
-        const previousRuntimeMode = persistedBinding?.runtimeMode;
-        if (previousRuntimeMode !== undefined && previousRuntimeMode !== input.runtimeMode) {
-          yield* analytics.record("provider.runtime_mode.changed", {
-            provider: sessionWithInstance.provider,
-            from: previousRuntimeMode,
-            to: input.runtimeMode,
           });
-        }
 
-        return sessionWithInstance;
-      }).pipe(
+          if (session.provider !== adapter.provider) {
+            return yield* toValidationError(
+              "ProviderService.startSession",
+              `Adapter/provider mismatch: requested '${adapter.provider}', received '${session.provider}'.`,
+            );
+          }
+          const sessionWithInstance = {
+            ...session,
+            providerInstanceId: resolvedInstanceId,
+          };
+
+          yield* stopStaleSessionsForThread({
+            threadId,
+            currentInstanceId: resolvedInstanceId,
+          });
+          yield* upsertSessionBinding(sessionWithInstance, threadId, {
+            modelSelection: input.modelSelection,
+          });
+          yield* analytics.record("provider.session.started", {
+            provider: sessionWithInstance.provider,
+            runtimeMode: input.runtimeMode,
+            hasResumeCursor: sessionWithInstance.resumeCursor !== undefined,
+            hasCwd: typeof effectiveCwd === "string" && effectiveCwd.trim().length > 0,
+            hasModel:
+              typeof input.modelSelection?.model === "string" &&
+              input.modelSelection.model.trim().length > 0,
+          });
+          timedOutNativeCompactions.delete(threadId);
+
+          // Changing runtime mode restarts the session, so the transition is only
+          // observable here, by diffing against the mode the previous session for
+          // this thread was bound to. Recording it separately is what makes the
+          // "started supervised, switched to full access" funnel answerable.
+          const previousRuntimeMode = persistedBinding?.runtimeMode;
+          if (previousRuntimeMode !== undefined && previousRuntimeMode !== input.runtimeMode) {
+            yield* analytics.record("provider.runtime_mode.changed", {
+              provider: sessionWithInstance.provider,
+              from: previousRuntimeMode,
+              to: input.runtimeMode,
+            });
+          }
+
+          return sessionWithInstance;
+        }).pipe(Effect.onError(() => abandonStart(threadId)));
+      });
+      return yield* changeSession(threadId, "ProviderService.startSession", start).pipe(
         withMetrics({
           counter: providerSessionsTotal,
           attributes: () =>
@@ -1789,207 +1862,216 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
     let metricProvider = "unknown";
     let metricModel = input.modelSelection?.model;
-    return yield* Effect.gen(function* () {
-      let routed = yield* resolveRoutableSession({
-        threadId: input.threadId,
-        operation: "ProviderService.sendTurn",
-        allowRecovery: false,
-      });
-      if (
-        input.continuation === true &&
-        !input.input &&
-        attachments.length === 0 &&
-        routed.adapter.capabilities.promptlessTurnContinuation !== true
-      ) {
-        return yield* toValidationError(
+    // The agent this send routes to must not be reaped before the turn reaches it.
+    return yield* withSessionWork(input.threadId, "ProviderService.sendTurn", () =>
+      Effect.gen(function* () {
+        const routed = yield* changeSession(
+          input.threadId,
           "ProviderService.sendTurn",
-          `Provider '${routed.adapter.provider}' requires an explicit continuation prompt`,
-        );
-      }
-      if (!routed.isActive) {
-        if (guard?.expectedTurnId)
-          return yield* toValidationError(
-            "ProviderService.sendTurn",
-            "The original worker session ended. A clarification cannot resume it.",
-          );
-        routed = yield* resolveRoutableSession({
-          threadId: input.threadId,
-          operation: "ProviderService.sendTurn",
-          allowRecovery: true,
-        });
-      }
-      metricProvider = routed.adapter.provider;
-      metricModel = input.modelSelection?.model;
-      yield* Effect.annotateCurrentSpan({
-        "provider.kind": routed.adapter.provider,
-        ...(input.modelSelection?.model ? { "provider.model": input.modelSelection.model } : {}),
-      });
-      // A turn is the clearest sign a session is still alive. The MCP
-      // credential is minted once at session start and cannot be rotated into
-      // an already-spawned agent process, so we keep the existing token valid
-      // rather than issuing a new one: sessions that go a long time between
-      // browser tool calls used to lose the toolkit outright.
-      yield* McpSessionRegistry.touchActiveMcpThread(input.threadId);
-      const analyticsModelSelection =
-        input.modelSelection?.instanceId === routed.instanceId ? input.modelSelection : undefined;
-      const turn = yield* Effect.acquireUseRelease(
-        beginTurnAnalytics({
-          providerInstanceId: routed.instanceId,
-          provider: routed.adapter.provider,
-          threadId: input.threadId,
-          modelSelection: analyticsModelSelection,
-          interactionMode: input.interactionMode,
-          runtimeMode: routed.runtimeMode,
-        }),
-        (turnMetadata) =>
           Effect.gen(function* () {
-            // Routing and analytics can yield after the reactor checked the
-            // session. Ask the selected adapter again immediately before send.
-            if (guard?.expectedTurnId) {
-              const live = (yield* routed.adapter.listSessions()).find(
-                (session) => session.threadId === input.threadId,
-              );
-              if (live?.status !== "running" || live.activeTurnId !== guard.expectedTurnId)
-                return yield* toValidationError(
-                  "ProviderService.sendTurn",
-                  "The original worker turn changed. The clarification was not sent.",
-                );
-            }
-            // Routing and session recovery can outlive the phase's authority.
-            if (guard?.phaseAuthorized && !(yield* guard.phaseAuthorized))
+            const current = yield* routeSession({
+              threadId: input.threadId,
+              operation: "ProviderService.sendTurn",
+              allowRecovery: false,
+            });
+            if (
+              input.continuation === true &&
+              !input.input &&
+              attachments.length === 0 &&
+              current.adapter.capabilities.promptlessTurnContinuation !== true
+            ) {
               return yield* toValidationError(
                 "ProviderService.sendTurn",
-                "Approved phase stopped or ownership changed before delivery.",
+                `Provider '${current.adapter.provider}' requires an explicit continuation prompt`,
               );
-            let beforeDispatch = guard?.phaseAuthorized;
-            // A clarification can wait behind its original turn in the adapter queue.
-            // Recheck ownership when the adapter admits it and again before dispatch.
-            if (
-              guard?.expectedTurnId &&
-              (routed.adapter.provider === "claudeAgent" ||
-                routed.adapter.provider === "antigravity" ||
-                routed.adapter.provider === "cursor")
-            ) {
-              beforeDispatch = Effect.gen(function* () {
-                if (guard.phaseAuthorized && !(yield* guard.phaseAuthorized)) return false;
-                return (yield* routed.adapter.listSessions()).some(
-                  (session) =>
-                    session.threadId === input.threadId &&
-                    session.status === "running" &&
-                    session.activeTurnId === guard.expectedTurnId,
-                );
-              });
             }
-            const mapAssignmentError = (error: ProviderAdapterError) =>
-              error._tag === "ProviderAdapterValidationError" && error.modelRefusedBeforeSend
-                ? new ProviderValidationError({
-                    operation: "ProviderService.sendTurn",
-                    modelRefusedBeforeSend: true,
-                    issue: error.issue,
-                  })
-                : error;
-            if (guard?.requiredModel !== undefined) {
-              const required = guard.requiredModel;
-              const driver = routed.adapter.provider;
-              const acp = driver === "antigravity" || driver === "cursor";
-              const unavailable =
-                driver === "grok"
-                  ? "reports its model at setup only and returns no active model or effort after session/set_model"
-                  : driver === "opencode"
-                    ? "selects the model in the prompt and has no pre-dispatch model readback"
-                    : driver === "muse"
-                      ? "reports saved model metadata without confirming the active model and effort"
-                      : undefined;
-              const verifiesAtDispatch =
-                acp && routed.adapter.verifiesAssignedModelAtDispatch === routed.instanceId;
-              const confirmation =
-                acp || unavailable
-                  ? undefined
-                  : yield* (
-                      routed.adapter.confirmedModel?.(input.threadId) ?? Effect.succeed(undefined)
-                    ).pipe(Effect.mapError(mapAssignmentError));
-              const actual = typeof confirmation === "string" ? confirmation : confirmation?.model;
-              const acceptsSelection =
-                driver === "claudeAgent" && typeof confirmation === "object"
-                  ? confirmation.acceptsSelection
-                  : undefined;
-              const matchesRequired = acceptsSelection?.(required) ?? actual === required;
-              if (typeof confirmation === "object") {
-                const authorized = beforeDispatch;
+            if (current.isActive) return current;
+            if (guard?.expectedTurnId)
+              return yield* toValidationError(
+                "ProviderService.sendTurn",
+                "The original worker session ended. A clarification cannot resume it.",
+              );
+            return yield* routeSession({
+              threadId: input.threadId,
+              operation: "ProviderService.sendTurn",
+              allowRecovery: true,
+            });
+          }),
+        );
+        metricProvider = routed.adapter.provider;
+        metricModel = input.modelSelection?.model;
+        yield* Effect.annotateCurrentSpan({
+          "provider.kind": routed.adapter.provider,
+          ...(input.modelSelection?.model ? { "provider.model": input.modelSelection.model } : {}),
+        });
+        // A turn is the clearest sign a session is still alive. The MCP
+        // credential is minted once at session start and cannot be rotated into
+        // an already-spawned agent process, so we keep the existing token valid
+        // rather than issuing a new one: sessions that go a long time between
+        // browser tool calls used to lose the toolkit outright.
+        yield* McpSessionRegistry.touchActiveMcpThread(input.threadId);
+        const analyticsModelSelection =
+          input.modelSelection?.instanceId === routed.instanceId ? input.modelSelection : undefined;
+        const turn = yield* Effect.acquireUseRelease(
+          beginTurnAnalytics({
+            providerInstanceId: routed.instanceId,
+            provider: routed.adapter.provider,
+            threadId: input.threadId,
+            modelSelection: analyticsModelSelection,
+            interactionMode: input.interactionMode,
+            runtimeMode: routed.runtimeMode,
+          }),
+          (turnMetadata) =>
+            Effect.gen(function* () {
+              // Routing and analytics can yield after the reactor checked the
+              // session. Ask the selected adapter again immediately before send.
+              if (guard?.expectedTurnId) {
+                const live = (yield* routed.adapter.listSessions()).find(
+                  (session) => session.threadId === input.threadId,
+                );
+                if (live?.status !== "running" || live.activeTurnId !== guard.expectedTurnId)
+                  return yield* toValidationError(
+                    "ProviderService.sendTurn",
+                    "The original worker turn changed. The clarification was not sent.",
+                  );
+              }
+              // Routing and session recovery can outlive the phase's authority.
+              if (guard?.phaseAuthorized && !(yield* guard.phaseAuthorized))
+                return yield* toValidationError(
+                  "ProviderService.sendTurn",
+                  "Approved phase stopped or ownership changed before delivery.",
+                );
+              let beforeDispatch = guard?.phaseAuthorized;
+              // A clarification can wait behind its original turn in the adapter queue.
+              // Recheck ownership when the adapter admits it and again before dispatch.
+              if (
+                guard?.expectedTurnId &&
+                (routed.adapter.provider === "claudeAgent" ||
+                  routed.adapter.provider === "antigravity" ||
+                  routed.adapter.provider === "cursor")
+              ) {
                 beforeDispatch = Effect.gen(function* () {
-                  if (authorized && !(yield* authorized)) return false;
-                  return confirmation.isCurrent();
+                  if (guard.phaseAuthorized && !(yield* guard.phaseAuthorized)) return false;
+                  return (yield* routed.adapter.listSessions()).some(
+                    (session) =>
+                      session.threadId === input.threadId &&
+                      session.status === "running" &&
+                      session.activeTurnId === guard.expectedTurnId,
+                  );
                 });
               }
-              if (
-                (!verifiesAtDispatch && (!actual || !matchesRequired)) ||
-                (routed.adapter.provider === "claudeAgent" && typeof confirmation !== "object") ||
-                (typeof confirmation === "object" &&
-                  confirmation.instanceId !== routed.instanceId) ||
-                (input.modelSelection &&
-                  (input.modelSelection.instanceId !== routed.instanceId ||
-                    !(
-                      acceptsSelection?.(input.modelSelection.model) ??
-                      input.modelSelection.model === required
-                    )))
-              )
-                return yield* new ProviderValidationError({
-                  modelRefusedBeforeSend: true,
-                  operation: "ProviderService.sendTurn",
-                  issue: `Assignment requires ${required}. ${routed.adapter.provider} ${unavailable ?? (actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model")}. No work was sent.`,
-                });
-            }
-            const turn = yield* guard?.requiredModel !== undefined
-              ? routed.adapter
-                  .sendTurn(input, beforeDispatch, guard.requiredModel)
-                  .pipe(Effect.mapError(mapAssignmentError))
-              : beforeDispatch
-                ? routed.adapter.sendTurn(input, beforeDispatch)
-                : routed.adapter.sendTurn(input);
-            yield* associateTurnAnalytics({
+              const mapAssignmentError = (error: ProviderAdapterError) =>
+                error._tag === "ProviderAdapterValidationError" && error.modelRefusedBeforeSend
+                  ? new ProviderValidationError({
+                      operation: "ProviderService.sendTurn",
+                      modelRefusedBeforeSend: true,
+                      issue: error.issue,
+                    })
+                  : error;
+              if (guard?.requiredModel !== undefined) {
+                const required = guard.requiredModel;
+                const driver = routed.adapter.provider;
+                const acp = driver === "antigravity" || driver === "cursor";
+                const unavailable =
+                  driver === "grok"
+                    ? "reports its model at setup only and returns no active model or effort after session/set_model"
+                    : driver === "opencode"
+                      ? "selects the model in the prompt and has no pre-dispatch model readback"
+                      : driver === "muse"
+                        ? "reports saved model metadata without confirming the active model and effort"
+                        : undefined;
+                const verifiesAtDispatch =
+                  acp && routed.adapter.verifiesAssignedModelAtDispatch === routed.instanceId;
+                const confirmation =
+                  acp || unavailable
+                    ? undefined
+                    : yield* (
+                        routed.adapter.confirmedModel?.(input.threadId) ?? Effect.succeed(undefined)
+                      ).pipe(Effect.mapError(mapAssignmentError));
+                const actual =
+                  typeof confirmation === "string" ? confirmation : confirmation?.model;
+                const acceptsSelection =
+                  driver === "claudeAgent" && typeof confirmation === "object"
+                    ? confirmation.acceptsSelection
+                    : undefined;
+                const matchesRequired = acceptsSelection?.(required) ?? actual === required;
+                if (typeof confirmation === "object") {
+                  const authorized = beforeDispatch;
+                  beforeDispatch = Effect.gen(function* () {
+                    if (authorized && !(yield* authorized)) return false;
+                    return confirmation.isCurrent();
+                  });
+                }
+                if (
+                  (!verifiesAtDispatch && (!actual || !matchesRequired)) ||
+                  (routed.adapter.provider === "claudeAgent" && typeof confirmation !== "object") ||
+                  (typeof confirmation === "object" &&
+                    confirmation.instanceId !== routed.instanceId) ||
+                  (input.modelSelection &&
+                    (input.modelSelection.instanceId !== routed.instanceId ||
+                      !(
+                        acceptsSelection?.(input.modelSelection.model) ??
+                        input.modelSelection.model === required
+                      )))
+                )
+                  return yield* new ProviderValidationError({
+                    modelRefusedBeforeSend: true,
+                    operation: "ProviderService.sendTurn",
+                    issue: `Assignment requires ${required}. ${routed.adapter.provider} ${unavailable ?? (actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model")}. No work was sent.`,
+                  });
+              }
+              const turn = yield* guard?.requiredModel !== undefined
+                ? routed.adapter
+                    .sendTurn(input, beforeDispatch, guard.requiredModel)
+                    .pipe(Effect.mapError(mapAssignmentError))
+                : beforeDispatch
+                  ? routed.adapter.sendTurn(input, beforeDispatch)
+                  : routed.adapter.sendTurn(input);
+              yield* associateTurnAnalytics({
+                providerInstanceId: routed.instanceId,
+                threadId: input.threadId,
+                turnId: String(turn.turnId),
+                metadata: turnMetadata,
+              });
+              return turn;
+            }),
+          (turnMetadata) =>
+            clearPendingTurnAnalytics({
               providerInstanceId: routed.instanceId,
               threadId: input.threadId,
-              turnId: String(turn.turnId),
-              metadata: turnMetadata,
-            });
-            return turn;
-          }),
-        (turnMetadata) =>
-          clearPendingTurnAnalytics({
-            providerInstanceId: routed.instanceId,
-            threadId: input.threadId,
-            requestId: turnMetadata.requestId,
-          }),
-      );
-      yield* directory.upsert({
-        threadId: input.threadId,
-        provider: routed.adapter.provider,
-        providerInstanceId: routed.instanceId,
-        status: "running",
-        ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
-        runtimePayload: {
-          ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
-          activeTurnId: turn.turnId,
-          // Admission and marker consumption must survive the same restart.
-          continueAfterServerUpdate: null,
-          continueAfterServerUpdatePrepared: null,
-          lastRuntimeEvent: "provider.sendTurn",
-          lastRuntimeEventAt: yield* nowIso,
-        },
-      });
-      yield* analytics.record("provider.turn.sent", {
-        provider: routed.adapter.provider,
-        model: input.modelSelection?.model,
-        interactionMode: input.interactionMode,
-        // Session-start events alone skew runtime mode toward users who toggle
-        // often, since every toggle restarts the session. Recording it per turn
-        // gives a usage-weighted view and lets it cross with interactionMode.
-        runtimeMode: routed.runtimeMode,
-        attachmentCount: attachments.length,
-        hasInput: typeof input.input === "string" && input.input.trim().length > 0,
-      });
-      return turn;
-    }).pipe(
+              requestId: turnMetadata.requestId,
+            }),
+        );
+        yield* directory.upsert({
+          threadId: input.threadId,
+          provider: routed.adapter.provider,
+          providerInstanceId: routed.instanceId,
+          status: "running",
+          ...(turn.resumeCursor !== undefined ? { resumeCursor: turn.resumeCursor } : {}),
+          runtimePayload: {
+            ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
+            activeTurnId: turn.turnId,
+            // Admission and marker consumption must survive the same restart.
+            continueAfterServerUpdate: null,
+            continueAfterServerUpdatePrepared: null,
+            lastRuntimeEvent: "provider.sendTurn",
+            lastRuntimeEventAt: yield* nowIso,
+          },
+        });
+        yield* analytics.record("provider.turn.sent", {
+          provider: routed.adapter.provider,
+          model: input.modelSelection?.model,
+          interactionMode: input.interactionMode,
+          // Session-start events alone skew runtime mode toward users who toggle
+          // often, since every toggle restarts the session. Recording it per turn
+          // gives a usage-weighted view and lets it cross with interactionMode.
+          runtimeMode: routed.runtimeMode,
+          attachmentCount: attachments.length,
+          hasInput: typeof input.input === "string" && input.input.trim().length > 0,
+        });
+        return turn;
+      }),
+    ).pipe(
       withMetrics({
         counter: providerTurnsTotal,
         timer: providerTurnDuration,
@@ -2257,6 +2339,78 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     );
   });
 
+  /** Only call this while holding the thread's session lock. */
+  const stopLockedSession = Effect.fn("stopLockedSession")(function* (
+    input: ProviderStopSessionInput,
+    reason?: "rotation",
+    check?: Effect.Effect<void, ProviderValidationError>,
+    beforeDispatch?: Effect.Effect<boolean>,
+  ) {
+    let metricProvider = "unknown";
+    return yield* Effect.gen(function* () {
+      const routed = yield* routeSession({
+        threadId: input.threadId,
+        operation: "ProviderService.stopSession",
+        allowRecovery: false,
+      });
+      metricProvider = routed.adapter.provider;
+      yield* Effect.annotateCurrentSpan({
+        "provider.operation": "stop-session",
+        "provider.kind": routed.adapter.provider,
+        "provider.thread_id": input.threadId,
+      });
+      // A phase can lose authority while routing, enumerating sessions or
+      // persisting the latest cursor. Once stopped, finish normal cleanup.
+      if (check) yield* check;
+      if (routed.isActive) {
+        const session = (yield* routed.adapter.listSessions()).find(
+          (session) => session.threadId === routed.threadId,
+        );
+        if (check) yield* check;
+        if (session) {
+          yield* upsertSessionBinding(
+            { ...session, providerInstanceId: routed.instanceId },
+            input.threadId,
+          );
+          if (check) yield* check;
+        }
+        if (beforeDispatch)
+          yield* routed.adapter.stopSession(routed.threadId, reason, beforeDispatch);
+        else if (reason) yield* routed.adapter.stopSession(routed.threadId, reason);
+        else yield* routed.adapter.stopSession(routed.threadId);
+      }
+      const pendingCompaction = pendingCompactions.get(input.threadId);
+      if (pendingCompaction !== undefined) {
+        yield* settleCompaction(input.threadId, pendingCompaction, "turn.aborted");
+      }
+      timedOutNativeCompactions.delete(input.threadId);
+      yield* clearTurnAnalyticsSession(routed.instanceId, input.threadId);
+      yield* clearMcpSession(input.threadId);
+      yield* directory.upsert({
+        threadId: input.threadId,
+        provider: routed.adapter.provider,
+        providerInstanceId: routed.instanceId,
+        status: "stopped",
+        runtimePayload: {
+          activeTurnId: null,
+          continueAfterServerUpdate: null,
+          continueAfterServerUpdatePrepared: null,
+        },
+      });
+      yield* analytics.record("provider.session.stopped", {
+        provider: routed.adapter.provider,
+      });
+    }).pipe(
+      withMetrics({
+        counter: providerSessionsTotal,
+        outcomeAttributes: () =>
+          providerMetricAttributes(metricProvider, {
+            operation: "stop",
+          }),
+      }),
+    );
+  });
+
   const stopSession: ProviderServiceMethod<"stopSession"> = Effect.fn("stopSession")(
     function* (rawInput, reason, beforeDispatch) {
       const input = yield* decodeInputOrValidationError({
@@ -2264,79 +2418,50 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         schema: ProviderStopSessionInput,
         payload: rawInput,
       });
-      let metricProvider = "unknown";
-      return yield* Effect.gen(function* () {
-        const routed = yield* resolveRoutableSession({
-          threadId: input.threadId,
-          operation: "ProviderService.stopSession",
-          allowRecovery: false,
-        });
-        metricProvider = routed.adapter.provider;
-        yield* Effect.annotateCurrentSpan({
-          "provider.operation": "stop-session",
-          "provider.kind": routed.adapter.provider,
-          "provider.thread_id": input.threadId,
-        });
-        // A phase can lose authority while routing, enumerating sessions or
-        // persisting the latest cursor. Once stopped, finish normal cleanup.
-        const check = beforeDispatch?.pipe(
-          Effect.flatMap((allowed) =>
-            allowed
-              ? Effect.void
-              : Effect.fail(
-                  toValidationError(
-                    "ProviderService.stopSession",
-                    "Approved phase stopped or ownership changed before stopping the session.",
-                  ),
+      const check = beforeDispatch?.pipe(
+        Effect.flatMap((allowed) =>
+          allowed
+            ? Effect.void
+            : Effect.fail(
+                toValidationError(
+                  "ProviderService.stopSession",
+                  "Approved phase stopped or ownership changed before stopping the session.",
                 ),
-          ),
-        );
+              ),
+        ),
+      );
+      const canceling = sessionWork.has(input.threadId);
+      if (canceling) {
         if (check) yield* check;
-        if (routed.isActive) {
-          const session = (yield* routed.adapter.listSessions()).find(
-            (session) => session.threadId === routed.threadId,
-          );
-          if (check) yield* check;
-          if (session) {
-            yield* upsertSessionBinding(
-              { ...session, providerInstanceId: routed.instanceId },
-              input.threadId,
-            );
-            if (check) yield* check;
-          }
-          if (beforeDispatch)
-            yield* routed.adapter.stopSession(routed.threadId, reason, beforeDispatch);
-          else if (reason) yield* routed.adapter.stopSession(routed.threadId, reason);
-          else yield* routed.adapter.stopSession(routed.threadId);
-        }
-        const pendingCompaction = pendingCompactions.get(input.threadId);
-        if (pendingCompaction !== undefined) {
-          yield* settleCompaction(input.threadId, pendingCompaction, "turn.aborted");
-        }
-        timedOutNativeCompactions.delete(input.threadId);
-        yield* clearTurnAnalyticsSession(routed.instanceId, input.threadId);
-        yield* clearMcpSession(input.threadId);
-        yield* directory.upsert({
-          threadId: input.threadId,
-          provider: routed.adapter.provider,
-          providerInstanceId: routed.instanceId,
-          status: "stopped",
-          runtimePayload: {
-            activeTurnId: null,
-            continueAfterServerUpdate: null,
-            continueAfterServerUpdatePrepared: null,
-          },
-        });
-        yield* analytics.record("provider.session.stopped", {
-          provider: routed.adapter.provider,
-        });
-      }).pipe(
-        withMetrics({
-          counter: providerSessionsTotal,
-          outcomeAttributes: () =>
-            providerMetricAttributes(metricProvider, {
-              operation: "stop",
-            }),
+        yield* Effect.forEach(
+          [...(sessionWork.get(input.threadId) ?? [])],
+          (stop) => Deferred.succeed(stop, undefined),
+          { discard: true },
+        );
+      }
+      // The canceled start releases the lock only after its agent is gone.
+      yield* sessionLocks.withPermit(
+        input.threadId,
+        Effect.gen(function* () {
+          // A thread's first start has no binding until it completes, so once
+          // it is canceled there is nothing left to stop.
+          if (canceling && Option.isNone(yield* directory.getBinding(input.threadId))) return;
+          yield* stopLockedSession(input, reason, check, beforeDispatch);
+        }),
+      );
+    },
+  );
+
+  const stopIdleSession: ProviderServiceMethod<"stopIdleSession"> = Effect.fn("stopIdleSession")(
+    function* (threadId, stillIdle) {
+      if (sessionWork.has(threadId)) return false;
+      return yield* sessionLocks.withPermit(
+        threadId,
+        Effect.gen(function* () {
+          // Work that arrives after this check waits for the lock, then resumes.
+          if (!(yield* stillIdle) || sessionWork.has(threadId)) return false;
+          yield* stopLockedSession({ threadId });
+          return true;
         }),
       );
     },
@@ -2476,7 +2601,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         "provider.thread_id": input.threadId,
         "provider.rollback_turns": input.numTurns,
       });
-      yield* routed.adapter.rollbackThread(routed.threadId, input.numTurns);
+      // Claude rewinds by replacing its process, so this counts as a start.
+      yield* changeSession(
+        input.threadId,
+        "ProviderService.rollbackConversation",
+        routed.adapter.rollbackThread(routed.threadId, input.numTurns),
+      );
       const session = (yield* routed.adapter.listSessions()).find(
         (session) => session.threadId === routed.threadId,
       );
@@ -2674,6 +2804,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     respondToRequest: (...args) => admit(respondToRequest(...args), refused),
     respondToUserInput: (...args) => admit(respondToUserInput(...args), refused),
     stopSession: (...args) => admit(stopSession(...args), refused),
+    isSessionBusy: (threadId) => Effect.sync(() => sessionWork.has(threadId)),
+    stopIdleSession: (...args) => admit(stopIdleSession(...args), refused),
     listSessions,
     getCapabilities,
     getInstanceInfo,

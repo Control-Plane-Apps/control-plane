@@ -144,6 +144,8 @@ function createProviderServiceHarness(
           continuationKey: `${providerName}:instance:${instanceId}`,
         },
       }),
+    isSessionBusy: () => Effect.succeed(false),
+    stopIdleSession: () => Effect.die("unused"),
     rollbackConversation,
     uploadFeedback: () => unsupported(),
     get streamEvents() {

@@ -1395,8 +1395,11 @@ const make = Effect.gen(function* () {
             yield* verify(fresh, false);
             yield* bindSessionToThread(fresh);
           }).pipe(
-            Effect.catch(() =>
+            Effect.catch((failure) =>
               Effect.gen(function* () {
+                // Restoring the old session would undo the stop.
+                if (isProviderValidationError(failure) && failure.stoppedWhileStarting)
+                  return yield* failure;
                 const remaining = yield* resolveActiveSession(threadId);
                 if (
                   remaining &&

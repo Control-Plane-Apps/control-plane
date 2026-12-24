@@ -91,13 +91,31 @@ export interface ProviderServiceShape {
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
-   * Stop a provider session.
+   * Stop a provider session. A start in progress is canceled and fails with
+   * `stoppedWhileStarting`; either way no agent is left when this returns.
    */
   readonly stopSession: (
     input: ProviderStopSessionInput,
     reason?: "rotation",
     beforeDispatch?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
+
+  /**
+   * Whether the thread's agent is starting, resuming, being replaced or being
+   * sent a turn right now. A busy session is not idle, whatever its last
+   * recorded activity says.
+   */
+  readonly isSessionBusy: (threadId: ThreadId) => Effect.Effect<boolean>;
+
+  /**
+   * Stop a session nobody asked to stop. Unlike `stopSession` this never
+   * cancels work: it leaves a busy session alone, and one for which
+   * `stillIdle` no longer holds. Returns whether it stopped the session.
+   */
+  readonly stopIdleSession: (
+    threadId: ThreadId,
+    stillIdle: Effect.Effect<boolean, ProviderServiceError>,
+  ) => Effect.Effect<boolean, ProviderServiceError>;
 
   /**
    * List active provider sessions.

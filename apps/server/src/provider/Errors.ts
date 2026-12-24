@@ -109,6 +109,8 @@ export class ProviderValidationError extends Schema.TaggedError<ProviderValidati
   "ProviderValidationError",
   {
     modelRefusedBeforeSend: Schema.optional(Schema.Literal(true)),
+    /** A stop took over the thread. Retrying the start would undo it. */
+    stoppedWhileStarting: Schema.optional(Schema.Literal(true)),
     operation: Schema.String,
     issue: Schema.String,
     cause: Schema.optional(Schema.Defect()),
