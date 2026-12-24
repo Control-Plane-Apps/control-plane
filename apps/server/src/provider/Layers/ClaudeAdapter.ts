@@ -117,6 +117,12 @@ import {
   scopeClaudeModelCatalog,
 } from "../ClaudeModelCatalog.ts";
 import {
+  CLAUDE_CONVERSATION_MISSING,
+  CLAUDE_CONVERSATION_MISSING_DETAIL,
+  isMissingClaudeConversation,
+  UNKNOWN_CLAUDE_TURNS,
+} from "../claudeResume.ts";
+import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderAdapterSessionClosedError,
@@ -490,6 +496,7 @@ interface ClaudeSessionContext {
    * effort override inherit this. */
   currentEffort: string | undefined;
   resumeSessionId: string | undefined;
+  missingConversationReported?: boolean;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
   readonly turns: Array<TurnId>;
@@ -3618,7 +3625,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       yield* completeTurn(context, "failed", reason, message);
       return;
     }
-    const { status, errorMessage } = resultOutcome(message, failureHint);
+    const outcome = resultOutcome(message, failureHint);
+    const { status } = outcome;
+    const missing = status === "failed" && isMissingClaudeConversation(outcome.errorMessage);
+    const errorMessage = missing ? CLAUDE_CONVERSATION_MISSING_DETAIL : outcome.errorMessage;
+    if (missing) context.missingConversationReported = true;
 
     if (status === "failed") {
       yield* emitRuntimeError(context, errorMessage ?? "Claude turn failed.");
@@ -4423,12 +4434,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const failures = exit.cause.reasons.flatMap((reason) =>
           Cause.isFailReason(reason) ? [reason.error] : [],
         );
-        const message = failures[0]?.detail ?? "Claude runtime stream failed.";
-        yield* emitRuntimeError(context, message, {
-          failureCount: failures.length,
-          failureTags: failures.map((failure) => failure._tag),
-        });
-        yield* completeTurn(context, "failed", message);
+        const missing = isMissingClaudeConversation(failures[0]?.cause);
+        const message = missing
+          ? CLAUDE_CONVERSATION_MISSING_DETAIL
+          : (failures[0]?.detail ?? "Claude runtime stream failed.");
+        // The CLI's result already reported this. The exit that follows is the same failure.
+        if (!missing || !context.missingConversationReported) {
+          yield* emitRuntimeError(context, message, {
+            failureCount: failures.length,
+            failureTags: failures.map((failure) => failure._tag),
+          });
+          yield* completeTurn(context, "failed", message);
+        }
       }
     } else if (context.turnState) {
       yield* completeTurn(context, "interrupted", "Claude runtime stream ended.");
@@ -5257,12 +5274,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
-      const resumeFailure = () =>
-        new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "claude.account.resume",
-          detail: "Claude could not resume on the selected account.",
-        });
+      const resumeFailure = (cause?: unknown) =>
+        isMissingClaudeConversation(cause)
+          ? new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: CLAUDE_CONVERSATION_MISSING,
+              detail: CLAUDE_CONVERSATION_MISSING_DETAIL,
+            })
+          : new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "claude.account.resume",
+              detail: "Claude could not confirm the saved conversation. Send the message again.",
+            });
       if (input.verifyClaudeResume && !existingResumeSessionId) return yield* resumeFailure();
       const queryRuntime = yield* Effect.try({
         try: () => createQuery({ prompt, options: queryOptions }),
@@ -5279,7 +5302,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       let messages: AsyncIterable<SDKMessage> = queryRuntime;
       if (input.verifyClaudeResume) {
         // The CLI loads the resumed conversation before replying to initialize.
-        messages = yield* Effect.tryPromise(async () => {
+        const verifyResume = async () => {
           const iterator = queryRuntime[Symbol.asyncIterator]();
           const initialized = queryRuntime.initializationResult().then(() => "ready" as const);
           const buffered: SDKMessage[] = [];
@@ -5287,8 +5310,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           while (true) {
             const item = await Promise.race([pending, initialized]);
             if (item === "ready") break;
-            if (item.done || (item.value.type === "result" && item.value.is_error))
-              throw resumeFailure();
+            if (item.done) throw new Error("Claude exited before resuming.");
+            if (item.value.type === "result" && item.value.is_error)
+              throw new Error(resultErrorsText(item.value));
             buffered.push(item.value);
             pending = iterator.next();
           }
@@ -5299,10 +5323,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             yield first.value;
             yield* { [Symbol.asyncIterator]: () => iterator };
           })();
-        }).pipe(
+        };
+        messages = yield* Effect.tryPromise({ try: verifyResume, catch: resumeFailure }).pipe(
           Effect.timeout("30 seconds"),
           Effect.onError(() => Effect.sync(() => queryRuntime.close())),
-          Effect.mapError(resumeFailure),
+          Effect.catchTag("TimeoutError", () => Effect.fail(resumeFailure())),
         );
       }
 
@@ -5817,6 +5842,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           issue: "numTurns must be an integer >= 1.",
         });
       }
+      const boundaryUnavailable = new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "thread/rollback",
+        detail:
+          "The exact Claude turn boundary is unavailable, possibly after compaction or recovery of older history. Start a new thread instead.",
+      });
+      if (context.turnStartMessageIds.includes(UNKNOWN_CLAUDE_TURNS))
+        return yield* boundaryUnavailable;
       if (
         context.turnStartMessageIds.length > 0 &&
         context.turnStartMessageIds.every((id) => id !== null) &&
@@ -5928,12 +5961,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         boundaries.some((id) => id === null) ||
         (retainedCount > 0 && firstRemoved < 1)
       ) {
-        return yield* new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "thread/rollback",
-          detail:
-            "The exact Claude turn boundary is unavailable, possibly after compaction or recovery of older history. Start a new thread instead.",
-        });
+        return yield* boundaryUnavailable;
       }
       const rollbackAt = retainedCount > 0 ? messages[firstRemoved - 1]?.uuid : undefined;
       const retainedTurns = context.turns.slice(0, Math.max(0, context.turns.length - numTurns));

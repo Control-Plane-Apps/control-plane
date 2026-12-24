@@ -50,6 +50,7 @@ import {
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
+import { recoveredClaudeCursor } from "../claudeResume.ts";
 import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
 import { ProviderService } from "../Services/ProviderService.ts";
 import { makeAdapterRegistryMock } from "../testUtils/providerAdapterRegistryMock.ts";
@@ -1167,6 +1168,187 @@ describe("ClaudeAdapterLive", () => {
       },
     );
   }
+
+  // The CLI answers a resume it cannot find with this result, then exits.
+  const refuseMissingConversation = (query: FakeClaudeQuery) => {
+    const text = `No conversation found with session ID: ${CLAUDE_ORIGINAL_SESSION_ID}`;
+    query.emit({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 0,
+      errors: [text],
+      session_id: CLAUDE_ORIGINAL_SESSION_ID,
+    } as unknown as SDKMessage);
+    query.fail(new Error(`Claude Code returned an error result: ${text}`));
+  };
+
+  for (const reason of ["missing", "signed out"] as const) {
+    it.effect(`tells a missing conversation from other resume failures (${reason})`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        harness.query.initializationResult = () => new Promise(() => {});
+        if (reason === "missing") refuseMissingConversation(harness.query);
+        else harness.query.fail(new Error("Not logged in"));
+        const error = yield* adapter
+          .startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            verifyClaudeResume: true,
+            resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderAdapterRequestError");
+        assert.equal(
+          error._tag === "ProviderAdapterRequestError" && error.method,
+          reason === "missing" ? "claude.resume.missing" : "claude.account.resume",
+        );
+        assert.isFalse(yield* adapter.hasSession(THREAD_ID));
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("refuses an undo when the turns before a recovered cursor are unknown", () => {
+    const earlier = "11111111-1111-4111-8111-111111111111";
+    const harness = makeHarness({
+      getSessionMessages: async () =>
+        [earlier, "22222222-2222-4222-8222-222222222222"].map((uuid) => ({
+          type: "user" as const,
+          uuid,
+          session_id: CLAUDE_ORIGINAL_SESSION_ID,
+          parent_tool_use_id: null,
+          message: { role: "user", content: "work" },
+        })) as never,
+    });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: {
+          threadId: THREAD_ID,
+          ...recoveredClaudeCursor(CLAUDE_ORIGINAL_SESSION_ID),
+        },
+      });
+      const done = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runHead, Effect.forkChild);
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "after recovery", attachments: [] });
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: CLAUDE_ORIGINAL_SESSION_ID,
+        uuid: "result",
+      } as unknown as SDKMessage);
+      yield* Fiber.join(done);
+      const spawned = harness.queries.length;
+      const error = yield* adapter.rollbackThread(THREAD_ID, 1).pipe(Effect.flip);
+      assert.include(error.message, "exact Claude turn boundary is unavailable");
+      assert.equal(harness.queries.length, spawned);
+      assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  // Claude's history shows one human message in every case.
+  for (const [name, origin] of [
+    ["refuses to empty a recovered conversation that shows only one message", "recovered"],
+    ["still undoes the only turn of a conversation saved by an older version", "older"],
+    ["still undoes the only turn sent in a normal conversation", "sent"],
+  ] as const) {
+    it.effect(name, () => {
+      const harness = makeHarness({
+        getSessionMessages: async () =>
+          [
+            {
+              type: "user" as const,
+              uuid: "11111111-1111-4111-8111-111111111111",
+              session_id: CLAUDE_ORIGINAL_SESSION_ID,
+              parent_tool_use_id: null,
+              message: { role: "user", content: "work" },
+            },
+          ] as never,
+      });
+      const resumeCursor = {
+        recovered: { ...recoveredClaudeCursor(CLAUDE_ORIGINAL_SESSION_ID), threadId: THREAD_ID },
+        older: { threadId: THREAD_ID, resume: CLAUDE_ORIGINAL_SESSION_ID, turnCount: 1 },
+        sent: undefined,
+      }[origin];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor,
+        });
+        if (origin === "sent") {
+          const done = yield* Stream.filter(
+            adapter.streamEvents,
+            (event) => event.type === "turn.completed",
+          ).pipe(Stream.runHead, Effect.forkChild);
+          yield* adapter.sendTurn({ threadId: THREAD_ID, input: "work", attachments: [] });
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            session_id: CLAUDE_ORIGINAL_SESSION_ID,
+            uuid: "result",
+          } as unknown as SDKMessage);
+          yield* Fiber.join(done);
+        }
+        const saved = (yield* adapter.listSessions())[0]?.resumeCursor;
+        // The marker has to survive the cursor being saved and loaded again.
+        yield* adapter.stopSession(THREAD_ID);
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: saved,
+        });
+        const spawned = harness.queries.length;
+        if (origin !== "recovered") {
+          yield* adapter.rollbackThread(THREAD_ID, 1);
+          assert.equal(harness.queries.length, spawned + 1);
+          assert.isUndefined(harness.getLastCreateQueryInput()?.options.resume);
+          return;
+        }
+        const error = yield* adapter.rollbackThread(THREAD_ID, 1).pipe(Effect.flip);
+        assert.include(error.message, "exact Claude turn boundary is unavailable");
+        assert.equal(harness.queries.length, spawned);
+        assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("reports a missing conversation once, in plain words", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "Continue", attachments: [] });
+      refuseMissingConversation(harness.query);
+      const errors = Array.from(yield* Fiber.join(events)).filter(
+        (event) => event.type === "runtime.error",
+      );
+      assert.equal(errors.length, 1);
+      assert.include(
+        errors[0]?.type === "runtime.error" ? errors[0].payload.message : "",
+        "Claude no longer has this conversation saved",
+      );
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   it.effect("runs Claude SDK sessions with the configured CLAUDE_CONFIG_DIR", () => {
     const harness = makeHarness({ claudeConfig: { homePath: "~/.claude-work" } });

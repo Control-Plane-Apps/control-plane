@@ -41,6 +41,8 @@ import {
   statusStallMinutesOf,
   type OrchestrationEvent,
   type OrchestrationThreadActivityTone,
+  type ProviderInstanceId,
+  type RuntimeMode,
   type ProjectAssistant,
   type ProjectId,
   ThreadId,
@@ -110,6 +112,125 @@ import {
 } from "./Services/OrchestrationEngine.ts";
 
 /**
+ * User messages an exited server accepted but never recorded as started, oldest
+ * first. A thread keeps one pending slot and each new message replaces it, so
+ * the slot only finds the threads. Their messages come from the start requests
+ * after the last turn or Stop: an earlier one may have run inside that turn
+ * without a record of its own. Messages with any recorded outcome are left out.
+ * A wrong notice invites the user to send a delivered message twice, so any
+ * message that may have been delivered is left out as well. Event order decides
+ * that: message and turn times mix client and server clocks.
+ */
+const lostUserMessages = (sql: SqlClient.SqlClient) =>
+  sql<{ threadId: string; requestId: string }>`
+    SELECT m.thread_id AS threadId, m.message_id AS requestId
+    FROM projection_turns p
+    -- CROSS JOIN keeps SQLite on the few waiting rows instead of every event.
+    CROSS JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    CROSS JOIN orchestration_events e ON e.aggregate_kind = 'thread' AND e.stream_id = p.thread_id
+      AND e.event_type = 'thread.turn-start-requested'
+      AND e.sequence > COALESCE((
+        SELECT ran.sequence FROM orchestration_events ran
+        WHERE ran.aggregate_kind = 'thread' AND ran.stream_id = p.thread_id
+          AND ran.event_type = 'thread.session-set'
+          AND json_extract(ran.payload_json, '$.session.status') IN ('running', 'stopped', 'interrupted')
+        ORDER BY ran.sequence DESC LIMIT 1
+      ), 0)
+      -- Settling and moving a thread also stop its session. Neither is a Stop.
+      AND e.sequence > COALESCE((
+        SELECT MAX(halt.sequence) FROM orchestration_events halt
+        WHERE halt.aggregate_kind = 'thread' AND halt.stream_id = p.thread_id
+          AND halt.event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+          AND (halt.command_id GLOB 'session-stop-for-settle:*'
+            OR halt.command_id GLOB 'cp-handoff-stop:*') IS NOT 1
+      ), 0)
+      -- Retention keeps start requests but drops the receipts and session events
+      -- that prove delivery. Nothing that far back can be called lost.
+      AND e.sequence > COALESCE((
+        SELECT pruned_through_sequence FROM orchestration_retention_state WHERE id = 1
+      ), 0)
+    CROSS JOIN projection_thread_messages m ON m.thread_id = p.thread_id
+      AND m.message_id = json_extract(e.payload_json, '$.messageId')
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
+      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND s.status IS NOT 'starting'
+      -- Sent during a turn that has since ended: the turn may have taken it in
+      -- and left no receipt, as versions before those receipts did.
+      AND NOT (
+        COALESCE((
+          SELECT json_extract(prior.payload_json, '$.session.status') FROM orchestration_events prior
+          WHERE prior.aggregate_kind = 'thread' AND prior.stream_id = p.thread_id
+            AND prior.event_type = 'thread.session-set' AND prior.sequence < e.sequence
+          ORDER BY prior.sequence DESC LIMIT 1
+        ), '') = 'running'
+        AND EXISTS (
+          SELECT 1 FROM orchestration_events ended
+          WHERE ended.aggregate_kind = 'thread' AND ended.stream_id = p.thread_id
+            AND ended.event_type = 'thread.session-set' AND ended.sequence > e.sequence
+        )
+      )
+      -- A turn keeps its prompt, so it still counts without its session events.
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_turns ran
+        JOIN projection_thread_messages lm ON lm.message_id = ran.pending_message_id
+        WHERE ran.thread_id = m.thread_id AND ran.turn_id IS NOT NULL AND lm.rowid >= m.rowid
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities done
+        WHERE done.thread_id = m.thread_id
+          AND done.kind IN ('provider.turn.start.failed', 'agent-send.dropped',
+            'provider.user-steer.accepted', 'context-compaction')
+          -- A message that still holds the slot was requested again after a failure.
+          AND (done.kind <> 'provider.turn.start.failed' OR m.message_id <> p.pending_message_id)
+          AND COALESCE(json_extract(done.payload_json, '$.requestId'),
+            json_extract(done.payload_json, '$.messageId')) = m.message_id
+      )
+    GROUP BY m.thread_id, m.message_id
+    ORDER BY MIN(e.sequence)
+  `;
+
+/**
+ * Threads whose waiting user message was followed by a Stop that an exited
+ * server never finished. Nothing else clears that slot, and a held slot blocks
+ * settling, archiving, moving the Project and draining the service.
+ */
+const unfinishedUserStops = (sql: SqlClient.SqlClient) =>
+  sql<{
+    threadId: string;
+    requestId: string;
+    providerName: string | null;
+    providerInstanceId: ProviderInstanceId | null;
+    runtimeMode: RuntimeMode;
+    lastError: string | null;
+  }>`
+    SELECT p.thread_id AS threadId, p.pending_message_id AS requestId,
+      s.provider_name AS providerName, s.provider_instance_id AS providerInstanceId,
+      COALESCE(s.runtime_mode, t.runtime_mode) AS runtimeMode, s.last_error AS lastError
+    FROM projection_turns p
+    CROSS JOIN projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    CROSS JOIN projection_thread_messages m ON m.thread_id = p.thread_id
+      AND m.message_id = p.pending_message_id
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
+      AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
+      AND t.deleted_at IS NULL AND t.archived_at IS NULL
+      AND COALESCE(s.status, 'ready') NOT IN ('starting', 'running') AND s.active_turn_id IS NULL
+      AND (
+        SELECT MAX(halt.sequence) FROM orchestration_events halt
+        WHERE halt.aggregate_kind = 'thread' AND halt.stream_id = p.thread_id
+          AND halt.event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+          AND (halt.command_id GLOB 'session-stop-for-settle:*'
+            OR halt.command_id GLOB 'cp-handoff-stop:*') IS NOT 1
+      ) > (
+        SELECT MAX(sent.sequence) FROM orchestration_events sent
+        WHERE sent.aggregate_kind = 'thread' AND sent.stream_id = p.thread_id
+          AND sent.event_type = 'thread.turn-start-requested'
+      )
+  `;
+
+/**
  * Cold process startup only, before any new starts can be dispatched. A
  * provider command accepted by the old process is not replayed. Fail that
  * request once instead of resending it or stealing a delayed live start.
@@ -119,6 +240,8 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
+  // Read before the recovery below releases any pending slot.
+  const lost = yield* lostUserMessages(sql);
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -275,6 +398,67 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
           requestId: ask.requestId,
           detail: "The server restarted before the request started. Ask again.",
         },
+      },
+    });
+  }
+  // The user's own messages are never replayed either: the start may have
+  // reached the provider just before the exit. Say so on the message instead
+  // of leaving it pending. A starting session is settled with its own error.
+  for (const { threadId: thread, requestId } of lost) {
+    const threadId = ThreadId.make(thread);
+    if (
+      protectedThreads.has(threadId) ||
+      isScheduleMessageId(requestId) ||
+      isStatusMessageId(requestId)
+    )
+      continue;
+    const id = `cp-user-orphan:${requestId}`;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        turnId: null,
+        createdAt,
+        tone: "error",
+        kind: "provider.turn.start.failed",
+        summary: "Message interrupted by restart",
+        payload: {
+          requestId,
+          detail:
+            "Control Plane restarted before this message was confirmed as started. It was not sent again. Check the conversation, then send it again if needed.",
+        },
+      },
+    });
+  }
+  // Record the outcome the Stop would have had. The user asked for it, so there
+  // is nothing to report, and the stopped session releases the slot.
+  for (const stop of yield* unfinishedUserStops(sql)) {
+    const threadId = ThreadId.make(stop.threadId);
+    if (
+      protectedThreads.has(threadId) ||
+      isScheduleMessageId(stop.requestId) ||
+      isStatusMessageId(stop.requestId)
+    )
+      continue;
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* engine.dispatch({
+      type: "thread.session.set",
+      threadId,
+      commandId: CommandId.make(`cp-user-stopped:${stop.requestId}`),
+      createdAt,
+      session: {
+        threadId,
+        status: "stopped",
+        providerName: stop.providerName,
+        ...(stop.providerInstanceId ? { providerInstanceId: stop.providerInstanceId } : {}),
+        runtimeMode: stop.runtimeMode,
+        activeTurnId: null,
+        lastError: stop.lastError,
+        updatedAt: createdAt,
       },
     });
   }
