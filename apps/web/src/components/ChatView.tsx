@@ -405,6 +405,12 @@ import {
   terminalContextReference,
 } from "../lib/composerContextRecords";
 import {
+  forgetSteer,
+  sendsIntoCoordinatorTurn,
+  takeUnreadSteers,
+  trackSteer,
+} from "../coordinatorSteer";
+import {
   desktopUpdateBarrier,
   isQueuedMessageDue,
   latestCompletedToolActivityId,
@@ -4124,15 +4130,16 @@ export default function ChatView(props: ChatViewProps) {
   const restoreQueuedMessagesRef = useRef<(messages: ReadonlyArray<QueuedComposerMessage>) => void>(
     () => {},
   );
+  const restoreUnreadSteersRef = useRef<(messages: ReadonlyArray<QueuedComposerMessage>) => void>(
+    () => {},
+  );
   const onInterrupt = useCallback(async () => {
     const { activeThread, phase, setThreadError } = interruptContextRef.current;
     const input = buildRunningThreadTurnInterruptInput(activeThread, phase);
     if (!input || !activeThread) return;
-    restoreQueuedMessagesRef.current(
-      useQueuedMessageStore
-        .getState()
-        .drain(scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id))),
-    );
+    const threadKey = scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id));
+    restoreUnreadSteersRef.current(takeUnreadSteers(threadKey, activeThread, true));
+    restoreQueuedMessagesRef.current(useQueuedMessageStore.getState().drain(threadKey));
     const result = await interruptThreadTurn({
       environmentId: activeThread.environmentId,
       input,
@@ -8581,6 +8588,29 @@ export default function ChatView(props: ChatViewProps) {
       );
       return;
     }
+    const plainTextSend =
+      composerImages.length === 0 &&
+      composerFiles.length === 0 &&
+      composerTerminalContexts.length === 0 &&
+      composerPreviewAnnotations.length === 0 &&
+      composerReviewComments.length === 0;
+    const steersCoordinator = sendsIntoCoordinatorTurn({
+      coordinator: assistantRole === "coordinator",
+      running: phase === "running",
+      providerName: activeThread.session?.providerName,
+      queuedCount: queuedMessages.length,
+      blockedByRequest: queueBlockedByPendingRequest,
+      plainText: plainTextSend,
+      answersStatus: !!decisionReply || statusReplyTagForSend !== null,
+      settingsChanged:
+        runtimeMode !== activeThread.session?.runtimeMode ||
+        sendInteractionMode !== activeThread.interactionMode ||
+        resolveThreadMetadataUpdateForNextTurn({
+          currentModelSelection: activeThread.modelSelection,
+          nextModelSelection: ctxSelectedModelSelection,
+          currentBranch: null,
+        }) !== null,
+    });
     if (
       !queuedMessage &&
       !directAnnotation &&
@@ -8589,7 +8619,8 @@ export default function ChatView(props: ChatViewProps) {
       ((decisionReply && statusActions.legacy) ||
         queueUntilReconnected ||
         (phase === "running" &&
-          (settings.followUpBehavior === "queue") !== (submissionIntent === "alternate")))
+          (settings.followUpBehavior === "queue" && !steersCoordinator) !==
+            (submissionIntent === "alternate")))
     ) {
       const queuedPrompt = withReplyHeaders(promptForSend);
       if (composerRef.current?.validateProviderInput(queuedPrompt) === false) {
@@ -9385,6 +9416,26 @@ export default function ChatView(props: ChatViewProps) {
       if (backgroundThreadRef) {
         beginBackgroundDraftSubmissionByRef(backgroundThreadRef);
       }
+      // Any plain message into a running coordinator, including Send now.
+      if (
+        activeThreadKey &&
+        plainTextSend &&
+        assistantRole === "coordinator" &&
+        phase === "running"
+      ) {
+        trackSteer(activeThreadKey, {
+          id: messageIdForSend,
+          prompt: queuedMessage?.prompt ?? withReplyHeaders(messageTextForSend),
+          ...quietBinding,
+          images: [],
+          files: [],
+          terminalContexts: [],
+          previewAnnotations: [],
+          reviewComments: [],
+          submissionIntent,
+          createdAt: messageCreatedAt,
+        });
+      }
       const startPromise = startThreadTurn({
         environmentId,
         input: {
@@ -9422,7 +9473,8 @@ export default function ChatView(props: ChatViewProps) {
               return { context };
             })(),
           },
-          modelSelection: ctxSelectedModelSelection,
+          // The running turn keeps its model. Naming one could restart the session.
+          ...(steersCoordinator ? {} : { modelSelection: ctxSelectedModelSelection }),
           titleSeed: title,
           runtimeMode,
           interactionMode: sendInteractionMode,
@@ -9496,6 +9548,7 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     if (failure !== null) {
+      if (activeThreadKey) forgetSteer(activeThreadKey, messageIdForSend);
       if (resolvedSubmissionIntent === "background" && draftId && draftThread) {
         restoreFailedBackgroundDraftThread(
           draftId,
@@ -9712,6 +9765,25 @@ export default function ChatView(props: ChatViewProps) {
   // Stop also cancels the queue: the messages return to the composer instead
   // of starting a new turn the moment the interrupted one settles.
   restoreQueuedMessagesRef.current = restoreQueuedMessagesToComposer;
+  restoreUnreadSteersRef.current = (unread) => {
+    if (unread.length === 0) return;
+    restoreQueuedMessagesToComposer(unread);
+    toastManager.add({
+      ...stackedThreadToast({
+        type: "warning",
+        title: "Your message may not have been read",
+        description:
+          "The turn stopped before Claude replied. The text is back in the composer to send again if you still need it.",
+      }),
+      id: "chat-unread-after-stop",
+    });
+  };
+  // Covers a Stop from another device and a turn that failed. A Stop here
+  // already took the message back.
+  useEffect(() => {
+    if (!activeThreadKey || !activeThread || threadDetailLoading) return;
+    restoreUnreadSteersRef.current(takeUnreadSteers(activeThreadKey, activeThread));
+  }, [activeThreadKey, activeThread, threadDetailLoading]);
 
   const onRespondToApproval = useCallback(
     async (requestId: ApprovalRequestId, decision: ProviderApprovalDecision) => {
