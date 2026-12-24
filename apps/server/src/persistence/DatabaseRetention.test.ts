@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
+import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect } from "vite-plus/test";
 
@@ -35,7 +36,9 @@ import {
   DatabaseRetention,
   DatabaseRetentionLive,
   type DatabaseRetentionSweepResult,
+  nextStepSize,
   nextSweepDelayMs,
+  paceSweeps,
   resolveSqliteTempDir,
 } from "./DatabaseRetention.ts";
 import {
@@ -1988,7 +1991,7 @@ describe("DatabaseRetention", () => {
     expect(DEFAULT_DATABASE_RETENTION_POLICY.enabled).toBe(true);
     expect(DEFAULT_DATABASE_RETENTION_POLICY.retentionDays).toBe(5);
     expect(DEFAULT_DATABASE_RETENTION_POLICY.incrementalVacuumPages).toBeGreaterThan(0);
-    expect(DEFAULT_DATABASE_RETENTION_POLICY.backlogSweepIntervalMs).toBe(5_000);
+    expect(DEFAULT_DATABASE_RETENTION_POLICY.backlogSweepIntervalMs).toBe(15_000);
     expect(resolveDatabaseRetentionPolicy(undefined).enabled).toBe(true);
     expect(resolveDatabaseRetentionPolicy({ enabled: false }).enabled).toBe(false);
   });
@@ -2010,6 +2013,100 @@ describe("DatabaseRetention", () => {
       300_000,
     );
     expect(nextSweepDelayMs(policy, null)).toBe(300_000);
+    // A slow sweep earns a longer rest, up to a minute.
+    expect(nextSweepDelayMs(policy, base, 1_000)).toBe(20_000);
+    expect(nextSweepDelayMs(policy, base, 60_000)).toBe(60_000);
+    expect(nextSweepDelayMs(policy, { ...base, exhausted: true }, 60_000)).toBe(300_000);
+  });
+
+  it("halves slow steps and grows quick ones", () => {
+    expect(nextStepSize(100, 400)).toBe(50);
+    expect(nextStepSize(100, 20)).toBe(100);
+    expect(nextStepSize(100, 2)).toBe(200);
+    expect(nextStepSize(5, 400)).toBe(5);
+  });
+
+  it.effect("waits for a busy server while draining, but only for so long", () =>
+    Effect.gen(function* () {
+      const draining = {
+        enabled: true,
+        skippedReason: null,
+        ticksExecuted: 1,
+        exhausted: false,
+      } as DatabaseRetentionSweepResult;
+      let load = 0;
+      const sweeps: Array<number> = [];
+      yield* Effect.forkScoped(
+        paceSweeps(
+          DEFAULT_DATABASE_RETENTION_POLICY,
+          () => load,
+          () => Effect.map(Clock.currentTimeMillis, (ms) => (sweeps.push(ms / 1_000), draining)),
+        ),
+      );
+      yield* TestClock.adjust("330 seconds");
+      expect(sweeps).toEqual([300, 315, 330]);
+      load = 0.5;
+      yield* TestClock.adjust("150 seconds");
+      // 15 seconds of rest and 60 of waiting, each time.
+      expect(sweeps.slice(3)).toEqual([405, 480]);
+      yield* TestClock.adjust("20 seconds");
+      load = 0;
+      yield* TestClock.adjust("5 seconds");
+      expect(sweeps.slice(5)).toEqual([505]);
+    }),
+  );
+
+  it.effect("a held delivery keeps its whole thread, and only that thread", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-held-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+      yield* seedProject(sql, "proj-1", oldIso);
+      let version = 0;
+      for (const threadId of ["held", "idle"]) {
+        yield* seedThread(sql, {
+          threadId,
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+        });
+        for (const eventType of ["thread.created", "thread.meta-updated", "thread.meta-updated"]) {
+          version += 1;
+          yield* seedEvent(sql, {
+            eventId: `ev-${version}`,
+            streamId: threadId,
+            streamVersion: version,
+            eventType,
+            occurredAt: oldIso,
+          });
+        }
+        yield* sql`INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+          VALUES (${`old-${threadId}`}, 'thread', ${threadId}, ${oldIso}, 999, 'accepted')`;
+      }
+      yield* sql`INSERT INTO projection_thread_messages
+        (message_id, thread_id, role, text, is_streaming, created_at, updated_at)
+        VALUES ('cp-push:worker:1', 'held', 'user', 'result', 0, ${oldIso}, ${oldIso})`;
+      yield* sql`INSERT INTO orchestration_command_receipts
+        (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+        VALUES ('cp-push:worker:1', 'thread', 'held', ${oldIso}, 998, 'accepted')`;
+      yield* seedProjectorStates(sql, 100, nowIso);
+
+      const result = yield* retention.runSweep({ now, drainAll: true });
+      expect(result.exhausted).toBe(true);
+      const events = yield* sql`SELECT stream_id AS id, COUNT(*) AS n
+        FROM orchestration_events GROUP BY stream_id ORDER BY stream_id`;
+      expect(events).toEqual([
+        { id: "held", n: 3 },
+        { id: "idle", n: 1 },
+      ]);
+      const receipts = yield* sql`SELECT command_id AS id
+        FROM orchestration_command_receipts ORDER BY command_id`;
+      expect(receipts).toEqual([{ id: "cp-push:worker:1" }, { id: "old-held" }]);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
   });
 
   it("checks SQLite's temp dir as well as the database filesystem before a full VACUUM", () => {

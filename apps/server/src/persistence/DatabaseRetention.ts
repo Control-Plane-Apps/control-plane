@@ -28,11 +28,13 @@ import {
   runAttachmentSideEffects,
 } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { ThreadDeletionReactor } from "../orchestration/Services/ThreadDeletionReactor.ts";
+import { MainThreadLoad } from "../observability/mainThreadGauge.ts";
 import { forkParked } from "../serverActivation.ts";
 import {
   computeRetentionCutoffIso,
   resolveDatabaseRetentionPolicy,
   type DatabaseRetentionPolicy,
+  MAX_DATABASE_RETENTION_BATCH_ROWS,
   allowsPinnedEventCompaction,
   pinnedEventCompactionCeiling,
 } from "./DatabaseRetentionPolicy.ts";
@@ -123,6 +125,34 @@ const SOFT_DELETED_CHILD_TABLES: ReadonlyArray<readonly [string, DeletedRowCount
 
 /** Rows scanned per receipts window (receipts are paged by rowid; accepted_at has no index). */
 const RECEIPT_SCAN_WINDOW_MULTIPLIER = 4;
+
+/**
+ * SQLite runs on the server's main thread, so one statement is one freeze. Deletes and
+ * incremental vacuum are cut into steps that adjust themselves towards this length: the
+ * same rows cost milliseconds from memory and far more from a cold disk.
+ */
+const STEP_TARGET_MS = 25;
+const FIRST_STEP_SIZE = 50;
+const MIN_STEP_SIZE = 5;
+
+/**
+ * The next step's size, from how long a step of `size` took. It only halves after a slow
+ * step, because SQLite's automatic checkpoint lands in some steps and says nothing about size.
+ */
+export function nextStepSize(size: number, tookMs: number): number {
+  if (tookMs > STEP_TARGET_MS) return Math.max(MIN_STEP_SIZE, Math.floor(size / 2));
+  return tookMs < STEP_TARGET_MS / 2 ? size * 2 : size;
+}
+
+/** While a backlog drains, rest this many times as long as the sweep took... */
+const REST_PER_SWEEP_MS = 20;
+/** ...but no longer than this, so a slow machine still drains. */
+const MAX_BACKLOG_REST_MS = 60_000;
+/** The main thread counts as busy when recent work held it for this share of the time. */
+const BUSY_SHARE = 0.1;
+const BUSY_RECHECK_MS = 5_000;
+/** A server that is always busy still sweeps after waiting this long, or its database would only grow. */
+const MAX_BUSY_WAIT_MS = 60_000;
 
 /** Live threads searched for old rows per statement. */
 const LIVE_SEARCH_THREADS = 10;
@@ -296,15 +326,20 @@ export function isBacklogDraining(result: DatabaseRetentionSweepResult | null): 
 }
 
 /**
- * Delay before the next background sweep: the short backlog interval while a
- * backlog is still draining, the regular interval once a sweep is exhausted,
- * blocked, skipped or failed.
+ * Delay before the next background sweep: at least the backlog interval while a
+ * backlog is still draining, longer when the sweep itself was slow, and the regular
+ * interval once a sweep is exhausted, blocked, skipped or failed.
  */
 export function nextSweepDelayMs(
   policy: Pick<DatabaseRetentionPolicy, "sweepIntervalMs" | "backlogSweepIntervalMs">,
   result: DatabaseRetentionSweepResult | null,
+  sweepMs = 0,
 ): number {
-  return isBacklogDraining(result) ? policy.backlogSweepIntervalMs : policy.sweepIntervalMs;
+  if (!isBacklogDraining(result)) return policy.sweepIntervalMs;
+  return Math.max(
+    policy.backlogSweepIntervalMs,
+    Math.min(MAX_BACKLOG_REST_MS, sweepMs * REST_PER_SWEEP_MS),
+  );
 }
 
 /**
@@ -317,6 +352,37 @@ export function nextSweepBatchRows(
 ): number {
   return isBacklogDraining(result) ? policy.backlogBatchRows : policy.batchRows;
 }
+
+/**
+ * Sweep every sweepIntervalMs with batchRows. While a backlog drains, sweep with
+ * backlogBatchRows after a rest of `nextSweepDelayMs`. Either way a busy server goes
+ * first, for up to `MAX_BUSY_WAIT_MS`. Retention is idle when it asks, so `load` is
+ * other work.
+ */
+export const paceSweeps = <E, R>(
+  policy: DatabaseRetentionPolicy,
+  load: () => number,
+  sweep: (batchRows: number) => Effect.Effect<DatabaseRetentionSweepResult | null, E, R>,
+): Effect.Effect<never, E, R> =>
+  Effect.gen(function* () {
+    let delayMs = policy.sweepIntervalMs;
+    let batchRows = policy.batchRows;
+    for (;;) {
+      yield* Effect.sleep(Duration.millis(delayMs));
+      for (
+        let waitedMs = 0;
+        waitedMs < MAX_BUSY_WAIT_MS && load() >= BUSY_SHARE;
+        waitedMs += BUSY_RECHECK_MS
+      ) {
+        yield* Effect.sleep(Duration.millis(BUSY_RECHECK_MS));
+      }
+      const startedMs = yield* Clock.currentTimeMillis;
+      const result = yield* sweep(batchRows);
+      const sweepMs = (yield* Clock.currentTimeMillis) - startedMs;
+      delayMs = nextSweepDelayMs(policy, result, sweepMs);
+      batchRows = nextSweepBatchRows(policy, result);
+    }
+  });
 
 export function isProtectedCommandReceiptId(commandId: string): boolean {
   return PROTECTED_RECEIPT_PREFIXES.some((prefix) => commandId.startsWith(prefix));
@@ -655,6 +721,53 @@ const make = Effect.gen(function* () {
     readonly anchors: LiveThreadEventAnchors;
   } | null = null;
 
+  // Step sizes carry over between sweeps, so only the first steps after a start are guesses.
+  let deleteStepRows = FIRST_STEP_SIZE;
+  let vacuumStepPages = FIRST_STEP_SIZE;
+
+  const timed = <A, E, R>(step: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const startedMs = yield* Clock.currentTimeMillis;
+      yield* step;
+      const tookMs = (yield* Clock.currentTimeMillis) - startedMs;
+      // Waiting requests run here.
+      yield* Effect.yieldNow;
+      return tookMs;
+    });
+
+  /** Delete `rows` in short steps, in order. */
+  const deleteInSteps = <A, E>(
+    rows: ReadonlyArray<A>,
+    remove: (step: ReadonlyArray<A>) => Effect.Effect<unknown, E>,
+  ): Effect.Effect<void, E> =>
+    Effect.gen(function* () {
+      for (let at = 0; at < rows.length;) {
+        const step = rows.slice(at, at + deleteStepRows);
+        at += step.length;
+        const next = nextStepSize(step.length, yield* timed(remove(step)));
+        // A short last step says nothing about whether a full one could be larger.
+        if (next < deleteStepRows && next < step.length) deleteStepRows = next;
+        else if (step.length === deleteStepRows) {
+          deleteStepRows = Math.min(MAX_DATABASE_RETENTION_BATCH_ROWS, next);
+        }
+      }
+    });
+
+  /** Return up to `pages` free pages to the file system in short steps. */
+  const vacuumInSteps = (pages: number): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      for (let left = pages; left > 0;) {
+        const step = Math.min(left, vacuumStepPages);
+        left -= step;
+        const tookMs = yield* timed(
+          sql.unsafe(`PRAGMA incremental_vacuum(${step})`).pipe(Effect.orDie),
+        );
+        const next = nextStepSize(step, tookMs);
+        if (next < step || step === vacuumStepPages) vacuumStepPages = next;
+        if ((yield* readPragmaInt("freelist_count")) <= 0) break;
+      }
+    });
+
   const readPragmaInt = (pragma: string): Effect.Effect<number> =>
     sql.unsafe<Record<string, unknown>>(`PRAGMA ${pragma}`).pipe(
       Effect.map((rows) => {
@@ -691,6 +804,12 @@ const make = Effect.gen(function* () {
       return reasons;
     });
 
+  const pushQueries = makeAgentPushQueries(sql);
+
+  /**
+   * Every pinned thread except those holding a delivery, which `pinHeldDeliveries` adds
+   * per Project just before one of its threads would lose rows.
+   */
   const collectPinnedThreads = (): Effect.Effect<Map<string, Set<string>>> =>
     Effect.gen(function* () {
       const pins = new Map<string, Set<string>>();
@@ -726,11 +845,21 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.catch(() => Effect.succeed([])));
       for (const row of pendingApprovals) addPin(row.threadId, "pending_approval");
 
+      // Few activities are questions. Seek to them thread by thread instead of reading the
+      // whole index, which holds every activity of every thread.
       const unresolvedUserInput = yield* sql<{ readonly threadId: string }>`
+        WITH RECURSIVE threads(id) AS (
+          SELECT MIN(thread_id) FROM projection_thread_activities
+          UNION ALL
+          SELECT (SELECT MIN(thread_id) FROM projection_thread_activities WHERE thread_id > threads.id)
+          FROM threads
+          WHERE threads.id IS NOT NULL
+        )
         SELECT DISTINCT req.thread_id AS "threadId"
-        FROM projection_thread_activities AS req
-        WHERE req.kind = 'user-input.requested'
-          AND NOT EXISTS (
+        FROM threads
+        CROSS JOIN projection_thread_activities AS req
+          ON req.thread_id = threads.id AND req.kind = 'user-input.requested'
+        WHERE NOT EXISTS (
             SELECT 1
             FROM projection_thread_activities AS res
             WHERE res.thread_id = req.thread_id
@@ -820,7 +949,6 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.catch(() => Effect.succeed([])));
       for (const row of coordinators) addPin(row.threadId, "active_coordinator");
 
-      const pushQueries = makeAgentPushQueries(sql);
       const nonArchivedProjects = yield* sql<{ readonly projectId: ProjectId }>`
         SELECT DISTINCT project_id AS "projectId"
         FROM projection_threads
@@ -828,6 +956,7 @@ const make = Effect.gen(function* () {
           AND archived_at IS NULL
       `.pipe(Effect.catch(() => Effect.succeed([])));
       for (const { projectId } of nonArchivedProjects) {
+        yield* Effect.yieldNow;
         const owed = yield* pushQueries
           .listOwedResults(projectId)
           .pipe(Effect.catch(() => Effect.succeed([])));
@@ -838,6 +967,7 @@ const make = Effect.gen(function* () {
             for (const hop of row.replyPath) addPin(hop, "owed_agent_result");
           }
         }
+        yield* Effect.yieldNow;
         const continuations = yield* pushQueries
           .listOwedContinuations(projectId)
           .pipe(Effect.catch(() => Effect.succeed([])));
@@ -848,15 +978,32 @@ const make = Effect.gen(function* () {
             for (const hop of row.replyPath) addPin(hop, "owed_agent_result");
           }
         }
-        const deliveries = yield* pushQueries
-          .listDeliveries(projectId)
-          .pipe(Effect.catch(() => Effect.succeed([])));
-        for (const row of deliveries) {
-          addPin(row.threadId, "pending_agent_delivery");
-        }
       }
 
       return pins;
+    });
+
+  /**
+   * Pins the threads of one Project that hold a delivery. `listDeliveries` reads every
+   * agent message of the Project and only names that Project's own live threads, so a
+   * sweep asks once, and only for a Project it is about to delete from.
+   */
+  const pinHeldDeliveries = (
+    pins: Map<string, Set<string>>,
+    checkedProjects: Set<string>,
+    projectId: ProjectId,
+  ): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      if (checkedProjects.has(projectId)) return;
+      const deliveries = yield* pushQueries
+        .listDeliveries(projectId)
+        .pipe(Effect.catch(() => Effect.succeed([])));
+      for (const { threadId } of deliveries) {
+        const reasons = pins.get(threadId) ?? new Set<string>();
+        pins.set(threadId, reasons.add("pending_agent_delivery"));
+      }
+      checkedProjects.add(projectId);
+      yield* Effect.yieldNow;
     });
 
   const collectPinnedManagerPhaseSequences = (): Effect.Effect<Set<number>> =>
@@ -1160,12 +1307,15 @@ const make = Effect.gen(function* () {
         [threadId, limit],
       );
       if (rows.length === 0) return 0;
-      const rowIds = rows.map((row) => row.rowId);
-      yield* sql.unsafe(
-        `DELETE FROM ${table} WHERE rowid IN (${rowIds.map(() => "?").join(", ")})`,
-        rowIds,
+      yield* deleteInSteps(
+        rows.map((row) => row.rowId),
+        (step) =>
+          sql.unsafe(
+            `DELETE FROM ${table} WHERE rowid IN (${step.map(() => "?").join(", ")})`,
+            step,
+          ),
       );
-      return rowIds.length;
+      return rows.length;
     }).pipe(Effect.orDie);
 
   // Provider sessions or turns that are starting or running. Fails closed.
@@ -1218,21 +1368,18 @@ const make = Effect.gen(function* () {
   const deleteEventsBatchWithWatermark = (
     sequences: ReadonlyArray<number>,
     nowIso: string,
-  ): Effect.Effect<number> => {
-    if (sequences.length === 0) return Effect.succeed(0);
-    const maxSeq = sequences.reduce((acc, s) => (s > acc ? s : acc), 0);
-    return sql
-      .withTransaction(
+  ): Effect.Effect<number> =>
+    deleteInSteps(sequences, (step) =>
+      sql.withTransaction(
         Effect.gen(function* () {
           yield* sql`
             DELETE FROM orchestration_events
-            WHERE sequence IN ${sql.in(sequences)}
+            WHERE sequence IN ${sql.in(step)}
           `;
-          yield* advanceWatermarkTx(maxSeq, nowIso);
+          yield* advanceWatermarkTx(Math.max(...step), nowIso);
         }),
-      )
-      .pipe(Effect.as(sequences.length), Effect.orDie);
-  };
+      ),
+    ).pipe(Effect.as(sequences.length), Effect.orDie);
 
   // Per-thread anchors read once per Sweep B visit. Each is a single MAX lookup.
   // Cached anchors can only go stale towards over-pinning (a newer anchor is
@@ -1417,6 +1564,7 @@ const make = Effect.gen(function* () {
   const maybeStripImportedTranscripts = (
     threadId: string,
     cutoffIso: string,
+    isHeld: Effect.Effect<boolean>,
   ): Effect.Effect<boolean> =>
     Effect.gen(function* () {
       const rows = yield* sql<{
@@ -1431,7 +1579,7 @@ const make = Effect.gen(function* () {
           AND json_type(runtime_payload_json, '$.importedTranscripts') IS NOT NULL
         LIMIT 1
       `.pipe(Effect.catch(() => Effect.succeed([])));
-      if (rows.length === 0) return false;
+      if (rows.length === 0 || (yield* isHeld)) return false;
       yield* sql`
         UPDATE provider_session_runtime
         SET runtime_payload_json = json_remove(runtime_payload_json, '$.importedTranscripts')
@@ -1559,6 +1707,22 @@ const make = Effect.gen(function* () {
 
           const pinnedThreads = yield* collectPinnedThreads();
           const managerPhaseSequences = yield* collectPinnedManagerPhaseSequences();
+          const deliveryCheckedProjects = new Set<string>();
+          const pinDeliveriesFor = (projectId: ProjectId) =>
+            pinHeldDeliveries(pinnedThreads, deliveryCheckedProjects, projectId);
+          /** The same for the live threads among `threadIds`. Others cannot hold a delivery. */
+          const pinDeliveriesOfThreads = (threadIds: ReadonlyArray<string>) =>
+            Effect.gen(function* () {
+              if (threadIds.length === 0) return;
+              const projects = yield* sql<{ readonly projectId: ProjectId }>`
+                SELECT DISTINCT project_id AS "projectId"
+                FROM projection_threads
+                WHERE thread_id IN ${sql.in(threadIds)}
+                  AND deleted_at IS NULL
+                  AND archived_at IS NULL
+              `.pipe(Effect.orDie);
+              for (const { projectId } of projects) yield* pinDeliveriesFor(projectId);
+            });
 
           const deletedRows = emptyDeletedRows();
           let ticksExecuted = 0;
@@ -1584,8 +1748,10 @@ const make = Effect.gen(function* () {
               let cutShort = false;
 
               // True (and records that work was left for a later tick) once the tick budget is spent.
+              // Every step asks first, so this is also where waiting requests get a turn.
               const overBudget = () =>
-                Clock.currentTimeMillis.pipe(
+                Effect.yieldNow.pipe(
+                  Effect.andThen(Clock.currentTimeMillis),
                   Effect.map((nowMs) => {
                     const exceeded = nowMs - tickStartedMs >= policy.tickBudgetMs;
                     if (exceeded) cutShort = true;
@@ -1604,9 +1770,10 @@ const make = Effect.gen(function* () {
                 `.pipe(Effect.catch(() => Effect.succeed([])));
                 if (expiredSessions.length > 0) {
                   const ids = expiredSessions.map((r) => r.sessionId);
-                  yield* sql`DELETE FROM auth_sessions WHERE session_id IN ${sql.in(ids)}`.pipe(
-                    Effect.orDie,
-                  );
+                  yield* deleteInSteps(
+                    ids,
+                    (step) => sql`DELETE FROM auth_sessions WHERE session_id IN ${sql.in(step)}`,
+                  ).pipe(Effect.orDie);
                   deletedRows.authSessions += ids.length;
                   didWork = true;
                   yield* pauseBetweenBatches();
@@ -1625,9 +1792,10 @@ const make = Effect.gen(function* () {
                 `.pipe(Effect.catch(() => Effect.succeed([])));
                 if (expiredLinks.length > 0) {
                   const ids = expiredLinks.map((r) => r.id);
-                  yield* sql`DELETE FROM auth_pairing_links WHERE id IN ${sql.in(ids)}`.pipe(
-                    Effect.orDie,
-                  );
+                  yield* deleteInSteps(
+                    ids,
+                    (step) => sql`DELETE FROM auth_pairing_links WHERE id IN ${sql.in(step)}`,
+                  ).pipe(Effect.orDie);
                   deletedRows.authPairingLinks += ids.length;
                   didWork = true;
                   yield* pauseBetweenBatches();
@@ -1731,6 +1899,10 @@ const make = Effect.gen(function* () {
                     hasNullTerminalTimestamp &&
                     refRows.some((row) => row.updatedAt >= cutoffIso)
                   ) {
+                    continue;
+                  }
+                  yield* pinDeliveriesOfThreads(refThreadIds);
+                  if (refThreadIds.some((id) => pinnedThreads.has(id))) {
                     continue;
                   }
                   eligiblePhaseIds.push(phase.requestId);
@@ -1909,10 +2081,11 @@ const make = Effect.gen(function* () {
                       .map((r) => r.commandId)
                       .filter((id) => !isProtectedCommandReceiptId(id));
                     if (deletableReceiptIds.length > 0) {
-                      yield* sql`
-                        DELETE FROM orchestration_command_receipts
-                        WHERE command_id IN ${sql.in(deletableReceiptIds)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        deletableReceiptIds,
+                        (step) =>
+                          sql`DELETE FROM orchestration_command_receipts WHERE command_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.orchestrationCommandReceipts += deletableReceiptIds.length;
                       didWork = true;
                       markSweepWork(a1Cursor);
@@ -2175,10 +2348,11 @@ const make = Effect.gen(function* () {
                           `.pipe(Effect.catch(() => Effect.succeed([])));
                     if (oldMsgRows.length > 0) {
                       const ids = oldMsgRows.map((r) => r.messageId);
-                      yield* sql`
-                        DELETE FROM projection_thread_messages
-                        WHERE message_id IN ${sql.in(ids)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        ids,
+                        (step) =>
+                          sql`DELETE FROM projection_thread_messages WHERE message_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.projectionThreadMessages += ids.length;
                       threadPrunedMessages += ids.length;
                       threadDidWork = true;
@@ -2200,10 +2374,11 @@ const make = Effect.gen(function* () {
                     `.pipe(Effect.catch(() => Effect.succeed([])));
                     if (oldActivityRows.length > 0) {
                       const ids = oldActivityRows.map((r) => r.activityId);
-                      yield* sql`
-                        DELETE FROM projection_thread_activities
-                        WHERE activity_id IN ${sql.in(ids)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        ids,
+                        (step) =>
+                          sql`DELETE FROM projection_thread_activities WHERE activity_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.projectionThreadActivities += ids.length;
                       threadPrunedActivities += ids.length;
                       threadDidWork = true;
@@ -2224,10 +2399,10 @@ const make = Effect.gen(function* () {
                         : [];
                     if (oldTurnRows.length > 0) {
                       const ids = oldTurnRows.map((r) => r.rowId);
-                      yield* sql`
-                        DELETE FROM projection_turns
-                        WHERE row_id IN ${sql.in(ids)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        ids,
+                        (step) => sql`DELETE FROM projection_turns WHERE row_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.projectionTurns += ids.length;
                       threadDidWork = true;
                       if (ids.length >= policy.batchRows) anyFullBatch = true;
@@ -2242,10 +2417,11 @@ const make = Effect.gen(function* () {
                     `.pipe(Effect.catch(() => Effect.succeed([])));
                     if (oldPlanRows.length > 0) {
                       const ids = oldPlanRows.map((r) => r.planId);
-                      yield* sql`
-                        DELETE FROM projection_thread_proposed_plans
-                        WHERE plan_id IN ${sql.in(ids)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        ids,
+                        (step) =>
+                          sql`DELETE FROM projection_thread_proposed_plans WHERE plan_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.projectionThreadProposedPlans += ids.length;
                       threadDidWork = true;
                       if (ids.length >= policy.batchRows) anyFullBatch = true;
@@ -2261,10 +2437,11 @@ const make = Effect.gen(function* () {
                     `.pipe(Effect.catch(() => Effect.succeed([])));
                     if (oldApprovalRows.length > 0) {
                       const ids = oldApprovalRows.map((r) => r.requestId);
-                      yield* sql`
-                        DELETE FROM projection_pending_approvals
-                        WHERE request_id IN ${sql.in(ids)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        ids,
+                        (step) =>
+                          sql`DELETE FROM projection_pending_approvals WHERE request_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.projectionPendingApprovals += ids.length;
                       threadDidWork = true;
                       if (ids.length >= policy.batchRows) anyFullBatch = true;
@@ -2281,6 +2458,7 @@ const make = Effect.gen(function* () {
                   const stripped = yield* maybeStripImportedTranscripts(
                     candidate.threadId,
                     cutoffIso,
+                    Effect.succeed(false),
                   );
                   if (stripped) {
                     strippedImportedTranscripts += 1;
@@ -2382,7 +2560,10 @@ const make = Effect.gen(function* () {
                     : sql``;
                 // Proving that a thread has no old rows can read its whole history, and each
                 // statement blocks the server. Search a few threads at a time and yield between.
-                const liveThreadCandidates: Array<{ readonly threadId: string }> = [];
+                const liveThreadCandidates: Array<{
+                  readonly threadId: string;
+                  readonly projectId: ProjectId;
+                }> = [];
                 let searchedThrough = bCursor.after;
                 let searchedAll = false;
                 while (liveThreadCandidates.length < policy.threadBatchSize) {
@@ -2398,8 +2579,11 @@ const make = Effect.gen(function* () {
                   `.pipe(Effect.catch(() => Effect.succeed([])));
                   const last = page.at(-1);
                   if (last) {
-                    const found = yield* sql<{ readonly threadId: string }>`
-                      SELECT t.thread_id AS "threadId"
+                    const found = yield* sql<{
+                      readonly threadId: string;
+                      readonly projectId: ProjectId;
+                    }>`
+                      SELECT t.thread_id AS "threadId", t.project_id AS "projectId"
                       FROM projection_threads AS t
                       WHERE ${liveCandidateFilter}
                         AND t.thread_id IN ${sql.in(page.map((row) => row.threadId))}
@@ -2442,6 +2626,12 @@ const make = Effect.gen(function* () {
                   let threadDidWork = false;
                   let threadPrunedActivities = 0;
                   let threadMoreRemaining = false;
+                  // Asked before the first row goes. A held delivery keeps the whole thread.
+                  const isHeld = Effect.map(pinDeliveriesFor(candidate.projectId), () => {
+                    const pins = pinnedThreads.get(candidate.threadId);
+                    return pins !== undefined && !allowsPinnedEventCompaction(pins);
+                  });
+                  let held = false;
 
                   const resume =
                     liveEventResume?.threadId === candidate.threadId ? liveEventResume : null;
@@ -2464,6 +2654,8 @@ const make = Effect.gen(function* () {
                       managerPhaseSequences,
                     });
                     if (window.deletable.length > 0) {
+                      held = yield* isHeld;
+                      if (held) break;
                       const count = yield* deleteEventsBatchWithWatermark(window.deletable, nowIso);
                       deletedRows.orchestrationEvents += count;
                       threadDidWork = true;
@@ -2481,7 +2673,7 @@ const make = Effect.gen(function* () {
                   // Prune old non-handoff, non-unresolved-user-input, non-suppression activities.
                   // Busy pinned threads keep every projection row.
                   while (!threadMoreRemaining) {
-                    if (eventsOnly) break;
+                    if (eventsOnly || held) break;
                     const oldActivities = yield* sql<{ readonly activityId: string }>`
                       SELECT a.activity_id AS "activityId"
                       FROM projection_thread_activities AS a
@@ -2525,11 +2717,14 @@ const make = Effect.gen(function* () {
                       LIMIT ${policy.batchRows}
                     `.pipe(Effect.catch(() => Effect.succeed([])));
                     if (oldActivities.length > 0) {
+                      held = yield* isHeld;
+                      if (held) break;
                       const ids = oldActivities.map((r) => r.activityId);
-                      yield* sql`
-                        DELETE FROM projection_thread_activities
-                        WHERE activity_id IN ${sql.in(ids)}
-                      `.pipe(Effect.orDie);
+                      yield* deleteInSteps(
+                        ids,
+                        (step) =>
+                          sql`DELETE FROM projection_thread_activities WHERE activity_id IN ${sql.in(step)}`,
+                      ).pipe(Effect.orDie);
                       deletedRows.projectionThreadActivities += ids.length;
                       threadPrunedActivities += ids.length;
                       threadDidWork = true;
@@ -2544,7 +2739,7 @@ const make = Effect.gen(function* () {
 
                   const stripped = eventsOnly
                     ? false
-                    : yield* maybeStripImportedTranscripts(candidate.threadId, cutoffIso);
+                    : yield* maybeStripImportedTranscripts(candidate.threadId, cutoffIso, isHeld);
                   if (stripped) {
                     strippedImportedTranscripts += 1;
                     threadDidWork = true;
@@ -2605,22 +2800,27 @@ const make = Effect.gen(function* () {
                   LIMIT ${scanWindow}
                 `.pipe(Effect.catch(() => Effect.succeed([])));
 
-                const deletableReceiptIds = windowRows
-                  .filter(
-                    (row) =>
-                      row.aggregateKind === "thread" &&
-                      row.acceptedAt < cutoffIso &&
-                      !pinnedThreads.has(row.aggregateId) &&
-                      !isProtectedCommandReceiptId(row.commandId),
-                  )
+                const oldReceipts = windowRows.filter(
+                  (row) =>
+                    row.aggregateKind === "thread" &&
+                    row.acceptedAt < cutoffIso &&
+                    !pinnedThreads.has(row.aggregateId) &&
+                    !isProtectedCommandReceiptId(row.commandId),
+                );
+                yield* pinDeliveriesOfThreads([
+                  ...new Set(oldReceipts.map((row) => row.aggregateId)),
+                ]);
+                const deletableReceiptIds = oldReceipts
+                  .filter((row) => !pinnedThreads.has(row.aggregateId))
                   .map((row) => row.commandId);
 
                 for (let i = 0; i < deletableReceiptIds.length; i += policy.batchRows) {
                   const chunk = deletableReceiptIds.slice(i, i + policy.batchRows);
-                  yield* sql`
-                    DELETE FROM orchestration_command_receipts
-                    WHERE command_id IN ${sql.in(chunk)}
-                  `.pipe(Effect.orDie);
+                  yield* deleteInSteps(
+                    chunk,
+                    (step) =>
+                      sql`DELETE FROM orchestration_command_receipts WHERE command_id IN ${sql.in(step)}`,
+                  ).pipe(Effect.orDie);
                   deletedRows.orchestrationCommandReceipts += chunk.length;
                   didWork = true;
                   markSweepWork(receiptCursor);
@@ -2643,8 +2843,10 @@ const make = Effect.gen(function* () {
             Object.values(passCursors).every((cursor) => cursor.lastPassClean);
 
           const maxTicks = options.drainAll ? 10_000 : 1;
+          let wrote = false;
           for (let i = 0; i < maxTicks; i += 1) {
             const { didWork, cutShort } = yield* runOneTick();
+            wrote ||= didWork;
             ticksExecuted += 1;
             if (!didWork && !cutShort && allPassesClean()) {
               exhausted = true;
@@ -2757,9 +2959,7 @@ const make = Effect.gen(function* () {
                 for (let b = 0; b < maxBatches; b += 1) {
                   const beforeFree = yield* readPragmaInt("freelist_count");
                   if (beforeFree <= 0) break;
-                  yield* sql
-                    .unsafe(`PRAGMA incremental_vacuum(${policy.incrementalVacuumPages})`)
-                    .pipe(Effect.orDie);
+                  yield* vacuumInSteps(policy.incrementalVacuumPages);
                   ranIncrementalVacuum = true;
                   incrementalVacuumBatches += 1;
                   const afterFree = yield* readPragmaInt("freelist_count");
@@ -2772,11 +2972,12 @@ const make = Effect.gen(function* () {
             }
 
             // After a full VACUUM the WAL holds a copy of the database: truncate it.
-            // Otherwise a PASSIVE checkpoint never waits on readers or writers.
+            // Otherwise a PASSIVE checkpoint never waits on readers or writers. It still syncs
+            // to disk, so a sweep that wrote nothing skips it.
             if (ranFullVacuum || options.offline) {
               yield* runWalCheckpoint("TRUNCATE");
               ranWalCheckpoint = true;
-            } else if (ranIncrementalVacuum || ticksExecuted > 0) {
+            } else if (wrote || ranIncrementalVacuum) {
               yield* runWalCheckpoint("PASSIVE");
               ranWalCheckpoint = true;
             }
@@ -2860,20 +3061,7 @@ const make = Effect.gen(function* () {
         }),
       );
 
-    // Sweep every sweepIntervalMs with batchRows, or every backlogSweepIntervalMs with
-    // backlogBatchRows while a backlog drains.
-    const loop = Effect.gen(function* () {
-      let delayMs = policy.sweepIntervalMs;
-      let batchRows = policy.batchRows;
-      for (;;) {
-        yield* Effect.sleep(Duration.millis(delayMs));
-        const result = yield* tick(batchRows);
-        delayMs = nextSweepDelayMs(policy, result);
-        batchRows = nextSweepBatchRows(policy, result);
-      }
-    });
-
-    yield* forkParked(loop.pipe(Effect.asVoid));
+    yield* forkParked(paceSweeps(policy, yield* MainThreadLoad, tick));
   });
 
   const recordProviderHistorySegment: DatabaseRetentionShape["recordProviderHistorySegment"] = (
