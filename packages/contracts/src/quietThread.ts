@@ -247,6 +247,8 @@ interface QuietMessage {
   readonly quiet?: boolean | undefined;
   readonly id: string;
   readonly role: string;
+  readonly text?: string | undefined;
+  readonly streaming?: boolean | undefined;
   readonly source?:
     | {
         readonly kind: string;
@@ -297,6 +299,17 @@ export function quietPageState(
   };
 }
 
+/** The whole reply a coordinator gives when a background event changes nothing for the user.
+ * While it streams, a prefix counts too, so it never flashes up before it is recognized. */
+function isNoChangeReply(message: QuietMessage) {
+  if (message.role !== "assistant" || message.attachments?.length) return false;
+  const text = message.text?.trim();
+  if (!text) return false;
+  return message.streaming
+    ? "No change.".startsWith(text)
+    : text === "No change." || text === "No change";
+}
+
 /** The recorded request can be automated even when a person steers the
  * same turn later. In that case preserve the answer and its tools. */
 export function quietMessageGroups<M extends QuietMessage>(thread: {
@@ -322,11 +335,19 @@ export function quietMessageGroups<M extends QuietMessage>(thread: {
     if (message.role === "user" && !receipt(message)) direct.add(message.turnId);
   }
   for (const id of direct) automated.delete(id);
+  // False once a person or a schedule has written since the last agent report.
+  let answersAgent = true;
   const visible = thread.messages.filter((message) => {
+    if (message.role === "user") answersAgent = !!receipt(message);
     if (thread.coordinator) {
       // A worker's result can start the turn that answers the user. Never hide a
-      // coordinator's reply because of what started its turn.
+      // coordinator's reply because of what started its turn, unless the whole
+      // reply says that nothing changed.
       if (
+        (answersAgent &&
+          message.turnId &&
+          automated.has(message.turnId) &&
+          isNoChangeReply(message)) ||
         message.role === "reasoning" ||
         (message.role === "user" && message.source?.kind === "agent" && !message.source.scheduleId)
       ) {
