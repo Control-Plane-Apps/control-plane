@@ -1,0 +1,246 @@
+import * as NodeSqlite from "node:sqlite";
+import { MessageId, ProjectId, ThreadId } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
+import { vi } from "vite-plus/test";
+
+import { runMigrations } from "../persistence/Migrations.ts";
+import {
+  AGENT_DELIVERY_RETRY_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  agentPushId,
+  REGISTRY_RETRY_PREFIX,
+} from "./agentProtocol.ts";
+import { makeAgentPushQueries } from "./agentPushes.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const at = "2026-12-24T00:00:00.000Z";
+const project = ProjectId.make("project");
+const thread = ThreadId.make("recipient");
+const push = MessageId.make(agentPushId("worker", "request"));
+const parent = "cp-managed-send:parent";
+const managed = MessageId.make(`cp-send:${thread}:managed-v2:${parent}`);
+
+const receipt = (commandId: string, sequence: number) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) => sql`INSERT INTO orchestration_command_receipts
+      (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+      VALUES (${commandId}, 'thread', ${thread}, ${at}, ${sequence}, 'accepted')`,
+  );
+const event = (sequence: number, type: string, payload: unknown = {}, commandId = `c${sequence}`) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) => sql`INSERT INTO orchestration_events
+      (sequence, event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+       command_id, actor_kind, payload_json, metadata_json)
+      VALUES (${sequence}, ${`e${sequence}`}, 'thread', ${thread}, ${sequence}, ${type}, ${at},
+       ${commandId}, 'server', ${encodeJson(payload)}, '{}')`,
+  );
+const message = (id: string) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) => sql`INSERT INTO projection_thread_messages
+      (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+      VALUES (${id}, ${thread}, 'user', 'result', 0, ${at}, ${at},
+       ${encodeJson({ kind: "agent", threadId: "worker" })})`,
+  );
+const append = Effect.andThen(message(push), receipt(push, 10));
+const start = receipt(AGENT_DELIVERY_START_PREFIX + push, 20);
+const retry = receipt(AGENT_DELIVERY_RETRY_PREFIX + push, 40);
+const fail = Effect.fn("fail")(function* (
+  sequence: number,
+  resultDelivery?: "uncertain" | "registry-deferred",
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const payload = { requestId: push, ...(resultDelivery ? { resultDelivery } : {}) };
+  yield* event(sequence, "thread.activity-appended", {
+    activity: { kind: "provider.turn.start.failed", payload },
+  });
+  yield* sql`INSERT INTO projection_thread_activities
+    (activity_id, thread_id, tone, kind, summary, payload_json, created_at)
+    VALUES (${`a${sequence}`}, ${thread}, 'error', 'provider.turn.start.failed', 'failed',
+      ${encodeJson(payload)}, ${at})`;
+});
+const stop = (sequence: number) => event(sequence, "thread.session-stop-requested");
+const completedTurn = Effect.flatMap(
+  SqlClient.SqlClient,
+  (sql) => sql`INSERT INTO projection_turns
+    (thread_id, turn_id, pending_message_id, state, requested_at, checkpoint_files_json)
+    VALUES (${thread}, 'turn', ${push}, 'completed', ${at}, '[]')`,
+);
+
+const prepare = Effect.gen(function* () {
+  yield* runMigrations();
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO projection_threads
+    (thread_id, project_id, title, created_at, updated_at)
+    VALUES (${thread}, ${project}, 'Recipient', ${at}, ${at})`;
+});
+
+/** The plan SQLite picks for the statement `query` really runs, parameters included. */
+const planOf = Effect.fn("planOf")(function* <A, E>(query: Effect.Effect<A, E>) {
+  const sql = yield* SqlClient.SqlClient;
+  const all = vi.spyOn(NodeSqlite.StatementSync.prototype, "all");
+  const calls = yield* query.pipe(
+    Effect.map(() =>
+      all.mock.calls.map((params, index) => ({
+        params,
+        text: (all.mock.contexts[index] as NodeSqlite.StatementSync).sourceSQL,
+      })),
+    ),
+    Effect.ensuring(Effect.sync(() => all.mockRestore())),
+  );
+  assert.lengthOf(calls, 1);
+  const rows = yield* sql.unsafe<{ readonly detail: string }>(
+    `EXPLAIN QUERY PLAN ${calls[0]!.text}`,
+    calls[0]!.params,
+  );
+  return rows.map((row) => row.detail);
+});
+
+it.layer(NodeSqliteClient.layerMemory())("agent push query plans", (it) => {
+  it.effect("every caller seeks to a delivery's start failures by request id", () =>
+    Effect.gen(function* () {
+      yield* prepare;
+      const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+      const seek =
+        "SEARCH f USING INDEX idx_orch_events_turn_start_failed (aggregate_kind=? AND stream_id=? AND <expr>=?";
+      const lookups = {
+        listDeliveries: [yield* planOf(queries.listDeliveries(project)), 3],
+        listWaitingResults: [yield* planOf(queries.listWaitingResults(thread, 100)), 3],
+        canStartResultBatch: [yield* planOf(queries.canStartResultBatch(thread, [push], true)), 2],
+        "canStartResultBatch, recovery": [
+          yield* planOf(queries.canStartResultBatch(thread, [push], true, "recovery")),
+          3,
+        ],
+        hasHeldDelivery: [yield* planOf(queries.hasHeldDelivery(thread)), 2],
+        listProjectsWithHeldDeliveries: [
+          yield* planOf(queries.listProjectsWithHeldDeliveries()),
+          2,
+        ],
+      } as const;
+      for (const [caller, [plan, count]] of Object.entries(lookups)) {
+        const failures = plan.filter((line) => /^(SEARCH|SCAN) f .*idx_orch_events/.test(line));
+        assert.lengthOf(failures, count, caller);
+        for (const line of failures) assert.include(line, seek, caller);
+      }
+      // projection_turns has no index on the message, so closing a thread must
+      // rule pushes out by their failures before it reads the thread's turns.
+      const waiting = lookups.listWaitingResults[0];
+      const first = (text: string) => waiting.findIndex((line) => line.includes(text));
+      assert.isAbove(first("SEARCH t "), first("SEARCH f "));
+    }),
+  );
+});
+
+interface Expected {
+  /** `[started, handled, deferredSequence]` of the listed delivery, or null when none is. */
+  readonly listed: readonly [boolean, boolean, number | null] | null;
+  readonly waiting: boolean;
+  readonly canStart: boolean;
+  readonly canRecover?: boolean;
+}
+const none: Expected = { listed: null, waiting: false, canStart: false };
+const retryable: Expected = { listed: [true, false, null], waiting: true, canStart: true };
+
+const cases: Record<
+  string,
+  readonly [Effect.Effect<unknown, SqlError, SqlClient.SqlClient>, Expected]
+> = {
+  held: [append, { listed: [false, false, null], waiting: true, canStart: true }],
+  handled: [
+    Effect.andThen(append, completedTurn),
+    { listed: [false, true, null], waiting: false, canStart: false },
+  ],
+  started: [Effect.andThen(append, start), none],
+  "failed once": [Effect.all([append, start, fail(30)]), retryable],
+  uncertain: [Effect.all([append, start, fail(30, "uncertain")]), none],
+  retried: [Effect.all([append, start, fail(30), retry, fail(50)]), none],
+  "registry-deferred": [
+    Effect.all([append, start, fail(30), retry, fail(50, "registry-deferred")]),
+    { listed: [true, false, 50], waiting: true, canStart: true, canRecover: true },
+  ],
+  "registry-deferred again": [
+    Effect.all([
+      append,
+      start,
+      fail(30),
+      retry,
+      fail(50, "registry-deferred"),
+      receipt(`${REGISTRY_RETRY_PREFIX}50`, 60),
+      fail(70, "registry-deferred"),
+    ]),
+    { listed: [true, false, 70], waiting: true, canStart: true },
+  ],
+  "registry-deferred, recovery used": [
+    Effect.all([
+      append,
+      start,
+      fail(30),
+      retry,
+      fail(50, "registry-deferred"),
+      receipt(`${REGISTRY_RETRY_PREFIX}50`, 60),
+    ]),
+    none,
+  ],
+  "registry-deferred, then stopped": [
+    Effect.all([append, start, fail(30), retry, fail(50, "registry-deferred"), stop(60)]),
+    none,
+  ],
+  "stop before failure": [Effect.all([append, start, stop(25), fail(30)]), none],
+  "stop after failure": [Effect.all([append, start, fail(30), stop(35)]), retryable],
+  "settled after append": [
+    Effect.andThen(append, event(100, "thread.settled")),
+    { listed: null, waiting: true, canStart: false },
+  ],
+  "managed-v2": [
+    Effect.all([
+      message(managed),
+      receipt(parent, 10),
+      event(10, "thread.message-sent", { messageId: managed, threadId: thread }, parent),
+    ]),
+    { listed: [false, false, null], waiting: false, canStart: false },
+  ],
+};
+
+for (const [name, [seed, expected]] of Object.entries(cases)) {
+  it.effect(`agent push results: ${name}`, () =>
+    Effect.gen(function* () {
+      yield* prepare;
+      yield* seed;
+      const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+      const id = name === "managed-v2" ? managed : push;
+      assert.deepStrictEqual(
+        (yield* queries.listDeliveries(project)).map((row) => [
+          row.messageId,
+          [row.started, row.handled, row.deferredSequence],
+        ]),
+        expected.listed ? [[id, [...expected.listed]]] : [],
+      );
+      assert.strictEqual(yield* queries.hasHeldDelivery(thread), expected.listed !== null);
+      assert.deepStrictEqual(
+        yield* queries.listProjectsWithHeldDeliveries(),
+        expected.listed ? [project] : [],
+      );
+      assert.deepStrictEqual(
+        (yield* queries.listWaitingResults(thread, 100)).map((row) => row.messageId),
+        expected.waiting ? [id] : [],
+      );
+      for (const retrying of [false, true]) {
+        assert.strictEqual(
+          yield* queries.canStartResultBatch(thread, [id], retrying),
+          expected.canStart && expected.listed?.[0] === retrying,
+        );
+      }
+      assert.strictEqual(
+        yield* queries.canStartResultBatch(thread, [id], true, `${REGISTRY_RETRY_PREFIX}50`),
+        expected.canRecover ?? false,
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+  );
+}
