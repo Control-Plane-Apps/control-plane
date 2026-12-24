@@ -45,7 +45,15 @@ const read = (
     activities,
     turn,
     sessionActivity: null,
-    agentTitle: (id) => (id === agentId ? "Fix the sidebar" : undefined),
+    agentTitle: (idOrTitle) =>
+      findAgentTitle(
+        idOrTitle,
+        [
+          { id: agentId, title: "Fix the sidebar" },
+          { id: "release", title: "Release 144" },
+        ],
+        [],
+      ),
     ...over,
   });
 const label = (payload: Record<string, unknown>) =>
@@ -85,6 +93,13 @@ describe("coordinator activity label", () => {
       "Messaging an agent",
     ],
     [codex("cplane", "cp_agent_create", { title: "Review the plan" }), "Starting Review the plan"],
+    [
+      claude("mcp__cplane__cp_agent_create", "collab_agent_tool_call", {
+        activityHint: { agent: "Review the plan" },
+      }),
+      "Starting Review the plan",
+    ],
+    [codex("cplane", "cp_agent_create", { title: agentId }), "Starting an agent"],
     [codex("cplane", "cp_agent_list"), "Checking agents"],
     [claude("mcp__cplane__cp_agent_peers", "collab_agent_tool_call"), "Checking agents"],
     [codex("cplane", "cp_status_set"), "Updating the Status board"],
@@ -107,11 +122,31 @@ describe("coordinator activity label", () => {
     expect(label(payload)).toBe(expected);
   });
 
+  it.each([
+    "e9abdcfc",
+    "/home/someone/notes",
+    "cp-agent-message:c31bd951:r145-integrator-1",
+    "Some agent nobody knows",
+  ])("does not show an agent name it cannot match: %s", (to) => {
+    expect(label(codex("cplane", "cp_agent_message", { to }))).toBe("Messaging an agent");
+    expect(
+      label(
+        claude("mcp__cplane__cp_agent_read", "collab_agent_tool_call", {
+          activityHint: { agent: to },
+        }),
+      ),
+    ).toBe("Checking on an agent");
+  });
+
   it("prefers a command's own description, in the present tense", () => {
     expect(label(command("cat RELEASE.md", "Read the release notes"))).toBe(
       "Reading the release notes",
     );
     expect(label(command("x", "Run tests for 0.0.143."))).toBe("Running tests for 0.0.143");
+    expect(label(command("x", "Commit changes"))).toBe("Committing changes");
+    expect(label(command("x", "Check the keyboard shortcuts"))).toBe(
+      "Checking the keyboard shortcuts",
+    );
     expect(label(command("x", "Final look at the plan"))).toBe("Final look at the plan");
   });
 
@@ -131,19 +166,31 @@ describe("coordinator activity label", () => {
     "Use API_KEY=abc",
     "Deploy c87e244b8ecb",
     "Send the token hunter2",
+    "Use key sk-abc123",
+    "Log in with sk-abc123",
+    "Setting key to AKIA1234567",
+    "Log in as AKIA1234567",
+    "Send bearer abc",
+    "Enter pin 4821",
+    "Connect to 192.168.1.20",
+    "Ping 10.0.0.1:8080",
+    "Ping fe80::1",
     "Open https://example.com",
     `Read ${agentId}`,
     "deploy everything",
-  ])("never shows a raw command, path, id or secret: %s", (description) => {
-    expect(label(command("deploy everything --force", description))).toBe("Running a command");
-  });
+  ])(
+    "falls back when a description looks like a command, path, address, id or secret: %s",
+    (description) => {
+      expect(label(command("deploy everything --force", description))).toBe("Running a command");
+    },
+  );
 
   it("keeps the label to one short line", () => {
     const long = label(command("x", `Check ${"many words ".repeat(20)}`))!;
     expect(long.length).toBeLessThanOrEqual(72);
     expect(long.endsWith("…")).toBe(true);
-    expect(label(codex("cplane", "cp_agent_message", { to: `a\n${"b ".repeat(80)}` }))).toMatch(
-      /^Messaging a b [b ]+…$/,
+    expect(label(codex("cplane", "cp_agent_create", { title: `a\n${"b ".repeat(80)}` }))).toMatch(
+      /^Starting a b [b ]+…$/,
     );
   });
 });
@@ -174,6 +221,13 @@ describe("coordinator activity choice", () => {
     expect(read([event("tool.started", "a", reading, 1, TurnId.make("old"))])).toBeNull();
     expect(read([event("tool.started", "a", { ...reading, parentToolUseId: "p" })])).toBeNull();
     expect(read([])).toBeNull();
+  });
+
+  it("keeps the same object until something visible changes", () => {
+    const start = [event("tool.started", "a", reading, 1)];
+    const first = read(start);
+    expect(read([...start, event("tool.updated", "a", reading, 2)])).toBe(first);
+    expect(read([...start, event("tool.completed", "a", reading, 3)])).not.toBe(first);
   });
 
   it("lets a session phase take the line", () => {
@@ -241,5 +295,6 @@ it("finds an agent here or on a linked machine", () => {
   const projects = [{ remoteAgents: [{ threadId: "r", title: "Remote" }] }, {}];
   expect(findAgentTitle("l", [{ id: "l", title: "Local" }], projects)).toBe("Local");
   expect(findAgentTitle("r", [], projects)).toBe("Remote");
+  expect(findAgentTitle("Remote", [], projects)).toBe("Remote");
   expect(findAgentTitle("x", [], projects)).toBeUndefined();
 });

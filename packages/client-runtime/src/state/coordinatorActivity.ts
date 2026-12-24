@@ -36,6 +36,7 @@ function truncate(value: string, limit: number) {
 
 // Only verbs listed here change form. Any other first word stays as written.
 const VERBS: Readonly<Record<string, string>> = {
+  commit: "Committing",
   get: "Getting",
   put: "Putting",
   run: "Running",
@@ -43,7 +44,7 @@ const VERBS: Readonly<Record<string, string>> = {
   stop: "Stopping",
 };
 for (const verb of (
-  "add apply build check clean clone collect commit compare compile confirm copy count create " +
+  "add apply build check clean clone collect compare compile confirm copy count create " +
   "delete download extract fetch find fix generate inspect install kill launch list load look " +
   "locate measure merge monitor move open poll prepare print publish pull push read rebase " +
   "remove rename restart review save search show start summarize sync test update upload " +
@@ -55,12 +56,19 @@ for (const verb of (
 
 /**
  * A provider's own description of a command, in the present tense. Returns null
- * for anything that looks like a command, path, identifier or credential: the
- * line then falls back to a generic phrase.
+ * for anything that looks like a command, path, address, identifier or
+ * credential: the line then falls back to a generic phrase. This is a best
+ * effort. A secret that reads like an ordinary word still gets through.
  */
 function plainDescription(value: unknown, command: string | null): string | null {
   const description = text(value)?.split(/\r?\n/)[0]?.trim().replace(/\.$/, "");
   if (!description || command?.includes(description)) return null;
+  // Before versions are dropped below, since an IPv4 address looks like one.
+  if (
+    /\b\d{1,3}(?:\.\d{1,3}){3}\b/.test(description) ||
+    /(?:[0-9a-f]{0,4}:){2,}/i.test(description)
+  )
+    return null;
   const words = description.replace(/\bv?\d+(?:\.\d+)+\b/g, "");
   if (
     /[`$|<>{}=;\\~@/]|&&/.test(words) ||
@@ -68,8 +76,13 @@ function plainDescription(value: unknown, command: string | null): string | null
     /\w[._]\w/.test(words) ||
     /\b(?=[a-f]*\d)[0-9a-f]{7,}\b/i.test(words) ||
     /\b(?=\w*\d)(?=\w*[a-z])\w{12,}\b/i.test(words) ||
+    /\b(?=(?:\w*\d){3})(?=\w*[a-z])\w{8,}\b/i.test(words) ||
+    /\b(?:sk|pk|rk|xox[a-z])-\w/i.test(words) ||
+    /\b(?:AKIA|ASIA|AIza|eyJ)\w/.test(words) ||
     /\S{25,}/.test(words) ||
-    /\b(?:password|passwd|passphrase|secret|token|credential|api key)s?\b/i.test(words)
+    /\b(?:password|passwd|passphrase|passcode|secret|token|credential|bearer|pin|(?:api)?key)s?\b/i.test(
+      words,
+    )
   )
     return null;
   const [first = "", ...rest] = description.split(" ");
@@ -129,12 +142,23 @@ function controlPlaneTool(payload: Record<string, unknown>, data: Record<string,
   return null;
 }
 
+function callInput(data: Record<string, unknown> | null) {
+  return record(data?.input) ?? record(record(data?.item)?.arguments) ?? record(data?.arguments);
+}
+
+function newAgentName(data: Record<string, unknown> | null) {
+  const input = callInput(data);
+  const title =
+    text(input?.title) ?? text(input?.threadTitle) ?? text(record(data?.activityHint)?.agent);
+  return title && !isOpaqueThreadId(title) ? truncate(title, NAME_LIMIT) : "an agent";
+}
+
+/** Callers address agents with anything from a title to a path, so show only known titles. */
 function agentName(
   data: Record<string, unknown> | null,
-  agentTitle: (threadId: string) => string | undefined,
+  agentTitle: (idOrTitle: string) => string | undefined,
 ) {
-  const input =
-    record(data?.input) ?? record(record(data?.item)?.arguments) ?? record(data?.arguments);
+  const input = callInput(data);
   const targets = [
     record(data?.activityHint)?.agent,
     input?.title,
@@ -145,13 +169,13 @@ function agentName(
   ];
   for (const value of targets) {
     const target = text(value);
-    const name = target && isOpaqueThreadId(target) ? text(agentTitle(target)) : target;
+    const name = target && text(agentTitle(target));
     if (name && !isOpaqueThreadId(name)) return truncate(name, NAME_LIMIT);
   }
   return "an agent";
 }
 
-function controlPlaneLabel(tool: string, name: () => string) {
+function controlPlaneLabel(tool: string, name: () => string, newName: () => string) {
   switch (tool) {
     case "cp_thread_send":
     case "t3_thread_send":
@@ -159,7 +183,7 @@ function controlPlaneLabel(tool: string, name: () => string) {
       return `Messaging ${name()}`;
     case "cp_agent_create":
     case "t3_thread_start":
-      return `Starting ${name()}`;
+      return `Starting ${newName()}`;
     case "cp_agent_read":
     case "cp_agent_peer_read":
     case "t3_thread_read":
@@ -215,11 +239,16 @@ function controlPlaneLabel(tool: string, name: () => string) {
  */
 function toolActivityLabel(
   payload: Record<string, unknown>,
-  agentTitle: (threadId: string) => string | undefined,
+  agentTitle: (idOrTitle: string) => string | undefined,
 ): string {
   const data = record(payload.data);
   const own = controlPlaneTool(payload, data);
-  if (own) return controlPlaneLabel(own, () => agentName(data, agentTitle));
+  if (own)
+    return controlPlaneLabel(
+      own,
+      () => agentName(data, agentTitle),
+      () => newAgentName(data),
+    );
   if (payload.itemType === "command_execution") return commandLabel(data);
   switch (text(data?.toolName)?.toLowerCase()) {
     case "read":
@@ -262,6 +291,20 @@ function toolActivityLabel(
   }
 }
 
+let latest: CoordinatorActivity | null = null;
+
+/** Keeps one identity while nothing visible changed, so events do not re-render the line. */
+function stable(next: CoordinatorActivity): CoordinatorActivity {
+  if (
+    latest?.id !== next.id ||
+    latest.label !== next.label ||
+    latest.startedAt !== next.startedAt ||
+    latest.running !== next.running
+  )
+    latest = next;
+  return latest;
+}
+
 /**
  * The newest running call of the live turn, else its newest finished one.
  * Null when no turn is live, so the line never outlives its turn. Session
@@ -280,13 +323,13 @@ export function coordinatorActivity(input: {
     | null
     | undefined;
   readonly sessionActivity: SessionActivityLabel;
-  /** Resolves an agent addressed by thread id. */
-  readonly agentTitle: (threadId: string) => string | undefined;
+  /** The title of a known agent addressed by thread id or title. */
+  readonly agentTitle: (idOrTitle: string) => string | undefined;
 }): CoordinatorActivity | null {
   const { turn } = input;
   if (!turn || coordinatorThinkingSince(turn) === null) return null;
   if (input.sessionActivity)
-    return { id: "session", label: input.sessionActivity, startedAt: null, running: true };
+    return stable({ id: "session", label: input.sessionActivity, startedAt: null, running: true });
 
   const calls = new Map<
     string,
@@ -320,29 +363,28 @@ export function coordinatorActivity(input: {
   const entry = entries.findLast(([, call]) => call.running) ?? entries.at(-1);
   if (!entry) return null;
   const [id, call] = entry;
-  return {
+  return stable({
     id,
     label: truncate(toolActivityLabel(call.payload, input.agentTitle), LABEL_LIMIT),
     startedAt: call.startedAt,
     running: call.running,
-  };
+  });
 }
 
-/** The current title of an agent on this machine or a linked one. */
+/** The current title of an agent here or on a linked machine, by thread id or by that title. */
 export function findAgentTitle(
-  threadId: string,
+  idOrTitle: string,
   threads: readonly { readonly id: string; readonly title: string }[],
   projects: readonly {
     readonly remoteAgents?: readonly { readonly threadId: string; readonly title: string }[];
   }[],
 ): string | undefined {
-  const thread = threads.find(({ id }) => id === threadId);
-  if (thread) return thread.title;
-  for (const { remoteAgents } of projects) {
-    const agent = remoteAgents?.find((placement) => placement.threadId === threadId);
-    if (agent) return agent.title;
-  }
-  return undefined;
+  const remote = projects.flatMap(({ remoteAgents }) => remoteAgents ?? []);
+  return (
+    threads.find(({ id }) => id === idOrTitle) ??
+    remote.find(({ threadId }) => threadId === idOrTitle) ??
+    [...threads, ...remote].find(({ title }) => title.trim() === idOrTitle.trim())
+  )?.title;
 }
 
 const MIN_LABEL_MS = 700;
