@@ -383,6 +383,8 @@ const make = Effect.gen(function* () {
   type QueuedTurnStart = Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>;
   // Turn starts received while a thread compacts, replayed in order once its session is restored.
   const turnsAfterCompaction = new Map<ThreadId, Array<QueuedTurnStart>>();
+  // The newest turn start `settleRefusedStart` left to a compaction that was still ending.
+  const unsettledAfterCompaction = new Map<ThreadId, QueuedTurnStart>();
   // Replay command id → the queued turn start it re-requests. `sent` settles once the replay's
   // provider send finishes, which is what lets the next queued turn follow it in order.
   const resumedTurnStarts = new Map<
@@ -2896,6 +2898,7 @@ const make = Effect.gen(function* () {
         return;
       }
       compactingThreadIds.add(event.payload.threadId);
+      unsettledAfterCompaction.delete(event.payload.threadId);
       const clearCompacting = Effect.sync(
         () => void compactingThreadIds.delete(event.payload.threadId),
       );
@@ -2938,6 +2941,12 @@ const make = Effect.gen(function* () {
                 event.payload.threadId,
                 "Context compaction failed. Send this message again to continue.",
               ),
+            ),
+            Effect.andThen(
+              Effect.suspend(() => {
+                const unsettled = unsettledAfterCompaction.get(event.payload.threadId);
+                return unsettled ? settleRefusedStart(unsettled) : Effect.void;
+              }),
             ),
           ),
         ),
@@ -3300,18 +3309,19 @@ const make = Effect.gen(function* () {
   /**
    * An interrupted start leaves its thread "starting" when a newer request is
    * waiting, for that request to take over. If it was refused instead, nothing
-   * is left to run, so the thread is stopped.
+   * is left to run, so the thread is stopped. While the thread compacts, a
+   * failed compaction runs this again once it has ended.
    */
-  const settleRefusedStart = (
-    event: Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>,
-  ) =>
+  const settleRefusedStart = (event: QueuedTurnStart) =>
     Effect.gen(function* () {
       const { threadId } = event.payload;
       const session = (yield* resolveThreadShell(threadId))?.session;
+      if (session?.status !== "starting") return;
+      if (compactingThreadIds.has(threadId) || turnsAfterCompaction.has(threadId)) {
+        unsettledAfterCompaction.set(threadId, event);
+        return;
+      }
       if (
-        session?.status !== "starting" ||
-        compactingThreadIds.has(threadId) ||
-        turnsAfterCompaction.has(threadId) ||
         (yield* providerService.isSessionBusy(threadId)) ||
         (yield* providerService.listSessions()).some((live) => live.threadId === threadId)
       )

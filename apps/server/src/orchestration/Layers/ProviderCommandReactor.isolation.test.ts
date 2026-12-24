@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  ApprovalRequestId,
   CommandId,
   MessageId,
   ProjectId,
@@ -15,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ServerConfig } from "../../config.ts";
@@ -119,6 +121,7 @@ const makeProvider = (
       ),
     interruptTurn: ({ threadId }, options) =>
       record(`interrupt ${threadId}${options?.olderTurn ? " older" : ""}`).pipe(Effect.asVoid),
+    respondToRequest: ({ threadId }) => record(`reply ${threadId}`).pipe(Effect.asVoid),
     stopSession: ({ threadId }) =>
       Effect.gen(function* () {
         yield* record(`stop ${threadId}`);
@@ -208,6 +211,20 @@ const stopThread = (threadId: string) =>
       type: "thread.session.stop",
       commandId: CommandId.make(`stop-${threadId}`),
       threadId: ThreadId.make(threadId),
+      createdAt,
+    });
+  });
+
+/** Its "reply" call proves the reactor has handled everything sent to the thread before it. */
+const replyToApproval = (threadId: string) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* engine.dispatch({
+      type: "thread.approval.respond",
+      commandId: CommandId.make(`reply-${threadId}`),
+      threadId: ThreadId.make(threadId),
+      requestId: ApprovalRequestId.make("approval"),
+      decision: "accept",
       createdAt,
     });
   });
@@ -619,6 +636,108 @@ describe("ProviderCommandReactor thread isolation", () => {
       yield* (yield* ProviderCommandReactor).drain;
       assert.deepStrictEqual((yield* firstThread).session, [{ status: "stopped" }]);
     }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("does not stop a live agent whose turn has not begun when /compact is refused", () => {
+    const fake = makeProvider();
+    return Effect.gen(function* () {
+      yield* createThread("first");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      yield* sendMessage("first");
+      yield* fake.called("send first");
+      yield* sendMessage("first", 2, "/compact");
+      yield* reactor.drain;
+      assert.deepStrictEqual((yield* firstThread).session, [{ status: "starting" }]);
+      assert.notInclude(fake.calls, "stop first");
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  /** A stopped thread with history, whose `/compact` then hangs starting an agent. */
+  const hangingCompaction = () => {
+    const compacting = Deferred.makeUnsafe<void>();
+    const cleaning = Deferred.makeUnsafe<void>();
+    const cleaned = Deferred.makeUnsafe<void>();
+    const stopping = Deferred.makeUnsafe<void>();
+    const stopped = Deferred.makeUnsafe<void>();
+    let starts = 0;
+    let stops = 0;
+    const fake = makeProvider({
+      onStart: () =>
+        ++starts === 2
+          ? Deferred.succeed(compacting, undefined).pipe(
+              Effect.andThen(Effect.never),
+              Effect.onInterrupt(() =>
+                Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(cleaned))),
+              ),
+            )
+          : Effect.void,
+      onStop: () =>
+        ++stops === 2
+          ? Deferred.succeed(stopping, undefined).pipe(Effect.andThen(Deferred.await(stopped)))
+          : Effect.void,
+    });
+    const run = Effect.gen(function* () {
+      yield* createThread("first");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      yield* sendMessage("first");
+      yield* fake.called("send first");
+      yield* stopThread("first");
+      yield* reactor.drain;
+      yield* sendMessage("first", 2, "/compact");
+      yield* Deferred.await(compacting);
+    });
+    // Also run when a test fails, so its scope can close.
+    const release = Deferred.succeed(cleaned, undefined).pipe(
+      Effect.andThen(Deferred.succeed(stopped, undefined)),
+    );
+    return { fake, run, cleaning, cleaned, stopping, stopped, release };
+  };
+
+  for (const [name, text] of [
+    ["queued", "Continue"],
+    ["refused", "/compact"],
+  ] as const) {
+    it.live(`leaves the thread stopped when a message is ${name} behind a stopped /compact`, () => {
+      const { fake, run, cleaning, cleaned, stopping, stopped, release } = hangingCompaction();
+      return Effect.gen(function* () {
+        yield* run;
+        yield* interruptThread("first");
+        yield* Deferred.await(cleaning);
+        yield* Deferred.await(stopping);
+        // Newer than the Stop, so the Stop leaves the status to it.
+        yield* sendMessage("first", 3, text);
+        yield* replyToApproval("first");
+        yield* Deferred.succeed(stopped, undefined);
+        yield* fake.called("reply first");
+        // The compaction ends outside the queue, so wait for the status it writes.
+        const events = yield* (yield* OrchestrationEngineService).subscribeDomainEvents;
+        yield* Deferred.succeed(cleaned, undefined);
+        yield* events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "thread.session-set" && event.payload.session.status === "stopped",
+          ),
+          Stream.runHead,
+        );
+        assert.deepStrictEqual(yield* firstThread, {
+          session: [{ status: "stopped" }],
+          waiting: [],
+        });
+      }).pipe(Effect.ensuring(release), Effect.scoped, Effect.provide(runtime(fake)));
+    });
+  }
+
+  it.live("leaves a /compact that is still starting alone when a message is refused", () => {
+    const { fake, run, release } = hangingCompaction();
+    return Effect.gen(function* () {
+      yield* run;
+      yield* sendMessage("first", 3, "/compact");
+      yield* replyToApproval("first");
+      yield* fake.called("reply first");
+      assert.deepStrictEqual((yield* firstThread).session, [{ status: "starting" }]);
+    }).pipe(Effect.ensuring(release), Effect.scoped, Effect.provide(runtime(fake)));
   });
 
   it.live("still serializes starts that share a worktree", () => {
