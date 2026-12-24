@@ -3,6 +3,7 @@ import {
   isPulseReply,
   pulseReply,
 } from "@cp/client-runtime/state/coordinatorPulse";
+import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
 import {
   coordinatorThinkingSince,
   sessionActivityLabel,
@@ -442,6 +443,7 @@ import {
   useThreadShell,
   readProject,
   readThreadShell,
+  readThreadShells,
 } from "../state/entities";
 import {
   resolveAssistantThreadChrome,
@@ -4867,7 +4869,23 @@ export default function ChatView(props: ChatViewProps) {
   const agentSummaryAvailable =
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const projectCoordinator = assistantRole === "coordinator" && !quietAssistant;
-  const coordinatorSince = coordinatorThinkingSince(activeLatestTurn);
+  // A lost connection leaves the last turn looking live, so claim nothing then.
+  const coordinatorSince = activeEnvironmentUnavailable
+    ? null
+    : coordinatorThinkingSince(activeLatestTurn);
+  const coordinatorLive = projectCoordinator && coordinatorSince !== null;
+  const liveCoordinatorActivity = useMemo(
+    () =>
+      coordinatorLive
+        ? coordinatorActivity({
+            activities: threadActivities,
+            turn: activeLatestTurn,
+            sessionActivity,
+            agentTitle: (id) => findAgentTitle(id, readThreadShells(), allProjects),
+          })
+        : null,
+    [coordinatorLive, threadActivities, activeLatestTurn, sessionActivity, allProjects],
+  );
   const statusSurfaceAvailable =
     agentSummaryAvailable || assistantSummaryAvailable || statusBoardEnabled;
   // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
@@ -11066,6 +11084,7 @@ export default function ChatView(props: ChatViewProps) {
                   sessionActivity={
                     paintOnlyDisplayedTimeline || projectCoordinator ? null : sessionActivity
                   }
+                  coordinatorActivity={paintOnlyDisplayedTimeline ? null : liveCoordinatorActivity}
                   activeTurnStartedAt={
                     paintOnlyDisplayedTimeline
                       ? null

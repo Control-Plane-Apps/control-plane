@@ -1125,6 +1125,12 @@ describe("liveActivityLabel", () => {
       "Compacting context…",
     );
     expect(liveActivityLabel({ ...base, settingUp: true })).toBe("Setting up worktree…");
+    const step = { ...base, coordinatorActivity: "Checking agents" };
+    expect(liveActivityLabel(step)).toBe("Checking agents");
+    expect(liveActivityLabel({ ...step, sessionActivity: "Compacting context…" })).toBe(
+      "Compacting context…",
+    );
+    expect(liveActivityLabel({ ...step, settingUp: true })).toBe("Setting up worktree…");
     expect(
       liveActivityLabel({
         ...base,

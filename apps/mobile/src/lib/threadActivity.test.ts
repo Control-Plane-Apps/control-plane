@@ -2725,9 +2725,22 @@ describe("buildThreadFeed", () => {
     const rows = deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), "now");
     expect(rows.map((entry) => entry.type)).toEqual(["message", "thinking"]);
     expect(rows[1]).toMatchObject({ id: "live-activity-row", createdAt: "now", turnId });
+    // A coordinator's step replaces the text in the same row, and leaves nothing behind.
+    const step = { id: "a", label: "Checking agents", startedAt: "now", running: true };
+    const present = (since: string | null, activity: typeof step | null) =>
+      deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), since, activity);
+    const busy = present("now", step);
+    expect(busy).toHaveLength(2);
+    expect(busy[1]).toMatchObject({ type: "thinking", id: "live-activity-row", activity: step });
+    expect(present("now", step)[1]).toBe(busy[1]);
+    expect(present("now", { ...step, label: "Running tests" })[1]).not.toBe(busy[1]);
+    expect(present("now", null)[1]).toMatchObject({ activity: null });
+    expect(present(null, null).map((entry) => entry.type)).toEqual(["message"]);
+    present("now", null);
     // The row identity is stable across re-derivations so the list can reuse it.
+    const again = deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), "now");
     expect(deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), "now")[1]).toBe(
-      rows[1],
+      again[1],
     );
     // Idle threads show no live activity.
     expect(
