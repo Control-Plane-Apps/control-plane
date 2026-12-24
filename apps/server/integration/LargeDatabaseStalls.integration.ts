@@ -18,13 +18,18 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ServerConfig } from "../src/config.ts";
+import {
+  AGENT_DELIVERY_RETRY_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  AGENT_PUSH_MESSAGE_PREFIX,
+  REGISTRY_RETRY_PREFIX,
+} from "../src/orchestration/agentProtocol.ts";
 import { makeAgentPushQueries } from "../src/orchestration/agentPushes.ts";
 import {
   DatabaseRetention,
   DatabaseRetentionLive,
   type DatabaseRetentionSweepResult,
   nextSweepBatchRows,
-  PROTECTED_RECEIPT_PREFIXES,
 } from "../src/persistence/DatabaseRetention.ts";
 import {
   computeRetentionCutoffIso,
@@ -243,6 +248,25 @@ const HISTORY_TABLES = [
   "projection_threads",
 ] as const;
 
+/** Receipts of these kinds stop a delivery from starting twice, so they outlive their thread. */
+const KEPT_RECEIPTS = [
+  AGENT_PUSH_MESSAGE_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  AGENT_DELIVERY_RETRY_PREFIX,
+  REGISTRY_RETRY_PREFIX,
+];
+const KEPT_RECEIPT_THREAD = "large-database-check";
+
+/** Adds old receipts for a thread that is gone. Nothing but their own kind protects them. */
+function addKeptReceipts(database: string) {
+  const db = new NodeSqlite.DatabaseSync(database);
+  const insert = db.prepare(`INSERT INTO orchestration_command_receipts
+    (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+    VALUES (?, 'thread', ?, '2026-01-01T00:00:00.000Z', 0, 'accepted')`);
+  for (const prefix of KEPT_RECEIPTS) insert.run(`${prefix}kept`, KEPT_RECEIPT_THREAD);
+  db.close();
+}
+
 /** Counts rows over a connection of its own, so the counting is never measured. */
 const makeRowCounts = (database: string) => {
   const db = new NodeSqlite.DatabaseSync(database, { readOnly: true });
@@ -257,7 +281,7 @@ const makeRowCounts = (database: string) => {
   return {
     close: () => db.close(),
     history: () => HISTORY_TABLES.reduce((sum, table) => sum + count(`FROM ${table}`), 0),
-    /** Recent rows of threads that are not deleted, and receipts that stop a double send. */
+    /** Recent rows of threads that are not deleted, those threads, and the kept receipts. */
     protected: (): ProtectedRows => ({
       "recent events": count(
         `FROM orchestration_events WHERE aggregate_kind = 'thread' AND occurred_at >= ?
@@ -273,9 +297,8 @@ const makeRowCounts = (database: string) => {
         cutoff,
       ),
       "delivery receipts": count(
-        `FROM orchestration_command_receipts WHERE aggregate_id IN (${keptThreads})
-          AND (${PROTECTED_RECEIPT_PREFIXES.map(() => "command_id GLOB ?").join(" OR ")})`,
-        ...PROTECTED_RECEIPT_PREFIXES.map((prefix) => `${prefix}*`),
+        "FROM orchestration_command_receipts WHERE aggregate_id = ?",
+        KEPT_RECEIPT_THREAD,
       ),
       threads: count("FROM projection_threads WHERE deleted_at IS NULL"),
     }),
@@ -308,6 +331,8 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
   const buffer = Buffer.allocUnsafe(8 * 1024 * 1024);
   while (NodeFS.readSync(file, buffer) > 0);
   NodeFS.closeSync(file);
+
+  addKeptReceipts(database);
 
   const probe = yield* Effect.acquireRelease(Effect.sync(makeProbe), (held) =>
     Effect.sync(held.restore),
