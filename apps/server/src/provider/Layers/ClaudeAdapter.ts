@@ -5287,128 +5287,141 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               detail: "Claude could not confirm the saved conversation. Send the message again.",
             });
       if (input.verifyClaudeResume && !existingResumeSessionId) return yield* resumeFailure();
-      const queryRuntime = yield* Effect.try({
-        try: () => createQuery({ prompt, options: queryOptions }),
-        catch: (cause) =>
-          input.verifyClaudeResume
-            ? resumeFailure()
-            : new ProviderAdapterProcessError({
-                provider: PROVIDER,
-                threadId,
-                detail: "Failed to start Claude runtime session.",
-                cause,
-              }),
-      });
-      let messages: AsyncIterable<SDKMessage> = queryRuntime;
-      if (input.verifyClaudeResume) {
-        // The CLI loads the resumed conversation before replying to initialize.
-        const verifyResume = async () => {
-          const iterator = queryRuntime[Symbol.asyncIterator]();
-          const initialized = queryRuntime.initializationResult().then(() => "ready" as const);
-          const buffered: SDKMessage[] = [];
-          let pending = iterator.next();
-          while (true) {
-            const item = await Promise.race([pending, initialized]);
-            if (item === "ready") break;
-            if (item.done) throw new Error("Claude exited before resuming.");
-            if (item.value.type === "result" && item.value.is_error)
-              throw new Error(resultErrorsText(item.value));
-            buffered.push(item.value);
-            pending = iterator.next();
+      // Nothing else knows about the process until it is registered, so a stop
+      // may only interrupt the resume check, which closes it.
+      const context = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const queryRuntime = yield* Effect.try({
+            try: () => createQuery({ prompt, options: queryOptions }),
+            catch: (cause) =>
+              input.verifyClaudeResume
+                ? resumeFailure()
+                : new ProviderAdapterProcessError({
+                    provider: PROVIDER,
+                    threadId,
+                    detail: "Failed to start Claude runtime session.",
+                    cause,
+                  }),
+          });
+          let messages: AsyncIterable<SDKMessage> = queryRuntime;
+          if (input.verifyClaudeResume) {
+            // The CLI loads the resumed conversation before replying to initialize.
+            const verifyResume = async () => {
+              const iterator = queryRuntime[Symbol.asyncIterator]();
+              const initialized = queryRuntime.initializationResult().then(() => "ready" as const);
+              const buffered: SDKMessage[] = [];
+              let pending = iterator.next();
+              while (true) {
+                const item = await Promise.race([pending, initialized]);
+                if (item === "ready") break;
+                if (item.done) throw new Error("Claude exited before resuming.");
+                if (item.value.type === "result" && item.value.is_error)
+                  throw new Error(resultErrorsText(item.value));
+                buffered.push(item.value);
+                pending = iterator.next();
+              }
+              return (async function* () {
+                yield* buffered;
+                const first = await pending;
+                if (first.done) return;
+                yield first.value;
+                yield* { [Symbol.asyncIterator]: () => iterator };
+              })();
+            };
+            messages = yield* restore(
+              Effect.tryPromise({ try: verifyResume, catch: resumeFailure }).pipe(
+                Effect.timeout("30 seconds"),
+              ),
+            ).pipe(
+              Effect.onError(() => Effect.sync(() => queryRuntime.close())),
+              Effect.catchTag("TimeoutError", () => Effect.fail(resumeFailure())),
+            );
           }
-          return (async function* () {
-            yield* buffered;
-            const first = await pending;
-            if (first.done) return;
-            yield first.value;
-            yield* { [Symbol.asyncIterator]: () => iterator };
-          })();
-        };
-        messages = yield* Effect.tryPromise({ try: verifyResume, catch: resumeFailure }).pipe(
-          Effect.timeout("30 seconds"),
-          Effect.onError(() => Effect.sync(() => queryRuntime.close())),
-          Effect.catchTag("TimeoutError", () => Effect.fail(resumeFailure())),
-        );
-      }
 
-      const session: ProviderSession = {
-        threadId,
-        provider: PROVIDER,
-        providerInstanceId: boundInstanceId,
-        status: "ready",
-        runtimeMode: input.runtimeMode,
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(modelSelection?.model ? { model: modelSelection.model } : {}),
-        ...(threadId ? { threadId } : {}),
-        resumeCursor: {
-          ...(account ? { claudeAccountId: account.id } : {}),
-          ...(threadId ? { threadId } : {}),
-          ...(sessionId ? { resume: sessionId } : {}),
-          ...(resumeState?.resumeSessionAt ? { resumeSessionAt: resumeState.resumeSessionAt } : {}),
-          turnCount: resumeState?.turnCount ?? 0,
-          ...(resumeState?.turnStartMessageIds
-            ? { turnStartMessageIds: resumeState.turnStartMessageIds }
-            : {}),
-        },
-        createdAt: startedAt,
-        updatedAt: startedAt,
-      };
+          const session: ProviderSession = {
+            threadId,
+            provider: PROVIDER,
+            providerInstanceId: boundInstanceId,
+            status: "ready",
+            runtimeMode: input.runtimeMode,
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            ...(modelSelection?.model ? { model: modelSelection.model } : {}),
+            ...(threadId ? { threadId } : {}),
+            resumeCursor: {
+              ...(account ? { claudeAccountId: account.id } : {}),
+              ...(threadId ? { threadId } : {}),
+              ...(sessionId ? { resume: sessionId } : {}),
+              ...(resumeState?.resumeSessionAt
+                ? { resumeSessionAt: resumeState.resumeSessionAt }
+                : {}),
+              turnCount: resumeState?.turnCount ?? 0,
+              ...(resumeState?.turnStartMessageIds
+                ? { turnStartMessageIds: resumeState.turnStartMessageIds }
+                : {}),
+            },
+            createdAt: startedAt,
+            updatedAt: startedAt,
+          };
 
-      const context: ClaudeSessionContext = {
-        session,
-        startInput: input,
-        accountSettings,
-        accountEnvironment,
-        turnStartMessageIds: resumeState?.turnStartMessageIds
-          ? [...resumeState.turnStartMessageIds]
-          : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
-        promptQueue,
-        sends: Semaphore.makeUnsafe(1),
-        dispatchGeneration: 0,
-        querySessionId: sessionId,
-        expectedModel,
-        pinned:
-          !!apiModelId &&
-          !!sessionId &&
-          !queryOptions.fallbackModel &&
-          !Object.keys(extraArgs).some((key) =>
-            [
-              "fallback-model",
-              "model",
-              "session-id",
-              "resume",
-              "continue",
-              "fork-session",
-            ].includes(key),
-          ),
-        query: queryRuntime,
-        messages,
-        streamFiber: undefined,
-        startedAt,
-        basePermissionMode: permissionMode,
-        currentApiModelId: apiModelId,
-        currentEffort: effectiveEffort ?? undefined,
-        resumeSessionId: sessionId,
-        pendingApprovals,
-        pendingUserInputs,
-        turns: [],
-        inFlightTools,
-        claudeTasks,
-        taskAgents,
-        pendingTaskModels,
-        workflowMemberFingerprints,
-        liveTaskIds,
-        turnState: undefined,
-        lastKnownContextWindow: initialContextWindow,
-        lastKnownTokenUsage: undefined,
-        lastKnownTotalProcessedTokens: undefined,
-        lastAssistantUuid: resumeState?.resumeSessionAt,
-        lastThreadStartedId: undefined,
-        announcedUsageLimits: undefined,
-        stopped: false,
-      };
-      yield* Ref.set(contextRef, context);
-      sessions.set(threadId, context);
+          const context: ClaudeSessionContext = {
+            session,
+            startInput: input,
+            accountSettings,
+            accountEnvironment,
+            turnStartMessageIds: resumeState?.turnStartMessageIds
+              ? [...resumeState.turnStartMessageIds]
+              : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
+            promptQueue,
+            sends: Semaphore.makeUnsafe(1),
+            dispatchGeneration: 0,
+            querySessionId: sessionId,
+            expectedModel,
+            pinned:
+              !!apiModelId &&
+              !!sessionId &&
+              !queryOptions.fallbackModel &&
+              !Object.keys(extraArgs).some((key) =>
+                [
+                  "fallback-model",
+                  "model",
+                  "session-id",
+                  "resume",
+                  "continue",
+                  "fork-session",
+                ].includes(key),
+              ),
+            query: queryRuntime,
+            messages,
+            streamFiber: undefined,
+            startedAt,
+            basePermissionMode: permissionMode,
+            currentApiModelId: apiModelId,
+            currentEffort: effectiveEffort ?? undefined,
+            resumeSessionId: sessionId,
+            pendingApprovals,
+            pendingUserInputs,
+            turns: [],
+            inFlightTools,
+            claudeTasks,
+            taskAgents,
+            pendingTaskModels,
+            workflowMemberFingerprints,
+            liveTaskIds,
+            turnState: undefined,
+            lastKnownContextWindow: initialContextWindow,
+            lastKnownTokenUsage: undefined,
+            lastKnownTotalProcessedTokens: undefined,
+            lastAssistantUuid: resumeState?.resumeSessionAt,
+            lastThreadStartedId: undefined,
+            announcedUsageLimits: undefined,
+            stopped: false,
+          };
+          yield* Ref.set(contextRef, context);
+          sessions.set(threadId, context);
+          return context;
+        }),
+      );
+      const { session } = context;
 
       const sessionStartedStamp = yield* makeEventStamp();
       yield* offerRuntimeEvent({

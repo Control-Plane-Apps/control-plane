@@ -279,6 +279,7 @@ describe("ProviderCommandReactor", () => {
     readonly titleRegenerationBeforeStart?: "one" | "two";
     readonly serverActivation?: Effect.Effect<void>;
     readonly beforeReadySessionDispatch?: () => Effect.Effect<void>;
+    readonly beforeStoppedSessionDispatch?: () => Effect.Effect<void>;
     readonly afterReadySessionDispatch?: () => Effect.Effect<void>;
     readonly beforeTurnStartDispatch?: () => Effect.Effect<void>;
     readonly afterTurnStartDispatch?: () => Effect.Effect<void>;
@@ -557,9 +558,11 @@ describe("ProviderCommandReactor", () => {
             const before =
               command.type === "thread.session.set" && command.session.status === "ready"
                 ? input?.beforeReadySessionDispatch
-                : isReplay
-                  ? input?.beforeTurnStartDispatch
-                  : undefined;
+                : command.type === "thread.session.set" && command.session.status === "stopped"
+                  ? input?.beforeStoppedSessionDispatch
+                  : isReplay
+                    ? input?.beforeTurnStartDispatch
+                    : undefined;
             return (before?.() ?? Effect.void).pipe(
               Effect.andThen(engine.dispatch(command, options)),
               Effect.tap(() =>
@@ -2433,7 +2436,7 @@ describe("ProviderCommandReactor", () => {
         yield* Effect.promise(harness.drain);
         if (canceled) {
           expect(harness.sendTurn).not.toHaveBeenCalled();
-          expect(harness.stopSession).toHaveBeenCalledTimes(scenario === "interrupt" ? 0 : 1);
+          expect(harness.stopSession).toHaveBeenCalledTimes(1);
           // Only a person resumes a stopped agent.
           const refused = yield* start(asMessageId("agent-follow-up")).pipe(Effect.flip);
           expect(refused).toMatchObject({ _tag: "AgentCapacityDeferred" });
@@ -2458,9 +2461,11 @@ describe("ProviderCommandReactor", () => {
         let beforeRelease: Effect.Effect<void> = Effect.void;
         const harness = yield* Effect.promise(() =>
           createHarness({
-            beforeReadySessionDispatch: () => beforeRelease,
-            afterReadySessionDispatch: () =>
-              Deferred.succeed(released, undefined).pipe(Effect.asVoid),
+            beforeStoppedSessionDispatch: () =>
+              Effect.suspend(() => beforeRelease).pipe(
+                Effect.andThen(Deferred.succeed(released, undefined)),
+                Effect.asVoid,
+              ),
             startSessionEffect: (session) =>
               Deferred.succeed(spawning, undefined).pipe(
                 Effect.andThen(Deferred.await(release)),
@@ -2507,16 +2512,9 @@ describe("ProviderCommandReactor", () => {
         yield* append("two");
         yield* Effect.promise(deliver);
         yield* Deferred.await(spawning);
-        yield* harness.engine.dispatch({
-          type: "thread.turn.interrupt",
-          commandId: CommandId.make("interrupt-in-spawn"),
-          threadId,
-          ...(target === "older turn" ? { turnId: asTurnId("old") } : {}),
-          createdAt,
-        });
         const newer = asTurnId("newer");
         if (target === "newer adoption") {
-          // Adopt a different turn between the adapter check and the ready write.
+          // Adopt a different turn between the adapter check and the stopped write.
           beforeRelease = harness.engine
             .dispatch({
               type: "thread.session.set",
@@ -2534,8 +2532,32 @@ describe("ProviderCommandReactor", () => {
               },
               createdAt,
             })
-            .pipe(Effect.orDie, Effect.asVoid);
+            .pipe(
+              Effect.orDie,
+              Effect.tap(() =>
+                Effect.sync(() =>
+                  harness.runtimeSessions.push({
+                    threadId,
+                    provider: ProviderDriverKind.make("codex"),
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    status: "running",
+                    runtimeMode: "approval-required",
+                    activeTurnId: newer,
+                    createdAt,
+                    updatedAt: createdAt,
+                  }),
+                ),
+              ),
+              Effect.asVoid,
+            );
         }
+        yield* harness.engine.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("interrupt-in-spawn"),
+          threadId,
+          ...(target === "older turn" ? { turnId: asTurnId("old") } : {}),
+          createdAt,
+        });
         yield* Deferred.succeed(release, undefined);
         yield* Deferred.await(target === "older turn" ? sent : released);
         yield* Effect.promise(harness.drain);
@@ -2590,7 +2612,7 @@ describe("ProviderCommandReactor", () => {
           expect(current.session?.activeTurnId).toBe(newer);
           return;
         }
-        expect(current.session?.status).toBe("ready");
+        expect(current.session?.status).toBe("stopped");
         // The next result waits until a person resumes the agent.
         yield* append("independent");
         yield* Effect.promise(deliver);
@@ -5229,6 +5251,52 @@ describe("ProviderCommandReactor", () => {
       },
     );
 
+    it("lets a Stop free a rollback that is waiting for a hung restart", async () => {
+      const hung = Promise.withResolvers<void>();
+      let restarting = false;
+      const t: Fixture = await rotationHarness({
+        duringStart: () =>
+          Effect.suspend(() => {
+            if (!restarting) return Effect.void;
+            hung.resolve();
+            return Effect.never;
+          }),
+        // The restart takes the thread's lease first, so the rollback must wait for it.
+        duringSend: () =>
+          Effect.gen(function* () {
+            restarting = true;
+            yield* t.harness.engine
+              .dispatch({
+                type: "thread.runtime-mode.set",
+                commandId: CommandId.make("restart-in-send"),
+                threadId,
+                runtimeMode: "full-access",
+                createdAt: now,
+              })
+              .pipe(Effect.orDie);
+            yield* Effect.promise(() => hung.promise);
+            return yield* new ProviderValidationError({
+              operation: "ProviderService.sendTurn",
+              issue: "synthetic refusal",
+            });
+          }),
+      });
+      await t.send("refused");
+      await hung.promise;
+      await t.harness.runEffect(
+        t.harness.engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop-hung-restart"),
+          threadId,
+          createdAt: now,
+        }),
+      );
+      await t.failed(1);
+      await t.harness.drain();
+      expect(await t.state()).toEqual(atSource());
+      expect(t.delivered).toEqual([]);
+    });
+
     it("starts a message that arrives during a rollback only once the source is back", async () => {
       const next = Promise.withResolvers<"waits" | "starts">();
       let paused = false;
@@ -5371,7 +5439,12 @@ describe("ProviderCommandReactor", () => {
         expect(await t.state()).toEqual(atSource());
         await t.send("next");
         await waitFor(() => t.delivered.length === 1);
-        expect(t.delivered).toEqual([{ id: "source", input: "next" }]);
+        // The stopped rotation never began, so the next message still owes one.
+        expect(t.delivered).toEqual([
+          target === "no turn"
+            ? { id: "replacement-1", input: expect.stringContaining("next") }
+            : { id: "source", input: "next" },
+        ]);
       },
     );
 
@@ -6717,7 +6790,9 @@ describe("ProviderCommandReactor", () => {
       const expected =
         scenario === "rotate" || scenario === "global"
           ? "completed"
-          : scenario === "spawn-stop" || scenario === "spawn-hold"
+          : scenario === "spawn-stop" ||
+              scenario === "spawn-hold" ||
+              scenario === "rollback-stopped"
             ? "cancelled"
             : scenario.startsWith("rollback") ||
                 scenario === "binding-failed" ||
@@ -6771,7 +6846,9 @@ describe("ProviderCommandReactor", () => {
       }
       if (scenario.startsWith("rollback-")) {
         expect(harness.sendTurn).not.toHaveBeenCalled();
-        expect((await readThread(harness))?.session?.status).toBe("error");
+        expect((await readThread(harness))?.session?.status).toBe(
+          scenario === "rollback-stopped" ? "stopped" : "error",
+        );
         const restored = Option.getOrThrow(
           await harness.runEffect(harness.sessionDirectory.getBinding(threadId)),
         );

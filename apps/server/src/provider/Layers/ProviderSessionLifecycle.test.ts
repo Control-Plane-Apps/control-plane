@@ -6,6 +6,7 @@
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ApprovalRequestId,
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -89,7 +90,12 @@ const makeFakeAgents = () => {
     ThreadId,
     { readonly entered: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
   >();
+  const lookupGates = new Map<
+    ThreadId,
+    { readonly entered: Deferred.Deferred<void>; readonly release: Deferred.Deferred<void> }
+  >();
   const starts: Array<ThreadId> = [];
+  const sent: Array<ThreadId> = [];
   const notFound = (threadId: ThreadId) =>
     new ProviderAdapterSessionNotFoundError({ provider, threadId });
 
@@ -129,9 +135,12 @@ const makeFakeAgents = () => {
     startSession: launch,
     sendTurn: (input) =>
       running.has(input.threadId)
-        ? Effect.succeed({
-            threadId: input.threadId,
-            turnId: TurnId.make(`turn-${input.threadId}`),
+        ? Effect.sync(() => {
+            sent.push(input.threadId);
+            return {
+              threadId: input.threadId,
+              turnId: TurnId.make(`turn-${input.threadId}`),
+            };
           })
         : Effect.fail(notFound(input.threadId)),
     interruptTurn: () => Effect.void,
@@ -147,7 +156,16 @@ const makeFakeAgents = () => {
         if (!running.delete(threadId)) return yield* notFound(threadId);
       }),
     listSessions: () => Effect.sync(() => [...running.values()].map((agent) => agent.session)),
-    hasSession: (threadId) => Effect.sync(() => running.has(threadId)),
+    hasSession: (threadId) =>
+      Effect.gen(function* () {
+        const gate = lookupGates.get(threadId);
+        if (gate) {
+          lookupGates.delete(threadId);
+          yield* Deferred.succeed(gate.entered, undefined);
+          yield* Deferred.await(gate.release);
+        }
+        return running.has(threadId);
+      }),
     readThread: (threadId) => Effect.succeed({ threadId, turns: [] }),
     // Claude rewinds by replacing its process inside the adapter.
     rollbackThread: (threadId) =>
@@ -166,6 +184,12 @@ const makeFakeAgents = () => {
     adapter,
     running,
     starts,
+    sent,
+    /** Pauses the next look at whether this thread's agent is running. */
+    holdLookup: (threadId: ThreadId) =>
+      Effect.all({ entered: Deferred.make<void>(), release: Deferred.make<void>() }).pipe(
+        Effect.tap((gate) => Effect.sync(() => lookupGates.set(threadId, gate))),
+      ),
     script: (threadId: ThreadId) =>
       makeLaunch.pipe(
         Effect.tap((next) =>
@@ -437,6 +461,34 @@ describe("stopping a session that is still starting", () => {
     }),
   );
 
+  for (const operation of ["approval reply", "interrupt", "compaction"] as const) {
+    lifecycleTest(`is not undone by an ${operation} that was about to resume`, (agents, h) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`stop-before-resume-${operation.replace(" ", "-")}`);
+        yield* h.persistBinding(threadId);
+        const lookup = yield* agents.holdLookup(threadId);
+        const about = yield* (
+          operation === "interrupt"
+            ? h.service.interruptTurn({ threadId })
+            : operation === "compaction"
+              ? h.service.compactThread(threadId)
+              : h.service.respondToRequest({
+                  threadId,
+                  requestId: ApprovalRequestId.make("request"),
+                  decision: "accept",
+                })
+        ).pipe(Effect.exit, Effect.forkChild);
+        yield* Deferred.await(lookup.entered);
+        yield* h.service.stopSession({ threadId });
+        yield* Deferred.succeed(lookup.release, undefined);
+
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(about)));
+        assert.deepEqual(agents.starts, []);
+        yield* expectNothingRunning(agents, h, threadId, undefined);
+      }),
+    );
+  }
+
   lifecycleTest("leaves the start alone when the stop is refused", (agents, h) =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("refused-stop");
@@ -451,6 +503,116 @@ describe("stopping a session that is still starting", () => {
       assert.isTrue(Exit.isFailure(refused));
       yield* releaseLaunch(launch);
 
+      yield* Fiber.join(resuming);
+      yield* expectRunningWithCredential(agents, h, threadId);
+    }),
+  );
+});
+
+describe("interrupting a session that is still starting", () => {
+  for (const point of ["entered", "registered"] as const) {
+    lifecycleTest(`cancels a resume and its turn (${point})`, (agents, h) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`interrupt-${point}`);
+        yield* h.persistBinding(threadId);
+        const launch = yield* agents.script(threadId);
+        const resuming = yield* h.resume(threadId).pipe(Effect.exit, Effect.forkChild);
+        if (point === "registered") yield* Deferred.succeed(launch.register, undefined);
+        yield* Deferred.await(launch[point]);
+        const token = spawnToken(threadId);
+
+        // The agent never finishes starting, so waiting for it would hang here.
+        yield* h.service.interruptTurn({ threadId });
+
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(resuming)));
+        assert.deepEqual(agents.sent, []);
+        yield* expectNothingRunning(agents, h, threadId, token);
+        const binding = Option.getOrThrow(yield* h.directory.getBinding(threadId));
+        assert.equal(binding.status, "stopped");
+      }),
+    );
+  }
+
+  lifecycleTest("keeps back a turn whose agent has only just resumed", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("interrupt-before-dispatch");
+      yield* h.persistBinding(threadId);
+      const resumed = yield* Deferred.make<void>();
+      const dispatch = yield* Deferred.make<void>();
+      const sending = yield* h.service
+        .sendTurn(
+          { threadId, input: "Continue where you left off." },
+          {
+            phaseAuthorized: Deferred.succeed(resumed, undefined).pipe(
+              Effect.andThen(Deferred.await(dispatch)),
+              Effect.as(true),
+            ),
+          },
+        )
+        .pipe(Effect.exit, Effect.forkChild);
+      yield* Deferred.await(resumed);
+
+      yield* h.service.interruptTurn({ threadId });
+      yield* Deferred.succeed(dispatch, undefined);
+
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(sending)));
+      assert.deepEqual(agents.sent, []);
+      yield* expectRunningWithCredential(agents, h, threadId);
+    }),
+  );
+
+  lifecycleTest("does not cancel it for an older turn, or wait for it", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("interrupt-older-turn");
+      yield* h.persistBinding(threadId);
+      const launch = yield* agents.script(threadId);
+      const resuming = yield* h.resume(threadId).pipe(Effect.forkChild);
+      yield* Deferred.await(launch.entered);
+
+      yield* h.service.interruptTurn({ threadId }, { olderTurn: true });
+      yield* releaseLaunch(launch);
+
+      yield* Fiber.join(resuming);
+      assert.deepEqual(agents.sent, [threadId]);
+      yield* expectRunningWithCredential(agents, h, threadId);
+    }),
+  );
+});
+
+describe("the start time limit", () => {
+  for (const path of ["start", "resume"] as const) {
+    lifecycleTest(`ends a ${path} that never finishes and frees the thread`, (agents, h) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`limit-${path}`);
+        if (path === "resume") yield* h.persistBinding(threadId);
+        const launch = yield* agents.script(threadId);
+        const begin: Effect.Effect<unknown, ProviderServiceError> =
+          path === "start" ? h.start(threadId) : h.resume(threadId);
+        const starting = yield* begin.pipe(Effect.flip, Effect.orDie, Effect.forkChild);
+        yield* Deferred.await(launch.entered);
+        const token = spawnToken(threadId);
+
+        yield* TestClock.adjust("5 minutes");
+
+        const error = yield* Fiber.join(starting);
+        assert.include(error.message, "did not finish starting within 5 minutes");
+        yield* expectNothingRunning(agents, h, threadId, token);
+        assert.isFalse(yield* h.service.isSessionBusy(threadId));
+        yield* begin;
+        yield* expectRunningWithCredential(agents, h, threadId);
+      }),
+    );
+  }
+
+  lifecycleTest("leaves a slow start that is still within it alone", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("limit-slow");
+      yield* h.persistBinding(threadId);
+      const launch = yield* agents.script(threadId);
+      const resuming = yield* h.resume(threadId).pipe(Effect.forkChild);
+      yield* Deferred.await(launch.entered);
+      yield* TestClock.adjust("4 minutes");
+      yield* releaseLaunch(launch);
       yield* Fiber.join(resuming);
       yield* expectRunningWithCredential(agents, h, threadId);
     }),
@@ -582,6 +744,76 @@ describe("the reaper", () => {
         yield* Fiber.join(resuming);
       }),
     { maxIdleSessions: 1 },
+  );
+
+  lifecycleTest("does not wait for a session that is starting", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("idle-stop-starting");
+      const launch = yield* agents.script(threadId);
+      const starting = yield* h.start(threadId).pipe(Effect.forkChild);
+      yield* Deferred.await(launch.entered);
+      const idleStop = yield* h.service
+        .stopIdleSession(threadId, Effect.succeed(true))
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isDefined(idleStop.pollUnsafe(), "it must not queue behind the start");
+      assert.isFalse(yield* Fiber.join(idleStop));
+      yield* releaseLaunch(launch);
+      yield* Fiber.join(starting);
+      yield* expectRunningWithCredential(agents, h, threadId);
+    }),
+  );
+
+  lifecycleTest("spares a session that is resumed while the sweep is checking it", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("idle-stop-resumed");
+      yield* h.start(threadId);
+      const token = agents.running.get(threadId)?.token;
+      const checking = yield* Deferred.make<void>();
+      const checked = yield* Deferred.make<void>();
+      const idleStop = yield* h.service
+        .stopIdleSession(
+          threadId,
+          Deferred.succeed(checking, undefined).pipe(
+            Effect.andThen(Deferred.await(checked)),
+            Effect.as(true),
+          ),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(checking);
+      const resuming = yield* h.resume(threadId).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(checked, undefined);
+
+      assert.isFalse(yield* Fiber.join(idleStop));
+      yield* Fiber.join(resuming);
+      assert.deepEqual(agents.starts, [threadId]);
+      assert.isTrue(yield* h.works(token));
+    }),
+  );
+
+  lifecycleTest("spares a session whose turn is still on its way to the agent", (agents, h) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("sweep-during-send");
+      yield* h.start(threadId);
+      const routed = yield* Deferred.make<void>();
+      const dispatch = yield* Deferred.make<void>();
+      const sending = yield* h.service
+        .sendTurn(
+          { threadId, input: "Continue." },
+          {
+            phaseAuthorized: Deferred.succeed(routed, undefined).pipe(
+              Effect.andThen(Deferred.await(dispatch)),
+              Effect.as(true),
+            ),
+          },
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(routed);
+      yield* h.sweepAt(INACTIVITY_MS * 10);
+      yield* expectRunningWithCredential(agents, h, threadId);
+      yield* Deferred.succeed(dispatch, undefined);
+      yield* Fiber.join(sending);
+      assert.deepEqual(agents.sent, [threadId]);
+    }),
   );
 
   lifecycleTest("spares a session that resumed after the sweep judged it idle", (agents, h) =>

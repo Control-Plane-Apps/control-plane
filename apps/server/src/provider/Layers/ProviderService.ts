@@ -77,6 +77,7 @@ import {
   withMetrics,
 } from "../../observability/Metrics.ts";
 import {
+  ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   type ProviderAdapterError,
   ProviderValidationError,
@@ -243,6 +244,13 @@ function compactAccessibilityForPrompt(
 
 /** How long a manual context compaction may run before ProviderService gives up on it. */
 const COMPACTION_COMPLETION_TIMEOUT = "10 minutes";
+/**
+ * The longest one start or resume may take, not counting the wait for its turn.
+ * The slowest step with its own limit is an ACP agent loading a long
+ * conversation, at 90 seconds. This leaves over three minutes for the rest, so
+ * it only ends an agent that will never answer.
+ */
+const SESSION_START_TIMEOUT_MINUTES = 5;
 
 interface PendingCompaction {
   readonly completion: Deferred.Deferred<string>;
@@ -1019,39 +1027,58 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   // it is gone, so interleaving two of these leaves a live agent holding a
   // revoked credential.
   const sessionLocks = makeKeyedSemaphore<ThreadId>();
-  // Starts and sends in progress. Completing an entry tells it that a stop has
-  // taken over the thread. While a thread has entries it is never idle.
-  const sessionWork = new Map<ThreadId, Set<Deferred.Deferred<void>>>();
+  // Starts and sends in progress. While a thread has entries it is never idle.
+  // Completing `stop` tells an entry that a stop has taken over the thread.
+  interface SessionWork {
+    readonly stop: Deferred.Deferred<void>;
+    readonly isSend: boolean;
+  }
+  const sessionWork = new Map<ThreadId, Set<SessionWork>>();
+  const cancelWork = (threadId: ThreadId, which: (work: SessionWork) => boolean) =>
+    Effect.forEach(
+      [...(sessionWork.get(threadId) ?? [])].filter(which),
+      (work) => Deferred.succeed(work.stop, undefined),
+      { discard: true },
+    );
   const withSessionWork = <A, E, R>(
     threadId: ThreadId,
     operation: string,
-    use: (stopped: Effect.Effect<never, ProviderValidationError>) => Effect.Effect<A, E, R>,
+    use: (work: {
+      /** Fails once a stop takes over. */
+      readonly stopped: Effect.Effect<never, ProviderValidationError>;
+      /** Fails if a stop already has. */
+      readonly checkStopped: Effect.Effect<void, ProviderValidationError>;
+    }) => Effect.Effect<A, E, R>,
+    isSend = false,
   ) =>
     Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const stop = Deferred.makeUnsafe<void>();
+      Effect.sync((): SessionWork => {
+        const entry = { stop: Deferred.makeUnsafe<void>(), isSend };
         const work = sessionWork.get(threadId) ?? new Set();
-        sessionWork.set(threadId, work.add(stop));
-        return stop;
+        sessionWork.set(threadId, work.add(entry));
+        return entry;
       }),
-      (stop) =>
-        use(
-          Deferred.await(stop).pipe(
-            Effect.andThen(
-              Effect.fail(
-                new ProviderValidationError({
-                  operation,
-                  issue: "The session was stopped while it was starting.",
-                  stoppedWhileStarting: true,
-                }),
-              ),
+      ({ stop }) => {
+        const stopped = Deferred.await(stop).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderValidationError({
+                operation,
+                issue: "The session was stopped while it was starting.",
+                stoppedWhileStarting: true,
+              }),
             ),
           ),
-        ),
-      (stop) =>
+        );
+        return use({
+          stopped,
+          checkStopped: Effect.suspend(() => (Deferred.isDoneUnsafe(stop) ? stopped : Effect.void)),
+        });
+      },
+      (entry) =>
         Effect.sync(() => {
           const work = sessionWork.get(threadId);
-          work?.delete(stop);
+          work?.delete(entry);
           if (work?.size === 0) sessionWork.delete(threadId);
         }),
     );
@@ -1065,9 +1092,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     operation: string,
     change: Effect.Effect<A, E, R>,
   ) =>
-    withSessionWork(threadId, operation, (stopped) =>
-      Effect.raceFirst(sessionLocks.withPermit(threadId, change), stopped),
+    withSessionWork(threadId, operation, ({ stopped, checkStopped }) =>
+      Effect.raceFirst(
+        sessionLocks.withPermit(threadId, checkStopped.pipe(Effect.andThen(change))),
+        stopped,
+      ),
     );
+  // Threads whose agent is being started or resumed right now, whichever
+  // caller asked for it. Only the holder of the thread's session lock adds one.
+  const startingThreads = new Set<ThreadId>();
 
   const clearMcpSession = (threadId: ThreadId) =>
     McpSessionRegistry.revokeActiveMcpThread(threadId).pipe(
@@ -1426,7 +1459,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       const persistedCwd = readPersistedCwd(input.binding.runtimePayload);
       const persistedModelSelection = readPersistedModelSelection(input.binding.runtimePayload);
 
-      return yield* Effect.gen(function* () {
+      const resume = Effect.gen(function* () {
         yield* prepareMcpSession(input.binding.threadId, bindingInstanceId);
         const resumed = yield* adapter.startSession({
           threadId: input.binding.threadId,
@@ -1455,7 +1488,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           hasResumeCursor: resumed.resumeCursor !== undefined,
         });
         return { adapter, session: resumed } as const;
-      }).pipe(Effect.onError(() => abandonStart(input.binding.threadId)));
+      });
+      return yield* launchAgent(input.binding.threadId, input.binding.provider, resume);
     }).pipe(
       withMetrics({
         counter: providerSessionsTotal,
@@ -1517,12 +1551,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     } as const;
   });
 
+  // Counts as work from before the binding is read, so a stop that lands during
+  // the read is noticed instead of being undone by the resume that follows.
   const resolveRoutableSession = (input: Parameters<typeof routeSession>[0]) =>
-    routeSession({ ...input, allowRecovery: false }).pipe(
-      Effect.flatMap((routed) =>
-        routed.isActive || !input.allowRecovery
-          ? Effect.succeed(routed)
-          : changeSession(input.threadId, input.operation, routeSession(input)),
+    withSessionWork(input.threadId, input.operation, ({ checkStopped }) =>
+      routeSession({ ...input, allowRecovery: false }).pipe(
+        Effect.flatMap((routed) =>
+          routed.isActive || !input.allowRecovery
+            ? Effect.succeed(routed)
+            : changeSession(
+                input.threadId,
+                input.operation,
+                checkStopped.pipe(Effect.andThen(routeSession(input))),
+              ),
+        ),
       ),
     );
 
@@ -1567,6 +1609,32 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   // credential was revoked when this start was issued its own.
   const abandonStart = (threadId: ThreadId) =>
     stopStaleSessionsForThread({ threadId }).pipe(Effect.andThen(clearMcpSession(threadId)));
+
+  /** Every agent launch goes through here, so none can hold its thread forever. */
+  const launchAgent = <A, E, R>(
+    threadId: ThreadId,
+    launchedProvider: ProviderDriverKind,
+    launch: Effect.Effect<A, E, R>,
+  ) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => startingThreads.add(threadId)),
+      () =>
+        launch.pipe(
+          Effect.timeoutOrElse({
+            duration: `${SESSION_START_TIMEOUT_MINUTES} minutes`,
+            orElse: () =>
+              Effect.fail(
+                new ProviderAdapterProcessError({
+                  provider: launchedProvider,
+                  threadId,
+                  detail: `The agent did not finish starting within ${SESSION_START_TIMEOUT_MINUTES} minutes, so it was stopped. Send your message again to retry.`,
+                }),
+              ),
+          }),
+          Effect.onError(() => abandonStart(threadId)),
+        ),
+      () => Effect.sync(() => startingThreads.delete(threadId)),
+    );
 
   const startSession: ProviderServiceMethod<"startSession"> = Effect.fn("startSession")(
     function* (threadId, rawInput, options) {
@@ -1676,7 +1744,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         }
         const adapter = yield* registry.getByInstance(resolvedInstanceId);
         yield* clearTurnAnalyticsSession(resolvedInstanceId, threadId);
-        return yield* Effect.gen(function* () {
+        const launch = Effect.gen(function* () {
           yield* prepareMcpSession(threadId, resolvedInstanceId);
           const session = yield* adapter.startSession({
             ...input,
@@ -1728,7 +1796,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           }
 
           return sessionWithInstance;
-        }).pipe(Effect.onError(() => abandonStart(threadId)));
+        });
+        return yield* launchAgent(threadId, resolvedProvider, launch);
       });
       return yield* changeSession(threadId, "ProviderService.startSession", start).pipe(
         withMetrics({
@@ -1862,13 +1931,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
     let metricProvider = "unknown";
     let metricModel = input.modelSelection?.model;
-    // The agent this send routes to must not be reaped before the turn reaches it.
-    return yield* withSessionWork(input.threadId, "ProviderService.sendTurn", () =>
+    const send = (checkStopped: Effect.Effect<void, ProviderValidationError>) =>
       Effect.gen(function* () {
         const routed = yield* changeSession(
           input.threadId,
           "ProviderService.sendTurn",
           Effect.gen(function* () {
+            yield* checkStopped;
             const current = yield* routeSession({
               threadId: input.threadId,
               operation: "ProviderService.sendTurn",
@@ -2020,6 +2089,8 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                     issue: `Assignment requires ${required}. ${routed.adapter.provider} ${unavailable ?? (actual ? "reported " + actual + " with an incompatible selection" : "could not verify the active model")}. No work was sent.`,
                   });
               }
+              // Last chance for a Stop to keep the turn from the agent.
+              yield* checkStopped;
               const turn = yield* guard?.requiredModel !== undefined
                 ? routed.adapter
                     .sendTurn(input, beforeDispatch, guard.requiredModel)
@@ -2070,7 +2141,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           hasInput: typeof input.input === "string" && input.input.trim().length > 0,
         });
         return turn;
-      }),
+      });
+    // The agent this send routes to must not be reaped before the turn reaches it.
+    return yield* withSessionWork(
+      input.threadId,
+      "ProviderService.sendTurn",
+      ({ checkStopped }) => send(checkStopped),
+      true,
     ).pipe(
       withMetrics({
         counter: providerTurnsTotal,
@@ -2227,7 +2304,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   );
 
   const interruptTurn: ProviderServiceMethod<"interruptTurn"> = Effect.fn("interruptTurn")(
-    function* (rawInput) {
+    function* (rawInput, options) {
       const input = yield* decodeInputOrValidationError({
         operation: "ProviderService.interruptTurn",
         schema: ProviderInterruptTurnInput,
@@ -2235,6 +2312,24 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       });
       let metricProvider = "unknown";
       return yield* Effect.gen(function* () {
+        const starting =
+          startingThreads.has(input.threadId) ||
+          (sessionWork.has(input.threadId) &&
+            !(yield* routeSession({
+              threadId: input.threadId,
+              operation: "ProviderService.interruptTurn",
+              allowRecovery: false,
+            }).pipe(
+              Effect.map((routed) => routed.isActive),
+              Effect.orElseSucceed(() => false),
+            )));
+        // A starting agent has no turn yet. The interrupt is for the turn that
+        // is waiting on the start, unless it names one that has already ended.
+        if (starting)
+          return yield* options?.olderTurn
+            ? Effect.void
+            : stopSession({ threadId: input.threadId });
+        if (!options?.olderTurn) yield* cancelWork(input.threadId, (work) => work.isSend);
         const routed = yield* resolveRoutableSession({
           threadId: input.threadId,
           operation: "ProviderService.interruptTurn",
@@ -2433,19 +2528,15 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
       const canceling = sessionWork.has(input.threadId);
       if (canceling) {
         if (check) yield* check;
-        yield* Effect.forEach(
-          [...(sessionWork.get(input.threadId) ?? [])],
-          (stop) => Deferred.succeed(stop, undefined),
-          { discard: true },
-        );
+        yield* cancelWork(input.threadId, () => true);
       }
       // The canceled start releases the lock only after its agent is gone.
       yield* sessionLocks.withPermit(
         input.threadId,
         Effect.gen(function* () {
           // A thread's first start has no binding until it completes, so once
-          // it is canceled there is nothing left to stop.
-          if (canceling && Option.isNone(yield* directory.getBinding(input.threadId))) return;
+          // it is canceled, here or by its caller, there is nothing left to stop.
+          if (Option.isNone(yield* directory.getBinding(input.threadId))) return;
           yield* stopLockedSession(input, reason, check, beforeDispatch);
         }),
       );

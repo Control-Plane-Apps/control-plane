@@ -109,6 +109,8 @@ const makeProvider = (
       record(`send ${threadId}`).pipe(
         Effect.as({ threadId, turnId: TurnId.make(`turn-${threadId}`) }),
       ),
+    interruptTurn: ({ threadId }, options) =>
+      record(`interrupt ${threadId}${options?.olderTurn ? " older" : ""}`).pipe(Effect.asVoid),
     stopSession: ({ threadId }) =>
       Effect.gen(function* () {
         yield* record(`stop ${threadId}`);
@@ -195,6 +197,18 @@ const stopThread = (threadId: string) =>
       type: "thread.session.stop",
       commandId: CommandId.make(`stop-${threadId}`),
       threadId: ThreadId.make(threadId),
+      createdAt,
+    });
+  });
+
+const interruptThread = (threadId: string, turnId?: string) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* engine.dispatch({
+      type: "thread.turn.interrupt",
+      commandId: CommandId.make(`interrupt-${threadId}`),
+      threadId: ThreadId.make(threadId),
+      ...(turnId ? { turnId: TurnId.make(turnId) } : {}),
       createdAt,
     });
   });
@@ -306,10 +320,74 @@ describe("ProviderCommandReactor thread isolation", () => {
     }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
   });
 
-  it.live("holds a Stop behind the same thread's start and keeps drain open", () => {
+  for (const stop of ["session stop", "interrupt"] as const) {
+    it.live(`ends a start that never returns on ${stop}, without sending its message`, () => {
+      let hang = true;
+      const fake = makeProvider({ onStart: () => (hang ? Effect.never : Effect.void) });
+      return Effect.gen(function* () {
+        yield* createThread("stuck");
+        const reactor = yield* ProviderCommandReactor;
+        yield* reactor.start();
+        yield* sendMessage("stuck");
+        yield* fake.called("start stuck");
+        yield* stop === "interrupt" ? interruptThread("stuck") : stopThread("stuck");
+        yield* reactor.drain;
+        assert.deepStrictEqual(fake.calls, ["start stuck", "stop stuck"]);
+        const sql = yield* SqlClient.SqlClient;
+        assert.deepStrictEqual(
+          yield* sql`SELECT status, active_turn_id, last_error FROM projection_thread_sessions
+            WHERE thread_id = 'stuck'`,
+          [{ status: "stopped", active_turn_id: null, last_error: null }],
+        );
+        assert.deepStrictEqual(
+          yield* sql`SELECT kind, summary FROM projection_thread_activities
+            WHERE thread_id = 'stuck'`,
+          [{ kind: "provider.turn.start.failed", summary: "Message was not sent" }],
+        );
+        assert.deepStrictEqual(
+          yield* sql`SELECT state FROM projection_turns WHERE thread_id = 'stuck'`,
+          [],
+        );
+        // The Stop covers only what came before it.
+        hang = false;
+        yield* sendMessage("stuck", 2);
+        yield* fake.called("send stuck");
+      }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+    });
+  }
+
+  it.live("leaves a start alone when the interrupt names an older turn", () => {
     const release = Deferred.makeUnsafe<void>();
+    const fake = makeProvider({ onStart: () => Deferred.await(release) });
+    return Effect.gen(function* () {
+      yield* createThread("first");
+      yield* createThread("second");
+      const reactor = yield* ProviderCommandReactor;
+      yield* reactor.start();
+      yield* sendMessage("first");
+      yield* fake.called("start first");
+      yield* interruptThread("first", "older-turn");
+      // Accepted after the interrupt, so the interrupt had its chance to act.
+      yield* sendMessage("second");
+      yield* fake.called("start second");
+      yield* Deferred.succeed(release, undefined);
+      yield* fake.called("send first");
+      yield* fake.called("interrupt first older");
+    }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
+  });
+
+  it.live("holds a Stop until the start it ended has cleaned up and keeps drain open", () => {
+    const release = Deferred.makeUnsafe<void>();
+    const cleaning = Deferred.makeUnsafe<void>();
     const fake = makeProvider({
-      onStart: (threadId) => (threadId === "first" ? Deferred.await(release) : Effect.void),
+      onStart: (threadId) =>
+        threadId === "first"
+          ? Effect.never.pipe(
+              Effect.onInterrupt(() =>
+                Deferred.succeed(cleaning, undefined).pipe(Effect.andThen(Deferred.await(release))),
+              ),
+            )
+          : Effect.void,
     });
     return Effect.gen(function* () {
       yield* createThread("first");
@@ -319,6 +397,7 @@ describe("ProviderCommandReactor thread isolation", () => {
       yield* sendMessage("first");
       yield* fake.called("start first");
       yield* stopThread("first");
+      yield* Deferred.await(cleaning);
       yield* sendMessage("second");
       yield* fake.called("send second");
       const drained = yield* Effect.forkChild(reactor.drain);
@@ -327,7 +406,8 @@ describe("ProviderCommandReactor thread isolation", () => {
       assert.notInclude(fake.calls, "stop first");
       yield* Deferred.succeed(release, undefined);
       yield* Fiber.join(drained);
-      assert.isBelow(fake.calls.indexOf("started first"), fake.calls.indexOf("stop first"));
+      assert.include(fake.calls, "stop first");
+      assert.notInclude(fake.calls, "send first");
     }).pipe(Effect.scoped, Effect.provide(runtime(fake)));
   });
 

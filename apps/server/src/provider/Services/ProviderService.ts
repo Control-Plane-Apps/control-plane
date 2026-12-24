@@ -70,10 +70,14 @@ export interface ProviderServiceShape {
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
-   * Interrupt a running provider turn.
+   * Interrupt a running provider turn. While the agent is still starting there
+   * is no turn yet, so this cancels the start as `stopSession` does, and a turn
+   * that has not reached the agent is not sent. `olderTurn` marks an interrupt
+   * aimed at an earlier turn, which leaves both alone.
    */
   readonly interruptTurn: (
     input: ProviderInterruptTurnInput,
+    options?: { readonly olderTurn?: boolean },
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
