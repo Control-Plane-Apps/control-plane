@@ -1,0 +1,102 @@
+// @effect-diagnostics nodeBuiltinImport:off - hashes and removes temporary fixture files.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import {
+  FAILED_DELIVERIES,
+  generateFixture,
+  RETRIED_DELIVERIES,
+} from "./LargeDatabaseFixture.integration.ts";
+import { measureStalls, stallFailures } from "./LargeDatabaseStalls.integration.ts";
+
+const temporaryDirectory = Effect.acquireRelease(
+  Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-large-db-"))),
+  (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true, force: true })),
+);
+
+const hashRows = (file: string) => {
+  const db = new NodeSqlite.DatabaseSync(file, { readOnly: true });
+  try {
+    const hash = NodeCrypto.createHash("sha256");
+    for (const table of [
+      "orchestration_events",
+      "orchestration_command_receipts",
+      "projection_thread_messages",
+      "projection_thread_activities",
+      "projection_turns",
+      "projection_threads",
+      "provider_session_runtime",
+    ]) {
+      for (const row of db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).iterate()) {
+        hash.update(JSON.stringify(row));
+      }
+    }
+    return hash.digest("hex");
+  } finally {
+    db.close();
+  }
+};
+
+it.live("writes the same rows for the same seed, with the long thread's failed deliveries", () =>
+  Effect.gen(function* () {
+    const directory = yield* temporaryDirectory;
+    const first = NodePath.join(directory, "first.sqlite");
+    const second = NodePath.join(directory, "second.sqlite");
+    const other = NodePath.join(directory, "other.sqlite");
+    const manifest = yield* generateFixture(first, "small", 1);
+    expect(yield* generateFixture(second, "small", 1)).toEqual(manifest);
+    yield* generateFixture(other, "small", 2);
+    expect(hashRows(second)).toBe(hashRows(first));
+    expect(hashRows(other)).not.toBe(hashRows(first));
+
+    const db = new NodeSqlite.DatabaseSync(first, { readOnly: true });
+    const failed = db
+      .prepare(`WITH failed AS (
+          SELECT DISTINCT json_extract(payload_json, '$.requestId') AS id
+          FROM projection_thread_activities
+          WHERE thread_id = ? AND kind = 'provider.turn.start.failed'
+        )
+        SELECT
+          (SELECT COUNT(*) FROM failed
+            JOIN orchestration_command_receipts ON command_id = 'cp-start:' || id) AS started,
+          (SELECT COUNT(*) FROM failed
+            JOIN orchestration_command_receipts ON command_id = 'cp-retry:' || id) AS retried,
+          (SELECT COUNT(*) FROM failed
+            JOIN projection_turns ON pending_message_id = id) AS turns`)
+      .get(manifest.longThreadId);
+    db.close();
+    expect({ ...failed }).toEqual({
+      started: FAILED_DELIVERIES,
+      retried: RETRIED_DELIVERIES,
+      turns: 0,
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.live("answers every delivery case correctly and drains old history", () =>
+  Effect.gen(function* () {
+    const directory = yield* temporaryDirectory;
+    const file = NodePath.join(directory, "state.sqlite");
+    const manifest = yield* generateFixture(file, "small", 1);
+    const report = yield* measureStalls(file, directory, manifest, {
+      limits: { statementMs: 250, stallMs: 500 },
+      warmRuns: 0,
+      maxSweeps: 200,
+      maxSweepSeconds: 100,
+    });
+    expect(report.wrongResults).toEqual([]);
+    expect(report.sweeps.exhausted).toBe(true);
+    // Timing is judged only by the release check. This proves that time is recorded at all.
+    expect(stallFailures(report, { statementMs: 0, stallMs: 0 })).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^hasHeldDelivery long thread: one statement/),
+      ]),
+    );
+  }).pipe(Effect.scoped),
+);
