@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodePath from "node:path";
+import { ProjectId } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -12,6 +13,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect } from "vite-plus/test";
 
 import { ServerConfig } from "../config.ts";
+import { makeAgentPushQueries } from "../orchestration/agentPushes.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { DatabaseRetention, DatabaseRetentionLive } from "./DatabaseRetention.ts";
 import {
@@ -235,8 +237,8 @@ const EVENTS = ["orchestration_events", "stream_id = 't'"] as const;
 const RECEIPTS = ["orchestration_command_receipts", "aggregate_id = 't'"] as const;
 const child = (table: string) => [table, "thread_id = 't'"] as const;
 const ARCHIVED_TABLES = [
-  EVENTS,
   child("projection_thread_messages"),
+  EVENTS,
   child("projection_thread_activities"),
   child("projection_turns"),
   child("projection_thread_proposed_plans"),
@@ -303,11 +305,67 @@ describe("retention rechecks a thread at every delete", () => {
           expect(kept[at]).toBeGreaterThanOrEqual(ROWS - 50);
           expect(kept[at]).toBeLessThan(ROWS);
           expect(kept.slice(at + 1)).toEqual([...Array(5 - at).fill(ROWS), 1]);
+          // Messages never outlive what tells whether they may still start a turn.
+          if (at > 0) expect(kept[0]).toBe(0);
           const [history] = yield* sql`SELECT archived_at AS "archivedAt",
               pruned_message_count AS "messages" FROM thread_provider_history_index`;
-          expect(history).toEqual({ archivedAt: null, messages: ROWS - kept[1]! });
+          expect(history).toEqual({ archivedAt: null, messages: ROWS - kept[0]! });
         }),
       ),
+  );
+
+  it.effect.each(["projection_thread_messages", "orchestration_events"])(
+    "a cancelled result stays cancelled when its thread is unarchived while %s are deleted",
+    (table) =>
+      run(({ sql, seed, onDelete, count, sweep }) =>
+        Effect.gen(function* () {
+          const pending = makeAgentPushQueries(sql)
+            .listDeliveries(ProjectId.make("proj-1"))
+            .pipe(Effect.map((deliveries) => deliveries.length));
+          yield* seed.thread("t", "live");
+          yield* seed.heldDelivery("t");
+          yield* sql`UPDATE orchestration_command_receipts SET result_sequence = 0`;
+          // The last message to go. The event that cancels it is the first event to go.
+          yield* sql`UPDATE projection_thread_messages SET created_at = '2026-04-02T12:00:00.000Z'`;
+          expect(yield* pending).toBe(1);
+          yield* sql`INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id,
+              stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json)
+            VALUES ('settled', 'thread', 't', 0, 'thread.settled', ${oldIso}, 'client', '{}', '{}')`;
+          expect(yield* pending).toBe(0);
+          yield* seed.events("t");
+          yield* seed.messages("t");
+          yield* sql`UPDATE projection_threads SET archived_at = ${oldIso}`;
+          yield* onDelete(
+            table,
+            "1",
+            "UPDATE projection_threads SET archived_at = NULL WHERE thread_id = 't'",
+          );
+          // Several reads per table.
+          yield* sweep({ batchRows: 50 });
+          expect(yield* count("projection_threads", "archived_at IS NULL")).toBe(1);
+          expect(yield* pending).toBe(0);
+        }),
+      ),
+  );
+
+  it.effect("keeps the events of an archived thread whose messages cannot be read", () =>
+    run(({ sql, seed, count, sweep }) =>
+      Effect.gen(function* () {
+        yield* seed.thread("t", "archived");
+        yield* seed.events("t");
+        yield* seed.messages("t");
+        yield* seed.activities("t");
+        yield* sql`ALTER TABLE projection_thread_messages RENAME COLUMN created_at TO unreadable`;
+        yield* sweep();
+        expect(yield* count(...EVENTS)).toBe(ROWS);
+        expect(yield* count("projection_thread_activities", "1")).toBe(ROWS);
+        yield* sql`ALTER TABLE projection_thread_messages RENAME COLUMN unreadable TO created_at`;
+        yield* sweep();
+        expect(yield* count("projection_thread_messages", "1")).toBe(0);
+        expect(yield* count(...EVENTS)).toBe(0);
+        expect(yield* count("projection_thread_activities", "1")).toBe(0);
+      }),
+    ),
   );
 
   it.effect.each(SOFT_DELETED_TABLES.slice(0, -1).map(([table], at) => ({ table, at })))(

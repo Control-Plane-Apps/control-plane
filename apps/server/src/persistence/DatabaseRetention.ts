@@ -2492,7 +2492,8 @@ const make = Effect.gen(function* () {
                   }
 
                   const due = stillArchived(candidate.threadId, cutoffIso);
-                  // Set when it was unarchived or deleted. It keeps everything it still has.
+                  // Set when it was unarchived or deleted, or its messages cannot be read. It
+                  // keeps everything it still has.
                   let changed = false;
                   let threadDidWork = false;
                   /** Delete the rows of one kind that were just read. */
@@ -2575,7 +2576,52 @@ const make = Effect.gen(function* () {
                     latestTurnRow[0]?.assistantMessageId ?? null,
                   ].filter((id): id is string => Boolean(id));
 
+                  // Old messages go first, all of them, even if that takes several ticks. Events,
+                  // activities and turns tell whether an agent's message was cancelled, dropped or
+                  // answered. Without them it would count as new and start a turn if the thread is
+                  // unarchived before the rest is gone.
+                  let messagesDrained = false;
                   for (;;) {
+                    const oldMsgRows =
+                      keepMessageIds.length > 0
+                        ? yield* sql<{ readonly messageId: string }>`
+                            SELECT message_id AS "messageId"
+                            FROM projection_thread_messages
+                            WHERE thread_id = ${candidate.threadId}
+                              AND created_at < ${cutoffIso}
+                              AND message_id NOT IN ${sql.in(keepMessageIds)}
+                            ORDER BY created_at ASC
+                            LIMIT ${policy.batchRows}
+                          `.pipe(Effect.catch(() => Effect.succeed(null)))
+                        : yield* sql<{ readonly messageId: string }>`
+                            SELECT message_id AS "messageId"
+                            FROM projection_thread_messages
+                            WHERE thread_id = ${candidate.threadId}
+                              AND created_at < ${cutoffIso}
+                            ORDER BY created_at ASC
+                            LIMIT ${policy.batchRows}
+                          `.pipe(Effect.catch(() => Effect.succeed(null)));
+                    if (oldMsgRows === null) {
+                      changed = true;
+                      break;
+                    }
+                    threadPrunedMessages += yield* prune(
+                      "projection_thread_messages",
+                      "message_id",
+                      "projectionThreadMessages",
+                      oldMsgRows.map((r) => r.messageId),
+                    );
+                    if (changed) break;
+                    messagesDrained = oldMsgRows.length < policy.batchRows;
+                    if (messagesDrained) break;
+                    yield* pauseBetweenBatches();
+                    if (yield* overBudget()) {
+                      threadMoreRemaining = true;
+                      break;
+                    }
+                  }
+
+                  while (messagesDrained) {
                     let anyFullBatch = false;
 
                     const eventRows =
@@ -2640,34 +2686,6 @@ const make = Effect.gen(function* () {
                     }
                     eventAfterSequence = eventRows.at(-1)?.sequence ?? eventAfterSequence;
                     if (eventRows.length >= eventBatchRows) anyFullBatch = true;
-
-                    const oldMsgRows =
-                      keepMessageIds.length > 0
-                        ? yield* sql<{ readonly messageId: string }>`
-                            SELECT message_id AS "messageId"
-                            FROM projection_thread_messages
-                            WHERE thread_id = ${candidate.threadId}
-                              AND created_at < ${cutoffIso}
-                              AND message_id NOT IN ${sql.in(keepMessageIds)}
-                            ORDER BY created_at ASC
-                            LIMIT ${policy.batchRows}
-                          `.pipe(Effect.catch(() => Effect.succeed([])))
-                        : yield* sql<{ readonly messageId: string }>`
-                            SELECT message_id AS "messageId"
-                            FROM projection_thread_messages
-                            WHERE thread_id = ${candidate.threadId}
-                              AND created_at < ${cutoffIso}
-                            ORDER BY created_at ASC
-                            LIMIT ${policy.batchRows}
-                          `.pipe(Effect.catch(() => Effect.succeed([])));
-                    threadPrunedMessages += yield* prune(
-                      "projection_thread_messages",
-                      "message_id",
-                      "projectionThreadMessages",
-                      oldMsgRows.map((r) => r.messageId),
-                    );
-                    if (changed) break;
-                    if (oldMsgRows.length >= policy.batchRows) anyFullBatch = true;
 
                     const oldActivityRows = yield* sql<{ readonly activityId: string }>`
                       SELECT activity_id AS "activityId"
