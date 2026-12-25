@@ -2503,6 +2503,61 @@ for (const asker of ["peer", "home"] as const) {
         ),
     );
 
+  // The same with the record a real Stop leaves, whatever became of the first try.
+  for (const first of ["waited", "arrived", "was lost"] as const)
+    it.effect(
+      `an answer given up at a Stop goes again once (${asker} answers, first try ${first})`,
+      () =>
+        withTeam({ manager: "home", worker: "home" }, (team, link) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const pair = yield* askBack(team, link, { asker, asked: "peer" });
+            const asked = pair.asked.threadId;
+            const answer = (text: string) => pair.asker.message(asked, text);
+            if (first === "waited") {
+              yield* team.human(asked, "Own work");
+              yield* team.begin(asked, "own");
+              expect(yield* answer("The release branch.")).toMatchObject({ queued: true });
+            } else if (first === "arrived") {
+              link.race.loseReply = true;
+              yield* outcome(answer("The release branch."));
+              link.race.loseReply = false;
+              delete link.silent.read;
+              yield* team.begin(asked, "read");
+              yield* team.finish(asked, "read", "Noted");
+            } else {
+              link.refusals.push(new PeerError({ kind: "timeout", detail: "No reply." }));
+              yield* outcome(answer("The release branch."));
+              expect(link.refusals).toEqual([]);
+            }
+            yield* team.human(coordinator, "End it");
+            yield* team.begin(coordinator, "end");
+            yield* link.home(team.owner.stop(asked));
+            yield* team.poll;
+            yield* team.poll;
+            const records = yield* link.home(
+              sql<{ id: string }>`SELECT activity_id AS id FROM projection_thread_activities
+                WHERE kind = 'agent-send.failed'`,
+            );
+            expect(records).toHaveLength(1);
+            expect(records[0]!.id).toMatch(/^cp-queued-failed:.*:answer:/);
+            yield* team.human(asked, "Wake up");
+            yield* team.poll;
+            yield* team.begin(asked, "awake");
+            yield* team.finish(asked, "awake", "Awake");
+            yield* team.poll;
+            expect(yield* outcome(answer("No, main."))).toContain("may have arrived");
+            yield* answer("The release branch.");
+            expect(yield* answer("The release branch.")).toMatchObject({ duplicate: true });
+            expect(yield* outcome(answer("No, main."))).toContain("already answered");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+            expect(yield* team.received(asked, "No, main.")).toBe(0);
+          }),
+        ),
+    );
+
   it.effect(`an answer whose turn starts late is not cut off (${asker} answers)`, () =>
     withTeam({ manager: "home", worker: "home" }, (team, link) =>
       Effect.gen(function* () {

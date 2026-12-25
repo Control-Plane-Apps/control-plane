@@ -1479,7 +1479,7 @@ const coordinating = Effect.gen(function* () {
 });
 const instructionLayer = Layer.merge(RemoteAgentsLocalOnly, EngineLayer);
 
-it.effect("a linked instruction that was given up frees its slot", () => {
+it.effect("a given-up linked instruction frees its slot, and its words stay refused", () => {
   const peer = makeFakePeer();
   const manager = ThreadId.make("linked-manager");
   let lost = "";
@@ -1549,7 +1549,7 @@ it.effect("a linked instruction that was given up frees its slot", () => {
     for (let i = 0; i < INSTRUCTION_LIMIT; i++) yield* send(i);
     const refusal = (i: number) => send(i).pipe(Effect.flip, Effect.map(String));
     const sql = yield* SqlClient.SqlClient;
-    const unfinished = instructionWindow(
+    const counts = instructionWindow(
       sql,
       COORDINATOR,
       manager,
@@ -1557,7 +1557,7 @@ it.effect("a linked instruction that was given up frees its slot", () => {
       MessageId.make("human"),
       "",
       "",
-    ).pipe(Effect.map(([row]) => row!.unfinished));
+    ).pipe(Effect.map(([row]) => ({ unfinished: row!.unfinished, thisHour: row!.recent })));
     const givenUp = Effect.suspend(
       () => sql`SELECT 1 FROM orchestration_command_receipts
       WHERE command_id=${`cp-queued-failed:${lost}`} AND status='accepted'`,
@@ -1580,7 +1580,14 @@ it.effect("a linked instruction that was given up frees its slot", () => {
     busy(true);
     assert.notInclude(yield* queued, lost);
     assert.lengthOf(yield* givenUp, 1);
-    assert.strictEqual(yield* unfinished, INSTRUCTION_LIMIT - 1);
+    assert.deepEqual(yield* counts, {
+      unfinished: INSTRUCTION_LIMIT - 1,
+      thisHour: INSTRUCTION_LIMIT,
+    });
+    // The words may have arrived, so they are not free again although a slot is.
+    const repeated = yield* refusal(0);
+    assert.notInclude(repeated, "unfinished instructions");
+    assert.include(repeated, "Nothing was sent");
     yield* send(INSTRUCTION_LIMIT);
     assert.include(yield* refusal(INSTRUCTION_LIMIT + 1), full);
   }).pipe(
@@ -1787,6 +1794,8 @@ for (const end of ["error", "interrupted", "a user's Stop", "a rewind"] as const
         .userMessages(COORDINATOR)
         .pipe(Effect.map((rows) => rows.filter((row) => row.id.includes(":undelivered"))));
 
+      // A server start before the Stop, or it would count as one from before the update.
+      yield* f.drain;
       yield* f.endTurn(COORDINATOR, TurnId.make("long"), "Done");
       yield* checkpoint("long", 1);
       yield* report("report-1");
