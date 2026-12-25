@@ -2802,6 +2802,31 @@ const LOST = {
       yield* team.begin(team.worker, "resumed");
       yield* team.finish(team.worker, "resumed", "Back");
     }),
+  "running when the worker was stopped": (team: Team, link: Link) =>
+    Effect.gen(function* () {
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++) {
+        expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+        yield* team.poll;
+        yield* team.begin(team.worker, `part-${i}`);
+        yield* team.asManager(team.managerTools.stop(team.worker));
+        yield* team.sleep(team.worker);
+        yield* team.poll;
+        yield* team.human(team.worker, "Carry on");
+        yield* team.begin(team.worker, `resumed-${i}`);
+        yield* team.finish(team.worker, `resumed-${i}`, "Back");
+        yield* team.poll;
+      }
+      link.silent.read = "history";
+      expect(yield* tell(team, "Part early")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+      delete link.silent.read;
+      // They arrived, so none of them may count as refused, and their words stay taken.
+      const sql = yield* SqlClient.SqlClient;
+      expect(
+        yield* sql`SELECT 1 FROM orchestration_command_receipts
+          WHERE command_id GLOB 'cp-instruction-refused:*'`,
+      ).toEqual([]);
+      expect(yield* tell(team, "Part 0")).toContain("already claimed");
+    }),
 };
 
 for (const on of TEAMS.filter(({ worker }) => worker === "peer")) {
@@ -2815,7 +2840,7 @@ for (const on of TEAMS.filter(({ worker }) => worker === "peer")) {
           yield* lose(team, link);
           yield* TestClock.adjust("3 minutes");
           expect(yield* tell(team, "Part next")).toBe("sent");
-          expect(yield* limitNotices(team)).toBe(how.endsWith("unverified") ? 1 : 0);
+          expect(yield* limitNotices(team)).toBe(/unverified|stopped/.test(how) ? 1 : 0);
           // All of them were cleared at once, so the machine is not asked again.
           link.silent.read = "history";
           expect(yield* tell(team, "Part later")).toBe("sent");
