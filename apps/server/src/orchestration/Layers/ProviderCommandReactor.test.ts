@@ -1485,6 +1485,7 @@ describe("ProviderCommandReactor", () => {
         );
         expect(yield* Effect.promise(() => harness.readPendingTurnStarts())).toEqual([]);
         expect(harness.tryHandlePromptCommand).toHaveBeenCalledWith({
+          beforeHandover: expect.anything(),
           instanceId,
           text: "/logout",
           hasAttachments: false,
@@ -1602,6 +1603,7 @@ describe("ProviderCommandReactor", () => {
       yield* Effect.promise(() => harness.drain());
 
       expect(harness.tryHandlePromptCommand).toHaveBeenCalledWith({
+        beforeHandover: expect.anything(),
         instanceId: ProviderInstanceId.make("codex"),
         text,
         hasAttachments: attachments.length > 0,
@@ -5544,7 +5546,11 @@ describe("ProviderCommandReactor", () => {
         for (const _ of [1, 2]) await restarted.coldStart();
         expect(await restarted.reports()).toEqual({
           pending: [],
-          failures: [],
+          // Only a message that was on its way to the provider may have arrived.
+          failures:
+            point === "during the first turn"
+              ? [expect.objectContaining({ summary: "Message interrupted by restart" })]
+              : [],
           session: {
             status: "error",
             lastError: expect.stringContaining("did not survive a server restart"),

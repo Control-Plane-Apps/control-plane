@@ -40,6 +40,7 @@ import {
   isStatusMessageId,
   statusStallMinutesOf,
   type OrchestrationEvent,
+  type OrchestrationSession,
   type OrchestrationThreadActivityTone,
   type ProviderInstanceId,
   type RuntimeMode,
@@ -58,6 +59,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   RemoteAgentStore,
@@ -78,7 +80,11 @@ import {
 } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionThreadSessionRepository } from "../persistence/Services/ProjectionThreadSessions.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
-import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import {
+  ProjectionThreadMessageRepositoryLive,
+  resultBatch,
+} from "../persistence/Layers/ProjectionThreadMessages.ts";
+import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
@@ -107,9 +113,21 @@ import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import {
+  recoverWaitingStarts,
+  reportUnconfirmedStarts,
+  type DeferredStarts,
+  type LostRequest,
+  type WaitingMessage,
+} from "./waitingStarts.ts";
+import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "./Services/OrchestrationEngine.ts";
+
+/** Starts with a row of their own are left to `waitingStarts.ts`, which knows how far they got. */
+const notRecorded = (sql: SqlClient.SqlClient, threadId: Fragment, messageId: Fragment) =>
+  sql`NOT EXISTS (SELECT 1 FROM waiting_turn_starts recorded
+    WHERE recorded.thread_id = ${threadId} AND recorded.message_id = ${messageId})`;
 
 /**
  * User messages an exited server accepted but never recorded as started, oldest
@@ -156,6 +174,7 @@ const lostUserMessages = (sql: SqlClient.SqlClient) =>
       AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND s.status IS NOT 'starting'
+      AND ${notRecorded(sql, sql`m.thread_id`, sql`m.message_id`)}
       -- Sent during a turn that has since ended: the turn may have taken it in
       -- and left no receipt, as versions before those receipts did.
       AND NOT (
@@ -237,11 +256,27 @@ const unfinishedUserStops = (sql: SqlClient.SqlClient) =>
  */
 export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* (
   protectedThreads: ReadonlySet<ThreadId>,
+  /** Threads with a provider session here. The others may only be marked to continue a turn. */
+  live: ReadonlySet<ThreadId> = protectedThreads,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
   // Read before the recovery below releases any pending slot.
   const lost = yield* lostUserMessages(sql);
+  yield* reportUnconfirmedStarts({
+    sql,
+    engine,
+    messages: yield* ProjectionThreadMessageRepository.pipe(
+      Effect.provide(ProjectionThreadMessageRepositoryLive),
+    ),
+    tellLinkedManager: tellLinkedManager(
+      engine,
+      Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
+    ),
+    live,
+  }).pipe(
+    Effect.ignoreCause({ log: true, message: "Could not report messages that may have been sent" }),
+  );
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -295,6 +330,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
     WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL AND p.pending_message_id GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status IN ('ready', 'starting')) AND s.active_turn_id IS NULL
+      AND ${notRecorded(sql, sql`p.thread_id`, sql`p.pending_message_id`)}
   `;
   for (const row of interrupted) {
     const threadId = ThreadId.make(row.threadId);
@@ -337,6 +373,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
       AND m.message_id NOT GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status = 'ready') AND s.active_turn_id IS NULL
+      AND ${notRecorded(sql, sql`m.thread_id`, sql`m.message_id`)}
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_command_receipts done
         WHERE done.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
@@ -468,6 +505,11 @@ export class AgentCompletionReactor extends Context.Service<
   AgentCompletionReactor,
   {
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    /**
+     * Cold startup only: sends or reports every message an exited server had
+     * accepted and not finished delivering. `live` threads are left alone.
+     */
+    readonly recoverWaitingStarts: (live: ReadonlySet<string>) => Effect.Effect<void>;
     /** Resolves once every event committed so far has been handled. */
     readonly drain: Effect.Effect<void>;
     /**
@@ -683,6 +725,43 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   return true;
 });
 
+/** Puts the end of a lost request in the manager's queue, once, as its result. */
+const tellLinkedManager =
+  (engine: OrchestrationEngineShape, store: RemoteAgentStoreShape | undefined) =>
+  (request: LostRequest) =>
+    Effect.gen(function* () {
+      const { threadId, title, source } = request;
+      if (!store || !source.replyTo) return false;
+      const manager = Option.getOrNull(yield* store.get(source.replyTo));
+      if (
+        manager?.manager !== true ||
+        manager.homeProjectId !== request.projectId ||
+        manager.creatorThreadId !== request.coordinatorId
+      )
+        return false;
+      return yield* queueManagerResult(store, engine, manager, {
+        pushId: agentPushId(threadId, request.messageId),
+        replyPath: [...(source.replyPath ?? [source.replyTo]), threadId],
+        sender: { id: threadId, title },
+        text: formatAgentResult({
+          agentTitle: title,
+          agentThreadId: threadId,
+          outcome: { kind: "failed", lastError: request.detail },
+          text: `Your message was: ${request.text}`,
+          questions: [],
+        }),
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("could not tell a manager on another machine", { cause }).pipe(
+              Effect.as(false),
+            ),
+      ),
+    );
+
 /** Log and continue, so one bad request or recipient never blocks the rest. */
 const warnOnFailure =
   (message: string, annotations: Record<string, unknown>) =>
@@ -752,6 +831,7 @@ export const make = Effect.gen(function* () {
   const sessions = yield* ProjectionThreadSessionRepository;
   const turns = yield* ProjectionTurnRepository;
   const activities = yield* ProjectionThreadActivityRepository;
+  const messages = yield* ProjectionThreadMessageRepository;
   const lineage = yield* AgentLineage;
   const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const sql = yield* SqlClient.SqlClient;
@@ -1096,7 +1176,9 @@ export const make = Effect.gen(function* () {
   // Consume an obsolete start like Stop so restart cannot replay it as work.
   const obsoleteRequest = Effect.fn("AgentCompletionReactor.obsoleteRequest")(function* (
     project: ActiveProject | null,
-    delivery: AgentDelivery,
+    delivery: WaitingMessage,
+    /** The message was sent at once instead of queued, so its id says nothing about its kind. */
+    direct = false,
   ) {
     if (delivery.messageId.startsWith(recoveryPrefix)) {
       if (!project || project.assistant.coordinatorThreadId !== delivery.threadId) return true;
@@ -1116,7 +1198,7 @@ export const make = Effect.gen(function* () {
     }
     const source = delivery.source;
     if (
-      !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
+      (!direct && !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX)) ||
       source?.kind !== "agent" ||
       !source.replyTo ||
       source.replyTo !== source.threadId
@@ -1159,6 +1241,18 @@ export const make = Effect.gen(function* () {
     const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
     if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
     const sender = yield* getThread(source.threadId);
+    // Any agent may message one it created.
+    if (direct && sender && creator === source.threadId)
+      return (sender.deletedAt ?? sender.archivedAt ?? sender.settledAt) !== null;
+    // Of the senders on other machines, only a manager placed there is known here: by the
+    // agent it created, or by the id of its sends.
+    if (
+      direct &&
+      !sender &&
+      creator !== source.threadId &&
+      !delivery.messageId.startsWith(`agent-message:${target.threadId}:`)
+    )
+      return false;
     if (!sender && Option.isSome(remoteStore)) {
       const remote = Option.getOrNull(yield* remoteStore.value.get(source.threadId));
       if (remote || creator === source.threadId) {
@@ -1468,6 +1562,53 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  // Waiting messages of threads whose interrupted turn continues first.
+  let deferredStarts: DeferredStarts = new Map();
+  const recoverStarts = (
+    scope: Pick<Parameters<typeof recoverWaitingStarts>[0], "live" | "deferred">,
+  ) =>
+    recoverWaitingStarts({
+      sql,
+      engine,
+      messages,
+      tellLinkedManager: tellLinkedManager(engine, Option.getOrUndefined(remoteStore)),
+      ...scope,
+      obsolete: (message) =>
+        Effect.gen(function* () {
+          const thread = yield* getThread(message.threadId);
+          if (thread === null) return true;
+          const project = Option.getOrNull(yield* projects.getById(thread));
+          const assistant = project?.assistant;
+          return yield* obsoleteRequest(
+            project && assistant ? { id: project.projectId, assistant } : null,
+            message,
+            !message.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX),
+          );
+        }),
+    });
+  const recoverWaiting = (live: ReadonlySet<string>) =>
+    recoverStarts({ live }).pipe(
+      Effect.map((later) => void (deferredStarts = later)),
+      warnOnFailure("waiting messages not recovered", {}),
+    );
+  /** The interrupted turn runs again, or will not: its waiting messages follow now. */
+  const sendDeferred = (threadId: ThreadId, session?: OrchestrationSession) => {
+    const starts = deferredStarts.get(threadId);
+    // A provider reports ready before the turn is submitted.
+    if (
+      !starts ||
+      session?.status === "starting" ||
+      session?.status === "ready" ||
+      (session?.status === "running" && session.activeTurnId === null)
+    )
+      return Effect.void;
+    deferredStarts.delete(threadId);
+    return recoverStarts({ live: new Set(), deferred: { threadId, starts } }).pipe(
+      Effect.asVoid,
+      warnOnFailure("waiting messages not recovered", { threadId }),
+    );
+  };
+
   // Project ids with a pass queued but not begun. That pass reads everything
   // after it begins, so it covers later events for the same Project too.
   const queued = new Map<ProjectId, Terminal[]>();
@@ -1553,10 +1694,17 @@ export const make = Effect.gen(function* () {
       // Turn ends are frequent, so a plain workspace checks for a held delivery
       // first; the rest are rare.
       case "thread.session-set":
-        return event.payload.session.status === "starting" ||
-          event.payload.session.status === "running"
-          ? Effect.void
-          : enqueueThreadProject(event.payload.threadId, false, event);
+        return sendDeferred(event.payload.threadId, event.payload.session).pipe(
+          Effect.andThen(
+            event.payload.session.status === "starting" ||
+              event.payload.session.status === "running"
+              ? Effect.void
+              : enqueueThreadProject(event.payload.threadId, false, event),
+          ),
+        );
+      // The interrupted turn is gone, so nothing else lets its waiting messages go.
+      case "thread.reverted":
+        return sendDeferred(event.payload.threadId);
       case "thread.message-sent":
         return event.payload.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
           isScheduleMessageId(event.payload.messageId) ||
@@ -1650,7 +1798,12 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  return { start, drain, enqueueProject: enqueue } satisfies AgentCompletionReactor["Service"];
+  return {
+    start,
+    recoverWaitingStarts: recoverWaiting,
+    drain,
+    enqueueProject: enqueue,
+  } satisfies AgentCompletionReactor["Service"];
 });
 
 const RepositoriesLive = Layer.mergeAll(
@@ -1659,6 +1812,7 @@ const RepositoriesLive = Layer.mergeAll(
   ProjectionThreadSessionRepositoryLive,
   ProjectionTurnRepositoryLive,
   ProjectionThreadActivityRepositoryLive,
+  ProjectionThreadMessageRepositoryLive,
 );
 
 /** Needs `AgentLineage`; tests provide a stub. */

@@ -22,6 +22,8 @@ export interface OrchestrationReactorShape {
    */
   readonly drain?: (sequence: number) => Effect.Effect<boolean>;
   readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+  /** Cold startup only; see `AgentCompletionReactor.recoverWaitingStarts`. */
+  readonly recoverWaitingStarts?: (live: ReadonlySet<string>) => Effect.Effect<void>;
 }
 
 /**

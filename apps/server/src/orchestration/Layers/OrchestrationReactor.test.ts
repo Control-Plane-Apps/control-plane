@@ -103,6 +103,7 @@ describe("OrchestrationReactor", () => {
         ),
         Layer.provideMerge(
           Layer.succeed(AgentCompletionReactor.AgentCompletionReactor, {
+            recoverWaitingStarts: () => Effect.void,
             start: () => {
               started.push("agent-completion-reactor");
               return Effect.void;

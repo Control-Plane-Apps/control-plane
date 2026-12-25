@@ -108,6 +108,7 @@ function rejectUnavailablePeerDelivery(
     { type: "thread.turn.start" | "thread.message.user.append" }
   >,
   thread: OrchestrationThread,
+  resendsWaitingStart = false,
 ) {
   if (!isPeerDelivery(command.message.messageId)) return Effect.void;
   const source = command.message.source;
@@ -119,7 +120,9 @@ function rejectUnavailablePeerDelivery(
     thread.settledAt === null &&
     thread.archivedAt === null &&
     senderThreadId &&
-    command.commandId === agentDeliveryStartId(command.message.messageId) &&
+    // A resend was admitted too, so it must not count as a duplicate of itself.
+    (resendsWaitingStart ||
+      command.commandId === agentDeliveryStartId(command.message.messageId)) &&
     thread.messages.some(
       (row) =>
         row.id === command.message.messageId &&
@@ -329,7 +332,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   managerSettlement,
   placements,
   verifiedManager,
+  resendsWaitingStart = false,
 }: {
+  /** Server-only. See the dispatch option of the same name. */
+  readonly resendsWaitingStart?: boolean;
   readonly verifiedManager?: VerifiedManager | undefined;
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
@@ -2121,7 +2127,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "The worker turn changed before the clarification could be delivered.",
         });
       }
-      yield* rejectUnavailablePeerDelivery(readModel, command, targetThread);
+      yield* rejectUnavailablePeerDelivery(readModel, command, targetThread, resendsWaitingStart);
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan
         ? yield* requireThread({
@@ -2148,12 +2154,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // A worktree bootstrap persists the message ahead of the turn with
       // `thread.message.user.append`; the turn then only references it.
-      const persistedUserMessage = targetThread.messages.find(
-        (message) =>
-          message.id === command.message.messageId &&
-          message.role === "user" &&
-          message.turnId === null,
-      );
+      // A resent message is in the conversation too. Sending it as new would move it
+      // to the end and drop what only the server may set on its source.
+      const persistedUserMessage =
+        resendsWaitingStart ||
+        targetThread.messages.some(
+          (message) =>
+            message.id === command.message.messageId &&
+            message.role === "user" &&
+            message.turnId === null,
+        );
       yield* requireReplyTo(
         readModel,
         command.threadId,

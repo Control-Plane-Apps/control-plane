@@ -1194,6 +1194,7 @@ for (const scenario of [
         yield* sql`INSERT INTO provider_restart_lineage VALUES (${thread.id},${updatedAt},${previous},'resumed')`;
         yield* run;
         assert.equal(sends, 0);
+        assert.equal(thread.session.status, "error");
         assert.deepInclude(binding.runtimePayload, { continueAfterServerUpdate: null });
         return;
       }
@@ -1203,13 +1204,17 @@ for (const scenario of [
           yield* Deferred.await(attempted);
           assert.equal((yield* sql`SELECT * FROM provider_restart_attempts`).length, 1);
           if (scenario === "concurrent") {
+            const first = yield* Deferred.await(recovering);
             yield* run;
             yield* Deferred.succeed(release, undefined);
-            yield* Deferred.await(cleared);
+            yield* Fiber.await(first);
           }
         }),
       );
-      if (scenario === "lost response") yield* run;
+      if (scenario === "lost response") {
+        yield* run;
+        assert.equal(thread.session.status, "error");
+      }
       assert.equal(sends, 1);
       assert.equal(
         (yield* sql`SELECT * FROM provider_restart_lineage`).length,
