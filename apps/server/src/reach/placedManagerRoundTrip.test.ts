@@ -2,6 +2,7 @@ import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuth
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  CheckpointRef,
   CommandId,
   EnvironmentId,
   EventId,
@@ -1407,6 +1408,28 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     }));
     yield* session(thread, "ready");
   });
+  const checkpoint = (thread: ThreadId, turn: string, count: number) =>
+    dispatch(thread, (createdAt) => ({
+      type: "thread.turn.diff.complete",
+      commandId: id("diff"),
+      threadId: thread,
+      turnId: TurnId.make(turn),
+      completedAt: createdAt,
+      checkpointRef: CheckpointRef.make(`refs/test/${turn}`),
+      status: "ready",
+      files: [],
+      checkpointTurnCount: count,
+      createdAt,
+    }));
+  /** Undoes every turn after the first `count`, as a rewind does. */
+  const rewind = (thread: ThreadId, count: number) =>
+    dispatch(thread, (createdAt) => ({
+      type: "thread.revert.complete",
+      commandId: id("rewind"),
+      threadId: thread,
+      turnCount: count,
+      createdAt,
+    }));
   /** A message the user typed into the thread. */
   const human = (thread: ThreadId, text: string) =>
     dispatch(thread, (createdAt) => ({
@@ -1599,6 +1622,8 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     finish,
     human,
     stop,
+    checkpoint,
+    rewind,
     sleep: (thread: ThreadId) => session(thread, "stopped"),
     place: (thread: ThreadId, side: Side) => sides.set(thread, side),
     settle,
@@ -4208,3 +4233,33 @@ for (const worker of ["home", "peer"] as const)
         }).pipe(Effect.provide(NodeServices.layer)),
     );
   }
+
+for (const on of TEAMS)
+  it.effect(
+    `a rewind of a manager does not lower its hourly count (${on.manager} manager, ${on.worker} worker)`,
+    () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          const send = (from: number, to: number) =>
+            Effect.gen(function* () {
+              for (let i = from; i < to; i++) expect(yield* tell(team, `Step ${i}.`)).toBe("sent");
+            });
+          yield* team.checkpoint(team.manager, "delegate", 1);
+          yield* reviewTurn(team);
+          yield* send(0, 4);
+          yield* workOff(team);
+          yield* team.checkpoint(team.manager, "review", 2);
+          yield* team.begin(team.manager, "undone");
+          yield* send(4, 16);
+          for (let i = 0; i < 3; i++) yield* workOff(team);
+          yield* team.finish(team.manager, "undone", "Sent");
+          yield* team.checkpoint(team.manager, "undone", 3);
+          yield* team.rewind(team.manager, 2);
+          yield* team.begin(team.manager, "after");
+          yield* send(16, 46);
+          for (let i = 0; i < 2; i++) yield* workOff(team);
+          yield* send(46, INSTRUCTION_RATE_LIMIT);
+          expect(yield* tell(team, "One too many")).toContain("Hourly limit");
+        }),
+      ),
+  );

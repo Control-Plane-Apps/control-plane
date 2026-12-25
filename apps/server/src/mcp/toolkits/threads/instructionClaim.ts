@@ -320,6 +320,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
           key,
           tracked: true,
           ...(question ? { question } : {}),
+          ...(manager ? { manager: true } : {}),
           ...(placed ? { sender, message: placed.message } : {}),
         },
         turnId: placed ? null : active,
