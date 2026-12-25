@@ -23,6 +23,7 @@ import { isActiveManager, remotePhase, managerReport } from "../agentMachines/re
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import { noticeHandoff, recoveryPrefix } from "./handoffRecovery.ts";
+import { requestsStatusDecision } from "./statusDecider.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
 import {
   AGENT_DELIVERY_START_PREFIX,
@@ -70,6 +71,9 @@ function matchesReportingChild(child: RemoteAgentRecord, manager: RemoteAgentRec
     creator.peerProjectId === manager.peerProjectId
   );
 }
+
+/** Verified, but in a turn an agent's work started rather than the user. */
+const AGENT_RESULT = { agentResult: true } as const;
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeStoredJson = (json: string) => decodeJson(json).pipe(Effect.orDie);
@@ -276,13 +280,185 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
       AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
         WHERE aggregate_kind='project' AND stream_id=${projectId}
           AND event_type='project.status-updated'
+          -- The status model only rewords progress, often while the notice waits.
+          AND command_id NOT GLOB 'status-model:*'
           AND json_extract(payload_json,'$.statusId')=${row.id})`;
-  return current ? true : refused;
+  return current ? AGENT_RESULT : refused;
+});
+
+type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.set" }>;
+
+const ROUTINE_KINDS: ReadonlySet<string> = new Set(["in-progress", "waiting", "queued", "done"]);
+
+/** The owning coordinator reporting on work. Questions, answers and user actions are not routine. */
+function isRoutineCoordinatorWrite(model: OrchestrationReadModel, command: StatusSetCommand) {
+  const { actorThreadId, change } = command;
+  const board = model.projects.find((p) => p.id === command.projectId)?.assistant;
+  if (
+    !actorThreadId ||
+    command.remoteActor ||
+    command.actor ||
+    board?.coordinatorThreadId !== actorThreadId ||
+    board.archivedAt ||
+    board.retiredAt
+  )
+    return false;
+  const row = board.statuses?.find((s) => s.id === change.id);
+  if (
+    row &&
+    (row.decision ||
+      row.questions?.some((q) => !q.answeredAt) ||
+      !ROUTINE_KINDS.has(statusKindOf(row)))
+  )
+    return false;
+  return (
+    change.kind === "remove" ||
+    (!requestsStatusDecision(change) &&
+      change.state !== "needs-you" &&
+      change.action === undefined &&
+      change.url === undefined &&
+      (change.statusKind === undefined || ROUTINE_KINDS.has(change.statusKind)))
+  );
+}
+
+const finishes = (change: StatusSetCommand["change"]) =>
+  change.kind === "remove" || change.statusKind === "done" || change.state === "done";
+
+/**
+ * Why a routine line cannot be saved in this turn, or undefined. The message
+ * that started the turn may have waited behind newer edits, or be a replay, so
+ * its text must not overwrite a row changed since it arrived, except by this
+ * turn's own writes. A coordinator that has read the newer row passes its
+ * revision instead, which the decider compares.
+ */
+const refusesRoutineWrite = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { actorThreadId, projectId, change, expectedRevision }: StatusSetCommand,
+) {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  const row = board?.statuses?.find((s) => s.id === change.id);
+  if (row?.userDoneFrom || row?.taskAddedFrom)
+    return "The user marked this row done or added it to Tasks. Leave it as it is unless they ask for a change." as const;
+  const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
+  const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
+    SELECT start.sequence,
+      (SELECT min(sequence) FROM orchestration_events
+        WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+          AND event_type='thread.message-sent' AND json_extract(payload_json,'$.messageId')=
+            json_extract(start.payload_json,'$.messageId')) AS message,
+      EXISTS (SELECT 1 FROM orchestration_events stop
+        WHERE stop.aggregate_kind='thread' AND stop.stream_id=${actorThreadId}
+          AND stop.sequence > start.sequence AND stop.event_type IN
+            ('thread.session-stop-requested','thread.turn-interrupt-requested')) AS stopped
+    FROM orchestration_events start
+    WHERE start.aggregate_kind='thread' AND start.stream_id=${actorThreadId}
+      AND start.event_type='thread.turn-start-requested'
+      AND (${turn} IS NULL OR json_extract(start.payload_json,'$.messageId')=(
+        SELECT pending_message_id FROM projection_turns
+        WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
+    ORDER BY start.sequence DESC LIMIT 1`;
+  if (start?.stopped)
+    return "This turn was stopped, so it can no longer change the board." as const;
+  // Two ways a row is newer than this turn knows: it changed after the message
+  // arrived, or someone else changed it after the coordinator last wrote it.
+  // Without a known message or start, every earlier change counts as newer.
+  const changes = yield* sql<{ recent: number; authored: number }>`
+    WITH edits AS (
+      SELECT sequence, json_extract(metadata_json,'$.statusAuthor') AS author,
+        json_extract(payload_json,'$.update.actor') AS actor
+      FROM orchestration_events
+      WHERE aggregate_kind='project' AND stream_id=${projectId}
+        AND event_type='project.status-updated'
+        AND json_extract(payload_json,'$.statusId')=${change.id}
+        AND command_id NOT GLOB 'status-model:*' AND command_id NOT GLOB 'status-expire:*'
+    ), judged AS (
+      SELECT author IS NOT NULL AS authored,
+        sequence > ${start?.message ?? 0}
+          AND NOT (sequence > ${start?.sequence ?? Number.MAX_SAFE_INTEGER}
+            AND author IS ${actorThreadId}) AS recent,
+        -- Events from before authors were recorded name the coordinator only with their text.
+        sequence > coalesce((SELECT max(sequence) FROM edits WHERE author IS ${actorThreadId}
+          OR (author IS NULL AND actor='coordinator')), 0) AS others
+      FROM edits
+    )
+    SELECT recent, authored FROM judged WHERE recent OR others`;
+  if (!row)
+    return changes.some((c) => c.recent || c.authored)
+      ? ("This row was removed after the message that started this turn arrived. Use a new id if the work still needs a row." as const)
+      : undefined;
+  if (changes.length && expectedRevision === undefined)
+    return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  // Checking a row off keeps its revision, so a matching one cannot show it.
+  if (row.dismissedAt && !finishes(change)) {
+    const [hidden] = yield* sql<{ expired: number }>`
+      SELECT command_id GLOB 'status-expire:*' AS expired FROM orchestration_events
+      WHERE aggregate_kind='project' AND stream_id=${projectId}
+        AND event_type='project.status-updated'
+        AND json_extract(payload_json,'$.statusId')=${change.id}
+        AND json_extract(payload_json,'$.status.dismissedAt')=${row.dismissedAt}
+      ORDER BY sequence LIMIT 1`;
+    if (!hidden?.expired)
+      return "The user checked this row off. Leave it hidden unless they ask for it." as const;
+  }
+  // An agent's result is not proof its assigned work was accepted.
+  if (
+    row.agents?.length &&
+    finishes(change) &&
+    (change.kind === "remove" || row.state !== "done")
+  ) {
+    const open = yield* Effect.forEach(
+      row.agents,
+      (agent) => sql<{ open: number }>`
+        SELECT q.receipt_state!='verified' AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r
+          WHERE r.request_id=q.request_id AND r.scope_version=q.scope_version
+            AND r.revision=q.receipt_revision AND r.state='not-needed') AS open
+        FROM manager_phases q WHERE q.project_id=${projectId} AND q.receipt_state IS NOT NULL
+          AND (q.manager_id=${agent} OR q.next_worker_id=${agent})
+        ORDER BY q.rowid DESC LIMIT 1`,
+    );
+    if (open.some(([phase]) => phase?.open))
+      return "An agent linked to this row has an assignment that is not verified. Record it as verified or not-needed with cp_agent_receipt first, or unlink the agent if this row is other work." as const;
+  }
+  return undefined;
+});
+
+/**
+ * Whether this turn may write the row. A turn the user started may write
+ * anything its coordinator can. In a turn an agent started, the coordinator
+ * still saves routine lines on its own board, while a question or a user
+ * action needs the verified result behind it.
+ */
+export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
+  ...args: Parameters<typeof permitsResultStatusWrite>
+) {
+  const [sql, model, command] = args;
+  const verified = yield* permitsResultStatusWrite(...args).pipe(
+    Effect.orElseSucceed(
+      () =>
+        "Could not read delivery or linked machine evidence. Check connectivity before retrying." as const,
+    ),
+  );
+  const routine = isRoutineCoordinatorWrite(model, command);
+  const agentResult = typeof verified === "object";
+  if (!agentResult && (verified === true || !routine)) return verified;
+  // Even a verified result can be older than what the user did to the row.
+  const refused = yield* refusesRoutineWrite(sql, model, command);
+  if (refused) return refused;
+  // A verified result also renews its assignment on the new revision. Without
+  // one the line is still saved.
+  if (typeof verified !== "object" || "agentResult" in verified) return true;
+  return routine
+    ? verified.pipe(
+        Effect.orElseSucceed(() => undefined),
+        Effect.map((assignment) => assignment || undefined),
+      )
+    : verified;
 });
 
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
-export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
+const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
   command: Extract<OrchestrationCommand, { type: "project.status.set" }>,
@@ -673,5 +849,5 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
       AND json_extract(payload_json, '$.statusId') = ${row.id}
     ORDER BY sequence DESC LIMIT 1
   `;
-  return revision !== undefined && revision.sequence < latest.sequence;
+  return revision !== undefined && revision.sequence < latest.sequence && AGENT_RESULT;
 });

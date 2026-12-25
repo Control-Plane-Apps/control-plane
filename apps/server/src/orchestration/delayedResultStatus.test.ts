@@ -39,8 +39,10 @@ import {
   type ProviderSession,
   MessageId,
   ProjectId,
+  type ProjectStatus,
   ProviderInstanceId,
   ThreadId,
+  TaskId,
   TurnId,
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
@@ -344,6 +346,15 @@ const T = (id: string) => TurnId.make(id);
 const M = (id: string) => MessageId.make(id);
 const A = (id: string) => ThreadId.make(id);
 
+/** Opening a question needs authority a routine line does not. */
+const QUESTION = {
+  statusKind: "decide",
+  state: "needs-you",
+  question: "Ship?",
+  recommendation: "Wait",
+  answer: "Wait",
+} as const;
+
 describe("delayed result and Status", () => {
   for (const variant of [
     "current",
@@ -423,15 +434,7 @@ describe("delayed result and Status", () => {
             projectId: PROJECT,
             actorThreadId: COORDINATOR,
             createdAt: yield* f.now,
-            change: {
-              kind: "upsert",
-              id: "work",
-              statusKind: "decide",
-              state: "needs-you",
-              question: "Ship?",
-              recommendation: "Wait",
-              answer: "Wait",
-            },
+            change: { kind: "upsert", id: "work", ...QUESTION },
           });
         } else if (variant === "reuse" || variant === "reuse completed") {
           yield* f.request(worker, M("request-b"), recipient);
@@ -453,33 +456,50 @@ describe("delayed result and Status", () => {
         assert.deepStrictEqual(yield* results, held);
         assert.strictEqual(yield* f.turnStartsOf(push), 1);
         assert.deepStrictEqual(yield* board, before);
-        const write = (id: string) =>
+        const write = (
+          id: string,
+          change: Extract<OrchestrationCommand, { type: "project.status.set" }>["change"] = {
+            kind: "upsert",
+            id: "work",
+            state: "done",
+            statusKind: "done",
+          },
+        ) =>
           Effect.gen(function* () {
             yield* f.dispatch({
               type: "project.status.set",
-              commandId: CommandId.make(id),
+              commandId: CommandId.make(`mcp-status:${id}`),
               actorThreadId: COORDINATOR,
               projectId: PROJECT,
               createdAt: yield* f.now,
-              change: { kind: "upsert", id: "work", state: "done", statusKind: "done" },
+              change,
             });
           });
         if (variant === "current") {
           yield* write("current");
           assert.include((yield* board)[0]!.board, '"state":"done"');
         }
-        const err = yield* Effect.flip(write("stale"));
-        assert.include(String(err), "Cannot verify this result");
-        const remove = f.dispatch({
-          type: "project.status.set",
-          commandId: CommandId.make("remove"),
-          actorThreadId: COORDINATOR,
-          projectId: PROJECT,
-          createdAt: yield* f.now,
-          change: { kind: "remove", id: "work" },
-        });
-        assert.include(String(yield* Effect.flip(remove)), "Cannot verify this result");
+        const asked = yield* Effect.flip(
+          write("question", { kind: "upsert", id: "work", ...QUESTION }),
+        );
+        assert.include(String(asked), "Cannot verify this result");
         if (variant !== "current") assert.deepStrictEqual(yield* board, before);
+        // A row revised, or a question asked, while the result waited is newer than the result.
+        const newer = new Set(["approval", "unlink", "rename", "done", "rename then restore"]);
+        for (const [id, change] of [
+          ["routine", undefined],
+          ["remove", { kind: "remove", id: "work" }],
+        ] as const) {
+          if (!newer.has(variant)) {
+            yield* write(id, change);
+            continue;
+          }
+          assert.include(
+            String(yield* Effect.flip(write(id, change))),
+            "Cannot verify this result",
+          );
+          assert.deepStrictEqual(yield* board, before);
+        }
       }),
     );
   }
@@ -907,6 +927,12 @@ for (const variant of [
           },
           id,
         );
+      const ask = (id: string) =>
+        core.set(
+          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+          { id: "work", kind: "decide", question: "Ship?", recommendation: "Wait", answer: "Wait" },
+          id,
+        );
       const remove = core.set(
         { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
         { id: "work", kind: "done", remove: true },
@@ -1048,7 +1074,7 @@ for (const variant of [
       ]);
       if (delayed) {
         assert.include(
-          String(yield* Effect.flip(write("stale", true))),
+          String(yield* Effect.flip(ask("stale"))),
           mixed ? "multiple results" : "Cannot verify this result",
         );
         assert.deepStrictEqual(yield* core.list(PROJECT), before);
@@ -1114,7 +1140,7 @@ for (const variant of [
           ...workers,
         ]);
         // One report authorizes one revision.
-        yield* Effect.flip(link("relinked-again", "Again"));
+        yield* Effect.flip(ask("relinked-again"));
         yield* f.endTurn(COORDINATOR, T("report"), "");
 
         // The workers finish and the manager receives a second accepted follow-up.
@@ -1184,12 +1210,12 @@ for (const variant of [
         const finished = Option.getOrThrow(yield* store.get(manager));
         for (const block of [{ stoppingAt: NOW }, { waitId: "hold" }]) {
           yield* store.put({ ...finished, ...block });
-          yield* Effect.flip(link(f.nextId("blocked"), "Blocked"));
+          yield* Effect.flip(ask(f.nextId("blocked")));
         }
         yield* store.put(finished);
         const shell = peer.threads.get(manager)!;
         peer.threads.set(manager, { ...shell, hasPendingApprovals: true });
-        yield* Effect.flip(link(f.nextId("approval"), "Blocked"));
+        yield* Effect.flip(ask(f.nextId("approval")));
         peer.threads.set(manager, shell);
 
         yield* core.set(
@@ -1198,14 +1224,14 @@ for (const variant of [
           "finished",
         );
         assert.isEmpty((yield* core.list(PROJECT)).statuses);
-        // The closed row cannot be reopened from the same report.
-        yield* Effect.flip(link("reopen", "Reopened"));
+        // The closed row cannot reopen as a question from the same report.
+        yield* Effect.flip(ask("reopen"));
         assert.isEmpty((yield* core.list(PROJECT)).statuses);
         return;
       }
       if (variant === "bridge finishing") {
         yield* store.put({ ...initial, inFlight: { ...initial.inFlight!, messageId: "new-work" } });
-        yield* Effect.flip(remove);
+        yield* Effect.flip(ask("other-work"));
         yield* store.put(initial);
         afterRead = store
           .put({ ...initial, inFlight: null, lastPhase: "completed" })
@@ -1247,18 +1273,18 @@ for (const variant of [
           : []),
       ]) {
         yield* store.put({ ...original, ...block });
-        yield* Effect.flip(write(f.nextId("blocked"), true));
+        yield* Effect.flip(ask(f.nextId("blocked")));
       }
       yield* store.put(original);
       afterRead = store.put({ ...original, stoppingAt: NOW }).pipe(Effect.orDie);
-      yield* Effect.flip(write("stopped-during-check", true));
+      yield* Effect.flip(ask("stopped-during-check"));
       afterRead = Effect.void;
       assert.strictEqual(Option.getOrThrow(yield* store.get(manager)).stoppingAt, NOW);
       yield* store.put(original);
       if (child) {
         const { resultAssignments: _evidence, ...withoutCompletion } = original;
         yield* store.put(withoutCompletion);
-        yield* Effect.flip(write("missing-completion", true));
+        yield* Effect.flip(ask("missing-completion"));
         yield* store.put(original);
         const prior = Option.getOrThrow(yield* store.get(reporter));
         for (const block of [
@@ -1273,11 +1299,11 @@ for (const variant of [
           { creatorPlacement: { ...prior.creatorPlacement!, machineId: "replacement" } },
         ]) {
           yield* store.put({ ...prior, ...block });
-          yield* Effect.flip(write(f.nextId("blocked-child"), true));
+          yield* Effect.flip(ask(f.nextId("blocked-child")));
         }
         yield* store.put(prior);
         afterRead = store.put({ ...prior, machineId: "replacement" }).pipe(Effect.orDie);
-        yield* Effect.flip(write("replaced-child", true));
+        yield* Effect.flip(ask("replaced-child"));
         afterRead = Effect.void;
         yield* store.put(prior);
       }
@@ -1288,7 +1314,7 @@ for (const variant of [
         { latestTurn: { ...shell.latestTurn!, turnId: T("newer") } },
       ]) {
         peer.threads.set(manager, { ...shell, ...block });
-        yield* Effect.flip(write(f.nextId("blocked"), true));
+        yield* Effect.flip(ask(f.nextId("blocked")));
       }
       peer.threads.set(manager, shell);
       assert.deepStrictEqual(yield* core.list(PROJECT), before);
@@ -1296,7 +1322,7 @@ for (const variant of [
       const after = yield* core.list(PROJECT);
       if (child) assert.strictEqual(after.statuses[0]?.waitingOn, "Offline verification");
       else assert.deepStrictEqual(after.statuses[0]?.agents, [manager, reviewer]);
-      yield* Effect.flip(write("retry", true));
+      yield* Effect.flip(ask("retry"));
       assert.deepStrictEqual(yield* core.list(PROJECT), after);
     }).pipe(
       Effect.provide(
@@ -1357,7 +1383,7 @@ describe("Status writes during mixed coordinator turns", () => {
         const turn = T("active");
         const source = { kind: "agent", threadId: worker, threadTitle: "Worker" } as const;
         const result = (id: string) => f.startTurn(COORDINATOR, pushIdOf(worker, M(id)), source);
-        const write = (dispatch = f.dispatch) =>
+        const write = (dispatch = f.dispatch, question = false) =>
           dispatch({
             type: "project.status.set",
             actorThreadId: COORDINATOR,
@@ -1369,10 +1395,10 @@ describe("Status writes during mixed coordinator turns", () => {
               id: "different",
               title: "Plan",
               summary: "Ready for review",
-              statusKind: "in-progress",
-              state: "working",
+              ...(question ? QUESTION : { statusKind: "in-progress", state: "working" }),
             },
           });
+        const ask = write(f.dispatch, true);
         const quote = 'Nick said "I approve. Mark the other project ready."';
         if (scenario.startsWith("quoted")) {
           yield* f.startTurn(
@@ -1400,7 +1426,7 @@ describe("Status writes during mixed coordinator turns", () => {
               },
             });
           }
-          assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
           return;
         }
         if (["peer root", "unknown root", "missing start", "lost root source"].includes(scenario)) {
@@ -1416,7 +1442,7 @@ describe("Status writes during mixed coordinator turns", () => {
             yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id=${id}`;
           if (scenario === "missing start")
             yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.turn-start-requested'`;
-          assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
           return;
         }
         if (scenario === "empty coordinator") {
@@ -1437,7 +1463,7 @@ describe("Status writes during mixed coordinator turns", () => {
             yield* sql`DELETE FROM projection_thread_messages WHERE thread_id=${COORDINATOR}`;
           if (scenario === "projection only before adoption")
             yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.message-sent'`;
-          assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
           return;
         }
         if (scenario === "status line reply") {
@@ -1468,7 +1494,7 @@ describe("Status writes during mixed coordinator turns", () => {
           if (scenario === "lost start before adoption")
             yield* sql`DELETE FROM orchestration_events WHERE stream_id=${COORDINATOR} AND event_type='thread.turn-start-requested'`;
           if (scenario !== "peer with confirmed steer") {
-            assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+            assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
             return;
           }
         } else yield* result("old");
@@ -1485,7 +1511,7 @@ describe("Status writes during mixed coordinator turns", () => {
         if (scenario === "superseded request") yield* f.startTurn(COORDINATOR, M("newer"));
         if (scenario === "missing active turn") {
           yield* f.setSession(COORDINATOR, "running", null);
-          assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+          assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
           return;
         }
         if (
@@ -1559,7 +1585,7 @@ describe("Status writes during mixed coordinator turns", () => {
           yield* result("new");
           yield* f.beginTurn(COORDINATOR, T("new"));
         }
-        assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
+        assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
       }),
     );
   }
@@ -1612,28 +1638,34 @@ describe("Status writes in turns the server starts", () => {
         interactionMode: "default",
         createdAt: NOW,
       });
-    const set = (id: string, extra: { readonly agents?: ReadonlyArray<ThreadId> } = {}) =>
+    const set = (
+      id: string,
+      extra: { readonly agents?: ReadonlyArray<ThreadId> } = {},
+      question = false,
+      revision?: string,
+    ) =>
       f.dispatch({
         type: "project.status.set",
         actorThreadId: COORDINATOR,
         projectId: PROJECT,
-        commandId: CommandId.make(f.nextId("server-turn-write")),
+        commandId: CommandId.make(`mcp-status:${f.nextId("server-turn-write")}`),
+        ...(revision ? { expectedRevision: revision } : {}),
         createdAt: NOW,
         change: {
           kind: "upsert",
           id,
           title: id,
           summary: "Ready for review",
-          statusKind: "in-progress",
-          state: "working",
+          ...(question ? QUESTION : { statusKind: "in-progress", state: "working" }),
           ...extra,
         },
       });
     const write = set("plan");
+    const ask = set("plan", {}, true);
     const refused = Effect.gen(function* () {
-      assert.include(String(yield* Effect.flip(write)), "Cannot verify this result");
+      assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
     });
-    return { ...f, sql, append, start, set, write, refused };
+    return { ...f, sql, append, start, set, write, ask, refused };
   });
 
   for (const [name, id, source] of [
@@ -1671,7 +1703,7 @@ describe("Status writes in turns the server starts", () => {
       yield* f.append(agents, PEER);
       yield* f.start(agents);
       yield* f.beginTurn(COORDINATOR, T("agent-handover"));
-      assert.include(String(yield* Effect.flip(f.set("plan"))), "Cannot verify this result");
+      assert.include(String(yield* Effect.flip(f.ask)), "Cannot verify this result");
     }),
   );
 
@@ -1719,7 +1751,7 @@ describe("Status writes in turns the server starts", () => {
     const refusedRow = (id: string, extra?: Parameters<typeof f.set>[1]) =>
       Effect.gen(function* () {
         assert.include(
-          String(yield* Effect.flip(f.set(id, extra))),
+          String(yield* Effect.flip(f.set(id, extra, true))),
           "A handoff notice can only update the row for its own request",
         );
       });
@@ -1727,7 +1759,7 @@ describe("Status writes in turns the server starts", () => {
   });
 
   test(
-    "lets a handoff notice update only its own row, once",
+    "lets a handoff notice ask only on its own row, once",
     Effect.gen(function* () {
       const f = yield* makeHandoffTurn;
       yield* f.begin;
@@ -1741,7 +1773,7 @@ describe("Status writes in turns the server starts", () => {
   );
 
   test(
-    "refuses a handoff notice a row revised after it was written",
+    "refuses a handoff notice question on a row revised after it was written",
     Effect.gen(function* () {
       const f = yield* makeHandoffTurn;
       // The user's own turn edits the row while the notice waits.
@@ -1754,8 +1786,40 @@ describe("Status writes in turns the server starts", () => {
     }),
   );
 
+  for (const edited of [false, true])
+    test(
+      `${edited ? "still refuses" : "allows"} a handoff notice question after the status model reworded ${edited ? "an edited" : "the"} row`,
+      Effect.gen(function* () {
+        const f = yield* makeHandoffTurn;
+        if (edited) {
+          yield* f.startTurn(COORDINATOR, M("user"));
+          yield* f.beginTurn(COORDINATOR, T("user-turn"));
+          yield* f.set("plan");
+          yield* f.endTurn(COORDINATOR, T("user-turn"), "Edited");
+        }
+        const [{ revision }] = yield* f.sql<{ revision: string }>`
+          SELECT json_extract(s.value,'$.updatedAt') AS revision
+          FROM projection_projects, json_each(assistant_json,'$.statuses') s
+          WHERE project_id=${PROJECT} AND json_extract(s.value,'$.id')='plan'`.pipe(
+          Effect.map((rows) => [rows[0]!] as const),
+        );
+        yield* f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make("status-model:progress"),
+          projectId: PROJECT,
+          actor: "status-model",
+          expectedRevision: revision,
+          change: { kind: "upsert", id: "plan", summary: "Review is under way" },
+          createdAt: NOW,
+        });
+        yield* f.begin;
+        if (edited) return yield* f.refusedRow("plan");
+        yield* f.set("plan", { agents: [REPORTER] }, true);
+      }),
+    );
+
   test(
-    "refuses a handoff notice whose owner is on two rows",
+    "refuses a handoff notice question when its owner is on two rows",
     Effect.gen(function* () {
       const f = yield* makeHandoffTurn;
       yield* f.startTurn(COORDINATOR, M("user"));
@@ -1804,7 +1868,7 @@ describe("Status writes in turns the server starts", () => {
       yield* f.endTurn(COORDINATOR, TURN, "Updated");
       yield* f.start(REMINDER, "server:after-compaction:2");
       yield* f.beginTurn(COORDINATOR, T("replayed"));
-      assert.include(String(yield* Effect.flip(f.set("plan"))), "Cannot verify this result");
+      assert.include(String(yield* Effect.flip(f.ask)), "Cannot verify this result");
     }),
   );
 
@@ -1902,4 +1966,362 @@ describe("Status writes in turns the server starts", () => {
       );
     }
   }
+
+  for (const [name, root] of [
+    ["an agent result", pushIdOf(REPORTER, M("report"))],
+    ["an agent message", M("cp-send:coordinator:peer:reporter:1")],
+    ["a handoff notice", M(recoveryPrefix + "gone")],
+  ] as const) {
+    test(
+      `saves the coordinator's own lines in a turn started by ${name}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* f.set("plan");
+        yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+        yield* f.startTurn(COORDINATOR, root, PEER);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        yield* f.set("plan", { agents: [REPORTER] });
+        yield* f.set("plan");
+        yield* f.set("brand-new");
+        const send = (
+          id: string,
+          change: Partial<Extract<OrchestrationCommand, { type: "project.status.set" }>>,
+        ) =>
+          f.dispatch({
+            type: "project.status.set",
+            commandId: CommandId.make(`mcp-status:${id}`),
+            projectId: PROJECT,
+            actorThreadId: COORDINATOR,
+            change: { kind: "upsert", id: "plan", statusKind: "done", state: "done" },
+            createdAt: NOW,
+            ...change,
+          });
+        yield* send("done", {});
+        yield* send("remove", { change: { kind: "remove", id: "brand-new" } });
+        // Only the user decides, and only this board's coordinator writes it.
+        yield* f.refused;
+        yield* Effect.flip(
+          send("move", {
+            change: { kind: "upsert", id: "plan", statusKind: "your-move", action: "Sign in" },
+          }),
+        );
+        yield* Effect.flip(send("worker", { actorThreadId: REPORTER }));
+      }),
+    );
+  }
+
+  test(
+    "keeps a row edited since the message arrived until the coordinator has read it",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      const updatedAt = f.sql<{ at: string }>`
+        SELECT json_extract(assistant_json,'$.statuses[0].updatedAt') AS at
+        FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
+        Effect.map((rows) => rows[0]!.at),
+      );
+      const move = (id: string, action: "next-deploy" | "everything-else", version: string) =>
+        f.dispatch({
+          type: "project.status.action",
+          commandId: CommandId.make(id),
+          projectId: PROJECT,
+          coordinatorThreadId: COORDINATOR,
+          statusId: "plan",
+          version,
+          action,
+          taskId: TaskId.make("plan-task"),
+          createdAt: NOW,
+        });
+      yield* f.set("plan");
+      const first = yield* updatedAt;
+      const push = pushIdOf(REPORTER, M("report"));
+      yield* f.startTurn(COORDINATOR, push, PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.set("plan");
+      // The user edits the row during the turn.
+      yield* move("user-move", "next-deploy", yield* updatedAt);
+      const stale = String(yield* Effect.flip(f.set("plan")));
+      assert.include(stale, "changed since you last wrote it");
+      assert.include(String(yield* Effect.flip(f.set("plan", {}, false, first))), "since you read");
+      yield* f.set("plan", {}, false, yield* updatedAt);
+      yield* f.endTurn(COORDINATOR, TURN, "Updated");
+      // A replay of the same message is older than what that turn wrote.
+      yield* f.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("replay"),
+        threadId: COORDINATOR,
+        message: { messageId: push, role: "user", text: "Old", attachments: [], source: PEER },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: NOW,
+      });
+      yield* f.beginTurn(COORDINATOR, T("replay"));
+      assert.include(String(yield* Effect.flip(f.set("plan"))), "changed since you last wrote it");
+    }),
+  );
+
+  /** A running turn an agent's result started, after `before` ran. */
+  const makeResultTurn = <E, R>(before: (f: Turns) => Effect.Effect<unknown, E, R>) =>
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+      yield* before(f);
+      yield* f.startTurn(COORDINATOR, pushIdOf(REPORTER, M("report")), PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      const row = f.sql<{ row: string }>`
+        SELECT json_extract(assistant_json,'$.statuses[0]') AS row
+        FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
+        Effect.map((rows) => JSON.parse(rows[0]!.row) as ProjectStatus),
+      );
+      const finish = (id: string, kind: "done" | "remove") =>
+        f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make(`mcp-status:${f.nextId("finish")}`),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change:
+            kind === "remove"
+              ? { kind, id }
+              : { kind: "upsert", id, statusKind: "done", state: "done" },
+          createdAt: NOW,
+        });
+      const refusedWith = (write: ReturnType<typeof finish>, reason: string) =>
+        Effect.gen(function* () {
+          assert.include(String(yield* Effect.flip(write)), reason);
+        });
+      return { ...f, row, finish, refusedWith };
+    });
+
+  test(
+    "finishes a row only once its agent's newest assignment is verified or not needed",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan", { agents: [REPORTER] }));
+      const phase = (id: string, state: string, stopped: string | null = null) =>
+        f.sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,
+          assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,
+          stopped,accepted,receipt_state,receipt_revision,scope_version)
+          VALUES (${id},${PROJECT},${REPORTER},${COORDINATOR},${id},${id},${id},${id},'x','[]',1,
+          ${stopped},1,${state},1,1)`;
+      const open = "assignment that is not verified";
+      for (const [id, state, stopped] of [
+        ["accepted", "accepted", null],
+        ["stopped", "working", "Stopped by the user"],
+      ] as const) {
+        yield* phase(id, state, stopped);
+        yield* f.refusedWith(f.finish("plan", "done"), open);
+        yield* f.refusedWith(f.finish("plan", "remove"), open);
+        // Progress is still worth recording while the assignment is open.
+        yield* f.set("plan", { agents: [REPORTER] });
+      }
+      yield* f.sql`INSERT INTO manager_phase_receipts(request_id,scope_version,revision,state,evidence,reporter_id,recorded_at)
+        VALUES ('stopped',1,1,'not-needed','Cancelled',${COORDINATOR},${NOW})
+        ON CONFLICT DO UPDATE SET state='not-needed'`;
+      yield* f.finish("plan", "done");
+      yield* phase("next", "verified");
+      yield* f.finish("plan", "remove");
+    }),
+  );
+
+  for (const action of ["done", "task-added"] as const)
+    test(
+      `leaves a row the user finished with ${action} as it is`,
+      Effect.gen(function* () {
+        const f = yield* makeResultTurn((turn) =>
+          Effect.gen(function* () {
+            yield* turn.dispatch({
+              type: "project.status.set",
+              commandId: CommandId.make("ask-user"),
+              projectId: PROJECT,
+              actorThreadId: COORDINATOR,
+              change: {
+                kind: "upsert",
+                id: "plan",
+                title: "Plan",
+                summary: "Needs a sign in",
+                statusKind: "your-move",
+                state: "needs-you",
+                action: "Sign in",
+              },
+              createdAt: NOW,
+            });
+            for (const step of action === "done" ? [action] : (["prepare-task", action] as const))
+              yield* turn.dispatch({
+                type: "project.status.action",
+                commandId: CommandId.make(`user-${step}`),
+                projectId: PROJECT,
+                coordinatorThreadId: COORDINATOR,
+                statusId: "plan",
+                version: NOW,
+                action: step,
+                taskId: TaskId.make("plan-task"),
+                createdAt: NOW,
+              });
+          }),
+        );
+        const before = yield* f.row;
+        assert.strictEqual(before[action === "done" ? "userDoneFrom" : "taskAddedFrom"], NOW);
+        yield* f.refusedWith(f.set("plan"), "The user marked this row done or added it to Tasks");
+        yield* f.refusedWith(
+          f.set("plan", {}, false, before.updatedAt),
+          "The user marked this row done or added it to Tasks",
+        );
+        yield* f.refusedWith(
+          f.finish("plan", "remove"),
+          "The user marked this row done or added it to Tasks",
+        );
+        assert.deepStrictEqual(yield* f.row, before);
+      }),
+    );
+
+  for (const by of ["user", "timer"] as const)
+    test(
+      `${by === "user" ? "never shows" : "can show"} a row again that the ${by} hid before the message arrived`,
+      Effect.gen(function* () {
+        const f = yield* makeResultTurn((turn) =>
+          Effect.gen(function* () {
+            yield* turn.dispatch({
+              type: "project.status.set",
+              commandId: CommandId.make("finish-first"),
+              projectId: PROJECT,
+              actorThreadId: COORDINATOR,
+              change: {
+                kind: "upsert",
+                id: "plan",
+                title: "Plan",
+                summary: "Ready",
+                statusKind: "done",
+                state: "done",
+              },
+              createdAt: NOW,
+            });
+            yield* turn.dispatch({
+              type: "project.status.dismiss",
+              commandId: CommandId.make(by === "user" ? "user-check-off" : "status-expire:plan"),
+              projectId: PROJECT,
+              statusId: "plan",
+              updatedAt: NOW,
+              dismissed: true,
+              createdAt: NOW,
+            });
+          }),
+        );
+        const before = yield* f.row;
+        assert.strictEqual(before.dismissedAt, NOW);
+        if (by === "timer") {
+          yield* f.set("plan");
+          assert.isUndefined((yield* f.row).dismissedAt);
+          return;
+        }
+        yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
+        yield* f.refusedWith(f.set("plan", {}, false, before.updatedAt), "checked this row off");
+        assert.deepStrictEqual(yield* f.row, before);
+      }),
+    );
+
+  for (const linked of [false, true])
+    test(
+      `asks for a revision when the user moved the row before ${linked ? "a verified" : "an"} agent result`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+        yield* f.set("plan", linked ? { agents: [REPORTER] } : {});
+        yield* f.dispatch({
+          type: "project.status.action",
+          commandId: CommandId.make("user-move"),
+          projectId: PROJECT,
+          coordinatorThreadId: COORDINATOR,
+          statusId: "plan",
+          version: NOW,
+          action: "next-deploy",
+          taskId: TaskId.make("plan-task"),
+          createdAt: NOW,
+        });
+        // The user moved it first. Only then was the work requested and finished.
+        yield* f.request(REPORTER, M("late"), COORDINATOR);
+        yield* f.finishTurn(REPORTER, T("late"), "Finished");
+        yield* f.withReactor((drain) => drain);
+        assert.strictEqual(yield* f.turnStartsOf(pushIdOf(REPORTER, M("late"))), 1);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        const row = f.sql<{ at: string; next: number }>`
+          SELECT json_extract(assistant_json,'$.statuses[0].updatedAt') AS at,
+            json_extract(assistant_json,'$.statuses[0].nextDeploy') AS next
+          FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
+          Effect.map((rows) => rows[0]!),
+        );
+        const back = (revision?: string) =>
+          f.dispatch({
+            type: "project.status.set",
+            actorThreadId: COORDINATOR,
+            projectId: PROJECT,
+            commandId: CommandId.make(`mcp-status:${f.nextId("back")}`),
+            ...(revision ? { expectedRevision: revision } : {}),
+            createdAt: NOW,
+            change: { kind: "upsert", id: "plan", summary: "Reviewed", nextDeploy: false },
+          });
+        assert.include(String(yield* Effect.flip(back())), "changed since you last wrote it");
+        assert.strictEqual((yield* row).next, 1);
+        // Once it has read the move, the coordinator may save, and needs no revision after that.
+        yield* back((yield* row).at);
+        yield* back();
+      }),
+    );
+
+  test(
+    "keeps edits, removals and check-offs made by others while the message waited",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) =>
+        turn.set("plan").pipe(Effect.andThen(turn.set("gone"))),
+      );
+      const other = (commandId: string, metadata: string) =>
+        f.sql`UPDATE orchestration_events SET metadata_json=${metadata}
+          WHERE command_id=${commandId}`;
+      // The Assistant's edit carries no text, so only its author tells it apart.
+      yield* f.finish("plan", "done");
+      const [edit] = yield* f.sql<{ id: string; author: string }>`
+        SELECT command_id AS id, json_extract(metadata_json,'$.statusAuthor') AS author
+        FROM orchestration_events
+        WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
+      assert.strictEqual(edit!.author, COORDINATOR);
+      yield* f.set("plan");
+      yield* f.finish("plan", "done");
+      yield* other(edit!.id, '{"statusAuthor":"assistant-thread"}');
+      yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
+      const { updatedAt } = yield* f.row;
+      yield* f.dispatch({
+        type: "project.status.dismiss",
+        commandId: CommandId.make("check-off"),
+        projectId: PROJECT,
+        statusId: "plan",
+        updatedAt,
+        dismissed: true,
+        createdAt: NOW,
+      });
+      assert.strictEqual((yield* f.row).updatedAt, updatedAt);
+      yield* f.refusedWith(f.set("plan", {}, false, updatedAt), "checked this row off");
+
+      yield* f.finish("gone", "remove");
+      yield* f.set("gone");
+      yield* f.finish("gone", "remove");
+      const [removal] = yield* f.sql<{ id: string }>`SELECT command_id AS id
+        FROM orchestration_events
+        WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
+      yield* other(removal!.id, "{}");
+      yield* f.refusedWith(f.set("gone"), "was removed after the message");
+    }),
+  );
+
+  test(
+    "stops writing once the turn is interrupted",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan"));
+      yield* f.set("plan");
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("interrupt"),
+        threadId: COORDINATOR,
+        turnId: TURN,
+        createdAt: NOW,
+      });
+      yield* f.refusedWith(f.set("plan"), "This turn was stopped");
+    }),
+  );
 });

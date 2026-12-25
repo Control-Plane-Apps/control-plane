@@ -9,8 +9,6 @@
  * which drops the user's opt-in, and its deadline is handled at most once per
  * version. Only the user's own client command arms auto-accept.
  */
-import packageJson from "../../package.json" with { type: "json" };
-import { compareSemverVersions, parseSemver } from "@cp/shared/semver";
 import {
   PROJECT_STATUS_AGENTS_MAX,
   PROJECT_STATUS_ANSWER_MAX,
@@ -226,31 +224,6 @@ function rowVersion(status: ProjectStatus | undefined) {
     status?.decision?.openedAt,
     ...(status?.questions ?? []).map((q) => q.openedAt),
   );
-}
-
-// The fork releases successive patches. Bind that plan on entry only. Never
-// infer a target for an existing, unversioned deployment during a sweep.
-export function plannedRelease(version: string) {
-  const parts = /^(\d+\.\d+\.)(\d+)$/.exec(version);
-  if (!parts || !Number.isSafeInteger(Number(parts[2]) + 1)) return;
-  return parts[1] + String(Number(parts[2]) + 1);
-}
-
-/** True when `version` includes `target`. An unreadable version never does. */
-export function includesRelease(version: string, target: string) {
-  return (
-    /^\d+\.\d+\.\d+$/.test(target) &&
-    parseSemver(version) !== null &&
-    compareSemverVersions(version, target) >= 0
-  );
-}
-
-/** Work finished after its automatic target went live ships in the next release instead. */
-function releaseWhenDone(status: ProjectStatus | undefined) {
-  const target = status?.deployVersion;
-  return target && !status.deployVersionExplicit && includesRelease(packageJson.version, target)
-    ? (plannedRelease(packageJson.version) ?? target)
-    : target;
 }
 
 function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
@@ -505,22 +478,14 @@ export function applyStatusUpsert(input: {
   const doneAt =
     state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
-  const entering =
-    nextDeploy && (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
+  // Only the coordinator names a release. Older servers filled in this app's own
+  // next version on every board, so a target they stored is dropped.
   const deployVersion = nextDeploy
-    ? (change.deployVersion ??
-      (entering
-        ? plannedRelease(packageJson.version)
-        : state === "done" && stored?.state !== "done"
-          ? releaseWhenDone(stored)
-          : stored?.deployVersion))
+    ? (change.deployVersion ?? (stored?.deployVersionExplicit ? stored.deployVersion : undefined))
     : undefined;
-  const deployVersionExplicit =
-    nextDeploy &&
-    (change.deployVersion !== undefined || (!entering && stored?.deployVersionExplicit));
   const next: ProjectStatus = {
     ...(deployVersion ? { deployVersion } : {}),
-    ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
+    ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
@@ -590,6 +555,9 @@ function statusEvent(
       aggregateId: command.projectId,
       occurredAt: command.createdAt,
       commandId: command.commandId,
+      ...(command.type === "project.status.set" && command.actorThreadId && !command.remoteActor
+        ? { metadata: { statusAuthor: command.actorThreadId } }
+        : {}),
     }),
     (base): PlannedOrchestrationEvent => ({
       ...base,
@@ -669,6 +637,15 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
+  if (
+    !model &&
+    command.expectedRevision !== undefined &&
+    command.expectedRevision !== (stored?.updatedAt ?? null)
+  )
+    return yield* invariant(
+      command.type,
+      "This workstream changed since you read it. Read it again with cp_status_list, then save if your update still holds.",
+    );
   if (!owner && change.kind === "upsert" && change.deployVersion !== undefined)
     return yield* invariant(
       command.type,
@@ -800,10 +777,10 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   );
 });
 
-/** Undefined keeps the row, null expires by age, a version requires fresh fleet evidence. */
+/** Undefined keeps the row, null expires by age. Next deploy rows stay: only their coordinator knows what shipped. */
 export function statusExpiry(status: ProjectStatus, now: number) {
-  if (status.state !== "done" || status.scheduleId || status.dismissedAt) return undefined;
-  if (status.nextDeploy) return status.deployVersion;
+  if (status.state !== "done" || status.scheduleId || status.dismissedAt || status.nextDeploy)
+    return undefined;
   return now - Date.parse(statusKindSince(status)) >= 86_400_000 ? null : undefined;
 }
 
@@ -842,9 +819,7 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       {
         actor: "status-model",
         at: command.createdAt,
-        text: command.deployVersion
-          ? "Cleared after the release was running on every machine."
-          : "Cleared 24 hours after completion.",
+        text: "Cleared 24 hours after completion.",
       },
     );
   }
@@ -1180,17 +1155,10 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
     const { deployVersion, deployVersionExplicit, ...rest } = status;
-    const planned =
-      command.action === "next-deploy" ? plannedRelease(packageJson.version) : undefined;
     const target =
-      command.action === "next-deploy" && status.nextDeploy
-        ? {
-            ...(deployVersion ? { deployVersion } : {}),
-            ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
-          }
-        : planned
-          ? { deployVersion: planned }
-          : {};
+      command.action === "next-deploy" && status.nextDeploy && deployVersionExplicit
+        ? { ...(deployVersion ? { deployVersion } : {}), deployVersionExplicit }
+        : {};
     return yield* statusEvent(command, status.id, {
       ...rest,
       ...target,
@@ -1201,7 +1169,6 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
-    // Undo keeps the target. Marking it done again moves a target that has since shipped.
     const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
@@ -1229,10 +1196,8 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "task-added" && !status.taskId) {
     return yield* invariant(command.type, "Reserve the task before marking it added.");
   }
-  const deployVersion = releaseWhenDone(status);
   return yield* statusEvent(command, status.id, {
     ...status,
-    ...(deployVersion ? { deployVersion } : {}),
     ...(command.action === "done"
       ? { userDoneFrom: command.version }
       : { taskAddedFrom: command.version }),
