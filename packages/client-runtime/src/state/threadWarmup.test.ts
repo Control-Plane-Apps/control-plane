@@ -25,6 +25,8 @@ function run(options: {
   readonly pagination?: boolean;
   readonly connected?: boolean;
   readonly onLoad?: (threadId: string) => void;
+  /** The machine is removed while the first download runs. */
+  readonly removedDuringLoad?: boolean;
 }) {
   const saved = options.saved ?? new Map<string, OrchestrationThreadDetailSnapshot>();
   const loads: Array<{ threadId: string; window: unknown }> = [];
@@ -53,9 +55,10 @@ function run(options: {
       } as never),
       Effect.provideService(ThreadSnapshotLoader, {
         load: (_prepared: unknown, threadId: ThreadId, window: unknown) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             loads.push({ threadId, window });
             options.onLoad?.(threadId);
+            if (options.removedDuringLoad) yield* SubscriptionRef.set(session, Option.none());
             return threadId === "missing" ? Option.none() : Option.some(copy(threadId));
           }),
       } as never),
@@ -68,7 +71,7 @@ function run(options: {
 describe("saveMissingThreadCopies", () => {
   it.effect("asks the server only for threads without a saved copy", () =>
     Effect.gen(function* () {
-      const { saved, loads } = yield* run({
+      const { exit, saved, loads } = yield* run({
         threadIds: ["opened", "missing", "new"],
         saved: new Map([["opened", copy("opened", 9)]]),
       });
@@ -78,6 +81,8 @@ describe("saveMissingThreadCopies", () => {
       ]);
       expect([...saved.keys()]).toEqual(["opened", "new"]);
       expect(saved.get("opened")?.snapshotSequence).toBe(9);
+      // The caller retries what did not arrive.
+      expect(exit).toEqual(Exit.succeed(["missing"]));
     }),
   );
 
@@ -86,6 +91,15 @@ describe("saveMissingThreadCopies", () => {
       const saved = new Map<string, OrchestrationThreadDetailSnapshot>();
       yield* run({ threadIds: ["a"], saved, onLoad: () => saved.set("a", copy("a", 50)) });
       expect(saved.get("a")?.snapshotSequence).toBe(50);
+    }),
+  );
+
+  it.effect("writes nothing back once the machine is removed", () =>
+    Effect.gen(function* () {
+      const { exit, saved, loads } = yield* run({ threadIds: ["a", "b"], removedDuringLoad: true });
+      expect(loads.map((load) => load.threadId)).toEqual(["a"]);
+      expect([...saved.keys()]).toEqual([]);
+      expect(Exit.isFailure(exit)).toBe(true);
     }),
   );
 

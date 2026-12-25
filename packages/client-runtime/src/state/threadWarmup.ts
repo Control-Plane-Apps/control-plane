@@ -5,6 +5,7 @@ import {
   isRetiredAssistant,
   type ThreadId,
 } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -48,8 +49,8 @@ export function selectCoordinatorThreads<T extends EnvironmentThreadShell>(
  * time. A thread with a copy costs the server nothing, and nothing stays in
  * memory: opening the thread reads the copy and catches up as usual.
  *
- * Fails when the environment has no session, so the caller can try again after
- * the next connection.
+ * Returns the threads whose download failed. Fails when the environment has no
+ * session or loses it midway. Either way the caller decides when to try again.
  */
 export const saveMissingThreadCopies = Effect.fn("clientRuntime.state.saveMissingThreadCopies")(
   function* (input: {
@@ -63,6 +64,7 @@ export const saveMissingThreadCopies = Effect.fn("clientRuntime.state.saveMissin
     const hasCopy = (threadId: ThreadId) =>
       cache.loadThread(input.environmentId, threadId).pipe(Effect.map(Option.isSome));
 
+    const missed: ThreadId[] = [];
     for (const threadId of input.threadIds) {
       if (yield* hasCopy(threadId)) continue;
       const session = yield* SubscriptionRef.get(supervisor.session).pipe(
@@ -73,16 +75,30 @@ export const saveMissingThreadCopies = Effect.fn("clientRuntime.state.saveMissin
       );
       const config = yield* session.initialConfig;
       // Without turn windows this would download whole histories.
-      if (config.threadSnapshotPagination !== true) return;
+      if (config.threadSnapshotPagination !== true) return missed;
       const snapshot = yield* loader.load(
         prepared,
         threadId,
         { turnLimit: input.turnLimit },
         config.reasoningMessages === true,
       );
+      if (Option.isNone(snapshot)) {
+        missed.push(threadId);
+        continue;
+      }
       // The user may have opened the thread meanwhile. Its own copy is newer.
-      if (Option.isNone(snapshot) || (yield* hasCopy(threadId))) continue;
+      if (yield* hasCopy(threadId)) continue;
+      // Removing a machine or signing out ends its session, then clears its
+      // copies. Checked last, so a late download cannot write one back.
+      yield* SubscriptionRef.get(supervisor.session).pipe(
+        Effect.flatMap(Effect.fromOption),
+        Effect.filterOrFail(
+          (current) => current === session,
+          () => new Cause.NoSuchElementError(),
+        ),
+      );
       yield* cache.saveThread(input.environmentId, snapshot.value);
     }
+    return missed;
   },
 );
