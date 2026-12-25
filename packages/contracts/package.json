@@ -1,6 +1,6 @@
 {
   "name": "@cp/contracts",
-  "version": "0.0.147",
+  "version": "0.0.148",
   "private": true,
   "files": [
     "dist"
