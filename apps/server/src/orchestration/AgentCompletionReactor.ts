@@ -106,7 +106,8 @@ import {
   type AgentResult,
   type OwedResult,
 } from "./agentPushes.ts";
-import { answerMark, formatProjectAnswer, markedAnswer } from "./projectQuestions.ts";
+import { answerMarks, markedAnswer, shownReply } from "./answerMarks.ts";
+import { formatProjectAnswer } from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
@@ -848,8 +849,8 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * The part of a result that may leave the Project: its last reply that marks
-   * an answer to the question. A continuation is looked up by its question, and
+   * The part of a result that may leave the Project: its last reply with one
+   * complete marked answer to the question. A continuation is looked up by its question, and
    * with no answer it only repeats what the asker was already told.
    */
   const answerTo = Effect.fn("AgentCompletionReactor.answerTo")(function* (
@@ -863,20 +864,19 @@ export const make = Effect.gen(function* () {
       ? (Option.getOrNull(yield* turns.getContinuationRequest({ threadId: agentThreadId, turnId }))
           ?.messageId ?? requestId)
       : requestId;
-    const reply = result.text?.includes(answerMark(questionId))
-      ? result
-      : result.text
-        ? yield* queries.readAgentResult({
+    const marks = (text: string) => markedAnswer(questionId, text) !== null;
+    const marked =
+      !result.text || marks(result.text)
+        ? result.text
+        : (yield* queries.readAgentReplies({
             agentThreadId,
             requestId,
-            containing: answerMark(questionId),
-          })
-        : null;
-    const text = reply?.text ?? result.text;
+            containing: answerMarks(questionId).open,
+          })).find(marks);
     return {
       questionId,
-      result: { ...result, text },
-      repeatsNoAnswer: turnId !== null && !(text && markedAnswer(questionId, text)),
+      result: { ...result, text: marked ?? result.text },
+      repeatsNoAnswer: turnId !== null && !marked,
     };
   });
 
@@ -949,6 +949,8 @@ export const make = Effect.gen(function* () {
       queries.readAgentResult({ agentThreadId, requestId }),
     ]);
     if (agent === null || result === null) return;
+    // Whoever gets the whole reply gets it as the user sees it.
+    const reply = result.text && (yield* shownReply(sql, agentThreadId, result.text));
     const pushId = agentPushId(agentThreadId, requestId);
     const createdAt = yield* nowIso;
     if (isReachRequestId(requestId)) {
@@ -958,7 +960,7 @@ export const make = Effect.gen(function* () {
         agentTitle: agent.title,
         agentThreadId,
         outcome: result.outcome,
-        text: result.text,
+        text: reply,
         questions: openMessageQuestions(
           yield* activities.listUserInputLifecycleByThreadId({ threadId: agentThreadId }),
         ),
@@ -1043,7 +1045,7 @@ export const make = Effect.gen(function* () {
           agentTitle: agent.title,
           agentThreadId,
           outcome: result.outcome,
-          text: result.text,
+          text: reply,
           questions,
           statusNote: undefined,
         }),
@@ -1104,7 +1106,7 @@ export const make = Effect.gen(function* () {
                   agentTitle: agent.title,
                   agentThreadId,
                   outcome: result.outcome,
-                  text: result.text,
+                  text: reply,
                   questions,
                   blockedManagerId,
                   // The board may already describe a different request.
