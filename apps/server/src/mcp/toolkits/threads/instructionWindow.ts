@@ -82,11 +82,12 @@ export const alreadySaid = (
 ) => sql`
   SELECT 1 FROM projection_thread_activities a
   WHERE a.thread_id=${sender} AND a.turn_id=${active}
-    AND a.kind IN ('agent-instruction.claim','agent-instruction.sent','agent-reply.resume')
+    AND a.kind IN ('agent-instruction.claim','agent-instruction.sent','agent-reply.resume','agent-reply.clarification')
     AND json_extract(a.payload_json,'$.target')=${target} AND a.activity_id IS NOT ${own}
     AND ${key} IN (json_extract(a.payload_json,'$.key'),json_extract(a.payload_json,'$.step'))
     AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts r WHERE r.status='accepted'
-      AND r.command_id IN ('cp-instruction-refused:' || a.activity_id,'cp-reply-refused:' || a.activity_id))
+      AND r.command_id IN ('cp-instruction-refused:' || a.activity_id,'cp-reply-refused:' || a.activity_id,
+        'cp-clarification-refused:' || a.activity_id))
   LIMIT 1`;
 
 /**
@@ -107,7 +108,6 @@ export function instructionWindow(
   sender: ThreadId,
   target: ThreadId,
   active: TurnId,
-  parent: MessageId | null,
   key: string,
   /** Claims after this time count toward the rate limit. */
   since: string,
@@ -125,7 +125,6 @@ export function instructionWindow(
     recent: number;
     rateSlot: string | null;
     duplicate: number;
-    refusedAnswer: string | null;
   }>`
       WITH ${
         placed
@@ -214,10 +213,6 @@ export function instructionWindow(
         -- Once this one leaves the window, the rate limit has room again.
         (SELECT created_at FROM claims WHERE live
           ORDER BY created_at DESC LIMIT 1 OFFSET ${INSTRUCTION_RATE_LIMIT - 1}) AS "rateSlot",
-        max(CASE WHEN refused IS NOT NULL AND key=${key} AND parent=${parent} THEN (
-            SELECT json_extract(a.payload_json,'$.revisionOf') FROM projection_thread_activities a
-            WHERE a.activity_id=refused AND a.kind='agent-instruction.refused'
-          ) END) AS "refusedAnswer",
         count(*) FILTER (WHERE refused IS NULL AND key=${key}) AS duplicate
       FROM claims HAVING EXISTS (SELECT 1 FROM current_turn)`;
 }

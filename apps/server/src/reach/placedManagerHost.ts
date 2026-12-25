@@ -47,6 +47,7 @@ import {
   agentSendId,
   isContinuation,
   isFollowUp,
+  hasObservation,
 } from "../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
@@ -212,6 +213,14 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const { caller, project } = yield* authority.validate.pipe(
         Effect.mapError((error) => opFailed(error.message, true)),
       );
+      // A machine from before new work could follow a report sends every reply to one as an
+      // answer, and its agent cannot see that anywhere else.
+      const shownTitle = (title: string) =>
+        !target.instruction &&
+        target.message.startsWith(answerPrefix) &&
+        !hasObservation(target.message)
+          ? `${title} (delivered as an answer about its last report, not as new work. Update Control Plane on ${request.caller.label} to choose)`
+          : title;
       const denied = opFailed("Only a one-off agent you manage can receive this request.", true);
       const attempt = (id: string) => (target.retryId ? `${id}:retry:${target.retryId}` : id);
       const settledAlready = (title: string) =>
@@ -453,7 +462,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           ),
           Effect.tapError(release),
         );
-        return { threadId: target.threadId, threadTitle: record.title, queued };
+        return { threadId: target.threadId, threadTitle: shownTitle(record.title), queued };
       }
       if (
         !thread ||
@@ -557,7 +566,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           }),
         );
       } else yield* dispatch;
-      return { threadId: thread.id, threadTitle: thread.title, queued };
+      return { threadId: thread.id, threadTitle: shownTitle(thread.title), queued };
     });
     return runManagerOperation(handlers, input.operation, send).pipe(
       Effect.provideService(PlacedManagerAuthority, authority),

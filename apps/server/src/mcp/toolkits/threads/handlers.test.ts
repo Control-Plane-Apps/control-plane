@@ -763,6 +763,7 @@ describe("threads toolkit handlers", () => {
         threadId: TARGET_ID,
         threadTitle: "weekly-daily-plan",
         queued: false,
+        deliveredAs: "message",
       });
       const commands = yield* Ref.get(harness.commands);
       expect(commands).toHaveLength(1);
@@ -870,7 +871,12 @@ describe("threads toolkit handlers", () => {
         { threadTitle: "Research helper", message: "Revise" },
         COORDINATOR,
       );
-      expect(sent).toEqual({ threadId: STANDING, threadTitle: "Reports", queued: true });
+      expect(sent).toEqual({
+        threadId: STANDING,
+        threadTitle: "Reports",
+        queued: true,
+        deliveredAs: "instruction",
+      });
       const command = yield* onlyCommand(harness.commands);
       expect(command).toMatchObject({
         type: "thread.message.user.append",
@@ -925,7 +931,12 @@ describe("threads toolkit handlers", () => {
         { message: "Also print done", threadId: ONE_OFF },
         COORDINATOR,
       );
-      expect(heldResult).toEqual({ threadId: ONE_OFF, threadTitle: "Compare", queued: true });
+      expect(heldResult).toEqual({
+        threadId: ONE_OFF,
+        threadTitle: "Compare",
+        queued: true,
+        deliveredAs: "instruction",
+      });
       const append = yield* onlyCommand(held.commands);
       assertTrue(append.type === "thread.message.user.append");
       if (append.type !== "thread.message.user.append") return;
@@ -999,7 +1010,12 @@ describe("cp_thread_send to an agent on a linked machine", () => {
         { message: "Also annual.", threadId: "remote-agent-1" },
         COORDINATOR,
       );
-      expect(result).toEqual({ threadId: "remote-agent-1", threadTitle: "Pricing", queued: true });
+      expect(result).toEqual({
+        threadId: "remote-agent-1",
+        threadTitle: "Pricing",
+        queued: true,
+        deliveredAs: "instruction",
+      });
       expect(sent).toEqual([{ text: "Also annual.", replyTo: COORDINATOR }]);
       expect(yield* Ref.get(harness.commands)).toEqual([]);
     }),
@@ -1072,7 +1088,12 @@ describe("cp_thread_send to an agent on a linked machine", () => {
         remote: { ...found(), send: () => Effect.succeed({ queued: false }) },
       });
       const result = yield* harness.send({ message: "Hi", threadTitle: "Pricing" }, COORDINATOR);
-      expect(result).toEqual({ threadId: "remote-agent-1", threadTitle: "Pricing", queued: false });
+      expect(result).toEqual({
+        threadId: "remote-agent-1",
+        threadTitle: "Pricing",
+        queued: false,
+        deliveredAs: "instruction",
+      });
     }),
   );
 
@@ -1251,6 +1272,7 @@ describe("cp_agent_message and cp_agent_peers", () => {
         duplicate: false,
         coordinatorNotified: true,
         machine: null,
+        deliveredAs: "message",
       });
       const [start] = yield* commandsOfType(harness.commands, "thread.turn.start");
       assertTrue(start !== undefined);
@@ -1491,6 +1513,7 @@ describe("cp_agent_message and cp_agent_peers", () => {
         threadId: PEER_HELPER,
         threadTitle: "Writer helper",
         queued: false,
+        deliveredAs: "message",
       });
       const [start] = yield* commandsOfType(harness.commands, "thread.turn.start");
       expect(start?.message.messageId.startsWith(peerIdPrefix(PEER_HELPER, ONE_OFF))).toBe(true);

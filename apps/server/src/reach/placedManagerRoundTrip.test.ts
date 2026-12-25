@@ -1003,7 +1003,7 @@ for (const { read, first, retry } of [
         const message = "Correct the total";
         const attempt = (tool: "send" | "message") =>
           tool === "send"
-            ? outcome(link.destination(client.send({ threadId: child, message })))
+            ? outcome(link.destination(client.send({ threadId: child, message, as: "answer" })))
             : outcome(link.destination(client.message({ to: child, message })));
         link.silent.read = read;
         const told = yield* attempt(first);
@@ -1081,7 +1081,7 @@ for (const { relay, linked, state } of [
               const send = link.destination(
                 client.send(
                   relay || state === "settled" || state === "busy"
-                    ? { threadId: child, message: "Correct the total" }
+                    ? { threadId: child, message: "Correct the total", as: "answer" }
                     : { threadId: child, message: resumeAssignment, followUp: "review-ready" },
                 ),
               );
@@ -1153,7 +1153,11 @@ for (const { relay, linked, state } of [
           const again = outcome(
             reboot.destination(
               relay || state === "settled" || state === "busy"
-                ? restarted.send({ threadId: workerId, message: "Correct the total" })
+                ? restarted.send({
+                    threadId: workerId,
+                    message: "Correct the total",
+                    as: "answer",
+                  })
                 : restarted.send({
                     threadId: workerId,
                     message: resumeAssignment,
@@ -2138,7 +2142,7 @@ for (const worker of ["home", "peer"] as const)
   );
 
 for (const asked of ["coordinator", "manager"] as const)
-  it.effect(`cp_thread_send names cp_agent_message for a worker's question (${asked})`, () =>
+  it.effect(`only an answer reaches the running turn that asked (${asked})`, () =>
     withTeam({ manager: "home", worker: "peer" }, (team, link) =>
       Effect.gen(function* () {
         const asks = asked === "coordinator" ? coordinator : team.manager;
@@ -2162,13 +2166,16 @@ for (const asked of ["coordinator", "manager"] as const)
         yield* link.destination(asker.message({ to: asks, message: "Which total is right?" }));
         yield* team.poll;
         yield* team.begin(asks, "question");
-        const refused = yield* outcome(
-          link.home(tools.send({ threadId: worker, message: "The second total" })),
-        );
-        expect(refused).toContain("cp_agent_message");
-        expect(yield* team.received(worker, "The second total")).toBe(0);
-        yield* link.home(tools.message({ to: worker, message: "The second total" }));
+        const next = tools.send({ threadId: worker, message: "Then check the sources" });
+        expect(yield* link.home(next)).toMatchObject({ queued: true, deliveredAs: "instruction" });
+        expect(yield* team.received(worker, "Then check the sources")).toBe(0);
+        const answer = tools.send({ threadId: worker, message: "The second total", as: "answer" });
+        expect(yield* link.home(answer)).toMatchObject({ queued: false, deliveredAs: "answer" });
         expect(yield* team.received(worker, "The second total")).toBe(1);
+        const turn = asked === "coordinator" ? "check" : "draft";
+        yield* team.finish(worker, turn, "Done");
+        yield* team.poll;
+        expect(yield* team.received(worker, "Then check the sources")).toBe(1);
       }),
     ),
   );
@@ -2255,8 +2262,8 @@ const TEAMS = [
 ] as const;
 type Team = Effect.Success<ReturnType<typeof makeTeam>>;
 
-const tell = (team: Team, message: string) =>
-  outcome(team.asManager(team.managerTools.send({ threadId: team.worker, message })));
+const tell = (team: Team, message: string, as?: "answer") =>
+  outcome(team.asManager(team.managerTools.send({ threadId: team.worker, message, as })));
 
 /** The worker works through whatever waits for it. */
 let workTurns = 0;
@@ -2374,15 +2381,9 @@ for (const on of TEAMS) {
           yield* questionTurn(team, link, on);
           const viaPeer = (message: string) =>
             outcome(team.asManager(team.managerTools.message({ to: team.worker, message })));
-          const viaSend = (message: string) => tell(team, message);
-          // A manager here answers a linked worker's running turn with cp_agent_message only.
-          const guarded = on.manager === "home" && on.worker === "peer";
+          const viaSend = (message: string) => tell(team, message, "answer");
           const answer = tool === "cp_agent_message" ? viaPeer : viaSend;
           const other = tool === "cp_agent_message" ? viaSend : viaPeer;
-          if (guarded && tool === "cp_thread_send") {
-            expect(yield* answer("The second total")).toContain("with cp_agent_message");
-            return;
-          }
           expect(yield* answer("The second total")).toBe("sent");
           // The same words again, with either tool, are not a second answer.
           expect(yield* answer("The second total")).not.toBe("sent");
@@ -2591,7 +2592,7 @@ for (const worker of ["home", "peer"] as const) {
             yield* team.poll;
             const answer =
               tool === "cp_thread_send"
-                ? tell(team, "The second total")
+                ? tell(team, "The second total", "answer")
                 : viaPeer(team, team.worker, "The second total");
             expect(yield* answer).toBe("sent");
             yield* workOff(team);
@@ -2696,7 +2697,11 @@ for (const worker of ["home", "peer"] as const) {
         Effect.gen(function* () {
           link.wire.older = true;
           yield* reviewTurn(team);
-          expect(yield* tell(team, "Correct the total")).toBe("sent");
+          // New work never goes out as an answer without the manager's say.
+          const work = yield* tell(team, "Correct the total");
+          expect(work).toContain("Nothing was sent");
+          expect(work).toContain("Update Control Plane on Home");
+          expect(yield* tell(team, "Correct the total", "answer")).toBe("sent");
           const repeat = yield* tell(team, "Correct the total");
           expect(repeat).toContain("already claimed");
           expect(repeat).toContain("Nothing was sent");
@@ -2727,3 +2732,149 @@ for (const worker of ["home", "peer"] as const) {
       ),
   );
 }
+
+for (const on of TEAMS) {
+  const where = `${on.manager} manager, ${on.worker} worker`;
+  const manage = (team: Team, threadId: ThreadId, message: string, as?: "instruction" | "answer") =>
+    team.asManager(team.managerTools.send({ threadId, message, as }));
+
+  it.effect(`new work sent in a report's turn goes all the way (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        // The manager reports, and that report starts the coordinator's turn.
+        yield* reviewTurn(team);
+        yield* team.finish(team.manager, "review", "First part done");
+        yield* team.finish(coordinator, "plan", "Planned");
+        yield* team.poll;
+        yield* team.begin(coordinator, "read");
+        const order = team.owner.send({ threadId: team.manager, message: "Install the update" });
+        expect(yield* link.home(order)).toMatchObject({ deliveredAs: "instruction" });
+        expect(yield* outcome(link.home(order))).toContain("already claimed");
+        yield* team.finish(coordinator, "read", "Sent");
+        yield* team.poll;
+        const reports = yield* team.received(coordinator, "First part done");
+        expect(yield* team.received(team.manager, "Install the update")).toBe(1);
+        expect(yield* team.received(team.manager, "Answer for your existing assignment")).toBe(0);
+
+        // It may ask about that work, and instruct its worker and a new one.
+        yield* team.begin(team.manager, "install");
+        expect(
+          yield* team.asManager(
+            team.managerTools.message({ to: coordinator, message: "Which channel?" }),
+          ),
+        ).toMatchObject({ deliveredAs: "message" });
+        expect(yield* manage(team, team.worker, "Install it")).toMatchObject({
+          deliveredAs: "instruction",
+        });
+        const { threadId: second } = yield* team.asManager(
+          team.managerTools.create({
+            title: "Checker",
+            message: "Check the install",
+            machine: on.worker === "peer" ? "peer" : "local",
+          }),
+        );
+        team.place(second, on.worker);
+        yield* team.finish(team.manager, "install", "Handed out");
+        yield* team.poll;
+        yield* team.begin(team.worker, "work");
+        const asker =
+          on.worker === "peer"
+            ? yield* link.destination(toolsFor("peer", team.worker))
+            : yield* link.home(toolsFor("home", team.worker));
+        const ask = asker.message({ to: team.manager, message: "Which folder?" });
+        yield* on.worker === "peer" ? link.destination(ask) : link.home(ask);
+        yield* team.finish(team.worker, "work", "Installed");
+        yield* team.poll;
+
+        // Whichever of the two woke it, the manager sends both their next step.
+        yield* team.begin(team.manager, "next");
+        for (const [worker, text] of [
+          [team.worker, "Then restart it"],
+          [second, "Then check the restart"],
+        ] as const)
+          expect(yield* manage(team, worker, text)).toMatchObject({ deliveredAs: "instruction" });
+        yield* team.finish(team.manager, "next", "Sent");
+        yield* workOff(team);
+        yield* team.begin(second, "check");
+        yield* team.finish(second, "check", "Checked");
+        yield* team.poll;
+        for (const text of ["Install it", "Then restart it"])
+          expect(yield* team.received(team.worker, text)).toBe(1);
+        expect(yield* team.received(second, "Then check the restart")).toBe(1);
+        expect(yield* team.received(coordinator, "First part done")).toBe(reports);
+      }),
+    ),
+  );
+
+  it.effect(`an answer stays an answer, however often it is sent (${where})`, () =>
+    withTeam(on, (team) =>
+      Effect.gen(function* () {
+        yield* reviewTurn(team);
+        for (const text of ["Use the second total", "And the third"])
+          expect(yield* manage(team, team.worker, text, "answer")).toMatchObject({
+            deliveredAs: "answer",
+          });
+        const more = team.managerTools.message({ to: team.worker, message: "And the fourth" });
+        expect(yield* team.asManager(more)).toMatchObject({ deliveredAs: "answer" });
+        expect(yield* outcome(team.asManager(more))).not.toBe("sent");
+        expect(yield* tell(team, "And the third")).toContain("already claimed");
+        yield* workOff(team);
+        for (const text of ["Use the second total", "And the third", "And the fourth"])
+          expect(yield* team.received(team.worker, text)).toBe(1);
+        expect(yield* team.received(team.worker, "no new work or permissions")).toBe(3);
+      }),
+    ),
+  );
+
+  it.effect(`a coordinator and manager that answer each other stop at the limit (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* reviewTurn(team);
+        yield* team.finish(team.manager, "review", "Reviewed");
+        yield* team.finish(coordinator, "plan", "Planned");
+        yield* team.poll;
+        const order = (message: string, as?: "answer") =>
+          outcome(link.home(team.owner.send({ threadId: team.manager, message, as })));
+        let sent = 0;
+        let refused = "";
+        for (let round = 0; round < 40 && !refused; round++) {
+          yield* team.begin(coordinator, `ping-${round}`);
+          const told = yield* order(`Thought ${round}`, round % 2 ? "answer" : undefined);
+          if (told === "sent") sent++;
+          else refused = told;
+          yield* team.finish(coordinator, `ping-${round}`, "Sent");
+          yield* team.poll;
+          yield* team.begin(team.manager, `pong-${round}`);
+          if (told === "sent")
+            yield* outcome(
+              team.asManager(
+                team.managerTools.message({ to: coordinator, message: `Reply ${round}` }),
+              ),
+            );
+          yield* team.finish(team.manager, `pong-${round}`, `Report ${round}`);
+          yield* team.poll;
+        }
+        expect(sent).toBe(32);
+        expect(refused).toContain("Hourly limit");
+      }),
+    ),
+  );
+}
+
+it.effect("an older manager's machine is told when its message went out as an answer", () =>
+  withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      yield* reviewTurn(team);
+      // That machine sends no instruction field, and any reply to a report is an answer to it.
+      link.wire.older = true;
+      const sent = team.managerTools.send({
+        threadId: team.worker,
+        message: "Correct the total",
+        as: "answer",
+      });
+      expect((yield* team.asManager(sent)).threadTitle).toContain(
+        "delivered as an answer about its last report, not as new work. Update Control Plane on Peer",
+      );
+    }),
+  ),
+);

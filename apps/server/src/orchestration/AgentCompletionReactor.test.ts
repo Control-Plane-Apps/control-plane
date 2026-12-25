@@ -3355,8 +3355,8 @@ describe("Causal agent replies", () => {
     const other = A("other");
     for (const id of [worker, other]) yield* f.createThread(id, id, { createdBy: COORDINATOR });
     const toolkit = yield* ThreadsToolkit.pipe(Effect.provide(ThreadsToolkitHandlersLive));
-    const send = (from: ThreadId, to: ThreadId, message: string) =>
-      toolkit.handle("cp_thread_send", { threadId: to, message }).pipe(
+    const send = (from: ThreadId, to: ThreadId, message: string, as?: "answer") =>
+      toolkit.handle("cp_thread_send", { threadId: to, message, as }).pipe(
         Stream.unwrap,
         Stream.runCollect,
         Effect.provideService(McpInvocationContext, {
@@ -3470,12 +3470,12 @@ describe("Causal agent replies", () => {
           yield* f.peer(manager, COORDINATOR, "Capacity reading?");
           yield* f.beginTurn(COORDINATOR, T("first"));
           yield* f.peer(manager, COORDINATOR, "Source location?");
-          yield* f.send(COORDINATOR, manager, "Four GiB");
+          yield* f.send(COORDINATOR, manager, "Four GiB", "answer");
           yield* f.endTurn(COORDINATOR, T("first"), "Answered");
           yield* f.withReactor(() => Effect.void);
           yield* f.beginTurn(COORDINATOR, T("second"));
-          yield* f.send(COORDINATOR, manager, "In the source folder");
-          yield* f.send(COORDINATOR, manager, "In the source folder").pipe(Effect.flip);
+          yield* f.send(COORDINATOR, manager, "In the source folder", "answer");
+          yield* f.send(COORDINATOR, manager, "In the source folder", "answer").pipe(Effect.flip);
           yield* f.send(COORDINATOR, manager, "Again");
           assert.lengthOf(yield* f.receipts("cp-clarification:"), 2);
           assert.lengthOf(yield* f.userMessages(manager), resumed ? 6 : 4);
@@ -3533,7 +3533,7 @@ describe("Causal agent replies", () => {
           yield* sql`UPDATE orchestration_events SET metadata_json='{}' WHERE stream_id=${owner} AND event_type='thread.message-sent'`;
         const requested = mode === "rerouted" ? A("indirect") : asker;
         if (mode === "rerouted") yield* f.createThread(requested, "Indirect", { createdBy: asker });
-        const send = f.send(owner, requested, "Answer");
+        const send = f.send(owner, requested, "Answer", "answer");
         if (mode === "held") {
           yield* setCapacity("hold");
           yield* send.pipe(Effect.flip);
@@ -3581,15 +3581,25 @@ describe("Causal agent replies", () => {
           assert.lengthOf(yield* f.receipts("cp-clarification:"), 1);
           yield* send.pipe(Effect.flip);
           yield* f.send(owner, asker, "Another");
-          yield* f.peer(owner, asker, "Peer retry").pipe(Effect.flip);
+          const again = yield* Effect.result(f.peer(owner, asker, "Peer retry"));
+          assert.equal(again._tag, mode === "manager" ? "Success" : "Failure");
         } else if (mode === "peer-first") {
           yield* f.send(owner, asker, "Peer answer").pipe(Effect.flip);
           yield* send;
           assert.lengthOf(yield* f.userMessages(asker), 3);
         } else {
           const before = yield* f.userMessages(asker);
-          yield* send.pipe(Effect.flip);
-          assert.deepStrictEqual(yield* f.userMessages(asker), before);
+          if (mode === "stop" || mode === "rerouted") {
+            yield* send.pipe(Effect.flip);
+            assert.deepStrictEqual(yield* f.userMessages(asker), before);
+            return;
+          }
+          // No live exchange to answer, so it follows as an ordinary message of its own.
+          yield* send;
+          const after = yield* f.userMessages(asker);
+          assert.lengthOf(after, before.length + 1);
+          assert.include(after.at(-1)!.text, "no new work");
+          assert.isEmpty(yield* f.receipts("cp-clarification:"));
         }
       }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
     );
@@ -3601,7 +3611,7 @@ describe("Causal agent replies", () => {
       yield* f.human(f.worker);
       yield* f.peer(f.worker, COORDINATOR, "Question");
       yield* f.beginTurn(COORDINATOR, T("peer"));
-      yield* f.send(COORDINATOR, f.worker, "Response");
+      yield* f.send(COORDINATOR, f.worker, "Response", "answer");
       yield* f.endTurn(COORDINATOR, T("peer"), "Sent");
       yield* f.beginTurn(f.worker, T("bounce"));
       for (const text of ["Ask again", "Another question"]) {
@@ -3723,7 +3733,6 @@ describe("Causal agent replies", () => {
         yield* f.beginTurn(COORDINATOR, T("clarification"));
         yield* f.peer(COORDINATOR, f.worker, "The annual plan");
         yield* f.send(COORDINATOR, f.worker, "The annual plan").pipe(Effect.flip);
-        yield* f.peer(COORDINATOR, f.worker, "Another answer").pipe(Effect.flip);
         const messages = yield* f.userMessages(f.worker);
         assert.lengthOf(messages, 3);
         assert.include(messages[2]!.text, "The annual plan");
@@ -4088,7 +4097,7 @@ describe("Causal agent replies", () => {
               peer.threads.set(linked, { ...peer.threads.get(linked)!, hasPendingApprovals: true });
             if (mode === "manager-owner")
               yield* store.update(linked, (r) => ({ ...r, creatorThreadId: f.other }));
-            const answer = f.send(COORDINATOR, linked, "Four GiB");
+            const answer = f.send(COORDINATOR, linked, "Four GiB", "answer");
             if (mode === "manager-finished") {
               yield* answer;
               yield* store.update(linked, (r) => ({ ...r, inFlight: null }));
@@ -4130,12 +4139,13 @@ describe("Causal agent replies", () => {
               yield* f.beginTurn(COORDINATOR, T("second"));
               const replies = yield* Effect.forEach(
                 initial ? ["Four GiB", "Four GiB"] : ["Source folder", "Other"],
-                (text) => Effect.result(f.send(COORDINATOR, linked, text)),
-                { concurrency: 2 },
+                (text) => Effect.result(f.send(COORDINATOR, linked, text, "answer")),
+                { concurrency: initial ? 2 : 1 },
               );
+              // The same words count once. Other words follow as an ordinary answer.
               assert.lengthOf(
                 replies.filter((r) => r._tag === "Success"),
-                1,
+                initial ? 1 : 2,
               );
               yield* f.peer(COORDINATOR, linked, "Duplicate").pipe(Effect.flip);
               assert.lengthOf(peer.commands, 2);
@@ -4147,11 +4157,10 @@ describe("Causal agent replies", () => {
               assert.lengthOf(yield* f.receipts("cp-clarification:"), 2);
             }
             const latest = Option.getOrThrow(yield* store.get(linked));
-            assert.isEmpty(latest.queuedSends);
+            assert.lengthOf(latest.queuedSends, mode === "manager" ? 1 : 0);
             assert.equal(latest.inFlight?.messageId, assignment);
             return;
           }
-          yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
           const answer = f.peer(COORDINATOR, linked, "The annual plan");
           if (refused || mode === "cached") {
             const error = yield* f.peer(COORDINATOR, linked, "First answer").pipe(Effect.flip);

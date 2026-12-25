@@ -20,7 +20,11 @@ export const resumeAssignment = "Continue the existing assignment within its ori
 // selects a bounded payload, never an agent-written instruction or a new scope.
 export const followUpPattern =
   /^(?:capacity-ready|review-ready|verification-ready|missing-field:[a-zA-Z_][a-zA-Z0-9_]{0,63})$/;
-const observationPrefix = resumeAssignment + "\nReported observation (verify independently): ";
+export const observationLine = "\nReported observation (verify independently): ";
+const observationPrefix = resumeAssignment + observationLine;
+/** Whether a message ends with the observation that every `followUp` carries. */
+export const hasObservation = (message: string) =>
+  followUpPattern.test(message.split(observationLine).at(-1)!);
 export const followUpMessage = (observation: string) => observationPrefix + observation;
 export const isFollowUp = (message: string) =>
   message.startsWith(observationPrefix) &&

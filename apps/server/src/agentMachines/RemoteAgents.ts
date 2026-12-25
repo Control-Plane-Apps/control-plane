@@ -2568,6 +2568,8 @@ const make = Effect.gen(function* () {
         !input.coordinatorInstruction &&
         // This answers an earlier report, not a question from the running turn.
         !ownerAnswer &&
+        // A claimed send is new work, which waits for the turn to end.
+        (!input.receiptId || input.requiredAnswer) &&
         request &&
         !request.suppressed &&
         !request.noResult &&

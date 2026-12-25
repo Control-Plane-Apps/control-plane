@@ -328,8 +328,9 @@ const makeFixture = Effect.gen(function* () {
     message: string,
     approvedPhaseId?: string,
     followUp?: string,
+    as?: "instruction" | "answer",
   ) =>
-    toolkit.handle("cp_thread_send", { threadId: to, message, approvedPhaseId, followUp }).pipe(
+    toolkit.handle("cp_thread_send", { threadId: to, message, approvedPhaseId, followUp, as }).pipe(
       Stream.unwrap,
       Stream.runCollect,
       Effect.provideService(McpInvocationContext, {
@@ -341,6 +342,8 @@ const makeFixture = Effect.gen(function* () {
         issuedAt: 1,
       }),
     );
+  const answer = (from: ThreadId, to: ThreadId, message: string) =>
+    send(from, to, message, undefined, undefined, "answer");
   const peer = (from: ThreadId, to: ThreadId, message: string) =>
     toolkit.handle("cp_agent_message", { to, message, notifyCoordinator: false }).pipe(
       Stream.unwrap,
@@ -381,6 +384,7 @@ const makeFixture = Effect.gen(function* () {
     createThread,
     parent,
     send,
+    answer,
     peer,
     pending,
     cycles,
@@ -581,8 +585,8 @@ for (const usePeer of [false, true]) {
       yield* f.drain;
       yield* f.beginTurn(manager, TurnId.make("review"));
       const answer = "Nick chose customApplianceBase.";
-      yield* (usePeer ? f.peer : f.send)(manager, worker, answer);
-      yield* f.send(manager, worker, answer).pipe(Effect.flip);
+      yield* (usePeer ? f.peer : f.answer)(manager, worker, answer);
+      yield* f.answer(manager, worker, answer).pipe(Effect.flip);
       yield* f.peer(manager, worker, answer).pipe(Effect.flip);
       const messages = yield* f.userMessages(worker);
       assert.lengthOf(messages, 2);
@@ -612,7 +616,7 @@ it.effect(
         yield* f.drain;
         const review = TurnId.make("review-" + index);
         yield* f.beginTurn(COORDINATOR, review);
-        const answer = f.send(COORDINATOR, f.manager, "Nick approved the first option.");
+        const answer = f.answer(COORDINATOR, f.manager, "Nick approved the first option.");
         yield* answer;
         yield* answer.pipe(Effect.flip);
         yield* f.endTurn(COORDINATOR, review, "Answered");
@@ -664,12 +668,17 @@ for (const tool of ["cp_thread_send", "cp_agent_message", "mismatch"]) {
         if (tool === "mismatch") {
           yield* sql`UPDATE orchestration_command_receipts SET aggregate_id=${f.worker}
             WHERE command_id=${ids.createCommandId}`;
-          yield* f.send(COORDINATOR, manager, answer).pipe(Effect.flip);
-          assert.lengthOf(yield* f.userMessages(manager), 1);
+          // Without proof of the live exchange it is an ordinary answer, never a reply in that turn.
+          const sent = yield* f.answer(COORDINATOR, manager, answer);
+          expect(sent.at(-1)?.result).toMatchObject({ queued: true, deliveredAs: "answer" });
+          assert.isEmpty(
+            yield* sql`SELECT 1 FROM orchestration_command_receipts
+            WHERE command_id GLOB 'cp-clarification:*'`,
+          );
           return;
         }
-        yield* (tool === "cp_thread_send" ? f.send : f.peer)(COORDINATOR, manager, answer);
-        yield* f.send(COORDINATOR, manager, answer).pipe(Effect.flip);
+        yield* (tool === "cp_thread_send" ? f.answer : f.peer)(COORDINATOR, manager, answer);
+        yield* f.answer(COORDINATOR, manager, answer).pipe(Effect.flip);
         yield* f.peer(COORDINATOR, manager, "Confirmed again").pipe(Effect.flip);
         const messages = yield* f.userMessages(manager);
         assert.lengthOf(messages, 2);
@@ -693,10 +702,13 @@ it.effect("answers a running worker under the inherited coordinator and manager 
     yield* f.beginTurn(worker, TurnId.make("running"));
     yield* f.peer(worker, manager, "Please give me the approved spec");
     yield* f.beginTurn(manager, TurnId.make("question"));
-    yield* f.send(manager, worker, "Use the first option");
-    yield* f.send(manager, worker, "Use the first option").pipe(Effect.flip);
-    yield* f.peer(manager, worker, "Another answer").pipe(Effect.flip);
+    yield* f.answer(manager, worker, "Use the first option");
+    yield* f.answer(manager, worker, "Use the first option").pipe(Effect.flip);
+    yield* f.peer(manager, worker, "Use the first option").pipe(Effect.flip);
     assert.lengthOf(yield* f.userMessages(worker), 2);
+    const second = yield* f.peer(manager, worker, "Another answer");
+    expect(second.at(-1)?.result).toMatchObject({ queued: true, deliveredAs: "answer" });
+    assert.lengthOf(yield* f.userMessages(worker), 3);
     // With the question answered, more work waits its turn.
     const next = yield* f.send(manager, worker, "Then check the sources");
     expect(next.at(-1)?.result).toMatchObject({ queued: true });
@@ -2098,7 +2110,7 @@ it.effect("keeps a refused local report answer answer-only on retry", () =>
     yield* f.finishTurn(f.manager, TurnId.make("question"), "Which option?");
     yield* f.drain;
     yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
-    const answer = f.send(COORDINATOR, f.manager, "First option");
+    const answer = f.answer(COORDINATOR, f.manager, "First option");
     const admission = yield* AgentAdmission;
     const deferred = vi.spyOn(admission, "launch").mockReturnValueOnce(Effect.succeed("held"));
     try {
@@ -2122,9 +2134,14 @@ it.effect("keeps a refused local report answer answer-only on retry", () =>
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
-for (const uncertain of [false, true])
+for (const [uncertain, movedOn] of [
+  [false, false],
+  [true, false],
+  [false, true],
+  [true, true],
+])
   it.effect(
-    `keeps a refused linked report answer answer-only on retry (lost ack: ${uncertain})`,
+    `keeps a refused linked report answer answer-only on retry (lost ack: ${uncertain}, moved on: ${movedOn})`,
     () =>
       Effect.gen(function* () {
         const manager = ThreadId.make("linked-manager");
@@ -2148,7 +2165,7 @@ for (const uncertain of [false, true])
                 Effect.succeed(verified && resume === true && proof.turnId === turnId),
               send: (_, input) =>
                 Effect.gen(function* () {
-                  assert.equal(input.revisionOf, turnId);
+                  assert.equal(input.revisionOf, verified ? turnId : undefined);
                   assert.isUndefined(input.coordinatorInstruction);
                   // Its result is found by the claim in this id.
                   assert.match(input.receiptId ?? "", /^answer-/);
@@ -2182,11 +2199,9 @@ for (const uncertain of [false, true])
           push,
         );
         yield* f.beginTurn(COORDINATOR, TurnId.make("review"));
-        const answer = f.send(COORDINATOR, manager, "First option");
+        const answer = f.answer(COORDINATOR, manager, "First option");
         yield* answer.pipe(Effect.flip);
-        verified = false;
-        yield* answer.pipe(Effect.flip);
-        verified = true;
+        verified = !movedOn;
         yield* uncertain ? answer.pipe(Effect.flip) : answer;
         yield* answer.pipe(Effect.flip);
         assert.deepEqual(messages, [
@@ -3278,7 +3293,7 @@ for (const state of ["awake", "asleep", "busy", "later", "stopped", "settled", "
       yield* f.beginTurn(f.manager, TurnId.make("review"));
       yield* enterState(f, f.worker, state === "later" ? "busy" : state);
       if (state === "later") yield* f.endTurn(f.worker, TurnId.make("busy"), "Done");
-      const answer = f.send(f.manager, f.worker, "First option");
+      const answer = f.answer(f.manager, f.worker, "First option");
       const before = (yield* f.userMessages(f.worker)).length;
       if (state === "stopped" || state === "approval") {
         const denied = yield* answer.pipe(Effect.flip);
@@ -3288,7 +3303,7 @@ for (const state of ["awake", "asleep", "busy", "later", "stopped", "settled", "
       }
       yield* answer;
       yield* answer.pipe(Effect.flip);
-      yield* f.peer(f.manager, f.worker, "First option again").pipe(Effect.flip);
+      yield* f.peer(f.manager, f.worker, "First option").pipe(Effect.flip);
       assert.lengthOf(yield* f.userMessages(f.worker), before + 1);
       if (state !== "busy") return;
       // The answer waits for the newer work, then starts once.
@@ -3317,13 +3332,13 @@ for (const retry of ["cp_thread_send", "cp_agent_message"] as const)
         const admission = yield* AgentAdmission;
         const deferred = vi.spyOn(admission, "launch").mockReturnValueOnce(Effect.succeed("held"));
         try {
-          yield* f.send(sender, target, "First option").pipe(Effect.flip);
+          yield* f.answer(sender, target, "First option").pipe(Effect.flip);
         } finally {
           deferred.mockRestore();
         }
         assert.lengthOf(yield* f.userMessages(target), 1);
         const again = Effect.gen(function* () {
-          if (retry === "cp_thread_send") yield* f.send(sender, target, "First option");
+          if (retry === "cp_thread_send") yield* f.answer(sender, target, "First option");
           else yield* f.peer(sender, target, "First option");
         });
         yield* again;

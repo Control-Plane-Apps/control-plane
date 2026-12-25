@@ -24,7 +24,7 @@ const HOUR_AGO = "2026-09-28T11:00:00.000Z";
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const read = (sql: SqlClient.SqlClient) =>
-  instructionWindow(sql, SENDER, TARGET, ACTIVE, MessageId.make("parent"), "key", HOUR_AGO);
+  instructionWindow(sql, SENDER, TARGET, ACTIVE, "key", HOUR_AGO);
 
 /** A coordinator 3,000 turns in, whose current turn a user message started. */
 const coordinator = Effect.fn(function* (sql: SqlClient.SqlClient) {
@@ -102,7 +102,7 @@ it.effect("counts a linked manager's instructions from the coordinator's thread"
     yield* coordinator(sql);
     const manager = ThreadId.make("linked-manager");
     const window = (reset: string | null) =>
-      instructionWindow(sql, manager, TARGET, TurnId.make("away"), null, "key", HOUR_AGO, {
+      instructionWindow(sql, manager, TARGET, TurnId.make("away"), "key", HOUR_AGO, {
         holder: SENDER,
         reset,
       });

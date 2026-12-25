@@ -169,7 +169,6 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
       sender,
       target,
       active,
-      parent,
       key,
       DateTime.formatIso(DateTime.subtract(now, { milliseconds: INSTRUCTION_RATE_WINDOW_MS })),
       placed && { holder, reset: placed.reset },
@@ -227,8 +226,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
     );
     if (event?.type !== "thread.activity-appended" || event.commandId !== slot)
       return yield* refuse("Cannot verify the delivery slot.");
-    if (event.payload.activity.id === id)
-      return { key: id, turnId: active, refusedAnswer: window.refusedAnswer };
+    if (event.payload.activity.id === id) return { key: id, turnId: active };
   }
   return yield* refuse("Too many instructions were sent to this agent at once.");
 });
@@ -239,7 +237,6 @@ export const releaseInstruction = Effect.fn("releaseInstruction")(function* (
   holder: ThreadId,
   claim: EventId,
   turnId: TurnId | null,
-  revisionOf?: TurnId,
 ) {
   const id = "cp-instruction-refused:" + claim;
   const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -253,7 +250,7 @@ export const releaseInstruction = Effect.fn("releaseInstruction")(function* (
       kind: "agent-instruction.refused",
       tone: "info",
       summary: "Instruction refused before delivery",
-      payload: { claim, ...(revisionOf ? { revisionOf } : {}) },
+      payload: { claim },
       turnId,
       createdAt,
     },
