@@ -36,7 +36,7 @@ import {
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
 import { linkTokenSubject } from "./linkToken.ts";
-import { PEER_REQUEST_TIMEOUT, PeerError } from "./AgentMachineClient.ts";
+import { PEER_REQUEST_TIMEOUT, PeerError, TURN_DISPATCH_TIMEOUT } from "./AgentMachineClient.ts";
 import { withSendDeadline } from "./patientShell.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import {
@@ -1292,15 +1292,18 @@ describe("RemoteAgents.find, list", () => {
   it.effect("a send to a silent machine answers its tool within half a minute", () =>
     Effect.gen(function* () {
       let shells = 0;
-      // Each check takes as long as it may, and gets no answer.
+      let started = 0;
+      // Each check takes as long as it may and gets no answer, until the machine is only slow.
       const { peer, run } = harness({
         bare: true,
-        duringShell: () => {
-          shells++;
-          return Effect.sleep(PEER_REQUEST_TIMEOUT).pipe(
-            Effect.andThen(Effect.fail(new PeerError({ kind: "timeout", detail: "No answer." }))),
-          ) as Effect.Effect<never>;
-        },
+        duringShell: () =>
+          Effect.gen(function* () {
+            shells++;
+            const silent = (yield* Clock.currentTimeMillis) - started < 15_000;
+            yield* Effect.sleep(PEER_REQUEST_TIMEOUT);
+            if (silent) return yield* new PeerError({ kind: "timeout", detail: "No answer." });
+          }) as Effect.Effect<void>,
+        afterDispatch: () => Effect.sleep(TURN_DISPATCH_TIMEOUT),
       });
       const error = yield* run(
         Effect.gen(function* () {
@@ -1308,20 +1311,20 @@ describe("RemoteAgents.find, list", () => {
           const remote = yield* RemoteAgents;
           const record = makeRecord({ lastPhase: "idle" });
           yield* store.put(record);
+          peer.threads.set(record.threadId, makePeerThread(record.threadId));
           const send = remote.send(record, {
             text: "Check the total",
             sender: { id: record.creatorThreadId, title: "Acme" },
             replyTo: record.creatorThreadId,
             runtimeMode: "full-access",
           });
-          const from = yield* Clock.currentTimeMillis;
+          started = yield* Clock.currentTimeMillis;
           const fiber = yield* Effect.forkChild(withSendDeadline(send).pipe(Effect.flip));
           const clock = yield* Effect.forkChild(
             TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
           );
           const failed = yield* Fiber.join(fiber).pipe(Effect.ensuring(Fiber.interrupt(clock)));
-          // One more attempt, start included, would still have fitted.
-          expect((yield* Clock.currentTimeMillis) - from).toBeLessThanOrEqual(30_000);
+          expect((yield* Clock.currentTimeMillis) - started).toBeLessThanOrEqual(30_000);
           return failed;
         }),
       );
