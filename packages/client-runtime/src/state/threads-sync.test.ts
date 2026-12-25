@@ -693,7 +693,7 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
-  it.effect("does not persist active thread snapshots during streaming or teardown", () =>
+  it.effect("does not rewrite an unchanged active thread during streaming or teardown", () =>
     Effect.gen(function* () {
       const savedThreads = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -715,6 +715,65 @@ describe("EnvironmentThreads", () => {
       );
 
       expect(yield* Ref.get(savedThreads)).toEqual([]);
+    }),
+  );
+
+  it.effect("saves a running thread when it loads and when it is left, not per update", () =>
+    Effect.gen(function* () {
+      const savedThreads = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({
+            httpSnapshot: Option.some({ snapshotSequence: 1, thread: ACTIVE_THREAD }),
+          });
+          yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+          yield* TestClock.adjust("1 second");
+          yield* Effect.yieldNow;
+          expect(yield* Ref.get(harness.savedThreads)).toEqual([
+            { snapshotSequence: 1, thread: ACTIVE_THREAD },
+          ]);
+
+          for (const sequence of [2, 3, 4]) {
+            yield* Queue.offer(harness.inputs, titleUpdated(`Title ${sequence}`, sequence));
+            yield* awaitThreadState(
+              harness.observed,
+              (value) =>
+                Option.isSome(value.data) && value.data.value.title === `Title ${sequence}`,
+            );
+            yield* TestClock.adjust("1 second");
+            yield* Effect.yieldNow;
+          }
+          expect(yield* Ref.get(harness.savedThreads)).toHaveLength(1);
+          return harness.savedThreads;
+        }),
+      );
+
+      const saved = yield* Ref.get(savedThreads);
+      expect(saved).toHaveLength(2);
+      expect(saved[1]?.snapshotSequence).toBe(4);
+      expect(saved[1]?.thread.title).toBe("Title 4");
+      expect(saved[1]?.thread.session?.status).toBe("running");
+    }),
+  );
+
+  it.effect("paints a saved running thread while the server never answers", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ cached: ACTIVE_THREAD, completionMarker: true });
+      // The socket accepts the subscription and then stays silent.
+      const painted = yield* awaitThreadState(harness.observed, (value) =>
+        Option.isSome(value.data),
+      );
+      expect(Option.getOrThrow(painted.data)).toEqual(ACTIVE_THREAD);
+      expect(painted.status).not.toBe("live");
+
+      yield* TestClock.adjust("2500 millis");
+      expect((yield* Ref.get(harness.latest)).status).not.toBe("live");
+      expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
+      expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE);
+
+      yield* Queue.offer(harness.inputs, titleUpdated("Caught up", CACHED_SNAPSHOT_SEQUENCE + 1));
+      yield* Queue.offer(harness.inputs, synchronized());
+      const live = yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      expect(Option.getOrThrow(live.data).title).toBe("Caught up");
     }),
   );
 
