@@ -91,6 +91,9 @@ to do.
 - If an automatic exchange circles back and repeats the same send, the sender sees
   **Circular agent reply stopped**. Other results keep arriving. To continue that
   exchange, start a new request in the sender's thread.
+- When an agent replies to another agent's message with a question, it can get one answer, even
+  if neither manages the other. The answer is information only and can't be answered. For agents
+  on linked machines, update Control Plane on both machines.
 - A message the coordinator sends to a busy agent waits until that agent's turn ends.
 - The coordinator can ask the coordinator of another Project on the same machine a question. The
   answer comes back to it on its own when the other coordinator finishes, or a note that there

@@ -37,7 +37,11 @@ import {
   type RuntimeMode,
 } from "@cp/contracts";
 import * as NodeCrypto from "node:crypto";
-import { decidePeerBudget, type PeerBudgetDecision } from "../orchestration/agentPeers.ts";
+import {
+  decidePeerBudget,
+  isPeerAnswer,
+  type PeerBudgetDecision,
+} from "../orchestration/agentPeers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -66,6 +70,7 @@ import {
   isActiveManager,
   isActivePlacement,
   isThreadBusy,
+  latestMessageRan,
   matchesLifecyclePeerCreatedAt,
   remotePhase,
   remoteReadTurns,
@@ -309,7 +314,8 @@ export const UNRESOLVED_HEAD_MS = 5 * 60_000;
 type PeerCapabilities = Pick<
   OrchestrationShellSnapshot,
   "projectPeerMessageLimits" | "projectPeerMessageMaxTotal"
->;
+> &
+  Partial<Pick<OrchestrationShellSnapshot, "snapshotSequence">>;
 
 function linkedPeerLimits(
   requested: PeerMessageLimits,
@@ -832,6 +838,10 @@ const make = Effect.gen(function* () {
       readonly placementContext?: string | undefined;
       readonly noResult?: true;
       readonly baselineTurnId: string | null;
+      /** The peer's snapshot that `baselineTurnId` was read from. */
+      readonly snapshotSequence?: number | undefined;
+      /** Whether that snapshot shows a turn for the thread's latest message. */
+      readonly latestMessageRan?: boolean;
       readonly createdAt: string;
       /** The thread's create, sent with this first turn under one peer launch check. */
       readonly bundledCreate?: PeerCommand;
@@ -1169,8 +1179,9 @@ const make = Effect.gen(function* () {
         if (!reserved) return yield* placementChanged();
       }
       if (!adopted) input.onDispatch?.();
+      let sent: { readonly sequence: number } | void = undefined;
       if (!adopted)
-        yield* send(
+        sent = yield* send(
           {
             type: "thread.turn.start",
             ...(input.peerMessageLimits ? { remotePeerLimits: input.peerMessageLimits } : {}),
@@ -1314,6 +1325,14 @@ const make = Effect.gen(function* () {
         input.messageId.startsWith(prefix) &&
         !isRemotePeerRequestId(input.messageId) &&
         (input.revisionOf || /^[^:]+$/.test(input.messageId.slice(prefix.length)));
+      // An answer can go out again under an id the peer already has. Once it has run
+      // it starts no turn, so waiting for one would hold back everything behind it.
+      const alreadyThere =
+        isPeerAnswer(input.messageId) &&
+        !!sent &&
+        input.snapshotSequence !== undefined &&
+        sent.sequence <= input.snapshotSequence;
+      const alreadyRan = alreadyThere && input.latestMessageRan === true;
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
@@ -1321,6 +1340,7 @@ const make = Effect.gen(function* () {
         ...(input.noResult ? { noResult: true as const } : {}),
         sentAt: input.createdAt,
         baselineTurnId,
+        ...(alreadyThere ? { repeated: true as const } : {}),
         suppressed: false,
       };
       const stillCurrent =
@@ -1351,7 +1371,7 @@ const make = Effect.gen(function* () {
             ...current,
             state: "open",
             endedAt: null,
-            inFlight: request,
+            inFlight: alreadyRan ? null : request,
             ...(queued?.decision ? { deliveredDecision: queued.decision.answer } : {}),
             ...(direct &&
             !input.noResult &&
@@ -1418,7 +1438,7 @@ const make = Effect.gen(function* () {
             queuedSends: current.queuedSends.filter(
               (queued) => queued.messageId !== input.messageId,
             ),
-            lastPhase: "starting",
+            lastPhase: alreadyRan ? current.lastPhase : "starting",
           };
         })
         .pipe(Effect.mapError(storeFailed));
@@ -2535,7 +2555,10 @@ const make = Effect.gen(function* () {
             item.senderThreadId === input.sender.id &&
             (item.messageId === messageId ||
               // An answer holds its own claim, so equal wording is a new attempt.
-              (!input.revisionOf && !item.refusalWindowClosed && item.text === input.text)),
+              (!input.revisionOf &&
+                !isPeerAnswer(messageId) &&
+                !item.refusalWindowClosed &&
+                item.text === input.text)),
         );
         if (refused?.refusal !== undefined)
           return yield* new RemoteAgentError({ detail: refused.refusal, turnRefused: true });
@@ -3423,6 +3446,8 @@ const make = Effect.gen(function* () {
         ...(next.noResult ? { noResult: true as const } : {}),
         sender: next.sender ?? { id: next.replyTo, title: "Project thread" },
         baselineTurnId: view.latestTurn?.turnId ?? null,
+        snapshotSequence: shell.snapshotSequence,
+        latestMessageRan: latestMessageRan(view),
         createdAt,
       });
     });
