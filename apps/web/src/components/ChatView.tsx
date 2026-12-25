@@ -6256,6 +6256,41 @@ export default function ChatView(props: ChatViewProps) {
     // activeThreadRef resets transitively with the active thread.
   }, [activeThread?.id, routeThreadKey]);
 
+  // The list is reused across threads and only opens at the end on its first
+  // mount, so a saved copy could paint wherever the previous thread left it.
+  // Row heights settle over a few frames, so hold the end until they have.
+  const openedTimelineKeyRef = useRef<string | null>(null);
+  const opensAtCitation = citationRequest !== null;
+  useLayoutEffect(() => {
+    if (
+      !hasDisplayedEntries ||
+      paintOnlyDisplayedTimeline ||
+      openedTimelineKeyRef.current === displayedTimelineKey
+    ) {
+      return;
+    }
+    openedTimelineKeyRef.current = displayedTimelineKey;
+    if (opensAtCitation) return;
+    const generation = anchorUserScrollGenerationRef.current;
+    let remainingFrames = 10;
+    let frame: number | null = null;
+    const pin = () => {
+      frame = null;
+      if (
+        timelineScrollModeRef.current !== "following-end" ||
+        anchorUserScrollGenerationRef.current !== generation
+      ) {
+        return;
+      }
+      void legendListRef.current?.scrollToEnd?.({ animated: false });
+      if (remainingFrames-- > 0) frame = requestAnimationFrame(pin);
+    };
+    pin();
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [displayedTimelineKey, hasDisplayedEntries, opensAtCitation, paintOnlyDisplayedTimeline]);
+
   useEffect(() => {
     if (!activeThread?.id || terminalUiState.terminalOpen) return;
     const frame = window.requestAnimationFrame(() => {

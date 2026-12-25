@@ -1,5 +1,9 @@
 import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
-import type { EnvironmentThreadState } from "@cp/client-runtime/state/threads";
+import type { EnvironmentProject } from "@cp/client-runtime/state/models";
+import {
+  type EnvironmentThreadState,
+  selectCoordinatorThreads,
+} from "@cp/client-runtime/state/threads";
 import type { EnvironmentId, ThreadId } from "@cp/contracts";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -28,12 +32,9 @@ export interface PrefetchTarget {
   readonly threadId: ThreadId;
 }
 
-function needsAttention(thread: EnvironmentThreadShell): boolean {
+function waitsOnUser(thread: EnvironmentThreadShell): boolean {
   return (
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput ||
-    thread.hasActionableProposedPlan ||
-    thread.session?.status === "running"
+    thread.hasPendingApprovals || thread.hasPendingUserInput || thread.hasActionableProposedPlan
   );
 }
 
@@ -44,10 +45,11 @@ function isSnoozed(thread: EnvironmentThreadShell, nowMs: number): boolean {
 
 /**
  * The threads worth warming, most likely to be opened first: ones waiting on
- * Nick or running, pinned ones, the last few he opened, then the most recently
- * active. Archived, settled and snoozed threads are left cold.
+ * Nick, the Assistant and coordinators, running ones, pinned ones, the last few
+ * he opened, then the most recently active. Archived, settled and snoozed threads are left cold.
  */
 export function selectPrefetchTargets(input: {
+  readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly lastVisitedAtByKey: Readonly<Record<string, string>>;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -68,7 +70,9 @@ export function selectPrefetchTargets(input: {
     right.updatedAt.localeCompare(left.updatedAt);
 
   const ordered: EnvironmentThreadShell[] = [
-    ...candidates.filter(needsAttention).sort(byRecentActivity),
+    ...candidates.filter(waitsOnUser).sort(byRecentActivity),
+    ...selectCoordinatorThreads(input.projects, candidates),
+    ...candidates.filter((thread) => thread.session?.status === "running").sort(byRecentActivity),
     ...candidates.filter((thread) => thread.pinnedAt != null).sort(byRecentActivity),
     ...candidates
       .filter((thread) => visitedAt(thread) !== "")

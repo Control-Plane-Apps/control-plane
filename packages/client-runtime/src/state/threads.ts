@@ -28,13 +28,14 @@ import { ThreadSnapshotLoader, type ThreadSnapshotWindow } from "./threadSnapsho
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { applyThreadDetailEvent } from "./threadReducer.ts";
 import { MAX_INACTIVE_THREAD_SNAPSHOTS, THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
-import { followStreamInEnvironment } from "./runtime.ts";
+import { createEnvironmentCommand, followStreamInEnvironment } from "./runtime.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadPageState,
   type EnvironmentThreadState,
   type EnvironmentThreadStatus,
 } from "./threadState.ts";
+import { saveMissingThreadCopies } from "./threadWarmup.ts";
 
 function statusWithoutLiveData(data: Option.Option<OrchestrationThread>): EnvironmentThreadStatus {
   return Option.isSome(data) ? "cached" : "empty";
@@ -161,6 +162,11 @@ function formatThreadError(cause: Cause.Cause<unknown>): string {
     : "Could not synchronize the thread.";
 }
 
+/**
+ * Whether live updates should write this thread to the cache. Streaming would
+ * otherwise rewrite the whole thread every debounce window, so a running turn
+ * is saved only when it is first loaded and when it is left.
+ */
 function shouldPersistThread(thread: OrchestrationThread): boolean {
   const status = thread.session?.status;
   return status !== "starting" && status !== "running";
@@ -518,9 +524,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           page,
         }));
         yield* SubscriptionRef.set(lastSequence, snapshot.snapshotSequence);
-        if (shouldPersistThread(snapshot.thread)) {
-          yield* offerThreadPersistence(snapshot.thread, snapshot.snapshotSequence, page);
-        }
+        // Also while a turn runs: a busy thread may not settle for hours, and
+        // without a saved copy its next open waits on the server.
+        yield* offerThreadPersistence(snapshot.thread, snapshot.snapshotSequence, page);
         yield* remember;
       }),
     );
@@ -569,9 +575,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             data = Option.some(item.snapshot.thread);
             page = pageStateFromSnapshot(item.snapshot.page);
             deleted = false;
-            persistable = shouldPersistThread(item.snapshot.thread)
-              ? { thread: item.snapshot.thread, sequence }
-              : undefined;
+            persistable = { thread: item.snapshot.thread, sequence };
             continue;
           }
 
@@ -1083,24 +1087,24 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       const { state: current, sequence: snapshotSequence } = committed;
       yield* Option.match(current.data, {
         onNone: () => Effect.void,
+        // A running turn is saved here too, once, as the thread is left. The
+        // cursor describes exactly this content, so reopening replays the rest.
         onSome: (thread) =>
-          shouldPersistThread(thread)
-            ? persist({
-                snapshotSequence,
-                thread,
-                ...Option.match(current.page, {
-                  onNone: () => ({}),
-                  onSome: (page) =>
-                    ({
-                      page: {
-                        beforeCursor: page.beforeCursor,
-                        hasMore: page.hasMore,
-                        snapshotSequence,
-                      },
-                    }) as const,
-                }),
-              })
-            : Effect.void,
+          persist({
+            snapshotSequence,
+            thread,
+            ...Option.match(current.page, {
+              onNone: () => ({}),
+              onSome: (page) =>
+                ({
+                  page: {
+                    beforeCursor: page.beforeCursor,
+                    hasMore: page.hasMore,
+                    snapshotSequence,
+                  },
+                }) as const,
+            }),
+          }),
       });
     }),
   );
@@ -1200,6 +1204,20 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   });
 
   return {
+    /** Background only. See threadWarmup.ts. */
+    saveMissingCopies: createEnvironmentCommand(runtime, {
+      label: "environment-thread:save-missing-copies",
+      execute: (
+        input: { readonly threadIds: ReadonlyArray<ThreadIdType> },
+        _registry,
+        environmentId,
+      ) =>
+        saveMissingThreadCopies({
+          environmentId,
+          threadIds: input.threadIds,
+          turnLimit: INITIAL_THREAD_USER_TURN_LIMIT,
+        }),
+    }),
     // Reading the resume cache never mounts the live atom or opens a subscription.
     peekThread(
       registry: AtomRegistry.AtomRegistry,
@@ -1226,3 +1244,4 @@ export * from "./threadDetail.ts";
 export * from "./threadReducer.ts";
 export * from "./threadShell.ts";
 export * from "./threadState.ts";
+export * from "./threadWarmup.ts";

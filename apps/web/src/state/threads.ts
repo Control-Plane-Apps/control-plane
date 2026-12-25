@@ -48,6 +48,8 @@ export function useEnvironmentThread(
   ) as EnvironmentThreadState;
 }
 
+export const saveMissingThreadCopies = environmentThreads.saveMissingCopies;
+
 export function peekCachedThread(environmentId: EnvironmentId, threadId: ThreadId) {
   return environmentThreads.peekThread(appAtomRegistry, environmentId, threadId);
 }

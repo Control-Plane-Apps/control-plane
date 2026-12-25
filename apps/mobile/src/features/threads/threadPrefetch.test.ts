@@ -1,3 +1,4 @@
+import type { EnvironmentProject } from "@cp/client-runtime/state/models";
 import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import { EnvironmentId, ThreadId } from "@cp/contracts";
 import { describe, expect, it, vi, afterEach } from "vite-plus/test";
@@ -42,6 +43,7 @@ describe("selectPrefetchTargets", () => {
 
   it("orders waiting and running threads, then pinned, then recently opened, then activity", () => {
     const targets = selectPrefetchTargets({
+      projects: [],
       threads: [
         thread("recent-activity", { updatedAt: "2026-11-24T11:59:00.000Z" }),
         thread("visited"),
@@ -58,8 +60,38 @@ describe("selectPrefetchTargets", () => {
     expect(ids(targets)).toEqual(["approval", "running", "pinned", "visited", "recent-activity"]);
   });
 
+  it("keeps the Assistant and coordinators ahead of a crowd of running agents", () => {
+    const project = (id: string, coordinator: string, scope?: "global") =>
+      ({
+        id,
+        environmentId: MACBOOK,
+        assistant: {
+          coordinatorThreadId: ThreadId.make(coordinator),
+          ...(scope === undefined ? {} : { scope }),
+        },
+      }) as unknown as EnvironmentProject;
+    const running = { status: "running" } as EnvironmentThreadShell["session"];
+    const targets = selectPrefetchTargets({
+      projects: [project("p1", "coordinator"), project("p2", "assistant", "global")],
+      threads: [
+        ...Array.from({ length: 12 }, (_, index) =>
+          thread(`agent-${index}`, { session: running, updatedAt: "2026-11-24T11:59:00.000Z" }),
+        ),
+        thread("coordinator"),
+        thread("assistant"),
+        thread("approval", { hasPendingApprovals: true }),
+      ],
+      lastVisitedAtByKey: {},
+      connectedEnvironmentIds: connected,
+      nowMs: NOW,
+    });
+    expect(ids(targets).slice(0, 3)).toEqual(["approval", "assistant", "coordinator"]);
+    expect(targets).toHaveLength(8);
+  });
+
   it("leaves archived, settled, snoozed and disconnected threads cold", () => {
     const targets = selectPrefetchTargets({
+      projects: [],
       threads: [
         thread("archived", { archivedAt: "2026-11-23T00:00:00.000Z" }),
         thread("settled", { settledAt: "2026-11-23T00:00:00.000Z" }),
@@ -79,6 +111,7 @@ describe("selectPrefetchTargets", () => {
       thread(`t${index}`, { pinnedAt: index < 3 ? "2026-11-20T00:00:00.000Z" : null }),
     );
     const targets = selectPrefetchTargets({
+      projects: [],
       threads,
       lastVisitedAtByKey: {},
       connectedEnvironmentIds: connected,
