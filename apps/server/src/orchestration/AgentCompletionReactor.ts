@@ -58,6 +58,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   RemoteAgentStore,
@@ -78,7 +79,11 @@ import {
 } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionThreadSessionRepository } from "../persistence/Services/ProjectionThreadSessions.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
-import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import {
+  ProjectionThreadMessageRepositoryLive,
+  resultBatch,
+} from "../persistence/Layers/ProjectionThreadMessages.ts";
+import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
@@ -106,10 +111,16 @@ import {
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
+import { recoverWaitingStarts, type WaitingMessage } from "./waitingStarts.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "./Services/OrchestrationEngine.ts";
+
+/** Starts with a row of their own are left to `recoverWaitingStarts`, which knows how far they got. */
+const notRecorded = (sql: SqlClient.SqlClient, threadId: Fragment, messageId: Fragment) =>
+  sql`NOT EXISTS (SELECT 1 FROM waiting_turn_starts recorded
+    WHERE recorded.thread_id = ${threadId} AND recorded.message_id = ${messageId})`;
 
 /**
  * User messages an exited server accepted but never recorded as started, oldest
@@ -156,6 +167,7 @@ const lostUserMessages = (sql: SqlClient.SqlClient) =>
       AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND s.status IS NOT 'starting'
+      AND ${notRecorded(sql, sql`m.thread_id`, sql`m.message_id`)}
       -- Sent during a turn that has since ended: the turn may have taken it in
       -- and left no receipt, as versions before those receipts did.
       AND NOT (
@@ -295,6 +307,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
     WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL AND p.pending_message_id GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status IN ('ready', 'starting')) AND s.active_turn_id IS NULL
+      AND ${notRecorded(sql, sql`p.thread_id`, sql`p.pending_message_id`)}
   `;
   for (const row of interrupted) {
     const threadId = ThreadId.make(row.threadId);
@@ -337,6 +350,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
       AND m.message_id NOT GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status = 'ready') AND s.active_turn_id IS NULL
+      AND ${notRecorded(sql, sql`m.thread_id`, sql`m.message_id`)}
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_command_receipts done
         WHERE done.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
@@ -468,6 +482,11 @@ export class AgentCompletionReactor extends Context.Service<
   AgentCompletionReactor,
   {
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    /**
+     * Cold startup only: sends or reports every message an exited server had
+     * accepted and not finished delivering. `live` threads are left alone.
+     */
+    readonly recoverWaitingStarts: (live: ReadonlySet<string>) => Effect.Effect<void>;
     /** Resolves once every event committed so far has been handled. */
     readonly drain: Effect.Effect<void>;
     /**
@@ -752,6 +771,7 @@ export const make = Effect.gen(function* () {
   const sessions = yield* ProjectionThreadSessionRepository;
   const turns = yield* ProjectionTurnRepository;
   const activities = yield* ProjectionThreadActivityRepository;
+  const messages = yield* ProjectionThreadMessageRepository;
   const lineage = yield* AgentLineage;
   const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const sql = yield* SqlClient.SqlClient;
@@ -1096,7 +1116,7 @@ export const make = Effect.gen(function* () {
   // Consume an obsolete start like Stop so restart cannot replay it as work.
   const obsoleteRequest = Effect.fn("AgentCompletionReactor.obsoleteRequest")(function* (
     project: ActiveProject | null,
-    delivery: AgentDelivery,
+    delivery: WaitingMessage,
   ) {
     if (delivery.messageId.startsWith(recoveryPrefix)) {
       if (!project || project.assistant.coordinatorThreadId !== delivery.threadId) return true;
@@ -1468,6 +1488,25 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  const recoverWaiting = (live: ReadonlySet<string>) =>
+    recoverWaitingStarts({
+      sql,
+      engine,
+      messages,
+      live,
+      obsolete: (message) =>
+        Effect.gen(function* () {
+          const thread = yield* getThread(message.threadId);
+          if (thread === null) return true;
+          const project = Option.getOrNull(yield* projects.getById(thread));
+          const assistant = project?.assistant;
+          return yield* obsoleteRequest(
+            project && assistant ? { id: project.projectId, assistant } : null,
+            message,
+          );
+        }),
+    }).pipe(warnOnFailure("waiting messages not recovered", {}));
+
   // Project ids with a pass queued but not begun. That pass reads everything
   // after it begins, so it covers later events for the same Project too.
   const queued = new Map<ProjectId, Terminal[]>();
@@ -1650,7 +1689,12 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  return { start, drain, enqueueProject: enqueue } satisfies AgentCompletionReactor["Service"];
+  return {
+    start,
+    recoverWaitingStarts: recoverWaiting,
+    drain,
+    enqueueProject: enqueue,
+  } satisfies AgentCompletionReactor["Service"];
 });
 
 const RepositoriesLive = Layer.mergeAll(
@@ -1659,6 +1703,7 @@ const RepositoriesLive = Layer.mergeAll(
   ProjectionThreadSessionRepositoryLive,
   ProjectionTurnRepositoryLive,
   ProjectionThreadActivityRepositoryLive,
+  ProjectionThreadMessageRepositoryLive,
 );
 
 /** Needs `AgentLineage`; tests provide a stub. */

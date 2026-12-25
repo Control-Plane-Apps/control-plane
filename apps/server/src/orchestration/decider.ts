@@ -108,6 +108,7 @@ function rejectUnavailablePeerDelivery(
     { type: "thread.turn.start" | "thread.message.user.append" }
   >,
   thread: OrchestrationThread,
+  resendsWaitingStart = false,
 ) {
   if (!isPeerDelivery(command.message.messageId)) return Effect.void;
   const source = command.message.source;
@@ -119,7 +120,9 @@ function rejectUnavailablePeerDelivery(
     thread.settledAt === null &&
     thread.archivedAt === null &&
     senderThreadId &&
-    command.commandId === agentDeliveryStartId(command.message.messageId) &&
+    // A resend was admitted too, so it must not count as a duplicate of itself.
+    (resendsWaitingStart ||
+      command.commandId === agentDeliveryStartId(command.message.messageId)) &&
     thread.messages.some(
       (row) =>
         row.id === command.message.messageId &&
@@ -329,7 +332,10 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   managerSettlement,
   placements,
   verifiedManager,
+  resendsWaitingStart = false,
 }: {
+  /** Server-only. See the dispatch option of the same name. */
+  readonly resendsWaitingStart?: boolean;
   readonly verifiedManager?: VerifiedManager | undefined;
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
@@ -2121,7 +2127,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           detail: "The worker turn changed before the clarification could be delivered.",
         });
       }
-      yield* rejectUnavailablePeerDelivery(readModel, command, targetThread);
+      yield* rejectUnavailablePeerDelivery(readModel, command, targetThread, resendsWaitingStart);
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan
         ? yield* requireThread({

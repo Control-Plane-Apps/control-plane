@@ -1201,6 +1201,18 @@ export const make = (options?: StartupOptions) =>
       );
 
       yield* runStartupPhase("provider-sessions.reconcile", reconcileProviderSessions);
+      // The reactors listen but do not run yet, and no client can send. So what
+      // was waiting goes first, in the order it was sent.
+      const recoverWaiting = orchestrationReactor.recoverWaitingStarts;
+      if (recoverWaiting)
+        yield* runStartupPhase(
+          "waiting-messages.recover",
+          Effect.gen(function* () {
+            const provider = yield* ProviderService.ProviderService;
+            const live = yield* provider.listSessions();
+            yield* recoverWaiting(new Set(live.map((session) => session.threadId)));
+          }).pipe(Effect.ignoreCause({ log: true, message: "Could not recover waiting messages" })),
+        );
       yield* runStartupPhase("worktree-setups.reconcile", reconcileWorktreeSetups);
 
       yield* Effect.logDebug("startup phase: syncing clean projects");

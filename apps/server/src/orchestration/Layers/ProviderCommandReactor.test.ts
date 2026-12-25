@@ -1485,6 +1485,7 @@ describe("ProviderCommandReactor", () => {
         );
         expect(yield* Effect.promise(() => harness.readPendingTurnStarts())).toEqual([]);
         expect(harness.tryHandlePromptCommand).toHaveBeenCalledWith({
+          beforeHandover: expect.anything(),
           instanceId,
           text: "/logout",
           hasAttachments: false,
@@ -1602,6 +1603,7 @@ describe("ProviderCommandReactor", () => {
       yield* Effect.promise(() => harness.drain());
 
       expect(harness.tryHandlePromptCommand).toHaveBeenCalledWith({
+        beforeHandover: expect.anything(),
         instanceId: ProviderInstanceId.make("codex"),
         text,
         hasAttachments: attachments.length > 0,

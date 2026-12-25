@@ -109,6 +109,7 @@ import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreato
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { recordWaitingStart, syncedToDisk } from "../waitingStarts.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -151,6 +152,7 @@ interface CommandEnvelope {
   additionalAgentResults: readonly MessageId[];
   handedOver: { readonly from: ThreadId; readonly claim: string } | undefined;
   canceledPushSequence: number | undefined;
+  resendsWaitingStart: boolean;
   restartPreparation: NonNullable<
     Parameters<OrchestrationEngineShape["dispatch"]>[1]
   >["restartPreparation"];
@@ -784,6 +786,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           managerSettlement,
           verifiedManager,
           command: envelope.command,
+          resendsWaitingStart: envelope.resendsWaitingStart,
           readModel: commandReadModelStore.getReadModel(),
           ...(verifiedPlacements ? { placements: verifiedPlacements } : {}),
           ...(handoffActivities ? { handoffActivities } : {}),
@@ -906,7 +909,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             break;
           }
         }
-        const committedCommand = yield* sql
+        const transaction = sql
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
@@ -1131,6 +1134,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               }
               if (
                 command.type === "thread.turn.start" &&
+                !envelope.resendsWaitingStart &&
                 command.message.messageId.startsWith(
                   "cp-send:" + command.threadId + ":managed-v2:",
                 ) &&
@@ -1645,6 +1649,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 yield* commandReadModelStore.stageEvent(stagedReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
+                yield* recordWaitingStart(sql, savedEvent, envelope.resendsWaitingStart);
                 yield* recordPhaseEvent(
                   sql,
                   savedEvent,
@@ -1753,6 +1758,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             ),
           );
+
+        // An accepted message must outlive a power failure, or nobody hears of it again.
+        const committedCommand = yield* eventBases.some(
+          (event) => event.type === "thread.message-sent" && event.payload.role === "user",
+        )
+          ? syncedToDisk(sql, transaction)
+          : transaction;
 
         if (committedCommand.stagedReadModel !== null) {
           commandReadModelStore.commitStage(committedCommand.stagedReadModel);
@@ -1956,6 +1968,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           additionalAgentResults: options?.additionalAgentResults ?? [],
           handedOver: options?.handedOver,
           canceledPushSequence: options?.canceledPushSequence,
+          resendsWaitingStart: options?.resendsWaitingStart === true,
           restartPreparation: options?.restartPreparation,
           movePermit,
           result,
