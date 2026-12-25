@@ -1,0 +1,174 @@
+/**
+ * Queued messages that can never be delivered. They are marked in one registry
+ * write, reported to their sender under one fixed id, and only then removed, so
+ * a crash at any point neither loses nor repeats the report. Marked messages
+ * move behind the others and block nothing while their report is owed.
+ */
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
+
+import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
+import { answerPrefix } from "../orchestration/agentProtocol.ts";
+import { sessionHalt } from "../orchestration/sessionStop.ts";
+import { isThreadBusy, type PeerThreadView } from "./remoteAgentState.ts";
+import type { RemoteAgentQueuedSend, RemoteAgentRecord } from "./RemoteAgentStore.ts";
+
+/** How long an idle agent's queue may be blocked before its waiting instructions are outdated. */
+export const OUTDATED_AFTER_MS = 15 * 60_000;
+
+const sendPrefix = (record: RemoteAgentRecord) => `cp-remote-send:${record.threadId}:`;
+
+/** The coordinator's claim behind an instruction, or null for any other message. */
+export const instructionClaim = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) => {
+  const prefix = sendPrefix(record) + "instruction-";
+  return send.messageId.startsWith(prefix) ? send.messageId.slice(prefix.length) : null;
+};
+
+/** New work from the agent's manager. Results, reports, answers and user decisions never age. */
+const isInstruction = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) =>
+  !send.messageId.startsWith(sendPrefix(record) + "result:") &&
+  !send.messageId.startsWith(sendPrefix(record) + "peer:") &&
+  !send.decision &&
+  !send.text.startsWith(answerPrefix);
+
+/**
+ * When the agent last became able to take work, or null when it cannot now.
+ * The turn's end is the agent machine's own time. Everything else is home time.
+ */
+const ableSince = (
+  record: RemoteAgentRecord,
+  view: PeerThreadView & { readonly settledAt?: string | null },
+) => {
+  if (
+    record.waitId ||
+    record.handoff ||
+    record.stoppingAt ||
+    record.unreachableSince ||
+    view.settledAt != null ||
+    isThreadBusy(view) ||
+    sessionHalt(view)
+  )
+    return null;
+  return Math.max(
+    ...[
+      record.createdAt,
+      record.availableSince,
+      view.latestTurn?.completedAt,
+      view.latestTurn?.requestedAt,
+      view.latestUserMessageAt,
+    ].map((at) => (at ? Date.parse(at) || 0 : 0)),
+  );
+};
+
+/** Marks sends as failed under one notice and moves them behind the messages that still go. */
+export const markFailed = (
+  record: RemoteAgentRecord,
+  notice: string,
+  reasons: ReadonlyMap<string, string>,
+  refusal?: string,
+): RemoteAgentRecord => {
+  const failed = record.queuedSends
+    .filter((send) => reasons.has(send.messageId) && !send.superseded)
+    .map((send) => ({
+      ...send,
+      superseded: true as const,
+      failure: { reason: reasons.get(send.messageId)!, notice },
+    }));
+  if (!failed.length) return record;
+  const ids = new Set(failed.map((send) => send.messageId));
+  const receipts = record.peerReceipts?.filter((item) => !ids.has(item.messageId));
+  const head = failed.find((send) => send.messageId === notice);
+  return {
+    ...record,
+    queuedSends: [...record.queuedSends.filter((send) => !ids.has(send.messageId)), ...failed],
+    // A message that never arrived neither spends the peer budget nor makes a resend a duplicate.
+    ...(receipts
+      ? {
+          peerReceipts:
+            refusal !== undefined && head && record.peerReceipts!.length > receipts.length
+              ? [
+                  ...receipts,
+                  {
+                    messageId: head.messageId,
+                    senderThreadId: head.sender?.id ?? head.replyTo,
+                    text: head.text,
+                    refusal,
+                  },
+                ]
+              : receipts,
+        }
+      : {}),
+  };
+};
+
+/**
+ * Why each message behind a refused head can no longer be delivered, so one
+ * report covers them all. Runs once per refusal: one keyed read per waiting
+ * instruction, nothing per poll.
+ */
+export const failuresBehind = Effect.fn("failuresBehind")(function* (
+  sql: SqlClient.SqlClient,
+  record: RemoteAgentRecord,
+  view: PeerThreadView & { readonly settledAt?: string | null },
+) {
+  const reasons = new Map<string, string>();
+  const now = DateTime.toEpochMillis(yield* DateTime.now);
+  const able = ableSince(record, view);
+  for (const send of record.queuedSends.slice(1)) {
+    // An attempt may have arrived, so its own check decides.
+    if (send.superseded || send.handover || send.baselineTurnId !== undefined) continue;
+    const claim = instructionClaim(record, send);
+    if (claim !== null) {
+      const refusal = yield* instructionRefusal(
+        sql,
+        claim,
+        send.replyTo,
+        record.threadId,
+        true,
+        record.homeProjectId,
+      ).pipe(Effect.orElseSucceed(() => null));
+      if (refusal?.final) {
+        reasons.set(send.messageId, refusal.detail);
+        continue;
+      }
+    }
+    const waited = able === null ? 0 : now - Math.max(able, Date.parse(send.queuedAt) || now);
+    if (isInstruction(record, send) && waited > OUTDATED_AFTER_MS)
+      reasons.set(
+        send.messageId,
+        `It waited ${Math.floor(waited / 60_000)} minutes behind a message that could not be delivered while the agent was idle, so it is out of date.`,
+      );
+  }
+  return reasons;
+});
+
+const quote = (send: RemoteAgentQueuedSend, limit: number) => {
+  const text = send.text.startsWith(answerPrefix)
+    ? send.text.slice(answerPrefix.length)
+    : send.text;
+  return text.length > limit ? text.slice(0, limit) + "..." : text;
+};
+
+/** What one sender reads about its failed messages and about those that still go. */
+export const failedNotice = (
+  record: RemoteAgentRecord,
+  failed: readonly RemoteAgentQueuedSend[],
+) => {
+  const waiting = record.queuedSends.filter(
+    (send) => !send.superseded && !send.handover && send.replyTo === failed[0]?.replyTo,
+  );
+  return [
+    "Not delivered. Send it again only if it still applies:",
+    ...failed.map(
+      (send) =>
+        `- ${send.failure?.reason ?? ""}\n  Message: ${quote(send, send.messageId.startsWith(sendPrefix(record) + "result:") ? 4_000 : 500)}`,
+    ),
+    ...(waiting.length
+      ? [
+          "\nStill in line and delivered in order. Do not send these again:",
+          ...waiting.map((send) => `- ${quote(send, 200)}`),
+        ]
+      : ["\nNothing else from you is waiting for this agent."]),
+  ].join("\n");
+};

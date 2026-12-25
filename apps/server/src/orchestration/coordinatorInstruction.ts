@@ -2,9 +2,41 @@ import * as Effect from "effect/Effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
 import { sessionStopReason } from "./sessionStop.ts";
 
+/**
+ * What each refusal means. A final one can never clear for this exact message.
+ * The others end on their own or by the user's action, so the message waits.
+ */
+const REFUSALS = {
+  "project-archived": { final: false, detail: "The Project is archived." },
+  "coordinator-changed": { final: true, detail: "Coordinator ownership changed." },
+  "coordinator-waiting": {
+    final: false,
+    detail: "Coordinator awaits approval or user input.",
+  },
+  "turn-ended": { final: true, detail: "The originating turn is no longer eligible." },
+  "coordinator-stopped": {
+    final: false,
+    detail: "The coordinator was stopped.",
+  },
+  "turn-settling": { final: false, detail: "The originating turn is no longer eligible." },
+  "agent-changed": { final: true, detail: "Agent ownership changed." },
+  "agent-settled": {
+    final: true,
+    detail: "The agent was settled after this message was queued. Send it again to wake the agent.",
+  },
+  "agent-stopped": {
+    final: false,
+    detail: "The agent was stopped. Ask the user to open it and send it a message to restart it.",
+  },
+  "agent-waiting": { final: false, detail: "Agent awaits approval or user input." },
+  unverifiable: { final: true, detail: "Cannot verify the original coordinator instruction." },
+} as const;
+
+export type InstructionRefusal = { readonly final: boolean; readonly detail: string };
+
 // The admission turn may have finished before the target becomes idle.
 // Its durable claim must still belong to the current coordinator.
-export const instructionBlock = Effect.fnUntraced(function* (
+export const instructionRefusal = Effect.fnUntraced(function* (
   sql: SqlClient,
   claim: string,
   sender: string,
@@ -12,17 +44,20 @@ export const instructionBlock = Effect.fnUntraced(function* (
   queued: boolean,
   remoteProject?: string,
 ) {
-  const [owner] = yield* sql<{ reason: string | null }>`
+  const [owner] = yield* sql<{ reason: keyof typeof REFUSALS | null }>`
  SELECT CASE
+   WHEN p.deleted_at IS NULL AND json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL THEN 'project-archived'
    WHEN c.deleted_at IS NOT NULL OR c.archived_at IS NOT NULL OR c.settled_at IS NOT NULL
-     OR p.deleted_at IS NOT NULL OR json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL
+     OR p.deleted_at IS NOT NULL
      OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT c.thread_id
-     OR json_extract(p.assistant_json,'$.scope')='global' THEN 'Coordinator ownership changed.'
-   WHEN c.pending_approval_count>0 OR c.pending_user_input_count>0 THEN 'Coordinator awaits approval or user input.'
+     OR json_extract(p.assistant_json,'$.scope')='global' THEN 'coordinator-changed'
+   WHEN c.pending_approval_count>0 OR c.pending_user_input_count>0 THEN 'coordinator-waiting'
+   WHEN t.state NOT IN ('running','completed')
+     OR (${queued ? 0 : 1}=1 AND t.state!='running') THEN 'turn-ended'
    WHEN s.status='interrupted' OR (s.status='stopped' AND ${sessionStopReason(sql, "s")} IS NOT 'idle')
-     OR t.state NOT IN ('running','completed')
-     OR (t.state='running' AND s.active_turn_id IS NOT t.turn_id)
-     OR (${queued ? 0 : 1}=1 AND t.state!='running') THEN 'The originating turn is no longer eligible.'
+     THEN 'coordinator-stopped'
+   -- The next session update ends a turn that another one replaced.
+   WHEN t.state='running' AND s.active_turn_id IS NOT t.turn_id THEN 'turn-settling'
    WHEN ${remoteProject ?? null} IS NOT NULL THEN NULL
    WHEN w.thread_id IS NULL OR w.project_id!=c.project_id OR w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL
      OR c.thread_id IS NOT (SELECT coalesce(json_extract(e.payload_json,'$.createdByThreadId'),
@@ -30,13 +65,13 @@ export const instructionBlock = Effect.fnUntraced(function* (
       FROM orchestration_events e WHERE e.aggregate_kind='thread' AND e.stream_id=w.thread_id
        AND (e.event_type='thread.created' OR (e.event_type='thread.history-restored'
         AND json_extract(e.payload_json,'$.event.type')='thread.created')) ORDER BY sequence DESC LIMIT 1)
-     THEN 'Agent ownership changed.'
+     THEN 'agent-changed'
    -- Only a new message may reopen a settled agent, never one that waited.
-   WHEN w.settled_at IS NOT NULL AND ${queued ? 1 : 0}=1 THEN 'The agent was settled after this message was queued. Send it again to wake the agent.'
+   WHEN w.settled_at IS NOT NULL AND ${queued ? 1 : 0}=1 THEN 'agent-settled'
    WHEN ${sessionStopReason(sql, "ws")}='requested'
      OR (w.settled_at IS NULL AND ws.status IN ('stopped','interrupted') AND ${sessionStopReason(sql, "ws")} IS NOT 'idle')
-     THEN 'The agent was stopped. Ask the user to open it and send it a message to restart it.'
-   WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 THEN 'Agent awaits approval or user input.'
+     THEN 'agent-stopped'
+   WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 THEN 'agent-waiting'
  END AS reason
  FROM projection_thread_activities a
  JOIN projection_threads c ON c.thread_id=a.thread_id
@@ -50,5 +85,9 @@ export const instructionBlock = Effect.fnUntraced(function* (
    AND (${remoteProject ?? null} IS NULL OR p.project_id=${remoteProject ?? null})
    AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id='cp-instruction-refused:' || a.activity_id)
  `;
-  return owner ? owner.reason : "Cannot verify the original coordinator instruction.";
+  const reason = owner ? owner.reason : "unverifiable";
+  return reason === null ? null : (REFUSALS[reason] satisfies InstructionRefusal);
 });
+
+export const instructionBlock = (...input: Parameters<typeof instructionRefusal>) =>
+  instructionRefusal(...input).pipe(Effect.map((refusal) => refusal?.detail ?? null));

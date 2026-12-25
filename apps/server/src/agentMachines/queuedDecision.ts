@@ -93,7 +93,9 @@ export const currentDecision = (
 export function enqueueDecision(record: RemoteAgentRecord, item: RemoteAgentQueuedSend) {
   const queue = record.queuedSends;
   if (!item.decision) return [...queue, item];
-  return queue.every((q) => independentPeer(record, item, q)) ? [item, ...queue] : [...queue, item];
+  return queue.every((q) => q.superseded || independentPeer(record, item, q))
+    ? [item, ...queue]
+    : [...queue, item];
 }
 
 export function independentPeer(

@@ -2508,12 +2508,12 @@ describe("RemoteAgentBridge routing", () => {
           yield* bridge.pollOnce;
           expect(h.peer.commands).toEqual([]);
           expect(Option.getOrThrow(yield* store.get("remote-1")).queuedSends).toEqual([]);
-          expect(h.appended).toContainEqual(
-            expect.objectContaining({
+          expect(h.pushes()).toMatchObject([
+            {
               threadId: COORDINATOR,
-              activity: expect.objectContaining({ kind: "agent-send.dropped" }),
-            }),
-          );
+              message: { text: expect.stringContaining("Use the first option") },
+            },
+          ]);
         }),
       );
     }),
@@ -3424,13 +3424,9 @@ describe("RemoteAgentBridge routing", () => {
         }),
       );
       expect(h.peer.commands).toEqual([]);
-      expect(
-        h.appended.filter(
-          (command) =>
-            command.type === "thread.activity.append" &&
-            command.activity.kind === "agent-send.dropped",
-        ),
-      ).toHaveLength(1);
+      expect(h.pushes()).toMatchObject([
+        { threadId: COORDINATOR, message: { text: expect.stringContaining("another manager") } },
+      ]);
     }),
   );
 
