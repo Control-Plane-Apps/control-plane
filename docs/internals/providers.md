@@ -205,7 +205,7 @@ A request is a user message whose `source.replyTo` names the thread its result g
 each request from the turn it started: once the agent is idle, it appends the agent's last reply
 into the recipient, and it starts that message as a turn only when the recipient is idle, one at a
 time. A turn start during a running turn steers it, and on Grok and Antigravity cancels it, which is
-also why `cp_thread_send` holds a message for a busy thread in the same Project. Every step uses an
+also why `cp_thread_send` holds a message for a busy thread in the same Project, or for another Project's coordinator. Every step uses an
 id derived from the request ([agentProtocol.ts](../../apps/server/src/orchestration/agentProtocol.ts))
 and command receipts are the ledger, so a restart recomputes what is owed and held from projections
 and receipts. The reactor reads the result when the turn-ending session-set lands. That only works

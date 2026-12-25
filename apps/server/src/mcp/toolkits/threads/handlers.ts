@@ -90,6 +90,11 @@ import {
   MANAGER_PHASE_PREFIX,
 } from "../../../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../../../orchestration/agentPushes.ts";
+import {
+  answerStillReturns,
+  formatProjectQuestion,
+  isProjectQuestion,
+} from "../../../orchestration/projectQuestions.ts";
 import { threadHasQueuedTurnStart } from "../../../orchestration/ThreadSettlementPolicy.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -1314,7 +1319,8 @@ const make = Effect.gen(function* () {
   /**
    * Inside one active Project a manager's send is a request (its result comes
    * back), and a send to a busy thread waits for its turn to end instead of
-   * steering it. Null outside a Project, where sends keep their M1 behavior.
+   * steering it. Null outside a Project: a question to another Project's
+   * coordinator takes `questionAcrossProjects`, and other sends stay one-way.
    */
   const routeInProject = Effect.fn("ThreadsToolkit.routeInProject")(function* (
     sender: OrchestrationThreadShell,
@@ -1337,6 +1343,57 @@ const make = Effect.gen(function* () {
       idle:
         isDeliveryIdle(target.session, Option.getOrNull(pendingStart), now) &&
         !awaitsUser(project, target),
+    };
+  });
+
+  /**
+   * One Project's coordinator asks another's: the answer comes back like a
+   * result, and a busy recipient takes the question when its turn ends. Null
+   * for every other send. Refuses a hand-sent copy of an answer that the
+   * sender's running turn already returns.
+   */
+  const questionAcrossProjects = Effect.fn("ThreadsToolkit.questionAcrossProjects")(function* (
+    sender: OrchestrationThreadShell,
+    target: OrchestrationThreadShell,
+    now: string,
+  ) {
+    if (sender.projectId === target.projectId) return null;
+    const [from, to] = yield* Effect.all([
+      snapshots.getProjectShellById(sender.projectId),
+      snapshots.getProjectShellById(target.projectId),
+    ]);
+    if (
+      Option.isNone(from) ||
+      Option.isNone(to) ||
+      !isProjectQuestion(
+        { project: from.value, thread: sender },
+        { project: to.value, thread: target },
+      )
+    )
+      return null;
+    const turnId = sender.session?.activeTurnId;
+    if (sql && turnId) {
+      const own = Option.getOrUndefined(yield* turns.getByTurnId({ threadId: sender.id, turnId }));
+      const messageId =
+        own?.pendingMessageId ??
+        Option.getOrUndefined(yield* turns.getContinuationRequest({ threadId: sender.id, turnId }))
+          ?.messageId;
+      const asked =
+        messageId && Option.getOrUndefined(yield* messageRows.getByMessageId({ messageId }));
+      if (
+        messageId &&
+        asked?.source?.kind === "agent" &&
+        asked.source.replyTo === target.id &&
+        (yield* answerStillReturns(sql, sender.id, messageId, own?.pendingMessageId == null))
+      ) {
+        const detail = `"${target.title}" asked for this answer, and the final message of this turn goes back to it automatically. Nothing was sent now. Put the whole answer in that final message.`;
+        return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+      }
+    }
+    const pendingStart = yield* turns.getPendingTurnStartByThreadId({ threadId: target.id });
+    return {
+      project: from.value.title,
+      idle: isDeliveryIdle(target.session, Option.getOrNull(pendingStart), now),
     };
   });
 
@@ -2463,8 +2520,18 @@ const make = Effect.gen(function* () {
             ? yield* managerForRequest(sender.value, project, resolved.thread.id)
             : null;
         const { thread: target, workerId } = handoff ?? resolved;
-        const text =
-          workerId === null
+        const question = yield* questionAcrossProjects(sender.value, target, createdAt).pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "ThreadSendFailedError" ? cause : new ThreadSendFailedError({ cause }),
+          ),
+        );
+        const text = question
+          ? formatProjectQuestion({
+              project: question.project,
+              threadId: sender.value.id,
+              message: input.message,
+            })
+          : workerId === null
             ? input.message
             : `Manage this follow-up for worker ${workerId}. Check pending work before dispatch.\n\n${input.message}`;
         const route = yield* toSendFailure(
@@ -2573,7 +2640,9 @@ const make = Effect.gen(function* () {
           ...(original?.model ? { requiredModel: original.model } : {}),
           ...(!answer && !reply.completedAnswer && route?.replyTo !== undefined
             ? { replyTo: route.replyTo }
-            : {}),
+            : question
+              ? { replyTo: sender.value.id }
+              : {}),
         };
         // A retry may see a busy worker because the first call started it. Use
         // one command receipt across both paths, scoped to the adopted request.
@@ -2581,8 +2650,9 @@ const make = Effect.gen(function* () {
         // the same delivery with the reactor, without another agent send.
         const queued =
           !answer &&
-          route !== null &&
-          (!route.idle || (isContinuation(text) && source.revisionOf !== undefined));
+          ((route !== null &&
+            (!route.idle || (isContinuation(text) && source.revisionOf !== undefined))) ||
+            (question !== null && !question.idle));
         // An interrupted local create may have committed just the shell.
         // Bind only the creator's explicit send to its original receipt pair.
         let binding: ReturnType<typeof agentCreateIds> | undefined;

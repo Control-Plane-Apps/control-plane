@@ -103,6 +103,7 @@ import {
   type AgentDelivery,
   type OwedResult,
 } from "./agentPushes.ts";
+import { formatProjectAnswer } from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
@@ -818,6 +819,31 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+  /**
+   * Who takes the answer to a question from another Project's coordinator: the
+   * thread that asked, or the coordinator that replaced it. An archived Project
+   * keeps the answer until it is unarchived. Null for any other request.
+   */
+  const askingCoordinator = Effect.fn("AgentCompletionReactor.askingCoordinator")(function* (
+    project: ActiveProject,
+    agent: ProjectionThread,
+    replyTo: ThreadId,
+  ) {
+    if (project.assistant.scope === "global") return null;
+    const asker = yield* getThread(replyTo);
+    if (asker === null || asker.projectId === agent.projectId) return null;
+    const home = Option.getOrNull(yield* projects.getById({ projectId: asker.projectId }));
+    if (!home?.assistant || home.assistant.scope === "global" || home.deletedAt !== null)
+      return null;
+    const target = home.assistant.coordinatorThreadId;
+    const recipient = target === replyTo ? asker : yield* getThread(target);
+    return recipient?.projectId === home.projectId &&
+      recipient.deletedAt === null &&
+      recipient.archivedAt === null
+      ? { target, projectId: home.projectId }
+      : null;
+  });
+
   /** The recipient if it can still take the result, else the coordinator. */
   const resolveTarget = Effect.fn("AgentCompletionReactor.resolveTarget")(function* (
     project: ActiveProject,
@@ -924,7 +950,12 @@ export const make = Effect.gen(function* () {
       });
       return;
     }
-    const route = yield* resolveTarget(project, agent, owed.replyTo);
+    const asking = yield* askingCoordinator(project, agent, owed.replyTo);
+    // Its Project's pass starts the delivery; nothing in this one would.
+    if (asking) yield* enqueueOther(asking.projectId);
+    const route = asking
+      ? { target: asking.target, blockedManagerId: undefined, manager: null }
+      : yield* resolveTarget(project, agent, owed.replyTo);
     const { manager, blockedManagerId } = route;
     let target = route.target;
     let assistant = project.assistant;
@@ -1007,16 +1038,24 @@ export const make = Effect.gen(function* () {
           threadId: target,
           message: {
             messageId: MessageId.make(pushId),
-            text: formatAgentResult({
-              agentTitle: agent.title,
-              agentThreadId,
-              outcome: result.outcome,
-              text: result.text,
-              questions,
-              blockedManagerId,
-              // The board may already describe a different request.
-              statusNote: undefined,
-            }),
+            text: asking
+              ? formatProjectAnswer({
+                  // A coordinator is always titled with its Project's name.
+                  project: agent.title,
+                  threadId: agentThreadId,
+                  result,
+                  awaitsUser: questions.length > 0,
+                })
+              : formatAgentResult({
+                  agentTitle: agent.title,
+                  agentThreadId,
+                  outcome: result.outcome,
+                  text: result.text,
+                  questions,
+                  blockedManagerId,
+                  // The board may already describe a different request.
+                  statusNote: undefined,
+                }),
             attachments: [],
             // No replyTo: a pushed turn never owes a result of its own.
             source: {
@@ -1038,6 +1077,7 @@ export const make = Effect.gen(function* () {
           !questions.length &&
           !blockedManagerId &&
           !manager &&
+          !asking &&
           target === owed.replyTo
           ? { emptyStoppedNotice: { worker: agentThreadId, request: requestId } }
           : yield* resultPhaseOptions(sql, terminals, owed),

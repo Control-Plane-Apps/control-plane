@@ -904,7 +904,7 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
 const ERROR_CAP_BYTES = 500;
 const TRUNCATED_MARKER = "\n[truncated: use cp_agent_read for the rest]";
 
-function outcomeLabel(outcome: AgentResultOutcome): string {
+export function outcomeLabel(outcome: AgentResultOutcome): string {
   const cutError = (text: string | null) =>
     text === null || text.trim().length === 0
       ? ""
