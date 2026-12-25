@@ -196,6 +196,10 @@ are linked both ways; the answers are collected by the asking server, which only
   was made, the callee says nothing was started, or the `outcome` op finds no trace of the id. A
   missing answer alone proves nothing. Every attempt repeats all checks, and stops when the turn
   that sent it has ended.
+- No trace of an id is proof only while the callee must still have its receipt. It keeps receipts
+  for at least three days, so the caller stops taking "unknown" for proof after 24 hours and reports
+  the message as uncertain. Either clock may jump: a receipt is deleted only after a prune saw it as
+  old twice, three days apart, and a send date a day or more in the future also counts as old.
 - A callee that does not know `outcome` (0.0.146 and older) answers it with HTTP 400. An uncertain
   message to it is never repeated and is reported as uncertain.
 - Open messages are kept until their outcome is known (`reach/reachOutbox.ts`). When the call or
