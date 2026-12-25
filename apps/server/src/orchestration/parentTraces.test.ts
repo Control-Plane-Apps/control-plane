@@ -1478,8 +1478,9 @@ it.effect("a fast loop of finished instructions stops at 32 within 60 minutes", 
       yield* TestClock.adjust("1 minute");
     }
     const refused = yield* f.refusal("32");
+    assert.include(refused, "Hourly limit");
     assert.include(refused, "32 instructions to this agent in the last 60 minutes");
-    assert.include(refused, "The next slot opens at 2026-09-28T13:00:00.000Z");
+    assert.include(refused, "The next send is allowed at 2026-09-28T13:00:00.000Z");
     assert.include(refused, "Nothing was sent");
     // A report starts another coordinator turn. It does not reset the count.
     yield* f.endTurn(COORDINATOR, TurnId.make("long"), "Done");
@@ -1496,7 +1497,7 @@ it.effect("a fast loop of finished instructions stops at 32 within 60 minutes", 
     assert.include(yield* f.refusal("32"), "in the last 60 minutes");
     yield* TestClock.setTime(Date.parse("2026-09-28T13:00:00.000Z"));
     yield* f.send("32");
-    assert.include(yield* f.refusal("33"), "The next slot opens at 2026-09-28T13:01:00.000Z");
+    assert.include(yield* f.refusal("33"), "The next send is allowed at 2026-09-28T13:01:00.000Z");
     assert.lengthOf(yield* f.userMessages(f.manager), 33);
     yield* f.endTurn(COORDINATOR, TurnId.make("report"), "Done");
     yield* f.startTurn(COORDINATOR, MessageId.make("human-again"));
@@ -1527,6 +1528,126 @@ it.effect("waiting and running instructions keep their slots for as long as they
       1,
     );
     assert.lengthOf(yield* f.userMessages(f.manager), 33);
+  }).pipe(Effect.provide(instructionLayer)),
+);
+
+/** Work a coordinator gives one agent: minutes for the task, then for each follow-up to its report. */
+type PlannedTask = readonly [task: number, ...followUps: number[]];
+const BUSY_DAY: ReadonlyArray<{ readonly manager: boolean; readonly tasks: PlannedTask[] }> = [
+  // Quick reviews: short turns, a burst after most reports.
+  { manager: true, tasks: [[6, 3, 2, 4], [4, 2], [9, 3, 3], [5, 2, 2, 3], [3], [12, 4, 2]] },
+  // Mixed work.
+  { manager: true, tasks: [[25, 5, 8], [10, 3, 4, 6, 2], [40, 10], [7]] },
+  // Long work.
+  {
+    manager: true,
+    tasks: [
+      [90, 15, 5],
+      [55, 20, 10, 5],
+    ],
+  },
+  // Direct agents.
+  { manager: false, tasks: [[15, 5], [8, 3, 2], [30]] },
+  { manager: false, tasks: [[5, 2], [5], [20, 4, 4, 4]] },
+];
+
+it.effect("a busy ten-hour day with several agents never reaches a limit", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const start = Date.parse(NOW);
+    const agents = BUSY_DAY.map(({ manager, tasks }, index) => ({
+      id: ThreadId.make("agent-" + index),
+      manager,
+      tasks,
+      next: 0,
+      waiting: 0,
+      ends: null as number | null,
+      turn: TurnId.make("none"),
+      finished: "",
+      sent: [] as number[],
+      peakUnfinished: 0,
+    }));
+    for (const agent of agents)
+      yield* f.createThread(agent.id, "Agent " + agent.id, {
+        createdBy: COORDINATOR,
+        pinned: agent.manager,
+      });
+    let now = 0;
+    let turns = 0;
+    let corrections = 0;
+    // Every send must be accepted. A refusal fails the test.
+    const send = Effect.fn(function* (
+      agent: (typeof agents)[number],
+      what: string,
+      minutes: number,
+    ) {
+      yield* f.send(COORDINATOR, agent.id, `${what} ${agent.sent.length} takes ${minutes} min`);
+      agent.sent.push(now);
+      agent.peakUnfinished = Math.max(agent.peakUnfinished, ++agent.waiting);
+    });
+    const assign = Effect.fn(function* (agent: (typeof agents)[number]) {
+      yield* send(agent, "Task", agent.tasks[agent.next++ % agent.tasks.length]![0]);
+    });
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.withReactor((drain) =>
+      Effect.gen(function* () {
+        while (now < 600) {
+          const [wake] = yield* f.pending(COORDINATOR);
+          if (wake) {
+            const turn = TurnId.make("coordinator-" + ++turns);
+            yield* f.beginTurn(COORDINATOR, turn);
+            const reporter = agents.find((agent) => wake.startsWith(agentPushId(agent.id, "")));
+            if (reporter?.finished === "Task") {
+              const [, ...followUps] = reporter.tasks[(reporter.next - 1) % reporter.tasks.length]!;
+              for (const minutes of followUps) yield* send(reporter, "Follow-up", minutes);
+              // What one agent reports often corrects another that still works.
+              const other = agents[turns % agents.length]!;
+              if (other !== reporter && other.ends !== null) {
+                yield* send(other, "Correction", 2);
+                corrections++;
+              }
+            }
+            for (const agent of agents) if (agent.waiting === 0) yield* assign(agent);
+            yield* f.endTurn(COORDINATOR, turn, "Assigned");
+            yield* drain;
+            continue;
+          }
+          if (agents.some((agent) => agent.waiting === 0)) {
+            // An answer to a report owes no report, so a check-in finds the idle agent.
+            yield* f.startTurn(COORDINATOR, MessageId.make("cp-schedule:check-in-" + turns), {
+              kind: "agent",
+              threadId: COORDINATOR,
+              scheduleId: "check-in",
+            });
+            continue;
+          }
+          for (const agent of agents) {
+            if (agent.ends !== null) continue;
+            const [message] = yield* f.pending(agent.id);
+            assert.isDefined(message, `${agent.id} has work that never started`);
+            const text = (yield* f.userMessages(agent.id)).find((row) => row.id === message)!.text;
+            agent.turn = TurnId.make(`${agent.id}-at-${now}`);
+            yield* f.beginTurn(agent.id, agent.turn);
+            agent.finished = /(Task|Follow-up|Correction) \d+ takes/.exec(text)![1]!;
+            agent.ends = now + Number(/takes (\d+) min/.exec(text)![1]);
+          }
+          const first = agents.reduce((a, b) => (b.ends! < a.ends! ? b : a));
+          now = first.ends!;
+          yield* TestClock.setTime(start + now * 60_000);
+          first.ends = null;
+          first.waiting--;
+          yield* f.endTurn(first.id, first.turn, "Done");
+          yield* drain;
+        }
+      }),
+    );
+    const peakHour = agents.map((agent) =>
+      Math.max(...agent.sent.map((at) => agent.sent.filter((t) => t > at - 60 && t <= at).length)),
+    );
+    // The day is busy enough to mean something, and still well inside the limits.
+    assert.isAtLeast(Math.max(...peakHour), 12);
+    assert.isAtMost(Math.max(...peakHour), 24);
+    assert.isAbove(corrections, 10);
   }).pipe(Effect.provide(instructionLayer)),
 );
 

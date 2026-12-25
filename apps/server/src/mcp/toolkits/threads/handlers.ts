@@ -366,7 +366,7 @@ const make = Effect.gen(function* () {
           milliseconds: INSTRUCTION_RATE_WINDOW_MS,
         });
         return yield* instructionDenied(
-          `The coordinator sent ${window.recent} instructions to this agent in the last 60 minutes, and the limit is ${INSTRUCTION_RATE_LIMIT}, finished or not. The next slot opens at ${DateTime.formatIso(opens)}. A new user message to the coordinator resets this limit.`,
+          `Hourly limit: the coordinator sent ${window.recent} instructions to this agent in the last 60 minutes, finished or not, and the limit is ${INSTRUCTION_RATE_LIMIT}. The next send is allowed at ${DateTime.formatIso(opens)}. A new user message to the coordinator resets this limit.`,
         );
       }
       // Contenders for the same slot share a command receipt. Only the winner
