@@ -35,9 +35,12 @@ import {
 import {
   AGENT_PEER_FYI_KIND,
   decidePeerBudget,
+  formatPeerAnswer,
   formatPeerMessage,
+  peerAnswerId,
   peerFyiPreview,
   peerFyiSummary,
+  peerQuestionKind,
   peerWindow,
 } from "../orchestration/agentPeers.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
@@ -58,6 +61,17 @@ const Input = Schema.Union([
     action: Schema.Literal("message"),
     replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
     clarificationOf: Schema.optionalKey(MessageId),
+    thread: Schema.String,
+    message: Schema.String,
+    notify: Schema.Boolean,
+  }),
+  // The one answer to a message from another linked agent.
+  Schema.Struct({
+    ...Caller,
+    action: Schema.Literal("answer"),
+    replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+    answerTo: MessageId,
+    question: Schema.String,
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -221,6 +235,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         ];
         return {
           peers,
+          answers: true,
           ...(phases.length ? { managerPhases: phases } : {}),
           ...(isActiveManager(caller, coordinator) ? { manager: true } : {}),
         };
@@ -243,23 +258,38 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         }
         return yield* readLocalPeer(query, project.id, thread!.id, limit);
       }
-      const text = formatPeerMessage({
-        senderTitle: caller.title,
-        senderThreadId: caller.threadId,
-        senderIsCoordinator: false,
-        message: input.message,
-        resultReturns: false,
-      });
+      const answer = input.action === "answer" ? input : null;
+      // A message from an agent here to a linked one is answered by that turn's final message.
+      if (
+        answer &&
+        (!record ||
+          record.creatorThreadId === caller.threadId ||
+          caller.creatorThreadId === record.threadId ||
+          peerQuestionKind(answer.answerTo, caller.threadId, record.threadId) !== "question")
+      )
+        return yield* opFailed("This message cannot be answered. Nothing was sent.", true);
+      const text = answer
+        ? formatPeerAnswer({
+            senderTitle: caller.title,
+            senderThreadId: caller.threadId,
+            question: answer.question,
+            message: answer.message,
+          })
+        : formatPeerMessage({
+            senderTitle: caller.title,
+            senderThreadId: caller.threadId,
+            senderIsCoordinator: false,
+            message: input.message,
+            resultReturns: false,
+          });
       const route =
         input.replyPath?.at(-1) === caller.threadId ? { replyPath: input.replyPath } : {};
       const threadId = ThreadId.make(id);
       const title = thread?.title ?? record!.title;
       const machine = record?.machineLabel ?? null;
-      const messageId = agentPeerMessageId(
-        threadId,
-        ThreadId.make(caller.threadId),
-        request.requestId,
-      );
+      const messageId = answer
+        ? peerAnswerId(threadId, caller.threadId, answer.answerTo)
+        : agentPeerMessageId(threadId, ThreadId.make(caller.threadId), request.requestId);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       let queued = false;
       if (record) {
@@ -314,7 +344,8 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             source: {
               kind: "agent",
               ...route,
-              ...(input.clarificationOf &&
+              ...(input.action === "message" &&
+              input.clarificationOf &&
               caller.inFlight?.messageId === input.clarificationOf &&
               caller.inFlight.replyTo === threadId &&
               !caller.inFlight.suppressed &&
