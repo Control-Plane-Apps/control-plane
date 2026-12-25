@@ -50,7 +50,13 @@ import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import { CREATE_REFUSED, NOT_SENT, PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
-import { failuresBehind, instructionClaim, markFailed } from "./failedSends.ts";
+import {
+  failuresBehind,
+  instructionClaim,
+  markFailed,
+  mayHaveArrived,
+  type SendFailure,
+} from "./failedSends.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import { capacityWake } from "./launchCheck.ts";
 import { findRequested, placeAgent, type PlacementDecision } from "./placement.ts";
@@ -92,6 +98,8 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
    * refusal is temporary and the message keeps its place.
    */
   final: Schema.optionalKey(Schema.Literal(true)),
+  /** With `final`: an attempt may have arrived, and nobody can confirm it. */
+  uncertain: Schema.optionalKey(Schema.Literal(true)),
   /** The machine answered with an error that does not say whether a retry can work. */
   unexplained: Schema.optionalKey(Schema.Literal(true)),
   /**
@@ -136,15 +144,25 @@ const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
  * finished worker's result is receipted here only, so the bridge sends it to
  * the coordinator. One that may have reached the manager stays unmarked until
  * the manager's machine has answered. A replaced message stays until its sender
- * has been told.
+ * has been told, and a message the user wrote until the user has.
  */
 const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled") =>
   record.queuedSends
-    .filter((send) => isQueuedResult(record, send) || send.superseded)
+    .filter((send) => isQueuedResult(record, send) || send.superseded || send.decision)
     .map((send) =>
-      send.superseded || send.baselineTurnId !== undefined
-        ? send
-        : { ...send, handover: send.handover ?? reason },
+      send.decision && !send.superseded
+        ? {
+            ...send,
+            superseded: true as const,
+            failure: {
+              reason: `The agent was ${reason} before it took this message.`,
+              notice: send.messageId,
+              ...(mayHaveArrived(send) ? { uncertain: true as const } : {}),
+            },
+          }
+        : send.superseded || send.baselineTurnId !== undefined
+          ? send
+          : { ...send, handover: send.handover ?? reason },
     );
 
 /**
@@ -3085,8 +3103,11 @@ const make = Effect.gen(function* () {
             record,
             view,
             error.final
-              ? error.detail
-              : `${error.detail} It may or may not have arrived. Check with cp_agent_read first.`,
+              ? { reason: error.detail, ...(error.uncertain ? { uncertain: true } : {}) }
+              : {
+                  reason: `${error.detail} It may or may not have arrived.`,
+                  uncertain: true,
+                },
             error.turnRefused ? error.detail : undefined,
           );
           return yield* error;
@@ -3097,7 +3118,7 @@ const make = Effect.gen(function* () {
   const failHead = Effect.fnUntraced(function* (
     record: RemoteAgentRecord,
     view: PeerThreadView,
-    reason: string,
+    failure: SendFailure,
     refusal?: string,
   ) {
     const current = Option.getOrNull(
@@ -3106,7 +3127,11 @@ const make = Effect.gen(function* () {
     const head = record.queuedSends[0];
     if (!current || !head || current.queuedSends[0]?.messageId !== head.messageId) return;
     const reasons = yield* failuresBehind(sql, current, view);
-    reasons.set(head.messageId, reason);
+    // Only a recorded refusal proves that an earlier attempt did not arrive.
+    reasons.set(
+      head.messageId,
+      refusal === undefined && mayHaveArrived(head) ? { ...failure, uncertain: true } : failure,
+    );
     yield* store
       .update(current.threadId, (latest) =>
         samePlacement(latest, current) &&
@@ -3347,9 +3372,12 @@ const make = Effect.gen(function* () {
             // Keep the attempt as a barrier for dependent work. Only an
             // unrelated immediate peer may advance, through normal admission.
             if (yield* unresolvedTooLong(next.messageId))
-              return yield* cannotStart(
-                "It may or may not have arrived, and the agent's machine cannot confirm it. Check with cp_agent_read first.",
-              );
+              return yield* new RemoteAgentError({
+                detail:
+                  "It may or may not have arrived, and the agent's machine cannot confirm it.",
+                final: true,
+                uncertain: true,
+              });
             if (lookedUp) return;
             const peer = current.queuedSends[1];
             if (peer && independentPeer(current, next, peer)) {
@@ -3594,7 +3622,7 @@ const make = Effect.gen(function* () {
                     .update(current.threadId, (latest) => ({
                       ...latest,
                       stoppingAt: null,
-                      queuedSends: [],
+                      queuedSends: handOver(latest, "stopped"),
                       state: "settled",
                       archiveConfirmed: true,
                       endedAt,
@@ -3711,7 +3739,7 @@ const make = Effect.gen(function* () {
     failQueued: (record, view, reason) =>
       write(
         record.homeProjectId,
-        withRemoteAgentLock(record.threadId, failHead(record, view, reason)),
+        withRemoteAgentLock(record.threadId, failHead(record, view, { reason })),
       ),
   } satisfies RemoteAgentsShape;
 });
