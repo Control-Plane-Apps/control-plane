@@ -202,7 +202,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const { caller, project } = yield* authority.validate.pipe(
         Effect.mapError((error) => opFailed(error.message, true)),
       );
-      const denied = opFailed("Only a one-off agent you manage can receive this request.", true);
+      // Each refusal says what is wrong, whether it passes, and what to do. Only a
+      // refusal that checked who created the agent may say it is not the caller's.
+      const refuse = (detail: string) => opFailed(`${detail} Nothing was sent.`, true);
       const attempt = (id: string) => (target.retryId ? `${id}:retry:${target.retryId}` : id);
       const settledAlready = (title: string) =>
         opFailed(
@@ -224,25 +226,75 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           `"${title}" awaits approval or user input. Ask the user to answer it, then send this again. Nothing was sent.`,
           true,
         );
+      if (target.threadId === caller.id)
+        return yield* refuse("This is your own thread, so it cannot receive your request.");
+      if (target.threadId === project.assistant?.coordinatorThreadId)
+        return yield* refuse(
+          "This is your coordinator, not an agent you manage. Reach it with cp_agent_message.",
+        );
+      const record = Option.getOrNull(yield* remote.get(target.threadId));
+      const thread = Option.getOrNull(yield* snapshots.getThreadShellById(target.threadId));
+      const notFound = refuse(
+        "This Project has no active agent with that ID. It may be archived. Use cp_agent_list to find your agents.",
+      );
+      if ((record?.homeProjectId ?? thread?.projectId) !== project.id) return yield* notFound;
       if (
-        target.threadId === caller.id ||
-        target.threadId === project.assistant?.coordinatorThreadId ||
-        target.replyPath.at(-1) !== caller.id
+        (record ? record.creatorThreadId : yield* lineage.creatorOf(target.threadId)) !== caller.id
       )
-        return yield* denied;
+        return yield* refuse(
+          "Another agent or the user created this agent, so you cannot give it work. Reach it with cp_agent_message.",
+        );
+      const agent = `"${record?.title ?? thread?.title}"`;
+      const notOneOff = refuse(
+        `${agent} is no longer a one-off agent, so it does not take work this way. Reach it with cp_agent_message.`,
+      );
+      const archived = refuse(
+        `${agent} is archived. Create a new agent for this work, or ask the user to restore it.`,
+      );
+      const laterTurn =
+        "Sending it again in this turn will not help. Name what is still unsent in your final message, and send it in a later turn that a new message starts.";
+      const unverified = refuse(
+        `${agent} is still yours, but Control Plane could not verify the report this turn answers. ${laterTurn}`,
+      );
+      if (record) {
+        if (record.manager) return yield* notOneOff;
+        if (thread)
+          return yield* refuse(
+            `${agent} is recorded on two machines, so Control Plane cannot tell which one to reach. Ask the user to check it.`,
+          );
+        if (record.state === "pending")
+          return yield* refuse(
+            `${agent} is still being created on ${record.machineLabel}. This is temporary. Try again in a minute.`,
+          );
+        if (record.state === "lost")
+          return yield* refuse(
+            `${agent} is gone from ${record.machineLabel} and will not come back. Create a new agent for this work.`,
+          );
+      } else {
+        if (thread?.archivedAt) return yield* archived;
+        if (thread?.pinnedAt) return yield* notOneOff;
+      }
+      if (target.replyPath.at(-1) !== caller.id) return yield* unverified;
       // A placed manager adopts a worker result as a remote send. Resolve
       // its encoded ID against the home receipt, never the message text.
       const repeated = target.replyPath.some(
         (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
       );
       const observed = isFollowUp(target.message);
-      if (observed && !repeated) return yield* denied;
+      if (observed && !repeated)
+        return yield* refuse(
+          `A follow-up only works in a turn that a report from ${agent} started. Send it as a message without followUp.`,
+        );
       const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
       const prefix = agentPushId(target.threadId, "");
       const flight = manager?.inFlight;
       // A later report can have the same path. Do not adopt it for a delayed RPC.
       if (target.adoptedMessageId && target.adoptedMessageId !== flight?.messageId)
-        return yield* denied;
+        return yield* refuse(
+          manager?.queuedSends.some((send) => send.messageId === target.adoptedMessageId)
+            ? `${agent} is still yours, but Control Plane has not confirmed yet that its report reached you. This is temporary and clears after your turn ends. ${laterTurn}`
+            : `${agent} is still yours, but the report this turn answers is already closed. ${laterTurn}`,
+        );
       const relay = flight && relayedReportId(caller.id, target.threadId, flight.messageId);
       const report = relay ?? flight?.messageId;
       const result = manager?.resultReceipts?.find(
@@ -269,7 +321,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
               r.text.startsWith(answerPrefix),
           ))
       )
-        return yield* denied;
+        return yield* unverified;
       const managerRecovered =
         manager?.inFlight != null && manager.recoveredRequestId === manager.inFlight.messageId;
       const adopted = manager?.inFlight?.replyPath;
@@ -279,38 +331,42 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           adopted.length !== target.replyPath.length - 1 ||
           !adopted.every((id, index) => id === target.replyPath[index]))
       )
-        return yield* denied;
+        return yield* unverified;
+      if (repeated && !answer && !isContinuation(target.message))
+        return yield* refuse(
+          `${agent} is still yours, but its report started this turn, so new work for it would repeat a send in this conversation. ${laterTurn}`,
+        );
+      if (repeated && manager && !isActivePlacement(manager))
+        return yield* refuse(
+          manager.state !== "open" ||
+            manager.endedAt !== null ||
+            manager.stoppingAt ||
+            manager.inFlight?.suppressed
+            ? `Your own work was stopped or settled, so you cannot send ${agent} more. Wait for a new message.`
+            : `Control Plane is still confirming your own state on ${manager.machineLabel}. ${agent} is still yours. This is temporary. Try again in a few minutes.`,
+        );
+      if (repeated && manager?.queuedSends.length)
+        return yield* refuse(
+          `${agent} is still yours, but another message is waiting for you, so this turn can no longer answer its report. This is temporary. End your turn: the waiting message starts your next one, and you can send this then.`,
+        );
       if (
         repeated &&
-        ((!answer && !isContinuation(target.message)) ||
-          !assignment ||
+        (!assignment ||
           !manager ||
-          !isActivePlacement(manager) ||
-          manager.queuedSends.length ||
           flight?.noResult ||
           flight?.answeredPeerMessageId ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
           target.replyPath.at(relay ? -4 : -2) !== target.threadId ||
           target.replyPath.at(relay ? -5 : -3) !== caller.id)
       )
-        return yield* denied;
+        return yield* unverified;
       // Without a recovered delivery, a bounded observation on a verified report
       // is information only. Never turn it into a new assignment or a resume.
       const observation =
         observed && bound && !!target.adoptedMessageId && !relay && !managerRecovered;
       const observationText = () =>
         assignmentAnswer(target.message.slice(resumeAssignment.length).trim());
-      const record = Option.getOrNull(yield* remote.get(target.threadId));
-      const thread = Option.getOrNull(yield* snapshots.getThreadShellById(target.threadId));
       if (record) {
-        if (
-          thread ||
-          record.homeProjectId !== project.id ||
-          record.creatorThreadId !== caller.id ||
-          record.manager ||
-          (record.state !== "open" && record.state !== "settled")
-        )
-          return yield* denied;
         const shell = yield* machines
           .shell(record.machineId, { fresh: true })
           .pipe(
@@ -328,15 +384,17 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
         );
         const workspace = shell.projects.find((p) => p.id === record.peerProjectId);
-        if (
-          !worker ||
-          !workspace ||
-          worker.archivedAt ||
-          worker.pinnedAt ||
-          workspace.assistant?.coordinatorThreadId === worker.id ||
-          worker.createdAt !== (record.peerCreatedAt ?? record.createdAt)
-        )
-          return yield* denied;
+        if (!worker || !workspace)
+          return yield* refuse(
+            `${agent} is still yours, but ${record.machineLabel} does not list it right now. It may be archived, or its Project may be moving. Try again in a few minutes. If it stays missing, create a new agent.`,
+          );
+        if (worker.createdAt !== (record.peerCreatedAt ?? record.createdAt))
+          return yield* refuse(
+            `The thread on ${record.machineLabel} is no longer the ${agent} you created. Create a new agent for this work.`,
+          );
+        if (worker.archivedAt) return yield* archived;
+        if (worker.pinnedAt || workspace.assistant?.coordinatorThreadId === worker.id)
+          return yield* notOneOff;
         const halt = sessionHalt(worker);
         if (halt)
           return yield* opFailed(
@@ -409,14 +467,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           );
         return { threadId: target.threadId, threadTitle: record.title, queued };
       }
-      if (
-        !thread ||
-        thread.projectId !== project.id ||
-        thread.archivedAt ||
-        thread.pinnedAt ||
-        (yield* lineage.creatorOf(thread.id)) !== caller.id
-      )
-        return yield* denied;
+      if (!thread) return yield* notFound;
       const halt = sessionHalt(thread);
       if (halt)
         return yield* opFailed(haltDetail(halt, thread.title, null) + " Nothing was sent.", true);

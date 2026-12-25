@@ -232,6 +232,15 @@ const fixture = Effect.gen(function* () {
     pinWorker: () => {
       worker = { ...worker, pinnedAt: TEST_NOW };
     },
+    changeWorker: (patch: Partial<typeof worker>) => {
+      worker = { ...worker, ...patch };
+    },
+    changeLinked: (patch: Partial<typeof linked>) => {
+      linked = { ...linked, ...patch };
+    },
+    changeChild: (patch: Partial<typeof child>) => {
+      local[0] = { ...child, ...patch };
+    },
     startChild: () => {
       local[0] = {
         ...child,
@@ -603,6 +612,48 @@ it.effect("a linked follow-up returns to the manager and a newly pinned worker i
     pinWorker();
     expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
     expect(sent).toEqual(["linked-child"]);
+  }),
+);
+
+it.effect("a refused send says who created the agent only when that is the reason", () =>
+  Effect.gen(function* () {
+    const linked = ThreadId.make("linked-child");
+    type Fixture = Effect.Success<typeof fixture>;
+    const notCreated = "Another agent or the user created this agent";
+    const cases: ReadonlyArray<[string, ThreadId, ((f: Fixture) => void) | null]> = [
+      ["your own thread", manager.id, null],
+      ["your coordinator", project.assistant.coordinatorThreadId, null],
+      ["no active agent with that ID", ThreadId.make("unknown"), null],
+      ["no active agent with that ID", linked, (f) => f.changeLinked({ homeProjectId: "another" })],
+      [notCreated, sibling.id, null],
+      [notCreated, linked, (f) => f.changeLinked({ creatorThreadId: "another" })],
+      ["is archived", child.id, (f) => f.changeChild({ archivedAt: TEST_NOW })],
+      ["no longer a one-off", child.id, (f) => f.changeChild({ pinnedAt: TEST_NOW })],
+      ["no longer a one-off", linked, (f) => f.changeLinked({ manager: true })],
+      ["still being created", linked, (f) => f.changeLinked({ state: "pending" })],
+      ["will not come back", linked, (f) => f.changeLinked({ state: "lost" })],
+      ["is archived", linked, (f) => f.changeWorker({ archivedAt: TEST_NOW })],
+      ["no longer a one-off", linked, (f) => f.changeWorker({ pinnedAt: TEST_NOW })],
+      ["you created", linked, (f) => f.changeWorker({ createdAt: "2026-01-01T00:00:00.000Z" })],
+      ["still yours", linked, (f) => f.changeWorker({ id: ThreadId.make("moved") })],
+    ];
+    for (const [reason, threadId, change] of cases) {
+      const f = yield* fixture;
+      change?.(f);
+      const error = yield* Effect.flip(
+        f.call(
+          request({
+            op: "send",
+            input: { threadId, message: "New work", replyPath: [manager.id] },
+          }),
+        ),
+      );
+      expect(error.message).toContain(reason);
+      expect(error.message).toMatch(/Nothing was sent\.$/);
+      expect(error.message.includes(notCreated)).toBe(reason === notCreated);
+      expect(error).toMatchObject({ unsent: true });
+      expect([...f.sent, ...f.commands]).toEqual([]);
+    }
   }),
 );
 
