@@ -1043,8 +1043,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             send.failure!.reason,
           );
         const claim = instructionClaim(record, send);
-        if (claim === null) continue;
-        // Releases the claim, so it does not count toward the instruction limit.
+        // Releasing a claim lets the same instruction go out again, so one that
+        // may have arrived keeps it. Its failure is recorded above either way.
+        if (claim === null || send.failure!.uncertain) continue;
         const id = `cp-instruction-refused:${claim}`;
         yield* engine.dispatch({
           type: "thread.activity.append",

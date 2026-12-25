@@ -215,13 +215,35 @@ describe("a finally refused message leaves the queue", () => {
             text: expect.stringMatching(/did not run[^]*Do one[^]*in order[^]*Do two/),
           },
         });
-        // The refused claim is released, so it no longer uses up the instruction limit.
+        // It provably never ran, so its claim is released: it no longer uses up
+        // the instruction limit, and the same instruction can go out again.
         expect(h.appended.map((command) => command.commandId)).toContain(
           "cp-instruction-refused:one",
         );
         expect((yield* queue).queuedSends).toEqual([]);
       }).pipe(Effect.provide(h.layer));
     });
+
+  it.effect("reports an instruction whose turn was undone, and goes on", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      const bridge = yield* RemoteAgentBridge;
+      const sql = yield* SqlClient.SqlClient;
+      // Undoing the turn removed its claim.
+      yield* seed(h, [instruction("one"), instruction("two")], { two: "completed" });
+      yield* sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+        VALUES ('undone','thread','coordinator',1,'thread.reverted',${TEST_NOW},'user','{"threadId":"coordinator","turnCount":0}','{}')`;
+      yield* bridge.pollOnce;
+      yield* bridge.pollOnce;
+      expect(h.started()).toEqual([instructionId("two")]);
+      expect(h.notices()).toHaveLength(1);
+      expect(h.notices()[0]).toMatchObject({
+        message: {
+          text: expect.stringMatching(/did not run[^]*was undone[^]*Do one[^]*in order[^]*Do two/),
+        },
+      });
+    }).pipe(Effect.provide(h.layer));
+  });
 
   it.effect("tells the sender once about every refused message, across a crash", () => {
     const h = setup();
@@ -540,6 +562,10 @@ describe("other queue heads that can never start", () => {
       yield* bridge.pollOnce;
       expect(h.notices()).toHaveLength(1);
       expect(h.notices()[0]!.message.text).toMatch(/may or may not have arrived/);
+      // It may have run, so its claim stays and the same instruction cannot go out again.
+      const recorded = h.appended.map((command) => command.commandId);
+      expect(recorded).toContain(`cp-queued-failed:${instructionId("one")}`);
+      expect(recorded).not.toContain("cp-instruction-refused:one");
       expect(h.started()).toEqual([report("next").messageId]);
     }).pipe(Effect.provide(h.layer));
   });

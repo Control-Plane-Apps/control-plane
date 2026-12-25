@@ -73,6 +73,13 @@ it.effect("resolves instruction resets without scanning history for each message
       rateSlot: NOW,
       duplicate: 1,
     });
+    // One that may have arrived has only this record, so the same words stay refused.
+    yield* receipt(
+      sql,
+      `cp-queued-failed:cp-send:${TARGET}:managed-v2:cp-managed-send:instruction-claim1`,
+    );
+    expect((yield* read(sql))[0]).toMatchObject({ recent: INSTRUCTION_RATE_LIMIT, duplicate: 1 });
+    // One that provably did not arrive can go out again.
     yield* receipt(sql, "cp-instruction-refused:claim1");
     expect((yield* read(sql))[0]).toMatchObject({
       last: `claim${INSTRUCTION_RATE_LIMIT}`,
