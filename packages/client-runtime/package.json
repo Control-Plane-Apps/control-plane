@@ -246,6 +246,10 @@
       "types": "./src/state/coordinatorActivity.ts",
       "default": "./src/state/coordinatorActivity.ts"
     },
+    "./state/turn-progress": {
+      "types": "./src/state/turnProgress.ts",
+      "default": "./src/state/turnProgress.ts"
+    },
     "./state/session-activity": {
       "types": "./src/state/sessionActivity.ts",
       "default": "./src/state/sessionActivity.ts"
