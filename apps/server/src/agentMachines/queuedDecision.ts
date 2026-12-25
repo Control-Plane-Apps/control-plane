@@ -121,6 +121,25 @@ export function independentPeer(
   );
 }
 
+/** Why a queued answer no longer applies, for the user who wrote it. */
+export function decisionEnded(record: RemoteAgentRecord, decision: Decision) {
+  const { assignment } = record;
+  if (assignment?.transferred)
+    return "The agent handed this work to another manager before it took the answer.";
+  if (!assignment || assignment.outcome === "stopped")
+    return "The agent's assignment ended before it took the answer.";
+  if (
+    decision.machine !== record.machineId ||
+    decision.project !== record.peerProjectId ||
+    decision.created !== record.createdAt ||
+    decision.peerCreated !== (record.peerCreatedAt ?? record.createdAt)
+  )
+    return "The agent moved to another machine before it took the answer.";
+  if (!decisionScopeMatches(record, decision))
+    return "The agent's assignment changed before it took the answer.";
+  return "The question was closed, changed or answered again before the agent took this answer.";
+}
+
 export function decisionScopeMatches(record: RemoteAgentRecord, decision: Decision) {
   return (
     record.assignment?.requestId === decision.assignment &&

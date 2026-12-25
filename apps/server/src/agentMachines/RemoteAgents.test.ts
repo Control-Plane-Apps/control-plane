@@ -1454,7 +1454,14 @@ describe("RemoteAgents.stop", () => {
         "thread.session.stop",
       ]);
       expect(outcome.record.inFlight).toBeNull();
-      expect(outcome.record.queuedSends).toEqual([]);
+      // It never starts, and stays only until its sender was told.
+      expect(outcome.record.queuedSends).toMatchObject([
+        {
+          messageId: "q",
+          superseded: true,
+          failure: { reason: expect.stringContaining("stopped") },
+        },
+      ]);
     }),
   );
 
@@ -1556,7 +1563,13 @@ describe("RemoteAgents.stop", () => {
           state: "settled",
           stoppingAt: null,
           inFlight: null,
-          queuedSends: [],
+          queuedSends: [
+            {
+              messageId: "held",
+              superseded: true,
+              failure: { reason: expect.stringContaining("stopped") },
+            },
+          ],
         });
         expect(peer.commands.map((c) => c.type)).toEqual([
           "thread.turn.interrupt",
@@ -2110,8 +2123,8 @@ describe("placed manager follow-ups", () => {
           };
           yield* store.put(missing);
           yield* Effect.flip(remote.startQueued(missing, view));
-          yield* store.put(queued);
           yield* store.remove(owner.threadId);
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           for (const change of [
             { createdAt: "replacement", peerCreatedAt: TEST_NOW },
@@ -2120,16 +2133,20 @@ describe("placed manager follow-ups", () => {
             { peerProjectId: "replacement" },
           ]) {
             yield* store.put({ ...owner, ...change });
+            yield* store.put(queued);
             yield* Effect.flip(remote.startQueued(queued, view));
           }
           yield* store.put(owner);
           peer.threads.set(child.threadId, { ...view, pinnedAt: TEST_NOW });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(child.threadId, view);
           peer.threads.set(owner.threadId, { ...actor, pinnedAt: null });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(owner.threadId, actor);
           yield* store.put({ ...owner, stoppingAt: TEST_NOW });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           yield* store.put(owner);
           for (const change of [

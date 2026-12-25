@@ -165,8 +165,8 @@ const seed = (
     yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at)
       VALUES ('coordinator','ready',${TEST_NOW})`;
     for (const [claim, state] of Object.entries(claims)) {
-      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
-        VALUES ('coordinator',${"turn-" + claim},${state},${TEST_NOW},'[]')`;
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_status,checkpoint_files_json)
+        VALUES ('coordinator',${"turn-" + claim},${state},${TEST_NOW},${state === "error" ? "error" : null},'[]')`;
       yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
         VALUES (${claim},'coordinator',${"turn-" + claim},'info','agent-instruction.claim','','{"target":"remote-1"}',${TEST_NOW})`;
     }
@@ -556,4 +556,217 @@ describe("other queue heads that can never start", () => {
       expect((yield* queue).queuedSends).toEqual([]);
     }).pipe(Effect.provide(h.layer));
   });
+});
+
+/** Every message the linked agent's machine answers with an error that explains nothing. */
+const brokenAt = (h: ReturnType<typeof setup>, id: string) =>
+  h.control.refuse.set(id, new PeerError({ kind: "rejected", detail: "HTTP 500." }));
+const result = (name: string, minute = 0): Send => ({
+  messageId: `cp-remote-send:remote-1:result:${name}`,
+  text: `Result ${name}`,
+  replyTo: COORDINATOR,
+  sender: { id: "worker", title: "Worker" },
+  queuedAt: at(minute),
+});
+const activities = (h: ReturnType<typeof setup>, kind: string) =>
+  h.appended.flatMap((command) =>
+    command.type === "thread.activity.append" && command.activity.kind === kind ? [command] : [],
+  );
+const pollFor = (minutes: number) =>
+  Effect.gen(function* () {
+    const bridge = yield* RemoteAgentBridge;
+    for (let minute = 0; minute < minutes; minute++) {
+      yield* bridge.pollOnce;
+      yield* TestClock.adjust("1 minute");
+    }
+    yield* bridge.pollOnce;
+  });
+
+describe("a head nobody can explain", () => {
+  it.effect("a manager's result is kept, shown once as waiting, and lets others pass", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      yield* seed(h, [result("r"), report("next")], {}, { record: { manager: true } });
+      const thread = h.peer.threads.get("remote-1")!;
+      h.peer.threads.set("remote-1", { ...thread, pinnedAt: TEST_NOW });
+      brokenAt(h, result("r").messageId);
+      yield* pollFor(8);
+      expect(h.started()).toEqual([report("next").messageId]);
+      yield* finish;
+      yield* pollFor(60);
+      expect((yield* queue).queuedSends.map((send) => send.messageId)).toEqual([
+        result("r").messageId,
+      ]);
+      expect((yield* queue).queuedSends[0]!.failure).toBeUndefined();
+      expect(activities(h, "agent-send.waiting")).toHaveLength(1);
+      expect(h.notices()).toEqual([]);
+      h.control.refuse.clear();
+      yield* pollFor(1);
+      expect(h.started()).toContain(result("r").messageId);
+      yield* store.list;
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("the clock starts again after a clear answer in between", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      yield* seed(h, [report("r")], {});
+      brokenAt(h, report("r").messageId);
+      yield* pollFor(4);
+      const idle = h.peer.threads.get("remote-1")!;
+      h.peer.threads.set("remote-1", { ...idle, hasPendingApprovals: true });
+      yield* pollFor(4);
+      h.peer.threads.set("remote-1", idle);
+      yield* pollFor(4);
+      expect(h.notices()).toEqual([]);
+      yield* pollFor(3);
+      expect(h.notices()).toHaveLength(1);
+    }).pipe(Effect.provide(h.layer));
+  });
+});
+
+describe("every message Control Plane gave up on", () => {
+  it.effect("is recorded once in its sender's thread, before it leaves the queue", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      const bridge = yield* RemoteAgentBridge;
+      const answer = report("answer");
+      yield* seed(h, [answer], {});
+      h.control.refuse.set(
+        answer.messageId,
+        new PeerError({ kind: "turn-refused", detail: "Rejected there." }),
+      );
+      h.control.failAppend = true;
+      yield* bridge.pollOnce;
+      yield* bridge.pollOnce;
+      h.control.failAppend = false;
+      const restarted = yield* makeRemoteAgentBridge;
+      yield* restarted.pollOnce;
+      yield* restarted.pollOnce;
+      const id = `cp-queued-failed:${answer.messageId}`;
+      expect(activities(h, "agent-send.failed")).toMatchObject([
+        {
+          commandId: id,
+          threadId: "worker",
+          activity: {
+            id,
+            payload: { messageId: answer.messageId, agentThreadId: "remote-1" },
+          },
+        },
+      ]);
+      expect((yield* queue).queuedSends).toEqual([]);
+      expect(h.notices()).toHaveLength(1);
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("a Stop reports what may have arrived as unknown, never as dropped", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      const bridge = yield* RemoteAgentBridge;
+      const remote = yield* RemoteAgents;
+      yield* seed(h, [{ ...instruction("one"), baselineTurnId: "turn-0" }, instruction("two")], {
+        one: "completed",
+        two: "completed",
+      });
+      yield* remote.stop(yield* queue, { archive: false });
+      yield* bridge.pollOnce;
+      yield* bridge.pollOnce;
+      expect(h.notices()).toHaveLength(1);
+      expect(h.notices()[0]!.message.text).toMatch(
+        /did not run[^]*Do two[^]*Unknown delivery[^]*Do one/,
+      );
+      expect(activities(h, "agent-send.dropped")).toEqual([]);
+      expect(activities(h, "agent-send.failed")).toHaveLength(2);
+      expect(h.started()).toEqual([]);
+    }).pipe(Effect.provide(h.layer));
+  });
+});
+
+describe("time that does not count toward the 15 minutes", () => {
+  const cases = {
+    "the coordinator's approval": (sql: SqlClient.SqlClient) => sql`
+      INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('answered','coordinator','info','approval.resolved','','{}',${at(30)})`,
+    "a Stop of the coordinator": (sql: SqlClient.SqlClient) => sql`
+      INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+      VALUES ('halt','thread','coordinator',1,'thread.session-stop-requested',${at(1)},'user','{}','{}'),
+             ('again','thread','coordinator',2,'thread.turn-start-requested',${at(30)},'user','{}','{}')`,
+    "the archived Project": (sql: SqlClient.SqlClient) => sql`
+      INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+      VALUES ('off','project','project-1',1,'project.meta-updated',${at(1)},'user',${'{"assistant":{"archivedAt":"x"}}'},'{}'),
+             ('on','project','project-1',2,'project.meta-updated',${at(30)},'user',${'{"assistant":{"archivedAt":null}}'},'{}')`,
+  };
+  for (const [name, hold] of Object.entries(cases))
+    it.effect(name, () => {
+      const h = setup();
+      return Effect.gen(function* () {
+        const bridge = yield* RemoteAgentBridge;
+        const sql = yield* SqlClient.SqlClient;
+        yield* seed(
+          h,
+          [instruction("one", 1), instruction("two", 1)],
+          { one: "error", two: "completed" },
+          { idleSince: 0, now: 40 },
+        );
+        yield* hold(sql);
+        yield* bridge.pollOnce;
+        yield* bridge.pollOnce;
+        expect(h.started()).toEqual([instructionId("two")]);
+        expect(h.notices()).toHaveLength(1);
+      }).pipe(Effect.provide(h.layer));
+    });
+});
+
+it.effect("an unconfirmed Stop of the linked manager keeps the request and its place", () => {
+  const h = setup();
+  return Effect.gen(function* () {
+    const bridge = yield* RemoteAgentBridge;
+    const store = yield* RemoteAgentStore;
+    const sends = [report("a"), report("b")].map((send) => ({
+      ...send,
+      messageId: send.messageId.replace("peer:", "plain-"),
+      replyTo: "manager",
+      sender: { id: "manager", title: "Manager" },
+    }));
+    for (const send of sends) Reflect.deleteProperty(send, "noResult");
+    yield* seed(h, sends, {}, { record: { creatorThreadId: "manager" } });
+    yield* store.put(
+      makeRecord({
+        threadId: "manager",
+        manager: true,
+        createdAt: at(0),
+        peerCreatedAt: TEST_NOW,
+        stoppingAt: at(0),
+      }),
+    );
+    yield* bridge.pollOnce;
+    yield* bridge.pollOnce;
+    expect((yield* queue).queuedSends).toEqual(sends);
+    expect(h.notices()).toEqual([]);
+  }).pipe(Effect.provide(h.layer));
+});
+
+it.effect("a message that waited through a settle is not reported a second time", () => {
+  const h = setup();
+  return Effect.gen(function* () {
+    const bridge = yield* RemoteAgentBridge;
+    const sql = yield* SqlClient.SqlClient;
+    const id = `cp-queued-waiting:${instructionId("one")}`;
+    yield* seed(h, [{ ...instruction("one"), baselineTurnId: "turn-0" }], { one: "completed" });
+    h.peer.details.set("remote-1", { messages: [] });
+    const idle = h.peer.threads.get("remote-1")!;
+    h.peer.threads.set("remote-1", { ...idle, settledAt: at(0) });
+    yield* bridge.pollOnce;
+    expect(h.appended.map((command) => command.commandId)).toContain(id);
+    yield* sql`INSERT INTO orchestration_command_receipts
+      (command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+      VALUES (${id},'thread','coordinator',${at(0)},1,'accepted')`;
+    // A new message wakes the agent, and nobody can confirm the old one.
+    h.peer.threads.set("remote-1", idle);
+    yield* pollFor(8);
+    expect(h.notices()).toEqual([]);
+    expect(activities(h, "agent-send.failed")).toHaveLength(1);
+    expect((yield* queue).queuedSends).toEqual([]);
+  }).pipe(Effect.provide(h.layer));
 });
