@@ -1549,6 +1549,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               baselineTurnId: request.baselineTurnId,
               thread,
               sentAgeMs: now - toMs(request.sentAt),
+              repeated: request.repeated,
             });
       // The shell just answered, so the machine is reachable. A reply that cannot
       // be verified yet stays in flight and is reported to the recipient by

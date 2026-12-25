@@ -12,7 +12,10 @@ import {
   reportedTurn,
   recoveredDelivery,
 } from "../../../orchestration/managedContinuation.ts";
-import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
+import {
+  AgentCapacityDeferred,
+  isOrchestrationCommandRejection,
+} from "../../../orchestration/Errors.ts";
 import { haltDetail, sessionHalt } from "../../../orchestration/sessionStop.ts";
 import { answerClaim } from "../../../orchestration/managedClarification.ts";
 import {
@@ -22,6 +25,7 @@ import {
 } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
+  assistantThreadRole,
   CommandId,
   EventId,
   MessageId,
@@ -65,11 +69,24 @@ import {
   ThreadFindResult as ReachFindResult,
   ThreadSendResult as ReachSendResult,
 } from "../../../reach/reachProtocol.ts";
+import {
+  gaveUpPeerAnswer,
+  heldPeerAnswer,
+  peerAnswerAttempt,
+} from "../../../orchestration/peerAnswerAttempt.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
   AGENT_PEER_FYI_KIND,
   decidePeerBudget,
+  formatPeerAnswer,
   formatPeerMessage,
+  isPeerAnswer,
+  peerAnswerId,
+  peerQuestionKind,
+  droppingAnswerDetail,
+  peerAnswerBody,
+  refusedAnswerDetail,
+  unconfirmedAnswerDetail,
   peerFyiPreview,
   peerFyiSummary,
   peerWindow,
@@ -90,6 +107,12 @@ import {
   MANAGER_PHASE_PREFIX,
 } from "../../../orchestration/agentProtocol.ts";
 import { isDeliveryIdle } from "../../../orchestration/agentPushes.ts";
+import {
+  answerStillReturns,
+  displacedQuestionReturns,
+  formatProjectQuestion,
+  isProjectQuestion,
+} from "../../../orchestration/projectQuestions.ts";
 import { threadHasQueuedTurnStart } from "../../../orchestration/ThreadSettlementPolicy.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -138,6 +161,8 @@ interface HomePeer {
   readonly direct?: DirectHome;
   readonly kind: "home";
   readonly manager?: boolean;
+  /** Its machine can deliver an answer to another agent's question. */
+  readonly answers?: boolean;
   readonly machine: ReachMachine;
   readonly peer: AgentPeer;
 }
@@ -974,6 +999,34 @@ const make = Effect.gen(function* () {
       yield* releaseRefused(sender.id, reservation);
       return yield* instructionDenied("Cannot verify the outstanding manager question.");
     }
+    // Neither agent manages the other, so the sender may still give one answer
+    // to the exact message that started this turn. Its id bounds it, not its text.
+    const question =
+      valid && active && peer && !managedRequest && !explicit && !intent && from === target
+        ? peerQuestionKind(messageId ?? "", sender.id, target)
+        : null;
+    if (question === "question" && messageId && trigger && repeated && !clarifying) {
+      const home = snapshots.getProjectShellById(sender.projectId);
+      const lead =
+        peer?.kind === "home"
+          ? peer.peer.role === "coordinator" && target
+          : Option.getOrUndefined(yield* toSendFailure(home))?.assistant?.coordinatorThreadId;
+      const manages =
+        lead === target ||
+        lead === sender.id ||
+        (peer?.kind === "remote" && peer.record.creatorThreadId === sender.id) ||
+        (yield* toSendFailure(lineage.creatorOf(target))) === sender.id ||
+        (yield* toSendFailure(lineage.creatorOf(sender.id))) === target;
+      if (!manages)
+        return {
+          peerAnswer: {
+            question: messageId,
+            // Only the body: the first paragraph is the header this app wrote.
+            text: trigger.text.slice(trigger.text.indexOf("\n\n") + 2),
+          },
+          route: { replyPath },
+        };
+    }
     if (valid && (!repeated || clarifying) && !childResult) {
       const parent =
         managedRequest === "local" && !push && agent?.replyTo === from ? messageId : undefined;
@@ -1177,7 +1230,11 @@ const make = Effect.gen(function* () {
           ? `Control Plane could not verify an unused report from "${title.trim() || target}" for the current assignment. Nothing was sent.`
           : !valid
             ? "Control Plane couldn't verify which request started this turn. Nothing was sent."
-            : `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent.`;
+            : question === "result"
+              ? `The final message of this turn goes back to "${title.trim() || target}" automatically. Put your answer there. Nothing was sent now.`
+              : peer && messageId && from === target && isPeerAnswer(messageId)
+                ? `"${title.trim() || target}" answered your message, and an answer cannot be answered. The message wasn't sent.`
+                : `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent.`;
     const detail =
       reason +
       " Check delivery receipts before any new request. Use a follow-up with the answer on a verified child report, or start a new user turn.";
@@ -1314,7 +1371,8 @@ const make = Effect.gen(function* () {
   /**
    * Inside one active Project a manager's send is a request (its result comes
    * back), and a send to a busy thread waits for its turn to end instead of
-   * steering it. Null outside a Project, where sends keep their M1 behavior.
+   * steering it. Null outside a Project: a question to another Project's
+   * coordinator takes `questionAcrossProjects`, and other sends stay one-way.
    */
   const routeInProject = Effect.fn("ThreadsToolkit.routeInProject")(function* (
     sender: OrchestrationThreadShell,
@@ -1337,6 +1395,59 @@ const make = Effect.gen(function* () {
       idle:
         isDeliveryIdle(target.session, Option.getOrNull(pendingStart), now) &&
         !awaitsUser(project, target),
+    };
+  });
+
+  /**
+   * One Project's coordinator asks another's: the answer comes back like a
+   * result, and a busy recipient takes the question when its turn ends. It is
+   * always held first: the receipt of its start is what still owes the answer
+   * when a user message takes its place. Null for every other send. Refuses a
+   * hand-sent copy of an answer that the sender's running turn already returns.
+   */
+  const questionAcrossProjects = Effect.fn("ThreadsToolkit.questionAcrossProjects")(function* (
+    sender: OrchestrationThreadShell,
+    target: OrchestrationThreadShell,
+    now: string,
+  ) {
+    if (sender.projectId === target.projectId) return null;
+    const [from, to] = yield* Effect.all([
+      snapshots.getProjectShellById(sender.projectId),
+      snapshots.getProjectShellById(target.projectId),
+    ]);
+    if (
+      Option.isNone(from) ||
+      Option.isNone(to) ||
+      !isProjectQuestion(
+        { project: from.value, thread: sender },
+        { project: to.value, thread: target },
+      )
+    )
+      return null;
+    const turnId = sender.session?.activeTurnId;
+    if (sql && turnId) {
+      const own = Option.getOrUndefined(yield* turns.getByTurnId({ threadId: sender.id, turnId }));
+      const messageId =
+        own?.pendingMessageId ??
+        Option.getOrUndefined(yield* turns.getContinuationRequest({ threadId: sender.id, turnId }))
+          ?.messageId;
+      const asked =
+        messageId && Option.getOrUndefined(yield* messageRows.getByMessageId({ messageId }));
+      if (
+        messageId &&
+        (asked?.source?.kind === "agent"
+          ? asked.source.replyTo === target.id &&
+            (yield* answerStillReturns(sql, sender.id, messageId, own?.pendingMessageId == null))
+          : asked && (yield* displacedQuestionReturns(sql, sender.id, target.id, messageId)))
+      ) {
+        const detail = `"${target.title}" asked for this answer, and it goes back to it automatically when this turn ends. Nothing was sent now. Put the whole answer in your reply, between the two answer lines its question gave you.`;
+        return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+      }
+    }
+    const pendingStart = yield* turns.getPendingTurnStartByThreadId({ threadId: target.id });
+    return {
+      project: from.value.title,
+      idle: isDeliveryIdle(target.session, Option.getOrNull(pendingStart), now),
     };
   });
 
@@ -1511,13 +1622,15 @@ const make = Effect.gen(function* () {
               peers: Schema.Array(AgentPeer),
               managerPhases: Schema.optionalKey(PhaseEvidence),
               manager: Schema.optionalKey(Schema.Boolean),
+              answers: Schema.optionalKey(Schema.Boolean),
             }),
             direct,
           ).pipe(
-            Effect.map(({ peers, manager, managerPhases }) =>
+            Effect.map(({ peers, manager, managerPhases, answers }) =>
               peers.map((peer) => ({
                 kind: "home" as const,
                 ...(manager ? { manager } : {}),
+                ...(answers ? { answers } : {}),
                 ...(managerPhases ? { managerPhases } : {}),
                 ...(direct ? { direct } : {}),
                 machine,
@@ -1726,6 +1839,215 @@ const make = Effect.gen(function* () {
         ),
       );
 
+  const answerRefused = (detail: string) =>
+    new ThreadSendFailedError({ detail, cause: new Error(detail) });
+  const alreadyAnswered = (title: string, earlier: string) =>
+    answerRefused(
+      `You already answered this message from "${title}", and each message gets one answer. Nothing was sent now. Your earlier answer was accepted: "${peerFyiPreview(earlier)}"`,
+    );
+  const unconfirmedAnswer = (title: string, earlier: string) =>
+    answerRefused(
+      `Your earlier answer to "${title}" may have arrived, and that is not confirmed yet. Nothing was sent now. To confirm it, send exactly this text again:\n\n${earlier}`,
+    );
+  // The home reads a message without the space around it.
+  const sameAnswer = (left: string, right: string) => left.trim() === right.trim();
+
+  /**
+   * The one answer a turn may give to another agent's message. `sent` finds the
+   * current attempt already sent: the same text is a duplicate, any other text is
+   * refused. `record` shows it in the sender's thread and outlives the recipient's
+   * window. Only its home knows the attempts at a linked agent (`target.kind` "home").
+   * Every attempt keeps one id until it is proven unsent, so a linked send first
+   * claims its text with `trying`: until its outcome is known, no other text goes out.
+   * `sent` holds only text its home accepted.
+   */
+  const peerAnswerOf = Effect.fnUntraced(function* (
+    sender: OrchestrationThreadShell,
+    target: PeerTarget,
+    reply: Reply,
+  ) {
+    if (!("peerAnswer" in reply) || !reply.peerAnswer) return null;
+    const { question, text } = reply.peerAnswer;
+    const to =
+      target.kind === "home"
+        ? { id: target.peer.threadId, title: target.peer.title }
+        : target.kind === "local"
+          ? { id: target.thread.id, title: target.thread.title }
+          : { id: ThreadId.make(target.record.threadId), title: target.record.title };
+    const attempt =
+      sql && target.kind !== "home"
+        ? yield* toSendFailure(
+            peerAnswerAttempt(
+              sql,
+              to.id,
+              sender.id,
+              question,
+              target.kind === "remote" ? target.record : undefined,
+            ),
+          )
+        : 0;
+    const recordId = `cp-peer-answered:${peerAnswerId(to.id, sender.id, question)}`;
+    const id = peerAnswerId(to.id, sender.id, question, attempt);
+    const readState = Effect.gen(function* () {
+      const [row] = sql
+        ? yield* toSendFailure(sql<{
+            text: string | null;
+            attempt: number | null;
+            trying: string | null;
+            tryingAttempt: number | null;
+            changes: number;
+          }>`
+            SELECT json_extract(payload_json,'$.sent') AS text,
+              json_extract(payload_json,'$.attempt') AS attempt,
+              json_extract(payload_json,'$.trying') AS trying,
+              json_extract(payload_json,'$.tryingAttempt') AS "tryingAttempt",
+              json_extract(payload_json,'$.changes') AS changes
+            FROM projection_thread_activities WHERE activity_id=${recordId}`)
+        : [];
+      const sent =
+        row && row.text !== null && row.attempt !== null
+          ? { text: row.text, attempt: row.attempt }
+          : undefined;
+      // Accepted once, then given up: its outcome is unknown again.
+      if (
+        sql &&
+        target.kind === "remote" &&
+        sent &&
+        sent.attempt >= attempt &&
+        !heldPeerAnswer(target.record, id) &&
+        (yield* toSendFailure(gaveUpPeerAnswer(sql, to.id, id)))
+      )
+        return { sent: undefined, trying: sent.text, changes: row?.changes ?? 0 };
+      return {
+        sent,
+        // A later attempt means the claimed one is proven unsent.
+        trying: row && row.trying !== null && row.tryingAttempt === attempt ? row.trying : null,
+        changes: row?.changes ?? 0,
+      };
+    });
+    const { sent: prior, trying: unconfirmed, changes } = yield* readState;
+    const writeState = (
+      command: string,
+      summary: string,
+      state: {
+        readonly detail: string;
+        readonly sent?: { readonly text: string; readonly attempt: number } | undefined;
+        readonly trying?: string;
+        readonly changes: number;
+      },
+    ) =>
+      Effect.gen(function* () {
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        yield* toSendFailure(
+          engine.dispatch({
+            type: "thread.activity.append",
+            threadId: sender.id,
+            commandId: CommandId.make(`${recordId}:${command}`),
+            activity: {
+              // One row for the answer, one command for each change to it.
+              id: EventId.make(recordId),
+              kind: "agent-peer.answered",
+              tone: "info",
+              summary,
+              payload: {
+                detail: state.detail,
+                question,
+                target: to.id,
+                sent: state.sent?.text ?? null,
+                attempt: state.sent?.attempt ?? null,
+                trying: state.trying ?? null,
+                tryingAttempt: state.trying === undefined ? null : attempt,
+                changes: state.changes,
+              },
+              turnId: sender.session?.activeTurnId ?? null,
+              createdAt,
+            },
+            createdAt,
+          }),
+        );
+      });
+    const repeated = (queued: boolean) =>
+      ({
+        threadId: to.id,
+        title: to.title,
+        queued,
+        duplicate: true,
+        answer: true,
+        coordinatorNotified: false,
+        machine:
+          target.kind === "home"
+            ? (target.peer.machine ?? target.machine.label)
+            : target.kind === "remote"
+              ? target.record.machineLabel
+              : null,
+      }) satisfies AgentMessageResult;
+    /** `message` against the text on record for the attempt that was sent. */
+    const duplicate = (message: string) =>
+      prior && sameAnswer(prior.text, message)
+        ? Effect.succeed(repeated(false))
+        : alreadyAnswered(to.title, prior?.text ?? "");
+    return {
+      id,
+      title: to.title,
+      question,
+      text,
+      recorded: prior,
+      /** An earlier try of this same answer has an unknown outcome. */
+      retry: unconfirmed !== null,
+      duplicate,
+      repeated,
+      /**
+       * Before a linked send. The first of two calls at once wins the text. Gives
+       * the text of an unconfirmed try when `message` differs from it: then
+       * nothing may be sent, only looked up.
+       */
+      claim: (message: string) =>
+        Effect.gen(function* () {
+          if (!sql) return null;
+          if (unconfirmed === null)
+            yield* writeState(`try:${attempt}:${changes}`, `Answering "${to.title}"`, {
+              detail: message,
+              sent: prior,
+              trying: message,
+              changes,
+            });
+          const current = yield* readState;
+          if (current.trying !== null)
+            return sameAnswer(current.trying, message) ? null : current.trying;
+          // Another call finished in between.
+          if (!current.sent)
+            return yield* answerRefused(
+              `Another call with your answer to "${to.title}" was just refused. Nothing was sent now. Send your answer again.`,
+            );
+          return sameAnswer(current.sent.text, message)
+            ? null
+            : yield* alreadyAnswered(to.title, current.sent.text);
+        }),
+      /** After a linked send that is proven not to have gone out: any text may follow. */
+      release: Effect.gen(function* () {
+        const current = yield* readState;
+        if (current.trying === null) return;
+        yield* writeState(
+          `unsent:${attempt}:${current.changes}`,
+          current.sent ? `Answered "${to.title}"` : `Answer to "${to.title}" was not sent`,
+          {
+            detail: current.sent?.text ?? current.trying,
+            sent: current.sent,
+            changes: current.changes + 1,
+          },
+        );
+      }),
+      sent: (message: string) =>
+        prior && prior.attempt >= attempt ? duplicate(message) : Effect.succeed(null),
+      record: (message: string, sentAttempt = attempt) =>
+        writeState(`sent:${sentAttempt}:${changes}`, `Answered "${to.title}"`, {
+          detail: message,
+          sent: { text: message, attempt: sentAttempt },
+          changes: changes + 1,
+        }),
+    };
+  });
+
   /**
    * Sends a peer message. It is not a request (no replyTo), so no result is
    * owed; the recipient keeps its own runtime mode, so a peer cannot widen it.
@@ -1776,22 +2098,88 @@ const make = Effect.gen(function* () {
           machine: target.machine.label,
         };
       }
-      const result = yield* homeCall(
+      const answer = yield* peerAnswerOf(sender, target, reply);
+      if (answer && !target.answers) {
+        const detail = `${target.machine.label} runs an older Control Plane that cannot deliver answers between agents. Nothing was sent. Update Control Plane on ${target.machine.label}.`;
+        return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+      }
+      const outstanding = answer && (yield* answer.claim(message));
+      const { attempt, arrived, unconfirmed, ...result } = yield* homeCall(
         target.machine,
         sender,
         {
-          action: "message",
+          // An older home cannot read this action, so it can never take an
+          // answer for an ordinary message.
+          ...(answer
+            ? {
+                action: "answer",
+                answerTo: answer.question,
+                question: answer.text,
+                ...(answer.recorded
+                  ? {
+                      recorded: answer.recorded.attempt,
+                      ...(sameAnswer(answer.recorded.text, message) ? { repeats: true } : {}),
+                    }
+                  : {}),
+                ...(answer.retry ? { retry: true } : {}),
+                ...(outstanding === null ? {} : { check: true }),
+              }
+            : { action: "message" }),
           thread: target.peer.threadId,
           message,
           notify,
           ...reply.route,
         },
-        AgentMessageResult,
+        Schema.Struct({
+          ...AgentMessageResult.fields,
+          attempt: Schema.optionalKey(Schema.Number),
+          arrived: Schema.optionalKey(Schema.String),
+          unconfirmed: Schema.optionalKey(Schema.Boolean),
+        }),
         target.direct,
       ).pipe(
-        Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+        Effect.tapError((error) =>
+          answer && outstanding === null && !answer.retry && provenUnsent(error)
+            ? answer.release
+            : Effect.void,
+        ),
+        Effect.mapError((cause) =>
+          answer && outstanding !== null
+            ? unconfirmedAnswer(answer.title, outstanding)
+            : new ThreadSendFailedError({
+                cause,
+                detail:
+                  answer?.retry && provenUnsent(cause)
+                    ? unconfirmedAnswerDetail(cause.detail ?? cause.message)
+                    : cause.detail,
+              }),
+        ),
       );
-      return { ...result, machine: result.machine ?? target.machine.label };
+      if (answer) {
+        if (arrived !== undefined) {
+          yield* answer.record(arrived, attempt);
+          return sameAnswer(arrived, message)
+            ? answer.repeated(result.queued)
+            : yield* alreadyAnswered(answer.title, arrived);
+        }
+        if (unconfirmed) {
+          if (outstanding === null) yield* answer.release;
+          return yield* unconfirmedAnswer(
+            answer.title,
+            outstanding ?? answer.recorded?.text ?? message,
+          );
+        }
+        if (result.duplicate && answer.recorded && answer.recorded.attempt >= (attempt ?? 0)) {
+          yield* answer.release;
+          return yield* answer.duplicate(message);
+        }
+        yield* answer.record(message, attempt);
+      }
+      return {
+        ...result,
+        ...(answer ? { answer: true } : {}),
+        machine: result.machine ?? target.machine.label,
+      };
     }
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     const toId = target.kind === "local" ? target.thread.id : ThreadId.make(target.record.threadId);
@@ -1809,21 +2197,42 @@ const make = Effect.gen(function* () {
       // A linked machine cannot call back into this one, so its reply comes back as a result.
       const receiptId = yield* randomUuid;
       const reply = claimed ?? (yield* resolveReply(sender, toId, record.title, { peer: target }));
+      const answer = yield* peerAnswerOf(sender, target, reply);
+      const held = answer && heldPeerAnswer(record, answer.id);
+      if (held?.state === "dropping")
+        return yield* answerRefused(droppingAnswerDetail(record.title));
+      const prior = answer && (yield* answer.sent(message));
+      if (prior) return prior;
       // Peer budgets deduplicate identical text. Distinct questions can
       // legitimately have the same answer, including after a restart.
-      const text = formatPeerMessage({
-        ...header,
-        resultReturns: true,
-        ...(record.manager && reply.claim
-          ? { message: `Answer to ${reply.route.requiredAnswer.question}:\n${message}` }
-          : {}),
-      });
+      const text = answer
+        ? formatPeerAnswer({ ...header, question: answer.text })
+        : formatPeerMessage({
+            ...header,
+            resultReturns: true,
+            ...(record.manager && reply.claim
+              ? { message: `Answer to ${reply.route.requiredAnswer.question}:\n${message}` }
+              : {}),
+          });
+      if (answer) {
+        const outstanding = yield* answer.claim(message);
+        // It already arrived or waits, whatever happened to the recipient since.
+        if (held) {
+          yield* answer.record(held.text);
+          return sameAnswer(held.text, message)
+            ? answer.repeated(held.state === "waiting")
+            : yield* alreadyAnswered(record.title, held.text);
+        }
+        if (outstanding !== null) return yield* unconfirmedAnswer(record.title, outstanding);
+      }
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
           ...reply.route,
           text: reply.completedAnswer ? assignmentAnswer(text) : text,
           sender: { id: sender.id, title: sender.title },
-          replyTo: sender.id,
+          // Nothing comes back from the turn that reads an answer.
+          replyTo: answer ? null : sender.id,
+          ...(answer ? { receiptId: answer.id } : {}),
           runtimeMode: record.runtimeMode,
           // Only cp_thread_send supplies an already claimed manager answer.
           // The guarded reply uses a normal assignment id on old receivers too.
@@ -1862,7 +2271,24 @@ const make = Effect.gen(function* () {
               }),
             );
           }),
-          Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+          Effect.catch((cause) =>
+            Effect.gen(function* () {
+              let detail = cause.detail ?? cause.message;
+              if (answer) {
+                const latest = Option.getOrUndefined(
+                  yield* toSendFailure(remote.get(record.threadId)),
+                );
+                // Not at the home, so this try saved and sent nothing.
+                if (latest && !heldPeerAnswer(latest, answer.id)) {
+                  detail = answer.retry
+                    ? unconfirmedAnswerDetail(detail)
+                    : refusedAnswerDetail(detail);
+                  if (!answer.retry) yield* answer.release;
+                }
+              }
+              return yield* new ThreadSendFailedError({ cause, detail });
+            }),
+          ),
         );
       if (claimed?.reservation && !queued && !duplicate) {
         // Completion clears the linked assignment. Keep the acknowledgement
@@ -1886,6 +2312,7 @@ const make = Effect.gen(function* () {
           }),
         );
       }
+      if (answer) yield* answer.record(message);
       const coordinatorNotified =
         shouldNotify && !duplicate
           ? yield* notifyCoordinator(
@@ -1904,6 +2331,7 @@ const make = Effect.gen(function* () {
         title: record.title,
         queued,
         duplicate: duplicate ?? false,
+        ...(answer ? { answer: true } : {}),
         coordinatorNotified,
         machine: record.machineLabel,
       } satisfies AgentMessageResult;
@@ -1914,11 +2342,16 @@ const make = Effect.gen(function* () {
       peer: target,
       outgoing: message,
     });
-    const text = formatPeerMessage({
-      ...header,
-      resultReturns: false,
-      ...(reply.completedAnswer ? { message: assignmentAnswer(message) } : {}),
-    });
+    const answer = yield* peerAnswerOf(sender, target, reply);
+    const prior = answer && (yield* answer.sent(message));
+    if (prior) return prior;
+    const text = answer
+      ? formatPeerAnswer({ ...header, question: answer.text })
+      : formatPeerMessage({
+          ...header,
+          resultReturns: false,
+          ...(reply.completedAnswer ? { message: assignmentAnswer(message) } : {}),
+        });
     const history = yield* messageRows
       .listByThreadId({ threadId: recipient.id, users: "all" })
       .pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
@@ -1935,16 +2368,25 @@ const make = Effect.gen(function* () {
       ),
       senderThreadId: sender.id,
       text,
+      messageId: answer?.id,
     });
+    const delivered = answer && history.find((row) => row.messageId === answer.id);
+    if (delivered && delivered.text !== text)
+      return yield* alreadyAnswered(recipient.title, peerAnswerBody(delivered.text));
     const result = (queued: boolean, duplicate: boolean, coordinatorNotified: boolean) =>
       ({
         threadId: recipient.id,
         title: recipient.title,
         queued,
         duplicate,
+        ...(answer ? { answer: true } : {}),
         coordinatorNotified,
         machine: null,
       }) satisfies AgentMessageResult;
+    if (delivered) {
+      yield* answer.record(message);
+      return result(false, true, false);
+    }
     switch (decision.kind) {
       case "duplicate":
         return result(false, true, false);
@@ -1965,11 +2407,9 @@ const make = Effect.gen(function* () {
     const idle =
       isDeliveryIdle(recipient.session, Option.getOrNull(pendingStart), createdAt) &&
       !awaitsUser(scope.project, recipient);
-    const id = agentPeerMessageId(
-      recipient.id,
-      sender.id,
-      reply.peerAnswerId ?? (yield* randomUuid),
-    );
+    const id =
+      answer?.id ??
+      agentPeerMessageId(recipient.id, sender.id, reply.peerAnswerId ?? (yield* randomUuid));
     const source: OrchestrationAgentMessageSource = {
       kind: "agent",
       threadId: sender.id,
@@ -1977,7 +2417,9 @@ const make = Effect.gen(function* () {
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
     yield* toSendFailure(
-      (idle
+      // An answer always takes the held path: one command id, so two calls at
+      // once cannot both deliver.
+      (idle && !answer
         ? engine.dispatch(
             {
               type: "thread.turn.start",
@@ -2008,7 +2450,26 @@ const make = Effect.gen(function* () {
             { localAgentSender: sender.id },
           )
       ).pipe(Effect.tapError((error) => releaseUnsent(sender.id, reply, error))),
+    ).pipe(
+      Effect.mapError((error) => {
+        if (!answer || !isOrchestrationCommandRejection(Cause.squash(error.cause as never)))
+          return error;
+        const detail = refusedAnswerDetail(
+          `"${recipient.title}" was settled or closed, or reached its message limit, before it took this answer.`,
+        );
+        return new ThreadSendFailedError({ detail, cause: error.cause });
+      }),
     );
+    if (answer) {
+      const stored = Option.getOrUndefined(
+        yield* toSendFailure(messageRows.getByMessageId({ messageId: MessageId.make(id) })),
+      );
+      if (stored?.text !== text)
+        return yield* stored
+          ? alreadyAnswered(recipient.title, peerAnswerBody(stored.text))
+          : unconfirmedAnswer(recipient.title, message);
+      yield* answer.record(message);
+    }
     const coordinatorNotified = shouldNotify
       ? yield* notifyCoordinator(
           scope,
@@ -2146,6 +2607,28 @@ const make = Effect.gen(function* () {
       { id: assistant.value.machineId, label: assistant.value.machineLabel },
       assistant.value.threadId,
     );
+  });
+
+  /**
+   * A coordinator that named a thread this machine does not have may mean a
+   * Project on a linked one. Only the Assistant may look there, so say what is
+   * not possible instead of a bare "no match".
+   */
+  const refuseLinkedProject = Effect.fn("ThreadsToolkit.refuseLinkedProject")(function* (
+    ref: string,
+    sender: OrchestrationThreadShell,
+  ) {
+    const home = Option.getOrUndefined(
+      yield* toSendFailure(snapshots.getProjectShellById(sender.projectId)),
+    );
+    if (
+      home?.assistant?.scope === "global" ||
+      assistantThreadRole(home, sender.id) !== "coordinator" ||
+      (yield* reach.machines).length === 0
+    )
+      return;
+    const detail = `No thread matched ${ref} on this machine. The coordinator of a Project on another machine cannot be asked yet. Nothing was sent.`;
+    return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
   });
 
   const toSendFailure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
@@ -2442,7 +2925,9 @@ const make = Effect.gen(function* () {
                     Effect.flatMap((sent) =>
                       Option.isSome(sent)
                         ? Effect.succeed({ kind: "remote" as const, result: sent.value })
-                        : Effect.fail(notFound),
+                        : refuseLinkedProject(notFound.query, sender.value).pipe(
+                            Effect.andThen(Effect.fail(notFound)),
+                          ),
                     ),
                   ),
             ),
@@ -2463,6 +2948,11 @@ const make = Effect.gen(function* () {
             ? yield* managerForRequest(sender.value, project, resolved.thread.id)
             : null;
         const { thread: target, workerId } = handoff ?? resolved;
+        const question = yield* questionAcrossProjects(sender.value, target, createdAt).pipe(
+          Effect.mapError((cause) =>
+            cause._tag === "ThreadSendFailedError" ? cause : new ThreadSendFailedError({ cause }),
+          ),
+        );
         const text =
           workerId === null
             ? input.message
@@ -2573,7 +3063,9 @@ const make = Effect.gen(function* () {
           ...(original?.model ? { requiredModel: original.model } : {}),
           ...(!answer && !reply.completedAnswer && route?.replyTo !== undefined
             ? { replyTo: route.replyTo }
-            : {}),
+            : question
+              ? { replyTo: sender.value.id }
+              : {}),
         };
         // A retry may see a busy worker because the first call started it. Use
         // one command receipt across both paths, scoped to the adopted request.
@@ -2581,8 +3073,9 @@ const make = Effect.gen(function* () {
         // the same delivery with the reactor, without another agent send.
         const queued =
           !answer &&
-          route !== null &&
-          (!route.idle || (isContinuation(text) && source.revisionOf !== undefined));
+          ((route !== null &&
+            (!route.idle || (isContinuation(text) && source.revisionOf !== undefined))) ||
+            question !== null);
         // An interrupted local create may have committed just the shell.
         // Bind only the creator's explicit send to its original receipt pair.
         let binding: ReturnType<typeof agentCreateIds> | undefined;
@@ -2664,7 +3157,18 @@ const make = Effect.gen(function* () {
         const messageId = queued && parent ? agentSendId(target.id, `managed-v2:${commandId}`) : id;
         const message = {
           messageId: MessageId.make(messageId),
-          text: reply.completedAnswer ? assignmentAnswer(text) : text,
+          // A question names its own message id, which a retry may mint anew, so
+          // that text is built last and stays out of the command id.
+          text: question
+            ? formatProjectQuestion({
+                questionId: messageId,
+                project: question.project,
+                threadId: sender.value.id,
+                message: input.message,
+              })
+            : reply.completedAnswer
+              ? assignmentAnswer(text)
+              : text,
           attachments: [],
           source,
         };
@@ -2706,7 +3210,12 @@ const make = Effect.gen(function* () {
           }
           return { threadId: target.id, threadTitle: target.title, queued: false };
         }
-        if (!parent) return { threadId: target.id, threadTitle: target.title, queued };
+        if (!parent)
+          return {
+            threadId: target.id,
+            threadTitle: target.title,
+            queued: question ? !question.idle : queued,
+          };
         // Report the original outcome even if the worker has since changed state.
         const event = Option.getOrUndefined(
           yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
