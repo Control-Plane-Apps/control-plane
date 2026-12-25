@@ -20,6 +20,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import { markFailed } from "../agentMachines/failedSends.ts";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -4299,6 +4300,106 @@ for (const on of TEAMS.filter(({ manager }) => manager === "home"))
           for (let i = 0; i < INSTRUCTION_LIMIT; i++)
             expect(yield* tell(team, `New step ${i}.`)).toBe("sent");
           expect(yield* tell(team, "One too many")).toContain("Hourly limit");
+        }),
+      ),
+  );
+
+for (const manager of ["home", "peer"] as const)
+  for (const reported of ["words", "slots"] as const)
+    it.effect(
+      `an uncertain send counts until its failure is reported (${manager} manager, ${reported})`,
+      () =>
+        withTeam({ manager, worker: "peer" }, (team) =>
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            yield* reviewTurn(team);
+            yield* ownWork(team);
+            for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+              expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+            // Each was tried once, and nobody heard whether it arrived.
+            yield* store.update(team.worker, (record) => ({
+              ...record,
+              queuedSends: record.queuedSends.map((send) => ({ ...send, baselineTurnId: null })),
+            }));
+            yield* TestClock.adjust("3 minutes");
+            expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+            yield* store.update(team.worker, (record) =>
+              markFailed(
+                record,
+                record.queuedSends[0]!.messageId,
+                new Map(
+                  record.queuedSends.map((send) => [
+                    send.messageId,
+                    { reason: "No answer", uncertain: true as const },
+                  ]),
+                ),
+              ),
+            );
+            expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+            yield* team.poll;
+            // It may have arrived, so its words stay taken in this turn.
+            if (reported === "words")
+              expect(yield* tell(team, "Part 0")).toContain("already claimed");
+            else expect(yield* tell(team, "Part next")).toBe("sent");
+          }),
+        ),
+    );
+
+for (const manager of ["home", "peer"] as const)
+  it.effect(`a Stop records the end of each queued message (${manager} manager)`, () =>
+    withTeam({ manager, worker: "peer" }, (team, link) =>
+      Effect.gen(function* () {
+        yield* reviewTurn(team);
+        yield* LOST["cleared by a Stop"](team);
+        yield* TestClock.adjust("3 minutes");
+        // No lookup can help here, so only the records of failed sends do.
+        link.silent.read = "history";
+        expect(yield* tell(team, "Part next")).toBe("sent");
+        delete link.silent.read;
+      }),
+    ),
+  );
+
+for (const uncertain of [true, false])
+  it.effect(
+    `a coordinator's given up instructions free their slots (uncertain: ${uncertain})`,
+    () =>
+      withTeam({ manager: "home", worker: "peer" }, (team, link) =>
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const { threadId: agent } = yield* link.home(
+            team.owner.create({ title: "Checker", message: "Check the totals", machine: "peer" }),
+          );
+          team.place(agent, "peer");
+          yield* team.begin(agent, "check");
+          const say = (message: string) =>
+            outcome(team.asCoordinator(team.owner.send({ threadId: agent, message })));
+          for (let i = 0; i < INSTRUCTION_LIMIT; i++) expect(yield* say(`Part ${i}`)).toBe("sent");
+          yield* TestClock.adjust("3 minutes");
+          expect(yield* say("Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+          yield* store.update(agent, (record) => {
+            const queuedSends = record.queuedSends.map((send) =>
+              uncertain ? { ...send, baselineTurnId: null } : send,
+            );
+            return markFailed(
+              { ...record, queuedSends },
+              queuedSends[0]!.messageId,
+              new Map(
+                queuedSends.map((send) => [
+                  send.messageId,
+                  { reason: "No answer", ...(uncertain ? { uncertain: true as const } : {}) },
+                ]),
+              ),
+            );
+          });
+          expect(yield* say("Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+          yield* team.poll;
+          link.silent.read = "history";
+          expect(yield* say("Part next")).toBe("sent");
+          // Only a message that provably never arrived may go again in the same turn.
+          const again = yield* say("Part 0");
+          if (uncertain) expect(again).toContain("already claimed");
+          else expect(again).toBe("sent");
         }),
       ),
   );
