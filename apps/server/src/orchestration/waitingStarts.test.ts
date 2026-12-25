@@ -1815,6 +1815,80 @@ describe("messages waiting when the server is killed", () => {
         });
       });
 
+  for (const form of ["direct", "queued"] as const)
+    for (const undone of [true, false])
+      it.live(
+        `${undone ? "never sends" : "sends"} a manager's ${form} instruction whose turn was ${undone ? "undone" : "kept"}`,
+        () => {
+          const command = "cp-managed-send:answer-claim";
+          const id =
+            form === "direct" ? "mcp-agent-message:ask" : `cp-send:${WORKER}:managed-v2:${command}`;
+          return killAndRestart({
+            reactors: false,
+            before: () =>
+              Effect.gen(function* () {
+                const { dispatch } = yield* OrchestrationEngineService;
+                yield* send(COORDINATOR, "work");
+                yield* began(COORDINATOR, "work", "sending");
+                yield* dispatch({
+                  type: "thread.activity.append",
+                  commandId: commandId("claim"),
+                  threadId: COORDINATOR,
+                  activity: {
+                    id: EventId.make("claim"),
+                    kind: "agent-instruction.claim",
+                    tone: "info",
+                    summary: "Reserved a manager instruction",
+                    payload: { target: WORKER, manager: true },
+                    turnId: TurnId.make("sending"),
+                    createdAt,
+                  },
+                  createdAt,
+                });
+                if (form === "queued")
+                  yield* dispatch({
+                    type: "thread.message.user.append",
+                    commandId: CommandId.make(command),
+                    threadId: WORKER,
+                    message: {
+                      messageId: MessageId.make(id),
+                      text: `text of ${id}`,
+                      attachments: [],
+                      source: ask,
+                    },
+                    createdAt,
+                  });
+                yield* send(
+                  WORKER,
+                  id,
+                  undefined,
+                  ask,
+                  form === "direct" ? { commandId: command } : undefined,
+                );
+                yield* setSession(COORDINATOR, "ready");
+                if (undone)
+                  yield* dispatch({
+                    type: "thread.revert.complete",
+                    commandId: commandId("rewind"),
+                    threadId: COORDINATOR,
+                    turnCount: 0,
+                    createdAt,
+                  });
+              }),
+            after: (fake) =>
+              Effect.gen(function* () {
+                if (!undone) return yield* expectSentOnce(fake, WORKER, id);
+                yield* expectReported(fake, WORKER, id);
+                const told = sentTo(fake, COORDINATOR).filter((text) =>
+                  text.includes(`threadId ${WORKER}`),
+                );
+                assert.lengthOf(told, 1);
+                assert.include(told[0], "was undone");
+              }),
+          });
+        },
+      );
+
   // The report on queued instructions and the report on accepted ones must not overlap.
   for (const accepted of ["never sent", "may have arrived"] as const)
     for (const end of ["cut off by the crash", "failed", "stopped by the user"] as const)

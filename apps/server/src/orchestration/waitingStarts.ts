@@ -49,7 +49,7 @@ import {
   AGENT_STOP_PREFIX,
   MANAGER_PHASE_PREFIX,
 } from "./agentProtocol.ts";
-import { instructionBlock } from "./coordinatorInstruction.ts";
+import { instructionBlock, managerTurnUndone } from "./coordinatorInstruction.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
 /** A message that takes the server down on every start is given up after this many resends. */
@@ -341,15 +341,17 @@ const decodeStart = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ThreadTurnStartRequestedPayload),
 );
 
-const INSTRUCTION_PREFIX = "cp-managed-send:instruction-";
-
-/** The coordinator turn's claim behind an instruction, whether it was sent at once or queued. */
-const instructionClaim = (row: WaitingRow) => {
+/**
+ * The claim of the turn that sent this, whether it was sent at once or queued:
+ * a coordinator's `instruction`, or an `answer`, which is also anything a manager sent.
+ */
+const sendingClaim = (row: WaitingRow, kind: "instruction" | "answer") => {
+  const prefix = `cp-managed-send:${kind}-`;
   const queued = `${AGENT_SEND_MESSAGE_PREFIX}${row.threadId}:managed-v2:`;
   const command = row.messageId.startsWith(queued)
     ? row.messageId.slice(queued.length)
     : row.requestedBy;
-  return command?.startsWith(INSTRUCTION_PREFIX) ? command.slice(INSTRUCTION_PREFIX.length) : null;
+  return command?.startsWith(prefix) ? command.slice(prefix.length) : null;
 };
 
 export interface WaitingMessage {
@@ -612,10 +614,14 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
     if (row.attempts >= MAX_RESENDS)
       return `The server stopped ${row.attempts + 1} times before it could send this message.`;
     if (yield* isOvertaken(sql, row)) return "The agent already worked on a later message.";
-    const claim = instructionClaim(row);
-    if (claim !== null && source?.kind === "agent") {
-      const block = yield* instructionBlock(sql, claim, source.threadId ?? "", row.threadId, true);
+    if (source?.kind === "agent") {
+      const sender = source.threadId ?? "";
+      const claim = sendingClaim(row, "instruction");
+      const block = claim && (yield* instructionBlock(sql, claim, sender, row.threadId, true));
       if (block) return block;
+      const own = sendingClaim(row, "answer");
+      const undone = own && (yield* managerTurnUndone(sql, own, sender));
+      if (undone) return undone.detail;
     }
     const { threadId, messageId } = row;
     return (yield* deps.obsolete({ threadId, messageId, source, text }))
