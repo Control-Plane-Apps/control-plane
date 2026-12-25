@@ -410,7 +410,8 @@ import {
   useQueuedMessages,
   useQueuedMessageStore,
 } from "../queuedMessageStore";
-import { usePendingSendStore } from "../pendingSendStore";
+import { usePendingSendStore, withPendingSend } from "../pendingSendStore";
+import { runningTurnId } from "@cp/client-runtime/state/turn-progress";
 import { useTurnProgress } from "../hooks/useTurnProgress";
 import { type ReviewCommentContext } from "../reviewCommentContext";
 import { environmentCatalog } from "../connection/catalog";
@@ -2098,6 +2099,9 @@ export default function ChatView(props: ChatViewProps) {
     [activeThreadEnvironmentId, activeThreadId],
   );
   const activeThreadKey = activeThreadRef ? scopedThreadKey(activeThreadRef) : null;
+  const pendingSend = usePendingSendStore((state) =>
+    activeThreadKey ? state.byThreadKey[activeThreadKey] : undefined,
+  );
   const activeThreadShell = useThreadShell(isServerThread ? activeThreadRef : null);
   const [timelineAnchor, setTimelineAnchor] = useState<{
     readonly threadKey: string | null;
@@ -3617,8 +3621,13 @@ export default function ChatView(props: ChatViewProps) {
             });
           });
 
-    return mergeSentMessages(serverMessagesWithPreviewHandoff, optimisticUserMessages);
+    // After a thread switch only the store still has a send on its way.
+    return mergeSentMessages(
+      serverMessagesWithPreviewHandoff,
+      withPendingSend(optimisticUserMessages, pendingSend),
+    );
   }, [
+    pendingSend,
     attachmentPreviewHandoffByMessageId,
     displayServerMessages,
     optimisticUserMessages,
@@ -4869,9 +4878,6 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const projectCoordinator = assistantRole === "coordinator" && !quietAssistant;
   // A lost connection leaves the last turn looking live, so claim nothing then.
-  const pendingSend = usePendingSendStore((state) =>
-    activeThreadKey ? state.byThreadKey[activeThreadKey] : undefined,
-  );
   const progress = useTurnProgress(
     activeEnvironment ? activeEnvironmentConnectionPhase : "connected",
     useMemo(
@@ -4881,6 +4887,7 @@ export default function ChatView(props: ChatViewProps) {
               messageId: pendingSend.message.id,
               sentAt: pendingSend.message.createdAt,
               acceptedAt: pendingSend.acceptedAt,
+              behindTurnId: pendingSend.behindTurnId,
             }
           : null,
       [pendingSend],
@@ -6351,15 +6358,11 @@ export default function ChatView(props: ChatViewProps) {
       for (const message of existing) {
         revokeUserMessagePreviewUrls(message);
       }
-      // A send still on its way from this thread keeps its message in view.
-      const send = activeThreadKey
-        ? usePendingSendStore.getState().byThreadKey[activeThreadKey]
-        : undefined;
-      return send ? [send.message] : [];
+      return [];
     });
     resetLocalDispatch();
     setExpandedImage(null);
-  }, [activeThreadKey, draftId, resetLocalDispatch, threadId]);
+  }, [draftId, resetLocalDispatch, threadId]);
 
   const closeExpandedImage = useCallback(() => {
     setExpandedImage(null);
@@ -9269,7 +9272,9 @@ export default function ChatView(props: ChatViewProps) {
     const pendingSendKey = scopedThreadKey(
       scopeThreadRef(activeThread.environmentId, threadIdForSend),
     );
-    usePendingSendStore.getState().begin(pendingSendKey, optimisticMessage);
+    usePendingSendStore
+      .getState()
+      .begin(pendingSendKey, optimisticMessage, runningTurnId(activeLatestTurn));
     setThreadError(threadIdForSend, null);
     if (expiredTerminalContextCount > 0) {
       const toastCopy = buildExpiredTerminalContextToastCopy(

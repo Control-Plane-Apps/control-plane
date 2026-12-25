@@ -18,14 +18,20 @@ export const SLOW_SEND_MS = 4_000;
  */
 export const START_WAIT_MS = 60_000;
 
-/** The newest message this client sent, until the server's copy arrives. */
+/** The newest message this client sent. */
 export interface PendingSend {
   readonly messageId: MessageId;
   /** This client's clock. */
   readonly sentAt: string;
   /** When this client heard that the server has it, or null while unconfirmed. */
   readonly acceptedAt: string | null;
+  /** The turn already running when it was sent, or null when the thread was idle. */
+  readonly behindTurnId: OrchestrationLatestTurn["turnId"] | null;
 }
+
+/** The turn a message sent now would wait behind. */
+export const runningTurnId = (turn: TurnProgressThread["latestTurn"]) =>
+  turn && coordinatorThinkingSince(turn) !== null ? turn.turnId : null;
 
 export interface TurnProgress {
   readonly phase: "sending" | "reconnecting" | "waiting" | "queued" | "thinking";
@@ -76,10 +82,13 @@ const field = (value: unknown, key: string) =>
 function reachedNextStep(
   thread: TurnProgressThread,
   turnId: OrchestrationLatestTurn["turnId"],
-  sentAt: number,
+  message: ProgressMessage,
 ) {
+  const sentAt = time(message.createdAt);
   return (
-    thread.messages.at(-1)?.role !== "user" ||
+    thread.messages
+      .slice(thread.messages.lastIndexOf(message) + 1)
+      .some((later) => later.role !== "user") ||
     thread.activities.some(
       (activity) =>
         activity.turnId === turnId &&
@@ -95,12 +104,14 @@ function reachedNextStep(
 /** What the server's own copy of the thread shows. Its timestamps share one clock. */
 function serverProgress(
   thread: TurnProgressThread,
+  send: PendingSend | null,
   now: number,
 ): Pick<TurnProgress, "phase" | "since" | "recheckAt"> | null {
   const { session, latestTurn } = thread;
-  const latest = thread.messages.findLast((message) => message.role === "user");
-  // An agent's report to a busy thread is not something the user is waiting on.
-  const message = latest?.source?.kind === "agent" ? undefined : latest;
+  // An agent's report is not something the user is waiting on.
+  const message = thread.messages.findLast(
+    (candidate) => candidate.role === "user" && candidate.source?.kind !== "agent",
+  );
   const sentAt = time(message?.createdAt);
 
   const since = coordinatorThinkingSince(latestTurn);
@@ -108,18 +119,22 @@ function serverProgress(
     const queued =
       message !== undefined &&
       sentAt > time(since) &&
-      !reachedNextStep(thread, latestTurn.turnId, sentAt);
+      !reachedNextStep(thread, latestTurn.turnId, message);
     return { phase: queued ? "queued" : "thinking", since, recheckAt: null };
   }
   // The turn is requested. Starting its session can take seconds.
   if (session?.status === "starting")
     return { phase: "thinking", since: session.updatedAt, recheckAt: null };
-  // The message landed just ahead of its session's first update.
+  // The message landed just ahead of its session's first update. The wait for
+  // this client's own message runs on its own clock, which can be far off the server's.
+  const waitUntil =
+    START_WAIT_MS +
+    (send && send.messageId === message?.id ? time(send.acceptedAt ?? send.sentAt) : sentAt);
   if (
     message === undefined ||
     sentAt <= time(session?.updatedAt) ||
     sentAt <= time(latestTurn?.completedAt) ||
-    now >= sentAt + START_WAIT_MS ||
+    now >= waitUntil ||
     thread.activities.some(
       (activity) =>
         activity.kind === "provider.turn.start.failed" &&
@@ -127,7 +142,7 @@ function serverProgress(
     )
   )
     return null;
-  return { phase: "thinking", since: message.createdAt, recheckAt: sentAt + START_WAIT_MS };
+  return { phase: "thinking", since: message.createdAt, recheckAt: waitUntil };
 }
 
 /**
@@ -137,6 +152,7 @@ function serverProgress(
  */
 export function turnProgress(input: {
   readonly connection: EnvironmentConnectionPhase;
+  /** Kept after delivery until a newer send, for its clock. */
   readonly send: PendingSend | null;
   readonly thread: TurnProgressThread | null | undefined;
   readonly now: number;
@@ -146,7 +162,7 @@ export function turnProgress(input: {
     input.send && !thread?.messages.some((message) => message.id === input.send?.messageId)
       ? input.send
       : null;
-  const server = thread ? serverProgress(thread, now) : null;
+  const server = thread ? serverProgress(thread, input.send, now) : null;
   const since = send?.sentAt ?? server?.since;
   if (since === undefined) return null;
 
@@ -163,8 +179,9 @@ export function turnProgress(input: {
       : { phase: "sending", activity: STILL_SENDING, since, recheckAt: null };
   }
   // Accepted during a turn, its message is still on the way here. The turn's own
-  // step must not flash back in between.
-  if (send && server && thread?.latestTurn?.state === "running")
+  // step must not flash back in between. A turn the message itself began can show
+  // up before the message does, so only the turn it was sent behind counts.
+  if (send?.behindTurnId && server && runningTurnId(thread?.latestTurn) === send.behindTurnId)
     return { ...server, phase: "queued", activity: QUEUED };
   if (server) return { ...server, activity: server.phase === "queued" ? QUEUED : null };
   const giveUpAt = time(send?.acceptedAt) + START_WAIT_MS;

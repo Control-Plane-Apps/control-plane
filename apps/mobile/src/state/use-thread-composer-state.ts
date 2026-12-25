@@ -45,6 +45,7 @@ import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { buildThreadFeed } from "../lib/threadActivity";
 import { useTurnProgress } from "./use-turn-progress";
+import { runningTurnId, type PendingSend } from "@cp/client-runtime/state/turn-progress";
 import { acknowledgedThreadMessagesAtom } from "./acknowledged-thread-messages";
 import { appendPendingThreadMessages } from "../features/threads/pending-thread-feed";
 import { appAtomRegistry } from "../state/atom-registry";
@@ -329,7 +330,7 @@ export function useThreadComposerState() {
   }, [selectedThreadDetail, selectedThreadSessionActivity, selectedThreadShell]);
 
   // The outbox is durable, so an unsent message keeps its line through a reload.
-  const pendingSend = useMemo(() => {
+  const newestSend = useMemo(() => {
     const queued = selectedThreadQueuedMessages.at(-1);
     if (queued) return { messageId: queued.messageId, sentAt: queued.createdAt, acceptedAt: null };
     const acknowledged = acknowledgedMessages.findLast(
@@ -345,6 +346,24 @@ export function useThreadComposerState() {
         }
       : null;
   }, [acknowledgedMessages, selectedThreadKey, selectedThreadQueuedMessages]);
+  // The turn running when an undelivered message first shows is the one it waits behind.
+  const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
+  if (
+    newestSend?.messageId !== pendingSend?.messageId ||
+    newestSend?.acceptedAt !== pendingSend?.acceptedAt
+  ) {
+    const known = newestSend?.messageId === pendingSend?.messageId ? pendingSend : null;
+    setPendingSend(
+      newestSend && {
+        ...newestSend,
+        behindTurnId: known
+          ? known.behindTurnId
+          : newestSend.acceptedAt === null
+            ? runningTurnId(selectedThreadDetail?.latestTurn)
+            : null,
+      },
+    );
+  }
   const turnProgress = useTurnProgress(
     selectedEnvironmentRuntime?.connectionState ?? "available",
     pendingSend,

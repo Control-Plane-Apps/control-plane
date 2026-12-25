@@ -17,6 +17,11 @@ export function useTurnProgress(
   "use no memo";
   const [tick, setTick] = useState(0);
   const messages = thread?.messages;
+  // Its owner drops a send on delivery. Its own clock still times the wait to start.
+  const [lastSend, setLastSend] = useState(send);
+  if (send && send !== lastSend) setLastSend(send);
+  const delivered = lastSend && messages?.some((message) => message.id === lastSend.messageId);
+  const knownSend = send ?? (delivered ? lastSend : null);
   const activities = thread?.activities;
   const session = thread?.session;
   const latestTurn = thread?.latestTurn;
@@ -24,12 +29,12 @@ export function useTurnProgress(
     () =>
       turnProgress({
         connection,
-        send,
+        send: knownSend,
         thread: messages && activities ? { messages, activities, session, latestTurn } : null,
         now: Date.now(),
       }),
     // `tick` re-reads the clock.
-    [connection, send, messages, activities, session, latestTurn, tick],
+    [connection, knownSend, messages, activities, session, latestTurn, tick],
   );
   const recheckAt = progress?.recheckAt ?? null;
   useEffect(() => {

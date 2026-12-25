@@ -43,7 +43,12 @@ const idle: TurnProgressThread = {
   latestTurn: { ...running(-59)!, state: "completed", completedAt: at(-50) },
 };
 const delivered = { ...idle, messages: [...idle.messages, user("sent", 0)] };
-const send: PendingSend = { messageId: MessageId.make("sent"), sentAt: at(0), acceptedAt: null };
+const send: PendingSend = {
+  messageId: MessageId.make("sent"),
+  sentAt: at(0),
+  acceptedAt: null,
+  behindTurnId: null,
+};
 
 const read = (over: Partial<Parameters<typeof turnProgress>[0]> = {}) => {
   const progress = turnProgress({
@@ -141,10 +146,40 @@ describe("turnProgress", () => {
     expect(
       read({
         thread: { ...busy, messages: idle.messages },
-        send: { ...send, acceptedAt: at(1) },
+        send: { ...send, acceptedAt: at(1), behindTurnId: turnId },
         now: now(1),
       })?.label,
     ).toBe("Queued, finishing the current step");
+  });
+
+  it("does not queue a message behind the turn it began", () => {
+    // The thread list can show the new turn before the conversation has the message.
+    const early = { ...idle, latestTurn: running(1) };
+    const accepted = { ...send, acceptedAt: at(1) };
+    expect(read({ thread: early, send: accepted, now: now(1) })?.label).toBe("Thinking");
+    const behindAnother = { ...accepted, behindTurnId: TurnId.make("earlier") };
+    expect(read({ thread: early, send: behindAnother, now: now(1) })?.label).toBe("Thinking");
+  });
+
+  it("keeps the user's own line when an agent's report lands after their message", () => {
+    const report = {
+      ...user("report", 0.5),
+      source: { kind: "agent" },
+    } as TurnProgressThread["messages"][number];
+    const reported = { ...delivered, messages: [...delivered.messages, report] };
+    expect(read({ thread: reported, now: now(1) })?.label).toBe("Thinking");
+    const busy = { ...reported, latestTurn: running(-20) };
+    expect(read({ thread: busy, now: now(1) })?.phase).toBe("queued");
+    const answered = { ...busy, messages: [...delivered.messages, reply(0.4), report] };
+    expect(read({ thread: answered, now: now(1) })?.phase).toBe("thinking");
+  });
+
+  it("times this client's own message by its own clock, however far ahead it runs", () => {
+    const ahead = 120;
+    const own = { ...send, sentAt: at(ahead), acceptedAt: at(ahead + 1) };
+    const at2 = (seconds: number) => read({ thread: delivered, send: own, now: now(seconds) });
+    expect(at2(ahead + 2)?.label).toBe("Thinking");
+    expect(at2(ahead + 61)).toBeNull();
   });
 
   it("does not queue behind an agent's report or the message that began the turn", () => {
