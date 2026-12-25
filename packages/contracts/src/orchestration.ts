@@ -1,5 +1,6 @@
 import { QuietThreadState, QuietEvidence } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
@@ -1200,6 +1201,17 @@ export const OrchestrationThreadShell = Schema.Struct({
         completedSteps: NonNegativeInt,
         totalSteps: NonNegativeInt,
       }),
+    ),
+  ),
+  /**
+   * The last thing a running agent finished saying, in plain words. Only in the
+   * snapshot a linked machine polls, never in client updates. Absent from
+   * servers before 0.0.144. One that can't be read is left out, so it never
+   * costs the rest of the snapshot.
+   */
+  agentNote: Schema.optional(
+    Schema.Struct({ text: Schema.String, at: IsoDateTime }).pipe(
+      Schema.catchDecoding(() => Effect.succeed(Option.none())),
     ),
   ),
 });
