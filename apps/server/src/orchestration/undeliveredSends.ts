@@ -26,6 +26,9 @@ const quote = (body: string, limit: number) =>
     ? `${body.slice(0, limit)}... [${(body.length - limit).toLocaleString("en-US")} more characters]`
     : body;
 
+/** The message ids of reports about undelivered messages, from here and from linked agents. */
+export const UNDELIVERED_REPORT = /:undelivered(:|$)/;
+
 const MESSAGE_CHARS = 2_000;
 const RESULT_CHARS = 4_000;
 const TOTAL_CHARS = 60_000;
@@ -104,6 +107,27 @@ const Plan = Schema.fromJsonString(
   }),
 );
 const decodePlan = Schema.decodeUnknownOption(Plan);
+
+/**
+ * The last event before a version that reports Stops first ran on this database.
+ * Reports on earlier Stops would start turns about old work. Kept for good: cleanup
+ * only removes receipts of threads.
+ */
+export const stopsReportedAfter = Effect.fn("stopsReportedAfter")(function* (
+  sql: SqlClient.SqlClient,
+) {
+  const at = DateTime.formatIso(yield* DateTime.now);
+  yield* sql`INSERT INTO orchestration_command_receipts
+      (command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+    SELECT 'cp-stop-reports:since','server','stop-reports',${at},
+      (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events),'accepted'
+    WHERE NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id='cp-stop-reports:since')
+    ON CONFLICT(command_id) DO NOTHING`;
+  const [row] = yield* sql<{ sequence: number }>`
+    SELECT result_sequence AS sequence FROM orchestration_command_receipts
+    WHERE command_id='cp-stop-reports:since'`;
+  return row?.sequence ?? 0;
+});
 
 interface Recipient {
   readonly threadId: ThreadId;
