@@ -164,6 +164,7 @@ interface WaitingRow {
   readonly messageId: MessageId;
   readonly sequence: number;
   readonly position: number;
+  readonly lastSequence: number;
   readonly handedOverAt: string | null;
   readonly acceptedAt: string;
   readonly acceptedTurn: string | null;
@@ -195,6 +196,7 @@ interface WaitingRow {
 const listWaitingStarts = (sql: SqlClient.SqlClient) =>
   sql<WaitingRow>`
     SELECT w.thread_id AS "threadId", w.message_id AS "messageId", w.sequence, w.position,
+      w.last_sequence AS "lastSequence",
       w.handed_over_at AS "handedOverAt", w.accepted_at AS "acceptedAt",
       w.accepted_turn AS "acceptedTurn", w.attempts,
       w.last_sequence < (SELECT MAX(sequence) FROM orchestration_events) AS "foreign",
@@ -272,7 +274,17 @@ const isConcluded = (sql: SqlClient.SqlClient, row: WaitingRow) =>
   sql`
     SELECT 1 FROM projection_turns
     WHERE thread_id = ${row.threadId} AND turn_id IS NOT NULL
-      AND (pending_message_id = ${row.messageId} OR turn_id = ${row.acceptedTurn})
+      AND (turn_id = ${row.acceptedTurn} OR (pending_message_id = ${row.messageId}
+        -- A turn also adopts the message that waited when it began. This release
+        -- saw that turn begin and still had not sent the message.
+        AND NOT (${row.handedOverAt === null ? 1 : 0} AND EXISTS (
+          SELECT 1 FROM orchestration_events began
+          WHERE began.aggregate_kind = 'thread' AND began.stream_id = ${row.threadId}
+            AND began.sequence > ${row.position} AND began.sequence <= ${row.lastSequence}
+            AND began.event_type = 'thread.session-set'
+            AND json_extract(began.payload_json, '$.session.activeTurnId')
+              = projection_turns.turn_id
+        ))))
     UNION ALL
     SELECT 1 FROM projection_thread_activities
     WHERE thread_id = ${row.threadId}
@@ -384,6 +396,7 @@ const makeRecovery = ({ sql, engine, messages }: Deps) => {
   /**
    * The thread that hears about a message whose sender gets no result back. A
    * sender that asked for one gets it, unless the agent is gone from its lists.
+   * The coordinator stands in for a sender that is gone or on another machine.
    */
   const noticeThread = (row: WaitingRow, source: OrchestrationMessageSource | null) =>
     Effect.gen(function* () {
@@ -392,12 +405,14 @@ const makeRecovery = ({ sql, engine, messages }: Deps) => {
       const closed = row.archivedAt !== null || row.deletedAt !== null;
       if (source.replyTo && !closed) return null;
       const sender = source.replyTo ?? source.threadId ?? null;
-      const [local] = yield* sql<{ id: ThreadId }>`
-        SELECT thread_id AS id FROM projection_threads
-        WHERE thread_id IN (${sender}, ${source.replyTo ? null : row.coordinatorId})
+      const [local] = yield* sql<{ id: ThreadId; isSender: number }>`
+        SELECT thread_id AS id, thread_id = ${sender} AS "isSender" FROM projection_threads
+        WHERE thread_id IN (${sender}, ${row.coordinatorId})
           AND thread_id <> ${row.threadId} AND deleted_at IS NULL AND archived_at IS NULL
         ORDER BY thread_id = ${sender} DESC LIMIT 1`;
-      return local?.id ?? null;
+      if (!local) return null;
+      const route = local.isSender ? "To" : `From "${source.threadTitle ?? "another agent"}" to`;
+      return { threadId: local.id, route: `${route} "${row.title}"` };
     });
 
   /**
@@ -436,10 +451,10 @@ const makeRecovery = ({ sql, engine, messages }: Deps) => {
       if (listener !== null)
         yield* append({
           id: `cp-waiting-notice:${row.sequence}`,
-          threadId: listener,
+          threadId: listener.threadId,
           kind: "agent-send.dropped",
           summary: `${unconfirmed ? "Message may not have arrived" : "Message was not sent"}: ${row.title}`,
-          payload: { messageId: row.messageId, detail: `${detail}\n\nTo "${row.title}": ${text}` },
+          payload: { messageId: row.messageId, detail: `${detail}\n\n${listener.route}: ${text}` },
         });
       if (row.deletedAt !== null)
         return yield* removeWaitingStart(sql, row.threadId, row.messageId);

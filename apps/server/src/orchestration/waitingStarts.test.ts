@@ -23,6 +23,9 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { SqlError } from "effect/unstable/sql/SqlError";
 
+import type { RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
+import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
+import { makeMemoryRemoteAgentStore, makeRecord } from "../agentMachines/testFixtures.ts";
 import { ServerConfig } from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -127,7 +130,12 @@ const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => 
 };
 type FakeProvider = ReturnType<typeof makeProvider>;
 
-const server = (dbPath: string, fake: FakeProvider, activation: Effect.Effect<void>) =>
+const server = (
+  dbPath: string,
+  fake: FakeProvider,
+  activation: Effect.Effect<void>,
+  remoteAgents: ReadonlyArray<RemoteAgentRecord> = [],
+) =>
   AgentCompletionReactor.layer.pipe(
     Layer.provideMerge(
       ProviderCommandReactorLive.pipe(
@@ -145,6 +153,14 @@ const server = (dbPath: string, fake: FakeProvider, activation: Effect.Effect<vo
       ),
     ),
     Layer.provideMerge(fake.layer),
+    Layer.provideMerge(
+      Layer.effect(
+        RemoteAgentStore,
+        makeMemoryRemoteAgentStore.pipe(
+          Effect.tap((store) => Effect.forEach(remoteAgents, store.put, { discard: true })),
+        ),
+      ),
+    ),
     Layer.provideMerge(ServerSettingsService.layerTest({})),
     Layer.provideMerge(OrchestrationEngineLive),
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
@@ -201,6 +217,8 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   /** Threads that already have a provider session when the server recovers. */
   readonly live?: ReadonlySet<ThreadId>;
   readonly hangAfter?: (step: Step, threadId: string) => boolean;
+  /** Agents of this Project on other machines. */
+  readonly remoteAgents?: ReadonlyArray<RemoteAgentRecord>;
   readonly after: (fake: FakeProvider, first: FakeProvider) => Effect.Effect<B, E2, R2>;
 }) =>
   Effect.gen(function* () {
@@ -233,7 +251,9 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
           return yield* use;
         }).pipe(
           Effect.scoped,
-          Effect.provide(server(`${dir}/${file}`, fake, Deferred.await(activation))),
+          Effect.provide(
+            server(`${dir}/${file}`, fake, Deferred.await(activation), options.remoteAgents),
+          ),
         );
       });
     const second = makeProvider(options.hangAfter);
@@ -1164,6 +1184,95 @@ describe("messages waiting when the server is killed", () => {
     );
   }
 
+  describe("a request from a manager on another machine", () => {
+    const REMOTE = ThreadId.make("remote-manager");
+    const reportee = ThreadId.make("reportee");
+    const source = {
+      kind: "agent" as const,
+      threadId: REMOTE,
+      threadTitle: "Placed manager",
+      replyTo: REMOTE,
+    };
+    const manager = makeRecord({
+      threadId: REMOTE,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+      manager: true,
+    });
+    const before = (id: string) => () =>
+      Effect.gen(function* () {
+        // The engine takes both from the other machine only, so they are written here.
+        yield* createThread(reportee, COORDINATOR);
+        yield* send(reportee, id, undefined, { ...source, ...ask });
+        yield* change(
+          (sql) => sql`UPDATE projection_thread_messages SET source_json = ${JSON.stringify(source)}
+            WHERE message_id = ${id}`,
+        );
+        yield* change(
+          (sql) => sql`UPDATE orchestration_events
+            SET payload_json = json_set(payload_json, '$.createdByThreadId', ${REMOTE})
+            WHERE stream_id = ${reportee} AND event_type = 'thread.created'`,
+        );
+      });
+
+    for (const [form, id] of [
+      ["direct", "agent-message:reportee:one"],
+      ["queued", "cp-send:reportee:one"],
+    ] as const) {
+      it.live(`sends a ${form} one while the manager is there`, () =>
+        killAndRestart({
+          reactors: false,
+          before: before(id),
+          remoteAgents: [manager],
+          after: (fake) => expectSentOnce(fake, reportee, id),
+        }),
+      );
+
+      for (const [state, remoteAgents] of [
+        ["ended", [{ ...manager, state: "settled" as const }]],
+        ["is being stopped", [{ ...manager, stoppingAt: createdAt }]],
+        ["is not known any more", []],
+      ] as const)
+        it.live(`reports a ${form} one when the manager ${state}`, () =>
+          killAndRestart({
+            reactors: false,
+            before: before(id),
+            remoteAgents,
+            after: (fake) => expectReported(fake, reportee, id),
+          }),
+        );
+
+      for (const [name, closed] of [
+        ["archived", "archived_at"],
+        ["deleted", "deleted_at"],
+      ] as const)
+        it.live(`tells the coordinator about a ${form} one to an agent that was ${name}`, () =>
+          killAndRestart({
+            reactors: false,
+            before: before(id),
+            remoteAgents: [manager],
+            whileDown: change(
+              (sql) =>
+                sql`UPDATE projection_threads SET ${sql(closed)} = ${createdAt}
+                  WHERE thread_id = ${reportee}`,
+            ),
+            after: (fake) =>
+              Effect.gen(function* () {
+                yield* settle;
+                assert.deepStrictEqual(sentTo(fake, reportee), []);
+                assert.deepStrictEqual(yield* notices(COORDINATOR), [id]);
+                const sql = yield* SqlClient.SqlClient;
+                const [notice] = yield* sql<{ detail: string }>`
+                  SELECT json_extract(payload_json, '$.detail') AS detail
+                  FROM projection_thread_activities
+                  WHERE thread_id = ${COORDINATOR} AND kind = 'agent-send.dropped'`;
+                assert.include(notice?.detail, 'From "Placed manager" to "reportee"');
+              }),
+          }),
+        );
+    }
+  });
+
   it.live("sends a direct instruction from an agent to the agent it created", () => {
     const reportee = ThreadId.make("reportee");
     return killAndRestart({
@@ -1269,6 +1378,26 @@ describe("messages waiting when the server is killed", () => {
         ),
       ),
       after: (fake) => expectReported(fake, WORKER, "one"),
+    }),
+  );
+
+  it.live("reports a message whose slot an earlier turn took, once another release ran", () =>
+    killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "one");
+          yield* send(WORKER, "two");
+          // Records "two" as the message of the turn that "one" started.
+          yield* began(WORKER, "one", "first-turn");
+        }),
+      whileDown: olderRelease(),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* settle;
+          assert.deepStrictEqual(sentTo(fake, WORKER), []);
+          assert.include((yield* outcome(WORKER)).failed, "two");
+        }),
     }),
   );
 

@@ -5,10 +5,14 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
  * Turn starts without an outcome; see `orchestration/waitingStarts.ts`. An older
  * release ignores the table. `last_sequence` stops following the event log when
  * it does, which marks the rows it left behind.
+ *
+ * Builds before the first release recorded migration 85 and made this table
+ * with fewer columns, hence the DROP.
  */
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  yield* sql`CREATE TABLE IF NOT EXISTS waiting_turn_starts (
+  yield* sql`DROP TABLE IF EXISTS waiting_turn_starts`;
+  yield* sql`CREATE TABLE waiting_turn_starts (
     thread_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
     sequence INTEGER NOT NULL,

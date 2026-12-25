@@ -1198,9 +1198,12 @@ export const make = Effect.gen(function* () {
     const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
     if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
     const sender = yield* getThread(source.threadId);
-    // Any agent may message one it created. An agent on another machine is not known here.
-    if (direct && (!sender || creator === source.threadId))
-      return !!sender && (sender.deletedAt ?? sender.archivedAt ?? sender.settledAt) !== null;
+    // Any agent may message one it created.
+    if (direct && sender && creator === source.threadId)
+      return (sender.deletedAt ?? sender.archivedAt ?? sender.settledAt) !== null;
+    // Only a manager placed on another machine is known here, and only its sends have this id.
+    if (direct && !sender && !delivery.messageId.startsWith(`agent-message:${target.threadId}:`))
+      return false;
     if (!sender && Option.isSome(remoteStore)) {
       const remote = Option.getOrNull(yield* remoteStore.value.get(source.threadId));
       if (remote || creator === source.threadId) {
