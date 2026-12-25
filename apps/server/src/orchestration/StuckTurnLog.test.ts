@@ -263,6 +263,7 @@ describe("StuckTurnLog", () => {
             provider: "claudeAgent",
             turnAgeMs: 12 * 60_000,
             mismatchMs: CHECK_INTERVAL_MS,
+            turnEndedAt: null,
             startedBy: "background",
             waitingMessages: 2,
             guards: {
@@ -735,15 +736,64 @@ describe("StuckTurnLog", () => {
       assert.equal(h.state.drains, 1);
     }));
 
-  test("logs only the mismatch for another provider", (h) =>
+  test("logs only the mismatch for another provider, and leaves it out of the guard counts", (h) =>
     Effect.gen(function* () {
       yield* stick(thread, "codex");
+      yield* h.sql`UPDATE projection_threads SET pending_approval_count = 1`;
       h.state.sessions = [session(thread, { provider: ProviderDriverKind.make("codex") })];
-      yield* h.start;
+      const scope = yield* h.start;
       yield* h.next;
       yield* h.next;
       assert.deepEqual(h.events(), ["mismatch"]);
       assert.notProperty(h.lines[0]!.fields, "guards");
+      yield* h.sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL`;
+      yield* h.next;
+      yield* Scope.close(scope, Exit.void);
+      const [, cleared, counts] = h.saved();
+      assert.include(cleared, { event: "cleared", verdict: "mismatch" });
+      assert.deepEqual(cleared!.heldBy, {});
+      assert.include(counts, { event: "counts", checks: 4, judged: 0 });
+      assert.deepEqual(counts!.heldBy, {});
+    }));
+
+  test("keeps 1 MB and 5 older files", (h) =>
+    Effect.gen(function* () {
+      const megabyte = 1024 * 1024;
+      const file = (suffix = "") => NodePath.join(h.logsDir, `stuck-turns.ndjson${suffix}`);
+      const files = () => NodeFS.readdirSync(h.logsDir).map((name) => [name, contents(name)]);
+      const contents = (name: string) =>
+        NodeFS.readFileSync(NodePath.join(h.logsDir, name), "utf8").slice(0, 5);
+      NodeFS.mkdirSync(h.logsDir);
+      for (const index of [1, 2, 3, 4, 5]) NodeFS.writeFileSync(file(`.${index}`), `old-${index}`);
+      // Room for one short counts line, and no more.
+      NodeFS.writeFileSync(file(), "full\n".padEnd(megabyte - 400));
+      yield* Scope.close(yield* h.start, Exit.void);
+      assert.isAbove(NodeFS.statSync(file()).size, megabyte - 400);
+      assert.equal(contents("stuck-turns.ndjson.1"), "old-1");
+      yield* Scope.close(yield* h.start, Exit.void);
+      assert.deepEqual(files(), [
+        ["stuck-turns.ndjson", '{"at"'],
+        ["stuck-turns.ndjson.1", "full\n"],
+        ["stuck-turns.ndjson.2", "old-1"],
+        ["stuck-turns.ndjson.3", "old-2"],
+        ["stuck-turns.ndjson.4", "old-3"],
+        ["stuck-turns.ndjson.5", "old-4"],
+      ]);
+    }));
+
+  test("keeps saving daily counts after the clock goes back", (h) =>
+    Effect.gen(function* () {
+      yield* TestClock.adjust(3 * COUNTS_INTERVAL_MS);
+      yield* h.start;
+      h.state.frozenMs = -2 * COUNTS_INTERVAL_MS;
+      yield* h.next;
+      const day = 24 * 60;
+      const [first, ...rest] = h.saved();
+      assert.lengthOf(rest, 0);
+      assert.include(first, { event: "counts", since: at(10 + 3 * day), at: at(13 + day) });
+      yield* TestClock.adjust(COUNTS_INTERVAL_MS);
+      assert.lengthOf(h.saved(), 2);
+      assert.include(h.saved()[1], { since: at(13 + day), at: at(13 + 2 * day), checks: 480 });
     }));
 
   test("saves the kind of error when a check fails, then keeps checking", (h) =>
@@ -771,7 +821,7 @@ describe("StuckTurnLog", () => {
       yield* h.start;
       yield* h.next;
       yield* h.sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL`;
-      h.state.failing = "completed_at";
+      h.state.failing = 'AS "turnState"';
       yield* h.next;
       h.state.failing = "";
       yield* h.next;
@@ -817,6 +867,7 @@ describe("StuckTurnLog", () => {
         since: at(10),
         shutdown: false,
         checks: 480,
+        judged: 5,
         lines: { ...none, held: 1, "would-close": 1, cleared: 1 },
         heldBy: { noPendingInput: 3, unchanged: 1 },
       };
@@ -833,6 +884,7 @@ describe("StuckTurnLog", () => {
         since: at(10 + day),
         shutdown: true,
         checks: 3,
+        judged: 0,
         lines: none,
         heldBy: {},
       };

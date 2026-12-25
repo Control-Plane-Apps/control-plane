@@ -43,6 +43,7 @@ export const readSavedSessions = (sql: SqlClient.SqlClient, threadIds: ReadonlyA
     provider: string | null;
     updatedAt: string;
     startedAt: string;
+    turnEndedAt: string | null;
     startedBy: "message" | "background" | "unknown";
     pendingInput: number;
     pendingStart: number;
@@ -51,6 +52,7 @@ export const readSavedSessions = (sql: SqlClient.SqlClient, threadIds: ReadonlyA
     SELECT s.thread_id AS "threadId", s.status, s.active_turn_id AS "turnId",
       s.provider_name AS provider, s.updated_at AS "updatedAt",
       coalesce(turn.requested_at, s.updated_at) AS "startedAt",
+      turn.completed_at AS "turnEndedAt",
       CASE WHEN turn.turn_id IS NULL THEN 'unknown'
         WHEN turn.pending_message_id IS NULL THEN 'background' ELSE 'message' END AS "startedBy",
       t.pending_approval_count + t.pending_user_input_count AS "pendingInput",
@@ -96,6 +98,8 @@ const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const newCounts = (since: number) => ({
   since,
   checks: 0,
+  /** Times a stuck Claude turn was put to the guards, so heldBy has something to compare with. */
+  judged: 0,
   lines: { held: 0, "would-close": 0, mismatch: 0, cleared: 0, "check-failed": 0 },
   heldBy: {} as Record<string, number>,
 });
@@ -220,9 +224,11 @@ export const StuckTurnLogLive = Layer.effectDiscard(
         seen.firstSeenAt = Math.min(seen.firstSeenAt, now);
         if (seen.verdict === "would-close") continue;
         const failed = Object.entries(guards).filter(([, held]) => !held);
-        if (claude)
+        if (claude) {
+          counts.judged += 1;
           for (const [name] of failed)
             for (const tally of [seen.heldBy, counts.heldBy]) tally[name] = (tally[name] ?? 0) + 1;
+        }
         const verdict = !claude ? "mismatch" : failed.length > 0 ? "held" : "would-close";
         if (seen.verdict === verdict) continue;
         const waitingMessages = yield* countWaitingMessages(sql, row.threadId, row.startedAt);
@@ -233,6 +239,8 @@ export const StuckTurnLogLive = Layer.effectDiscard(
           provider: row.provider,
           turnAgeMs: Math.max(0, now - Date.parse(row.startedAt)),
           mismatchMs: now - seen.firstSeenAt,
+          // Usually null. A time here was saved before the verdict, so it is no late end.
+          turnEndedAt: row.turnEndedAt,
           startedBy: row.startedBy,
           waitingMessages,
           ...(claude ? { guards, heldBy: { ...seen.heldBy } } : {}),

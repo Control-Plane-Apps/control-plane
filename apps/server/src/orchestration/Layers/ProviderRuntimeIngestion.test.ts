@@ -15,6 +15,7 @@ import {
 } from "@cp/contracts";
 import {
   ApprovalRequestId,
+  CheckpointRef,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   EventId,
@@ -29,10 +30,12 @@ import {
 } from "@cp/contracts";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -40,6 +43,7 @@ import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { it as effectIt } from "@effect/vitest";
 import { afterEach, describe, expect, it } from "vite-plus/test";
@@ -68,6 +72,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { hasCheckpointedEdit, projectActivityPayload } from "../ActivityPayloadProjection.ts";
 import { projectEvent } from "../projector.ts";
 import { createEmptyReadModel } from "../projector.ts";
+import { CHECK_INTERVAL_MS, StuckTurnLogLive } from "../StuckTurnLog.ts";
 import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
 import {
   ProviderRuntimeIngestionLive,
@@ -448,6 +453,50 @@ describe("ProviderRuntimeIngestion", () => {
       },
       emitAndDrain,
       sqlCount: sqlCounter.count,
+      /** Runs the stuck turn log on its own clock. `next` returns once the check is over. */
+      startStuckTurnLog: async (startAt: string) => {
+        const lines: Array<Record<string, unknown>> = [];
+        const checked = await testRuntime.runPromise(Queue.unbounded<void>());
+        const clock = await testRuntime.runPromise(TestClock.make().pipe(Scope.provide(scope!)));
+        await testRuntime.runPromise(clock.setTime(Date.parse(startAt)));
+        const waitingClock: Clock.Clock = {
+          currentTimeMillis: clock.currentTimeMillis,
+          currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe(),
+          currentTimeNanos: clock.currentTimeNanos,
+          currentTimeNanosUnsafe: () => clock.currentTimeNanosUnsafe(),
+          monotonicTimeNanos: clock.monotonicTimeNanos,
+          monotonicTimeNanosUnsafe: () => clock.monotonicTimeNanosUnsafe(),
+          sleep: (duration) =>
+            Duration.toMillis(duration) === CHECK_INTERVAL_MS
+              ? Effect.andThen(Queue.offer(checked, undefined), clock.sleep(duration))
+              : clock.sleep(duration),
+        };
+        const logger = Logger.make(({ message }) => {
+          const [event, fields] = Array.isArray(message) ? message : [message];
+          if (String(event).startsWith("provider.turn.stuck."))
+            lines.push({ event: String(event).slice(20), ...(fields as object) });
+        });
+        await testRuntime.runPromise(
+          Layer.buildWithScope(
+            StuckTurnLogLive.pipe(
+              Layer.provide([
+                Layer.succeed(Clock.Clock, waitingClock),
+                Logger.layer([logger], { mergeWithExisting: false }),
+                Layer.fresh(ServerConfig.layerTest(process.cwd(), makeTempDir("cp-stuck-"))).pipe(
+                  Layer.provide(NodeServices.layer),
+                ),
+              ]),
+            ),
+            scope!,
+          ),
+        );
+        await testRuntime.runPromise(Queue.take(checked));
+        const next = async () => {
+          await testRuntime.runPromise(clock.adjust(CHECK_INTERVAL_MS));
+          await testRuntime.runPromise(Queue.take(checked));
+        };
+        return { lines, next };
+      },
       setProviderSession: provider.setSession,
       drain,
       querySql: <A, E>(query: (sql: SqlClient.SqlClient) => Effect.Effect<A, E>) =>
@@ -460,6 +509,102 @@ describe("ProviderRuntimeIngestion", () => {
         ),
     };
   }
+
+  describe("stuck turn log", () => {
+    const threadId = asThreadId("thread-1");
+    const provider = ProviderDriverKind.make("claudeAgent");
+    const minute = (value: number) => `2026-01-01T00:${String(value).padStart(2, "0")}:00.000Z`;
+
+    /** A real turn row, saved as running since minute 1 while Claude is idle. */
+    const setup = async () => {
+      const harness = await createHarness();
+      const emit = (type: string, at: number, turnId: string, payload: unknown = {}) =>
+        harness.emitAndDrain([
+          {
+            type,
+            eventId: asEventId(`${type}-${turnId}-${at}`),
+            provider,
+            threadId,
+            createdAt: minute(at),
+            turnId: asTurnId(turnId),
+            payload,
+          },
+        ]);
+      harness.setProviderSession({
+        provider,
+        providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+        status: "ready",
+        runtimeMode: "approval-required",
+        threadId,
+        createdAt: minute(0),
+        updatedAt: minute(3),
+      });
+      await emit("turn.started", 1, "turn");
+      return { ...harness, emit };
+    };
+
+    it("shows a turn end that arrives after the verdict", async () => {
+      const harness = await setup();
+      const log = await harness.startStuckTurnLog(minute(5));
+      await log.next();
+      await harness.emit("turn.completed", 6, "turn", { state: "completed" });
+      await harness.emit("turn.started", 10, "next");
+      await log.next();
+      expect(log.lines).toMatchObject([
+        { event: "would-close", turnId: "turn", turnEndedAt: null },
+        { event: "cleared", savedTurnId: "next", turnEndedAt: minute(6) },
+      ]);
+    });
+
+    it("shows the end time a checkpoint saved before a stuck turn was judged", async () => {
+      const harness = await setup();
+      await harness.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("checkpoint"),
+        threadId,
+        turnId: asTurnId("turn"),
+        completedAt: minute(3),
+        checkpointRef: CheckpointRef.make("refs/checkpoint"),
+        status: "ready",
+        files: [],
+        assistantMessageId: asMessageId("answer"),
+        checkpointTurnCount: 1,
+        createdAt: minute(3),
+      });
+      const log = await harness.startStuckTurnLog(minute(5));
+      await log.next();
+      // Stop keeps the checkpoint's time as the turn's end.
+      await harness.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("stop"),
+        threadId,
+        turnId: asTurnId("turn"),
+        createdAt: minute(9),
+      });
+      await harness.emit("session.exited", 9, "turn", { exitKind: "graceful" });
+      await log.next();
+      // The end is older than the verdict, but it is not a late end: it was already there.
+      expect(log.lines).toMatchObject([
+        { event: "would-close", turnEndedAt: minute(3) },
+        { event: "cleared", savedStatus: "stopped", turnEndedAt: minute(3) },
+      ]);
+    });
+
+    it("shows the end time left by the first run of a turn ID that started again", async () => {
+      const harness = await setup();
+      await harness.emit("turn.completed", 2, "turn", { state: "completed" });
+      await harness.emit("turn.started", 3, "turn");
+      const log = await harness.startStuckTurnLog(minute(5));
+      await log.next();
+      await harness.emit("session.exited", 9, "turn", { exitKind: "graceful" });
+      await harness.emit("turn.started", 10, "next");
+      await log.next();
+      expect(log.lines).toMatchObject([
+        { event: "would-close", turnEndedAt: minute(2) },
+        { event: "cleared", savedTurnId: "next", turnEndedAt: minute(2) },
+      ]);
+    });
+  });
 
   it("maps turn started/completed events into thread session updates", async () => {
     const harness = await createHarness();
