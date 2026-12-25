@@ -28,6 +28,7 @@ import {
   runAttachmentSideEffects,
 } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { ThreadDeletionReactor } from "../orchestration/Services/ThreadDeletionReactor.ts";
+import { nextSlotDelayMs, SWEEP_OFFSETS } from "../orchestration/sweepSchedule.ts";
 import { forkParked } from "../serverActivation.ts";
 import {
   computeRetentionCutoffIso,
@@ -123,6 +124,9 @@ const SOFT_DELETED_CHILD_TABLES: ReadonlyArray<readonly [string, DeletedRowCount
 
 /** Rows scanned per receipts window (receipts are paged by rowid; accepted_at has no index). */
 const RECEIPT_SCAN_WINDOW_MULTIPLIER = 4;
+
+/** Live threads searched for old rows per statement. */
+const LIVE_SEARCH_THREADS = 10;
 
 export const PROTECTED_RECEIPT_PREFIXES = [
   "cp-agent-",
@@ -1581,8 +1585,10 @@ const make = Effect.gen(function* () {
               let cutShort = false;
 
               // True (and records that work was left for a later tick) once the tick budget is spent.
+              // Every step asks first, so this is also where waiting requests get a turn.
               const overBudget = () =>
-                Clock.currentTimeMillis.pipe(
+                Effect.yieldNow.pipe(
+                  Effect.andThen(Clock.currentTimeMillis),
                   Effect.map((nowMs) => {
                     const exceeded = nowMs - tickStartedMs >= policy.tickBudgetMs;
                     if (exceeded) cutShort = true;
@@ -2324,7 +2330,6 @@ const make = Effect.gen(function* () {
                 const liveCandidateFilter = sql`
                   t.deleted_at IS NULL
                   AND t.archived_at IS NULL
-                  AND t.thread_id > ${bCursor.after}
                   AND (
                     EXISTS (
                       SELECT 1
@@ -2374,27 +2379,53 @@ const make = Effect.gen(function* () {
                     )
                   )
                 `;
-                const liveThreadCandidates =
+                const notPinned =
                   pinnedIdList.length > 0
-                    ? yield* sql<{ readonly threadId: string }>`
-                        SELECT t.thread_id AS "threadId"
-                        FROM projection_threads AS t
-                        WHERE ${liveCandidateFilter}
-                          AND t.thread_id NOT IN ${sql.in(pinnedIdList)}
-                        ORDER BY t.thread_id ASC
-                        LIMIT ${policy.threadBatchSize}
-                      `.pipe(Effect.catch(() => Effect.succeed([])))
-                    : yield* sql<{ readonly threadId: string }>`
-                        SELECT t.thread_id AS "threadId"
-                        FROM projection_threads AS t
-                        WHERE ${liveCandidateFilter}
-                        ORDER BY t.thread_id ASC
-                        LIMIT ${policy.threadBatchSize}
-                      `.pipe(Effect.catch(() => Effect.succeed([])));
+                    ? sql`AND t.thread_id NOT IN ${sql.in(pinnedIdList)}`
+                    : sql``;
+                // Proving that a thread has no old rows can read its whole history, and each
+                // statement blocks the server. Search a few threads at a time and yield between.
+                const liveThreadCandidates: Array<{ readonly threadId: string }> = [];
+                let searchedThrough = bCursor.after;
+                let searchedAll = false;
+                while (liveThreadCandidates.length < policy.threadBatchSize) {
+                  const page = yield* sql<{ readonly threadId: string }>`
+                    SELECT t.thread_id AS "threadId"
+                    FROM projection_threads AS t
+                    WHERE t.deleted_at IS NULL
+                      AND t.archived_at IS NULL
+                      AND t.thread_id > ${searchedThrough}
+                      ${notPinned}
+                    ORDER BY t.thread_id ASC
+                    LIMIT ${LIVE_SEARCH_THREADS}
+                  `.pipe(Effect.catch(() => Effect.succeed([])));
+                  const last = page.at(-1);
+                  if (last) {
+                    const found = yield* sql<{ readonly threadId: string }>`
+                      SELECT t.thread_id AS "threadId"
+                      FROM projection_threads AS t
+                      WHERE ${liveCandidateFilter}
+                        AND t.thread_id IN ${sql.in(page.map((row) => row.threadId))}
+                      ORDER BY t.thread_id ASC
+                      LIMIT ${policy.threadBatchSize - liveThreadCandidates.length}
+                    `.pipe(Effect.catch(() => Effect.succeed([])));
+                    liveThreadCandidates.push(...found);
+                    searchedThrough = last.threadId;
+                    // Nothing to clean so far: a later tick resumes here, not from the start.
+                    if (liveThreadCandidates.length === 0) bCursor.after = searchedThrough;
+                  }
+                  if (page.length < LIVE_SEARCH_THREADS) {
+                    searchedAll = true;
+                    break;
+                  }
+                  if (yield* overBudget()) break;
+                }
 
                 let bStopped = false;
-                for (const candidate of liveThreadCandidates) {
-                  if (yield* overBudget()) {
+                for (const [index, candidate] of liveThreadCandidates.entries()) {
+                  // The search may have spent the budget. Always work on its first thread, or
+                  // the next tick would only repeat the same search.
+                  if (index > 0 && (yield* overBudget())) {
                     bStopped = true;
                     break;
                   }
@@ -2541,7 +2572,11 @@ const make = Effect.gen(function* () {
                   }
                   bCursor.after = candidate.threadId;
                 }
-                if (!bStopped && liveThreadCandidates.length < policy.threadBatchSize) {
+                if (
+                  !bStopped &&
+                  searchedAll &&
+                  liveThreadCandidates.length < policy.threadBatchSize
+                ) {
                   wrapSweepPass(bCursor);
                 }
               }
@@ -2830,12 +2865,20 @@ const make = Effect.gen(function* () {
     // Sweep every sweepIntervalMs with batchRows, or every backlogSweepIntervalMs with
     // backlogBatchRows while a backlog drains.
     const loop = Effect.gen(function* () {
-      let delayMs = policy.sweepIntervalMs;
+      // Steady sweeps keep to their own slot, away from the minute sweeps.
+      const anchorMs =
+        (yield* Clock.currentTimeMillis) + Duration.toMillis(SWEEP_OFFSETS.databaseRetention);
+      const steadyDelayMs = Effect.map(Clock.currentTimeMillis, (nowMs) =>
+        nextSlotDelayMs(nowMs, anchorMs, policy.sweepIntervalMs),
+      );
+      let delayMs = yield* steadyDelayMs;
       let batchRows = policy.batchRows;
       for (;;) {
         yield* Effect.sleep(Duration.millis(delayMs));
         const result = yield* tick(batchRows);
-        delayMs = nextSweepDelayMs(policy, result);
+        delayMs = isBacklogDraining(result)
+          ? nextSweepDelayMs(policy, result)
+          : yield* steadyDelayMs;
         batchRows = nextSweepBatchRows(policy, result);
       }
     });

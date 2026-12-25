@@ -21,7 +21,6 @@ import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -30,6 +29,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
+import { repeatOnSlots, type SweepStart } from "./sweepSchedule.ts";
 
 const SLOW_SYNC_INTERVAL_MS = 15 * 60 * 1_000;
 
@@ -117,7 +117,7 @@ function isUnsettled(thread: OrchestrationThreadShell): boolean {
 export class PullRequestSyncReactor extends Context.Service<
   PullRequestSyncReactor,
   {
-    readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    readonly start: (options?: SweepStart) => Effect.Effect<void, never, Scope.Scope>;
     readonly drain: Effect.Effect<void>;
     /** Force the next sweep to re-read this pull request, even when its snapshot is terminal. */
     readonly requestSync: (key: ThreadPullRequestKey) => Effect.Effect<void>;
@@ -183,6 +183,7 @@ export const make = Effect.gen(function* () {
       fields: SnapshotFields,
       fetchedStack: { readonly stack: ThreadPullRequestStack | null } | null,
     ) {
+      yield* Effect.yieldNow;
       const { thread, link } = entry;
       const nextStack = fetchedStack === null ? link.stack : fetchedStack.stack;
       const changed =
@@ -236,6 +237,8 @@ export const make = Effect.gen(function* () {
       key: string,
       entries: ReadonlyArray<LinkEntry>,
     ) {
+      // Cached summaries never leave this fiber, so give waiting requests a turn per group.
+      yield* Effect.yieldNow;
       const first = entries[0]!;
       const ref = {
         projectId: first.thread.projectId,
@@ -313,7 +316,7 @@ export const make = Effect.gen(function* () {
 
   const start: PullRequestSyncReactor["Service"]["start"] = Effect.fn(
     "PullRequestSyncReactor.start",
-  )(function* () {
+  )(function* (options) {
     const events = yield* engine.subscribeDomainEvents;
     yield* forkParked(
       Stream.runForEach(events, (event) =>
@@ -321,10 +324,10 @@ export const make = Effect.gen(function* () {
       ),
     );
     yield* forkParked(
-      Effect.gen(function* () {
-        yield* worker.enqueue(undefined);
-        yield* worker.drain;
-      }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
+      repeatOnSlots(worker.enqueue(undefined).pipe(Effect.andThen(worker.drain)), {
+        interval: "1 minute",
+        ...options,
+      }),
     );
   });
 
