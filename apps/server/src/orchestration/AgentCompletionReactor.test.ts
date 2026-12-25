@@ -60,7 +60,8 @@ import {
   RemoteAgentsLocalOnly,
 } from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
-import { instructionWindow, ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
+import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
+import { instructionWindow } from "../mcp/toolkits/threads/instructionWindow.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -3943,9 +3944,10 @@ describe("Causal agent replies", () => {
         const f = yield* twoProjects;
         const sql = yield* SqlClient.SqlClient;
         const question = yield* f.ask;
+        const SINCE = "1970-01-01T00:00:00.000Z";
         const used = (turn: TurnId, parent: MessageId) =>
-          instructionWindow(sql, COORDINATOR, f.worker, turn, parent, "new").pipe(
-            Effect.map(([window]) => [window?.reset, window?.used]),
+          instructionWindow(sql, COORDINATOR, f.worker, turn, parent, "new", SINCE).pipe(
+            Effect.map(([window]) => [window?.reset, window?.unfinished]),
           );
         yield* f.send(COORDINATOR, f.worker, "First step");
         yield* f.endTurn(COORDINATOR, T("asking"), "Asked.");
