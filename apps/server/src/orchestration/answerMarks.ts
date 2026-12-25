@@ -13,6 +13,8 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 export const ANSWER_KEY_LENGTH = 8;
 const MARK_LINE = /^ {0,3}\[(\/?)answer ([^\s\]]{8})\][ \t]*\r?$/;
 const ANY_MARK = /\[\/?answer ([^\s\]]{8})\]/g;
+/** "answer " alone is an ordinary word, so only the bracket form counts as a possible mark. */
+const MAY_HAVE_MARK = /\[\/?answer /;
 const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 export const answerKey = (questionId: string) => questionId.slice(-ANSWER_KEY_LENGTH);
@@ -105,7 +107,7 @@ export class ShownReply {
   keysIn(delta: string): ReadonlyArray<string> {
     if (this.lineShown && !delta.includes("\n")) return [];
     const text = this.line + delta;
-    return text.includes("answer ") ? [...text.matchAll(ANY_MARK)].map((match) => match[1]!) : [];
+    return MAY_HAVE_MARK.test(text) ? [...text.matchAll(ANY_MARK)].map((match) => match[1]!) : [];
   }
 
   /** Adds `delta` and returns the text to show after what was shown before. */
@@ -138,13 +140,25 @@ export class ShownReply {
 
 /** `text` without mark lines. `partial` text can end inside one, which is left out. */
 export const withoutMarks = (text: string, isKey: (key: string) => boolean, partial = false) => {
-  if (!partial && !text.includes("answer ")) return text;
+  if (!partial && !MAY_HAVE_MARK.test(text)) return text;
   const reply = new ShownReply();
   reply.add(text, isKey, !partial);
   return reply.shown;
 };
 
-/** Which of `keys` belong to a question in this thread. Reads its index of user messages. */
+/** Reads a thread's index of user messages, and the text only of those whose key is asked for. */
+export const questionKeyRows = (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  keys: ReadonlyArray<string>,
+) => sql<{ key: string }>`
+  SELECT substr(m.message_id, ${-ANSWER_KEY_LENGTH}) AS key
+  FROM projection_thread_messages m INDEXED BY idx_projection_thread_messages_user_requests
+  WHERE m.thread_id = ${threadId} AND m.role = 'user'
+    AND substr(m.message_id, ${-ANSWER_KEY_LENGTH}) IN ${sql.in([...new Set(keys)])}
+    AND substr(m.text, 1, ${PROJECT_QUESTION_START.length}) = ${PROJECT_QUESTION_START}`;
+
+/** Which of `keys` belong to a question in this thread. */
 export const questionKeys = (
   sql: SqlClient.SqlClient,
   threadId: string,
@@ -152,17 +166,28 @@ export const questionKeys = (
 ): Effect.Effect<ReadonlySet<string>> =>
   keys.length === 0
     ? Effect.succeed(new Set())
-    : sql<{ key: string }>`
-        SELECT substr(m.message_id, ${-ANSWER_KEY_LENGTH}) AS key
-        FROM projection_thread_messages m INDEXED BY idx_projection_thread_messages_user_requests
-        WHERE m.thread_id = ${threadId} AND m.role = 'user'
-          AND substr(m.message_id, ${-ANSWER_KEY_LENGTH}) IN ${sql.in([...new Set(keys)])}
-          AND substr(m.text, 1, ${PROJECT_QUESTION_START.length}) = ${PROJECT_QUESTION_START}
-      `.pipe(
+    : questionKeyRows(sql, threadId, keys).pipe(
         Effect.map((rows) => new Set(rows.map((row) => row.key))),
         // Better to hide a line that looks like a mark than to show a real one.
         Effect.orElseSucceed(() => new Set(keys)),
       );
+
+/** Most keys looked up for one preview, so a reply full of made-up marks stays cheap. */
+export const PREVIEW_KEY_LIMIT = 32;
+
+/**
+ * Which marks to hide in a preview's source. Null, without a read, when it has
+ * none. Past the limit every mark is hidden, since a real one must not show.
+ */
+export const previewMarks = (sql: SqlClient.SqlClient, threadId: string, source: string) => {
+  const keys = [...new Set(new ShownReply().keysIn(source))];
+  if (keys.length === 0) return Effect.succeed(null);
+  const checked = keys.slice(0, PREVIEW_KEY_LIMIT);
+  return Effect.map(
+    questionKeys(sql, threadId, checked),
+    (known) => (key: string) => known.has(key) || !checked.includes(key),
+  );
+};
 
 interface ShownMessage {
   readonly id: string;

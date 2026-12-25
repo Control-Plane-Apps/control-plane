@@ -88,8 +88,7 @@ import {
   projectActivityPayload,
 } from "../ActivityPayloadProjection.ts";
 import {
-  ANSWER_KEY_LENGTH,
-  PROJECT_QUESTION_START,
+  previewMarks,
   shownMessages,
   shownQuestion,
   shownReply,
@@ -221,10 +220,7 @@ const ProjectionLatestTurnDbRowSchema = Schema.Struct({
 // SQLite counts Unicode code points for substr. Fetch one extra to detect clipping.
 const NOTICE_SOURCE_LIMIT = 8192;
 const ShellLatestTurnRow = ProjectionLatestTurnDbRowSchema.mapFields(
-  Struct.assign({
-    noticeSource: Schema.NullOr(Schema.String),
-    noticeKeys: Schema.NullOr(Schema.String),
-  }),
+  Struct.assign({ noticeSource: Schema.NullOr(Schema.String) }),
 );
 
 const ProjectionStateDbRowSchema = ProjectionState;
@@ -667,9 +663,33 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const requestEdits = makeRequestEdits(sql);
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-  const formattedNotices = new Map<ThreadId, { source: string; text: string }>();
+  type NoticeMarks = ((key: string) => boolean) | null;
+  type ShellTurn = typeof ShellLatestTurnRow.Type & { readonly noticeMarks?: NoticeMarks };
+  const formattedNotices = new Map<
+    ThreadId,
+    { source: string; text: string; marks: NoticeMarks }
+  >();
+  /** Finds the answer marks of a coordinator's new reply. Any other row reads nothing. */
+  const withNoticeMarks = <
+    Row extends {
+      readonly thread: { readonly threadId: ThreadId };
+      readonly turn: typeof ShellLatestTurnRow.Type | null;
+    },
+  >(
+    row: Row,
+  ): Effect.Effect<Row & { readonly turn: ShellTurn | null }> => {
+    const { turn } = row;
+    if (!turn?.noticeSource || turn.state !== "completed") return Effect.succeed(row);
+    const cached = formattedNotices.get(row.thread.threadId);
+    return Effect.map(
+      cached?.source === turn.noticeSource
+        ? Effect.succeed(cached.marks)
+        : previewMarks(sql, row.thread.threadId, turn.noticeSource),
+      (noticeMarks) => (noticeMarks ? { ...row, turn: { ...turn, noticeMarks } } : row),
+    );
+  };
   function shellNotice(
-    turn: typeof ShellLatestTurnRow.Type | undefined,
+    turn: ShellTurn | undefined,
     thread: typeof ProjectionThreadDbRowSchema.Type,
   ): Pick<OrchestrationThreadShell, "noticePreview"> {
     if (!turn?.noticeSource || turn.turnId !== thread.latestTurnId) return {};
@@ -682,16 +702,13 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       const clipped =
         source.length > NOTICE_SOURCE_LIMIT &&
         (!/[\uD800-\uDBFF]/.test(source) || Array.from(source).length > NOTICE_SOURCE_LIMIT);
-      const keys = turn.noticeKeys?.split(" ");
-      text = noticeExcerpt(
-        keys ? withoutMarks(source, (key) => keys.includes(key), clipped) : source,
-        clipped,
-      );
+      const marks = turn.noticeMarks ?? null;
+      text = noticeExcerpt(marks ? withoutMarks(source, marks, clipped) : source, clipped);
       // Validate the raw prefix even for the same turn/message ID: a projection
       // may replace the text of a request or a finalized reply.
       if (!cached && formattedNotices.size >= 128)
         formattedNotices.delete(formattedNotices.keys().next().value!);
-      formattedNotices.set(thread.threadId, { source, text });
+      formattedNotices.set(thread.threadId, { source, text, marks });
     }
     if (!text) return {};
     const kind =
@@ -1160,8 +1177,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       THEN NOT EXISTS (SELECT 1 FROM projection_thread_activities steer
         WHERE steer.thread_id=turns.thread_id AND steer.turn_id=turns.turn_id
           AND steer.kind='provider.user-steer.accepted') END`;
-  const answerKeyColumn = sql.literal(`substr(q.message_id, ${-ANSWER_KEY_LENGTH})`);
-  const isQuestionRow = sql`substr(q.text, 1, ${PROJECT_QUESTION_START.length}) = ${PROJECT_QUESTION_START}`;
   const noticeSourceColumn = () => sql`CASE
       WHEN coordinator.project_id IS NULL THEN NULL
       WHEN threads.pending_approval_count > 0 THEN (
@@ -1198,22 +1213,6 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         SELECT substr(m.text, 1, ${NOTICE_SOURCE_LIMIT + 1}) FROM projection_thread_messages m
         WHERE m.message_id = turns.assistant_message_id AND m.thread_id = turns.thread_id
           AND m.turn_id = turns.turn_id AND m.role = 'assistant' AND m.is_streaming = 0
-      )
-    END`;
-
-  /** Keys of the answer marks in a coordinator's finished reply that belong to its questions. */
-  const noticeKeysColumn = () => sql`CASE
-      WHEN coordinator.project_id IS NULL OR turns.state != 'completed' THEN NULL
-      ELSE (
-        SELECT CASE WHEN instr(m.text, 'answer ') > 0 THEN (
-          SELECT group_concat(${answerKeyColumn}, ' ')
-          FROM projection_thread_messages q INDEXED BY idx_projection_thread_messages_user_requests
-          WHERE q.thread_id = threads.thread_id AND q.role = 'user'
-            AND instr(m.text, 'answer ' || ${answerKeyColumn} || ']') > 0
-            AND ${isQuestionRow}
-        ) END
-        FROM projection_thread_messages m
-        WHERE m.message_id = turns.assistant_message_id AND m.role = 'assistant'
       )
     END`;
 
@@ -1568,7 +1567,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         (SELECT json_extract(pm.source_json, '$.replyTo')
            FROM projection_thread_messages pm INDEXED BY idx_projection_thread_messages_user_requests
           WHERE pm.thread_id=threads.thread_id AND pm.message_id=turns.pending_message_id AND pm.role='user'
-        ) AS "replyTo", ${agentTurn} AS "quiet", ${noticeSourceColumn()} AS "noticeSource", ${noticeKeysColumn()} AS "noticeKeys",
+        ) AS "replyTo", ${agentTurn} AS "quiet", ${noticeSourceColumn()} AS "noticeSource",
         sessions.status, sessions.provider_name AS "providerName", sessions.provider_instance_id AS "providerInstanceId",
         sessions.provider_session_id AS "providerSessionId", sessions.provider_thread_id AS "providerThreadId",
         sessions.runtime_mode AS "sessionRuntimeMode", sessions.active_turn_id AS "activeTurnId",
@@ -3130,6 +3129,7 @@ pending_approval_requests AS (
             ),
           ),
           listShellCoreRows({ unsettledOnly }).pipe(
+            Effect.flatMap(Effect.forEach(withNoticeMarks)),
             Effect.mapError(
               toPersistenceSqlOrDecodeError(
                 "ProjectionSnapshotQuery.getShellSnapshot:listThreads:query",
@@ -3732,7 +3732,8 @@ pending_approval_requests AS (
         ),
       );
       if (Option.isNone(threadRow)) return Option.none<OrchestrationThreadShell>();
-      const { thread: row, turn, session, sessionStop, hasLinks } = threadRow.value;
+      const { thread: row, session, sessionStop, hasLinks } = threadRow.value;
+      const { turn } = yield* withNoticeMarks(threadRow.value);
       const pullRequestRows = hasLinks
         ? yield* listThreadPullRequestRowsByThread({ threadId }).pipe(
             Effect.mapError(
