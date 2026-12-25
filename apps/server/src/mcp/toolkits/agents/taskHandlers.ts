@@ -1431,7 +1431,7 @@ export const makeTaskHandlers = Effect.gen(function* () {
                 deliver: { taskIds: [...ids] },
                 createdAt: iso,
               },
-              "It was not sent.",
+              "It may not have arrived.",
             );
             return true;
           });
@@ -1439,18 +1439,24 @@ export const makeTaskHandlers = Effect.gen(function* () {
           byThread,
           ([threadId, ids]) =>
             Effect.result(deliver(threadId, ids)).pipe(
-              Effect.map((result) => ({ threadId: ThreadId.make(threadId), result })),
+              Effect.map((result) => ({ threadId: ThreadId.make(threadId), ids, result })),
             ),
           { concurrency: "unbounded" },
         );
-        const problems = sent.flatMap(({ threadId, result }) =>
-          Result.isFailure(result)
-            ? [`The handoff message to thread ${threadId}: ${result.failure.detail}`]
-            : [],
-        );
+        // Only a message that provably never left may be repeated.
+        const untold: Array<TaskId> = [];
+        const problems = sent.flatMap(({ threadId, ids, result }) => {
+          if (Result.isSuccess(result)) return [];
+          if ("unsent" in result.failure && result.failure.unsent === true) untold.push(...ids);
+          return [`The handoff message to thread ${threadId}: ${result.failure.detail}`];
+        });
         if (problems.length > 0) {
           return yield* new AgentToolFailedError({
-            detail: `The tasks were handed off; do not hand them off again. ${problems.join(" ")}`,
+            detail: `${
+              untold.length > 0
+                ? `The tasks are marked as handed off, but the receiver was not told about these; hand off only these again: ${untold.join(", ")}.`
+                : "The tasks were handed off; do not hand them off again."
+            } ${problems.join(" ")}`,
           });
         }
         const delivered = sent.flatMap(({ threadId, result }) =>
