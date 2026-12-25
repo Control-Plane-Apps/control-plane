@@ -616,9 +616,14 @@ describe("remote revision delivery", () => {
         expect(queued.peerReceipts).toHaveLength(1);
         peer.threads.set(child.threadId, live);
         const settled = { ...live, settledAt: later };
-        yield* Effect.flip(remote.startQueued(queued, settled));
+        expect(yield* Effect.flip(remote.startQueued(queued, settled))).toMatchObject({
+          final: true,
+        });
         expect(peer.commands).toEqual([]);
-        expect(yield* store.list).toEqual([queued]);
+        expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toMatchObject([
+          { superseded: true, failure: { reason: expect.stringContaining("settled") } },
+        ]);
+        yield* store.put(queued);
         yield* remote.startQueued(queued, live);
         expect(peer.commands).toHaveLength(1);
         expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toEqual([]);
@@ -730,10 +735,16 @@ describe("remote revision delivery", () => {
                     queuedSends: saved.queuedSends.map((q) => ({ ...q, baselineTurnId: null })),
                   }
                 : saved;
-              const refuse = Effect.fnUntraced(function* (current: RemoteAgentRecord) {
+              const refuse = Effect.fnUntraced(function* (
+                current: RemoteAgentRecord,
+                final = false,
+              ) {
                 yield* store.put(current);
-                yield* Effect.flip(remote.startQueued(current, original));
-                expect(yield* store.list).toEqual([current]);
+                const error = yield* Effect.flip(remote.startQueued(current, original));
+                expect(error.final ?? false).toBe(final);
+                if (final)
+                  expect((yield* store.list)[0]?.queuedSends).toMatchObject([{ superseded: true }]);
+                else expect(yield* store.list).toEqual([current]);
                 expect(peer.commands).toEqual([]);
               });
               peer.threads.set(record.threadId, original);
@@ -741,15 +752,21 @@ describe("remote revision delivery", () => {
               yield* refuse(queued);
               replaceAfterRead = false;
               yield* refuse(queued);
-              yield* refuse({
-                ...queued,
-                ...(legacy ? { createdAt: later } : { peerCreatedAt: TEST_NOW }),
-              });
+              yield* refuse(
+                {
+                  ...queued,
+                  ...(legacy ? { createdAt: later } : { peerCreatedAt: TEST_NOW }),
+                },
+                true,
+              );
               peer.threads.set(record.threadId, original);
-              yield* refuse({
-                ...queued,
-                queuedSends: queued.queuedSends.map(({ revisionPlacement: _old, ...q }) => q),
-              });
+              yield* refuse(
+                {
+                  ...queued,
+                  queuedSends: queued.queuedSends.map(({ revisionPlacement: _old, ...q }) => q),
+                },
+                true,
+              );
               yield* store.put(queued);
               yield* remote.startQueued(queued, original);
               expect(peer.commands).toMatchObject([
@@ -1437,7 +1454,14 @@ describe("RemoteAgents.stop", () => {
         "thread.session.stop",
       ]);
       expect(outcome.record.inFlight).toBeNull();
-      expect(outcome.record.queuedSends).toEqual([]);
+      // It never starts, and stays only until its sender was told.
+      expect(outcome.record.queuedSends).toMatchObject([
+        {
+          messageId: "q",
+          superseded: true,
+          failure: { reason: expect.stringContaining("stopped") },
+        },
+      ]);
     }),
   );
 
@@ -1539,7 +1563,13 @@ describe("RemoteAgents.stop", () => {
           state: "settled",
           stoppingAt: null,
           inFlight: null,
-          queuedSends: [],
+          queuedSends: [
+            {
+              messageId: "held",
+              superseded: true,
+              failure: { reason: expect.stringContaining("stopped") },
+            },
+          ],
         });
         expect(peer.commands.map((c) => c.type)).toEqual([
           "thread.turn.interrupt",
@@ -2093,8 +2123,8 @@ describe("placed manager follow-ups", () => {
           };
           yield* store.put(missing);
           yield* Effect.flip(remote.startQueued(missing, view));
-          yield* store.put(queued);
           yield* store.remove(owner.threadId);
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           for (const change of [
             { createdAt: "replacement", peerCreatedAt: TEST_NOW },
@@ -2103,16 +2133,20 @@ describe("placed manager follow-ups", () => {
             { peerProjectId: "replacement" },
           ]) {
             yield* store.put({ ...owner, ...change });
+            yield* store.put(queued);
             yield* Effect.flip(remote.startQueued(queued, view));
           }
           yield* store.put(owner);
           peer.threads.set(child.threadId, { ...view, pinnedAt: TEST_NOW });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(child.threadId, view);
           peer.threads.set(owner.threadId, { ...actor, pinnedAt: null });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(owner.threadId, actor);
           yield* store.put({ ...owner, stoppingAt: TEST_NOW });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           yield* store.put(owner);
           for (const change of [
@@ -2481,7 +2515,11 @@ describe("RemoteAgents.send and startQueued", () => {
             const failure = yield* Effect.flip(service.startQueued(queued, view));
             expect(failure.turnRefused).toBe(true);
             const saved = Option.getOrThrow(yield* store.get(queued.threadId));
-            expect(saved.queuedSends.map((item) => item.messageId)).toEqual([acceptedId]);
+            // The refused one waits last, only until the bridge has told its sender.
+            expect(saved.queuedSends).toMatchObject([
+              { messageId: acceptedId },
+              { messageId: refusedId, superseded: true, failure: { reason: failure.detail } },
+            ]);
             expect(saved.peerReceipts?.find((item) => item.messageId === refusedId)?.refusal).toBe(
               failure.detail,
             );
@@ -2502,7 +2540,12 @@ describe("RemoteAgents.send and startQueued", () => {
             );
             expect(peer.commands).toHaveLength(1);
             // A manager's follow-up releases the budget window. The same command ID is still refused.
-            yield* store.update(queued.threadId, (current) => ({ ...current, inFlight: null }));
+            yield* store.update(queued.threadId, (current) => ({
+              ...current,
+              inFlight: null,
+              // The bridge has told the sender.
+              queuedSends: current.queuedSends.filter((send) => !send.failure),
+            }));
             yield* service.send(saved, {
               text: "Next task",
               sender,
@@ -3714,8 +3757,12 @@ describe("user decision delivery", () => {
               expect(queued.queuedSends[0]?.decision?.answer).toBe(id);
               if (id !== "third")
                 yield* sql`UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.statuses[0].decision.answerMessageId','other')`;
-              yield* remote.startQueued(queued, view);
-              if (id !== "third") expect((yield* get).peerReceipts).toHaveLength(0);
+              const start = remote.startQueued(queued, view);
+              if (id === "third") yield* start;
+              else {
+                expect(yield* Effect.flip(start)).toMatchObject({ final: true });
+                expect((yield* get).peerReceipts).toHaveLength(0);
+              }
             }
             expect(peer.commands).toHaveLength(1);
             return;

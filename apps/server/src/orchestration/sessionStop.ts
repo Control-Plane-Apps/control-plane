@@ -90,15 +90,19 @@ export const haltDetail = (halt: "stopped" | "unknown", title: string, machine: 
  * Why no agent may start a turn in this thread right now. The machine that runs
  * the thread checks this as it admits the start, so a Stop or approval that
  * lands after the sender looked still counts. `automatic` marks a result, which
- * never reopens a settled agent either. The coordinator's own thread is exempt.
+ * never reopens a settled agent either. The coordinator's own thread is exempt,
+ * except from a delivery report (`report`): Control Plane's own word on an
+ * earlier message never restarts what the user stopped.
  */
 export const agentStartBlock = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   threadId: string,
   automatic: boolean,
+  report = false,
 ) {
   const [row] = yield* sql<{ title: string; reason: "stopped" | "waiting" | "settled" | null }>`
     SELECT t.title, CASE
+      WHEN ${report ? 1 : 0}=1 AND ${sessionStopReason(sql, "s")}='requested' THEN 'stopped'
       WHEN json_extract(p.assistant_json,'$.coordinatorThreadId') IS t.thread_id THEN NULL
       WHEN ${sessionStopReason(sql, "s")}='requested' THEN 'stopped'
       WHEN t.pending_approval_count>0 OR t.pending_user_input_count>0 THEN 'waiting'

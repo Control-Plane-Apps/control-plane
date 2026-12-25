@@ -93,7 +93,9 @@ export const currentDecision = (
 export function enqueueDecision(record: RemoteAgentRecord, item: RemoteAgentQueuedSend) {
   const queue = record.queuedSends;
   if (!item.decision) return [...queue, item];
-  return queue.every((q) => independentPeer(record, item, q)) ? [item, ...queue] : [...queue, item];
+  return queue.every((q) => q.superseded || independentPeer(record, item, q))
+    ? [item, ...queue]
+    : [...queue, item];
 }
 
 export function independentPeer(
@@ -117,6 +119,25 @@ export function independentPeer(
     !q.replyPath?.some((id) => id === item.sender?.id) &&
     !item.replyPath?.some((id) => id === q.sender?.id)
   );
+}
+
+/** Why a queued answer no longer applies, for the user who wrote it. */
+export function decisionEnded(record: RemoteAgentRecord, decision: Decision) {
+  const { assignment } = record;
+  if (assignment?.transferred)
+    return "The agent handed this work to another manager before it took the answer.";
+  if (!assignment || assignment.outcome === "stopped")
+    return "The agent's assignment ended before it took the answer.";
+  if (
+    decision.machine !== record.machineId ||
+    decision.project !== record.peerProjectId ||
+    decision.created !== record.createdAt ||
+    decision.peerCreated !== (record.peerCreatedAt ?? record.createdAt)
+  )
+    return "The agent moved to another machine before it took the answer.";
+  if (!decisionScopeMatches(record, decision))
+    return "The agent's assignment changed before it took the answer.";
+  return "The question was closed, changed or answered again before the agent took this answer.";
 }
 
 export function decisionScopeMatches(record: RemoteAgentRecord, decision: Decision) {
