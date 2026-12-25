@@ -87,6 +87,13 @@ import {
   markActivitiesProjected,
   projectActivityPayload,
 } from "../ActivityPayloadProjection.ts";
+import {
+  searchedText,
+  shownMessages,
+  shownQuestion,
+  shownReply,
+  withoutMarkLines,
+} from "../answerMarks.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import {
@@ -242,6 +249,7 @@ const ProjectionThreadSearchRow = Schema.Struct({
   projectId: ProjectId,
   source: OrchestrationThreadSearchSource,
   matchText: Schema.String,
+  messageId: Schema.String,
   messageCreatedAt: Schema.NullOr(IsoDateTime),
 });
 const WorkspaceRootLookupInput = Schema.Struct({
@@ -673,7 +681,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       const clipped =
         source.length > NOTICE_SOURCE_LIMIT &&
         (!/[\uD800-\uDBFF]/.test(source) || Array.from(source).length > NOTICE_SOURCE_LIMIT);
-      text = noticeExcerpt(source, clipped);
+      text = noticeExcerpt(withoutMarkLines(source, clipped), clipped);
       // Validate the raw prefix even for the same turn/message ID: a projection
       // may replace the text of a request or a finalized reply.
       if (!cached && formattedNotices.size >= 128)
@@ -1283,6 +1291,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               ELSE 'assistant'
             END AS source,
             messages.text AS match_text,
+            messages.message_id AS message_id,
             messages.created_at AS message_created_at,
             CASE messages.role
               WHEN 'user' THEN 0
@@ -1324,12 +1333,15 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               )
             )
             AND messages.text LIKE ${pattern} ESCAPE '!'
+            -- Before ranking, so a match only in hidden text takes no other match's place.
+            AND ${searchedText(sql)} LIKE ${pattern} ESCAPE '!'
         )
         SELECT
           thread_id AS "threadId",
           project_id AS "projectId",
           source,
           match_text AS "matchText",
+          message_id AS "messageId",
           message_created_at AS "messageCreatedAt"
         FROM ranked
         WHERE thread_match_rank = 1
@@ -3484,14 +3496,26 @@ pending_approval_requests AS (
         ),
       ),
     );
+    const matches = yield* Effect.forEach(rows, (row) =>
+      Effect.map(
+        row.source === "user"
+          ? Effect.succeed(shownQuestion(row.messageId, row.matchText))
+          : shownReply(sql, row.threadId, row.matchText),
+        (text) => ({ row, text }),
+      ),
+    );
+    const query = foldAsciiCase(input.query);
     return {
-      matches: rows.map((row) => ({
-        threadId: row.threadId,
-        projectId: row.projectId,
-        source: row.source,
-        snippet: buildSearchSnippet(row.matchText, input.query),
-        messageCreatedAt: row.messageCreatedAt,
-      })),
+      matches: matches
+        // A match in text the user never sees is no match.
+        .filter(({ row, text }) => text === row.matchText || foldAsciiCase(text).includes(query))
+        .map(({ row, text }) => ({
+          threadId: row.threadId,
+          projectId: row.projectId,
+          source: row.source,
+          snippet: buildSearchSnippet(text, input.query),
+          messageCreatedAt: row.messageCreatedAt,
+        })),
     };
   });
 
@@ -4496,6 +4520,12 @@ pending_approval_requests AS (
           }
           const { snapshotSequence, core, page } = result.value;
           return finalizeThreadDetail(core).pipe(
+            Effect.flatMap((thread) =>
+              Effect.map(shownMessages(sql, threadId, thread.messages), (messages) => ({
+                ...thread,
+                messages,
+              })),
+            ),
             Effect.map((thread) =>
               Option.some<OrchestrationThreadDetailSnapshot>({
                 snapshotSequence,

@@ -106,6 +106,8 @@ const OwedResultRow = Schema.Struct({
   replyPath: Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadId))),
 });
 
+const decodeReplies = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 const AgentResultRow = Schema.Struct({
   latestTurnState: Schema.NullOr(Schema.String),
   requestStarted: Schema.BooleanFromBit,
@@ -352,20 +354,32 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  // One reply, or with `containing` every reply with that text in it, as JSON. Newest first.
+  const replyLimit = (containing: string | undefined) => (containing === undefined ? 1 : -1);
+  const replyColumn = (containing: string | undefined) =>
+    containing === undefined ? sql`text` : sql`json_group_array(text)`;
+  const replyContaining = (text: string | undefined) =>
+    text === undefined ? sql`` : sql`AND instr(am.text, ${text}) > 0`;
+
   // Only a completed continuation is owed. Read its own state even if a
   // later, unrelated turn failed before the next reconciliation.
   const findContinuationResult = SqlSchema.findOne({
-    Request: Schema.Struct({ agentThreadId: Schema.String, turnId: Schema.String }),
+    Request: Schema.Struct({
+      agentThreadId: Schema.String,
+      turnId: Schema.String,
+      containing: Schema.optional(Schema.String),
+    }),
     Result: AgentResultRow,
-    execute: ({ agentThreadId, turnId }) => sql`
+    execute: ({ agentThreadId, turnId, containing }) => sql`
       WITH reply AS (
         SELECT am.text AS text
         FROM projection_thread_messages am
         WHERE am.thread_id = ${agentThreadId} AND am.role = 'assistant'
           AND am.turn_id = ${turnId}
           AND am.is_streaming = 0 AND length(trim(am.text)) > 0
+          ${replyContaining(containing)}
         ORDER BY am.rowid DESC
-        LIMIT 1
+        LIMIT ${replyLimit(containing)}
       )
       SELECT
         (
@@ -378,7 +392,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         NULL AS "lastError",
         0 AS "startFailed",
         NULL AS "startFailureDetail",
-        (SELECT text FROM reply) AS "text"
+        (SELECT ${replyColumn(containing)} FROM reply) AS "text"
     `,
   });
 
@@ -386,9 +400,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // started before it (a held request appended mid-turn) is not its result,
   // and a request no turn took has no reply at all.
   const findAgentResult = SqlSchema.findOneOption({
-    Request: Schema.Struct({ agentThreadId: Schema.String, requestId: Schema.String }),
+    Request: Schema.Struct({
+      agentThreadId: Schema.String,
+      requestId: Schema.String,
+      containing: Schema.optional(Schema.String),
+    }),
     Result: AgentResultRow,
-    execute: ({ agentThreadId, requestId }) => sql`
+    execute: ({ agentThreadId, requestId, containing }) => sql`
       WITH own AS (
         SELECT rowid AS message_row,
                (
@@ -482,15 +500,17 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           LIMIT 1
         ) AS "startFailureDetail",
         (
-          SELECT am.text FROM projection_thread_messages am
+          SELECT ${replyColumn(containing)} FROM (SELECT am.text AS text
+          FROM projection_thread_messages am
           WHERE request.turn_row IS NOT NULL
             AND am.thread_id = ${agentThreadId} AND am.role = 'assistant'
             AND am.is_streaming = 0 AND length(trim(am.text)) > 0
             AND am.rowid > request.message_row
             AND (request.folded_turn IS NULL OR am.turn_id = request.folded_turn)
             AND am.turn_id IN (SELECT turn_id FROM answers)
+            ${replyContaining(containing)}
           ORDER BY am.rowid DESC
-          LIMIT 1
+          LIMIT ${replyLimit(containing)})
         ) AS "text"
       FROM request
     `,
@@ -769,18 +789,36 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       Effect.mapError(toRepositoryError("listOwedContinuations")),
     );
 
+  const readResultRow = (input: {
+    readonly agentThreadId: ThreadId;
+    readonly requestId: MessageId;
+    readonly containing?: string;
+  }) =>
+    (input.requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+      ? findContinuationResult({
+          agentThreadId: input.agentThreadId,
+          containing: input.containing,
+          turnId: input.requestId.slice(AGENT_CONTINUATION_PREFIX.length),
+        }).pipe(Effect.map(Option.some))
+      : findAgentResult(input)
+    ).pipe(Effect.mapError(toRepositoryError("readAgentResult")));
+
+  /** The replies to a request that contain `containing`, newest first. */
+  const readAgentReplies = (input: {
+    readonly agentThreadId: ThreadId;
+    readonly requestId: MessageId;
+    readonly containing: string;
+  }): Effect.Effect<ReadonlyArray<string>, ProjectionRepositoryError> =>
+    readResultRow(input).pipe(
+      Effect.flatMap((row) => decodeReplies(Option.getOrUndefined(row)?.text ?? "[]")),
+      Effect.mapError(toRepositoryError("readAgentReplies")),
+    );
+
   const readAgentResult = (input: {
     readonly agentThreadId: ThreadId;
     readonly requestId: MessageId;
   }): Effect.Effect<AgentResult | null, ProjectionRepositoryError> =>
-    (input.requestId.startsWith(AGENT_CONTINUATION_PREFIX)
-      ? findContinuationResult({
-          agentThreadId: input.agentThreadId,
-          turnId: input.requestId.slice(AGENT_CONTINUATION_PREFIX.length),
-        }).pipe(Effect.map(Option.some))
-      : findAgentResult(input)
-    ).pipe(
-      Effect.mapError(toRepositoryError("readAgentResult")),
+    readResultRow(input).pipe(
       Effect.map(
         Option.match({
           onNone: () => null,
@@ -859,6 +897,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   return {
     listOwedResults,
     listOwedContinuations,
+    readAgentReplies,
     readAgentResult,
     listDeliveries,
     listSettledRequests,
@@ -904,7 +943,7 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
 const ERROR_CAP_BYTES = 500;
 const TRUNCATED_MARKER = "\n[truncated: use cp_agent_read for the rest]";
 
-function outcomeLabel(outcome: AgentResultOutcome): string {
+export function outcomeLabel(outcome: AgentResultOutcome): string {
   const cutError = (text: string | null) =>
     text === null || text.trim().length === 0
       ? ""
