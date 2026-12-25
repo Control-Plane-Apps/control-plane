@@ -267,9 +267,9 @@ describe("ReachBridge", () => {
         const { bridge: make, state } = settling(openSend, {
           kind: "delivered",
           result: {
-            projectId: "ht",
-            title: "Hometrace",
-            coordinatorThreadId: "ht-coord",
+            projectId: "acme",
+            title: "Acme",
+            coordinatorThreadId: "acme-coord",
             messageId: MESSAGE,
             startedNow: true,
           },
@@ -277,11 +277,13 @@ describe("ReachBridge", () => {
         const bridge = yield* make;
         yield* bridge.pollOnce;
         expect(state.open).toBe(false);
-        expect(yield* bridge.open).toEqual([record(NOW)]);
+        expect(yield* bridge.open).toEqual([
+          { ...record(NOW), coordinatorThreadId: "acme-coord", coordinatorTitle: "Acme" },
+        ]);
         expect((yield* assistantMessages)[0]?.text).toContain("the answer will come here");
         answers = {
           results: [
-            { threadId: "ht-coord", messageId: MESSAGE, threadTitle: "Hometrace", text: "Yes." },
+            { threadId: "acme-coord", messageId: MESSAGE, threadTitle: "Acme", text: "Yes." },
           ],
           lost: [],
         };
