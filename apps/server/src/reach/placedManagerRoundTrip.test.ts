@@ -2367,26 +2367,32 @@ for (const on of TEAMS) {
       );
   }
 
-  it.effect(`a manager answers its running worker's question (${where})`, () =>
-    withTeam(on, (team, link) =>
-      Effect.gen(function* () {
-        yield* questionTurn(team, link, on);
-        // A linked manager cannot steer the running turn, so its answer waits for the turn to end.
-        const answer =
-          on.manager === "peer"
-            ? tell(team, "The second total")
-            : outcome(
-                team.asManager(
-                  team.managerTools.message({ to: team.worker, message: "The second total" }),
-                ),
-              );
-        expect(yield* answer).toBe("sent");
-        yield* team.finish(team.worker, "draft", "Draft corrected");
-        yield* workOff(team);
-        expect(yield* team.received(team.worker, "The second total")).toBe(1);
-      }),
-    ),
-  );
+  for (const tool of ["cp_agent_message", "cp_thread_send"] as const)
+    it.effect(`a manager answers its running worker's question once (${where}, ${tool})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* questionTurn(team, link, on);
+          const viaPeer = (message: string) =>
+            outcome(team.asManager(team.managerTools.message({ to: team.worker, message })));
+          const viaSend = (message: string) => tell(team, message);
+          // A manager here answers a linked worker's running turn with cp_agent_message only.
+          const guarded = on.manager === "home" && on.worker === "peer";
+          const answer = tool === "cp_agent_message" ? viaPeer : viaSend;
+          const other = tool === "cp_agent_message" ? viaSend : viaPeer;
+          if (guarded && tool === "cp_thread_send") {
+            expect(yield* answer("The second total")).toContain("with cp_agent_message");
+            return;
+          }
+          expect(yield* answer("The second total")).toBe("sent");
+          // The same words again, with either tool, are not a second answer.
+          expect(yield* answer("The second total")).not.toBe("sent");
+          expect(yield* other("The second total")).not.toBe("sent");
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "The second total")).toBe(1);
+        }),
+      ),
+    );
 
   for (const woke of ["report", "instruction"] as const)
     it.effect(`the same step is delivered once per turn (${where}, ${woke})`, () =>
@@ -2570,6 +2576,105 @@ for (const on of TEAMS) {
 
 for (const worker of ["home", "peer"] as const) {
   const on = { manager: "peer", worker } as const;
+
+  const viaPeer = (team: Team, to: ThreadId, message: string) =>
+    outcome(team.asManager(team.managerTools.message({ to, message })));
+
+  for (const tool of ["cp_agent_message", "cp_thread_send"] as const)
+    it.effect(
+      `a message waiting for a linked manager does not block its answer (${worker} worker, ${tool})`,
+      () =>
+        withTeam(on, (team, link) =>
+          Effect.gen(function* () {
+            yield* reviewTurn(team);
+            yield* link.home(team.owner.send({ threadId: team.manager, message: "Unrelated" }));
+            yield* team.poll;
+            const answer =
+              tool === "cp_thread_send"
+                ? tell(team, "The second total")
+                : viaPeer(team, team.worker, "The second total");
+            expect(yield* answer).toBe("sent");
+            yield* workOff(team);
+            expect(yield* team.received(team.worker, "The second total")).toBe(1);
+          }),
+        ),
+    );
+
+  it.effect(
+    `a linked manager's answers to questions count toward the limit (${worker} worker)`,
+    () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* questionTurn(team, link, on);
+          for (let i = 0; i < 32; i++)
+            expect(
+              yield* i % 2 ? viaPeer(team, team.worker, `Part ${i}`) : tell(team, `Part ${i}`),
+            ).toBe("sent");
+          for (const refused of [
+            yield* viaPeer(team, team.worker, "Part 32"),
+            yield* tell(team, "Part 33"),
+          ]) {
+            expect(refused).toContain("32 unfinished instructions from its manager");
+            expect(refused).toContain("Nothing was sent");
+          }
+          expect(yield* limitNotices(team)).toBe(1);
+        }),
+      ),
+  );
+
+  it.effect(`a linked manager cannot keep answering an agent it did not create (${worker})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        const { threadId: outsider } = yield* link.home(
+          team.owner.create({ title: "Outsider", message: "Look around", machine: "local" }),
+        );
+        yield* team.begin(outsider, "look");
+        const tools = yield* link.home(toolsFor("home", outsider));
+        yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+        yield* team.poll;
+        yield* team.begin(team.manager, "next");
+        expect(yield* viaPeer(team, outsider, "Which total is right?")).toBe("sent");
+        yield* team.finish(team.manager, "next", "Asked");
+        yield* team.finish(outsider, "look", "Looked");
+        yield* team.poll;
+        yield* team.begin(outsider, "question");
+        yield* link.home(tools.message({ to: team.manager, message: "The second total" }));
+        yield* team.poll;
+        yield* team.begin(team.manager, "answered");
+        expect(yield* viaPeer(team, outsider, "And the third?")).toContain(
+          "would repeat a send in this conversation",
+        );
+        yield* team.finish(outsider, "question", "Answered");
+        yield* team.poll;
+        expect(yield* team.received(outsider, "And the third?")).toBe(0);
+      }),
+    ),
+  );
+
+  it.effect(
+    `an older home refuses an answer to a question without sending it (${worker} worker)`,
+    () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          link.wire.older = true;
+          yield* questionTurn(team, link, on);
+          for (const answer of [
+            viaPeer(team, team.worker, "The second total"),
+            tell(team, "The second total"),
+          ]) {
+            const refused = yield* answer;
+            expect(refused).toContain("Nothing was sent");
+            expect(refused).toContain("Update Control Plane on Home");
+          }
+          // Nothing left, so the same words may go once the home is updated.
+          link.wire.older = false;
+          expect(yield* viaPeer(team, team.worker, "The second total")).toBe("sent");
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "The second total")).toBe(1);
+        }),
+      ),
+  );
 
   it.effect(`the home runs a repeated request once (${worker} worker)`, () =>
     withTeam(on, (team, link) =>

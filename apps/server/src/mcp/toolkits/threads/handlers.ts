@@ -373,6 +373,29 @@ const make = Effect.gen(function* () {
 
   // Follow the adopted message, never a newer queued message or transcript
   // text. An unprompted continuation inherits the last prompted turn.
+  /** Whether a manager on this machine created `target`, as its home records it. */
+  const createdByPlaced = (sender: OrchestrationThreadShell, target: ThreadId) =>
+    Effect.gen(function* () {
+      const manager = sql && (yield* verifiedRemoteManager(sql, sender.id));
+      if (!manager) return false;
+      const { agents } = yield* callManagerHome(
+        reach,
+        sender,
+        manager,
+        { op: "list", input: { includeSettled: true } },
+        AgentListResult,
+      );
+      return agents.some((agent) => agent.threadId === target);
+    }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ThreadSendFailedError({
+            cause,
+            detail: `Could not check whether you manage this agent. Nothing was sent. ${cause.message}`,
+          }),
+      ),
+    );
+
   const resolveReply = Effect.fn("ThreadsToolkit.replyRoute")(function* (
     sender: OrchestrationThreadShell,
     target: ThreadId,
@@ -549,13 +572,14 @@ const make = Effect.gen(function* () {
         : [sender.id];
     // The home claims and counts what a placed manager sends. This claim only keeps
     // the same text from leaving twice, also toward a home that cannot claim yet.
-    const placedStep =
-      instructs?.by === "placed" && active && wordsKey && !intent && !explicit
+    const claimStep =
+      active && wordsKey
         ? saidOnce().pipe(
             Effect.andThen(claimRevision(sender.id, target, active, { step: wordsKey })),
             Effect.flatMap((revision) => (revision ? Effect.succeed(revision) : alreadyClaimed())),
           )
         : undefined;
+    const placedStep = instructs?.by === "placed" && !intent && !explicit ? claimStep : undefined;
     // The first answer to a worker's report is bound to that report below.
     if (
       placedStep &&
@@ -780,6 +804,22 @@ const make = Effect.gen(function* () {
       if (revision)
         return { completedAnswer: true, revision, parent: messageId, route: { replyPath } };
     }
+    // A worker asked its placed manager this from a turn that may still run. The answer
+    // is an instruction like any other, so the home checks, claims and counts it.
+    if (
+      claimStep &&
+      peer?.kind === "home" &&
+      peer.manager &&
+      !unverified &&
+      !push &&
+      from === target &&
+      direct &&
+      repeated &&
+      messageId &&
+      isRemotePeerRequestId(messageId) &&
+      (yield* createdByPlaced(sender, target))
+    )
+      return { instructs: true, revision: yield* claimStep, route: { replyPath: onward() } };
     if (explicit && (!resume || intent !== "resume" || !push)) return yield* followUpDenied();
     if (placedStep) return { revision: yield* placedStep, route: { replyPath: onward() } };
     // Legacy results can lack the outbound edge. Never turn a missing path
@@ -1763,7 +1803,7 @@ const make = Effect.gen(function* () {
         peer: target,
         said,
       });
-      if (reply.completedAnswer) {
+      if (reply.completedAnswer || reply.instructs) {
         const manager = sql && (yield* verifiedRemoteManager(sql, sender.id));
         if (!manager) {
           if (reply.revision) yield* releaseRevision(sender.id, reply.revision);
@@ -1778,8 +1818,9 @@ const make = Effect.gen(function* () {
             input: {
               threadId: target.peer.threadId,
               ...(yield* instructionOrigin(sender)),
-              message: assignmentAnswer(message),
-              adoptedMessageId: reply.parent,
+              ...(reply.completedAnswer
+                ? { message: assignmentAnswer(message), adoptedMessageId: reply.parent }
+                : { message }),
               ...(reply.revision?.retry ? { retryId: reply.revision.id } : {}),
               replyPath: reply.route.replyPath ?? [sender.id],
             },
