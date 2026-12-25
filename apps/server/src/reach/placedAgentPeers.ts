@@ -41,10 +41,16 @@ import {
   peerFyiPreview,
   peerFyiSummary,
   peerQuestionKind,
+  droppingAnswerDetail,
   refusedAnswerDetail,
+  unconfirmedAnswerDetail,
   peerWindow,
 } from "../orchestration/agentPeers.ts";
-import { heldPeerAnswer, peerAnswerAttempt } from "../orchestration/peerAnswerAttempt.ts";
+import {
+  gaveUpPeerAnswer,
+  heldPeerAnswer,
+  peerAnswerAttempt,
+} from "../orchestration/peerAnswerAttempt.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { capAgentReadTurns } from "../mcp/toolkits/agents/agentScope.ts";
 import { AgentReadInput } from "../mcp/toolkits/agents/tools.ts";
@@ -78,6 +84,10 @@ const Input = Schema.Union([
     recorded: Schema.optionalKey(Schema.Number),
     // The sender does not know whether an earlier try arrived.
     retry: Schema.optionalKey(Schema.Literal(true)),
+    // `message` is the same text the sender has on record as sent.
+    repeats: Schema.optionalKey(Schema.Literal(true)),
+    // Only asks what became of the answer. Sends nothing.
+    check: Schema.optionalKey(Schema.Literal(true)),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -298,31 +308,30 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
           ? yield* peerAnswerAttempt(sql, threadId, caller.threadId, answer.answerTo, record)
           : 0;
       const sent = answer ? { attempt } : {};
-      if (answer?.recorded !== undefined && answer.recorded >= attempt)
-        return {
-          threadId,
-          title,
-          queued: false,
-          duplicate: true,
-          coordinatorNotified: false,
-          machine,
-          ...sent,
-        };
       const messageId = answer
         ? peerAnswerId(threadId, caller.threadId, answer.answerTo, attempt)
         : agentPeerMessageId(threadId, ThreadId.make(caller.threadId), request.requestId);
-      // It already arrived or waits, whatever happened to the recipient since.
-      const held = answer && record && heldPeerAnswer(record, messageId);
-      if (held)
-        return {
-          threadId,
-          title,
-          queued: held === "waiting",
-          duplicate: true,
-          coordinatorNotified: false,
-          machine,
-          ...sent,
-        };
+      let gaveUp = false;
+      if (answer && record) {
+        // It already arrived or waits, whatever happened to the recipient since.
+        const held = heldPeerAnswer(record, messageId);
+        if (held?.state === "dropping") return yield* opFailed(droppingAnswerDetail(title), true);
+        const recorded = answer.recorded !== undefined && answer.recorded >= attempt;
+        gaveUp = recorded && !held && (yield* gaveUpPeerAnswer(sql, threadId, messageId));
+        const known = held !== null || (recorded && !gaveUp);
+        if (known || answer.check || (gaveUp && !answer.repeats))
+          return {
+            threadId,
+            title,
+            queued: held?.state === "waiting",
+            duplicate: known,
+            coordinatorNotified: false,
+            machine,
+            ...(held ? { arrived: held.text } : {}),
+            ...(known ? {} : { unconfirmed: true }),
+            ...sent,
+          };
+      }
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       let queued = false;
       if (record) {
@@ -344,7 +353,11 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
                 const latest = Option.getOrUndefined(yield* remote.get(record.threadId));
                 if (!latest || heldPeerAnswer(latest, messageId)) return yield* error;
                 return yield* opFailed(
-                  answer.retry ? error.detail : refusedAnswerDetail(error.detail),
+                  answer.retry
+                    ? error.detail
+                    : gaveUp
+                      ? unconfirmedAnswerDetail(error.detail)
+                      : refusedAnswerDetail(error.detail),
                   true,
                 );
               }),

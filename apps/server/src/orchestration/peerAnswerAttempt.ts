@@ -2,23 +2,43 @@ import type { RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { peerAnswerId } from "./agentPeers.ts";
+import { peerAnswerBody, peerAnswerId } from "./agentPeers.ts";
 import { agentDeliveryStartId } from "./agentProtocol.ts";
-import { supersededId } from "./resultHandover.ts";
+import { failedSendId, supersededId } from "./resultHandover.ts";
 
 const linkedId = (target: string, id: string) => `cp-remote-send:${target}:peer:${id}`;
 
-/** Whether the home already took answer `id` for a linked agent: it still waits there, or was sent on. */
+/**
+ * What the home of a linked agent holds of answer `id`, with the text it carries:
+ * it waits there, was sent on, or is leaving the queue undelivered (`dropping`).
+ * Null also when the record was cleared, so it never proves that nothing arrived.
+ */
 export const heldPeerAnswer = (
   record: Pick<RemoteAgentRecord, "threadId" | "peerReceipts" | "queuedSends">,
   id: string,
 ) => {
   const messageId = linkedId(record.threadId, id);
-  if (record.queuedSends.some((send) => send.messageId === messageId)) return "waiting";
-  return record.peerReceipts?.some((r) => r.messageId === messageId && r.refusal === undefined)
-    ? "sent"
-    : null;
+  const queued = record.queuedSends.find((send) => send.messageId === messageId);
+  if (queued)
+    return {
+      state: queued.superseded ? ("dropping" as const) : ("waiting" as const),
+      text: peerAnswerBody(queued.text),
+    };
+  const receipt = record.peerReceipts?.find(
+    (item) => item.messageId === messageId && item.refusal === undefined,
+  );
+  return receipt ? { state: "sent" as const, text: peerAnswerBody(receipt.text) } : null;
 };
+
+/**
+ * Whether the home gave up on answer `id` after it had accepted it. It may have
+ * arrived, so only the same text may go again, under the same id.
+ */
+export const gaveUpPeerAnswer = (sql: SqlClient.SqlClient, target: string, id: string) =>
+  sql`SELECT 1 FROM projection_thread_activities
+      WHERE activity_id = ${failedSendId(linkedId(target, id))} AND kind = 'agent-send.failed'`.pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
 
 /**
  * Which attempt at `sender`'s one answer to `question` is current. A new attempt

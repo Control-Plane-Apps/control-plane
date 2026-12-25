@@ -69,7 +69,11 @@ import {
   ThreadFindResult as ReachFindResult,
   ThreadSendResult as ReachSendResult,
 } from "../../../reach/reachProtocol.ts";
-import { heldPeerAnswer, peerAnswerAttempt } from "../../../orchestration/peerAnswerAttempt.ts";
+import {
+  gaveUpPeerAnswer,
+  heldPeerAnswer,
+  peerAnswerAttempt,
+} from "../../../orchestration/peerAnswerAttempt.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
   AGENT_PEER_FYI_KIND,
@@ -79,6 +83,8 @@ import {
   isPeerAnswer,
   peerAnswerId,
   peerQuestionKind,
+  droppingAnswerDetail,
+  peerAnswerBody,
   refusedAnswerDetail,
   unconfirmedAnswerDetail,
   peerFyiPreview,
@@ -1833,10 +1839,18 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  const alreadyAnswered = (title: string) => {
-    const detail = `You already answered this message from "${title}", and each message gets one answer. Nothing was sent now.`;
-    return new ThreadSendFailedError({ detail, cause: new Error(detail) });
-  };
+  const answerRefused = (detail: string) =>
+    new ThreadSendFailedError({ detail, cause: new Error(detail) });
+  const alreadyAnswered = (title: string, earlier: string) =>
+    answerRefused(
+      `You already answered this message from "${title}", and each message gets one answer. Nothing was sent now. Your earlier answer was accepted: "${peerFyiPreview(earlier)}"`,
+    );
+  const unconfirmedAnswer = (title: string, earlier: string) =>
+    answerRefused(
+      `Your earlier answer to "${title}" may have arrived, and that is not confirmed yet. Nothing was sent now. To confirm it, send exactly this text again:\n\n${earlier}`,
+    );
+  // The home reads a message without the space around it.
+  const sameAnswer = (left: string, right: string) => left.trim() === right.trim();
 
   /**
    * The one answer a turn may give to another agent's message. `sent` finds the
@@ -1845,6 +1859,7 @@ const make = Effect.gen(function* () {
    * window. Only its home knows the attempts at a linked agent (`target.kind` "home").
    * Every attempt keeps one id until it is proven unsent, so a linked send first
    * claims its text with `trying`: until its outcome is known, no other text goes out.
+   * `sent` holds only text its home accepted.
    */
   const peerAnswerOf = Effect.fnUntraced(function* (
     sender: OrchestrationThreadShell,
@@ -1872,6 +1887,7 @@ const make = Effect.gen(function* () {
           )
         : 0;
     const recordId = `cp-peer-answered:${peerAnswerId(to.id, sender.id, question)}`;
+    const id = peerAnswerId(to.id, sender.id, question, attempt);
     const readState = Effect.gen(function* () {
       const [row] = sql
         ? yield* toSendFailure(sql<{
@@ -1888,11 +1904,22 @@ const make = Effect.gen(function* () {
               json_extract(payload_json,'$.changes') AS changes
             FROM projection_thread_activities WHERE activity_id=${recordId}`)
         : [];
+      const sent =
+        row && row.text !== null && row.attempt !== null
+          ? { text: row.text, attempt: row.attempt }
+          : undefined;
+      // Accepted once, then given up: its outcome is unknown again.
+      if (
+        sql &&
+        target.kind === "remote" &&
+        sent &&
+        sent.attempt >= attempt &&
+        !heldPeerAnswer(target.record, id) &&
+        (yield* toSendFailure(gaveUpPeerAnswer(sql, to.id, id)))
+      )
+        return { sent: undefined, trying: sent.text, changes: row?.changes ?? 0 };
       return {
-        sent:
-          row && row.text !== null && row.attempt !== null
-            ? { text: row.text, attempt: row.attempt }
-            : undefined,
+        sent,
         // A later attempt means the claimed one is proven unsent.
         trying: row && row.trying !== null && row.tryingAttempt === attempt ? row.trying : null,
         changes: row?.changes ?? 0,
@@ -1956,20 +1983,27 @@ const make = Effect.gen(function* () {
       }) satisfies AgentMessageResult;
     /** `message` against the text on record for the attempt that was sent. */
     const duplicate = (message: string) =>
-      prior?.text === message ? Effect.succeed(repeated(false)) : alreadyAnswered(to.title);
+      prior && sameAnswer(prior.text, message)
+        ? Effect.succeed(repeated(false))
+        : alreadyAnswered(to.title, prior?.text ?? "");
     return {
-      id: peerAnswerId(to.id, sender.id, question, attempt),
+      id,
+      title: to.title,
       question,
       text,
-      recorded: prior?.attempt,
+      recorded: prior,
       /** An earlier try of this same answer has an unknown outcome. */
       retry: unconfirmed !== null,
       duplicate,
       repeated,
-      /** Before a linked send. The first of two calls at once wins the text. */
+      /**
+       * Before a linked send. The first of two calls at once wins the text. Gives
+       * the text of an unconfirmed try when `message` differs from it: then
+       * nothing may be sent, only looked up.
+       */
       claim: (message: string) =>
         Effect.gen(function* () {
-          if (!sql) return;
+          if (!sql) return null;
           if (unconfirmed === null)
             yield* writeState(`try:${attempt}:${changes}`, `Answering "${to.title}"`, {
               detail: message,
@@ -1978,17 +2012,16 @@ const make = Effect.gen(function* () {
               changes,
             });
           const current = yield* readState;
-          if (current.trying === message) return;
+          if (current.trying !== null)
+            return sameAnswer(current.trying, message) ? null : current.trying;
           // Another call finished in between.
-          if (current.trying === null && current.sent) {
-            if (current.sent.text === message) return;
-            return yield* alreadyAnswered(to.title);
-          }
-          const detail =
-            current.trying === null
-              ? `Another call with your answer to "${to.title}" was just refused. Nothing was sent now. Send your answer again.`
-              : `Your earlier answer to "${to.title}" may have arrived, and that is not confirmed yet. Nothing was sent now. To confirm it, send exactly this text again:\n\n${current.trying}`;
-          return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+          if (!current.sent)
+            return yield* answerRefused(
+              `Another call with your answer to "${to.title}" was just refused. Nothing was sent now. Send your answer again.`,
+            );
+          return sameAnswer(current.sent.text, message)
+            ? null
+            : yield* alreadyAnswered(to.title, current.sent.text);
         }),
       /** After a linked send that is proven not to have gone out: any text may follow. */
       release: Effect.gen(function* () {
@@ -2007,7 +2040,7 @@ const make = Effect.gen(function* () {
       sent: (message: string) =>
         prior && prior.attempt >= attempt ? duplicate(message) : Effect.succeed(null),
       record: (message: string, sentAttempt = attempt) =>
-        writeState(`${sentAttempt}`, `Answered "${to.title}"`, {
+        writeState(`sent:${sentAttempt}:${changes}`, `Answered "${to.title}"`, {
           detail: message,
           sent: { text: message, attempt: sentAttempt },
           changes: changes + 1,
@@ -2070,8 +2103,8 @@ const make = Effect.gen(function* () {
         const detail = `${target.machine.label} runs an older Control Plane that cannot deliver answers between agents. Nothing was sent. Update Control Plane on ${target.machine.label}.`;
         return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
       }
-      if (answer) yield* answer.claim(message);
-      const { attempt, ...result } = yield* homeCall(
+      const outstanding = answer && (yield* answer.claim(message));
+      const { attempt, arrived, unconfirmed, ...result } = yield* homeCall(
         target.machine,
         sender,
         {
@@ -2082,8 +2115,14 @@ const make = Effect.gen(function* () {
                 action: "answer",
                 answerTo: answer.question,
                 question: answer.text,
-                ...(answer.recorded === undefined ? {} : { recorded: answer.recorded }),
+                ...(answer.recorded
+                  ? {
+                      recorded: answer.recorded.attempt,
+                      ...(sameAnswer(answer.recorded.text, message) ? { repeats: true } : {}),
+                    }
+                  : {}),
                 ...(answer.retry ? { retry: true } : {}),
+                ...(outstanding === null ? {} : { check: true }),
               }
             : { action: "message" }),
           thread: target.peer.threadId,
@@ -2094,29 +2133,43 @@ const make = Effect.gen(function* () {
         Schema.Struct({
           ...AgentMessageResult.fields,
           attempt: Schema.optionalKey(Schema.Number),
+          arrived: Schema.optionalKey(Schema.String),
+          unconfirmed: Schema.optionalKey(Schema.Boolean),
         }),
         target.direct,
       ).pipe(
         Effect.tapError((error) =>
-          answer && !answer.retry && provenUnsent(error) ? answer.release : Effect.void,
+          answer && outstanding === null && !answer.retry && provenUnsent(error)
+            ? answer.release
+            : Effect.void,
         ),
-        Effect.mapError(
-          (cause) =>
-            new ThreadSendFailedError({
-              cause,
-              detail:
-                answer?.retry && provenUnsent(cause)
-                  ? unconfirmedAnswerDetail(cause.detail ?? cause.message)
-                  : cause.detail,
-            }),
+        Effect.mapError((cause) =>
+          answer && outstanding !== null
+            ? unconfirmedAnswer(answer.title, outstanding)
+            : new ThreadSendFailedError({
+                cause,
+                detail:
+                  answer?.retry && provenUnsent(cause)
+                    ? unconfirmedAnswerDetail(cause.detail ?? cause.message)
+                    : cause.detail,
+              }),
         ),
       );
       if (answer) {
-        if (
-          result.duplicate &&
-          answer.recorded !== undefined &&
-          answer.recorded >= (attempt ?? 0)
-        ) {
+        if (arrived !== undefined) {
+          yield* answer.record(arrived, attempt);
+          return sameAnswer(arrived, message)
+            ? answer.repeated(result.queued)
+            : yield* alreadyAnswered(answer.title, arrived);
+        }
+        if (unconfirmed) {
+          if (outstanding === null) yield* answer.release;
+          return yield* unconfirmedAnswer(
+            answer.title,
+            outstanding ?? answer.recorded?.text ?? message,
+          );
+        }
+        if (result.duplicate && answer.recorded && answer.recorded.attempt >= (attempt ?? 0)) {
           yield* answer.release;
           return yield* answer.duplicate(message);
         }
@@ -2145,6 +2198,9 @@ const make = Effect.gen(function* () {
       const receiptId = yield* randomUuid;
       const reply = claimed ?? (yield* resolveReply(sender, toId, record.title, { peer: target }));
       const answer = yield* peerAnswerOf(sender, target, reply);
+      const held = answer && heldPeerAnswer(record, answer.id);
+      if (held?.state === "dropping")
+        return yield* answerRefused(droppingAnswerDetail(record.title));
       const prior = answer && (yield* answer.sent(message));
       if (prior) return prior;
       // Peer budgets deduplicate identical text. Distinct questions can
@@ -2159,13 +2215,15 @@ const make = Effect.gen(function* () {
               : {}),
           });
       if (answer) {
-        yield* answer.claim(message);
+        const outstanding = yield* answer.claim(message);
         // It already arrived or waits, whatever happened to the recipient since.
-        const held = heldPeerAnswer(record, answer.id);
         if (held) {
-          yield* answer.record(message);
-          return answer.repeated(held === "waiting");
+          yield* answer.record(held.text);
+          return sameAnswer(held.text, message)
+            ? answer.repeated(held.state === "waiting")
+            : yield* alreadyAnswered(record.title, held.text);
         }
+        if (outstanding !== null) return yield* unconfirmedAnswer(record.title, outstanding);
       }
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
@@ -2313,7 +2371,8 @@ const make = Effect.gen(function* () {
       messageId: answer?.id,
     });
     const delivered = answer && history.find((row) => row.messageId === answer.id);
-    if (delivered && delivered.text !== text) return yield* alreadyAnswered(recipient.title);
+    if (delivered && delivered.text !== text)
+      return yield* alreadyAnswered(recipient.title, peerAnswerBody(delivered.text));
     const result = (queued: boolean, duplicate: boolean, coordinatorNotified: boolean) =>
       ({
         threadId: recipient.id,
@@ -2405,7 +2464,10 @@ const make = Effect.gen(function* () {
       const stored = Option.getOrUndefined(
         yield* toSendFailure(messageRows.getByMessageId({ messageId: MessageId.make(id) })),
       );
-      if (stored?.text !== text) return yield* alreadyAnswered(recipient.title);
+      if (stored?.text !== text)
+        return yield* stored
+          ? alreadyAnswered(recipient.title, peerAnswerBody(stored.text))
+          : unconfirmedAnswer(recipient.title, message);
       yield* answer.record(message);
     }
     const coordinatorNotified = shouldNotify

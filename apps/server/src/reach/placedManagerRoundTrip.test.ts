@@ -30,6 +30,7 @@ import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { failedSendId } from "../orchestration/resultHandover.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
 import {
@@ -2269,15 +2270,26 @@ for (const asker of ["peer", "home"] as const) {
       return failed;
     });
 
-  it.effect(`only the same text confirms an answer that may have arrived (${asker} answers)`, () =>
+  type Pair = Effect.Success<ReturnType<typeof askBack>>;
+  /** The home's own record of the answer is gone, as after a new instruction to the recipient. */
+  const forget = ({ asked }: Pair) =>
+    Effect.gen(function* () {
+      const records = yield* RemoteAgentStore;
+      yield* records.update(asked.threadId, ({ peerReceipts: _, ...record }) => ({
+        ...record,
+        queuedSends: [],
+      }));
+    });
+
+  it.effect(`other text is refused with the answer that did arrive (${asker} answers)`, () =>
     withTeam({ manager: "home", worker: "home" }, (team, link) =>
       Effect.gen(function* () {
         const pair = yield* askBack(team, link, { asker, asked: "peer" });
         const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
         yield* unconfirmed(link, outcome(answer("The release branch.")));
         const other = yield* outcome(answer("No, main."));
-        expect(other).toContain("may have arrived");
-        expect(other).toContain("send exactly this text again:\n\nThe release branch.");
+        expect(other).toContain("already answered");
+        expect(other).toContain('was accepted: "The release branch."');
         expect(yield* answer("The release branch.")).toMatchObject({
           answer: true,
           duplicate: true,
@@ -2291,26 +2303,130 @@ for (const asker of ["peer", "home"] as const) {
     ),
   );
 
-  it.effect(`an unconfirmed answer is never called unsent after a settle (${asker} answers)`, () =>
+  it.effect(`an answer nobody can find stays unconfirmed (${asker} answers)`, () =>
     withTeam({ manager: "home", worker: "home" }, (team, link) =>
       Effect.gen(function* () {
         const pair = yield* askBack(team, link, { asker, asked: "peer" });
-        const answer = pair.asker.message(pair.asked.threadId, "The release branch.");
-        yield* unconfirmed(link, outcome(answer));
+        const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+        const expectUnconfirmed = (refused: string) => {
+          expect(refused).toContain("may have arrived");
+          expect(refused).toContain("send exactly this text again:\n\nThe release branch.");
+        };
+        yield* unconfirmed(link, outcome(answer("The release branch.")));
+        yield* team.poll;
+        yield* team.poll;
+        yield* team.begin(pair.asked.threadId, "read");
+        yield* team.finish(pair.asked.threadId, "read", "Noted");
+        yield* team.poll;
+        yield* forget(pair);
+        if (asker === "peer") {
+          link.silent.read = "peer answer";
+          expectUnconfirmed(yield* outcome(answer("No, main.")));
+          delete link.silent.read;
+        }
+        expectUnconfirmed(yield* outcome(answer("No, main.")));
+        expectUnconfirmed(yield* outcome(answer("No, main.")));
+        yield* answer("The release branch.");
+        expect(yield* outcome(answer("No, main."))).toContain("already answered");
         yield* team.poll;
         yield* team.poll;
         expect(yield* team.received(pair.asked.threadId, "The release branch.")).toBe(1);
-        yield* team.begin(pair.asked.threadId, "read");
-        yield* team.finish(pair.asked.threadId, "read", "Noted");
-        yield* team.settle(pair.asked.threadId);
-        yield* team.poll;
-        const again = yield* outcome(answer);
-        expect(again).not.toContain("did not use up");
-        expect(again).not.toContain("send your answer again");
-        expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(1);
+        expect(yield* team.received(pair.asked.threadId, "No, main.")).toBe(0);
       }),
     ),
   );
+
+  for (const end of ["settle", "Stop"] as const)
+    for (const arrived of [true, false])
+      it.effect(
+        `a refusal after a ${end} claims only what is known (${asker} answers, ${arrived ? "an earlier try arrived" : "first try"})`,
+        () =>
+          withTeam({ manager: "home", worker: "home" }, (team, link) =>
+            Effect.gen(function* () {
+              const pair = yield* askBack(team, link, { asker, asked: "peer" });
+              const answer = pair.asker.message(pair.asked.threadId, "The release branch.");
+              if (arrived) {
+                yield* unconfirmed(link, outcome(answer));
+                yield* team.poll;
+                yield* team.poll;
+                yield* team.begin(pair.asked.threadId, "read");
+                yield* team.finish(pair.asked.threadId, "read", "Noted");
+                yield* team.poll;
+                yield* forget(pair);
+              }
+              if (end === "settle") yield* team.settle(pair.asked.threadId);
+              else yield* link.home(team.owner.stop(pair.asked.threadId));
+              const refused = yield* outcome(answer);
+              if (arrived) {
+                expect(refused).toContain("An earlier try may have arrived");
+                expect(refused).not.toContain("did not use up");
+              } else expect(refused).toContain("did not use up your one answer");
+              expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(
+                arrived ? 1 : 0,
+              );
+            }),
+          ),
+      );
+
+  for (const arrived of [true, false])
+    it.effect(
+      `an answer the home gave up on goes again once (${asker} answers, ${arrived ? "had" : "had not"} arrived)`,
+      () =>
+        withTeam({ manager: "home", worker: "home" }, (team, link) =>
+          Effect.gen(function* () {
+            const records = yield* RemoteAgentStore;
+            const engine = yield* OrchestrationEngineService;
+            const pair = yield* askBack(team, link, { asker, asked: "peer" });
+            const asked = pair.asked.threadId;
+            const answer = (text: string) => pair.asker.message(asked, text);
+            yield* team.human(asked, "Own work");
+            yield* team.begin(asked, "own");
+            expect(yield* answer("The release branch.")).toMatchObject({ queued: true });
+            const { messageId } = Option.getOrThrow(yield* records.get(asked)).queuedSends[0]!;
+            if (arrived) {
+              yield* team.finish(asked, "own", "Done");
+              yield* team.poll;
+              yield* team.begin(asked, "read");
+              yield* team.finish(asked, "read", "Noted");
+              yield* team.poll;
+            } else {
+              yield* records.update(asked, (record) => ({
+                ...record,
+                queuedSends: record.queuedSends.map((send) => ({ ...send, superseded: true })),
+              }));
+              // Nothing follows while it leaves the queue.
+              expect(yield* outcome(answer("The release branch."))).toContain("taken out");
+              expect(yield* outcome(answer("No, main."))).toContain("taken out");
+            }
+            const id = failedSendId(messageId);
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId: coordinator,
+              createdAt: TEST_NOW,
+              activity: {
+                id: EventId.make(id),
+                kind: "agent-send.failed",
+                tone: "info",
+                summary: "Queued message could not be delivered",
+                payload: { messageId },
+                turnId: null,
+                createdAt: TEST_NOW,
+              },
+            });
+            yield* forget(pair);
+            expect(yield* outcome(answer("No, main."))).toContain("may have arrived");
+            expect(yield* answer("The release branch.")).toMatchObject({ duplicate: false });
+            expect(yield* answer("The release branch.")).toMatchObject({ duplicate: true });
+            expect(yield* outcome(answer("No, main."))).toContain("already answered");
+            if (!arrived) yield* team.finish(asked, "own", "Done");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+            expect(yield* team.received(asked, "The release branch.")).toBe(1);
+          }),
+        ),
+    );
 }
 
 for (const asker of ["peer", "home"] as const)
