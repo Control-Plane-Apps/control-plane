@@ -1702,6 +1702,11 @@ it.effect("resolves instruction resets without scanning history for each message
       SELECT 'claim'||n,${SENDER_ID},'info','agent-instruction.claim','',
         json_object('target',${TARGET_ID},'reset','m3000','key',CASE WHEN n=1 THEN 'key' ELSE n END,'parent','parent'),${NOW} FROM claims`;
     expect((yield* read)[0]).toMatchObject({ serial: 32, used: 32, duplicate: 1 });
+    // One that may have arrived has only this record, so the same words stay refused.
+    yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+      VALUES (${`cp-queued-failed:cp-send:${TARGET_ID}:managed-v2:cp-managed-send:instruction-claim1`},'thread',${SENDER_ID},${NOW},1,'accepted')`;
+    expect((yield* read)[0]).toMatchObject({ duplicate: 1 });
+    // One that provably did not arrive can go out again.
     yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
       VALUES ('cp-instruction-refused:claim1','thread',${SENDER_ID},${NOW},1,'accepted')`;
     expect((yield* read)[0]).toMatchObject({ serial: 32, used: 31, duplicate: 0 });

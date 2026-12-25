@@ -215,7 +215,8 @@ describe("a finally refused message leaves the queue", () => {
             text: expect.stringMatching(/did not run[^]*Do one[^]*in order[^]*Do two/),
           },
         });
-        // The refused claim is released, so it no longer uses up the instruction limit.
+        // It provably never ran, so its claim is released: it no longer uses up
+        // the instruction limit, and the same instruction can go out again.
         expect(h.appended.map((command) => command.commandId)).toContain(
           "cp-instruction-refused:one",
         );
