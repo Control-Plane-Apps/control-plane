@@ -6,7 +6,13 @@
  *
  * @module projectQuestions
  */
-import { assistantThreadRole, type OrchestrationProjectShell, type ThreadId } from "@cp/contracts";
+import {
+  assistantThreadRole,
+  type MessageId,
+  type OrchestrationProjectShell,
+  type ProjectId,
+  type ThreadId,
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -19,7 +25,7 @@ import {
   capUtf8,
 } from "./agentProtocol.ts";
 import { type AgentResult, followsDeliveryStart, outcomeLabel } from "./agentPushes.ts";
-import { answerRule, markedAnswer } from "./answerMarks.ts";
+import { answerRule, markedAnswer, PROJECT_QUESTION_START } from "./answerMarks.ts";
 
 type ProjectSide = Pick<OrchestrationProjectShell, "id" | "assistant">;
 
@@ -94,6 +100,94 @@ export const formatProjectAnswer = (input: {
     ANSWER_NOTE,
   ].join("\n\n");
 };
+
+/** What the asker's model reads when the question can no longer be answered. Never says why. */
+export const formatUnanswerable = (input: {
+  readonly project: string;
+  readonly threadId: string;
+}) =>
+  [
+    `Answer from ${coordinatorOf(input.project, input.threadId)}: not available`,
+    "Your question will not be answered. That coordinator, or its Project, is no longer available.",
+    ANSWER_NOTE,
+  ].join("\n\n");
+
+/** Where to look for questions that nobody will answer any more. */
+export type ClosedScope =
+  | { readonly threadId: ThreadId }
+  /** `closed`: the Project itself is gone or moved to Tasks, so all of its threads count. */
+  | { readonly projectId: ProjectId; readonly closed: boolean }
+  | "everywhere";
+
+/**
+ * Questions from other Projects that were not answered, held or running, in a
+ * thread that was archived or deleted or in a Project that is no longer one.
+ * Reads those threads' requests from the index that lists owed results.
+ */
+export const closedQuestions = (sql: SqlClient.SqlClient, scope: ClosedScope) => {
+  const threadClosed = sql`(a.archived_at IS NOT NULL OR a.deleted_at IS NOT NULL)`;
+  const where =
+    scope === "everywhere"
+      ? sql`(${threadClosed} OR p.assistant_json IS NULL OR p.deleted_at IS NOT NULL)`
+      : "threadId" in scope
+        ? sql`a.thread_id = ${scope.threadId}`
+        : sql`a.project_id = ${scope.projectId} AND ${scope.closed ? sql`1` : threadClosed}`;
+  return sql<{
+    agentThreadId: ThreadId;
+    requestId: MessageId;
+    replyTo: ThreadId;
+    projectId: ProjectId;
+  }>`
+    SELECT m.thread_id AS "agentThreadId", m.message_id AS "requestId",
+           asker.thread_id AS "replyTo", a.project_id AS "projectId"
+    FROM projection_threads a
+    JOIN projection_projects p ON p.project_id = a.project_id
+    CROSS JOIN projection_thread_messages m INDEXED BY idx_projection_thread_messages_user_requests
+      ON m.thread_id = a.thread_id
+    CROSS JOIN projection_threads asker
+      ON asker.thread_id = json_extract(m.source_json, '$.replyTo')
+    WHERE ${where} AND m.role = 'user' AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+      -- CASE keeps this order: requests inside one Project never load their text.
+      AND CASE WHEN asker.project_id != a.project_id
+        THEN substr(m.text, 1, ${PROJECT_QUESTION_START.length}) END = ${PROJECT_QUESTION_START}
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts pushed
+        WHERE pushed.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_thread_activities dropped
+        WHERE dropped.thread_id = m.thread_id AND dropped.kind = 'agent-send.dropped'
+          AND json_extract(dropped.payload_json, '$.messageId') = m.message_id
+      )
+    ORDER BY m.rowid`;
+};
+
+/** Whether the asker already has the answer to a question, or the notice that there is none. */
+export const questionClosed = (sql: SqlClient.SqlClient, asked: ThreadId, question: string) =>
+  sql`SELECT 1 FROM orchestration_command_receipts WHERE command_id = ${agentPushId(asked, question)}`.pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
+
+/**
+ * Whether the server is still resuming the asked thread's last turn after a
+ * restart. The session can report ready before the resumed turn starts, which
+ * makes the cut-off turn look finished. `since` is the last resume attempt of
+ * earlier server runs: those never start a turn any more. Reads by key.
+ */
+export const resumesAfterRestart = (sql: SqlClient.SqlClient, asked: ThreadId, since: number) =>
+  sql`
+    SELECT 1 FROM projection_threads t
+    JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+    JOIN provider_restart_attempts a
+      ON a.thread_id = t.thread_id AND a.thread_created_at = t.created_at
+        AND a.previous_turn = (
+          SELECT last.turn_id FROM projection_turns last
+          WHERE last.thread_id = t.thread_id AND last.turn_id IS NOT NULL
+          ORDER BY last.row_id DESC LIMIT 1
+        )
+    WHERE t.thread_id = ${asked} AND a.rowid > ${since}
+      AND s.status NOT IN ('stopped', 'interrupted', 'error')
+  `.pipe(Effect.map((rows) => rows.length > 0));
 
 /**
  * Whether the asked thread's running turn still sends its marked answer back

@@ -97,9 +97,9 @@ to do.
 - A message the coordinator sends to a busy agent waits until that agent's turn ends.
 - The coordinator can ask the coordinator of another Project on the same machine a question. The
   answer comes back to it on its own when the other coordinator finishes, or a note that there
-  was no separate answer, or that it failed or was stopped. Only the part the other coordinator
-  marks as the answer is sent, never the rest of its reply. Neither can manage the other's
-  agents, and an answer never counts as your approval.
+  was no separate answer, that it failed or was stopped, or that nobody can answer any more. Only
+  the part the other coordinator marks as the answer is sent, never the rest of its reply. Neither
+  can manage the other's agents, and an answer never counts as your approval.
 - To stop an agent, choose **Stop agent** from its menu or ask the coordinator. If you stop an
   agent that was working for the coordinator, the coordinator hears that it stopped before
   finishing. Message a stopped agent to start it again.
