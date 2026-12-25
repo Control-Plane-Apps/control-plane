@@ -68,7 +68,8 @@ export const instructionRefusal = Effect.fnUntraced(function* (
          AND newer.row_id>t.row_id AND newer.turn_id IS NOT NULL)
        OR (s.active_turn_id IS NOT t.turn_id
          AND (t.state='interrupted' OR t.checkpoint_status IN ('ready','error')))
-       OR (s.status NOT IN ('starting','running') AND s.updated_at<${settledBefore})
+       OR (s.active_turn_id IS NOT t.turn_id AND s.status NOT IN ('starting','running')
+         AND s.updated_at<${settledBefore})
      THEN 'turn-ended' ELSE 'turn-settling' END
    WHEN s.status='interrupted' OR (s.status='stopped' AND ${sessionStopReason(sql, "s")} IS NOT 'idle')
      THEN 'coordinator-stopped'

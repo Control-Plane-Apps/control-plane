@@ -4808,6 +4808,67 @@ describe("queued instructions that can no longer run", () => {
   );
 
   test(
+    "a turn its session still holds after an error is not over, however long it takes",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      // A runtime error keeps the turn, which goes on.
+      yield* f.setSession(COORDINATOR, "error", T("c1"), "Overloaded");
+      yield* TestClock.adjust("6 minutes");
+      yield* f.pass;
+      assert.isEmpty(yield* f.dropped);
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      yield* f.checkpoint(T("c1"), "ready");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("one")), 1);
+      assert.isEmpty(yield* f.dropped);
+      assert.isEmpty(yield* f.notices);
+    }),
+  );
+
+  test(
+    "reports for one recipient share a turn",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      for (const claim of ["one", "two", "three"]) {
+        yield* f.startTurn(agent, M(`user-${claim}`));
+        yield* f.beginTurn(agent, T(`busy-${claim}`));
+        yield* f.beginTurn(COORDINATOR, T(`c-${claim}`));
+        yield* f.instruct(claim, T(`c-${claim}`));
+        yield* f.endTurn(COORDINATOR, T(`c-${claim}`), "Sent.");
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId: agent,
+          createdAt: yield* f.now,
+        });
+        yield* f.endTurn(agent, T(`busy-${claim}`), "", "stopped");
+      }
+      yield* f.pass;
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 3);
+      const started = yield* Effect.forEach(notices, ({ id }) => f.turnStartsOf(M(id)));
+      assert.deepStrictEqual(started, [1, 0, 0]);
+      const [shared] = yield* f.sql<{ count: number }>`
+        SELECT count(*) AS count FROM orchestration_command_receipts
+        WHERE status='accepted' AND ${f.sql.in(
+          "command_id",
+          notices.map(({ id }) => agentDeliveryStartId(M(id))),
+        )}`;
+      assert.strictEqual(shared?.count, 3);
+      yield* f.finishTurn(COORDINATOR, T("read"), "Noted.");
+      yield* f.pass;
+      assert.deepStrictEqual(
+        yield* Effect.forEach(notices, ({ id }) => f.turnStartsOf(M(id))),
+        [1, 0, 0],
+      );
+    }),
+  );
+
+  test(
     "an interrupted turn its session takes back keeps its instructions",
     Effect.gen(function* () {
       const f = yield* setup;

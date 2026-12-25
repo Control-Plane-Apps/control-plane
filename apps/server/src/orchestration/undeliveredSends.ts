@@ -26,6 +26,9 @@ const quote = (body: string, limit: number) =>
     ? `${body.slice(0, limit)}... [${(body.length - limit).toLocaleString("en-US")} more characters]`
     : body;
 
+/** The message ids of reports about undelivered messages, from here and from linked agents. */
+export const UNDELIVERED_REPORT = /:undelivered(:|$)/;
+
 const MESSAGE_CHARS = 2_000;
 const RESULT_CHARS = 4_000;
 const TOTAL_CHARS = 60_000;

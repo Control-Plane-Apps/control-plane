@@ -107,7 +107,11 @@ import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import { readServerStart } from "./instructionAge.ts";
-import { makeUndeliveredSends, stopsReportedAfter } from "./undeliveredSends.ts";
+import {
+  makeUndeliveredSends,
+  stopsReportedAfter,
+  UNDELIVERED_REPORT,
+} from "./undeliveredSends.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -1190,16 +1194,24 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const directResult = ({ started, source, messageId, threadId }: AgentDelivery) =>
-    !started &&
-    source?.kind === "agent" &&
-    !!source.threadId &&
-    !source.replyTo &&
-    !source.answerTurnId &&
-    messageId.startsWith(agentPushId(source.threadId, "")) &&
-    source.replyPath?.length === 2 &&
-    source.replyPath[0] === threadId &&
-    source.replyPath[1] === source.threadId;
+  /**
+   * What may share a turn with others of its kind: a direct result, or a report
+   * about messages that were not delivered. Its reply path is the agent alone.
+   */
+  const batchKind = ({ started, source, messageId, threadId }: AgentDelivery) => {
+    if (
+      started ||
+      source?.kind !== "agent" ||
+      !source.threadId ||
+      source.replyTo ||
+      source.answerTurnId ||
+      !messageId.startsWith(agentPushId(source.threadId, "")) ||
+      source.replyPath?.at(-1) !== source.threadId
+    )
+      return null;
+    if (source.replyPath.length === 2 && source.replyPath[0] === threadId) return "result";
+    return source.replyPath.length === 1 && UNDELIVERED_REPORT.test(messageId) ? "report" : null;
+  };
 
   const fromAgent = ({ source }: AgentDelivery) => source?.kind === "agent" && !source.scheduleId;
 
@@ -1278,11 +1290,12 @@ export const make = Effect.gen(function* () {
         const followers: MessageId[] = [];
         let bytes = Buffer.byteLength(head.text);
         // Keep retries, requests, schedules and nonstandard routes as FIFO
-        // boundaries. Direct returns can share a turn with all edges intact.
-        if (directResult(head)) {
+        // boundaries. Direct returns, or reports, can share a turn with all edges intact.
+        const kind = batchKind(head);
+        if (kind !== null) {
           for (const next of pending.slice(index + 1, index + 16)) {
             bytes += Buffer.byteLength(next.text);
-            if (!directResult(next) || bytes > 32 * 1024) break;
+            if (batchKind(next) !== kind || bytes > 32 * 1024) break;
             followers.push(next.messageId);
           }
         }
