@@ -4,18 +4,23 @@
  * end because it names another turn, and the session reaper skips threads with
  * an active turn.
  *
- * LOG ONLY. It never changes a session, message, queue or process. "would-close"
+ * LOG ONLY. It writes nothing but its own file, stuck-turns.ndjson in the logs
+ * folder, and never changes a session, message, queue or process. "would-close"
  * marks what a future version could close, so real long turns must never get it.
  *
  * @module StuckTurnLog
  */
+import { RotatingFileSink } from "@cp/shared/logging";
+import { causeErrorTag } from "@cp/shared/observability";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { ServerConfig } from "../config.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { serviceDrain } from "../serviceDrain.ts";
@@ -27,6 +32,7 @@ export const CHECK_INTERVAL_MS = 3 * 60_000;
 export const DRAIN_TIMEOUT_MS = 30_000;
 /** Checks further apart than this mean the server was frozen or asleep, so the wait proves nothing. */
 const MAX_GAP_MS = CHECK_INTERVAL_MS + DRAIN_TIMEOUT_MS + 10_000;
+export const COUNTS_INTERVAL_MS = 24 * 60 * 60_000;
 
 /** Every lookup goes through a thread_id key. The thread list is the few live, idle sessions. */
 export const readSavedSessions = (sql: SqlClient.SqlClient, threadIds: ReadonlyArray<string>) =>
@@ -50,8 +56,11 @@ export const readSavedSessions = (sql: SqlClient.SqlClient, threadIds: ReadonlyA
       t.pending_approval_count + t.pending_user_input_count AS "pendingInput",
       EXISTS (SELECT 1 FROM projection_turns p
         WHERE p.thread_id = s.thread_id AND p.turn_id IS NULL AND p.state = 'pending') AS "pendingStart",
-      coalesce(json_extract(r.runtime_payload_json, '$.continueAfterServerUpdate'),
-        json_extract(r.runtime_payload_json, '$.continueAfterServerUpdatePrepared')) IS NOT NULL AS updating
+      -- An unreadable payload may hide an update, so it counts as one for this thread only.
+      CASE WHEN NOT json_valid(r.runtime_payload_json) THEN 1
+        ELSE coalesce(json_extract(r.runtime_payload_json, '$.continueAfterServerUpdate'),
+          json_extract(r.runtime_payload_json, '$.continueAfterServerUpdatePrepared')) IS NOT NULL
+        END AS updating
     FROM projection_thread_sessions s
     JOIN projection_threads t ON t.thread_id = s.thread_id AND t.deleted_at IS NULL
     LEFT JOIN projection_turns turn ON turn.thread_id = s.thread_id AND turn.turn_id = s.active_turn_id
@@ -72,15 +81,28 @@ export const countWaitingMessages = (sql: SqlClient.SqlClient, threadId: string,
     Effect.map(([row]) => row?.count ?? 0),
   );
 
-/** The server only saves log lines written inside a span, so each line gets its own. */
-const report = (event: string, fields: Record<string, unknown>) =>
-  Effect.logWarning(`provider.turn.stuck.${event}`, fields).pipe(
-    Effect.withSpan(`provider.turn.stuck.${event}`),
+/**
+ * What a turn's row says once it is no longer the saved running turn. A late end keeps the
+ * provider's own end time. A stuck turn gets the time it was stopped or replaced.
+ */
+export const readTurnEnd = (sql: SqlClient.SqlClient, threadId: string, turnId: string) =>
+  sql<{ turnState: string; turnEndedAt: string | null }>`
+    SELECT state AS "turnState", completed_at AS "turnEndedAt" FROM projection_turns
+    WHERE thread_id = ${threadId} AND turn_id = ${turnId}`.pipe(
+    Effect.map(([row]) => row ?? { turnState: "deleted", turnEndedAt: null }),
   );
+
+const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+const newCounts = (since: number) => ({
+  since,
+  checks: 0,
+  lines: { held: 0, "would-close": 0, mismatch: 0, cleared: 0, "check-failed": 0 },
+  heldBy: {} as Record<string, number>,
+});
 
 interface Seen {
   readonly turnId: string;
-  readonly firstSeenAt: number;
+  firstSeenAt: number;
   state: string;
   verdict?: "held" | "would-close" | "mismatch";
   readonly heldBy: Record<string, number>;
@@ -93,7 +115,30 @@ export const StuckTurnLogLive = Layer.effectDiscard(
     const ingestion = yield* ProviderRuntimeIngestionService;
     const liveness = yield* ThreadBackgroundLivenessService;
     const seenByThread = new Map<string, Seen>();
+    const { logsDir } = yield* ServerConfig;
     let lastCheckAt = 0;
+    let counts = newCounts(yield* Clock.currentTimeMillis);
+
+    let sink: RotatingFileSink | undefined;
+    const save = (event: string, fields: Record<string, unknown>) =>
+      Effect.map(Clock.currentTimeMillis, (now) => {
+        const filePath = `${logsDir}/stuck-turns.ndjson`;
+        sink ??= new RotatingFileSink({ filePath, maxBytes: 1024 * 1024, maxFiles: 5 });
+        sink.write(`${JSON.stringify({ at: iso(now), event, ...fields })}\n`);
+      }).pipe(Effect.ignoreCause);
+    const report = (event: keyof typeof counts.lines, fields: Record<string, unknown>) => {
+      counts.lines[event] += 1;
+      // The trace file only keeps log lines written inside a span.
+      return Effect.logWarning(`provider.turn.stuck.${event}`, fields).pipe(
+        Effect.withSpan(`provider.turn.stuck.${event}`),
+        Effect.andThen(save(event, fields)),
+      );
+    };
+    const saveCounts = (now: number, shutdown: boolean) => {
+      const { since, ...rest } = counts;
+      counts = newCounts(now);
+      return save("counts", { since: iso(since), shutdown, ...rest });
+    };
 
     const read = Effect.gen(function* () {
       const live = yield* providers.listSessions();
@@ -124,8 +169,11 @@ export const StuckTurnLogLive = Layer.effectDiscard(
 
     const check = Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
-      const onTime = now - lastCheckAt <= MAX_GAP_MS;
+      const gap = now - lastCheckAt;
+      const onTime = gap >= 0 && gap <= MAX_GAP_MS;
       lastCheckAt = now;
+      if (Math.abs(now - counts.since) >= COUNTS_INTERVAL_MS) yield* saveCounts(now, false);
+      counts.checks += 1;
       let rows = yield* read;
       let drained = true;
       const undecided = rows.some((row) => {
@@ -142,8 +190,9 @@ export const StuckTurnLogLive = Layer.effectDiscard(
       for (const [threadId, seen] of seenByThread) {
         const row = rows.find((candidate) => candidate.threadId === threadId);
         if (row?.stuck && row.turnId === seen.turnId) continue;
+        const end = seen.verdict ? yield* readTurnEnd(sql, threadId, seen.turnId) : undefined;
         seenByThread.delete(threadId);
-        if (!seen.verdict) continue;
+        if (!end) continue;
         yield* report("cleared", {
           threadId,
           turnId: seen.turnId,
@@ -151,6 +200,8 @@ export const StuckTurnLogLive = Layer.effectDiscard(
           mismatchMs: now - seen.firstSeenAt,
           savedStatus: row?.status ?? "deleted",
           savedTurnId: row?.turnId ?? null,
+          savedUpdatedAt: row?.updatedAt ?? null,
+          ...end,
           heldBy: seen.heldBy,
         });
       }
@@ -166,9 +217,12 @@ export const StuckTurnLogLive = Layer.effectDiscard(
         const claude = row.provider === "claudeAgent";
         const guards = { onTime, drained, unchanged: seen.state === row.state, ...row.guards };
         seen.state = row.state;
+        seen.firstSeenAt = Math.min(seen.firstSeenAt, now);
         if (seen.verdict === "would-close") continue;
         const failed = Object.entries(guards).filter(([, held]) => !held);
-        for (const [name] of failed) seen.heldBy[name] = (seen.heldBy[name] ?? 0) + 1;
+        if (claude)
+          for (const [name] of failed)
+            for (const tally of [seen.heldBy, counts.heldBy]) tally[name] = (tally[name] ?? 0) + 1;
         const verdict = !claude ? "mismatch" : failed.length > 0 ? "held" : "would-close";
         if (seen.verdict === verdict) continue;
         const waitingMessages = yield* countWaitingMessages(sql, row.threadId, row.startedAt);
@@ -177,7 +231,7 @@ export const StuckTurnLogLive = Layer.effectDiscard(
           threadId: row.threadId,
           turnId: row.turnId,
           provider: row.provider,
-          turnAgeMs: now - Date.parse(row.startedAt),
+          turnAgeMs: Math.max(0, now - Date.parse(row.startedAt)),
           mismatchMs: now - seen.firstSeenAt,
           startedBy: row.startedBy,
           waitingMessages,
@@ -186,9 +240,13 @@ export const StuckTurnLogLive = Layer.effectDiscard(
       }
     });
 
+    // One small append, so shutdown never waits for a check, the queue or the database.
+    yield* Effect.addFinalizer(() =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) => saveCounts(now, true)),
+    );
     yield* forkParked(
       check.pipe(
-        Effect.ignoreCause({ log: true, message: "provider.turn.stuck.check-failed" }),
+        Effect.catchCause((cause) => report("check-failed", { errorTag: causeErrorTag(cause) })),
         Effect.repeat(Schedule.spaced(CHECK_INTERVAL_MS)),
       ),
     );

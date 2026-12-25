@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -15,6 +19,7 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
@@ -39,9 +44,11 @@ import { registerDrain, serviceDrain } from "../serviceDrain.ts";
 import { ProviderRuntimeIngestionService } from "./Services/ProviderRuntimeIngestion.ts";
 import {
   CHECK_INTERVAL_MS,
+  COUNTS_INTERVAL_MS,
   countWaitingMessages,
   DRAIN_TIMEOUT_MS,
   readSavedSessions,
+  readTurnEnd,
   StuckTurnLogLive,
 } from "./StuckTurnLog.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
@@ -50,6 +57,7 @@ const at = (minutes: number) => DateTime.formatIso(DateTime.makeUnsafe(minutes *
 const claude = ProviderDriverKind.make("claudeAgent");
 const thread = ThreadId.make("thread");
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeJson = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSettings = Schema.decodeSync(ClaudeSettings);
 
 type Line = { readonly event: string; readonly fields: Record<string, unknown> };
@@ -120,8 +128,15 @@ const makeHarness = Effect.gen(function* () {
     drains: 0,
     queries: 0,
     frozenMs: 0,
+    /** Statements containing this text fail. */
+    failing: "",
   };
   const liveness = ThreadBackgroundLiveness.make();
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "stuck-turn-log-"));
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+  );
+  const logsDir = NodePath.join(root, "logs");
   const logger = Logger.make(({ message }) => {
     const [event, fields] = Array.isArray(message) ? message : [message];
     if (String(event).startsWith("provider.turn.stuck."))
@@ -138,6 +153,7 @@ const makeHarness = Effect.gen(function* () {
   const spiedSql = new Proxy(sql, {
     apply: (target, self, args) => {
       state.queries += 1;
+      if (state.failing && String(args[0]).includes(state.failing)) return Effect.die("broken");
       return Reflect.apply(target, self, args);
     },
   });
@@ -157,6 +173,10 @@ const makeHarness = Effect.gen(function* () {
       Layer.mergeAll(
         Layer.succeed(SqlClient.SqlClient, spiedSql),
         Layer.succeed(Clock.Clock, wallClock),
+        Layer.succeed(
+          ServerConfig.ServerConfig,
+          only<ServerConfig.ServerConfig["Service"]>({ logsDir }),
+        ),
         Layer.succeed(
           ProviderService,
           only<ProviderServiceShape>({ listSessions: () => Effect.sync(() => state.sessions) }),
@@ -180,6 +200,13 @@ const makeHarness = Effect.gen(function* () {
     spans,
     state,
     liveness,
+    logsDir,
+    /** What stuck-turns.ndjson holds, oldest first. */
+    saved: () =>
+      NodeFS.readFileSync(NodePath.join(logsDir, "stuck-turns.ndjson"), "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => decodeJson(line) as Record<string, unknown>),
     events: () => lines.map((line) => line.event),
     /** Starts one server's log. It checks at once. */
     start: Effect.gen(function* () {
@@ -260,6 +287,8 @@ describe("StuckTurnLog", () => {
       assert.lengthOf(saved, 1);
       assert.include(saved[0], "provider.turn.stuck.would-close");
       assert.include(saved[0], "waitingMessages");
+      assert.deepEqual(h.saved(), [{ at: at(13), event: "would-close", ...h.lines[0]!.fields }]);
+      assert.deepEqual(NodeFS.readdirSync(h.logsDir), ["stuck-turns.ndjson"]);
       const logged = encodeJson(h.lines);
       assert.include(logged, thread);
       assert.notInclude(logged, "SECRET");
@@ -456,24 +485,61 @@ describe("StuckTurnLog", () => {
         // A short turn or a replaced session since the last check.
         h.state.sessions = [session(thread, { updatedAt: at(14) })];
         yield* h.next;
-        h.state.sessions = [session(thread, { createdAt: at(17), updatedAt: at(14) })];
+        const replaced = session(thread, { createdAt: at(17), updatedAt: at(14) });
+        h.state.sessions = [replaced];
+        yield* h.next;
+        const work = ProviderInstanceId.make("claude-work");
+        h.state.sessions = [{ ...replaced, providerInstanceId: work }];
         yield* h.next;
         assert.deepEqual(h.events(), ["held"]);
         yield* h.next;
         assert.deepEqual(h.events(), ["held", "would-close"]);
-        assert.deepEqual(h.lines[1]!.fields.heldBy, { unchanged: 3 });
+        assert.deepEqual(h.lines[1]!.fields.heldBy, { unchanged: 4 });
       }));
 
-    test("is held after the server was frozen or asleep between checks", (h) =>
+    for (const [name, frozenMs, first] of [
+      ["accepts a check exactly at the late limit", 40_000, "would-close"],
+      ["is held just past the late limit", 40_001, "held"],
+      ["is held after the server was frozen or asleep", 60 * 60_000, "held"],
+      ["is held after the clock moved backwards", -60 * 60_000, "held"],
+    ] as const)
+      test(name, (h) =>
+        Effect.gen(function* () {
+          yield* stick();
+          yield* h.start;
+          h.state.frozenMs = frozenMs;
+          yield* h.next;
+          assert.deepEqual(h.events(), [first]);
+          assert.deepEqual(h.lines[0]!.fields.heldBy, first === "held" ? { onTime: 1 } : {});
+          yield* h.next;
+          assert.equal(h.events().at(-1), "would-close");
+          for (const { fields } of h.lines) {
+            assert.isAtLeast(fields.turnAgeMs as number, 0);
+            assert.isAtLeast(fields.mismatchMs as number, 0);
+          }
+        }),
+      );
+
+    test("is held by an unreadable payload, without stopping checks for other threads", (h) =>
       Effect.gen(function* () {
         yield* stick();
+        yield* stick("other");
+        yield* stick("empty");
+        yield* h.sql`UPDATE provider_session_runtime SET runtime_payload_json = '{broken'
+          WHERE thread_id = ${thread}`;
+        yield* h.sql`UPDATE provider_session_runtime SET runtime_payload_json = NULL
+          WHERE thread_id = 'empty'`;
+        h.state.sessions = [thread, "other", "empty"].map((id) => session(ThreadId.make(id)));
         yield* h.start;
-        h.state.frozenMs = 60 * 60_000;
         yield* h.next;
-        assert.deepEqual(h.events(), ["held"]);
-        assert.deepEqual(h.lines[0]!.fields.heldBy, { onTime: 1 });
-        yield* h.next;
-        assert.deepEqual(h.events(), ["held", "would-close"]);
+        assert.sameDeepMembers(
+          h.lines.map((line) => [line.event, line.fields.threadId, line.fields.heldBy]),
+          [
+            ["held", thread, { noServerUpdate: 1 }],
+            ["would-close", "other", {}],
+            ["would-close", "empty", {}],
+          ],
+        );
       }));
   });
 
@@ -552,7 +618,62 @@ describe("StuckTurnLog", () => {
         mismatchMs: 2 * CHECK_INTERVAL_MS,
         savedStatus: "ready",
         savedTurnId: null,
+        savedUpdatedAt: at(1),
+        turnState: "running",
+        turnEndedAt: null,
         heldBy: {},
+      });
+    }));
+
+  test("tells a late turn end from a stuck turn that was replaced", (h) =>
+    Effect.gen(function* () {
+      yield* stick("late");
+      yield* stick("replaced");
+      yield* stick("resumed");
+      const all = ["late", "replaced", "resumed"].map((id) => session(ThreadId.make(id)));
+      h.state.sessions = all;
+      yield* h.start;
+      yield* h.next;
+      const verdictAt = h.saved()[0]!.at as string;
+      // What the projection saves: the provider's end time, or the time the next turn took over.
+      const end = (id: string, endedAt: string) =>
+        h.sql`UPDATE projection_turns SET state = 'completed', completed_at = ${endedAt}
+          WHERE thread_id = ${id}`;
+      yield* end("late", at(9));
+      yield* end("replaced", at(15));
+      yield* h.sql`UPDATE projection_thread_sessions SET active_turn_id = 'next', updated_at = ${at(15)}
+        WHERE thread_id IN ('late', 'replaced')`;
+      h.state.sessions = all.map((one) => ({
+        ...one,
+        status: "running",
+        activeTurnId: TurnId.make(one.threadId === "resumed" ? "turn" : "next"),
+      }));
+      yield* h.next;
+      const cleared = new Map(
+        h
+          .saved()
+          .filter((line) => line.event === "cleared")
+          .map((line) => [line.threadId, line]),
+      );
+      const shared = {
+        savedStatus: "running",
+        savedTurnId: "next",
+        savedUpdatedAt: at(15),
+        turnState: "completed",
+      };
+      assert.include(cleared.get("late"), { ...shared, turnEndedAt: at(9) });
+      assert.include(cleared.get("replaced"), { ...shared, turnEndedAt: at(15) });
+      assert.isBelow(Date.parse(cleared.get("late")!.turnEndedAt as string), Date.parse(verdictAt));
+      assert.isAbove(
+        Date.parse(cleared.get("replaced")!.turnEndedAt as string),
+        Date.parse(verdictAt),
+      );
+      // The same turn came back to life.
+      assert.include(cleared.get("resumed"), {
+        savedStatus: "running",
+        savedTurnId: "turn",
+        turnState: "running",
+        turnEndedAt: null,
       });
     }));
 
@@ -580,7 +701,7 @@ describe("StuckTurnLog", () => {
       yield* stick();
       const first = yield* h.start;
       yield* h.next;
-      yield* Scope.close(first, yield* Effect.exit(Effect.void));
+      yield* Scope.close(first, Exit.void);
       h.state.sessions = [];
       yield* h.start;
       yield* h.next;
@@ -625,16 +746,97 @@ describe("StuckTurnLog", () => {
       assert.notProperty(h.lines[0]!.fields, "guards");
     }));
 
-  test("keeps checking after a check fails", (h) =>
+  test("saves the kind of error when a check fails, then keeps checking", (h) =>
     Effect.gen(function* () {
       yield* stick();
       yield* h.start;
-      h.state.drain = Effect.die("broken");
+      h.state.drain = Effect.die(new TypeError("SECRET /home/me"));
       yield* h.next;
-      assert.deepEqual(h.events(), ["check-failed"]);
+      yield* h.sql`ALTER TABLE projection_turns RENAME TO SECRET_turns`;
+      yield* h.next;
+      yield* h.sql`ALTER TABLE SECRET_turns RENAME TO projection_turns`;
       h.state.drain = Effect.void;
       yield* h.next;
-      assert.deepEqual(h.events(), ["check-failed", "would-close"]);
+      assert.deepEqual(h.events(), ["check-failed", "check-failed", "would-close"]);
+      assert.deepEqual(h.saved().slice(0, 2), [
+        { at: at(13), event: "check-failed", errorTag: "Die" },
+        { at: at(16), event: "check-failed", errorTag: "SqlError" },
+      ]);
+      assert.notInclude(encodeJson(h.saved()), "SECRET");
+    }));
+
+  test("keeps the cleared line when reading the turn's end fails", (h) =>
+    Effect.gen(function* () {
+      yield* stick();
+      yield* h.start;
+      yield* h.next;
+      yield* h.sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL`;
+      h.state.failing = "completed_at";
+      yield* h.next;
+      h.state.failing = "";
+      yield* h.next;
+      assert.deepEqual(h.events(), ["would-close", "check-failed", "cleared"]);
+    }));
+
+  test("keeps checking when its own file cannot be written", (h) =>
+    Effect.gen(function* () {
+      yield* stick();
+      NodeFS.writeFileSync(h.logsDir, "a file where the folder should be");
+      const scope = yield* h.start;
+      yield* h.next;
+      yield* h.sql`UPDATE projection_thread_sessions SET active_turn_id = 'later'`;
+      yield* h.next;
+      yield* h.next;
+      assert.deepEqual(h.events(), ["would-close", "cleared", "would-close"]);
+      NodeFS.rmSync(h.logsDir);
+      yield* Scope.close(scope, Exit.void);
+      assert.deepEqual(
+        h.saved().map((line) => line.event),
+        ["counts"],
+      );
+    }));
+
+  test("saves the counts once a day and at shutdown, each for its own period", (h) =>
+    Effect.gen(function* () {
+      yield* stick();
+      yield* h.sql`UPDATE projection_threads SET pending_approval_count = 1`;
+      const scope = yield* h.start;
+      for (let index = 0; index < 3; index += 1) yield* h.next;
+      yield* h.sql`UPDATE projection_threads SET pending_approval_count = 0`;
+      for (let index = 0; index < 2; index += 1) yield* h.next;
+      yield* h.sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL`;
+      yield* TestClock.adjust(COUNTS_INTERVAL_MS - 5 * CHECK_INTERVAL_MS - 1);
+      const counts = () => h.saved().filter((line) => line.event === "counts");
+      assert.deepEqual(counts(), []);
+      yield* TestClock.adjust(1);
+      const day = 24 * 60;
+      const none = { held: 0, "would-close": 0, mismatch: 0, cleared: 0, "check-failed": 0 };
+      const first = {
+        at: at(10 + day),
+        event: "counts",
+        since: at(10),
+        shutdown: false,
+        checks: 480,
+        lines: { ...none, held: 1, "would-close": 1, cleared: 1 },
+        heldBy: { noPendingInput: 3, unchanged: 1 },
+      };
+      assert.deepEqual(counts(), [first]);
+      // Shut down in the middle of a check whose queue never empties.
+      yield* h.sql`UPDATE projection_thread_sessions SET status = 'running', active_turn_id = 'turn'`;
+      h.state.drain = Effect.never;
+      yield* h.next;
+      yield* h.next;
+      yield* Scope.close(scope, Exit.void);
+      const last = {
+        at: at(10 + day + 6),
+        event: "counts",
+        since: at(10 + day),
+        shutdown: true,
+        checks: 3,
+        lines: none,
+        heldBy: {},
+      };
+      assert.deepEqual(counts(), [first, last]);
     }));
 
   test("changes nothing whatever it logs", (h) =>
@@ -752,6 +954,7 @@ describe("StuckTurnLog", () => {
       const plans = [
         yield* planOf(readSavedSessions(h.sql, [thread, "other"])),
         yield* planOf(countWaitingMessages(h.sql, thread, at(0))),
+        yield* planOf(readTurnEnd(h.sql, thread, "turn")),
       ];
       for (const detail of plans.flat()) assert.notMatch(detail, /^SCAN/);
       assert.match(
