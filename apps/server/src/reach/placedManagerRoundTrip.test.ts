@@ -10,6 +10,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type RemoteAgentRecord,
   ThreadId,
   TurnId,
 } from "@cp/contracts";
@@ -2902,6 +2903,123 @@ for (const worker of ["home", "peer"] as const) {
             expect(yield* team.received(team.worker, "The second total")).toBe(1);
           }),
         ),
+    );
+
+  for (const waits of [false, true])
+    for (const tool of ["cp_agent_message", "cp_thread_send"] as const)
+      it.effect(
+        `an older linked manager answers a report once (${worker} worker, ${tool}, a message waits: ${waits})`,
+        () =>
+          withTeam(on, (team, link) =>
+            Effect.gen(function* () {
+              link.wire.older = true;
+              yield* reviewTurn(team);
+              if (waits) {
+                yield* link.home(team.owner.send({ threadId: team.manager, message: "Unrelated" }));
+                yield* link.home(team.owner.send({ threadId: team.manager, message: "Later" }));
+                yield* team.poll;
+              }
+              const answer = (text: string) =>
+                tool === "cp_thread_send"
+                  ? tell(team, text, "answer")
+                  : viaPeer(team, team.worker, text);
+              expect(yield* answer("The second total")).toBe("sent");
+              // Neither a repeat nor another answer to the same report goes out.
+              expect(yield* answer("The second total")).not.toBe("sent");
+              expect(yield* answer("The first total")).not.toBe("sent");
+              yield* workOff(team);
+              expect(yield* team.received(team.worker, "The second total")).toBe(1);
+              expect(yield* team.received(team.worker, "The first total")).toBe(0);
+              yield* team.finish(team.manager, "review", "Reviewed");
+              yield* team.poll;
+              if (!waits) return;
+              // Both waiting messages arrive once, in their order.
+              expect(yield* team.received(team.manager, "Unrelated")).toBe(1);
+              expect(yield* team.received(team.manager, "Later")).toBe(0);
+              yield* team.begin(team.manager, "unrelated");
+              yield* team.finish(team.manager, "unrelated", "Done");
+              yield* team.poll;
+              expect(yield* team.received(team.manager, "Unrelated")).toBe(1);
+              expect(yield* team.received(team.manager, "Later")).toBe(1);
+            }),
+          ),
+      );
+
+  // Each of these refuses for itself, so a waiting message changes neither the outcome nor its text.
+  for (const [state, text] of [
+    ["manager on hold", "on hold"],
+    ["manager stopping", "stopped or settled"],
+    ["manager stopped", "already closed"],
+    ["manager turn suppressed", "stopped or settled"],
+    ["manager ended", "stopped or settled"],
+    ["manager unconfirmed", "still confirming"],
+    ["manager moving", "moving to another machine"],
+    ["manager unknown", "No active placement"],
+    ["Project moving", "Project is moving"],
+    ["worker stopped", "was stopped"],
+    ["worker awaits approval", "awaits approval"],
+  ] as const)
+    it.effect(
+      `an older linked manager's answer is refused with and without a waiting message (${worker} worker, ${state})`,
+      () =>
+        Effect.gen(function* () {
+          const refusals: string[] = [];
+          for (const waits of [false, true])
+            yield* withTeam(on, (team, link) =>
+              Effect.gen(function* () {
+                link.wire.older = true;
+                yield* reviewTurn(team);
+                if (waits) {
+                  yield* link.home(
+                    team.owner.send({ threadId: team.manager, message: "Unrelated" }),
+                  );
+                  yield* team.poll;
+                }
+                const store = yield* RemoteAgentStore;
+                const set = (patch: (record: RemoteAgentRecord) => Partial<RemoteAgentRecord>) =>
+                  store.update(team.manager, (record) => ({ ...record, ...patch(record) }));
+                const kept = Option.getOrThrow(yield* store.get(team.manager));
+                expect(kept.queuedSends).toHaveLength(waits ? 1 : 0);
+                if (state === "manager on hold") yield* set(() => ({ waitId: "hold" }));
+                if (state === "manager stopping") yield* set(() => ({ stoppingAt: TEST_NOW }));
+                if (state === "manager stopped") yield* link.home(team.owner.stop(team.manager));
+                if (state === "manager turn suppressed")
+                  yield* set(({ inFlight }) => ({
+                    inFlight: inFlight && { ...inFlight, suppressed: true },
+                  }));
+                if (state === "manager ended") yield* set(() => ({ endedAt: TEST_NOW }));
+                if (state === "manager unconfirmed")
+                  yield* set(() => ({ unreachableSince: TEST_NOW, lastPhase: "stale" }));
+                if (state === "manager moving")
+                  yield* set(() => ({
+                    handoff: {
+                      waitId: "move",
+                      destinationId: "office",
+                      projectId: "peer-project",
+                      sourceRoot: "/work/acme",
+                      targetRoot: "/office/acme",
+                      branch: "main",
+                      commit: "c".repeat(40),
+                      digest: "d",
+                      createdAt: TEST_NOW,
+                    },
+                  }));
+                if (state === "manager unknown") yield* store.remove(team.manager);
+                if (state === "Project moving") {
+                  const sql = yield* SqlClient.SqlClient;
+                  yield* sql`INSERT INTO project_move_fences (project_id, move_id) VALUES (${kept.homeProjectId}, 'move')`;
+                }
+                if (state === "worker stopped") yield* team.enter(team.worker, "stopped");
+                if (state === "worker awaits approval") yield* team.enter(team.worker, "approval");
+                const refused = yield* tell(team, "The second total", "answer");
+                expect(refused).not.toBe("sent");
+                expect(refused).toContain(text);
+                refusals.push(refused);
+                expect(yield* team.received(team.worker, "The second total")).toBe(0);
+              }),
+            );
+          expect(refusals[1]).toBe(refusals[0]);
+        }),
     );
 
   it.effect(

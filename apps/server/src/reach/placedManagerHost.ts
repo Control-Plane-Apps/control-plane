@@ -462,8 +462,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         );
       const inactive = repeated && manager ? inactiveManager(manager) : null;
       if (inactive) return yield* refuse(inactive);
-      // A claimed answer stays bound to its report while later ones wait.
-      if (repeated && manager?.queuedSends.length && !(answer && target.instruction))
+      // An answer stays bound to its report while later ones wait.
+      if (repeated && manager?.queuedSends.length && !answer)
         return yield* refuse(
           `${agent} is still yours, but another message is waiting for you, so this turn can no longer answer its report. This is temporary. End your turn: the waiting message starts your next one, and you can send this then.`,
         );
