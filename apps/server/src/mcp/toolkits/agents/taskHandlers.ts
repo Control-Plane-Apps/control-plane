@@ -58,11 +58,12 @@ import * as OrchestrationEngine from "../../../orchestration/Services/Orchestrat
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEventStore } from "../../../persistence/Services/OrchestrationEventStore.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
-import { Reach, type ReachMachine } from "../../../reach/Reach.ts";
+import { Reach } from "../../../reach/Reach.ts";
 import {
   ThreadFindResult as ReachFindResult,
   ThreadSendResult as ReachThreadSendResult,
 } from "../../../reach/reachProtocol.ts";
+import { withSendDeadline } from "../../../agentMachines/patientShell.ts";
 import { TaskSyncService } from "../../../taskSync/TaskSyncService.ts";
 import { taskListElsewhere } from "../../../reach/taskAuthority.ts";
 import { TaskCommitmentRollover } from "../../../orchestration/TaskCommitmentRollover.ts";
@@ -359,6 +360,8 @@ export function planTaskReorder(
   );
 }
 
+/** How long finding the receiver on linked machines may take, so its message still has time. */
+const FIND_BUDGET_MS = 10_000;
 const CURSOR_PATTERN = /^o(\d+)$/;
 
 export const makeTaskHandlers = Effect.gen(function* () {
@@ -376,15 +379,24 @@ export const makeTaskHandlers = Effect.gen(function* () {
     Effect.gen(function* () {
       const known = yield* reach.locateThread(threadId);
       if (Option.isSome(known)) return known;
-      for (const machine of yield* reach.machines) {
-        const found = yield* reach
-          .call(machine, "thread.find", { ref: threadId }, callerRef, ReachFindResult)
-          .pipe(Effect.option);
-        if (Option.isSome(found) && found.value.matches.some((m) => m.threadId === threadId)) {
-          return Option.some(machine);
-        }
-      }
-      return Option.none<ReachMachine>();
+      const found = yield* Effect.forEach(
+        yield* reach.machines,
+        (machine) =>
+          reach
+            .call(machine, "thread.find", { ref: threadId }, callerRef, ReachFindResult)
+            .pipe(
+              Effect.option,
+              Effect.map(
+                Option.flatMap(({ matches }) =>
+                  matches.some((match) => match.threadId === threadId)
+                    ? Option.some(machine)
+                    : Option.none(),
+                ),
+              ),
+            ),
+        { concurrency: 4 },
+      );
+      return Option.firstSomeOf(found);
     });
   // Optional like Task Sync: the live toolkit always has it (handlers.ts).
   const eventStore = yield* Effect.serviceOption(OrchestrationEventStore);
@@ -1333,13 +1345,29 @@ export const makeTaskHandlers = Effect.gen(function* () {
               }
             }
           });
+        // Every machine is asked once, for all tasks together, so the messages still have time.
+        const targetKey = (task: Task) =>
+          input.to === "coordinator" ? (input.projectId ?? task.links?.projectId ?? "") : "";
+        const wanted = new Map<string, Task>();
+        for (const taskId of taskIds) {
+          const task = yield* findTask(taskId);
+          if (task !== undefined) wanted.set(targetKey(task), task);
+        }
+        const targets = new Map(
+          yield* Effect.forEach(
+            wanted,
+            ([key, task]) => targetFor(task).pipe(Effect.map((target) => [key, target] as const)),
+            { concurrency: 4 },
+          ).pipe((find) => withSendDeadline(find, FIND_BUDGET_MS)),
+        );
         const outcome = yield* eachTask(taskIds, (taskId) =>
           Effect.gen(function* () {
             const stored = yield* findTask(taskId);
             if (stored === undefined) {
               return yield* new AgentToolFailedError({ detail: "That task no longer exists." });
             }
-            const handoff = yield* targetFor(stored);
+            const target = targets.get(targetKey(stored));
+            const handoff = target === undefined ? yield* targetFor(stored) : target;
             if (typeof handoff === "string") {
               return yield* new AgentToolFailedError({ detail: handoff });
             }
@@ -1371,53 +1399,64 @@ export const makeTaskHandlers = Effect.gen(function* () {
           if (threadId === undefined || threadId === callerId) continue;
           byThread.set(threadId, [...(byThread.get(threadId) ?? []), entry.taskId]);
         }
-        const delivered: ThreadId[] = [];
-        for (const [threadId, ids] of byThread) {
-          const last = (yield* findTask(ids.at(-1)!))?.handoff;
-          if (last === undefined) continue;
-          if (last.machine !== undefined) {
-            // On a linked machine: the message goes there; the tasks stay here.
-            const tasks = (yield* Effect.forEach(ids, findTask)).filter(
-              (task): task is Task => task !== undefined,
-            );
-            const text = taskHandoffMessage(tasks, {
-              project: (id) => liveProjects.find((project) => project.id === id)?.title,
-            });
-            yield* reach
-              .call(
+        const deliver = (threadId: string, ids: ReadonlyArray<TaskId>) =>
+          Effect.gen(function* () {
+            const last = (yield* findTask(ids.at(-1)!))?.handoff;
+            if (last === undefined) return false;
+            if (last.machine !== undefined) {
+              // On a linked machine: the message goes there; the tasks stay here.
+              const tasks = (yield* Effect.forEach(ids, findTask)).filter(
+                (task): task is Task => task !== undefined,
+              );
+              const text = taskHandoffMessage(tasks, {
+                project: (id) => liveProjects.find((project) => project.id === id)?.title,
+              });
+              yield* reach.call(
                 last.machine,
                 "task.deliver",
                 { threadId, text },
                 callerRef,
                 ReachThreadSendResult,
-              )
-              .pipe(
-                Effect.mapError(
-                  (error) =>
-                    new AgentToolFailedError({
-                      detail: `The tasks were handed off, but the handoff message was not sent: ${error.detail}`,
-                    }),
-                ),
               );
-            delivered.push(ThreadId.make(threadId));
-            continue;
-          }
-          const uuid = yield* crypto.randomUUIDv4.pipe(Effect.orDie);
-          yield* dispatch(
-            {
-              type: "task.agent.handoff",
-              commandId: CommandId.make(taskHandoffDeliveryId(threadId, uuid)),
-              taskId: ids.at(-1)!,
-              actorThreadId: callerId,
-              handoff: last,
-              deliver: { taskIds: ids },
-              createdAt: iso,
-            },
-            "The tasks were handed off, but the handoff message was not sent.",
-          );
-          delivered.push(ThreadId.make(threadId));
+              return true;
+            }
+            const uuid = yield* crypto.randomUUIDv4.pipe(Effect.orDie);
+            yield* dispatch(
+              {
+                type: "task.agent.handoff",
+                commandId: CommandId.make(taskHandoffDeliveryId(threadId, uuid)),
+                taskId: ids.at(-1)!,
+                actorThreadId: callerId,
+                handoff: last,
+                deliver: { taskIds: [...ids] },
+                createdAt: iso,
+              },
+              "It was not sent.",
+            );
+            return true;
+          });
+        const sent = yield* Effect.forEach(
+          byThread,
+          ([threadId, ids]) =>
+            Effect.result(deliver(threadId, ids)).pipe(
+              Effect.map((result) => ({ threadId: ThreadId.make(threadId), result })),
+            ),
+          { concurrency: "unbounded" },
+        );
+        const problems = sent.flatMap(({ threadId, result }) =>
+          Result.isFailure(result)
+            ? [`The handoff message to thread ${threadId}: ${result.failure.detail}`]
+            : [],
+        );
+        if (problems.length > 0) {
+          return yield* new AgentToolFailedError({
+            detail: `The tasks were handed off; do not hand them off again. ${problems.join(" ")}`,
+          });
         }
+        const delivered = sent.flatMap(({ threadId, result }) =>
+          Result.isSuccess(result) && result.success ? [threadId] : [],
+        );
         return { ...outcome, ...(delivered.length > 0 ? { delivered } : {}) };
-      }),
+      }).pipe((call) => withSendDeadline(call)),
   } satisfies TaskHandlers;
 });

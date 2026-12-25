@@ -113,7 +113,7 @@ const harness = (
     afterDispatch?: () => Effect.Effect<void>;
     afterWorkspace?: () => void;
     afterShell?: (machineId: string) => void;
-    duringShell?: () => Effect.Effect<unknown>;
+    duringShell?: () => Effect.Effect<unknown, PeerError>;
     coordinator?: () => ThreadId | undefined;
   },
   agentTurns?: OrchestrationThreadDetailPage["agentTurns"],
@@ -1302,7 +1302,7 @@ describe("RemoteAgents.find, list", () => {
             const silent = (yield* Clock.currentTimeMillis) - started < 15_000;
             yield* Effect.sleep(PEER_REQUEST_TIMEOUT);
             if (silent) return yield* new PeerError({ kind: "timeout", detail: "No answer." });
-          }) as Effect.Effect<void>,
+          }),
         afterDispatch: () => Effect.sleep(TURN_DISPATCH_TIMEOUT),
       });
       const error = yield* run(

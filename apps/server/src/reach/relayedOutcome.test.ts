@@ -222,7 +222,7 @@ for (const { name, arrives, refused, restart, report } of [
             { threadId: WORKER, threadTitle: "Worker" },
             Schema.Unknown,
           )
-          .pipe(Effect.flip),
+          .pipe(Effect.asVoid, Effect.flip),
       );
       expect(told.uncertain).toBe(true);
       expect(told.detail).toContain("the outcome follows in this thread");

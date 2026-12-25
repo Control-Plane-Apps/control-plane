@@ -19,8 +19,10 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -41,6 +43,8 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { epochMs, sendDeadline } from "../../../agentMachines/patientShell.ts";
+import { Reach, ReachError, unlinkedReach } from "../../../reach/Reach.ts";
 import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import { setTaskAuthority } from "../../../reach/taskAuthority.ts";
 import {
@@ -1790,6 +1794,71 @@ describe("cp_task_handoff", () => {
       }),
     ),
   );
+});
+
+describe("handoffs to linked machines", () => {
+  const MACHINES = ["one", "two", "three"].map((id) => ({ id, label: id }));
+  const FAR = ThreadId.make("far-agent");
+  const failed = (machine: { id: string; label: string }, detail: string) =>
+    new ReachError({ kind: "timeout", machineId: machine.id, machineLabel: machine.label, detail });
+
+  it.effect("asks every machine once for all tasks, within the time a tool may take", () => {
+    const asked: Array<string> = [];
+    const layer = TestLayer.pipe(
+      Layer.provide(
+        Layer.succeed(Reach, {
+          ...unlinkedReach,
+          machines: Effect.succeed(MACHINES),
+          call: (machine, op) =>
+            Effect.gen(function* () {
+              asked.push(`${op} ${machine.id}`);
+              // The first two never answer; the third has the thread but does not confirm.
+              if (op === "thread.find" && machine.id === "three")
+                return { matches: [{ threadId: FAR }] };
+              yield* Effect.sleep((yield* sendDeadline(60_000)) - (yield* epochMs));
+              return yield* failed(machine, "It is unknown whether it arrived.");
+            }) as never,
+        }),
+      ),
+    );
+    return TestClock.setTime(Date.parse(NOW)).pipe(
+      Effect.andThen(seed),
+      Effect.andThen(
+        Effect.gen(function* () {
+          useAssistant({ tasks: "edit" });
+          yield* addTask("t2", "Book flights", { kind: "backlog", horizon: null });
+          const fiber = yield* Effect.forkChild(
+            tools
+              .handoff(ASSISTANT, {
+                taskIds: [TaskId.make("t2"), TaskId.make("user-task")],
+                to: "agent",
+                threadId: FAR,
+              })
+              .pipe(Effect.result),
+          );
+          const start = yield* epochMs;
+          while (fiber.pollUnsafe() === undefined) {
+            yield* TestClock.adjust("1 second");
+            for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+          }
+          expect((yield* epochMs) - start).toBeLessThanOrEqual(30_000);
+          const result = yield* Fiber.join(fiber);
+          const text = Result.isFailure(result) ? String(result.failure) : "";
+          expect(text).toContain("The tasks were handed off; do not hand them off again.");
+          expect(text).toContain("It is unknown whether it arrived.");
+          expect(text).not.toContain("not sent");
+          expect(asked).toEqual([
+            "thread.find one",
+            "thread.find two",
+            "thread.find three",
+            "task.deliver three",
+          ]);
+          expect((yield* storedTask("t2"))?.handoff).toMatchObject({ threadId: FAR });
+        }),
+      ),
+      Effect.provide(layer),
+    );
+  });
 });
 
 describe("handoff messages", () => {

@@ -245,7 +245,7 @@ describe("Reach.call", () => {
         unsent: false,
       });
       script(lost(), answered(state("running")), answered(state("unknown")));
-      expect(yield* restarted.resolveSend(open!)).toBeNull();
+      expect(yield* restarted.resolveSend(open!)).toBe("silent");
       expect(yield* restarted.resolveSend(open!)).toBeNull();
       expect(yield* restarted.resolveSend(open!)).toEqual({ kind: "not-delivered" });
       expect(sentOps()).toEqual(["outcome", "outcome", "outcome"]);
@@ -357,6 +357,61 @@ describe("Reach.call", () => {
     }).pipe(Effect.provide(TestLayer)),
   );
 
+  it.effect("no trace of a message proves that it did not arrive only while it is recent", () =>
+    Effect.gen(function* () {
+      const reach = yield* makeReach;
+      const day = 24 * 60 * 60 * 1000;
+      for (const [later, kind] of [
+        [day / 2, "not-delivered"],
+        [day, "uncertain"],
+        [5 * day, "uncertain"],
+        // This machine's clock was set back after it sent the message.
+        [-5 * day, "uncertain"],
+      ] as const) {
+        yield* TestClock.setTime(10 * day);
+        script(lost());
+        yield* overTime(
+          reach.call(machine, "agent.peers", message, caller, Schema.Number).pipe(Effect.flip),
+        );
+        const [open] = yield* reach.unsettledSends;
+        yield* TestClock.setTime(Date.parse(open!.sentAt) + later);
+        script(answered(state("unknown")));
+        expect(yield* reach.resolveSend(open!), `${later}`).toEqual({ kind });
+        yield* reach.forgetSend(open!.requestId);
+      }
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
+  it.effect("a jump of the clock never deletes the receipt of a recent message", () =>
+    Effect.gen(function* () {
+      const receipts = makeReachReceipts(yield* SqlClient.SqlClient);
+      const receive = (requestId: string) =>
+        receipts.once(
+          {
+            op: "agent.peers",
+            requestId,
+            caller: { ...caller, environmentId: "env-worker", label: "Worker" },
+            input: message,
+          },
+          Effect.succeed({ ok: true, result: 1 }),
+        );
+      const first = receipts.outcome("env-worker", {
+        requestId: "first",
+        op: "agent.peers",
+        inputHash: reachInputHash(message),
+      });
+      yield* receive("first");
+      yield* TestClock.adjust("30 days");
+      yield* receive("second");
+      yield* TestClock.adjust("2 days");
+      yield* receive("third");
+      expect(yield* first).toMatchObject({ state: "done" });
+      yield* TestClock.adjust("2 days");
+      yield* receive("fourth");
+      expect(yield* first).toEqual({ state: "unknown" });
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
   it.effect("a cancelled call leaves its outcome to the bridge", () =>
     Effect.gen(function* () {
       const reach = yield* makeReach;
@@ -463,8 +518,9 @@ describe("Reach.call", () => {
         const [open] = yield* (yield* makeReach).unsettledSends;
         expect(open).toMatchObject({ relay });
         script(answered(done));
-        const outcome = yield* reach.resolveSend(open!);
-        yield* reach.settleRelay(open!, outcome!);
+        const outcome = { kind: "delivered", result: 1 } as const;
+        expect(yield* reach.resolveSend(open!)).toEqual(outcome);
+        yield* reach.settleRelay(open!, outcome);
         const settled = { state: "done", response: { ok: true, result: 1 } };
         expect(yield* receipts.outcome(relay.callerId, asked)).toEqual(settled);
         // A known answer stays.

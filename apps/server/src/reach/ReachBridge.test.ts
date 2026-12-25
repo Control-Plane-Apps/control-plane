@@ -144,8 +144,8 @@ describe("ReachBridge", () => {
         const open = new Map(
           [send("a"), send("b"), send("c"), send("d")].map((item) => [item.requestId, item]),
         );
-        const outcomes = new Map<string, SendOutcome | null>([
-          ["a", null],
+        const outcomes = new Map<string, SendOutcome | "silent" | null>([
+          ["a", "silent"],
           ["b", { kind: "not-delivered" }],
           ["c", { kind: "refused", detail: "It is settled." }],
           ["d", { kind: "uncertain" }],
@@ -304,6 +304,74 @@ describe("ReachBridge", () => {
     ),
   );
 
+  it.effect("a message without an outcome, or whose Project moves, holds up no other report", () =>
+    run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const other = ThreadId.make("other");
+        yield* dispatch({
+          type: "project.create",
+          commandId: CommandId.make("p2"),
+          projectId: ProjectId.make("p2"),
+          title: "Other",
+          workspaceRoot: "/tmp/other",
+          createdAt: AT,
+        });
+        yield* dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("t2"),
+          threadId: other,
+          projectId: ProjectId.make("p2"),
+          title: "Other",
+          modelSelection: { instanceId: CODEX, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: AT,
+        });
+        yield* sql`INSERT INTO project_move_fences (project_id, move_id) VALUES ('p2', 'move')`;
+        const open = new Map(
+          [
+            { ...openSend, requestId: "running" },
+            { ...openSend, requestId: "moving", op: "thread.send", threadId: other },
+            { ...openSend, requestId: "last", op: "thread.send" },
+          ].map((send) => [send.requestId, send]),
+        );
+        const asked: Array<string> = [];
+        const bridge = yield* makeReachBridge.pipe(
+          Effect.updateService(Reach, (reach) => ({
+            ...reach,
+            unsettledSends: Effect.sync(() => [...open.values()]),
+            resolveSend: ({ requestId }: OpenSend) =>
+              Effect.sync((): SendOutcome | null => {
+                asked.push(requestId);
+                return requestId === "running" ? null : { kind: "delivered", result: 1 };
+              }),
+            forgetSend: (requestId: string) => Effect.sync(() => void open.delete(requestId)),
+          })),
+        );
+        yield* bridge.pollOnce;
+        yield* bridge.pollOnce;
+        expect(asked).toEqual(["running", "moving", "last"]);
+        expect([...open.keys()]).toEqual(["running", "moving"]);
+        expect(yield* assistantMessages).toHaveLength(1);
+
+        const reports = sql`SELECT text FROM projection_thread_messages WHERE thread_id = 'other'`;
+        yield* TestClock.adjust("2 minutes");
+        yield* bridge.pollOnce;
+        expect(yield* reports).toEqual([]);
+        yield* sql`DELETE FROM project_move_fences`;
+        for (let pass = 0; pass < 3; pass++) {
+          yield* TestClock.adjust("2 minutes");
+          yield* bridge.pollOnce;
+        }
+        expect(yield* reports).toEqual([{ text: expect.stringContaining("it was carried out") }]);
+        expect(asked.filter((id) => id === "moving")).toHaveLength(1);
+      }),
+    ),
+  );
+
   it.effect("a report that could not be stored is kept, and tried again after a pause", () =>
     run(
       Effect.gen(function* () {
@@ -327,7 +395,7 @@ describe("ReachBridge", () => {
         yield* TestClock.adjust("10 seconds");
         yield* bridge.pollOnce;
         yield* bridge.pollOnce;
-        expect(state).toEqual({ open: false, asked: 2 });
+        expect(state).toEqual({ open: false, asked: 1 });
         expect(yield* assistantMessages).toHaveLength(1);
       }),
     ),

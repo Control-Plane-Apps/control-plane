@@ -245,6 +245,7 @@ describe("postPeerReach", () => {
           ),
         ),
       ),
+      Effect.asVoid,
       Effect.flip,
       Effect.map(({ kind, code }) => ({ kind, code })),
     );

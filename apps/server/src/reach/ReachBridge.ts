@@ -342,39 +342,72 @@ export const makeReachBridge = Effect.gen(function* () {
       if (projectId !== null) yield* reactor.enqueueProject(projectId);
     });
 
-  const sendChecks = new Map<string, { at: number; tries: number }>();
-  const checkLater = (machineId: string) =>
+  // When to look again, by machine that gave no answer and by message without an outcome.
+  // `outcome`: already known, but its report could not be stored yet.
+  const sendChecks = new Map<string, { at: number; tries: number; outcome?: SendOutcome }>();
+  const checkLater = (key: string, outcome?: SendOutcome) =>
     Effect.gen(function* () {
-      const tries = (sendChecks.get(machineId)?.tries ?? 0) + 1;
+      const tries = (sendChecks.get(key)?.tries ?? 0) + 1;
       const delay = Duration.toMillis(REACH_BRIDGE_INTERVAL) * 2 ** tries;
-      sendChecks.set(machineId, { at: (yield* nowMs) + Math.min(BACKOFF_MAX_MS, delay), tries });
+      const at = (yield* nowMs) + Math.min(BACKOFF_MAX_MS, delay);
+      sendChecks.set(key, { at, tries, ...(outcome ? { outcome } : {}) });
     });
+  const isDue = (key: string, now: number) => (sendChecks.get(key)?.at ?? 0) <= now;
+  /** Whether a machine gave no answer, so its other messages need not be looked up now. */
+  const settleSend = (send: OpenSend, silent: boolean) =>
+    Effect.gen(function* () {
+      const { resolveSend, forgetSend } = reach;
+      const known = sendChecks.get(send.requestId)?.outcome;
+      if (!resolveSend || !forgetSend || (silent && !known && !send.unsent)) return silent;
+      const outcome = known ?? (yield* resolveSend(send));
+      if (outcome === "silent") {
+        yield* checkLater(send.machineId);
+        return true;
+      }
+      if (!known && !send.unsent) sendChecks.delete(send.machineId);
+      if (outcome === null) {
+        yield* checkLater(send.requestId);
+        return silent;
+      }
+      const reported = yield* reportSend(send, outcome).pipe(
+        Effect.as(true),
+        // Such as a Project that is being moved: it delays only its own reports.
+        Effect.catchCause((cause) =>
+          (known
+            ? Effect.void
+            : Effect.logWarning("reach send not reported", {
+                machineId: send.machineId,
+                outcome: outcome.kind,
+                cause: String(cause),
+              })
+          ).pipe(Effect.andThen(checkLater(send.requestId, outcome)), Effect.as(false)),
+        ),
+      );
+      if (reported) {
+        yield* forgetSend(send.requestId);
+        sendChecks.delete(send.requestId);
+      }
+      return silent;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("reach send not settled", {
+          machineId: send.machineId,
+          cause: String(cause),
+        }).pipe(Effect.andThen(checkLater(send.requestId)), Effect.as(silent)),
+      ),
+    );
   /** Messages whose tool call ended before their outcome was known. Never sends anything. */
   const settleSends = Effect.gen(function* () {
-    if (!reach.unsettledSends || !reach.resolveSend || !reach.forgetSend) return;
-    const { resolveSend, forgetSend } = reach;
+    if (!reach.unsettledSends) return;
     const now = yield* nowMs;
-    const due = (yield* reach.unsettledSends).filter(
-      (send) => (sendChecks.get(send.machineId)?.at ?? 0) <= now,
-    );
+    const due = (yield* reach.unsettledSends).filter((send) => isDue(send.requestId, now));
     yield* Effect.forEach(
       Map.groupBy(due, (send) => send.machineId),
       ([machineId, sends]) =>
         Effect.gen(function* () {
-          for (const send of sends) {
-            const outcome = yield* resolveSend(send);
-            if (outcome === null) return yield* checkLater(machineId);
-            yield* reportSend(send, outcome);
-            yield* forgetSend(send.requestId);
-            sendChecks.delete(machineId);
-          }
-        }).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("reach send not settled", { machineId, cause: String(cause) }).pipe(
-              Effect.andThen(checkLater(machineId)),
-            ),
-          ),
-        ),
+          let silent = !isDue(machineId, now);
+          for (const send of sends) silent = yield* settleSend(send, silent);
+        }),
       { concurrency: 4, discard: true },
     );
   });

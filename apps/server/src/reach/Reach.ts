@@ -109,9 +109,10 @@ export interface ReachShape {
   readonly unsettledSends?: Effect.Effect<ReadonlyArray<OpenSend>>;
   /**
    * Finds out what became of one, and withdraws it if it never arrived. It never
-   * sends. Null while that is still unknown.
+   * sends. Null while that is still unknown, "silent" when the machine gave no
+   * answer at all.
    */
-  readonly resolveSend?: (send: OpenSend) => Effect.Effect<SendOutcome | null>;
+  readonly resolveSend?: (send: OpenSend) => Effect.Effect<SendOutcome | "silent" | null>;
   /** Gives the outcome of a relayed message to the machine that asked for it. */
   readonly settleRelay?: (send: OpenSend, outcome: SendOutcome) => Effect.Effect<void, Error>;
   /** Its outcome was reported. */
@@ -196,7 +197,7 @@ export function reachFailureDetail(
 const REACH_SEND_BUDGET_MS = TOOL_SEND_BUDGET_MS;
 const EARLIER_CHECK_MS = 1000;
 const LOOKUP_TIMEOUT = Duration.seconds(5);
-/** After this an unreachable machine's message is reported as uncertain. */
+/** After this a message without a proven outcome is reported as uncertain. */
 export const REACH_SEND_GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
 const MAYBE_ARRIVED =
@@ -446,7 +447,7 @@ export const make = Effect.gen(function* () {
       .healthOf(machineId)
       .pipe(Effect.map(({ status }) => status === "connected" || status === "unknown"));
 
-  /** Asks the machine what became of a request. Null when it did not say. */
+  /** Asks the machine what became of a request. Null when its answer does not say. */
   const lookUp = (
     machine: ReachMachine,
     send: { readonly requestId: string; readonly op: string; readonly inputHash: string },
@@ -468,7 +469,7 @@ export const make = Effect.gen(function* () {
       // A server without this op turns the request away before reading it.
       return asked.proof === "final" && asked.error.kind === "refused"
         ? ("unsupported" as const)
-        : null;
+        : ("silent" as const);
     });
 
   /**
@@ -539,7 +540,8 @@ export const make = Effect.gen(function* () {
                 yield* settle;
                 return yield* last!;
               }
-              if (found === null || found.state === "running" || found.state === "open") continue;
+              if (found === "silent" || found === null) continue;
+              if (found.state === "running" || found.state === "open") continue;
               if (found.state === "done") return yield* finish(found.response);
               if (found.state === "mismatch") {
                 yield* settle;
@@ -628,7 +630,10 @@ export const make = Effect.gen(function* () {
         for (const { send, active } of outbox.earlier(requestId)) {
           if (rested.has(send.requestId)) continue;
           const found = active ? null : yield* lookUp(machine, send, caller, true);
-          if (found === "unsupported" || (found !== null && found.state !== "running")) {
+          if (
+            found === "unsupported" ||
+            (found !== "silent" && found !== null && found.state !== "running")
+          ) {
             rested.add(send.requestId);
             continue;
           }
@@ -725,7 +730,7 @@ export const make = Effect.gen(function* () {
       );
     });
 
-  const resolveSend = (send: OpenSend): Effect.Effect<SendOutcome | null> =>
+  const resolveSend = (send: OpenSend): Effect.Effect<SendOutcome | "silent" | null> =>
     Effect.gen(function* () {
       if (send.unsent) return { kind: "not-delivered" };
       const machine = { id: send.machineId, label: send.machineLabel };
@@ -733,11 +738,13 @@ export const make = Effect.gen(function* () {
       forgetSent(send.requestId);
       const found = yield* lookUp(machine, send, { threadId: "", threadTitle: "" }, true);
       if (found === "unsupported") return { kind: "uncertain" };
-      if (found === null || found.state === "running" || found.state === "open") {
-        const age = (yield* epochMs) - Date.parse(send.sentAt);
-        return age >= REACH_SEND_GIVE_UP_MS ? { kind: "uncertain" } : null;
-      }
-      if (found.state === "unknown") return { kind: "not-delivered" };
+      // Far in the future means this machine's clock was set back, so the real age is unknown.
+      const old = Math.abs((yield* epochMs) - Date.parse(send.sentAt)) >= REACH_SEND_GIVE_UP_MS;
+      if (found === "silent" || found === null) return old ? { kind: "uncertain" } : found;
+      if (found.state === "running" || found.state === "open")
+        return old ? { kind: "uncertain" } : null;
+      // The other side forgets what it received after a few days, so then no trace proves nothing.
+      if (found.state === "unknown") return { kind: old ? "uncertain" : "not-delivered" };
       if (found.state !== "done") return { kind: "uncertain" };
       const { response } = found;
       if (response.ok) return { kind: "delivered", result: response.result };

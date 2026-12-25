@@ -23,7 +23,11 @@ import {
 } from "./reachProtocol.ts";
 import { reachInputHash } from "./reachSent.ts";
 
-/** Longer than a caller keeps asking about a request (`REACH_SEND_GIVE_UP_MS`). */
+/**
+ * Longer than a caller takes "unknown" for proof that a request never arrived
+ * (`REACH_SEND_GIVE_UP_MS`). A receipt is kept this long twice, so that one jump
+ * of this machine's clock cannot delete a recent one.
+ */
 export const REACH_RECEIPT_KEEP_MS = 3 * 24 * 60 * 60 * 1000;
 const PRUNE_EVERY_MS = 60 * 60 * 1000;
 
@@ -121,9 +125,14 @@ export const makeReachReceipts = (
       const nowMs = DateTime.toEpochMillis(now);
       if (nowMs - (prunedAt.get(callerId) ?? 0) >= PRUNE_EVERY_MS) {
         prunedAt.set(callerId, nowMs);
+        const old = DateTime.formatIso(DateTime.makeUnsafe(nowMs - REACH_RECEIPT_KEEP_MS));
         yield* sql`DELETE FROM orchestration_command_receipts
           WHERE aggregate_kind = 'reach' AND aggregate_id = ${callerId}
-            AND accepted_at < ${DateTime.formatIso(DateTime.makeUnsafe(nowMs - REACH_RECEIPT_KEEP_MS))}`;
+            AND accepted_at < ${old} AND result_sequence = 1`;
+        // Seen as old for the first time: counted again from now.
+        yield* sql`UPDATE orchestration_command_receipts
+          SET result_sequence = 1, accepted_at = ${DateTime.formatIso(now)}
+          WHERE aggregate_kind = 'reach' AND aggregate_id = ${callerId} AND accepted_at < ${old}`;
       }
       return taken.length > 0;
     });
