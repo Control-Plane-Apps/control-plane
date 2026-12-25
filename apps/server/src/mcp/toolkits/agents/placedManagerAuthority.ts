@@ -3,6 +3,7 @@ import type {
   CommandId,
   OrchestrationProjectShell,
   OrchestrationThreadShell,
+  TurnId,
 } from "@cp/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -18,6 +19,8 @@ export interface ValidatedPlacedManager {
   readonly role: "standing";
   readonly project: OrchestrationProjectShell;
   readonly environmentId: EnvironmentId;
+  /** The turn the manager's own machine shows as running. */
+  readonly activeTurnId?: TurnId | null;
   readonly caller: Pick<
     OrchestrationThreadShell,
     "id" | "title" | "projectId" | "runtimeMode" | "modelSelection" | "createdAt" | "pinnedAt"

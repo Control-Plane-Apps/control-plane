@@ -113,6 +113,22 @@ export function agentPeerMessageId(
   return agentSendId(targetThreadId, `peer:${senderThreadId}:${uuid}`);
 }
 
+/**
+ * Message id of an automatic notice about `senderThreadId`. It is delivered like a held
+ * send. Control Plane writes it, so no agent's message budget pays for it or restarts.
+ */
+export function agentNoticeId(
+  targetThreadId: string,
+  senderThreadId: string,
+  about: string,
+): string {
+  return agentSendId(targetThreadId, `notice:${senderThreadId}:${about}`);
+}
+
+export function isAgentNoticeId(id: string): boolean {
+  return id.startsWith(AGENT_SEND_MESSAGE_PREFIX) && id.includes(":notice:");
+}
+
 /** Command id and activity id of the coordinator's heads-up about a peer message. */
 export function agentPeerFyiId(peerMessageId: string): string {
   return `cp-peer-fyi:${peerMessageId}`;

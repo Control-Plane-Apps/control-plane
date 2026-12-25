@@ -185,6 +185,13 @@ const revisionClaim = (
       ? `cp-step:${proof.step}`
       : `cp-resume:${proof.result}`;
 
+/** A claim on words said to an agent. `retry` is set once an earlier claim was refused. */
+interface Spoken {
+  readonly id: EventId;
+  readonly turnId: TurnId;
+  readonly retry: boolean;
+}
+
 const isDeferred = Schema.is(AgentCapacityDeferred);
 
 /** A message to an agent that awaits the user is held until the answer. */
@@ -421,6 +428,7 @@ const make = Effect.gen(function* () {
       intent,
       explicit,
       said,
+      spoken,
     }: {
       instruction?: Instruction | undefined;
       /** The sender chose to answer, so this stays within the agent's assignment. */
@@ -436,6 +444,8 @@ const make = Effect.gen(function* () {
       explicit?: boolean;
       /** The text of a peer message, so a manager's instruction is not repeated with it. */
       said?: string | undefined;
+      /** The record of that text which the caller already took. */
+      spoken?: Spoken | undefined;
       intent?: "bind" | "resume" | "placed-resume" | undefined;
     } = {},
   ) {
@@ -528,7 +538,8 @@ const make = Effect.gen(function* () {
     const saidOnce = (own?: { key: EventId; turnId: TurnId }) =>
       Effect.gen(function* () {
         if (!sql || !active || !wordsKey) return;
-        const said = alreadySaid(sql, sender.id, target, active, wordsKey, own?.key ?? null);
+        const claim = own?.key ?? spoken?.id ?? null;
+        const said = alreadySaid(sql, sender.id, target, active, wordsKey, claim);
         if (!(yield* toSendFailure(said)).length) return;
         if (own) yield* releaseRefused(sender.id, own);
         return yield* alreadyClaimed();
@@ -588,7 +599,11 @@ const make = Effect.gen(function* () {
     const claimStep =
       active && wordsKey
         ? saidOnce().pipe(
-            Effect.andThen(claimRevision(sender.id, target, active, { step: wordsKey })),
+            Effect.andThen(
+              spoken
+                ? Effect.succeed(spoken)
+                : claimRevision(sender.id, target, active, { step: wordsKey }),
+            ),
             Effect.flatMap((revision) => (revision ? Effect.succeed(revision) : alreadyClaimed())),
           )
         : undefined;
@@ -1244,6 +1259,31 @@ const make = Effect.gen(function* () {
 
   type Reply = Effect.Success<ReturnType<typeof resolveReply>>;
 
+  /**
+   * Records what a manager is about to say to an agent it created, before anything else
+   * happens, so the other send tool finds it. Of two sends with the same words in one turn
+   * the later one is refused. `managed` is asked only when they collide. Returns nothing
+   * for a send that keeps the rules between agents that do not manage each other.
+   */
+  const speak = Effect.fn("ThreadsToolkit.speak")(function* (
+    sender: OrchestrationThreadShell,
+    target: ThreadId,
+    message: string,
+    managed: Effect.Effect<boolean, ThreadSendFailedError>,
+  ) {
+    const active = sender.session?.activeTurnId;
+    if (!sql || !active) return undefined;
+    const step = yield* instructionDigest([sender.id, target, active, message.trim()]);
+    const spoken = yield* claimRevision(sender.id, target, active, { step });
+    if (
+      spoken &&
+      !(yield* toSendFailure(alreadySaid(sql, sender.id, target, active, step, spoken.id))).length
+    )
+      return spoken;
+    if (spoken) yield* releaseRevision(sender.id, spoken);
+    return (yield* managed) ? yield* checkReceipts(ALREADY_CLAIMED) : undefined;
+  });
+
   // What a placed manager's home cannot see: the turn that sends, and the user
   // message its limits count from. Absent when no turn runs.
   const instructionOrigin = (sender: OrchestrationThreadShell) =>
@@ -1848,16 +1888,16 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  /**
-   * Sends a peer message. It is not a request (no replyTo), so no result is
-   * owed; the recipient keeps its own runtime mode, so a peer cannot widen it.
-   */
-  const sendPeer = Effect.fn("ThreadsToolkit.sendPeer")(function* (
+  const deliverPeer = Effect.fn("ThreadsToolkit.deliverPeer")(function* (
     scope: PeerScope,
     target: PeerTarget,
     message: string,
     notify: boolean,
-    claimed?: Extract<Effect.Success<ReturnType<typeof resolveReply>>, { claim: unknown }>,
+    claimed: Extract<Reply, { claim: unknown }> | undefined,
+    mine: Instruction | undefined,
+    spoken: Spoken | undefined,
+    /** Wraps the delivery itself, so its caller knows whether the message may have left. */
+    leaving: <A, E extends object, R>(delivery: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
   ) {
     const { sender, coordinatorId } = scope;
     const said = message;
@@ -1865,6 +1905,7 @@ const make = Effect.gen(function* () {
       const reply = yield* resolveReply(sender, target.peer.threadId, target.peer.title, {
         peer: target,
         said,
+        spoken,
       });
       if (reply.completedAnswer) {
         const manager = sql && (yield* verifiedRemoteManager(sql, sender.id));
@@ -1889,6 +1930,7 @@ const make = Effect.gen(function* () {
           },
           ThreadSendResult,
         ).pipe(
+          leaving,
           Effect.tapError((error) => releaseUnsent(sender.id, reply, error)),
           Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.message })),
         );
@@ -1915,6 +1957,7 @@ const make = Effect.gen(function* () {
         AgentMessageResult,
         target.direct,
       ).pipe(
+        leaving,
         Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
       );
       return {
@@ -1943,7 +1986,8 @@ const make = Effect.gen(function* () {
         (yield* resolveReply(sender, toId, record.title, {
           peer: target,
           said,
-          mine: ownWords(scope, record, record.creatorThreadId, message),
+          spoken,
+          mine,
         }));
       // Peer budgets deduplicate identical text. Distinct questions can
       // legitimately have the same answer, including after a restart.
@@ -1975,6 +2019,7 @@ const make = Effect.gen(function* () {
               : {}),
         })
         .pipe(
+          leaving,
           // Only a matched rejected turn receipt or a cached pre-dispatch
           // refusal proves nonacceptance. Never reopen on transport failure.
           Effect.tapError((error) => {
@@ -2059,12 +2104,8 @@ const make = Effect.gen(function* () {
       peer: target,
       outgoing: message,
       said,
-      mine: ownWords(
-        scope,
-        recipient,
-        yield* toSendFailure(lineage.creatorOf(recipient.id)),
-        message,
-      ),
+      spoken,
+      mine,
     });
     // The claim of an ordinary answer already bounds it. Its ids carry that claim.
     const claim = reply.reservation?.key;
@@ -2165,7 +2206,10 @@ const make = Effect.gen(function* () {
             },
             { localAgentSender: sender.id },
           )
-      ).pipe(Effect.tapError((error) => releaseUnsent(sender.id, reply, error))),
+      ).pipe(
+        leaving,
+        Effect.tapError((error) => releaseUnsent(sender.id, reply, error)),
+      ),
     );
     const coordinatorNotified = shouldNotify
       ? yield* notifyCoordinator(
@@ -2175,6 +2219,65 @@ const make = Effect.gen(function* () {
         )
       : false;
     return result(!idle, false, coordinatorNotified);
+  });
+
+  /**
+   * Sends a peer message. It is not a request (no replyTo), so no result is
+   * owed; the recipient keeps its own runtime mode, so a peer cannot widen it.
+   */
+  const sendPeer = Effect.fn("ThreadsToolkit.sendPeer")(function* (
+    scope: PeerScope,
+    target: PeerTarget,
+    message: string,
+    notify: boolean,
+    claimed?: Extract<Reply, { claim: unknown }>,
+  ) {
+    const { sender } = scope;
+    const agent =
+      target.kind === "local"
+        ? {
+            id: target.thread.id,
+            title: target.thread.title,
+            creator: yield* toSendFailure(lineage.creatorOf(target.thread.id)),
+          }
+        : target.kind === "remote"
+          ? {
+              id: ThreadId.make(target.record.threadId),
+              title: target.record.title,
+              manager: target.record.manager,
+              creator: target.record.creatorThreadId,
+            }
+          : undefined;
+    const mine = agent && ownWords(scope, agent, agent.creator, message);
+    const placed =
+      target.kind === "home" && sql ? yield* verifiedRemoteManager(sql, sender.id) : undefined;
+    const spoken = claimed
+      ? undefined
+      : mine?.by === "manager" && agent
+        ? yield* speak(sender, agent.id, message, Effect.succeed(true))
+        : placed && target.kind === "home"
+          ? yield* speak(
+              sender,
+              target.peer.threadId,
+              message,
+              createdByPlaced(sender, target.peer.threadId),
+            )
+          : undefined;
+    let left = false;
+    return yield* deliverPeer(scope, target, message, notify, claimed, mine, spoken, (delivery) =>
+      Effect.suspend(() => {
+        left = true;
+        return delivery;
+      }).pipe(
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            left = !provenUnsent(error);
+          }),
+        ),
+      ),
+    ).pipe(
+      Effect.tapError(() => (spoken && !left ? releaseRevision(sender.id, spoken) : Effect.void)),
+    );
   });
 
   /** A first message no turn has adopted yet reads as starting. */

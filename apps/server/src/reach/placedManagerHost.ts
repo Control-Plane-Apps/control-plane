@@ -25,6 +25,7 @@ import {
   type ManagerAuthority,
 } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { claimInstruction, releaseInstruction } from "../mcp/toolkits/threads/instructionClaim.ts";
+import { verifiedReset } from "../mcp/toolkits/threads/instructionWindow.ts";
 import type { ManagerHandlers } from "../mcp/toolkits/agents/placedManagerClient.ts";
 import {
   AgentsUnavailableError,
@@ -182,6 +183,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         role: "standing" as const,
         environmentId,
         project,
+        activeTurnId: thread.session?.activeTurnId ?? null,
         caller: {
           id: thread.id,
           projectId: project.id,
@@ -215,7 +217,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         sent.instruction && sent.adoptedMessageId === UNBOUND_ANSWER
           ? { ...sent, adoptedMessageId: undefined }
           : sent;
-      const { caller, project } = yield* authority.validate.pipe(
+      const { caller, project, activeTurnId } = yield* authority.validate.pipe(
         Effect.mapError((error) => opFailed(error.message, true)),
       );
       // A machine from before new work could follow a report sends every reply to one as an
@@ -253,7 +255,20 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const claim = Effect.fnUntraced(function* (title: string, message: string) {
         const { instruction } = target;
         if (!instruction) return () => Effect.void;
+        if (instruction.turnId !== activeTurnId)
+          return yield* opFailed("The turn that sends this has ended. Nothing was sent.", true);
         const holder = input.creatorThreadId;
+        const reset = yield* verifiedReset(
+          sql,
+          machines,
+          { holder, manager: caller.id, machineId: request.caller.environmentId },
+          instruction.userMessageId,
+        ).pipe(
+          asHome,
+          Effect.mapError(() =>
+            opFailed("Could not record this instruction. Nothing was sent.", true),
+          ),
+        );
         const { key } = yield* claimInstruction(sql, engine, {
           sender: caller.id,
           target: target.threadId,
@@ -263,7 +278,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             ? target.message.slice(answerPrefix.length)
             : target.message,
           manager: { title: caller.title, targetTitle: title, coordinator: holder },
-          placed: { reset: instruction.userMessageId, message },
+          placed: { reset, message },
         }).pipe(
           asHome,
           Effect.mapError((error) =>

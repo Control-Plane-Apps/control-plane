@@ -1,5 +1,9 @@
-import type { EventId, MessageId, ThreadId, TurnId } from "@cp/contracts";
+import type { EventId, MessageId, OrchestrationMessage, ThreadId, TurnId } from "@cp/contracts";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+
+import type { AgentMachinesShape } from "../../../agentMachines/AgentMachines.ts";
 import {
   AGENT_STOP_PREFIX,
   agentPushId,
@@ -71,7 +75,8 @@ export const lastUserMessage = (sql: SqlClient.SqlClient, sender: ThreadId, acti
 
 /**
  * Whether this turn already sent `target` the text behind `key`, with either send tool.
- * A send that provably never left does not count.
+ * A send that provably never left does not count. With an `own` claim only earlier ones
+ * do, so of two sends at the same time exactly the first goes out.
  */
 export const alreadySaid = (
   sql: SqlClient.SqlClient,
@@ -85,7 +90,8 @@ export const alreadySaid = (
   SELECT 1 FROM projection_thread_activities a
   WHERE a.thread_id=${sender} AND a.turn_id=${active}
     AND a.kind IN ('agent-instruction.claim','agent-instruction.sent','agent-reply.resume','agent-reply.clarification')
-    AND json_extract(a.payload_json,'$.target')=${target} AND a.activity_id IS NOT ${own}
+    AND json_extract(a.payload_json,'$.target')=${target}
+    AND (${own} IS NULL OR a.rowid < (SELECT rowid FROM projection_thread_activities WHERE activity_id=${own}))
     AND ${key} IN (json_extract(a.payload_json,'$.key'),json_extract(a.payload_json,'$.step'))
     AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts r WHERE r.status='accepted'
       AND r.command_id IN ('cp-instruction-refused:' || a.activity_id,'cp-reply-refused:' || a.activity_id,
@@ -96,6 +102,52 @@ interface PlacedClaims {
   readonly holder: ThreadId;
   readonly reset: string | null;
 }
+
+/** Whether a message as clients see it is one `userBoundary` counts as the user's own. */
+const fromUser = ({ id, role, source }: Pick<OrchestrationMessage, "id" | "role" | "source">) =>
+  role === "user" &&
+  (source
+    ? source.kind === "remote-user"
+    : !id.startsWith("agent-") &&
+      (!id.startsWith("cp-") || /^cp-status:.*:(answer$|question:|line:)/.test(id)));
+
+const RESET_TURNS = 16;
+const RESET_PAGES = 8;
+
+/**
+ * The user message a placed manager's limits count from. Its machine reports it. A new one
+ * is used only once it is found among the user's messages in the manager's own thread.
+ * Until then the limits go on from the last one that was.
+ */
+export const verifiedReset = Effect.fn("verifiedReset")(function* (
+  sql: SqlClient.SqlClient,
+  machines: Pick<AgentMachinesShape, "thread">,
+  at: { readonly holder: ThreadId; readonly manager: ThreadId; readonly machineId: string },
+  reported: string | null,
+) {
+  const [last] = yield* sql<{ reset: string | null }>`
+    SELECT json_extract(payload_json,'$.reset') AS reset FROM projection_thread_activities
+    WHERE thread_id=${at.holder} AND kind=${PLACED_CLAIM_KIND}
+      AND json_extract(payload_json,'$.sender')=${at.manager}
+    ORDER BY rowid DESC LIMIT 1`;
+  // Without an earlier claim there is nothing a reset could free.
+  if (!last || last.reset === reported) return reported;
+  if (reported === null) return last.reset;
+  let cursor: string | undefined;
+  for (let page = 0; page < RESET_PAGES; page++) {
+    const read = yield* Effect.result(
+      machines.thread(at.machineId, at.manager, RESET_TURNS, cursor),
+    );
+    const detail = read._tag === "Success" ? Option.getOrNull(read.success) : null;
+    if (!detail) return last.reset;
+    const message = detail.thread.messages.find(({ id }) => id === reported);
+    if (message) return fromUser(message) ? reported : last.reset;
+    const next = detail.page?.hasMore ? detail.page.beforeCursor : undefined;
+    if (!next || next === cursor) return last.reset;
+    cursor = next;
+  }
+  return last.reset;
+});
 
 /** The claims of `sender` on `target`, the messages they cover, and which are finished. */
 const claimTables = (

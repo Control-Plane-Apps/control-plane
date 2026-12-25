@@ -10,7 +10,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { agentPeerMessageId } from "../../../orchestration/agentProtocol.ts";
+import { agentNoticeId } from "../../../orchestration/agentProtocol.ts";
 import type { OrchestrationEngineShape } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import type { InstructionLookup } from "./instructionLookup.ts";
 import {
@@ -125,6 +125,8 @@ const noticeLock = Semaphore.makeUnsafe(1);
  * The notice's id names the last claim before the refusal, so refusals of the same
  * episode share it, also after a restart. An episode in which single instructions
  * still get through lasts at least a rate window, unless the user reset it.
+ *
+ * Returns whether the coordinator has the notice for this episode.
  */
 const noticeLimit = (
   sql: SqlClient.SqlClient,
@@ -135,7 +137,7 @@ const noticeLimit = (
 ) =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
-    const prefix = agentPeerMessageId(
+    const prefix = agentNoticeId(
       manager.coordinator,
       sender,
       `instruction-limit:${hit.limit}:${target}:`,
@@ -154,7 +156,7 @@ const noticeLimit = (
       previous.reset === hit.reset &&
       (previous.last === hit.last || previous.at > recent)
     )
-      return;
+      return true;
     const id = prefix + hit.last;
     const createdAt = DateTime.formatIso(now);
     yield* engine.dispatch({
@@ -174,6 +176,7 @@ const noticeLimit = (
         },
       },
     });
+    return true;
   }).pipe(
     noticeLock.withPermit,
     Effect.catchCause((cause) =>
@@ -183,7 +186,7 @@ const noticeLimit = (
             sender,
             target,
             cause: Cause.pretty(cause),
-          }),
+          }).pipe(Effect.as(false)),
     ),
   );
 
@@ -214,13 +217,13 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
     reason: string,
   ) {
     if (!manager || !window.last) return yield* refuse(reason);
-    yield* noticeLimit(sql, engine, request, manager, {
+    const told = yield* noticeLimit(sql, engine, request, manager, {
       limit,
       last: window.last,
       reset: window.reset,
       reason,
     });
-    return yield* refuse(reason + " The coordinator has been told.");
+    return yield* refuse(told ? reason + " The coordinator has been told." : reason);
   });
   const key = yield* instructionDigest([sender, target, active, request.text.trim()]);
   // Concurrent distinct sends can observe the same next slot, and a rewind takes claims
