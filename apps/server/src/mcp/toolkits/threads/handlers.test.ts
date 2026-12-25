@@ -1037,7 +1037,7 @@ describe("cp_thread_send to an agent on a linked machine", () => {
         const call = yield* Effect.forkChild(
           harness.send({ message: "Also annual.", threadId: "remote-agent-1" }, COORDINATOR),
         );
-        for (let i = 0; i < 1000 && sends === 0; i++) yield* Effect.yieldNow;
+        for (let i = 0; i < 1000; i++) yield* Effect.yieldNow;
         yield* TestClock.adjust("2 seconds");
         expect(sends).toBe(1);
         yield* Fiber.interrupt(call);

@@ -30,9 +30,6 @@ export const opFailed = (detail: string, unsent = false) =>
 export const opNotStarted = (detail: string) =>
   new ReachOpError({ detail, unsent: true, retry: true });
 
-/** It may have been done all the same. */
-export const opUncertain = (detail: string) => new ReachOpError({ detail, uncertain: true });
-
 /** Who on the calling server makes the call. A claim made by a holder of an operate token. */
 export const ReachCaller = Schema.Struct({
   environmentId: Schema.String,
