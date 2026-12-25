@@ -30,6 +30,7 @@ import {
   ThreadId,
   ThreadTurnStartRequestedPayload,
   type OrchestrationEvent,
+  type OrchestrationAgentMessageSource,
   type OrchestrationMessageSource,
   type ProviderInstanceId,
   type RuntimeMode,
@@ -182,6 +183,7 @@ interface WaitingRow {
   readonly archivedAt: string | null;
   readonly settledAt: string | null;
   readonly needsUser: number;
+  readonly projectId: string | null;
   readonly projectClosed: number;
   readonly coordinatorId: ThreadId | null;
   readonly sessionStatus: string | null;
@@ -215,6 +217,7 @@ const listWaitingStarts = (sql: SqlClient.SqlClient) =>
       COALESCE(t.title, '') AS title, t.deleted_at AS "deletedAt",
       t.archived_at AS "archivedAt", t.settled_at AS "settledAt",
       COALESCE(t.pending_approval_count > 0 OR t.pending_user_input_count > 0, 0) AS "needsUser",
+      t.project_id AS "projectId",
       p.deleted_at IS NOT NULL OR json_extract(p.assistant_json, '$.archivedAt') IS NOT NULL
         AS "projectClosed",
       json_extract(p.assistant_json, '$.coordinatorThreadId') AS "coordinatorId",
@@ -359,12 +362,26 @@ interface Deps {
   readonly sql: SqlClient.SqlClient;
   readonly engine: OrchestrationEngineShape;
   readonly messages: Pick<ProjectionThreadMessageRepositoryShape, "getByMessageId">;
+  /** Tells a manager on another machine that its request ended. False if that is not possible. */
+  readonly tellLinkedManager: (request: LostRequest) => Effect.Effect<boolean>;
+}
+
+/** A request of a manager on another machine whose agent here is archived or deleted. */
+export interface LostRequest {
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly projectId: string | null;
+  readonly coordinatorId: ThreadId | null;
+  readonly messageId: MessageId;
+  readonly source: OrchestrationAgentMessageSource;
+  readonly text: string;
+  readonly detail: string;
 }
 
 /** Starts by the thread they wait in, as `sequence`. A start requested again gets a new one. */
 export type DeferredStarts = Map<ThreadId, ReadonlySet<number>>;
 
-const makeRecovery = ({ sql, engine, messages }: Deps) => {
+const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 
   const append = (input: {
@@ -396,7 +413,7 @@ const makeRecovery = ({ sql, engine, messages }: Deps) => {
   /**
    * The thread that hears about a message whose sender gets no result back. A
    * sender that asked for one gets it, unless the agent is gone from its lists.
-   * The coordinator stands in for a sender that is gone or on another machine.
+   * The coordinator stands in for a sender that is gone or cannot be reached.
    */
   const noticeThread = (row: WaitingRow, source: OrchestrationMessageSource | null) =>
     Effect.gen(function* () {
@@ -447,7 +464,12 @@ const makeRecovery = ({ sql, engine, messages }: Deps) => {
               ? "Check the conversation, then send it again if needed."
               : "Check what the agent did before sending it again."
           }`;
-      const listener = yield* noticeThread(row, source);
+      const closed = row.archivedAt !== null || row.deletedAt !== null;
+      const managerTold =
+        closed && source?.kind === "agent" && source.replyTo !== undefined
+          ? yield* tellLinkedManager({ ...row, source, text, detail })
+          : false;
+      const listener = managerTold ? null : yield* noticeThread(row, source);
       if (listener !== null)
         yield* append({
           id: `cp-waiting-notice:${row.sequence}`,
@@ -458,7 +480,7 @@ const makeRecovery = ({ sql, engine, messages }: Deps) => {
         });
       if (row.deletedAt !== null)
         return yield* removeWaitingStart(sql, row.threadId, row.messageId);
-      if (listener !== null && source?.kind === "agent" && source.replyTo)
+      if (managerTold || (listener !== null && source?.kind === "agent" && source.replyTo))
         // A failure would become a second result once the agent is unarchived.
         return yield* append({
           id: `cp-stopped-start:waiting:${row.sequence}`,

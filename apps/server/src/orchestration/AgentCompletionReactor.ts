@@ -115,6 +115,7 @@ import {
   recoverWaitingStarts,
   reportUnconfirmedStarts,
   type DeferredStarts,
+  type LostRequest,
   type WaitingMessage,
 } from "./waitingStarts.ts";
 import {
@@ -266,6 +267,10 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
     engine,
     messages: yield* ProjectionThreadMessageRepository.pipe(
       Effect.provide(ProjectionThreadMessageRepositoryLive),
+    ),
+    tellLinkedManager: tellLinkedManager(
+      engine,
+      Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
     ),
     live,
   }).pipe(
@@ -718,6 +723,43 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   });
   return true;
 });
+
+/** Puts the end of a lost request in the manager's queue, once, as its result. */
+const tellLinkedManager =
+  (engine: OrchestrationEngineShape, store: RemoteAgentStoreShape | undefined) =>
+  (request: LostRequest) =>
+    Effect.gen(function* () {
+      const { threadId, title, source } = request;
+      if (!store || !source.replyTo) return false;
+      const manager = Option.getOrNull(yield* store.get(source.replyTo));
+      if (
+        manager?.manager !== true ||
+        manager.homeProjectId !== request.projectId ||
+        manager.creatorThreadId !== request.coordinatorId
+      )
+        return false;
+      return yield* queueManagerResult(store, engine, manager, {
+        pushId: agentPushId(threadId, request.messageId),
+        replyPath: [...(source.replyPath ?? [source.replyTo]), threadId],
+        sender: { id: threadId, title },
+        text: formatAgentResult({
+          agentTitle: title,
+          agentThreadId: threadId,
+          outcome: { kind: "failed", lastError: request.detail },
+          text: `Your message was: ${request.text}`,
+          questions: [],
+        }),
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("could not tell a manager on another machine", { cause }).pipe(
+              Effect.as(false),
+            ),
+      ),
+    );
 
 /** Log and continue, so one bad request or recipient never blocks the rest. */
 const warnOnFailure =
@@ -1522,6 +1564,7 @@ export const make = Effect.gen(function* () {
       sql,
       engine,
       messages,
+      tellLinkedManager: tellLinkedManager(engine, Option.getOrUndefined(remoteStore)),
       ...scope,
       obsolete: (message) =>
         Effect.gen(function* () {

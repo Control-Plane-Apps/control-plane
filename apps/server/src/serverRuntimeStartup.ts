@@ -31,6 +31,7 @@ import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -357,6 +358,10 @@ const ORPHANED_PROVIDER_SESSION_ERROR =
   "Provider session did not survive a server restart. Send a new message to continue.";
 const INTERRUPTED_CONTINUATION_ERROR =
   "The server stopped again while it continued this turn, so the turn may not be finished. Check what was done, then send a new message to continue.";
+const UNSTARTED_CONTINUATION_ERROR =
+  "This turn did not start again after the server restart. Send a new message to continue.";
+/** Longer than a provider session may take to start, so only a lost continuation gets here. */
+const CONTINUATION_START_LIMIT = "10 minutes";
 const SERVER_UPDATE_CONTINUATION_KEY = "continueAfterServerUpdate";
 const SERVER_UPDATE_CONTINUATION_PROMPT = "Continue where you left off.";
 
@@ -787,6 +792,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
       }
       yield* forkParked(
         Effect.gen(function* () {
+          let abandoned = false;
           const continuation = Effect.gen(function* () {
             const providerInstanceId = binding.value.providerInstanceId;
             if (providerInstanceId === undefined) {
@@ -908,29 +914,67 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               ),
             );
           });
-          const continuationExit = yield* Effect.exit(continuation);
-          if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
-            if (Exit.isSuccess(continuationExit) && continuationExit.value) {
-              yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(
-                Effect.uninterruptible,
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("failed to clear completed provider session continuation", {
-                    threadId: thread.id,
-                    cause,
-                  }),
-                ),
-              );
+          const resuming = yield* Effect.gen(function* () {
+            const continuationExit = yield* Effect.exit(continuation);
+            if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
+              if (Exit.isSuccess(continuationExit) && continuationExit.value) {
+                yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(
+                  Effect.uninterruptible,
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("failed to clear completed provider session continuation", {
+                      threadId: thread.id,
+                      cause,
+                    }),
+                  ),
+                );
+              }
+              return;
             }
-            return;
-          }
-          yield* Effect.logWarning("failed to continue provider session after server restart", {
-            threadId: thread.id,
-            cause: continuationExit.cause,
-          });
-          yield* settleAsError(
-            "Could not continue this thread after the server restart. Send a new message to continue.",
-          ).pipe(Effect.ignoreCause);
-        }),
+            if (abandoned) return;
+            yield* Effect.logWarning("failed to continue provider session after server restart", {
+              threadId: thread.id,
+              cause: continuationExit.cause,
+            });
+            yield* settleAsError(
+              "Could not continue this thread after the server restart. Send a new message to continue.",
+            ).pipe(Effect.ignoreCause);
+          }).pipe(Effect.forkChild);
+
+          // Neither a new turn nor a failure: end it, or its result and every
+          // message behind it wait for ever.
+          yield* Effect.sleep(CONTINUATION_START_LIMIT);
+          const takenOver = sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+            AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+            AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested')`;
+          const unstarted = sql`SELECT 1 FROM projection_thread_sessions
+            WHERE thread_id=${thread.id} AND status IN ('starting','ready','running')
+              AND active_turn_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM projection_turns old JOIN projection_turns later
+                ON later.thread_id=old.thread_id AND later.row_id>old.row_id
+                WHERE old.thread_id=${thread.id} AND old.turn_id=${previous}
+                  AND later.turn_id IS NOT NULL)`;
+          if ((yield* unstarted).length === 0) return;
+          abandoned = true;
+          yield* Effect.logWarning("Continued turn never started", { threadId: thread.id });
+          yield* Fiber.interrupt(resuming).pipe(Effect.timeoutOption("30 seconds"));
+          // A newer message or a Stop decides about the session from here on.
+          if ((yield* takenOver).length > 0) return;
+          // Its provider must not start the turn after all.
+          yield* providerService
+            .stopSession({ threadId: thread.id })
+            .pipe(Effect.timeoutOption("30 seconds"), Effect.ignoreCause({ log: true }));
+          if ((yield* takenOver).length === 0 && (yield* unstarted).length > 0)
+            yield* settleAsError(UNSTARTED_CONTINUATION_ERROR);
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("failed to end a continued turn", {
+                  threadId: thread.id,
+                  cause,
+                }),
+          ),
+        ),
       );
       continue;
     }

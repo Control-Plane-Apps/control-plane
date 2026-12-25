@@ -19,7 +19,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { SqlError } from "effect/unstable/sql/SqlError";
 
@@ -975,6 +977,110 @@ describe("messages waiting when the server is killed", () => {
     }),
   );
 
+  describe("a continued turn that never starts", () => {
+    const LIMIT = "10 minutes";
+    const nextSession = (status: OrchestrationSessionStatus) =>
+      Effect.gen(function* () {
+        const events = yield* (yield* OrchestrationEngineService).subscribeDomainEvents;
+        return events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "thread.session-set" &&
+              event.payload.threadId === WORKER &&
+              event.payload.session.status === status,
+          ),
+          Stream.runHead,
+        );
+      });
+
+    for (const [name, hangs, status] of [
+      ["the provider does not answer", true, null],
+      ["the provider takes it and starts nothing", false, null],
+      ["the provider only reports ready", false, "ready"],
+    ] as const)
+      it.effect(`is ended and lets the next message go when ${name}`, () => {
+        let sends = 0;
+        return killAndRestart({
+          reactors: false,
+          before: () => steerARunningTurn,
+          hangAfter: (step, threadId) =>
+            hangs && step === "send" && threadId === WORKER && ++sends === 1,
+          after: (fake) =>
+            Effect.gen(function* () {
+              yield* fake.reached("send", WORKER);
+              if (status) yield* setSession(WORKER, status);
+              yield* settle;
+              assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+              const ended = yield* nextSession("error");
+              yield* TestClock.adjust(LIMIT);
+              yield* ended;
+              yield* settle;
+              assert.deepStrictEqual(sentTo(fake, WORKER), [
+                CONTINUE,
+                "text of steer",
+                "text of second",
+              ]);
+              assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+              assert.lengthOf(sentTo(fake, COORDINATOR), 1);
+            }),
+        });
+      });
+
+    it.effect("is left alone once it runs", () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(WORKER, "earlier", undefined, ask);
+            yield* began(WORKER, "earlier", "earlier-turn");
+            yield* canContinue(WORKER, "earlier-turn");
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            yield* setSession(WORKER, "running", "resumed");
+            yield* TestClock.adjust(LIMIT);
+            yield* settle;
+            const sql = yield* SqlClient.SqlClient;
+            assert.deepStrictEqual(
+              yield* sql`SELECT status, active_turn_id AS turn FROM projection_thread_sessions
+                WHERE thread_id = ${WORKER}`,
+              [{ status: "running", turn: "resumed" }],
+            );
+            assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+          }),
+      }),
+    );
+
+    it.effect("does not take a newer message of the user with it", () => {
+      let sends = 0;
+      return killAndRestart({
+        reactors: false,
+        before: () => steerARunningTurn,
+        hangAfter: (step, threadId) => step === "send" && threadId === WORKER && ++sends === 1,
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            yield* send(WORKER, "newer");
+            yield* settle;
+            yield* TestClock.adjust(LIMIT);
+            yield* setSession(WORKER, "running", "newer-turn");
+            yield* settle;
+            assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE, "text of newer"]);
+            // The older ones were overtaken, which the user is told.
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer", "second"]);
+            assert.strictEqual(
+              yield* change(
+                (sql) => sql`SELECT 1 FROM projection_thread_sessions
+                  WHERE thread_id = ${WORKER} AND status = 'error'`,
+              ).pipe(Effect.map((rows) => (rows as ReadonlyArray<unknown>).length)),
+              0,
+            );
+          }),
+      });
+    });
+  });
+
   it.live("does not send into a continued turn after the user stopped it", () =>
     killAndRestart({
       reactors: false,
@@ -1246,30 +1352,52 @@ describe("messages waiting when the server is killed", () => {
         ["archived", "archived_at"],
         ["deleted", "deleted_at"],
       ] as const)
-        it.live(`tells the coordinator about a ${form} one to an agent that was ${name}`, () =>
-          killAndRestart({
-            reactors: false,
-            before: before(id),
-            remoteAgents: [manager],
-            whileDown: change(
-              (sql) =>
-                sql`UPDATE projection_threads SET ${sql(closed)} = ${createdAt}
-                  WHERE thread_id = ${reportee}`,
-            ),
-            after: (fake) =>
-              Effect.gen(function* () {
-                yield* settle;
-                assert.deepStrictEqual(sentTo(fake, reportee), []);
-                assert.deepStrictEqual(yield* notices(COORDINATOR), [id]);
-                const sql = yield* SqlClient.SqlClient;
-                const [notice] = yield* sql<{ detail: string }>`
-                  SELECT json_extract(payload_json, '$.detail') AS detail
-                  FROM projection_thread_activities
-                  WHERE thread_id = ${COORDINATOR} AND kind = 'agent-send.dropped'`;
-                assert.include(notice?.detail, 'From "Placed manager" to "reportee"');
+        for (const reachable of [true, false])
+          it.live(
+            `tells ${reachable ? "the manager" : "the coordinator when the manager is gone"} once about a ${form} one to an agent that was ${name}`,
+            () =>
+              killAndRestart({
+                reactors: false,
+                before: before(id),
+                remoteAgents: reachable ? [manager] : [],
+                whileDown: change(
+                  (sql) =>
+                    sql`UPDATE projection_threads SET ${sql(closed)} = ${createdAt}
+                      WHERE thread_id = ${reportee}`,
+                ),
+                after: (fake) =>
+                  Effect.gen(function* () {
+                    const store = yield* RemoteAgentStore;
+                    const queued = store.get(REMOTE).pipe(
+                      Effect.map((record) =>
+                        Option.match(record, {
+                          onNone: () => [],
+                          onSome: ({ queuedSends }) => queuedSends.map((queue) => queue.text),
+                        }),
+                      ),
+                    );
+                    const check = Effect.gen(function* () {
+                      yield* settle;
+                      assert.deepStrictEqual(sentTo(fake, reportee), []);
+                      assert.deepStrictEqual(yield* notices(COORDINATOR), reachable ? [] : [id]);
+                      assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+                      const texts = yield* queued;
+                      assert.lengthOf(texts, reachable ? 1 : 0);
+                      if (reachable) assert.include(texts[0], `text of ${id}`);
+                    });
+                    yield* check;
+                    if (name !== "archived") return;
+                    // Nothing is told again once the agent is back.
+                    yield* change(
+                      (sql) => sql`UPDATE projection_threads SET archived_at = NULL
+                        WHERE thread_id = ${reportee}`,
+                    );
+                    const completion = yield* AgentCompletionReactor.AgentCompletionReactor;
+                    yield* completion.enqueueProject(PROJECT);
+                    yield* check;
+                  }),
               }),
-          }),
-        );
+          );
     }
   });
 
