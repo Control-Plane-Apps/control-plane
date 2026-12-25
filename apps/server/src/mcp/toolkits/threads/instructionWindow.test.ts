@@ -23,8 +23,8 @@ const HOUR_AGO = "2026-09-28T11:00:00.000Z";
 
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-const read = (sql: SqlClient.SqlClient) =>
-  instructionWindow(sql, SENDER, TARGET, ACTIVE, MessageId.make("parent"), "key", HOUR_AGO);
+const read = (sql: SqlClient.SqlClient, key = "key") =>
+  instructionWindow(sql, SENDER, TARGET, ACTIVE, MessageId.make("parent"), key, HOUR_AGO);
 
 /** A coordinator 3,000 turns in, whose current turn a user message started. */
 const coordinator = Effect.fn(function* (sql: SqlClient.SqlClient) {
@@ -177,6 +177,19 @@ it.effect("counts an instruction as finished only on a durable record of its end
     yield* step("superseded", true, receipt(sql, `cp-queued-superseded:${linked(16)}`));
     yield* step("dismissed", true, receipt(sql, `cp-remote-dismissed:${linked(17)}`));
     yield* step("handoff refused", true, receipt(sql, `cp-queued-handoff-blocked:${linked(18)}`));
+    // Given up after it may have arrived. The record is in the sender's thread.
+    yield* step("given up in the queue", true, receipt(sql, `cp-queued-failed:${queued(25)}`));
+    yield* step("given up on a link", true, receipt(sql, `cp-queued-failed:${linked(26)}`));
+    yield* step(
+      "a given up answer on a link",
+      true,
+      receipt(sql, `cp-queued-failed:${linkedAnswer(27)}`),
+    );
+    // It frees a slot only. The hourly limit still counts it, and its words are not free again.
+    yield* step("given up with the key", true, receipt(sql, `cp-queued-failed:${direct(28)}`));
+    yield* sql`UPDATE projection_thread_activities SET payload_json=json_set(payload_json,'$.key','given up')
+      WHERE activity_id=${claim(28)}`;
+    expect((yield* read(sql, "given up"))[0]).toMatchObject({ recent: 50, duplicate: 1 });
     yield* step(
       "a rejected record is no record",
       false,
