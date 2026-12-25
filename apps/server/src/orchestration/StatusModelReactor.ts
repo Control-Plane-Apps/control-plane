@@ -6,6 +6,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { ProviderInstanceRegistry } from "../provider/Services/ProviderInstanceRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { makeStatusSessions, statusSelection } from "../textGeneration/StatusSessions.ts";
+import { shownReply } from "./answerMarks.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import {
@@ -314,7 +315,7 @@ export const layer = Layer.effect(
             const [msg] = yield* sql<{
               text: string;
             }>`SELECT text FROM projection_thread_messages WHERE thread_id=${thread.id} AND message_id=${turn.assistantMessageId} AND role='assistant' AND is_streaming=0`;
-            if (msg) text += " " + msg.text;
+            if (msg) text += " " + (yield* shownReply(sql, thread.id, msg.text));
           }
         }
         const threads = [trigger.agent ?? thread.id];
