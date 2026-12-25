@@ -13,6 +13,7 @@ import {
   claimedMessageId,
   INSTRUCTION_RATE_LIMIT,
   instructionWindow,
+  PLACED_CLAIM_KIND,
 } from "./instructionWindow.ts";
 
 const SENDER = ThreadId.make("coordinator");
@@ -24,7 +25,7 @@ const HOUR_AGO = "2026-09-28T11:00:00.000Z";
 const json = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const read = (sql: SqlClient.SqlClient, key = "key") =>
-  instructionWindow(sql, SENDER, TARGET, ACTIVE, MessageId.make("parent"), key, HOUR_AGO);
+  instructionWindow(sql, SENDER, TARGET, ACTIVE, key, HOUR_AGO);
 
 /** A coordinator 3,000 turns in, whose current turn a user message started. */
 const coordinator = Effect.fn(function* (sql: SqlClient.SqlClient) {
@@ -93,6 +94,45 @@ it.effect("resolves instruction resets without scanning history for each message
       unfinished: 0,
       recent: 0,
     });
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("counts a linked manager's instructions from the coordinator's thread", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* coordinator(sql);
+    const manager = ThreadId.make("linked-manager");
+    const window = (reset: string | null) =>
+      instructionWindow(sql, manager, TARGET, TurnId.make("away"), "key", HOUR_AGO, {
+        holder: SENDER,
+        reset,
+      });
+    // The coordinator's own claims and another manager's share this thread and must not count.
+    yield* claims(sql, 3);
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+      WITH RECURSIVE claims(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM claims WHERE n<40)
+      SELECT 'placed'||n,${SENDER},'info',${PLACED_CLAIM_KIND},'',
+        json_object('target',${TARGET},'sender',CASE WHEN n<=34 THEN ${manager} ELSE 'other' END,
+          'reset','asked','key',CASE WHEN n=1 THEN 'key' ELSE n END,'message','sent'||n),${NOW}
+      FROM claims`;
+    expect((yield* window("asked"))[0]).toMatchObject({
+      reset: "asked",
+      last: "placed34",
+      unfinished: 34,
+      recent: 34,
+      duplicate: 1,
+    });
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      VALUES (${TARGET},'done','sent2','completed',${NOW},'[]')`;
+    expect((yield* window("asked"))[0]).toMatchObject({ unfinished: 33, recent: 34 });
+    // Given up after it may have arrived: the slot is free, the hourly count is not.
+    yield* receipt(sql, "cp-queued-failed:sent3");
+    expect((yield* window("asked"))[0]).toMatchObject({ unfinished: 32, recent: 34 });
+    expect((yield* window("asked again"))[0]).toMatchObject({ unfinished: 0, recent: 0 });
+    const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${window("asked")}`;
+    expect(plan.map((row) => row.detail).join("\n")).not.toMatch(
+      /SCAN ([amrst]\b|refused|projection|orch)|SEARCH ([amrst]|refused) USING AUTOMATIC/,
+    );
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 

@@ -15,6 +15,7 @@ import {
   isAgentPeerMessageId,
   isAgentPushMessageId,
 } from "@cp/contracts";
+import { isAgentNoticeId } from "./agentProtocol.ts";
 
 /** Activity kind of the coordinator's heads-up about a peer message. */
 export const AGENT_PEER_FYI_KIND = "agent-peer.fyi";
@@ -38,7 +39,7 @@ export interface PeerWindowMessage {
 
 /**
  * The peer messages a thread received since its latest release: a user
- * message that is neither a peer message nor a pushed result, so the user, a
+ * message that is no peer message, pushed result or automatic notice, so the user, a
  * manager's send, a schedule, or the message that created the agent.
  * `messages` is oldest first.
  */
@@ -53,7 +54,7 @@ export function peerWindow(
       window.unshift(message);
       continue;
     }
-    if (isAgentPushMessageId(message.messageId)) continue;
+    if (isAgentPushMessageId(message.messageId) || isAgentNoticeId(message.messageId)) continue;
     break;
   }
   return window;

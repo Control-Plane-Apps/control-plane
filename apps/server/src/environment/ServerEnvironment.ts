@@ -255,6 +255,7 @@ export const make = Effect.gen(function* () {
       assistantStatusActions: true,
       managerPhaseApprovals: true,
       assistantStatusQuestions: true,
+      managerInstructions: true,
       ...("remoteManagerCreate" in EnvironmentOrchestrationHttpApi.endpoints
         ? { remoteManagerV1: true }
         : {}),

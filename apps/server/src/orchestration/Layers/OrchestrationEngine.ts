@@ -25,6 +25,7 @@ import {
 import { isActiveManager } from "../../agentMachines/remoteAgentState.ts";
 import { remoteManagerCreation } from "../../agentMachines/remoteManager.ts";
 import {
+  confirmedPlacement,
   PlacedManagerAuthority,
   type ValidatedPlacedManager,
 } from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
@@ -1176,7 +1177,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 if (
                   !record ||
                   !manager.project.assistant ||
-                  !isActiveManager(record, manager.project.assistant.coordinatorThreadId) ||
+                  !isActiveManager(
+                    manager.claimed ? confirmedPlacement(record) : record,
+                    manager.project.assistant.coordinatorThreadId,
+                  ) ||
                   record.homeProjectId !== manager.project.id ||
                   record.machineId !== manager.machineId ||
                   record.peerProjectId !== manager.peerProjectId ||

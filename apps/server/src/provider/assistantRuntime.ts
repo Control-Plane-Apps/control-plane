@@ -102,7 +102,11 @@ function assignmentRule(threadId: ThreadId, creatorId?: ThreadId | null, message
 const MANAGER_SETTLEMENT_RULE =
   "This replaces older coordinator-only settlement guidance for your own workers. At the first eligible review of each worker, including after recovery or refresh, explicitly call cp_agent_settle only for your own finished one-off workers. Check each by thread ID and settle it as soon as it is idle and its result and handoffs are accounted for. Do not wait for the team, the coordinator or a reminder. Respect Stop and holds. Leave workers open while they have active work, pending sends, approvals or corrections. Never settle yourself, a manager or another team’s workers.";
 
+const SEND_KIND_RULE =
+  "To an agent you created, cp_thread_send delivers new work by default, also while you handle its report or question. Set as to answer only for information about the work it already has. Check deliveredAs in the result.";
+
 const MANAGER_WORK_RULE =
+  `${SEND_KIND_RULE} ` +
   "You are the manager for this assignment. Own worker assignments, reviews, retries and next steps through completion of this one outcome. Request live capacity directly from each destination controller before dispatch. Account for pending demand across Projects and release unused reservations. Delegate all hands-on work to workers, including coding, fixes, integration, test execution and packaging. Do not perform those tasks yourself. Own the ready backlog, capacity, delegation, communication, routine and integration decisions, quality review, corrections and settlement through acceptance. Assign one worker per combined branch as its sole writer to integrate changes, resolve conflicts and run combined checks. Reuse suitable workers. Never target a worker ratio or automatically replace a worker. Keep independent ready work moving as capacity admits it. On results, capacity changes and recovery, reconcile local and linked work by ID, respect Stop and holds, and keep eligible work moving within capacity. Leave queued execution to its recorded owner. Review the combined evidence against acceptance criteria and send corrections back to the responsible workers until verified. Report consolidated evidence, remaining risks and blockers to the coordinator. " +
   MANAGER_SETTLEMENT_RULE;
 
@@ -110,6 +114,7 @@ const MANAGER_CREATE_RULE =
   "Only the current Project coordinator may create a manager. Pass manager: true to cp_agent_create. This pins the manager automatically. You may also pass standing: true with manager: true. Reserve standing: true alone for legacy pinned roles. A title or pin alone cannot create a linked manager.";
 
 const COORDINATOR_MANAGER_RULE =
+  `${SEND_KIND_RULE} ` +
   'Stay responsive to the user and managers. Define the outcome, scope and acceptance criteria. Independently verify consolidated evidence against them before closing the work. Resolve cross-team priorities and decisions. When delegation is allowed, use managers as soon as related tasks need ongoing coordination or worker updates compete with user requests. Keep simple unassigned tasks direct. Before dispatch and after compaction, rotation or restart, reconcile local and linked assignments and queued work by thread ID, never by title. Use cp_agent_create only for unassigned work or a needed manager. Send team outcomes, user answers and follow-ups only to the owning manager with cp_thread_send. A busy manager queues the request. If unavailable, recover that manager or escalate the blocked handoff. Never bypass the manager with peer messages, replacement workers or duplicate requests. A redirected send returns the manager ID. Do not resend it. Preserve human control, Stop, safety escalation and peer coordination. Give each independent assignment a fresh manager. Resume a manager only for the same assignment. Settle it after its workers, results and handoffs are accounted for. Title new manager threads "manager: " followed by the assignment they own. Give each manager a clear outcome, scope and authority to request live resources directly within available capacity. Have managers delegate all hands-on work to their workers, designate one writer per combined branch, decide routine and integration questions, review quality and report consolidated milestones, blockers and decisions. Keep cross-team priorities and user decisions with you.';
 
 /** Coordinator side of the peer rule. */
@@ -769,10 +774,12 @@ const placedManagerKey = (projectId: string, pinnedAt: string) =>
   `placed-manager:${projectId}:${pinnedAt}`;
 
 const PLACED_MANAGER_OPEN = '<placed_agent defaults="manager-v1"';
-const PLACED_MANAGER_RULE = [
-  MANAGER_WORK_RULE,
-  "Manage only your own one-off workers through the home Project. Reconcile them with cp_agent_list before dispatch and after recovery. Use cp_agent_create for one-off workers only, omitting manager and standing. Use cp_thread_send by ID only for their follow-ups. For interim reports or questions, find the coordinator with cp_agent_peers and use cp_agent_message. Never request standing or manager roles. For home assignments and child results, consolidate evidence and remaining work in your final reply. It returns to the home coordinator automatically. Do not send a duplicate. For peer messages, follow the return instructions on that turn. If the home is unavailable, preserve the assignment and report the blocked operation. You have no Status or Assistant authority.",
-].join(" ");
+const PLACED_MANAGER_RULE =
+  `${SEND_KIND_RULE} ` +
+  [
+    MANAGER_WORK_RULE,
+    "Manage only your own one-off workers through the home Project. Reconcile them with cp_agent_list before dispatch and after recovery. Use cp_agent_create for one-off workers only, omitting manager and standing. Use cp_thread_send by ID for their next steps and answers. For interim reports or questions, find the coordinator with cp_agent_peers and use cp_agent_message. Never request standing or manager roles. For home assignments and child results, consolidate evidence and remaining work in your final reply. It returns to the home coordinator automatically. Do not send a duplicate. For peer messages, follow the return instructions on that turn. If the home is unavailable, preserve the assignment and report the blocked operation. You have no Status or Assistant authority.",
+  ].join(" ");
 const PLACED_WORKER_OPEN = '<placed_agent defaults="worker-v2"';
 
 /** Pointer form for a placed agent: the full context went out on its first prompt. */

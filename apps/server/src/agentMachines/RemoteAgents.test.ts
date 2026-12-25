@@ -1604,9 +1604,11 @@ describe("placed manager follow-ups", () => {
   const asManager = <A, E, R>(
     operation: Effect.Effect<A, E, R>,
     before: Effect.Effect<void> = Effect.void,
+    claimed = false,
   ) =>
     operation.pipe(
       Effect.provideService(PlacedManagerAuthority, {
+        claimed,
         validate: before.pipe(
           Effect.as({
             machineId: owner.machineId,
@@ -1733,6 +1735,76 @@ describe("placed manager follow-ups", () => {
       }),
     );
   }
+
+  // The home's own check has passed by now, so these are refused by the linked path itself.
+  const unconfirmed = { ...owner, unreachableSince: TEST_NOW, lastPhase: "stale" as const };
+  const met: ReadonlyArray<readonly [string, boolean, Partial<RemoteAgentRecord> | null]> = [
+    ["new work", true, {}],
+    ["any other message", false, {}],
+    ["a Stop", true, { stoppingAt: TEST_NOW }],
+    [
+      "a Stop that is not confirmed",
+      true,
+      {
+        inFlight: {
+          messageId: "later",
+          replyTo: "peer-coordinator",
+          sentAt: TEST_NOW,
+          baselineTurnId: null,
+          suppressed: true,
+        },
+      },
+    ],
+    ["a hold", true, { waitId: "hold" }],
+    ["a hold kept by a move", true, { preservedMoveWaitId: "hold" }],
+    [
+      "a handoff",
+      true,
+      {
+        handoff: {
+          waitId: "move",
+          destinationId: "office",
+          projectId: "peer-project",
+          sourceRoot: "/work/acme",
+          targetRoot: "/office/acme",
+          branch: "main",
+          commit: "c".repeat(40),
+          digest: "d",
+          createdAt: TEST_NOW,
+        },
+      },
+    ],
+    ["a lost record", true, { state: "lost" }],
+    ["an ended record", true, { endedAt: TEST_NOW }],
+    ["a removed record", true, null],
+  ];
+  for (const [state, claimed, change] of met)
+    it.effect(`an unconfirmed manager's send to its linked worker meets ${state}`, () =>
+      Effect.gen(function* () {
+        const { peer, run } = harness({ bare: true });
+        peer.threads.set(owner.threadId, actor);
+        peer.threads.set(child.threadId, view);
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const store = yield* RemoteAgentStore;
+            yield* store.put(unconfirmed);
+            yield* store.put(child);
+            const during = (
+              change === null
+                ? store.remove(owner.threadId)
+                : store.put({ ...unconfirmed, ...change })
+            ).pipe(Effect.asVoid, Effect.orDie);
+            const result = yield* Effect.result(
+              asManager(remote.send(child, input), during, claimed),
+            );
+            const sent = state === "new work";
+            expect(result._tag).toBe(sent ? "Success" : "Failure");
+            expect(peer.commands).toHaveLength(sent ? 1 : 0);
+          }),
+        );
+      }),
+    );
 
   it.effect("a home check that times out keeps its reason and sends nothing", () =>
     Effect.gen(function* () {
