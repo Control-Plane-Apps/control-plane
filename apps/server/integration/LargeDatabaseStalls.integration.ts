@@ -101,13 +101,13 @@ export interface SweepRest {
 export interface ColdStartReport {
   readonly name: string;
   readonly coldness: Coldness;
-  /** Null when the file could not be dropped, so there was no such run. */
+  /** Says nothing about a cold start unless `coldness` is cold. */
   readonly run: {
     readonly statementMs: number;
     readonly stallMs: number;
     /** Read from the disk, read-ahead included. Null where the system does not say. */
     readonly readBytes: number | null;
-  } | null;
+  };
 }
 
 export interface StallReport {
@@ -432,9 +432,6 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
         checkpoint?.busy === 0
           ? dropFileCache(database, yield* HostProcessPlatform)
           : ({ kind: "failed", reason: "the write-ahead log could not be emptied" } as const);
-      if (drop.kind === "unsupported") {
-        return { name, coldness: judgeColdness(drop, null), run: null };
-      }
       const before = diskBytesRead();
       const run = yield* probe.measure(queries.listProjectsWithHeldDeliveries());
       const after = diskBytesRead();
@@ -692,21 +689,20 @@ export function stallFailures(report: StallReport, limits: StallLimits): Readonl
       ? []
       : ["no retention sweep was seen deleting nothing, so its rest was not measured"]),
     // A warm run says nothing about a cold one, so it must not count as one.
-    ...(coldStart.coldness.kind === "not cold"
-      ? [`${coldStart.name}: not cold, so not measured (${coldStart.coldness.reason})`]
-      : []),
-    ...[
-      ...(coldStart.run === null ? [] : [{ name: coldStart.name, ...coldStart.run }]),
-      ...report.operations,
-    ].flatMap(({ name, statementMs, stallMs }) => [
-      ...(statementMs > limits.statementMs
-        ? [
-            `${name}: one statement took ${Math.round(statementMs)} ms (limit ${limits.statementMs})`,
-          ]
-        : []),
-      ...(stallMs > limits.stallMs
-        ? [`${name}: main thread blocked ${Math.round(stallMs)} ms (limit ${limits.stallMs})`]
-        : []),
-    ]),
+    ...(coldStart.coldness.kind === "cold"
+      ? []
+      : [`${coldStart.name}: NOT A COLD RUN, so not measured (${coldStart.coldness.reason})`]),
+    ...[{ name: coldStart.name, ...coldStart.run }, ...report.operations].flatMap(
+      ({ name, statementMs, stallMs }) => [
+        ...(statementMs > limits.statementMs
+          ? [
+              `${name}: one statement took ${Math.round(statementMs)} ms (limit ${limits.statementMs})`,
+            ]
+          : []),
+        ...(stallMs > limits.stallMs
+          ? [`${name}: main thread blocked ${Math.round(stallMs)} ms (limit ${limits.stallMs})`]
+          : []),
+      ],
+    ),
   ];
 }

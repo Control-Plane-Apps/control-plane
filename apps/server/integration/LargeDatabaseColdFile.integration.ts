@@ -6,20 +6,26 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 
-/** A file with more than this share still in memory is not cold. */
-const COLD_RESIDENT_SHARE = 0.01;
-
 export type FileCacheDrop =
-  /** This system cannot drop one file. Nothing was tried. */
-  | { readonly kind: "unsupported"; readonly reason: string }
   | { readonly kind: "failed"; readonly reason: string }
-  | { readonly kind: "dropped"; readonly residentBytes: number; readonly fileBytes: number };
+  | { readonly kind: "dropped"; readonly residentBytes: number };
+
+/** Bytes of `file` in this system's memory. Throws where `fincore` is missing. */
+export function residentBytes(file: string): number {
+  const resident = NodeChildProcess.execFileSync(
+    "fincore",
+    ["--bytes", "--noheadings", "--output", "RES", file],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  ).trim();
+  if (!/^\d+$/.test(resident)) throw new Error("fincore gave no size");
+  return Number(resident);
+}
 
 /** `file` must have no writes waiting in a `-wal` file, because reads would find them there. */
 export function dropFileCache(file: string, platform: string): FileCacheDrop {
   if (platform !== "linux") {
     return {
-      kind: "unsupported",
+      kind: "failed",
       reason: `${platform} has no posix_fadvise, and a fresh copy of the file is not cold by itself`,
     };
   }
@@ -35,17 +41,7 @@ export function dropFileCache(file: string, platform: string): FileCacheDrop {
     NodeChildProcess.execFileSync("dd", [`if=${file}`, "iflag=nocache", "count=0", "status=none"], {
       stdio: ["ignore", "ignore", "pipe"],
     });
-    const resident = NodeChildProcess.execFileSync(
-      "fincore",
-      ["--bytes", "--noheadings", "--output", "RES", file],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    ).trim();
-    if (!/^\d+$/.test(resident)) return { kind: "failed", reason: "fincore gave no size" };
-    return {
-      kind: "dropped",
-      residentBytes: Number(resident),
-      fileBytes: NodeFS.statSync(file).size,
-    };
+    return { kind: "dropped", residentBytes: residentBytes(file) };
   } catch (cause) {
     return { kind: "failed", reason: cause instanceof Error ? cause.message : String(cause) };
   }
@@ -63,18 +59,19 @@ export function diskBytesRead(): number | null {
 
 export type Coldness =
   | { readonly kind: "cold" }
-  | { readonly kind: "not cold"; readonly reason: string }
-  | { readonly kind: "skipped"; readonly reason: string };
+  | { readonly kind: "not a cold run"; readonly reason: string };
 
-/** Whether a read made right after `drop` really came from the disk. */
+/**
+ * Whether a read made right after `drop` really came from the disk. Nothing of the file may be
+ * left in memory: the lookup reads so little that even 1% of the file could hold all of it.
+ */
 export function judgeColdness(drop: FileCacheDrop, readBytes: number | null): Coldness {
-  if (drop.kind === "unsupported") return { kind: "skipped", reason: drop.reason };
-  if (drop.kind === "failed") return { kind: "not cold", reason: drop.reason };
-  if (drop.residentBytes > drop.fileBytes * COLD_RESIDENT_SHARE) {
-    const share = Math.round((100 * drop.residentBytes) / drop.fileBytes);
-    return { kind: "not cold", reason: `${share}% of the file was still in memory` };
+  const not = (reason: string) => ({ kind: "not a cold run", reason }) as const;
+  if (drop.kind === "failed") return not(drop.reason);
+  if (drop.residentBytes > 0) {
+    return not(`${drop.residentBytes} bytes of the file were still in memory`);
   }
-  if (readBytes === null) return { kind: "not cold", reason: "bytes read are not known" };
-  if (readBytes === 0) return { kind: "not cold", reason: "nothing was read from the disk" };
+  if (readBytes === null) return not("bytes read are not known");
+  if (readBytes === 0) return not("nothing was read from the disk");
   return { kind: "cold" };
 }

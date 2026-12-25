@@ -9,7 +9,12 @@ import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { dropFileCache, judgeColdness } from "./LargeDatabaseColdFile.integration.ts";
+import {
+  dropFileCache,
+  type FileCacheDrop,
+  judgeColdness,
+  residentBytes,
+} from "./LargeDatabaseColdFile.integration.ts";
 import {
   FAILED_DELIVERIES,
   generateFixture,
@@ -109,9 +114,8 @@ it.live("answers every delivery case correctly and drains old history", () =>
     expect(report.pace.every(({ restMs }) => restMs >= 300_000)).toBe(true);
     // Whether the file can be cold depends on the machine. The answer must fit what was read.
     const { coldness, run: coldRun } = report.coldStart;
-    if ((yield* HostProcessPlatform) !== "linux") expect(coldness.kind).toBe("skipped");
-    if (coldness.kind === "cold") expect(coldRun?.readBytes).toBeGreaterThan(0);
-    if (coldness.kind === "skipped") expect(coldRun).toBeNull();
+    if ((yield* HostProcessPlatform) !== "linux") expect(coldness.kind).toBe("not a cold run");
+    if (coldness.kind === "cold") expect(coldRun.readBytes).toBeGreaterThan(0);
     // Timing is judged only by the release check. This proves that time is recorded at all.
     expect(
       stallFailures(report, { statementMs: 0, stallMs: 0, emptySweepRestMs: 3_600_000 }),
@@ -150,32 +154,50 @@ it("holds a cold startup lookup to the same limits", () => {
   ]);
 });
 
+const expectNotCold = (drop: FileCacheDrop, readBytes: number | null) => {
+  const coldness = judgeColdness(drop, readBytes);
+  expect(coldness.kind).toBe("not a cold run");
+  expect(failuresWith({ coldness })).toEqual([
+    expect.stringMatching(/^lookup, cold: NOT A COLD RUN, so not measured \(.+\)$/),
+  ]);
+};
+
 it("never passes a startup lookup that was not cold", () => {
-  const dropped = { kind: "dropped", residentBytes: 0, fileBytes: 1_000 } as const;
+  const dropped = { kind: "dropped", residentBytes: 0 } as const;
   expect(judgeColdness(dropped, 4_096)).toEqual({ kind: "cold" });
-  const notCold = [
-    judgeColdness(dropped, 0),
-    judgeColdness(dropped, null),
-    judgeColdness({ ...dropped, residentBytes: 500 }, 4_096),
-    judgeColdness({ kind: "failed", reason: "no dd" }, 4_096),
-  ];
-  for (const coldness of notCold) {
-    expect(coldness.kind).toBe("not cold");
-    expect(failuresWith({ coldness })).toEqual([
-      expect.stringMatching(/^lookup, cold: not cold, so not measured \(.+\)$/),
-    ]);
-  }
+  expectNotCold(dropped, 0);
+  expectNotCold(dropped, null);
+  // One page left, and all the lookup needs left of a 3.6 GB file. Another file's read hides neither.
+  expectNotCold({ ...dropped, residentBytes: 4_096 }, 4_096);
+  expectNotCold({ ...dropped, residentBytes: 21 * 1024 ** 2 }, 4_096);
+  expectNotCold({ kind: "failed", reason: "no dd" }, 4_096);
 });
 
-it("skips the cold startup lookup where one file cannot be dropped", () => {
+it("never passes where one file cannot be dropped", () => {
   const drop = dropFileCache("/nowhere", "darwin");
-  expect(drop.kind).toBe("unsupported");
-  const coldness = judgeColdness(drop, null);
-  expect(coldness).toEqual({
-    kind: "skipped",
+  expect(drop).toEqual({
+    kind: "failed",
     reason: expect.stringContaining("a fresh copy of the file is not cold by itself"),
   });
-  expect(failuresWith({ coldness, run: null })).toEqual([]);
-  // A file that cannot be opened is a failure, not a skip.
-  expect(dropFileCache("/nowhere", "linux").kind).toBe("failed");
+  expectNotCold(drop, 4_096);
+  expectNotCold(dropFileCache("/nowhere", "linux"), 4_096);
 });
+
+// Files here live only in memory, so dropping one leaves all of it there.
+const MEMORY_DIRECTORY = "/dev/shm";
+it.live.skipIf(!NodeFS.existsSync(MEMORY_DIRECTORY))(
+  "never passes a file that stays in memory",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(MEMORY_DIRECTORY, "cp-large-db-"))),
+        (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true, force: true })),
+      );
+      const file = NodePath.join(directory, "warm");
+      NodeFS.writeFileSync(file, Buffer.alloc(1024 ** 2, 1));
+      expect(residentBytes(file)).toBe(1024 ** 2);
+      const drop = dropFileCache(file, "linux");
+      expect(drop).toEqual({ kind: "dropped", residentBytes: 1024 ** 2 });
+      expectNotCold(drop, 4_096);
+    }).pipe(Effect.scoped),
+);
