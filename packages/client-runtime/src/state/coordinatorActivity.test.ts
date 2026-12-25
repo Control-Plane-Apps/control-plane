@@ -281,6 +281,11 @@ describe("holding the line steady", () => {
     const compacting = holdCoordinatorActivity(running, session, 1_000);
     expect(compacting.shown?.label).toBe("Compacting context…");
     expect(holdCoordinatorActivity(compacting, step("a", 1, false), 1_100).shown).toBeNull();
+    // Opened on a phase line, a finished call may be minutes old.
+    const opened = holdCoordinatorActivity(null, session, 0);
+    const behind = holdCoordinatorActivity(opened, step("a", 1, false), 1_000);
+    expect(behind.shown).toBeNull();
+    expect(holdCoordinatorActivity(behind, step("b", 2, false), 1_100).shown?.label).toBe("Step b");
   });
 
   it("mentions running time only for a long step that is still running", () => {

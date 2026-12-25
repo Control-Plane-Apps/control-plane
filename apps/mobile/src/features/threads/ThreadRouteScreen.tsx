@@ -3,7 +3,6 @@ import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
 import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
 import { phoneHeaderTarget, phoneBoard, statusHeaderItems } from "../status/phoneStatus.logic";
 import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
-import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
 import { useQuietClock, useQuietRetry } from "./useQuietRead";
@@ -641,15 +640,11 @@ function ThreadRouteContent(
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeConnectionError = routeEnvironmentRuntime?.connectionError ?? null;
-  // A lost connection leaves the last turn looking live, so claim nothing then.
-  const coordinatorSince =
-    quietHistory && routeConnectionState === "connected"
-      ? coordinatorThinkingSince(selectedThreadDetail?.latestTurn)
-      : null;
-  const coordinatorLive = coordinatorSince !== null;
-  const liveCoordinatorActivity = useMemo(
+  const progress = composer.turnProgress;
+  const coordinatorStepLive = quietHistory !== undefined && progress?.phase === "thinking";
+  const coordinatorStep = useMemo(
     () =>
-      coordinatorLive && selectedThreadDetail
+      coordinatorStepLive && selectedThreadDetail
         ? coordinatorActivity({
             activities: selectedThreadDetail.activities,
             turn: selectedThreadDetail.latestTurn,
@@ -662,7 +657,7 @@ function ThreadRouteContent(
               ),
           })
         : null,
-    [coordinatorLive, selectedThreadDetail, composer.sessionActivity, selectedThreadProject],
+    [coordinatorStepLive, selectedThreadDetail, composer.sessionActivity, selectedThreadProject],
   );
   const selectedThreadWithDraftSettings = useMemo(
     () =>
@@ -1374,8 +1369,12 @@ function ThreadRouteContent(
             selectedThreadFeed={shownFeed}
             checkpoints={selectedThreadDetail?.checkpoints ?? []}
             proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
-            activeWorkStartedAt={quietHistory ? coordinatorSince : composer.activeWorkStartedAt}
-            coordinatorActivity={liveCoordinatorActivity}
+            activeWorkStartedAt={
+              quietHistory
+                ? (progress?.since ?? null)
+                : (composer.activeWorkStartedAt ?? progress?.since ?? null)
+            }
+            coordinatorActivity={progress?.activity ?? coordinatorStep}
             sessionActivity={quietHistory ? null : composer.sessionActivity}
             creationState={creationState}
             setupWorkingStartedAt={

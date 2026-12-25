@@ -3009,11 +3009,6 @@ function ActivityGroupTimelineRow({
 }
 
 function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
-  // Keyed by turn, so a new turn never opens on the last one's label.
-  return <LiveThinkingRow key={row.createdAt} row={row} />;
-}
-
-function LiveThinkingRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
   const { sessionActivity, isPreparingWorktree, coordinatorActivity } = use(TimelineRowActivityCtx);
   const held = useHeldCoordinatorActivity(coordinatorActivity);
   const settingUp = row.settingUp === true || isPreparingWorktree;

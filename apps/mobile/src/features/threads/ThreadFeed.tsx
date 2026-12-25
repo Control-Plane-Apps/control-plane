@@ -1653,8 +1653,6 @@ function renderFeedEntry(
   if (entry.type === "thinking") {
     return (
       <ThreadThinkingRow
-        // Keyed by turn, so a new turn never opens on the last one's label.
-        key={entry.createdAt}
         activity={entry.activity ?? null}
         rowSizing={props.workRowSizing}
         iconSubtleColor={iconSubtleColor}
