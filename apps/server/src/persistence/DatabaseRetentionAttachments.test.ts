@@ -259,6 +259,19 @@ describe("retention and the files of a reverted thread", () => {
       ),
   );
 
+  it.effect("cleans up after a revert whose event has damaged metadata", () =>
+    run((db) =>
+      Effect.gen(function* () {
+        yield* db.thread("t");
+        yield* db.revertWithoutCleanup("t");
+        yield* db.sql`UPDATE orchestration_events SET metadata_json = '['
+          WHERE event_type = 'thread.reverted'`;
+        expect((yield* db.sweep).skippedReason).toBeNull();
+        expect(db.files("t")).toEqual(["message", "keptAnswer"]);
+      }),
+    ),
+  );
+
   it.effect("does not count reverts it could not list as cleaned", () =>
     run((db) =>
       Effect.gen(function* () {

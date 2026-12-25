@@ -9,7 +9,6 @@ import { it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect } from "vite-plus/test";
 
@@ -405,26 +404,30 @@ describe("retention rechecks a thread at every delete", () => {
       ),
   );
 
-  it.effect("keeps the events of an archived thread whose messages cannot be read", () =>
-    run(({ sql, seed, count, sweep }) =>
-      Effect.gen(function* () {
-        yield* seed.thread("t", "archived");
-        yield* seed.events("t");
-        yield* seed.messages("t");
-        yield* seed.activities("t");
-        yield* sql`ALTER TABLE projection_thread_messages RENAME COLUMN created_at TO unreadable`;
-        yield* sweep();
-        expect(yield* count(...EVENTS)).toBe(ROWS);
-        expect(yield* count("projection_thread_activities", "1")).toBe(ROWS);
-        yield* sql`ALTER TABLE projection_thread_messages RENAME COLUMN unreadable TO created_at`;
-        // The client remembers a query it could not prepare for ten minutes.
-        yield* TestClock.adjust("11 minutes");
-        yield* sweep();
-        expect(yield* count("projection_thread_messages", "1")).toBe(0);
-        expect(yield* count(...EVENTS)).toBe(0);
-        expect(yield* count("projection_thread_activities", "1")).toBe(0);
-      }),
-    ),
+  it.effect.each([0, 1])(
+    "keeps the events of an archived thread whose old messages cannot be read, with %i to keep",
+    (answers) =>
+      run(
+        ({ sql, seed, count, sweep }) =>
+          Effect.gen(function* () {
+            yield* seed.thread("t", "archived");
+            yield* seed.events("t");
+            yield* seed.messages("t");
+            yield* seed.activities("t");
+            yield* sql`UPDATE projection_thread_messages SET role = 'assistant'
+              WHERE ${answers} = 1 AND message_id = 'msg-t-1'`;
+            yield* sweep();
+            expect(yield* count("projection_thread_messages", "1")).toBe(ROWS);
+            expect(yield* count(...EVENTS)).toBe(ROWS);
+            expect(yield* count("projection_thread_activities", "1")).toBe(ROWS);
+            yield* sweep();
+            expect(yield* count("projection_thread_messages", "1")).toBe(answers);
+            expect(yield* count(...EVENTS)).toBe(0);
+            expect(yield* count("projection_thread_activities", "1")).toBe(0);
+          }),
+        // Of the reads in this order, the one of the old messages comes first.
+        failQueries("ORDER BY created_at ASC", "t", 1),
+      ),
   );
 
   it.effect.each(SOFT_DELETED_TABLES.slice(0, -1).map(([table], at) => ({ table, at })))(
