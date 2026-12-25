@@ -339,9 +339,12 @@ const make = Effect.gen(function* () {
         Effect.orDie,
       );
     const key = yield* digest([sender, target, active, text.trim()]);
-    // Concurrent distinct sends can observe the same next slot. Re-read only
-    // after a confirmed collision, never after an uncertain dispatch.
-    for (let attempt = 0; attempt < INSTRUCTION_LIMIT; attempt++) {
+    // Concurrent distinct sends can observe the same next slot, and a rewind takes claims
+    // away but leaves their slots taken. After a confirmed collision, never after an
+    // uncertain dispatch, re-read and go on behind the claim that holds the slot. Each
+    // round passes one more claim, so this ends at a free slot or at a limit.
+    let holder: { readonly id: EventId; readonly reset: string | null } | undefined;
+    while (true) {
       const now = yield* DateTime.now;
       const [window] = yield* toSendFailure(
         instructionWindow(
@@ -375,7 +378,8 @@ const make = Effect.gen(function* () {
       const createdAt = DateTime.formatIso(now);
       // Each slot follows the claim before it. Unlike a count, that stays unique
       // after retention removes old claims.
-      const slot = yield* digest([sender, target, window.reset, window.last]);
+      const last = holder?.reset === window.reset ? holder.id : window.last;
+      const slot = yield* digest([sender, target, window.reset, last]);
       const receipt = yield* toSendFailure(
         engine.dispatch({
           type: "thread.activity.append",
@@ -403,8 +407,8 @@ const make = Effect.gen(function* () {
         return yield* instructionDenied("Cannot verify the delivery slot.");
       if (event.payload.activity.id === id)
         return { key: id, turnId: active, refusedAnswer: window.refusedAnswer };
+      holder = { id: event.payload.activity.id, reset: window.reset };
     }
-    return yield* instructionDenied("Too many instructions were sent to this agent at once.");
   });
 
   const releaseRefused = (
