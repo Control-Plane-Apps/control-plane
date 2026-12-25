@@ -89,6 +89,7 @@ import {
 } from "../ActivityPayloadProjection.ts";
 import {
   previewMarks,
+  searchedText,
   shownMessages,
   shownQuestion,
   shownReply,
@@ -1338,6 +1339,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               )
             )
             AND messages.text LIKE ${pattern} ESCAPE '!'
+            -- Before ranking, so a match only in hidden text takes no other match's place.
+            AND ${searchedText(sql)} LIKE ${pattern} ESCAPE '!'
         )
         SELECT
           thread_id AS "threadId",

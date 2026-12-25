@@ -22,6 +22,7 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
+  type OrchestrationThreadStreamItem,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
@@ -80,7 +81,7 @@ import {
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
-import { answerMarks, SHOWN_ANSWER_RULE, shownReply } from "./answerMarks.ts";
+import { answerMarks, SHOWN_ANSWER_RULE, shownReply, withoutMarks } from "./answerMarks.ts";
 import { shownThreadStream } from "./shownThreadStream.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
@@ -4120,61 +4121,188 @@ describe("Causal agent replies", () => {
         }).pipe(Effect.provide(layer)),
     );
 
-    it.effect("streams a reply without a flash of a mark, also to a client that joins midway", () =>
+    for (const [name, stamp] of [
+      ["its own time", (index: number) => index],
+      ["the same time", () => 0],
+    ] as const)
+      it.effect(
+        `streams a reply without a flash of a mark to a client that joins midway, each part with ${name}`,
+        () =>
+          Effect.gen(function* () {
+            const f = yield* twoProjects;
+            const engine = yield* OrchestrationEngineService;
+            const snapshots = yield* ProjectionSnapshotQuery;
+            const sql = yield* SqlClient.SqlClient;
+            const question = yield* f.ask;
+            const isKey = (key: string) => key === question.slice(-8);
+            yield* f.beginTurn(ASKED, T("answering"));
+            const shownText = (id: string) =>
+              Effect.map(
+                snapshots.getThreadDetailSnapshot(ASKED),
+                (detail) =>
+                  Option.getOrThrow(detail).thread.messages.find((message) => message.id === id)
+                    ?.text ?? "",
+              );
+            const replies = [
+              `[note] ok\n${marked(question, "Port 4100.")}\nMore`,
+              // Ends in text that is held back until the reply is complete.
+              "First thought is long.\nSecond thought.\n ",
+              `\`\`\`\n${answerMarks(question).open}\n\`\`\`\n${marked(question, "4100")}`,
+            ];
+            for (const [number, reply] of replies.entries()) {
+              const whole = withoutMarks(reply, isKey);
+              const chunks = reply.match(/[^]{1,5}/g)!;
+              const send = (id: string, index: number) =>
+                f
+                  .dispatch(
+                    index < chunks.length
+                      ? {
+                          type: "thread.message.assistant.delta",
+                          commandId: CommandId.make(f.nextId("delta")),
+                          delta: chunks[index]!,
+                          threadId: ASKED,
+                          turnId: T("answering"),
+                          messageId: M(id),
+                          createdAt: `2026-09-28T12:00:01.${String(stamp(index)).padStart(3, "0")}Z`,
+                        }
+                      : {
+                          type: "thread.message.assistant.complete",
+                          commandId: CommandId.make(f.nextId("complete")),
+                          threadId: ASKED,
+                          turnId: T("answering"),
+                          messageId: M(id),
+                          createdAt: "2026-09-28T12:00:02.000Z",
+                        },
+                  )
+                  .pipe(Effect.andThen(engine.latestSequence));
+              const eventsAfter = (sequence: number) =>
+                engine
+                  .readThreadEvents({
+                    threadId: ASKED,
+                    fromSequenceExclusive: sequence,
+                    toSequenceInclusive: Number.MAX_SAFE_INTEGER,
+                  })
+                  .pipe(Stream.map((event) => ({ kind: "event" as const, event })));
+              const check = <E, R>(
+                id: string,
+                joined: string,
+                items: Stream.Stream<OrchestrationThreadStreamItem, E, R>,
+              ) =>
+                Effect.gen(function* () {
+                  let text = joined;
+                  assert.isTrue(whole.startsWith(text), text);
+                  yield* items.pipe(
+                    shownThreadStream(sql, engine, ASKED),
+                    Stream.runForEach((item) =>
+                      Effect.sync(() => {
+                        if (item.kind !== "event" || item.event.type !== "thread.message-sent")
+                          return;
+                        const { payload } = item.event;
+                        if (payload.messageId !== id) return;
+                        text = payload.streaming ? text + payload.text : payload.text || text;
+                        assert.isTrue(whole.startsWith(text), text);
+                      }),
+                    ),
+                  );
+                  assert.strictEqual(text, whole);
+                });
+              // Clients that catch up after the reply is complete.
+              const id = `replayed-${number}`;
+              const clients = [{ sequence: yield* engine.latestSequence, text: "" }];
+              for (const index of chunks.keys())
+                clients.push({ sequence: yield* send(id, index), text: yield* shownText(id) });
+              yield* send(id, chunks.length);
+              for (const client of clients)
+                yield* check(id, client.text, eventsAfter(client.sequence));
+              // Clients that join while it streams, and see each part as it is stored.
+              for (const joined of chunks.keys()) {
+                const live = `live-${number}-${joined}`;
+                let sequence = yield* engine.latestSequence;
+                for (let index = 0; index < joined; index++) sequence = yield* send(live, index);
+                const rest = Array.from(
+                  { length: chunks.length + 1 - joined },
+                  (_, n) => joined + n,
+                );
+                yield* check(
+                  live,
+                  yield* shownText(live),
+                  Stream.fromIterable(rest).pipe(
+                    Stream.mapEffect((index) =>
+                      Effect.gen(function* () {
+                        const from = sequence;
+                        sequence = yield* send(live, index);
+                        return yield* Stream.runCollect(eventsAfter(from));
+                      }),
+                    ),
+                    Stream.flatMap(Stream.fromIterable),
+                  ),
+                );
+              }
+            }
+          }).pipe(Effect.provide(layer)),
+      );
+
+    it.effect(
+      "reads the thread's later events once for a client that catches up on many replies",
+      () =>
+        Effect.gen(function* () {
+          const f = yield* twoProjects;
+          const engine = yield* OrchestrationEngineService;
+          const sql = yield* SqlClient.SqlClient;
+          const start = yield* engine.latestSequence;
+          yield* f.beginTurn(ASKED, T("many"));
+          for (let n = 0; n < 5; n++)
+            for (const delta of ["One ", "two"])
+              yield* f.dispatch({
+                type: "thread.message.assistant.delta",
+                commandId: CommandId.make(f.nextId("delta")),
+                delta,
+                threadId: ASKED,
+                turnId: T("many"),
+                messageId: M(`many-${n}`),
+                createdAt: NOW,
+              });
+          let reads = 0;
+          const read = (range: Parameters<typeof engine.readThreadEvents>[0]) =>
+            engine.readThreadEvents(range);
+          yield* read({
+            threadId: ASKED,
+            fromSequenceExclusive: start,
+            toSequenceInclusive: Number.MAX_SAFE_INTEGER,
+          }).pipe(
+            Stream.map((event) => ({ kind: "event" as const, event })),
+            shownThreadStream(
+              sql,
+              {
+                readThreadEvents: (range) => {
+                  reads += 1;
+                  return read(range);
+                },
+              },
+              ASKED,
+            ),
+            Stream.runDrain,
+          );
+          assert.strictEqual(reads, 1);
+        }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("still finds a visible match when hidden text in the thread also matches", () =>
       Effect.gen(function* () {
         const f = yield* twoProjects;
-        const engine = yield* OrchestrationEngineService;
         const snapshots = yield* ProjectionSnapshotQuery;
-        const sql = yield* SqlClient.SqlClient;
+        yield* f.finishTurn(ASKED, T("earlier"), "Use a code block for the zebra config.");
         const question = yield* f.ask;
-        yield* f.beginTurn(ASKED, T("answering"));
-        const start = (yield* engine.latestSequence) as number;
-        const reply = `[note] ok\n${marked(question, "Port 4100.")}\nMore`;
-        const at = { threadId: ASKED, turnId: T("answering"), messageId: M("streamed") };
-        // Each client joins after `sequence` with the text the server had shown until then.
-        const clients = [{ sequence: start, text: "" }];
-        const chunks = reply.match(/[^]{1,5}/g)!;
-        for (const [index, delta] of chunks.entries()) {
-          yield* f.dispatch({
-            type: "thread.message.assistant.delta",
-            commandId: CommandId.make(f.nextId("delta")),
-            delta,
-            ...at,
-            createdAt: `2026-09-28T12:00:01.${String(index).padStart(3, "0")}Z`,
-          });
-          const detail = Option.getOrThrow(yield* snapshots.getThreadDetailSnapshot(ASKED));
-          const text = detail.thread.messages.find((message) => message.id === "streamed")!.text;
-          clients.push({ sequence: yield* engine.latestSequence, text });
-        }
-        yield* f.dispatch({
-          type: "thread.message.assistant.complete",
-          commandId: CommandId.make(f.nextId("complete")),
-          ...at,
-          createdAt: "2026-09-28T12:00:02.000Z",
-        });
-        const whole = "[note] ok\n\nPort 4100.\n\nMore";
-        for (const client of clients) {
-          let { text } = client;
-          assert.isTrue(whole.startsWith(text), text);
-          const items = yield* engine
-            .readThreadEvents({
-              threadId: ASKED,
-              fromSequenceExclusive: client.sequence,
-              toSequenceInclusive: yield* engine.latestSequence,
-            })
-            .pipe(
-              Stream.map((event) => ({ kind: "event" as const, event })),
-              shownThreadStream(sql, engine, ASKED),
-              Stream.runCollect,
-            );
-          for (const item of items) {
-            if (item.kind !== "event" || item.event.type !== "thread.message-sent") continue;
-            const { payload } = item.event;
-            text = payload.streaming ? text + payload.text : payload.text || text;
-            assert.isTrue(whole.startsWith(text), text);
-          }
-          assert.strictEqual(text, whole);
-        }
+        yield* f.finishTurn(ASKED, T("answering"), marked(question, "Port 4100."));
+        const search = (query: string) =>
+          Effect.map(snapshots.searchThreads({ query, limit: 1 }), (found) =>
+            found.matches.map((match) => match.snippet),
+          );
+        assert.deepStrictEqual(yield* search("code block"), [
+          "Use a code block for the zebra config.",
+        ]);
+        assert.isEmpty(yield* search("[answer "));
+        assert.lengthOf(yield* search("4100"), 1);
       }).pipe(Effect.provide(layer)),
     );
 

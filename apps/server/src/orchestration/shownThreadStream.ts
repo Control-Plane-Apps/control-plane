@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { questionKeys, ShownReply, shownQuestion } from "./answerMarks.ts";
+import { questionKeys, ShownReply, shownQuestion, shownReply } from "./answerMarks.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
 type MessageSent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
@@ -13,8 +13,8 @@ type MessageSent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 /**
  * The subscription's items as the user may see them. A snapshot already is.
  * Holds one small state per message that is still streaming. The first event it
- * sees of a message costs one read by key. Only a message that was already
- * streaming then also costs a read of the thread's events after that one.
+ * sees of a message costs one read by key. If the message has other text too, the
+ * thread's later events are read once, for every message in them.
  */
 export const shownThreadStream = (
   sql: SqlClient.SqlClient,
@@ -22,26 +22,49 @@ export const shownThreadStream = (
   threadId: ThreadId,
 ) => {
   const replies = new Map<string, ShownReply>();
+  /** Messages whose text before the first event here could not be told. */
+  const unknown = new Set<string>();
   const known = new Set<string>();
   let sequence = -1;
 
   const lookUp = (keys: ReadonlyArray<string>) =>
     Effect.gen(function* () {
-      const unknown = keys.filter((key) => !known.has(key));
-      if (unknown.length > 0)
-        for (const key of yield* questionKeys(sql, threadId, unknown)) known.add(key);
+      const wanted = keys.filter((key) => !known.has(key));
+      if (wanted.length > 0)
+        for (const key of yield* questionKeys(sql, threadId, wanted)) known.add(key);
     });
   const isKey = (key: string) => known.has(key);
 
-  /** The stored text of a message before `event`. */
+  /** Text from before the events read ahead, by message. Null when it cannot be told. */
+  const priors = new Map<string, string | null>();
+  let readTo = -1;
+
+  const storedText = (messageId: string) =>
+    Effect.map(
+      sql<{ text: string }>`SELECT text FROM projection_thread_messages
+        WHERE message_id = ${messageId} AND thread_id = ${threadId}`,
+      (rows) => rows[0]?.text,
+    );
+
+  /**
+   * The text of a message before `event`, its first event here. Null when it
+   * cannot be told. Timestamps cannot tell: several deltas may share one.
+   */
   const before = (event: MessageSent) =>
     Effect.gen(function* () {
-      const { messageId, text, createdAt, streaming } = event.payload;
-      const row = yield* sql<{ text: string; createdAt: string }>`
-        SELECT text, created_at AS "createdAt" FROM projection_thread_messages
-        WHERE message_id = ${messageId} AND thread_id = ${threadId}`;
-      if (!row[0] || (streaming && row[0].createdAt === createdAt)) return "";
-      const later = yield* engine
+      const { messageId, text } = event.payload;
+      if (event.sequence <= readTo) {
+        const prior = priors.get(messageId);
+        priors.delete(messageId);
+        return prior === undefined ? "" : prior;
+      }
+      const stored = yield* storedText(messageId);
+      if (stored === undefined) return null;
+      if (stored === text) return "";
+      // Text added from here on, by message. Null once a final text replaced it.
+      const added = new Map<string, string | null>([[messageId, text]]);
+      let last = event.sequence;
+      yield* engine
         .readThreadEvents({
           threadId,
           fromSequenceExclusive: event.sequence,
@@ -49,34 +72,56 @@ export const shownThreadStream = (
           limit: Number.MAX_SAFE_INTEGER,
         })
         .pipe(
-          Stream.runFold(
-            () => "",
-            (all, next) =>
-              next.type === "thread.message-sent" &&
-              next.payload.messageId === messageId &&
-              next.payload.streaming
-                ? all + next.payload.text
-                : all,
+          Stream.runForEach((next) =>
+            Effect.sync(() => {
+              last = next.sequence;
+              if (next.type !== "thread.message-sent" || next.payload.role === "user") return;
+              const { messageId: id, text: more, streaming } = next.payload;
+              const all = added.get(id);
+              if (all === null) return;
+              added.set(id, streaming ? (all ?? "") + more : more ? null : (all ?? ""));
+            }),
           ),
         );
-      const added = text + later;
-      return row[0].text.endsWith(added)
-        ? row[0].text.slice(0, row[0].text.length - added.length)
-        : "";
+      const found = new Map<string, string | null>();
+      for (const [id, all] of added) {
+        if (id !== messageId && replies.has(id)) continue;
+        const whole = all === null ? undefined : id === messageId ? stored : yield* storedText(id);
+        const prior =
+          all !== null && whole?.endsWith(all) ? whole.slice(0, whole.length - all.length) : null;
+        if (prior !== "") found.set(id, prior);
+      }
+      const prior = found.get(messageId);
+      found.delete(messageId);
+      priors.clear();
+      for (const [id, text] of found) priors.set(id, text);
+      readTo = last;
+      return prior === undefined ? "" : prior;
     }).pipe(
       sql.withTransaction,
-      Effect.orElseSucceed(() => ""),
+      Effect.orElseSucceed(() => null),
     );
 
   const show = (event: MessageSent) =>
     Effect.gen(function* () {
       const { messageId, text, streaming } = event.payload;
+      if (!streaming && text) {
+        // The final text replaces everything streamed before it.
+        replies.delete(messageId);
+        const whole = new ShownReply();
+        yield* lookUp(whole.keysIn(text));
+        whole.add(text, isKey, true);
+        return whole.shown;
+      }
       let reply = replies.get(messageId);
       if (!reply) {
         reply = new ShownReply();
         const prior = yield* before(event);
-        yield* lookUp(reply.keysIn(prior));
-        reply.add(prior, isKey);
+        if (prior === null) unknown.add(messageId);
+        else {
+          yield* lookUp(reply.keysIn(prior));
+          reply.add(prior, isKey);
+        }
         replies.set(messageId, reply);
       }
       if (streaming) {
@@ -84,12 +129,10 @@ export const shownThreadStream = (
         return reply.add(text, isKey);
       }
       replies.delete(messageId);
-      if (text) {
-        // The final text replaces everything streamed before it.
-        const whole = new ShownReply();
-        yield* lookUp(whole.keysIn(text));
-        whole.add(text, isKey, true);
-        return whole.shown;
+      if (unknown.delete(messageId)) {
+        // `reply` lacks the start, so send the stored reply instead of it.
+        const stored = yield* Effect.orElseSucceed(storedText(messageId), () => undefined);
+        return stored ? yield* shownReply(sql, threadId, stored) : "";
       }
       yield* lookUp(reply.keysIn(""));
       // Empty means "keep what was streamed", unless some of it was held back.
