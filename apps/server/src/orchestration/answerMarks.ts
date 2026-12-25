@@ -201,6 +201,35 @@ export const previewMarks = (sql: SqlClient.SqlClient, threadId: string, source:
   );
 };
 
+/** The thread's oldest question, or null. Reads message text only for requests that want a reply. */
+export const firstQuestion = (sql: SqlClient.SqlClient, threadId: string) =>
+  Effect.map(
+    sql<{ id: string }>`
+      SELECT m.message_id AS id
+      FROM projection_thread_messages m INDEXED BY idx_projection_thread_messages_user_requests
+      WHERE m.thread_id = ${threadId} AND m.role = 'user'
+        AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+        AND substr(m.text, 1, ${PROJECT_QUESTION_START.length}) = ${PROJECT_QUESTION_START}
+      ORDER BY m.rowid LIMIT 1`,
+    (rows) => rows[0]?.id ?? null,
+  );
+
+/**
+ * Whether a message began after a question, so it may hold an answer. Only then
+ * is anything held back while it streams. Uses the order of storing, not time,
+ * so a snapshot and a live subscription always agree on it.
+ */
+export const mayAnswer = (sql: SqlClient.SqlClient, messageId: string, question: string | null) =>
+  question === null
+    ? Effect.succeed(false)
+    : Effect.map(
+        sql<{ after: number }>`
+          SELECT m.rowid > q.rowid AS after
+          FROM projection_thread_messages m, projection_thread_messages q
+          WHERE m.message_id = ${messageId} AND q.message_id = ${question}`,
+        (rows) => rows[0]?.after !== 0,
+      );
+
 interface ShownMessage {
   readonly id: string;
   readonly role: string;
@@ -214,28 +243,33 @@ export const shownMessages = <M extends ShownMessage>(
   threadId: string,
   messages: ReadonlyArray<M>,
 ): Effect.Effect<ReadonlyArray<M>> =>
-  Effect.map(
-    questionKeys(
+  Effect.gen(function* () {
+    const keys = yield* questionKeys(
       sql,
       threadId,
       messages.flatMap((message) =>
         message.role === "user" ? [] : new ShownReply().keysIn(message.text),
       ),
-    ),
-    (keys) => {
-      let changed = false;
-      const shown = messages.map((message) => {
-        const text =
-          message.role === "user"
-            ? shownQuestion(message.id, message.text)
-            : withoutMarks(message.text, (key) => keys.has(key), message.streaming);
-        if (text === message.text) return message;
-        changed = true;
-        return { ...message, text };
-      });
-      return changed ? shown : messages;
-    },
-  );
+    );
+    let changed = false;
+    const shown: Array<M> = [];
+    for (const message of messages) {
+      let text =
+        message.role === "user"
+          ? shownQuestion(message.id, message.text)
+          : withoutMarks(message.text, (key) => keys.has(key), message.streaming);
+      if (message.streaming && message.role !== "user" && text !== message.text) {
+        const answers = yield* firstQuestion(sql, threadId).pipe(
+          Effect.flatMap((question) => mayAnswer(sql, message.id, question)),
+          Effect.orElseSucceed(() => true),
+        );
+        if (!answers) text = message.text;
+      }
+      if (text !== message.text) changed = true;
+      shown.push(text === message.text ? message : { ...message, text });
+    }
+    return changed ? shown : messages;
+  });
 
 /** One reply as the user may see it, for text that goes to another agent or a summary. */
 export const shownReply = (sql: SqlClient.SqlClient, threadId: string, text: string) =>

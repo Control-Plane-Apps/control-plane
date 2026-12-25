@@ -5,14 +5,24 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { questionKeys, ShownReply, shownQuestion, shownReply } from "./answerMarks.ts";
+import {
+  firstQuestion,
+  mayAnswer,
+  PROJECT_QUESTION_START,
+  questionKeys,
+  ShownReply,
+  shownQuestion,
+  shownReply,
+} from "./answerMarks.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
 type MessageSent = Extract<OrchestrationEvent, { type: "thread.message-sent" }>;
 
 /**
  * The subscription's items as the user may see them. A snapshot already is.
- * Holds one small state per message that is still streaming. The first event it
+ * A thread without a question passes through unchanged after one index read, and
+ * so does a message that began before the thread's first question.
+ * Otherwise it holds one small state per message that is still streaming. The first event it
  * sees of a message costs one read by key. If the message has other text too, the
  * thread's later events are read once, for every message in them.
  */
@@ -25,6 +35,9 @@ export const shownThreadStream = (
   /** Messages whose text before the first event here could not be told. */
   const unknown = new Set<string>();
   const known = new Set<string>();
+  /** Messages that began before the first question. */
+  const unchanged = new Set<string>();
+  let question: string | null | undefined;
   let sequence = -1;
 
   const lookUp = (keys: ReadonlyArray<string>) =>
@@ -102,9 +115,25 @@ export const shownThreadStream = (
       Effect.orElseSucceed(() => null),
     );
 
+  /** Whether `event`'s message can hold an answer. When in doubt it can. */
+  const canAnswer = ({ payload: { messageId, streaming } }: MessageSent) =>
+    Effect.gen(function* () {
+      if (question === null) return false;
+      if (replies.has(messageId)) return true;
+      if (unchanged.has(messageId)) {
+        if (!streaming) unchanged.delete(messageId);
+        return false;
+      }
+      question ??= yield* firstQuestion(sql, threadId);
+      const can = yield* mayAnswer(sql, messageId, question);
+      if (!can && streaming && question !== null) unchanged.add(messageId);
+      return can;
+    }).pipe(Effect.orElseSucceed(() => true));
+
   const show = (event: MessageSent) =>
     Effect.gen(function* () {
       const { messageId, text, streaming } = event.payload;
+      if (!(yield* canAnswer(event))) return text;
       if (!streaming && text) {
         // The final text replaces everything streamed before it.
         replies.delete(messageId);
@@ -152,9 +181,11 @@ export const shownThreadStream = (
       text === event.payload.text
         ? entry
         : { ...entry, event: { ...event, payload: { ...event.payload, text } } };
-    return event.payload.role === "user"
-      ? Effect.succeed(withText(shownQuestion(event.payload.messageId, event.payload.text)))
-      : Effect.map(show(event), withText);
+    if (event.payload.role !== "user") return Effect.map(show(event), withText);
+    // Look again at the next message, now that the thread may have its first question.
+    if (question === null && event.payload.text.startsWith(PROJECT_QUESTION_START))
+      question = undefined;
+    return Effect.succeed(withText(shownQuestion(event.payload.messageId, event.payload.text)));
   };
 
   return <E, R>(stream: Stream.Stream<OrchestrationThreadStreamItem, E, R>) =>

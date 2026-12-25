@@ -4121,19 +4121,22 @@ describe("Causal agent replies", () => {
         }).pipe(Effect.provide(layer)),
     );
 
-    for (const [name, stamp] of [
-      ["its own time", (index: number) => index],
-      ["the same time", () => 0],
+    for (const [kind, asked, name, stamp] of [
+      ["assistant", true, "its own time", (index: number) => index],
+      ["assistant", true, "the same time", () => 0],
+      ["reasoning", true, "the same time", () => 0],
+      ["assistant", false, "the same time", () => 0],
+      ["reasoning", false, "the same time", () => 0],
     ] as const)
       it.effect(
-        `streams a reply without a flash of a mark to a client that joins midway, each part with ${name}`,
+        `streams ${kind} text to a client that joins at any part, with ${name}, ${asked ? "after a question" : "unchanged without one"}`,
         () =>
           Effect.gen(function* () {
             const f = yield* twoProjects;
             const engine = yield* OrchestrationEngineService;
             const snapshots = yield* ProjectionSnapshotQuery;
             const sql = yield* SqlClient.SqlClient;
-            const question = yield* f.ask;
+            const question = asked ? yield* f.ask : "cp-send:none:0123456789abcdef";
             const isKey = (key: string) => key === question.slice(-8);
             yield* f.beginTurn(ASKED, T("answering"));
             const shownText = (id: string) =>
@@ -4150,14 +4153,14 @@ describe("Causal agent replies", () => {
               `\`\`\`\n${answerMarks(question).open}\n\`\`\`\n${marked(question, "4100")}`,
             ];
             for (const [number, reply] of replies.entries()) {
-              const whole = withoutMarks(reply, isKey);
+              const whole = asked ? withoutMarks(reply, isKey) : reply;
               const chunks = reply.match(/[^]{1,5}/g)!;
               const send = (id: string, index: number) =>
                 f
                   .dispatch(
                     index < chunks.length
                       ? {
-                          type: "thread.message.assistant.delta",
+                          type: `thread.message.${kind}.delta`,
                           commandId: CommandId.make(f.nextId("delta")),
                           delta: chunks[index]!,
                           threadId: ASKED,
@@ -4166,7 +4169,7 @@ describe("Causal agent replies", () => {
                           createdAt: `2026-09-28T12:00:01.${String(stamp(index)).padStart(3, "0")}Z`,
                         }
                       : {
-                          type: "thread.message.assistant.complete",
+                          type: `thread.message.${kind}.complete`,
                           commandId: CommandId.make(f.nextId("complete")),
                           threadId: ASKED,
                           turnId: T("answering"),
@@ -4190,6 +4193,7 @@ describe("Causal agent replies", () => {
               ) =>
                 Effect.gen(function* () {
                   let text = joined;
+                  let sent = "";
                   assert.isTrue(whole.startsWith(text), text);
                   yield* items.pipe(
                     shownThreadStream(sql, engine, ASKED),
@@ -4199,12 +4203,15 @@ describe("Causal agent replies", () => {
                           return;
                         const { payload } = item.event;
                         if (payload.messageId !== id) return;
+                        sent += payload.text;
                         text = payload.streaming ? text + payload.text : payload.text || text;
                         assert.isTrue(whole.startsWith(text), text);
                       }),
                     ),
                   );
                   assert.strictEqual(text, whole);
+                  assert.strictEqual(yield* shownText(id), whole);
+                  if (!asked) assert.strictEqual(joined + sent, whole);
                 });
               // Clients that catch up after the reply is complete.
               const id = `replayed-${number}`;
@@ -4249,6 +4256,7 @@ describe("Causal agent replies", () => {
           const f = yield* twoProjects;
           const engine = yield* OrchestrationEngineService;
           const sql = yield* SqlClient.SqlClient;
+          yield* f.ask;
           const start = yield* engine.latestSequence;
           yield* f.beginTurn(ASKED, T("many"));
           for (let n = 0; n < 5; n++)
@@ -4285,6 +4293,53 @@ describe("Causal agent replies", () => {
           );
           assert.strictEqual(reads, 1);
         }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("leaves a reply that began before the first question unchanged", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        const engine = yield* OrchestrationEngineService;
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const sql = yield* SqlClient.SqlClient;
+        yield* f.beginTurn(ASKED, T("earlier"));
+        const say = (messageId: string, delta: string) =>
+          f.dispatch({
+            type: "thread.message.assistant.delta",
+            commandId: CommandId.make(f.nextId("delta")),
+            delta,
+            threadId: ASKED,
+            turnId: T("earlier"),
+            messageId: M(messageId),
+            createdAt: NOW,
+          });
+        const start = yield* engine.latestSequence;
+        yield* say("before", "See\n[");
+        yield* f.ask;
+        yield* say("before", "a");
+        yield* say("after", "See\n[");
+        const detail = Option.getOrThrow(yield* snapshots.getThreadDetailSnapshot(ASKED));
+        const stored = (id: string) => detail.thread.messages.find((m) => m.id === id)?.text;
+        assert.deepStrictEqual([stored("before"), stored("after")], ["See\n[a", "See\n"]);
+        const items = yield* engine
+          .readThreadEvents({
+            threadId: ASKED,
+            fromSequenceExclusive: start,
+            toSequenceInclusive: Number.MAX_SAFE_INTEGER,
+          })
+          .pipe(
+            Stream.map((event) => ({ kind: "event" as const, event })),
+            shownThreadStream(sql, engine, ASKED),
+            Stream.runCollect,
+          );
+        const parts = Array.from(items).flatMap((item) =>
+          item.kind === "event" &&
+          item.event.type === "thread.message-sent" &&
+          item.event.payload.role === "assistant"
+            ? [item.event.payload.text]
+            : [],
+        );
+        assert.deepStrictEqual(parts, ["See\n[", "a", "See\n"]);
+      }).pipe(Effect.provide(layer)),
     );
 
     it.effect("still finds a visible match when hidden text in the thread also matches", () =>
