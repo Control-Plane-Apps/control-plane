@@ -1355,6 +1355,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }),
     );
 
+  // Each save rewrites the whole registry on the main thread. A machine that drops or
+  // returns changes every agent on it, so other work runs between two agents.
   const pollMachine = Effect.fn("RemoteAgentBridge.pollMachine")(function* (
     machineId: string,
     records: ReadonlyArray<RemoteAgentRecord>,
@@ -1376,6 +1378,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       nextPollAt.set(machineId, now + wait);
       for (const record of records) {
         if (record.handoff || record.stoppingAt) continue;
+        yield* Effect.yieldNow;
         const outageConfirmed = (current: RemoteAgentRecord) =>
           !unauthorized &&
           current.unreachableSince != null &&
@@ -1425,6 +1428,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     for (const observed of records) {
       let record = observed;
       if (record.stoppingAt || record.handoff) continue;
+      yield* Effect.yieldNow;
       const candidate = snapshot.success.threads.find((t) => t.id === record.threadId);
       if (
         candidate &&
