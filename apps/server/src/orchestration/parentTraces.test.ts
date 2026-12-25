@@ -512,7 +512,6 @@ it.effect("continues one read-only assignment across a reactor restart without c
       .mockReturnValueOnce(Effect.succeed("capacity held"));
     const sent = yield* f.send(manager, worker, resume);
     expect(sent.at(-1)?.result).toMatchObject({ queued: true });
-    yield* f.send(manager, worker, "Publish a different release").pipe(Effect.flip);
     yield* f.drain;
     expect(deferred).toHaveBeenCalledOnce();
     deferred.mockRestore();
@@ -695,9 +694,12 @@ it.effect("answers a running worker under the inherited coordinator and manager 
     yield* f.peer(worker, manager, "Please give me the approved spec");
     yield* f.beginTurn(manager, TurnId.make("question"));
     yield* f.send(manager, worker, "Use the first option");
-    yield* f.send(manager, worker, "Another answer").pipe(Effect.flip);
+    yield* f.send(manager, worker, "Use the first option").pipe(Effect.flip);
     yield* f.peer(manager, worker, "Another answer").pipe(Effect.flip);
     assert.lengthOf(yield* f.userMessages(worker), 2);
+    // With the question answered, more work waits its turn.
+    const next = yield* f.send(manager, worker, "Then check the sources");
+    expect(next.at(-1)?.result).toMatchObject({ queued: true });
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
@@ -721,7 +723,7 @@ it.effect("stops two agents that answer each other", () =>
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
-it.effect("uses only a delivered user steer on the current event turn", () =>
+it.effect("relays a decision to a worker once, before or after the user's steer lands", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
     const { manager, worker } = f;
@@ -744,16 +746,9 @@ it.effect("uses only a delivered user steer on the current event turn", () =>
     const steer = MessageId.make("user-decision");
     yield* f.startTurn(manager, steer);
     const relay = f.send(manager, worker, "Nick approved the new value.");
-    yield* relay.pipe(Effect.flip);
-    yield* f.appendActivity(
-      manager,
-      "provider.user-steer.accepted",
-      { requestId: steer },
-      TurnId.make("other"),
-    );
+    yield* relay;
     yield* relay.pipe(Effect.flip);
     yield* f.appendActivity(manager, "provider.user-steer.accepted", { requestId: steer }, turn);
-    yield* relay;
     yield* relay.pipe(Effect.flip);
     yield* f.peer(manager, worker, "Nick approved the new value.").pipe(Effect.flip);
     const messages = yield* f.userMessages(worker);
@@ -1166,31 +1161,27 @@ it.effect("keeps repeated output tied to the continuation until a new parent is 
         assert.equal((yield* f.userMessages(manager)).at(-1)?.id, queuedParent);
         assert.deepStrictEqual(yield* f.pending(manager), []);
       }
-      const error = yield* f.send(manager, worker, correction).pipe(Effect.flip);
-      assert.equal(error._tag, "ThreadSendFailedError");
-      assert.deepStrictEqual(yield* f.pending(worker), []);
+      // A message that still waits starts no new turn, so the text stays one instruction.
+      if (attempt === 1) yield* f.send(manager, worker, correction);
+      else yield* f.send(manager, worker, correction).pipe(Effect.flip);
+      assert.lengthOf(yield* f.pending(worker), 1);
     }
-    const notices = yield* f.cycles;
-    assert.lengthOf(notices, 1);
-    assert.equal(notices[0]?.id, `cp-reply-cycle:${result}:${worker}`);
-    assert.equal(notices[0]?.turn, review);
-    assert.include(notices[0]?.detail ?? "", "start a new user turn");
+    assert.isEmpty(yield* f.cycles);
+    yield* f.finishTurn(worker, TurnId.make("first-correction"), "");
     yield* f.endTurn(manager, review, "Waiting");
     yield* f.drain;
     assert.deepStrictEqual(yield* f.pending(manager), [queuedParent]);
     yield* f.send(manager, worker, correction).pipe(Effect.flip);
-    assert.include((yield* f.cycles)[1]?.detail ?? "", "which request started this turn");
+    assert.include(String(yield* f.send(manager, worker, "Other").pipe(Effect.flip)), "has ended");
     assert.deepStrictEqual(yield* f.pending(worker), []);
     yield* f.beginTurn(manager, TurnId.make("fresh"));
     yield* f.send(manager, worker, correction);
     assert.lengthOf(yield* f.pending(worker), 1);
-    assert.lengthOf(yield* f.userMessages(worker), 2);
     yield* f.drain;
-    const replay = yield* f.send(manager, worker, correction);
-    expect(replay.at(-1)?.result).toMatchObject({ queued: false });
+    yield* f.send(manager, worker, correction).pipe(Effect.flip);
     const requests = yield* f.userMessages(worker);
-    assert.lengthOf(requests, 2);
-    assert.deepStrictEqual(yield* f.pending(worker), [requests[1]?.id]);
+    assert.lengthOf(requests, 3);
+    assert.deepStrictEqual(yield* f.pending(worker), [requests[2]?.id]);
     yield* f.finishTurn(worker, TurnId.make("corrected"), "Done");
     yield* f.drain;
     assert.isEmpty(yield* f.pending(worker));
@@ -1208,7 +1199,6 @@ it.effect(
       yield* f.send(manager, worker, correction).pipe(Effect.flip);
       assert.lengthOf(yield* f.pending(worker), 1);
       assert.lengthOf(yield* f.userMessages(worker), 2);
-      assert.include((yield* f.cycles)[0]?.detail ?? "", "start a new user turn");
       yield* f.endTurn(manager, TurnId.make("review-partial"), "Waiting");
       yield* f.finishTurn(worker, TurnId.make("old-revision"), output);
       yield* f.parent("cp-send:manager:fresh");
@@ -1226,9 +1216,11 @@ it.effect(
       yield* f.drain;
       assert.deepStrictEqual(yield* f.pending(manager), [stale]);
       yield* f.beginTurn(manager, TurnId.make("review-stale"));
+      // A later report may call for the same correction again.
+      yield* f.send(manager, worker, correction);
       yield* f.send(manager, worker, correction).pipe(Effect.flip);
-      assert.equal((yield* f.cycles)[1]?.turn, "review-stale");
-      assert.lengthOf(yield* f.userMessages(worker), 3);
+      assert.lengthOf(yield* f.userMessages(worker), 4);
+      assert.isEmpty(yield* f.cycles);
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
@@ -1254,8 +1246,10 @@ it.effect("deduplicates held managed sends only within the adopted parent", () =
     yield* f.beginTurn(manager, TurnId.make("first"));
     yield* f.send(manager, worker, "Start");
     const post = () => f.send(manager, worker, correction);
-    const replies = yield* Effect.all([post(), post()], { concurrency: 2 });
-    for (const reply of replies) expect(reply.at(-1)?.result).toMatchObject({ queued: true });
+    const replies = yield* Effect.all([Effect.result(post()), Effect.result(post())], {
+      concurrency: 2,
+    });
+    expect(replies.map((reply) => reply._tag).sort()).toEqual(["Failure", "Success"]);
     assert.lengthOf(yield* f.userMessages(worker), 2);
     yield* f.endTurn(manager, TurnId.make("first"), "Sent");
     yield* f.parent("cp-send:manager:second");

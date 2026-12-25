@@ -3414,8 +3414,9 @@ describe("Causal agent replies", () => {
     return { ...f, worker, other, send, peer, edit, human };
   });
 
-  // These cycle limits still apply to standing managers. The original sender
-  // keeps its workers while another thread takes the project coordinator role.
+  // The original sender keeps its workers as their standing manager while another
+  // thread takes the project coordinator role. It does not manage `unmanaged`, so
+  // the cycle limits still apply between those two.
   const standingOwner = Effect.gen(function* () {
     const f = yield* helpers;
     const root = A("project-root");
@@ -3431,7 +3432,9 @@ describe("Causal agent replies", () => {
       threadId: COORDINATOR,
       commandId: CommandId.make(f.nextId("pin")),
     });
-    return f;
+    const unmanaged = A("unmanaged");
+    yield* f.createThread(unmanaged, "Unmanaged", { createdBy: root });
+    return { ...f, unmanaged };
   });
   for (const resumed of [false, true])
     it.effect(
@@ -3577,8 +3580,7 @@ describe("Causal agent replies", () => {
           }
           assert.lengthOf(yield* f.receipts("cp-clarification:"), 1);
           yield* send.pipe(Effect.flip);
-          if (mode === "manager") yield* f.send(owner, asker, "Another").pipe(Effect.flip);
-          else yield* f.send(owner, asker, "Another");
+          yield* f.send(owner, asker, "Another");
           yield* f.peer(owner, asker, "Peer retry").pipe(Effect.flip);
         } else if (mode === "peer-first") {
           yield* f.send(owner, asker, "Peer answer").pipe(Effect.flip);
@@ -3667,8 +3669,9 @@ describe("Causal agent replies", () => {
         yield* f.finishTurn(f.other, T("test"), "Done");
         yield* f.withReactor(() => Effect.void);
         yield* f.beginTurn(COORDINATOR, T("report2"));
-        yield* f.send(COORDINATOR, f.worker, "Review").pipe(Effect.flip);
-        yield* f.endTurn(COORDINATOR, T("report2"), "Held");
+        yield* f.send(COORDINATOR, f.worker, "Review again");
+        yield* f.send(COORDINATOR, f.worker, "Review again").pipe(Effect.flip);
+        yield* f.endTurn(COORDINATOR, T("report2"), "Sent");
         yield* f.startTurn(COORDINATOR, M("cp-schedule:project-personal:review:1"), {
           kind: "agent",
           scheduleId: "review",
@@ -3696,9 +3699,9 @@ describe("Causal agent replies", () => {
         yield* f.withReactor(() => Effect.void);
         yield* f.beginTurn(COORDINATOR, T("handoff"));
         yield* f.send(COORDINATOR, f.other, "Test");
-        assert.lengthOf(yield* f.userMessages(f.worker), 2);
+        assert.lengthOf(yield* f.userMessages(f.worker), 3);
         assert.lengthOf(yield* f.userMessages(f.other), 2);
-        assert.lengthOf(yield* f.activities(COORDINATOR, "agent-reply.cycle"), 1);
+        assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
       }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
@@ -3712,7 +3715,6 @@ describe("Causal agent replies", () => {
         yield* f.finishTurn(f.worker, T("edit"), "Edited");
         yield* f.withReactor(() => Effect.void);
         yield* f.beginTurn(COORDINATOR, T("result"));
-        yield* f.send(COORDINATOR, f.worker, "Edit").pipe(Effect.flip);
         yield* f.edit(T("edit"));
         yield* f.send(COORDINATOR, f.worker, "Revise");
         yield* f.endTurn(COORDINATOR, T("result"), "Sent");
@@ -3720,7 +3722,7 @@ describe("Causal agent replies", () => {
         yield* f.peer(f.worker, COORDINATOR, "Which part?");
         yield* f.beginTurn(COORDINATOR, T("clarification"));
         yield* f.peer(COORDINATOR, f.worker, "The annual plan");
-        yield* f.send(COORDINATOR, f.worker, "Revise").pipe(Effect.flip);
+        yield* f.send(COORDINATOR, f.worker, "The annual plan").pipe(Effect.flip);
         yield* f.peer(COORDINATOR, f.worker, "Another answer").pipe(Effect.flip);
         const messages = yield* f.userMessages(f.worker);
         assert.lengthOf(messages, 3);
@@ -4301,7 +4303,7 @@ describe("Causal agent replies", () => {
     }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
-  it.effect("keeps an unprompted manager continuation attached to a result without progress", () =>
+  it.effect("sends one step from an unprompted continuation of a manager's report turn", () =>
     Effect.gen(function* () {
       const f = yield* standingOwner;
       yield* f.request(f.worker, M("request"), COORDINATOR);
@@ -4309,8 +4311,9 @@ describe("Causal agent replies", () => {
       yield* f.withReactor(() => Effect.void);
       yield* f.finishTurn(COORDINATOR, T("report"), "");
       yield* f.beginTurn(COORDINATOR, T("continued"));
+      yield* f.send(COORDINATOR, f.worker, "Review");
       yield* f.send(COORDINATOR, f.worker, "Review").pipe(Effect.flip);
-      assert.lengthOf(yield* f.userMessages(f.worker), 1);
+      assert.lengthOf(yield* f.userMessages(f.worker), 2);
     }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
@@ -4428,7 +4431,7 @@ describe("Causal agent replies", () => {
       yield* f.withReactor(() => Effect.void);
       yield* f.beginTurn(COORDINATOR, T("result"));
       yield* f.send(COORDINATOR, worker, "Revise.");
-      yield* f.send(COORDINATOR, worker, "Another revision").pipe(Effect.flip);
+      yield* f.send(COORDINATOR, worker, "Revise.").pipe(Effect.flip);
       assert.lengthOf(yield* f.userMessages(worker), 3);
       const sql = yield* SqlClient.SqlClient;
       const revision = yield* sql<{ sender: string }>`
@@ -4444,43 +4447,39 @@ describe("Causal agent replies", () => {
       yield* f.endTurn(COORDINATOR, T("result"), "Assigned.");
       yield* f.finishTurn(worker, T("second"), "Done.");
       yield* f.withReactor(() => Effect.void);
+      // Without a new edit it is an ordinary next step, not a revision.
       yield* f.beginTurn(COORDINATOR, T("no-new-edit"));
-      yield* f.send(COORDINATOR, worker, "Revise.").pipe(Effect.flip);
-      assert.lengthOf(yield* f.userMessages(worker), 3);
+      yield* f.send(COORDINATOR, worker, "Revise.");
+      const [step] = yield* sql<{ revised: string | null }>`
+        SELECT json_extract(source_json,'$.revisionOf') AS revised FROM projection_thread_messages
+        WHERE thread_id = ${worker} AND role = 'user' ORDER BY rowid DESC LIMIT 1`;
+      assert.isNull(step?.revised);
+      assert.lengthOf(yield* f.userMessages(worker), 4);
     }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
-  it.effect(
-    "contains ten identical automatic pairs across reactor restarts and permits human recovery",
-    () =>
-      Effect.gen(function* () {
-        const f = yield* standingOwner;
-        const { worker, other } = f;
-        for (let i = 0; i < 10; i++) {
-          // Inject historical assignments accepted by older servers, with new ids each time.
-          yield* f.request(worker, M("legacy-" + i), COORDINATOR);
-          yield* f.finishTurn(worker, T("legacy-" + i), "Same answer");
-          if (i === 1) yield* f.edit(T("legacy-1"), "unrelated.ts");
-          yield* f.withReactor(() => Effect.void);
-          yield* f.beginTurn(COORDINATOR, T("review-" + i));
-          for (const text of ["Revise", "Completely different prose " + i]) {
-            const error = yield* f.send(COORDINATOR, worker, text).pipe(Effect.flip);
-            assert.strictEqual(error._tag, "ThreadSendFailedError");
-          }
-          if (i === 0) yield* f.send(COORDINATOR, other, "Independent");
-          yield* f.endTurn(COORDINATOR, T("review-" + i), "Waiting");
-        }
-        assert.lengthOf(yield* f.userMessages(other), 1);
-        assert.lengthOf(yield* f.userMessages(worker), 10);
-        assert.lengthOf(yield* f.receipts("cp-push:"), 10);
-        const notices = yield* f.activities(COORDINATOR, "agent-reply.cycle");
-        assert.lengthOf(notices, 10);
-        assert.include(notices[0]?.detail ?? "", "new request");
-        yield* f.startTurn(COORDINATOR, M("human"));
-        yield* f.beginTurn(COORDINATOR, T("human"));
+  it.effect("sends each step of a manager's ten rounds once across reactor restarts", () =>
+    Effect.gen(function* () {
+      const f = yield* standingOwner;
+      const { worker, other } = f;
+      yield* f.human(COORDINATOR);
+      yield* f.send(COORDINATOR, worker, "Revise");
+      for (let i = 0; i < 10; i++) {
+        yield* f.finishTurn(worker, T("work-" + i), "Same answer");
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(COORDINATOR, T("review-" + i));
+        // The same words are a new step in a new round, and a repeat within one.
         yield* f.send(COORDINATOR, worker, "Revise");
-        assert.lengthOf(yield* f.userMessages(worker), 11);
-      }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
+        const error = yield* f.send(COORDINATOR, worker, "Revise").pipe(Effect.flip);
+        assert.strictEqual(error._tag, "ThreadSendFailedError");
+        if (i === 0) yield* f.send(COORDINATOR, other, "Independent");
+        yield* f.endTurn(COORDINATOR, T("review-" + i), "Waiting");
+      }
+      assert.lengthOf(yield* f.userMessages(other), 1);
+      assert.lengthOf(yield* f.userMessages(worker), 11);
+      assert.lengthOf(yield* f.receipts("cp-push:"), 10);
+      assert.isEmpty(yield* f.activities(COORDINATOR, "agent-reply.cycle"));
+    }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
   );
 
   it.effect(
@@ -4530,7 +4529,7 @@ describe("Causal agent replies", () => {
     () =>
       Effect.gen(function* () {
         const f = yield* standingOwner;
-        const { worker, other } = f;
+        const { unmanaged: worker, other } = f;
         yield* f.human(COORDINATOR);
         yield* f.send(COORDINATOR, worker, "One");
         yield* f.beginTurn(worker, T("one"));

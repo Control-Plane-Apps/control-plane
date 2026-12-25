@@ -5,6 +5,7 @@ import {
   type RemoteAgentRecord,
   type OrchestrationThreadShell,
 } from "@cp/contracts";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -23,6 +24,7 @@ import {
   PlacedManagerAuthority,
   type ManagerAuthority,
 } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { claimInstruction, releaseInstruction } from "../mcp/toolkits/threads/instructionClaim.ts";
 import type { ManagerHandlers } from "../mcp/toolkits/agents/placedManagerClient.ts";
 import {
   AgentsUnavailableError,
@@ -62,6 +64,14 @@ import { projectMoveFenceOwner } from "./projectMoveFence.ts";
 import { opFailed, type ReachRequest } from "./reachProtocol.ts";
 
 const isPeerError = Schema.is(PeerError);
+
+/** Records the home's own bookkeeping, which the manager's authority does not cover. */
+const asHome = <A, E>(effect: Effect.Effect<A, E>) =>
+  effect.pipe(
+    Effect.updateContext((context: Context.Context<never>) =>
+      Context.omit(PlacedManagerAuthority)(context as Context.Context<PlacedManagerAuthority>),
+    ),
+  );
 
 function matchesManagerPlacement(
   input: PlacedManagerRequest,
@@ -224,6 +234,35 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           `"${title}" awaits approval or user input. Ask the user to answer it, then send this again. Nothing was sent.`,
           true,
         );
+      // The manager's thread is not here, so its claims are kept with the coordinator.
+      // Returns what frees the claim if the message provably never left.
+      const claim = Effect.fnUntraced(function* (title: string, message: string) {
+        const { instruction } = target;
+        if (!instruction) return () => Effect.void;
+        const holder = input.creatorThreadId;
+        const { key } = yield* claimInstruction(sql, engine, {
+          sender: caller.id,
+          target: target.threadId,
+          active: instruction.turnId,
+          parent: null,
+          text: target.message.startsWith(answerPrefix)
+            ? target.message.slice(answerPrefix.length)
+            : target.message,
+          manager: { title: caller.title, targetTitle: title, coordinator: holder },
+          placed: { reset: instruction.userMessageId, message },
+        }).pipe(
+          asHome,
+          Effect.mapError((error) =>
+            error._tag === "InstructionRefused"
+              ? opFailed(error.detail + " Nothing was sent.", true)
+              : opFailed("Could not record this instruction. Nothing was sent.", true),
+          ),
+        );
+        return (error: { readonly unsent?: boolean }) =>
+          error.unsent
+            ? releaseInstruction(engine, holder, key, null).pipe(asHome, Effect.ignore)
+            : Effect.void;
+      });
       if (
         target.threadId === caller.id ||
         target.threadId === project.assistant?.coordinatorThreadId ||
@@ -232,9 +271,12 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         return yield* denied;
       // A placed manager adopts a worker result as a remote send. Resolve
       // its encoded ID against the home receipt, never the message text.
-      const repeated = target.replyPath.some(
-        (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
-      );
+      // A new instruction claims its own slot instead, whatever came before it.
+      const repeated =
+        !(target.instruction && !target.adoptedMessageId) &&
+        target.replyPath.some(
+          (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
+        );
       const observed = isFollowUp(target.message);
       if (observed && !repeated) return yield* denied;
       const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
@@ -286,7 +328,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           !assignment ||
           !manager ||
           !isActivePlacement(manager) ||
-          manager.queuedSends.length ||
+          // A claimed answer stays bound to its report while later ones wait.
+          (manager.queuedSends.length && !(answer && target.instruction)) ||
           flight?.noResult ||
           flight?.answeredPeerMessageId ||
           manager.inFlight?.replyTo !== input.creatorThreadId ||
@@ -400,13 +443,16 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
             : {}),
           managedOneOff: true,
         };
-        const { queued } = yield* remote
-          .send(record, delivery)
-          .pipe(
-            Effect.mapError((error) =>
-              opFailed(error.detail, error.turnRefused === true || error.capacityDeferred === true),
-            ),
-          );
+        const release = yield* claim(
+          record.title,
+          `cp-remote-send:${record.threadId}:${delivery.receiptId}`,
+        );
+        const { queued } = yield* remote.send(record, delivery).pipe(
+          Effect.mapError((error) =>
+            opFailed(error.detail, error.turnRefused === true || error.capacityDeferred === true),
+          ),
+          Effect.tapError(release),
+        );
         return { threadId: target.threadId, threadTitle: record.title, queued };
       }
       if (
@@ -479,6 +525,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         threadId: thread.id,
         createdAt,
       };
+      const release = yield* claim(thread.title, id);
       const dispatch = engine
         .dispatch(
           queued
@@ -499,6 +546,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
                 error._tag === "OrchestrationCommandInvariantError",
             ),
           ),
+          Effect.tapError(release),
         );
       if (answer || inform) {
         yield* dispatch.pipe(

@@ -172,6 +172,13 @@ const toolsFor = Effect.fn("toolsFor")(function* (machine: string, threadId: Thr
   };
 });
 
+const withoutInstruction = (request: unknown) => {
+  const manage = request as { operation?: { op: string; input: object } };
+  if (manage.operation?.op !== "send") return request;
+  const { instruction: _omitted, ...input } = manage.operation.input as { instruction?: unknown };
+  return { ...manage, operation: { ...manage.operation, input } };
+};
+
 const connect = Effect.fn("connect")(function* (
   dir: string,
   options?: {
@@ -313,8 +320,12 @@ const connect = Effect.fn("connect")(function* (
   }).pipe(Effect.provide(remote));
   let calls = 0;
   let supportsManage = true;
+  // "older": the home never learns that a send is a new instruction, as when one of the two
+  // machines predates it. "twice": each request to the home runs a second time.
+  const wire: { older?: boolean; twice?: boolean } = {};
   const reach: ReachShape = {
     ...unlinkedReach,
+    managerInstructionsFor: () => !wire.older,
     machines: Effect.sync(() =>
       capabilities.returnLink ? [{ id: "home", label: "Home" }] : [{ id: "other", label: "Other" }],
     ),
@@ -331,12 +342,13 @@ const connect = Effect.fn("connect")(function* (
           });
         const receive = supportsManage ? host : legacyHost;
         if (options?.beforeReceive) yield* options.beforeReceive;
-        const response = yield* receive({
+        const request = {
           op,
           requestId: `${options?.requestPrefix ?? "manager"}-${++calls}`,
           caller: { ...caller, environmentId: "peer", label: "Peer" },
-          input,
-        }).pipe(
+          input: wire.older ? withoutInstruction(input) : input,
+        };
+        const response = yield* receive(request).pipe(
           Effect.mapError(
             (cause) =>
               new ReachError({
@@ -348,6 +360,7 @@ const connect = Effect.fn("connect")(function* (
               }),
           ),
         );
+        if (wire.twice) expect(yield* Effect.isFailure(receive(request))).toBe(true);
         // The home finished the request, but its answer never came back.
         if (silent.read === "answer")
           return yield* new ReachError({
@@ -370,6 +383,7 @@ const connect = Effect.fn("connect")(function* (
     refusals,
     race,
     silent,
+    wire,
     calls: () => calls,
     disableManagerRpc: () => {
       supportsManage = false;
@@ -1104,7 +1118,6 @@ for (const { relay, linked, state } of [
               });
               expect(results.map((r) => r._tag).sort()).toEqual(["Failure", "Success"]);
               yield* Effect.flip(send);
-              expect(link.calls()).toBe(state === "refused" || state === "settled" ? 3 : 2);
               if (linked && state === "busy") {
                 // The answer waits on the home until the newer turn ends.
                 yield* session(child, null);
@@ -1137,12 +1150,26 @@ for (const { relay, linked, state } of [
           );
           const reboot = yield* connect(dir);
           const restarted = yield* reboot.destination(toolsFor("peer", managerId));
-          yield* Effect.flip(
+          const again = outcome(
             reboot.destination(
-              restarted.send({ threadId: workerId, message: "Retry with different wording" }),
+              relay || state === "settled" || state === "busy"
+                ? restarted.send({ threadId: workerId, message: "Correct the total" })
+                : restarted.send({
+                    threadId: workerId,
+                    message: resumeAssignment,
+                    followUp: "review-ready",
+                  }),
             ),
           );
-          expect(reboot.calls()).toBe(0);
+          expect(yield* again).not.toBe("sent");
+          // Other work is a new step for the same worker.
+          const next = outcome(
+            reboot.destination(
+              restarted.send({ threadId: workerId, message: "Check the sources" }),
+            ),
+          );
+          expect(yield* next).toBe("sent");
+          expect(yield* next).not.toBe("sent");
         }).pipe(Effect.provide(server(dir, "home")));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -1509,6 +1536,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     owner,
     managerTools,
     asManager,
+    asCoordinator: link.home,
     poll,
     react,
     begin,
@@ -2231,9 +2259,11 @@ const tell = (team: Team, message: string) =>
   outcome(team.asManager(team.managerTools.send({ threadId: team.worker, message })));
 
 /** The worker works through whatever waits for it. */
+let workTurns = 0;
 const workOff = (team: Team) =>
   Effect.gen(function* () {
-    for (const turn of ["rest-1", "rest-2", "rest-3", "rest-4"]) {
+    for (let i = 0; i < 4; i++) {
+      const turn = `rest-${++workTurns}`;
       yield* team.poll;
       yield* team.begin(team.worker, turn);
       yield* team.finish(team.worker, turn, "Done");
@@ -2301,7 +2331,10 @@ for (const on of TEAMS) {
                 team.managerTools.message({ to: team.worker, message: "The second total" }),
               ),
             );
-          else yield* team.finish(team.worker, "draft", "Draft corrected");
+          else {
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            yield* team.poll;
+          }
           expect(yield* tell(team, "Correct the total")).toBe("sent");
           expect(yield* tell(team, "Then check the sources")).toBe("sent");
         }),
@@ -2338,8 +2371,18 @@ for (const on of TEAMS) {
     withTeam(on, (team, link) =>
       Effect.gen(function* () {
         yield* questionTurn(team, link, on);
-        const answer = team.managerTools.message({ to: team.worker, message: "The second total" });
-        expect(yield* outcome(team.asManager(answer))).toBe("sent");
+        // A linked manager cannot steer the running turn, so its answer waits for the turn to end.
+        const answer =
+          on.manager === "peer"
+            ? tell(team, "The second total")
+            : outcome(
+                team.asManager(
+                  team.managerTools.message({ to: team.worker, message: "The second total" }),
+                ),
+              );
+        expect(yield* answer).toBe("sent");
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* workOff(team);
         expect(yield* team.received(team.worker, "The second total")).toBe(1);
       }),
     ),
@@ -2363,4 +2406,219 @@ for (const on of TEAMS) {
         }),
       ),
     );
+}
+
+/** What the coordinator was told about a limit its manager reached. */
+const limitNotices = (team: Team) => team.received(coordinator, "Automatic notice");
+
+/** The worker works off its messages, and the manager takes up the report they led to. */
+const nextReport = (team: Team, round: number, messages: number) =>
+  Effect.gen(function* () {
+    yield* team.finish(team.manager, `turn-${round}`, "Sent");
+    for (let i = 0; i < messages; i++) {
+      yield* team.poll;
+      yield* team.begin(team.worker, `work-${round}-${i}`);
+      yield* team.finish(team.worker, `work-${round}-${i}`, `Reply ${round}-${i}`);
+    }
+    yield* team.poll;
+    yield* team.begin(team.manager, `turn-${round + 1}`);
+  });
+
+for (const on of TEAMS) {
+  const where = `${on.manager} manager, ${on.worker} worker`;
+
+  it.effect(`a manager and worker that only answer each other stop at 32 (${where})`, () =>
+    withTeam(on, (team) =>
+      Effect.gen(function* () {
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        yield* team.begin(team.manager, "turn-0");
+        let sent = 0;
+        for (let round = 0; round < 16; round++) {
+          for (const part of ["a", "b"]) {
+            expect(yield* tell(team, `Point ${round}${part}`), `${round}${part}`).toBe("sent");
+            sent++;
+          }
+          yield* nextReport(team, round, 2);
+        }
+        expect(sent).toBe(32);
+        expect(yield* limitNotices(team)).toBe(0);
+        // Each try has new text, and a report between them starts a new turn.
+        for (const text of ["One more", "And another", "Please"]) {
+          const refused = yield* tell(team, text);
+          expect(refused).toContain("Hourly limit: its manager sent 32 instructions");
+          expect(refused).toMatch(/The next send is allowed at \d{4}-/);
+          expect(refused).toContain("Nothing was sent");
+          expect(yield* team.received(team.worker, text)).toBe(0);
+        }
+        expect(yield* limitNotices(team)).toBe(1);
+
+        // The coordinator answers the notice. That is no message from the user.
+        yield* team.finish(coordinator, "plan", "Planned");
+        yield* team.poll;
+        yield* team.begin(coordinator, "notice");
+        yield* outcome(
+          team.asCoordinator(team.owner.send({ threadId: team.manager, message: "Go on" })),
+        );
+        yield* team.finish(coordinator, "notice", "Told it");
+        yield* team.finish(team.manager, "turn-16", "Waiting");
+        yield* team.poll;
+        yield* team.begin(team.manager, "told");
+        expect(yield* tell(team, "Going on")).toContain("Hourly limit");
+        yield* team.poll;
+        expect(yield* limitNotices(team)).toBe(1);
+
+        yield* team.finish(team.manager, "told", "Waiting");
+        yield* team.human(team.manager, "The work is fine, go on");
+        yield* team.begin(team.manager, "user");
+        expect(yield* tell(team, "Going on")).toBe("sent");
+      }),
+    ),
+  );
+
+  it.effect(`a long assignment of steps, corrections and reports goes on (${where})`, () =>
+    withTeam(on, (team) =>
+      Effect.gen(function* () {
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        yield* team.begin(team.manager, "turn-0");
+        // Eight hours without a word from the user.
+        for (let round = 0; round < 24; round++) {
+          expect(yield* tell(team, `Correct part ${round}`)).toBe("sent");
+          expect(yield* tell(team, `Then write part ${round + 1}`)).toBe("sent");
+          yield* TestClock.adjust("20 minutes");
+          yield* nextReport(team, round, 2);
+        }
+        for (const round of [0, 11, 23])
+          expect(yield* team.received(team.worker, `Correct part ${round}`)).toBeGreaterThan(0);
+        expect(yield* team.received(team.worker, "Then write part")).toBe(24);
+        expect(yield* limitNotices(team)).toBe(0);
+      }),
+    ),
+  );
+
+  it.effect(`32 unfinished steps wait for one to finish, also when sent at once (${where})`, () =>
+    withTeam(on, (team) =>
+      Effect.gen(function* () {
+        yield* team.human(team.manager, "Plan the parts");
+        yield* team.begin(team.manager, "parts");
+        for (let i = 0; i < 28; i++) expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+        yield* TestClock.adjust("61 minutes");
+        const results = yield* Effect.all(
+          ["w", "x", "y", "z", "y", "s", "t", "u", "v"].map((part) => tell(team, `Part ${part}`)),
+          { concurrency: "unbounded" },
+        );
+        expect(results.filter((result) => result === "sent")).toHaveLength(4);
+        const refused = yield* tell(team, "Part last");
+        expect(refused).toContain("32 unfinished instructions from its manager");
+        expect(refused).toContain("A slot opens when one of them finishes");
+        expect(refused).toContain("Nothing was sent");
+        expect(yield* limitNotices(team)).toBe(1);
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        yield* team.begin(team.worker, "part-0");
+        expect(yield* tell(team, "Part last")).toContain("32 unfinished");
+        yield* team.finish(team.worker, "part-0", "Part done");
+        yield* team.poll;
+        expect(yield* tell(team, "Part last")).toBe("sent");
+        // Held back again right away: still the same episode.
+        expect(yield* tell(team, "Part after")).toContain("32 unfinished");
+        expect(yield* limitNotices(team)).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(`limits, repeats and the notice survive a restart (${where})`, () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "limit-restart-" });
+      const count = Effect.gen(function* () {
+        const query = yield* ProjectionSnapshotQuery;
+        const detail = Option.getOrThrow(yield* query.getThreadDetailSnapshot(coordinator));
+        return detail.thread.messages.filter((m) => m.text.includes("Automatic notice")).length;
+      });
+      const ids = yield* Effect.gen(function* () {
+        const link = yield* connect(dir);
+        const team = yield* makeTeam(link, yield* initializeHome(dir), on);
+        yield* team.human(team.manager, "Plan the parts");
+        yield* team.begin(team.manager, "parts");
+        for (let i = 0; i < 20; i++) expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+        return { manager: team.manager, worker: team.worker };
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+      const reopened = Effect.gen(function* () {
+        const link = yield* connect(dir);
+        const side = on.manager === "peer" ? link.destination : link.home;
+        const tools = yield* side(toolsFor(on.manager, ids.manager));
+        return (message: string) => outcome(side(tools.send({ threadId: ids.worker, message })));
+      });
+      yield* Effect.gen(function* () {
+        const tell = yield* reopened;
+        expect(yield* tell("Part 3")).toContain("already claimed");
+        for (let i = 20; i < 32; i++) expect(yield* tell(`Part ${i}`)).toBe("sent");
+        expect(yield* tell("Part 32")).toContain("32 unfinished");
+        expect(yield* count).toBe(1);
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+      yield* Effect.gen(function* () {
+        yield* TestClock.adjust("3 hours");
+        const tell = yield* reopened;
+        expect(yield* tell("Part 33")).toContain("32 unfinished");
+        expect(yield* count).toBe(1);
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+}
+
+for (const worker of ["home", "peer"] as const) {
+  const on = { manager: "peer", worker } as const;
+
+  it.effect(`the home runs a repeated request once (${worker} worker)`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* reviewTurn(team);
+        expect(yield* tell(team, "Correct the total")).toBe("sent");
+        link.wire.twice = true;
+        expect(yield* tell(team, "Then check the sources")).toBe("sent");
+        yield* workOff(team);
+        expect(yield* team.received(team.worker, "Then check the sources")).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(
+    `without new instructions on both machines the older rule holds (${worker} worker)`,
+    () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          link.wire.older = true;
+          yield* reviewTurn(team);
+          expect(yield* tell(team, "Correct the total")).toBe("sent");
+          const repeat = yield* tell(team, "Correct the total");
+          expect(repeat).toContain("already claimed");
+          expect(repeat).toContain("Nothing was sent");
+          const refused = yield* tell(team, "Then check the sources");
+          expect(refused).toContain("Nothing was sent");
+          expect(refused).toContain("Update Control Plane on Home");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "Correct the total")).toBe(1);
+          expect(yield* team.received(team.worker, "Then check the sources")).toBe(0);
+          // Reports go first, so the manager takes those up before the next request.
+          yield* team.finish(team.manager, "review", "Reviewed");
+          for (const turn of ["read-1", "read-2", "read-3"]) {
+            yield* team.poll;
+            yield* team.begin(team.manager, turn);
+            yield* team.finish(team.manager, turn, "Read");
+          }
+          yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+          yield* team.poll;
+          yield* team.begin(team.manager, "next");
+          expect(yield* tell(team, "Write the summary")).toBe("sent");
+          expect(yield* tell(team, "Write the summary")).toContain("already claimed");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "Write the summary")).toBe(1);
+          // The next send after the update works.
+          link.wire.older = false;
+          expect(yield* tell(team, "Then check the sources")).toBe("sent");
+        }),
+      ),
+  );
 }

@@ -66,7 +66,13 @@ export const callManagerHome = <A, I>(
         Effect.mapError(
           (cause) =>
             new AgentToolFailedError({
-              detail: cause.detail,
+              detail:
+                cause.unsent &&
+                operation.op === "send" &&
+                operation.input.instruction &&
+                reach.managerInstructionsFor?.(machine.id) === false
+                  ? `${cause.detail} Nothing was sent. ${machine.label} runs an older Control Plane, which takes only one message to a worker in the same conversation. Update Control Plane on ${machine.label} to send more.`
+                  : cause.detail,
               ...(cause.unsent ? { unsent: true } : {}),
             }),
         ),

@@ -1,4 +1,4 @@
-import { AssignmentContext, ThreadId, TrimmedNonEmptyString } from "@cp/contracts";
+import { AssignmentContext, ThreadId, TrimmedNonEmptyString, TurnId } from "@cp/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -27,6 +27,14 @@ export const PlacedManagerOperation = Schema.Union([
       adoptedMessageId: Schema.optional(TrimmedNonEmptyString),
       /** A new attempt after a proven refusal, which needs a new delivery id. */
       retryId: Schema.optional(TrimmedNonEmptyString),
+      /**
+       * New work rather than a continuation, for the home to claim and count. Names the
+       * manager's running turn and the last user message that turn builds on. A manager's
+       * machine that omits it gets the older rule: one send per worker in a conversation.
+       */
+      instruction: Schema.optionalKey(
+        Schema.Struct({ turnId: TurnId, userMessageId: Schema.NullOr(TrimmedNonEmptyString) }),
+      ),
     }),
   }),
 ]);
