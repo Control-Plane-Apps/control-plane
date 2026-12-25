@@ -2590,6 +2590,36 @@ for (const asker of ["peer", "home"] as const) {
         ),
     );
 
+  it.effect(`an answer with a lost reply is not taken for the next result (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const asked = pair.asked.threadId;
+        link.race.loseReply = true;
+        yield* outcome(pair.asker.message(asked, "The release branch."));
+        expect(link.race.loseReply).toBe(false);
+        delete link.silent.read;
+        yield* instruct(team, link, asked);
+        // The queue sends the answer again by itself before its turn starts.
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Now the changelog")).toBe(0);
+        yield* team.begin(asked, "read");
+        yield* team.finish(asked, "read", "Noted");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+        yield* team.begin(asked, "next");
+        yield* team.finish(asked, "next", "Did it");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+        expect(yield* team.received(coordinator, "Noted")).toBe(0);
+        expect(yield* team.received(coordinator, "Did it")).toBe(1);
+      }),
+    ),
+  );
+
   it.effect(`a repeated answer to a reset agent holds nothing back (${asker} answers)`, () =>
     withTeam({ manager: "home", worker: "home" }, (team, link) =>
       Effect.gen(function* () {
