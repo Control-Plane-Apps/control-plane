@@ -42,6 +42,18 @@ export const shownQuestion = (messageId: string, text: string) =>
     ? text.replace(answerRule(messageId), () => SHOWN_ANSWER_RULE)
     : text;
 
+const SOME_KEY = "????????";
+
+/** SQL for a message's text without what is hidden, to search in. Approximate for replies. */
+export const searchedText = (sql: SqlClient.SqlClient) => sql`CASE
+  WHEN messages.role != 'user'
+    THEN replace(replace(messages.text, '[answer ', char(10)), '[/answer ', char(10))
+  WHEN substr(messages.text, 1, ${PROJECT_QUESTION_START.length}) = ${PROJECT_QUESTION_START}
+    THEN replace(messages.text,
+      replace(${answerRule(SOME_KEY)}, ${SOME_KEY}, substr(messages.message_id, ${-ANSWER_KEY_LENGTH})),
+      ${SHOWN_ANSWER_RULE})
+  ELSE messages.text END`;
+
 type Fence = { readonly char: string; readonly length: number } | null;
 
 const nextFence = (fence: Fence, line: string): Fence => {
