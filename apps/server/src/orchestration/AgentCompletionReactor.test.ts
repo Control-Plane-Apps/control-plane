@@ -4769,6 +4769,47 @@ describe("queued instructions that can no longer run", () => {
       }),
     );
 
+  test(
+    "a message whose start was accepted is left to its own report",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.instruct("two", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      const createdAt = yield* f.now;
+      yield* f.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(`cp-start:${f.idOf("one")}`),
+        threadId: agent,
+        activity: {
+          id: EventId.make("start-failed"),
+          kind: "provider.turn.start.failed",
+          tone: "error",
+          summary: "Provider turn start failed",
+          payload: { requestId: f.idOf("one"), detail: "Overloaded" },
+          turnId: null,
+          createdAt,
+        },
+        createdAt,
+      });
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(f.nextId("stop")),
+        threadId: agent,
+        createdAt,
+      });
+      yield* f.endTurn(agent, T("agent-busy"), "", "stopped");
+      yield* f.pass;
+      yield* f.pass;
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 1);
+      assert.match(notices[0]!.text, /Do two\./);
+      assert.notMatch(notices[0]!.text, /Do one\./);
+      assert.deepEqual(yield* f.dropped, [f.idOf("two")]);
+    }),
+  );
+
   for (const hold of ["none", "server off", "approval"] as const)
     test(
       `instructions behind a refused one ${hold === "none" ? "are outdated after 15 minutes" : `keep their time while held (${hold})`}`,

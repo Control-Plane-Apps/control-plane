@@ -702,7 +702,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 
   // Messages from agents that never started before their thread was settled, or
   // managed requests before it was stopped (see isDelivery). That ended them, so
-  // they do not run later. A move to another machine is no one's Stop.
+  // they do not run later. A move to another machine is no one's Stop. The unary
+  // plus keeps SQLite on idx_orch_events_stream_type: ordering by the bare column
+  // makes it walk every event after the message instead.
   const findSettledRequests = SqlSchema.findAll({
     Request: Schema.Struct({ projectId: Schema.String, since: Schema.String }),
     Result: SettledRequestRow,
@@ -715,14 +717,14 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              m.created_at AS "queuedAt", m.rowid AS position,
              (SELECT ended.sequence FROM orchestration_events ended
               WHERE ended.aggregate_kind = 'thread' AND ended.stream_id = m.thread_id
+                AND ended.event_type IN ('thread.settled', 'thread.session-stop-requested', 'thread.turn-interrupt-requested')
                 AND (ended.event_type = 'thread.settled'
                   OR (m.message_id GLOB 'cp-send:*:managed-v2:cp-managed-send:*'
-                    AND ended.event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
                     AND (ended.command_id GLOB 'cp-handoff-stop:*') IS NOT 1))
                 AND ended.sequence > (SELECT own.result_sequence FROM orchestration_command_receipts own
                   WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
                     substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1)))
-              ORDER BY ended.sequence LIMIT 1) AS "endedBy"
+              ORDER BY +ended.sequence LIMIT 1) AS "endedBy"
       FROM projection_threads r
       JOIN projection_thread_messages m ON m.thread_id = r.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL

@@ -728,10 +728,9 @@ it.effect("an unconfirmed Stop of the linked manager keeps the request and its p
       messageId: send.messageId.replace("peer:", "plain-"),
       replyTo: "manager",
       sender: { id: "manager", title: "Manager" },
-      noResult: undefined as never,
     }));
-    const plain = sends.map(({ noResult: _, ...send }) => send);
-    yield* seed(h, plain, {}, { record: { creatorThreadId: "manager" } });
+    for (const send of sends) Reflect.deleteProperty(send, "noResult");
+    yield* seed(h, sends, {}, { record: { creatorThreadId: "manager" } });
     yield* store.put(
       makeRecord({
         threadId: "manager",
@@ -743,7 +742,7 @@ it.effect("an unconfirmed Stop of the linked manager keeps the request and its p
     );
     yield* bridge.pollOnce;
     yield* bridge.pollOnce;
-    expect((yield* queue).queuedSends).toEqual(plain);
+    expect((yield* queue).queuedSends).toEqual(sends);
     expect(h.notices()).toEqual([]);
   }).pipe(Effect.provide(h.layer));
 });
