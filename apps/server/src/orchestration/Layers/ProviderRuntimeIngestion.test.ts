@@ -4,7 +4,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
+  ClaudeSettings,
   OrchestrationReadModel,
   ProviderDriverKind,
   ProviderRuntimeEvent,
@@ -34,6 +36,8 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -50,6 +54,8 @@ import {
   ProviderService,
   type ProviderServiceShape,
 } from "../../provider/Services/ProviderService.ts";
+import { makeClaudeAdapter } from "../../provider/Layers/ClaudeAdapter.ts";
+import { SYNTHETIC_CLAUDE_MODEL_CATALOG } from "../../provider/ClaudeModelCatalog.testFixtures.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
@@ -79,6 +85,8 @@ import { makeSqlStatementCounter } from "../../../integration/SqlStatementCounte
 function makeTestServerSettingsLayer(overrides: Partial<ServerSettings> = {}) {
   return ServerSettingsService.layerTest(overrides);
 }
+
+const defaultClaudeSettings = Schema.decodeSync(ClaudeSettings)({});
 
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asItemId = (value: string): ProviderItemId => ProviderItemId.make(value);
@@ -2650,6 +2658,90 @@ describe("ProviderRuntimeIngestion", () => {
     expect(threadAfterSteer.latestTurn?.turnId).toBe(newTurnId);
     expect(threadAfterSteer.latestTurn?.state).toBe("running");
   });
+
+  effectIt.effect(
+    "leaves a Claude session ready when a background task woke it while a message was being sent",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* Effect.promise(() => createHarness());
+        const threadId = asThreadId("thread-1");
+        const output = yield* Queue.unbounded<SDKMessage>();
+        const preparing = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const adapter = yield* makeClaudeAdapter(defaultClaudeSettings, {
+          modelCatalog: Effect.succeed(SYNTHETIC_CLAUDE_MODEL_CATALOG),
+          createQuery: () => ({
+            [Symbol.asyncIterator]: () =>
+              Stream.toAsyncIterable(Stream.fromQueue(output))[Symbol.asyncIterator](),
+            initializationResult: async () => ({}),
+            setModel: async () => {},
+            setPermissionMode: () => {
+              preparing.resolve();
+              return release.promise;
+            },
+            setMaxThinkingTokens: async () => {},
+            close: () => {},
+          }),
+        });
+        /** Feeds the adapter's own events to ingestion, up to one that matches. */
+        const ingestUntil = (matches: (event: ProviderRuntimeEvent) => boolean) =>
+          adapter.streamEvents.pipe(
+            Stream.takeUntil(matches),
+            Stream.runForEach((event) =>
+              Effect.gen(function* () {
+                const [session] = yield* adapter.listSessions();
+                if (session) harness.setProviderSession(session);
+                yield* Effect.promise(() => harness.emitAndDrain([event]));
+              }),
+            ),
+          );
+        const emit = (message: Record<string, unknown>) =>
+          Queue.offer(output, {
+            session_id: "claude-session",
+            ...message,
+          } as unknown as SDKMessage);
+        const readSession = Effect.promise(harness.readThreadShell).pipe(
+          Effect.map((thread) => thread.session),
+        );
+
+        yield* adapter.startSession({ threadId, runtimeMode: "full-access" });
+        const sending = yield* adapter
+          .sendTurn({ threadId, input: "notice", attachments: [], interactionMode: "default" })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => preparing.promise);
+        yield* emit({
+          type: "assistant",
+          uuid: "woken",
+          parent_tool_use_id: null,
+          message: { id: "woken", content: [{ type: "text", text: "Background task done" }] },
+        });
+        yield* ingestUntil((event) => event.type === "turn.started");
+        expect((yield* readSession)?.status).toBe("running");
+
+        release.resolve();
+        const turn = yield* Fiber.join(sending);
+        yield* emit({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          errors: [],
+          uuid: "answered",
+          user_message_uuids: [turn.turnId],
+        });
+        yield* ingestUntil(
+          (event) => event.type === "turn.completed" && event.turnId === turn.turnId,
+        );
+        expect(yield* readSession).toMatchObject({ status: "ready", activeTurnId: null });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            ServerConfig.layerTest(process.cwd(), process.cwd()),
+            makeTestServerSettingsLayer(),
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+  );
 
   it("does not mark the source proposed plan implemented for an unrelated turn.started when no thread active turn is tracked", async () => {
     const harness = await createHarness();
