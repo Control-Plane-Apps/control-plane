@@ -360,18 +360,25 @@ const make = Effect.gen(function* () {
       if (!window) return yield* instructionDenied("The coordinator turn is no longer active.");
       if (window.duplicate)
         return yield* instructionDenied("This instruction was already claimed for this request.");
-      if (window.unfinished >= INSTRUCTION_LIMIT)
+      const full = window.unfinished >= INSTRUCTION_LIMIT;
+      if (window.recent >= INSTRUCTION_RATE_LIMIT && window.rateSlot) {
+        const opens = DateTime.formatIso(
+          DateTime.add(DateTime.makeUnsafe(window.rateSlot), {
+            milliseconds: INSTRUCTION_RATE_WINDOW_MS,
+          }),
+        );
+        return yield* instructionDenied(
+          `Hourly limit: the coordinator sent ${window.recent} instructions to this agent in the last 60 minutes, finished or not, and the limit is ${INSTRUCTION_RATE_LIMIT}. ${
+            full
+              ? `The agent also has ${window.unfinished} unfinished instructions, and that limit is ${INSTRUCTION_LIMIT}. The next send is allowed at ${opens} at the earliest, and only after one of them finishes. A new user message to the coordinator resets both limits.`
+              : `The next send is allowed at ${opens}. A new user message to the coordinator resets this limit.`
+          }`,
+        );
+      }
+      if (full)
         return yield* instructionDenied(
           `This agent already has ${window.unfinished} unfinished instructions from the coordinator, and the limit is ${INSTRUCTION_LIMIT}. A slot opens when one of them finishes. A new user message to the coordinator resets this limit.`,
         );
-      if (window.recent >= INSTRUCTION_RATE_LIMIT && window.rateSlot) {
-        const opens = DateTime.add(DateTime.makeUnsafe(window.rateSlot), {
-          milliseconds: INSTRUCTION_RATE_WINDOW_MS,
-        });
-        return yield* instructionDenied(
-          `Hourly limit: the coordinator sent ${window.recent} instructions to this agent in the last 60 minutes, finished or not, and the limit is ${INSTRUCTION_RATE_LIMIT}. The next send is allowed at ${DateTime.formatIso(opens)}. A new user message to the coordinator resets this limit.`,
-        );
-      }
       // Contenders for the same slot share a command receipt. Only the winner
       // may deliver, even if the process exits before the receiver acknowledges.
       const id = EventId.make(yield* randomUuid);
