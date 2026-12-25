@@ -83,9 +83,8 @@ const prepare = Effect.gen(function* () {
     VALUES (${thread}, ${project}, 'Recipient', ${at}, ${at})`;
 });
 
-/** The plan SQLite picks for the statement `query` really runs, parameters included. */
-const planOf = Effect.fn("planOf")(function* <A, E>(query: Effect.Effect<A, E>) {
-  const sql = yield* SqlClient.SqlClient;
+/** Runs `query` and returns the one statement it sent to SQLite, with its parameters. */
+const statementOf = Effect.fn("statementOf")(function* <A, E>(query: Effect.Effect<A, E>) {
   const all = vi.spyOn(NodeSqlite.StatementSync.prototype, "all");
   const calls = yield* query.pipe(
     Effect.map(() =>
@@ -97,10 +96,14 @@ const planOf = Effect.fn("planOf")(function* <A, E>(query: Effect.Effect<A, E>) 
     Effect.ensuring(Effect.sync(() => all.mockRestore())),
   );
   assert.lengthOf(calls, 1);
-  const rows = yield* sql.unsafe<{ readonly detail: string }>(
-    `EXPLAIN QUERY PLAN ${calls[0]!.text}`,
-    calls[0]!.params,
-  );
+  return calls[0]!;
+});
+
+/** The plan SQLite picks for the statement `query` really runs, parameters included. */
+const planOf = Effect.fn("planOf")(function* <A, E>(query: Effect.Effect<A, E>) {
+  const sql = yield* SqlClient.SqlClient;
+  const { params, text } = yield* statementOf(query);
+  const rows = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params);
   return rows.map((row) => row.detail);
 });
 
@@ -308,3 +311,134 @@ for (const [name, [seed, expected]] of Object.entries(cases)) {
     }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
 }
+
+/** Swaps text that must occur exactly once. */
+const swapOnce = (text: string, from: string | RegExp, to: string) => {
+  assert.lengthOf(text.split(from), 2, `once: ${from}`);
+  return text.replace(from, to);
+};
+
+it.layer(NodeSqliteClient.layerMemory())("startup lookup of held deliveries", (it) => {
+  it.effect("finds failed starts through each thread's index, never a full scan", () =>
+    Effect.gen(function* () {
+      yield* prepare;
+      const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+      const plan = yield* planOf(queries.listProjectsWithHeldDeliveries());
+      // The other lookups of these activities are for one message, so only this one could scan.
+      assert.deepStrictEqual(
+        plan.filter((line) => /^SCAN f\b/.test(line)),
+        [],
+      );
+      assert.lengthOf(
+        plan.filter((line) =>
+          line.startsWith(
+            "SEARCH f USING INDEX idx_projection_thread_activities_thread_kind (thread_id=? AND kind=?)",
+          ),
+        ),
+        2,
+      );
+    }),
+  );
+});
+
+it.effect("the startup lookup finds what a scan of every activity finds", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const queries = makeAgentPushQueries(sql);
+    let sequence = 0;
+    const addThread = (id: string, projectId: string) => sql`INSERT INTO projection_threads
+      (thread_id, project_id, title, created_at, updated_at)
+      VALUES (${id}, ${projectId}, 'Recipient', ${at}, ${at})`;
+    const addFailure = (id: string, requestId: string) =>
+      sql`INSERT INTO projection_thread_activities
+        (activity_id, thread_id, tone, kind, summary, payload_json, created_at)
+        VALUES (${`failure-${id}`}, ${id}, 'error', 'provider.turn.start.failed', 'failed',
+          ${encodeJson({ requestId })}, ${at})`;
+    /** A result whose only start failed, so it may be tried once more. */
+    const addFailedPush = Effect.fn("addFailedPush")(function* (id: string) {
+      const messageId = agentPushId("worker", id);
+      yield* sql`INSERT INTO projection_thread_messages
+        (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+        VALUES (${messageId}, ${id}, 'user', 'result', 0, ${at}, ${at},
+          ${encodeJson({ kind: "agent", threadId: "worker" })})`;
+      for (const commandId of [messageId, AGENT_DELIVERY_START_PREFIX + messageId]) {
+        sequence += 1;
+        yield* sql`INSERT INTO orchestration_command_receipts
+          (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+          VALUES (${commandId}, 'thread', ${id}, ${at}, ${sequence}, 'accepted')`;
+      }
+      sequence += 1;
+      yield* sql`INSERT INTO orchestration_events
+        (sequence, event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+         command_id, actor_kind, payload_json, metadata_json)
+        VALUES (${sequence}, ${`event-${id}`}, 'thread', ${id}, 1, 'thread.activity-appended', ${at},
+          ${`command-${id}`}, 'server', ${encodeJson({
+            activity: { kind: "provider.turn.start.failed", payload: { requestId: messageId } },
+          })}, '{}')`;
+      yield* addFailure(id, messageId);
+    });
+
+    /** The threads the lookup finds, which must be those an unscoped list of failures gives. */
+    const expectFound = Effect.fn("expectFound")(function* (
+      step: string,
+      threadIds: ReadonlyArray<string>,
+      projectIds: ReadonlyArray<string>,
+    ) {
+      const { text, params } = yield* statementOf(queries.listProjectsWithHeldDeliveries());
+      const byMessage = swapOnce(
+        text,
+        /SELECT DISTINCT r\.project_id AS "projectId"/,
+        'SELECT m.thread_id AS "threadId", m.message_id AS "messageId"',
+      );
+      const unscoped = swapOnce(
+        byMessage,
+        /f\.thread_id IN \(\s*SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL\s*\)/,
+        "1",
+      );
+      const inOrder = `ORDER BY m.rowid`;
+      const found = yield* sql.unsafe<{ readonly threadId: string }>(
+        `${byMessage} ${inOrder}`,
+        params,
+      );
+      assert.deepStrictEqual(found, yield* sql.unsafe(`${unscoped} ${inOrder}`, params), step);
+      assert.sameMembers(
+        found.map((row) => row.threadId),
+        [...threadIds],
+        step,
+      );
+      assert.sameMembers(
+        [...(yield* queries.listProjectsWithHeldDeliveries())],
+        projectIds.map((id) => ProjectId.make(id)),
+        step,
+      );
+    });
+
+    yield* addThread("live", "one");
+    yield* addThread("neighbour", "one");
+    yield* addThread("changing", "two");
+    yield* addThread("archived", "three");
+    yield* addThread("deleted", "four");
+    // Activity, even a failed start, but no result waiting for it.
+    yield* addThread("no-push", "five");
+    yield* addFailure("no-push", agentPushId("worker", "gone"));
+    for (const id of ["live", "neighbour", "changing", "archived", "deleted", "no-thread-row"]) {
+      yield* addFailedPush(id);
+    }
+    yield* sql`UPDATE projection_threads SET archived_at = ${at} WHERE thread_id = 'archived'`;
+    yield* sql`UPDATE projection_threads SET deleted_at = ${at} WHERE thread_id = 'deleted'`;
+
+    const others = ["live", "neighbour"];
+    yield* expectFound("at first", [...others, "changing"], ["one", "two"]);
+    yield* sql`UPDATE projection_threads SET archived_at = ${at} WHERE thread_id = 'changing'`;
+    yield* expectFound("archived", others, ["one"]);
+    yield* sql`UPDATE projection_threads SET archived_at = NULL WHERE thread_id = 'changing'`;
+    yield* expectFound("restored", [...others, "changing"], ["one", "two"]);
+    yield* sql`UPDATE projection_threads SET deleted_at = ${at} WHERE thread_id = 'changing'`;
+    yield* expectFound("deleted", others, ["one"]);
+    // Creating a thread under a deleted one's ID takes over the row, in a Project of its own.
+    yield* sql`UPDATE projection_threads SET deleted_at = NULL, project_id = 'six'
+      WHERE thread_id = 'changing'`;
+    yield* expectFound("created again", [...others, "changing"], ["one", "six"]);
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);

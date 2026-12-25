@@ -576,7 +576,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             "threadId" in scope
               ? sql`f.thread_id = ${scope.threadId}`
               : scope.projectId === undefined
-                ? sql`1`
+                ? sql`f.thread_id IN (
+            SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL
+          )`
                 : sql`f.thread_id IN (
             SELECT thread_id FROM projection_threads WHERE project_id = ${scope.projectId}
           )`
