@@ -13,6 +13,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Scheduler from "effect/Scheduler";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
@@ -69,7 +70,7 @@ const setup = Effect.gen(function* () {
 const mutableFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
 
 /** Replaces a node:fs function for named imports as well, until the test ends. */
-const replaceFs = <K extends "writeFileSync" | "renameSync">(
+const replaceFs = <K extends "readFileSync" | "writeFileSync" | "renameSync">(
   name: K,
   implementation: (original: (typeof NodeFS)[K]) => (typeof NodeFS)[K],
 ) => {
@@ -187,6 +188,54 @@ it.layer(NodeServices.layer)("RemoteAgentStore saves", (it) => {
       }
       for (const { store } of servers)
         assert.strictEqual(Option.getOrThrow(yield* store.get("a")).title, "20");
+    }),
+  );
+
+  it.effect("saves a change back to an older state while a paused reader still holds it", () =>
+    Effect.gen(function* () {
+      const { file, open, contents } = yield* setup;
+      const { store } = yield* open;
+      yield* store.put(record("a", { title: "A" }));
+      yield* store.update("a", (agent) => ({ ...agent, title: "B" }));
+      yield* store.update("a", (agent) => ({ ...agent, title: "A" }));
+      const older = contents();
+
+      let reads = 0;
+      replaceFs(
+        "readFileSync",
+        (original) =>
+          ((...args: Parameters<typeof original>) => {
+            if (args[0] === file) reads++;
+            return original(...args);
+          }) as typeof original,
+      );
+      // The status reader pauses once, at its first operation after it read the older file.
+      // It goes on only when the test runs the next step.
+      const steps: (() => void)[] = [];
+      let paused = false;
+      const pauseAfterRead: Scheduler.Scheduler = {
+        executionMode: "async",
+        shouldYield: () => !paused && reads > 0 && (paused = true),
+        makeDispatcher: () => ({ scheduleTask: (task) => void steps.push(task), flush: () => {} }),
+      };
+      const reader = yield* store.listForStatus.pipe(
+        Effect.provideService(Scheduler.Scheduler, pauseAfterRead),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      assert.isTrue(paused);
+      assert.isUndefined(reader.pollUnsafe());
+      yield* store.update("a", (agent) => ({ ...agent, title: "B" }));
+      assert.notStrictEqual(contents(), older);
+
+      // It finishes after the next writer loaded the newer file and before that writer saves.
+      yield* store.update("a", (agent) => {
+        assert.strictEqual(agent.title, "B");
+        while (steps.length > 0) steps.shift()!();
+        assert.isDefined(reader.pollUnsafe());
+        return { ...agent, title: "A" };
+      });
+      assert.strictEqual(contents(), older);
+      assert.strictEqual(Option.getOrThrow(yield* store.get("a")).title, "A");
     }),
   );
 

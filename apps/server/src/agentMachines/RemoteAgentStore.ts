@@ -163,10 +163,12 @@ const make = Effect.gen(function* () {
     seen = { bytes, agents };
   };
 
+  // Read and decode in one step. `listForStatus` takes no lock, so a pause between the two
+  // could set `seen` back to an older file while a writer is about to compare against it.
   const read = Effect.try({
-    try: () => (NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath) : null),
+    try: () => decode(NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath) : null),
     catch: fail("read"),
-  }).pipe(Effect.map(decode));
+  });
   const load = Effect.gen(function* () {
     const records = yield* read;
     if (Option.isSome(records)) return records.value;
