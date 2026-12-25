@@ -1050,7 +1050,7 @@ describe("cp_thread_send to an agent on a linked machine", () => {
     }),
   );
 
-  it.effect("names the linked manager, or reassignment, when a handoff is blocked", () =>
+  it.effect("hands linked work to its linked manager, or names reassignment", () =>
     Effect.gen(function* () {
       const lead = makeRecord({
         threadId: "lead",
@@ -1062,23 +1062,37 @@ describe("cp_thread_send to an agent on a linked machine", () => {
       });
       const worker = { ...remoteRecord, creatorThreadId: "lead" };
       const input = { message: "Review", threadId: ThreadId.make(worker.threadId) };
-      for (const [manager, expected] of [
-        [lead, "runs on a linked machine: message lead instead"],
-        [{ ...lead, lastPhase: "stale" as const }, "cp_agent_reassign"],
-      ] as const) {
-        const harness = yield* projectHarness({
+      const sent: Array<{ readonly to: string; readonly text: string }> = [];
+      const harnessWith = (manager: typeof lead) =>
+        projectHarness({
           remote: {
             ...found([worker]),
             get: (id) => Effect.succeed(id === "lead" ? Option.some(manager) : Option.none()),
-            send: () => Effect.die(new Error("must not dispatch directly to the linked worker")),
+            send: (record, message) =>
+              Effect.sync(() => {
+                sent.push({ to: record.threadId, text: message.text });
+                return { queued: true };
+              }),
           },
         });
-        expect(yield* harness.send(input, COORDINATOR).pipe(Effect.flip)).toMatchObject({
-          _tag: "ThreadSendFailedError",
-          detail: expect.stringContaining(expected),
-        });
-        expect(yield* Ref.get(harness.commands)).toEqual([]);
-      }
+      const harness = yield* harnessWith(lead);
+      expect(yield* harness.send(input, COORDINATOR)).toMatchObject({
+        threadId: "lead",
+        deliveredAs: "instruction",
+      });
+      expect(sent).toEqual([{ to: "lead", text: expect.stringContaining(worker.threadId) }]);
+      const refused = [
+        yield* harness.send({ ...input, as: "answer" }, COORDINATOR).pipe(Effect.flip),
+        yield* (yield* harnessWith({ ...lead, lastPhase: "stale" as const }))
+          .send(input, COORDINATOR)
+          .pipe(Effect.flip),
+      ];
+      expect(refused).toMatchObject([
+        { detail: expect.stringContaining("has a manager") },
+        { detail: expect.stringContaining("cp_agent_reassign") },
+      ]);
+      expect(sent).toHaveLength(1);
+      expect(yield* Ref.get(harness.commands)).toEqual([]);
     }),
   );
 

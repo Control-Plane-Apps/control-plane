@@ -1316,6 +1316,14 @@ const make = Effect.gen(function* () {
     return yield* new ThreadSendTargetAmbiguousError({ title });
   });
 
+  const handoffText = (workerId: ThreadId, message: string) =>
+    `Manage this follow-up for worker ${workerId}. Check pending work before dispatch.\n\n${message}`;
+
+  const managedAnswerDenied = (title: string) =>
+    instructionDenied(
+      `"${title}" has a manager, and only new work reaches it through that manager. Send this without as, or reply to its question with cp_agent_message.`,
+    );
+
   // Only coordinator requests are delegated. Peer messages and human controls
   // have separate paths. A missing creator record means no known assignment.
   const managerForRequest = Effect.fn("ThreadsToolkit.managerForRequest")(function* (
@@ -1346,12 +1354,11 @@ const make = Effect.gen(function* () {
       const linked = owner
         ? Option.none()
         : yield* remote.get(creator).pipe(Effect.orElseSucceed(() => Option.none()));
-      const detail =
-        Option.isSome(linked) && isActiveManager(linked.value, sender.id)
-          ? `Handoff blocked for ${workerId}. Its manager ${creator} runs on a linked machine: message ${creator} instead. No message sent.`
-          : remoteCreator
-            ? `Handoff blocked for ${workerId}. Recover manager ${creator}, move the worker to another manager with cp_agent_reassign, or escalate. No message sent.`
-            : `Handoff blocked for ${workerId}. Recover manager ${creator} or escalate. No message sent.`;
+      if (Option.isSome(linked) && isActiveManager(linked.value, sender.id))
+        return { record: linked.value, workerId };
+      const detail = remoteCreator
+        ? `Handoff blocked for ${workerId}. Recover manager ${creator}, move the worker to another manager with cp_agent_reassign, or escalate. No message sent.`
+        : `Handoff blocked for ${workerId}. Recover manager ${creator} or escalate. No message sent.`;
       return yield* new ThreadSendFailedError({ cause: new Error(detail), detail });
     }
     return { thread: owner, workerId };
@@ -1492,7 +1499,7 @@ const make = Effect.gen(function* () {
       return sentPeer(sent);
     }
     if (managed.length > 1) return yield* new ThreadSendTargetAmbiguousError({ title: ref });
-    const record = managed[0]!;
+    let record: RemoteAgentRecord = managed[0]!;
     if (project !== undefined) {
       const handoff = yield* managerForRequest(
         sender,
@@ -1501,7 +1508,16 @@ const make = Effect.gen(function* () {
         ThreadId.make(record.creatorThreadId),
       );
       if (handoff && input.followUp) return yield* followUpDenied();
-      if (handoff) return handoff;
+      if (handoff && input.as === "answer") return yield* managedAnswerDenied(record.title);
+      if (handoff && !handoff.record) return handoff;
+      if (handoff) {
+        // What a manager gets for its worker is new work for the manager itself.
+        record = handoff.record;
+        input = {
+          threadId: ThreadId.make(record.threadId),
+          message: handoffText(handoff.workerId, input.message),
+        };
+      }
     }
     // Both tools compete for the same guarded manager question receipt.
     const scope = peerScopeOf(sender, project);
@@ -2607,11 +2623,23 @@ const make = Effect.gen(function* () {
           project && resolved.workerId === null && resolved.thread.pinnedAt == null
             ? yield* managerForRequest(sender.value, project, resolved.thread.id)
             : null;
+        if (handoff && input.as === "answer")
+          return yield* managedAnswerDenied(resolved.thread.title);
+        if (handoff?.record) {
+          if (input.followUp) return yield* followUpDenied();
+          const sent = yield* sendToRemoteAgent(
+            {
+              threadId: ThreadId.make(handoff.record.threadId),
+              message: handoffText(handoff.workerId, input.message),
+            },
+            sender.value,
+            false,
+          );
+          if (sent !== null && !("workerId" in sent)) return sent;
+          return yield* new ThreadSendTargetNotFoundError({ query: handoff.record.threadId });
+        }
         const { thread: target, workerId } = handoff ?? resolved;
-        const text =
-          workerId === null
-            ? input.message
-            : `Manage this follow-up for worker ${workerId}. Check pending work before dispatch.\n\n${input.message}`;
+        const text = workerId === null ? input.message : handoffText(workerId, input.message);
         const route = yield* toSendFailure(
           routeInProject(sender.value, target, project, createdAt),
         );
@@ -2638,7 +2666,6 @@ const make = Effect.gen(function* () {
         if (
           project &&
           route?.replyTo === sender.value.id &&
-          workerId === null &&
           !isAssistantChannel(project, sender.value)
         ) {
           const halt = sessionHalt(target);
@@ -2668,7 +2695,6 @@ const make = Effect.gen(function* () {
           sql &&
           project &&
           route?.replyTo === sender.value.id &&
-          workerId === null &&
           !isAssistantChannel(project, sender.value) &&
           !continues
         ) {
