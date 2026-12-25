@@ -9,6 +9,7 @@ import { it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect } from "vite-plus/test";
 
@@ -416,6 +417,8 @@ describe("retention rechecks a thread at every delete", () => {
         expect(yield* count(...EVENTS)).toBe(ROWS);
         expect(yield* count("projection_thread_activities", "1")).toBe(ROWS);
         yield* sql`ALTER TABLE projection_thread_messages RENAME COLUMN unreadable TO created_at`;
+        // The client remembers a query it could not prepare for ten minutes.
+        yield* TestClock.adjust("11 minutes");
         yield* sweep();
         expect(yield* count("projection_thread_messages", "1")).toBe(0);
         expect(yield* count(...EVENTS)).toBe(0);

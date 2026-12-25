@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { describe, expect } from "vite-plus/test";
 
@@ -220,7 +221,8 @@ describe("retention and the files of a reverted thread", () => {
     {
       lookup: "messages",
       damage: "UPDATE projection_thread_messages SET attachments_json = '[' || attachments_json",
-      repair: "UPDATE projection_thread_messages SET attachments_json = substr(attachments_json, 2)",
+      repair:
+        "UPDATE projection_thread_messages SET attachments_json = substr(attachments_json, 2)",
       where: "WHERE message_id = 't-message-1'",
     },
     {
@@ -266,6 +268,8 @@ describe("retention and the files of a reverted thread", () => {
         expect((yield* db.sweep).skippedReason).toBe("attachment_cleanup_drain_failed");
         expect(db.files("t")).toEqual(FILES);
         yield* db.sql`ALTER TABLE orchestration_events RENAME COLUMN unreadable TO metadata_json`;
+        // The client remembers a query it could not prepare for ten minutes.
+        yield* TestClock.adjust("11 minutes");
         yield* db.sweep;
         expect(db.files("t")).toEqual(["message", "keptAnswer"]);
       }),
