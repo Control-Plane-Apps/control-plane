@@ -92,8 +92,13 @@ interface StagedThreadCatchUp {
   readonly data: Option.Option<OrchestrationThread>;
   readonly page: Option.Option<EnvironmentThreadPageState> | "keep";
   readonly sequence: number;
+  /** Saved with its own page: a newer cursor would skip the turns in between. */
   readonly persistable:
-    | { readonly thread: OrchestrationThread; readonly sequence: number }
+    | {
+        readonly thread: OrchestrationThread;
+        readonly sequence: number;
+        readonly page: Option.Option<EnvironmentThreadPageState>;
+      }
     | undefined;
 }
 
@@ -436,7 +441,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           yield* offerThreadPersistence(
             staged.persistable.thread,
             staged.persistable.sequence,
-            finalPage,
+            staged.persistable.page,
           );
         }
       }
@@ -575,7 +580,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             data = Option.some(item.snapshot.thread);
             page = pageStateFromSnapshot(item.snapshot.page);
             deleted = false;
-            persistable = { thread: item.snapshot.thread, sequence };
+            persistable = { thread: item.snapshot.thread, sequence, page };
             continue;
           }
 
@@ -657,7 +662,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           if (result.kind === "updated") {
             data = Option.some(result.thread);
             if (shouldPersistThread(result.thread)) {
-              persistable = { thread: result.thread, sequence };
+              persistable = {
+                thread: result.thread,
+                sequence,
+                page: page === "keep" ? committedState.page : page,
+              };
             }
           } else if (result.kind === "deleted") {
             deleted = true;
@@ -688,7 +697,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
                   data = Option.some(merged);
                   page = pageStateFromSnapshot(pending.snapshot.page);
                   if (shouldPersistThread(merged)) {
-                    persistable = { thread: merged, sequence };
+                    persistable = { thread: merged, sequence, page };
                   }
                 }
               }
@@ -754,7 +763,11 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           if (shouldPersistThread(data.value)) {
             yield* offerThreadPersistence(data.value, sequence, finalPage);
           } else if (persistable !== undefined) {
-            yield* offerThreadPersistence(persistable.thread, persistable.sequence, finalPage);
+            yield* offerThreadPersistence(
+              persistable.thread,
+              persistable.sequence,
+              persistable.page,
+            );
           }
         }
         yield* remember;
@@ -878,12 +891,13 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
         }
         if (staged !== null && Option.isSome(staged.data)) {
           const merged = mergeOlderPageIntoThread(staged.data.value, response.value.thread);
+          const mergedPage = pageStateFromSnapshot(response.value.page);
           yield* Ref.set(stagedCatchUp, {
             ...staged,
             data: Option.some(merged),
-            page: pageStateFromSnapshot(response.value.page),
+            page: mergedPage,
             persistable: shouldPersistThread(merged)
-              ? { thread: merged, sequence: staged.sequence }
+              ? { thread: merged, sequence: staged.sequence, page: mergedPage }
               : staged.persistable,
           });
           return;
