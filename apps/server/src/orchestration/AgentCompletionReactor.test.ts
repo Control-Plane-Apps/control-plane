@@ -12,6 +12,7 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   TaskId,
   ThreadId,
@@ -27,6 +28,7 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -68,6 +70,13 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import { ProviderService } from "../provider/Services/ProviderService.ts";
+import {
+  ProviderSessionDirectory,
+  type ProviderRuntimeBinding,
+} from "../provider/Services/ProviderSessionDirectory.ts";
+import { reconcileProviderSessions } from "../serverRuntimeStartup.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
@@ -4581,6 +4590,74 @@ describe("Causal agent replies", () => {
         yield* f.withReactor(() => Effect.void);
         assert.lengthOf(yield* f.answers, 1);
       }).pipe(Effect.provide(layer)),
+    );
+
+    // Needs #407, whose startup ends a resume that an earlier server never finished.
+    // Without it the asked session stays "starting" for good and the asker hears
+    // nothing. Together with #407 this passes: change `it.effect.fails` to `it.effect`.
+    it.effect.fails(
+      "tells the asker once when the server stops again before the resume starts",
+      () =>
+        Effect.gen(function* () {
+          const f = yield* twoProjects;
+          yield* f.ask;
+          yield* f.beginTurn(ASKED, T("cut-off"));
+          let binding: ProviderRuntimeBinding = {
+            threadId: ASKED,
+            provider: ProviderDriverKind.make("codex"),
+            providerInstanceId: CODEX,
+            status: "running",
+            resumeCursor: { threadId: ASKED },
+            runtimePayload: { activeTurnId: "cut-off" },
+          };
+          const resumed: ThreadId[] = [];
+          /** One server run with the real startup code and a provider that never answers. */
+          const serverRun = (resumes: boolean) =>
+            Effect.gen(function* () {
+              const reached = yield* Deferred.make<void>();
+              yield* f.withReactor((drain) =>
+                Effect.gen(function* () {
+                  yield* reconcileProviderSessions;
+                  if (resumes) yield* Deferred.await(reached);
+                  yield* drain;
+                }).pipe(
+                  Effect.provide(
+                    Layer.mergeAll(
+                      ServerSettingsService.layerTest({ continueThreadsAfterServerUpdate: true }),
+                      Layer.mock(ProviderSessionDirectory)({
+                        listBindings: () => Effect.succeed([]),
+                        getBinding: (threadId) =>
+                          Effect.sync(() =>
+                            threadId === ASKED ? Option.some(binding) : Option.none(),
+                          ),
+                        upsert: (next) => Effect.sync(() => void (binding = next)),
+                      }),
+                      Layer.mock(ProviderService)({
+                        listSessions: () => Effect.succeed([]),
+                        getCapabilities: () =>
+                          Effect.succeed({ sessionModelSwitch: "in-session" as const }),
+                        sendTurn: ({ threadId }) =>
+                          Effect.sync(() => void resumed.push(threadId)).pipe(
+                            Effect.andThen(Deferred.succeed(reached, undefined)),
+                            Effect.andThen(Effect.never),
+                          ),
+                      }),
+                    ),
+                  ),
+                ),
+              );
+            });
+          yield* serverRun(true);
+          const early = yield* f.answers;
+          yield* serverRun(false);
+          yield* serverRun(false);
+          const answers = yield* f.answers;
+          assert.deepStrictEqual(
+            { resumed, early: early.length, answers: answers.length },
+            { resumed: [ASKED], early: 0, answers: 1 },
+          );
+          noLeak(answers);
+        }).pipe(Effect.provide(layer)),
     );
 
     /** Another thread takes over the asked Project, and the old one gets a private title. */
