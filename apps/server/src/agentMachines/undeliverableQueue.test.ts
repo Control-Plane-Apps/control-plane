@@ -12,6 +12,7 @@ import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { formatPeerAnswer } from "../orchestration/agentPeers.ts";
 import { PeerError } from "./AgentMachineClient.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import { makeRemoteAgentBridge, RemoteAgentBridge } from "./RemoteAgentBridge.ts";
@@ -427,6 +428,34 @@ describe("the notice about dropped instructions", () => {
       expect(text).toMatch(/Start here[^]*3,012 more characters/);
       expect(text).toContain(at(2));
       expect(h.started()).toEqual([]);
+    }).pipe(Effect.provide(h.layer));
+  });
+
+  it.effect("quotes a peer's answer as its sender wrote it", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      const bridge = yield* RemoteAgentBridge;
+      const answer = {
+        ...report("answer"),
+        text: formatPeerAnswer({
+          senderTitle: "Worker",
+          senderThreadId: "worker",
+          question: "Which branch?",
+          message: "The release branch.",
+        }),
+      };
+      yield* seed(h, [answer], {});
+      h.control.refuse.set(
+        answer.messageId,
+        new PeerError({ kind: "turn-refused", detail: "Rejected there." }),
+      );
+      yield* bridge.pollOnce;
+      yield* bridge.pollOnce;
+      expect(h.notices()).toHaveLength(1);
+      const text = h.notices()[0]!.message.text;
+      expect(text).toContain("The release branch.");
+      expect(text).not.toContain("Answer from agent");
+      expect(text).not.toContain("cannot be answered");
     }).pipe(Effect.provide(h.layer));
   });
 

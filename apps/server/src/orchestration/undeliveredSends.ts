@@ -10,7 +10,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { peerMessageBody } from "./agentPeers.ts";
+import { peerAnswerBody, peerMessageBody } from "./agentPeers.ts";
 import { agentDeliveryStartId, agentPushId, agentSendId, answerPrefix } from "./agentProtocol.ts";
 import type { AgentDelivery } from "./agentPushes.ts";
 import { instructionRefusal } from "./coordinatorInstruction.ts";
@@ -19,7 +19,11 @@ import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts
 
 /** The message as its sender wrote it. */
 export const writtenBody = (text: string) =>
-  text.startsWith(answerPrefix) ? text.slice(answerPrefix.length) : peerMessageBody(text);
+  text.startsWith(answerPrefix)
+    ? text.slice(answerPrefix.length)
+    : /^Answer from agent "/.test(text)
+      ? peerAnswerBody(text)
+      : peerMessageBody(text);
 
 const quote = (body: string, limit: number) =>
   body.length > limit
