@@ -5546,7 +5546,11 @@ describe("ProviderCommandReactor", () => {
         for (const _ of [1, 2]) await restarted.coldStart();
         expect(await restarted.reports()).toEqual({
           pending: [],
-          failures: [],
+          // Only a message that was on its way to the provider may have arrived.
+          failures:
+            point === "during the first turn"
+              ? [expect.objectContaining({ summary: "Message interrupted by restart" })]
+              : [],
           session: {
             status: "error",
             lastError: expect.stringContaining("did not survive a server restart"),

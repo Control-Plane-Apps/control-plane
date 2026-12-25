@@ -259,11 +259,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             -- else reports it. A later turn means the request was folded into
             -- it; a held send that never started is still a delivery.
             s.status IN ('error', 'stopped', 'interrupted')
-            -- Unless it still waits for its own send, as after a restart.
+            -- Unless a restart just sent it again and it waits for its session.
             AND NOT EXISTS (
               SELECT 1 FROM waiting_turn_starts w
               WHERE w.thread_id = m.thread_id AND w.message_id = m.message_id
-                AND w.handed_over_at IS NULL
+                AND w.attempts > 0 AND w.handed_over_at IS NULL
                 AND NOT EXISTS (
                   SELECT 1 FROM orchestration_events halt
                   WHERE halt.aggregate_kind = 'thread' AND halt.stream_id = w.thread_id

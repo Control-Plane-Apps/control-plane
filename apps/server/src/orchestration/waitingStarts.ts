@@ -297,22 +297,23 @@ const isConcluded = (sql: SqlClient.SqlClient, row: WaitingRow) =>
 const isOvertaken = (sql: SqlClient.SqlClient, row: WaitingRow) =>
   sql`
     SELECT 1 FROM orchestration_events later
-    JOIN projection_turns ran ON ran.thread_id = later.stream_id AND ran.turn_id IS NOT NULL
-      AND ran.pending_message_id = json_extract(later.payload_json, '$.messageId')
     WHERE later.aggregate_kind = 'thread' AND later.stream_id = ${row.threadId}
       AND later.event_type = 'thread.turn-start-requested' AND later.sequence > ${row.position}
-      AND ran.pending_message_id <> ${row.messageId}
-      AND NOT EXISTS (
-        SELECT 1 FROM waiting_turn_starts w
-        WHERE w.thread_id = later.stream_id AND w.message_id = ran.pending_message_id
-          AND w.handed_over_at IS NULL
+      -- IN, not a join: SQLite then reads the thread's turns once.
+      AND json_extract(later.payload_json, '$.messageId') IN (
+        SELECT ran.pending_message_id FROM projection_turns ran
+        WHERE ran.thread_id = ${row.threadId} AND ran.turn_id IS NOT NULL
+          AND ran.pending_message_id <> ${row.messageId}
       )
-      AND NOT EXISTS (
-        SELECT 1 FROM orchestration_events earlier
-        WHERE earlier.aggregate_kind = 'thread' AND earlier.stream_id = later.stream_id
+      AND json_extract(later.payload_json, '$.messageId') NOT IN (
+        SELECT message_id FROM waiting_turn_starts
+        WHERE thread_id = ${row.threadId} AND handed_over_at IS NULL
+      )
+      AND json_extract(later.payload_json, '$.messageId') NOT IN (
+        SELECT json_extract(earlier.payload_json, '$.messageId') FROM orchestration_events earlier
+        WHERE earlier.aggregate_kind = 'thread' AND earlier.stream_id = ${row.threadId}
           AND earlier.event_type = 'thread.turn-start-requested'
           AND earlier.sequence < ${row.position}
-          AND json_extract(earlier.payload_json, '$.messageId') = ran.pending_message_id
       )
     LIMIT 1`.pipe(Effect.map((found) => found.length > 0));
 

@@ -1574,6 +1574,13 @@ describe("OrchestrationEngine", () => {
             }),
           );
         if (scenario === "newer pending steer") await steer("newer");
+        // Only a steer that may have reached the provider blocks the turn.
+        await system.run(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`UPDATE waiting_turn_starts SET handed_over_at=${createdAt}`,
+          ),
+        );
       }
       if (scenario === "intervening stop" || scenario.endsWith("then Stop"))
         await system.run(

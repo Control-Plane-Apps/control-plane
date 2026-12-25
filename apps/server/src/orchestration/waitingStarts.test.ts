@@ -19,6 +19,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { SqlError } from "effect/unstable/sql/SqlError";
 
@@ -613,22 +614,24 @@ describe("messages waiting when the server is killed", () => {
     }),
   );
 
-  it.live("never repeats a result its manager may have received", () =>
-    killAndRestart({
-      hangAt: (step, threadId) => step === "send" && threadId === COORDINATOR,
-      before: (fake) =>
-        Effect.gen(function* () {
-          yield* send(WORKER, "ask", undefined, ask);
-          yield* fake.reached("send", WORKER);
-          yield* (yield* ProviderCommandReactor).drain;
-          yield* setSession(WORKER, "running", "asked");
-          yield* setSession(WORKER, "ready");
-          yield* fake.reached("send", COORDINATOR);
-        }),
-      after: (fake) =>
-        expectReported(fake, COORDINATOR, agentPushId(WORKER, MessageId.make("ask"))),
-    }),
-  );
+  for (const accepted of [false, true])
+    it.live(`never repeats a result its manager ${accepted ? "took" : "may have received"}`, () =>
+      killAndRestart({
+        hangAt: (step, threadId) => !accepted && step === "send" && threadId === COORDINATOR,
+        before: (fake) =>
+          Effect.gen(function* () {
+            yield* send(WORKER, "ask", undefined, ask);
+            yield* fake.reached("send", WORKER);
+            yield* (yield* ProviderCommandReactor).drain;
+            yield* setSession(WORKER, "running", "asked");
+            yield* setSession(WORKER, "ready");
+            yield* fake.reached("send", COORDINATOR);
+            if (accepted) yield* settle;
+          }),
+        after: (fake) =>
+          expectReported(fake, COORDINATOR, agentPushId(WORKER, MessageId.make("ask"))),
+      }),
+    );
 
   it.live("sends messages that waited behind each other in order", () =>
     killAndRestart({
@@ -918,8 +921,25 @@ describe("messages waiting when the server is killed", () => {
           yield* fake.reached("send", WORKER);
           yield* settle;
           assert.deepStrictEqual(yield* waitingRows, ["ask"]);
+          // The fake provider names a turn after the number of sends, so each of
+          // the next two joins the turn that is running.
           yield* setSession(WORKER, "running", "turn-worker-1");
           assert.deepStrictEqual(yield* waitingRows, []);
+          yield* send(WORKER, peerId, undefined, peer);
+          yield* settle;
+          yield* setSession(WORKER, "running", "turn-worker-2");
+          const events = yield* (yield* OrchestrationEngineService).subscribeDomainEvents;
+          yield* send(WORKER, "steer");
+          yield* events.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "thread.activity-appended" &&
+                event.payload.activity.kind === "provider.user-steer.accepted",
+            ),
+            Stream.runHead,
+          );
+          assert.deepStrictEqual(yield* waitingRows, []);
+          assert.lengthOf(sentTo(fake, WORKER), 3);
         }),
       after: () => Effect.void,
     }),
