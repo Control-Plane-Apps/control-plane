@@ -685,6 +685,7 @@ const make = Effect.gen(function* () {
         active,
         parent: messageId,
         text: instructs.text,
+        question: question === "open" ? messageId : undefined,
         ...(manager ? { manager } : {}),
       });
       yield* saidOnce(reservation);
@@ -1202,6 +1203,7 @@ const make = Effect.gen(function* () {
           active,
           parent: messageId,
           text: mine.text,
+          question: question === "open" ? messageId : undefined,
           manager: mine,
         }),
         parent: messageId,

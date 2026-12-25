@@ -14,10 +14,12 @@ import {
   ThreadId,
   TurnId,
 } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -44,10 +46,10 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlers } from "../mcp/toolkits/threads/handlers.ts";
 import { claimInstruction } from "../mcp/toolkits/threads/instructionClaim.ts";
-import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
 import {
   INSTRUCTION_LIMIT,
   INSTRUCTION_RATE_LIMIT,
+  PLACED_CLAIM_KIND,
 } from "../mcp/toolkits/threads/instructionWindow.ts";
 import {
   AgentMessageResult,
@@ -2765,6 +2767,29 @@ const LOST = {
         yield* team.finish(team.worker, `part-${i}`, "Done");
       }
     }),
+  "run, but reported as unverified": (team: Team, link: Link) =>
+    Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      const sql = yield* SqlClient.SqlClient;
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++) {
+        expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+        yield* team.poll;
+        yield* team.begin(team.worker, `part-${i}`);
+        yield* store.update(team.worker, (record) => ({
+          ...record,
+          inFlight: record.inFlight && { ...record.inFlight, quarantined: true as const },
+        }));
+        yield* team.finish(team.worker, `part-${i}`, "Done");
+        yield* team.poll;
+      }
+      const reported = yield* sql`SELECT 1 FROM orchestration_command_receipts
+        WHERE instr(command_id,${team.worker}) AND command_id GLOB '*:unverified'`;
+      expect(reported.length).toBeGreaterThanOrEqual(INSTRUCTION_LIMIT);
+      // An unverified result proves nothing, so without the machine's answer all of them count.
+      link.silent.read = "history";
+      expect(yield* tell(team, "Part early")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+      delete link.silent.read;
+    }),
   "cleared by a Stop": (team: Team) =>
     Effect.gen(function* () {
       yield* ownWork(team);
@@ -2779,7 +2804,7 @@ const LOST = {
     }),
 };
 
-for (const on of TEAMS.filter(({ manager, worker }) => manager === "home" && worker === "peer")) {
+for (const on of TEAMS.filter(({ worker }) => worker === "peer")) {
   const where = `${on.manager} manager, ${on.worker} worker`;
 
   for (const [how, lose] of Object.entries(LOST))
@@ -2790,7 +2815,7 @@ for (const on of TEAMS.filter(({ manager, worker }) => manager === "home" && wor
           yield* lose(team, link);
           yield* TestClock.adjust("3 minutes");
           expect(yield* tell(team, "Part next")).toBe("sent");
-          expect(yield* limitNotices(team)).toBe(0);
+          expect(yield* limitNotices(team)).toBe(how.endsWith("unverified") ? 1 : 0);
           // All of them were cleared at once, so the machine is not asked again.
           link.silent.read = "history";
           expect(yield* tell(team, "Part later")).toBe("sent");
@@ -3510,31 +3535,244 @@ const peerTo = (team: Team, to: ThreadId, message: string) =>
 for (const on of TEAMS) {
   const where = `${on.manager} manager, ${on.worker} worker`;
 
-  it.effect(`a limit notice and the manager's own messages do not cost each other (${where})`, () =>
+  for (const before of [3, 4])
+    it.effect(
+      `a limit notice and the manager's own messages do not cost each other (${where}, ${before} before it)`,
+      () =>
+        withTeam(on, (team) =>
+          Effect.gen(function* () {
+            yield* team.human(team.manager, "Plan the parts");
+            yield* team.begin(team.manager, "parts");
+            for (let i = 0; i < before; i++)
+              expect(yield* peerTo(team, coordinator, `Progress ${i}`)).toBe("sent");
+            for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+              expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+            expect(yield* tell(team, "Part next")).toContain("The coordinator has been told");
+            expect(yield* limitNotices(team)).toBe(1);
+            // The notice took none of the four messages, and did not start them again either.
+            for (let i = before; i < 4; i++)
+              expect(yield* peerTo(team, coordinator, `Progress ${i}`)).toBe("sent");
+            expect(yield* peerTo(team, coordinator, "Progress 4")).not.toBe("sent");
+
+            yield* team.finish(team.manager, "parts", "Sent");
+            yield* team.human(team.manager, "More parts");
+            yield* team.begin(team.manager, "more");
+            for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+              expect(yield* tell(team, `More ${i}`)).toBe("sent");
+            expect(yield* tell(team, "More next")).toContain("The coordinator has been told");
+            expect(yield* limitNotices(team)).toBe(2);
+          }),
+        ),
+    );
+
+  it.effect(`a later limit episode gets a notice of its own (${where})`, () =>
     withTeam(on, (team) =>
       Effect.gen(function* () {
         yield* team.human(team.manager, "Plan the parts");
         yield* team.begin(team.manager, "parts");
-        for (let i = 0; i < 3; i++)
-          expect(yield* peerTo(team, coordinator, `Progress ${i}`)).toBe("sent");
         for (let i = 0; i < INSTRUCTION_LIMIT; i++)
           expect(yield* tell(team, `Part ${i}`)).toBe("sent");
         expect(yield* tell(team, "Part next")).toContain("The coordinator has been told");
+        yield* TestClock.adjust("61 minutes");
+        expect(yield* tell(team, "Part next")).toContain("The coordinator has been told");
         expect(yield* limitNotices(team)).toBe(1);
-        // The notice took none of the four messages, and did not start them again either.
-        expect(yield* peerTo(team, coordinator, "Progress 3")).toBe("sent");
-        expect(yield* peerTo(team, coordinator, "Progress 4")).not.toBe("sent");
-
-        yield* team.finish(team.manager, "parts", "Sent");
-        yield* team.human(team.manager, "More parts");
-        yield* team.begin(team.manager, "more");
-        for (let i = 0; i < INSTRUCTION_LIMIT; i++)
-          expect(yield* tell(team, `More ${i}`)).toBe("sent");
-        expect(yield* tell(team, "More next")).toContain("The coordinator has been told");
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* workOff(team);
+        let sent = 0;
+        let refused = "";
+        for (; sent < 8 && !refused; sent++) {
+          const result = yield* tell(team, `Later ${sent}`);
+          if (result !== "sent") refused = result;
+        }
+        expect(sent).toBeGreaterThan(1);
+        expect(refused).toContain("The coordinator has been told");
         expect(yield* limitNotices(team)).toBe(2);
       }),
     ),
   );
+
+  for (const tool of ["cp_agent_message", "cp_thread_send"] as const)
+    it.effect(
+      `an answer to an open question goes out beyond the unfinished limit (${where}, ${tool})`,
+      () =>
+        withTeam(on, (team, link) =>
+          Effect.gen(function* () {
+            yield* questionTurn(team, link, on);
+            for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+              expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+            expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+            const answer = (text: string) =>
+              tool === "cp_thread_send"
+                ? tell(team, text, "answer")
+                : peerTo(team, team.worker, text);
+            expect(yield* answer("The second total")).toBe("sent");
+            // It opened no way around the limit.
+            expect(yield* tell(team, "Part next")).toContain("unfinished");
+            expect(yield* tell(team, "The third total", "answer")).not.toBe("sent");
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            for (let i = 0; i < INSTRUCTION_LIMIT / 4 + 1; i++) yield* workOff(team);
+            expect(yield* team.received(team.worker, "The second total")).toBe(1);
+            expect(yield* team.received(team.worker, "The third total")).toBe(0);
+          }),
+        ),
+    );
+
+  it.effect(`an answer to an open question still counts per hour (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        yield* team.begin(team.manager, "turn-0");
+        const rounds = INSTRUCTION_RATE_LIMIT / 2 - 1;
+        for (let round = 0; round < rounds; round++) {
+          for (const part of ["a", "b"])
+            expect(yield* tell(team, `Point ${round}${part}`)).toBe("sent");
+          yield* nextReport(team, round, 2);
+        }
+        for (const part of ["a", "b"]) expect(yield* tell(team, `Last ${part}`)).toBe("sent");
+        yield* team.finish(team.manager, `turn-${rounds}`, "Sent");
+        yield* team.poll;
+        yield* team.begin(team.worker, "last");
+        yield* questionTurn(team, link, on);
+        expect(yield* tell(team, "The second total", "answer")).toContain(
+          `Hourly limit: its manager sent ${INSTRUCTION_RATE_LIMIT} instructions`,
+        );
+        yield* TestClock.adjust("61 minutes");
+        expect(yield* tell(team, "The second total", "answer")).toBe("sent");
+      }),
+    ),
+  );
+
+  it.effect(`cp_agent_message answers a question after the asking turn has ended (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* questionTurn(team, link, on);
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* team.poll;
+        expect(yield* peerTo(team, team.worker, "The second total")).toBe("sent");
+        yield* workOff(team);
+        expect(yield* team.received(team.worker, "The second total")).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(`a send cut off after its claim never goes out twice (${where})`, () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "claim-crash-" });
+      const ids = yield* Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        let crash = false;
+        const cut = OrchestrationEngineService.of({
+          ...engine,
+          dispatch: (command, options) =>
+            engine
+              .dispatch(command, options)
+              .pipe(
+                Effect.tap(() =>
+                  crash &&
+                  command.type === "thread.activity.append" &&
+                  ["agent-instruction.claim", PLACED_CLAIM_KIND].includes(command.activity.kind)
+                    ? Effect.interrupt
+                    : Effect.void,
+                ),
+              ),
+        });
+        return yield* Effect.gen(function* () {
+          const link = yield* connect(dir);
+          const team = yield* makeTeam(link, yield* initializeHome(dir), on);
+          yield* reviewTurn(team);
+          crash = true;
+          const cutOff = yield* Effect.exit(tell(team, "Part 0"));
+          expect(Exit.isFailure(cutOff) && Cause.hasInterrupts(cutOff.cause)).toBe(true);
+          return { manager: team.manager, worker: team.worker };
+        }).pipe(Effect.provideService(OrchestrationEngineService, cut));
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+      yield* Effect.gen(function* () {
+        const peer = yield* Layer.build(Layer.fresh(server(dir, "peer")));
+        const link = yield* connect(dir, { peer, requestPrefix: "reopened" });
+        const side = on.manager === "peer" ? link.destination : link.home;
+        const tools = yield* side(toolsFor(on.manager, ids.manager));
+        const send = (message: string) =>
+          outcome(side(tools.send({ threadId: ids.worker, message })));
+        const query = on.worker === "peer" ? link.peerQuery : yield* ProjectionSnapshotQuery;
+        // Nobody can prove that it never left, so the same words are not sent again.
+        expect(yield* send("Part 0")).toContain("already claimed");
+        for (let i = 1; i < INSTRUCTION_LIMIT; i++) expect(yield* send(`Part ${i}`)).toBe("sent");
+        expect(yield* send("Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+        yield* TestClock.adjust("3 minutes");
+        // A new attempt has its slot, because the message is not where the worker runs.
+        expect(yield* send("Part next")).toBe("sent");
+        const { thread } = Option.getOrThrow(yield* query.getThreadDetailSnapshot(ids.worker));
+        expect(thread.messages.filter(({ text }) => text.includes("Part 0"))).toHaveLength(0);
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  for (const state of ["idle", "settled"] as const)
+    it.effect(`steps sent at once to an ${state} worker each arrive once (${where})`, () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* reviewTurn(team);
+          if (state === "settled") yield* team.settle(team.worker);
+          const parts = ["Part 0", "Part 1", "Part 2"];
+          expect(
+            yield* Effect.forEach(parts, (part) => tell(team, part), { concurrency: "unbounded" }),
+          ).toEqual(["sent", "sent", "sent"]);
+          // The first one started a turn, so nobody can settle the worker under the others.
+          expect(Exit.isFailure(yield* Effect.exit(team.settle(team.worker)))).toBe(true);
+          yield* workOff(team);
+          for (const part of parts) expect(yield* team.received(team.worker, part), part).toBe(1);
+        }),
+      ),
+    );
+
+  for (const cut of on.worker === "peer" ? (["thread", "first message"] as const) : [])
+    it.effect(`sends to a worker whose creation was cut off cost no slot (${where}, ${cut})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* reviewTurn(team);
+          const create = team.asManager(
+            team.managerTools.create({
+              title: "Checker",
+              message: "Check the draft",
+              machine: "peer",
+              clientRequestId: "checker",
+            }),
+          );
+          if (cut === "thread")
+            for (let i = 0; i < 4; i++)
+              link.refusals.push(new PeerError({ kind: "timeout", detail: "No answer" }));
+          else link.race.loseReply = true;
+          expect(yield* outcome(create)).not.toBe("sent");
+          link.refusals.length = 0;
+          delete link.silent.read;
+          const send = (message: string) =>
+            outcome(team.asManager(team.managerTools.send({ threadTitle: "Checker", message })));
+          const early = yield* send("Part 0");
+          // The same request finishes the creation instead of starting a second one.
+          expect(yield* outcome(create)).toBe("sent");
+          const later = yield* send("Part 0");
+          // Refused before it left, so the same words go now. Sent, so they do not go again.
+          if (early === "sent") expect(later).toContain("already claimed");
+          else expect(later).toBe("sent");
+          for (let i = 1; i < INSTRUCTION_LIMIT; i++) expect(yield* send(`Part ${i}`)).toBe("sent");
+          expect(yield* send("Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+          const { agents } = yield* team.asManager(team.managerTools.list());
+          const made = agents.filter(({ title }) => title === "Checker");
+          expect(made).toHaveLength(1);
+          const checker = made[0]!.threadId;
+          team.place(checker, "peer");
+          yield* team.poll;
+          yield* team.begin(checker, "check");
+          yield* team.finish(checker, "check", "Checked");
+          yield* team.poll;
+          yield* team.poll;
+          expect(yield* team.received(checker, "Check the draft")).toBe(1);
+          expect(yield* team.received(checker, "Part 0")).toBe(1);
+        }),
+      ),
+    );
 
   for (const woke of ["user", "report", "question"] as const)
     it.effect(`the same words with both send tools at once arrive once (${where}, ${woke})`, () =>
@@ -3597,14 +3835,13 @@ it.effect("a limit refusal does not claim that the coordinator was told when it 
         {
           ...engine,
           dispatch: (command, options) =>
-            command.type === "thread.message.user.append"
-              ? Effect.fail(
-                  new OrchestrationCommandInvariantError({
-                    commandType: command.type,
-                    detail: "Refused",
-                  }),
-                )
-              : engine.dispatch(command, options),
+            engine.dispatch(
+              // The engine rejects this one, and keeps the rejection under the command's id.
+              command.type === "thread.message.user.append"
+                ? { ...command, threadId: ThreadId.make("missing") }
+                : command,
+              options,
+            ),
         },
         {
           sender: team.manager,
@@ -3618,6 +3855,7 @@ it.effect("a limit refusal does not claim that the coordinator was told when it 
       if (!("detail" in refused)) return yield* Effect.die(refused);
       expect(refused.detail).toContain(`${INSTRUCTION_LIMIT} unfinished`);
       expect(refused.detail).not.toContain("has been told");
+      expect(refused.detail).toContain("The coordinator could not be told");
       // The next refusal tries again.
       expect(yield* tell(team, "Part next")).toContain("The coordinator has been told");
       expect(yield* limitNotices(team)).toBe(1);
@@ -3642,6 +3880,63 @@ for (const worker of ["home", "peer"] as const) {
       }),
     ),
   );
+
+  for (const reported of ["older than the last one", "dated in the future"] as const)
+    it.effect(
+      `a linked manager's limits never restart from a message that is out of order (${worker} worker, ${reported})`,
+      () =>
+        withTeam(on, (team, link) =>
+          Effect.gen(function* () {
+            const idOf = (text: string) =>
+              link.peerQuery
+                .getThreadDetailSnapshot(team.manager)
+                .pipe(
+                  Effect.map(
+                    (detail) =>
+                      Option.getOrThrow(detail).thread.messages.find((m) => m.text === text)!.id,
+                  ),
+                );
+            const fill = (part: string) =>
+              Effect.gen(function* () {
+                for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+                  expect(yield* tell(team, `${part} ${i}`)).toBe("sent");
+              });
+            yield* team.human(team.manager, "First request");
+            yield* team.begin(team.manager, "first");
+            yield* tell(team, "Outline");
+            yield* team.finish(team.manager, "first", "Sent");
+            yield* team.human(team.manager, "Second request");
+            yield* team.begin(team.manager, "second");
+            yield* fill("Part");
+            if (reported === "older than the last one")
+              link.wire.origin = { userMessageId: yield* idOf("First request") };
+            else {
+              yield* team.finish(team.manager, "second", "Sent");
+              const ahead = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+              yield* link.peerEngine.dispatch({
+                type: "thread.turn.start",
+                threadId: team.manager,
+                commandId: CommandId.make("ahead"),
+                message: {
+                  messageId: MessageId.make("ahead"),
+                  role: "user",
+                  text: "Third request",
+                  attachments: [],
+                },
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                createdAt: ahead,
+              });
+              yield* team.begin(team.manager, "third");
+            }
+            expect(yield* tell(team, "Next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+            if (reported === "older than the last one") return;
+            // The home's own clock decides when that moment has come.
+            yield* TestClock.adjust("61 minutes");
+            expect(yield* tell(team, "Next")).toBe("sent");
+          }),
+        ),
+    );
 
   for (const reported of ["unknown", "none", "from an agent"] as const)
     it.effect(

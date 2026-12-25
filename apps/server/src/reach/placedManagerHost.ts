@@ -10,6 +10,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { isActivePlacement, managerReport } from "../agentMachines/remoteAgentState.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import { withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
 import { couldNotCheck, RemoteAgents } from "../agentMachines/RemoteAgents.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { makeAgentHandlers } from "../mcp/toolkits/agents/handlers.ts";
@@ -21,6 +22,7 @@ import {
 } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { claimInstruction, releaseInstruction } from "../mcp/toolkits/threads/instructionClaim.ts";
 import { verifiedReset } from "../mcp/toolkits/threads/instructionWindow.ts";
+import { makeInstructionLookup } from "../mcp/toolkits/threads/instructionLookup.ts";
 import type { ManagerHandlers } from "../mcp/toolkits/agents/placedManagerClient.ts";
 import {
   AgentsUnavailableError,
@@ -326,17 +328,30 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           asHome,
           Effect.mapError(() => refuse(unrecorded)),
         );
-        const { key } = yield* claimInstruction(sql, engine, {
-          sender: caller.id,
-          target: target.threadId,
-          active: instruction.turnId,
-          parent: null,
-          text: target.message.startsWith(answerPrefix)
-            ? target.message.slice(answerPrefix.length)
-            : target.message,
-          manager: { title: caller.title, targetTitle: title, coordinator: holder },
-          placed: { reset, message },
-        }).pipe(
+        const answers = target.message.startsWith(answerPrefix);
+        // The manager's turn reads this worker's message, so the worker waits for the answer.
+        const reading = answers ? Option.getOrNull(yield* remote.get(caller.id)) : null;
+        const question = reading?.peerReceipts?.find(
+          (receipt) =>
+            receipt.messageId === reading.inFlight?.messageId &&
+            receipt.senderThreadId === target.threadId &&
+            receipt.refusal === undefined,
+        );
+        const { key } = yield* claimInstruction(
+          sql,
+          engine,
+          {
+            sender: caller.id,
+            target: target.threadId,
+            active: instruction.turnId,
+            parent: null,
+            text: answers ? target.message.slice(answerPrefix.length) : target.message,
+            manager: { title: caller.title, targetTitle: title, coordinator: holder },
+            placed: { reset, message },
+            question: question && MessageId.make(question.messageId),
+          },
+          makeInstructionLookup(sql, remote, machines),
+        ).pipe(
           asHome,
           Effect.mapError((error) =>
             error._tag === "InstructionRefused" ? opFailed(error.detail, true) : refuse(unrecorded),
@@ -685,7 +700,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       } else yield* dispatch;
       return { threadId: thread.id, threadTitle: shownTitle(thread.title), queued };
     });
-    return runManagerOperation(handlers, input.operation, send).pipe(
+    // Each send reads the worker's state first, so sends to one worker go one after the other.
+    // RemoteAgents takes the worker's own lock inside.
+    const sendInTurn = (sent: Send) =>
+      withRemoteAgentLock(`managed-send:${sent.threadId}`, send(sent));
+    return runManagerOperation(handlers, input.operation, sendInTurn).pipe(
       Effect.provideService(PlacedManagerAuthority, authority),
       Effect.mapError((error) =>
         opFailed(error.message, "unsent" in error && error.unsent === true),

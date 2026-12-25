@@ -1,4 +1,5 @@
 import type { EventId, MessageId, OrchestrationMessage, ThreadId, TurnId } from "@cp/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -116,8 +117,9 @@ const RESET_PAGES = 8;
 
 /**
  * The user message a placed manager's limits count from. Its machine reports it. A new one
- * is used only once it is found among the user's messages in the manager's own thread.
- * Until then the limits go on from the last one that was.
+ * is used only once it is found among the user's messages in the manager's own thread,
+ * after the one used last and not dated in the future. Until then the limits go on from
+ * the last one that was.
  */
 export const verifiedReset = Effect.fn("verifiedReset")(function* (
   sql: SqlClient.SqlClient,
@@ -133,15 +135,26 @@ export const verifiedReset = Effect.fn("verifiedReset")(function* (
   // Without an earlier claim there is nothing a reset could free.
   if (!last || last.reset === reported) return reported;
   if (reported === null) return last.reset;
+  const now = yield* DateTime.now;
   let cursor: string | undefined;
+  // From the newest page back, so the one used last shows up before anything older than it.
   for (let page = 0; page < RESET_PAGES; page++) {
     const read = yield* Effect.result(
       machines.thread(at.machineId, at.manager, RESET_TURNS, cursor),
     );
     const detail = read._tag === "Success" ? Option.getOrNull(read.success) : null;
     if (!detail) return last.reset;
-    const message = detail.thread.messages.find(({ id }) => id === reported);
-    if (message) return fromUser(message) ? reported : last.reset;
+    const { messages } = detail.thread;
+    const found = messages.findIndex(({ id }) => id === reported);
+    const used = messages.findIndex(({ id }) => id === last.reset);
+    const message = messages[found];
+    if (message)
+      return fromUser(message) &&
+        found > used &&
+        !DateTime.isGreaterThan(DateTime.makeUnsafe(message.createdAt), now)
+        ? reported
+        : last.reset;
+    if (used >= 0) return last.reset;
     const next = detail.page?.hasMore ? detail.page.beforeCursor : undefined;
     if (!next || next === cursor) return last.reset;
     cursor = next;
@@ -168,6 +181,7 @@ const claimTables = (
         SELECT c.rowid AS position, c.activity_id AS id, c.created_at,
           json_extract(c.payload_json,'$.key') AS key,
           json_extract(c.payload_json,'$.parent') AS parent,
+          json_extract(c.payload_json,'$.question') AS question,
           json_extract(c.payload_json,'$.message') AS message,
           json_extract(c.payload_json,'$.tracked') AS tracked,
           refused.command_id AS refused,
@@ -268,6 +282,8 @@ export function instructionWindow(
   /** Claims after this time count toward the rate limit. */
   since: string,
   placed?: PlacedClaims,
+  /** Reports whether a claim already answers this question. */
+  question: MessageId | null = null,
 ) {
   // Eligibility is built once per call. CROSS JOIN keeps accepted steers on the
   // outside so SQLite looks up each associated turn by (thread_id, turn_id).
@@ -279,6 +295,7 @@ export function instructionWindow(
     recent: number;
     rateSlot: string | null;
     duplicate: number;
+    answered: number;
   }>`
       WITH ${claimTables(sql, sender, target, active, placed)}
       SELECT (SELECT message_id FROM boundary) AS reset,
@@ -290,7 +307,8 @@ export function instructionWindow(
         -- Once this one leaves the window, the rate limit has room again.
         (SELECT created_at FROM claims WHERE live
           ORDER BY created_at DESC LIMIT 1 OFFSET ${INSTRUCTION_RATE_LIMIT - 1}) AS "rateSlot",
-        count(*) FILTER (WHERE refused IS NULL AND key=${key}) AS duplicate
+        count(*) FILTER (WHERE refused IS NULL AND key=${key}) AS duplicate,
+        count(*) FILTER (WHERE refused IS NULL AND question=${question}) AS answered
       FROM claims HAVING EXISTS (SELECT 1 FROM current_turn)`;
 }
 

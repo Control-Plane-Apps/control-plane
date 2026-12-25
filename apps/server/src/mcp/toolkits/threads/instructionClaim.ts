@@ -55,6 +55,11 @@ export interface InstructionRequest {
    * in the coordinator's thread, with the id of the message it covers.
    */
   readonly placed?: { readonly reset: string | null; readonly message: string };
+  /**
+   * The target's open question that this answers. Its first answer needs no free slot,
+   * because the target cannot go on without it. It counts like any other instruction.
+   */
+  readonly question?: MessageId | undefined;
 }
 
 const encodeKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -116,6 +121,9 @@ const closeEnded = Effect.fn("closeEndedInstructions")(function* (
   return ended.size;
 });
 
+// Claim ids are UUIDs.
+const CLAIM_ID_LENGTH = 36;
+
 // One notice at a time, so two refusals never both find that none was sent.
 const noticeLock = Semaphore.makeUnsafe(1);
 
@@ -124,7 +132,8 @@ const noticeLock = Semaphore.makeUnsafe(1);
  *
  * The notice's id names the last claim before the refusal, so refusals of the same
  * episode share it, also after a restart. An episode in which single instructions
- * still get through lasts at least a rate window, unless the user reset it.
+ * still get through lasts at least a rate window, unless the user reset it. A notice
+ * that could not be stored is tried again under a new id at the next refusal.
  *
  * Returns whether the coordinator has the notice for this episode.
  */
@@ -145,7 +154,7 @@ const noticeLimit = (
     const [previous] = yield* sql<{ last: string; at: string; reset: string | null }>`
       SELECT a.activity_id AS last, r.accepted_at AS at, json_extract(a.payload_json,'$.reset') AS reset
       FROM orchestration_command_receipts r JOIN projection_thread_activities a
-        ON a.activity_id=substr(r.command_id,length(${prefix})+1)
+        ON a.activity_id=substr(r.command_id,length(${prefix})+1,${CLAIM_ID_LENGTH})
       WHERE r.command_id >= ${prefix} AND r.command_id < ${prefix} || '~' AND +r.status='accepted'
       ORDER BY r.result_sequence DESC LIMIT 1`;
     const recent = DateTime.formatIso(
@@ -157,7 +166,12 @@ const noticeLimit = (
       (previous.last === hit.last || previous.at > recent)
     )
       return true;
-    const id = prefix + hit.last;
+    const episode = prefix + hit.last;
+    // A refused command stays refused under its id.
+    const [failed] = yield* sql<{ count: number }>`
+      SELECT count(*) AS count FROM orchestration_command_receipts
+      WHERE command_id >= ${episode} AND command_id < ${episode} || '~' AND +status='rejected'`;
+    const id = failed?.count ? `${episode}:${failed.count}` : episode;
     const createdAt = DateTime.formatIso(now);
     yield* engine.dispatch({
       type: "thread.message.user.append",
@@ -205,7 +219,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
   /** Asked once, only when the unfinished limit would refuse this send. */
   lookup?: InstructionLookup,
 ) {
-  const { sender, target, active, parent, manager, placed } = request;
+  const { sender, target, active, parent, manager, placed, question = null } = request;
   const refuse = (reason: string) =>
     new InstructionRefused({ detail: reason + " Nothing was sent." });
   const owner = manager ? "its manager" : "the coordinator";
@@ -223,7 +237,13 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
       reset: window.reset,
       reason,
     });
-    return yield* refuse(told ? reason + " The coordinator has been told." : reason);
+    return yield* refuse(
+      `${reason} ${
+        told
+          ? "The coordinator has been told."
+          : "The coordinator could not be told. The next refused send tries that again."
+      }`,
+    );
   });
   const key = yield* instructionDigest([sender, target, active, request.text.trim()]);
   // Concurrent distinct sends can observe the same next slot, and a rewind takes claims
@@ -242,10 +262,12 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
       key,
       DateTime.formatIso(DateTime.subtract(now, { milliseconds: INSTRUCTION_RATE_WINDOW_MS })),
       placed && { holder, reset: placed.reset },
+      question,
     );
     if (!window) return yield* refuse(`The turn of ${user} is no longer active.`);
     if (window.duplicate) return yield* new InstructionRefused({ detail: ALREADY_CLAIMED });
-    if (window.unfinished >= INSTRUCTION_LIMIT && lookup && checked === undefined) {
+    const exempt = question !== null && !window.answered;
+    if (window.unfinished >= INSTRUCTION_LIMIT && !exempt && lookup && checked === undefined) {
       checked = yield* closeEnded(sql, engine, request, holder, lookup);
       if (checked !== 0 && typeof checked === "number") continue;
     }
@@ -267,7 +289,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
         }`,
       );
     }
-    if (full)
+    if (full && !exempt)
       return yield* limited(
         "unfinished",
         window,
@@ -297,6 +319,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
           reset: window.reset,
           key,
           tracked: true,
+          ...(question ? { question } : {}),
           ...(placed ? { sender, message: placed.message } : {}),
         },
         turnId: placed ? null : active,
