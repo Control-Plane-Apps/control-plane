@@ -28,6 +28,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -4686,6 +4687,64 @@ describe("Causal agent replies", () => {
                 assert.lengthOf(yield* f.answers, 1);
               }).pipe(Effect.provide(layer)),
           );
+
+    it.effect("tells the asker about a thread that closes while others are being told", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        const engine = yield* OrchestrationEngineService;
+        const sql = yield* SqlClient.SqlClient;
+        const question = yield* f.ask;
+        yield* replaceAsked(f);
+        const late = A("late");
+        yield* f.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(f.nextId("create")),
+          projectId: f.projectId,
+          threadId: late,
+          title: "Late",
+          modelSelection: { instanceId: CODEX, model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: NOW,
+        });
+        // Enough questions that the second thread closes before the pass has told all of them.
+        const copy = (id: string, threadId: ThreadId) => sql`INSERT INTO projection_thread_messages
+          (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+          SELECT ${id}, ${threadId}, role, text, 0, created_at, updated_at, source_json
+          FROM projection_thread_messages WHERE message_id = ${question}`;
+        for (let n = 0; n < 20; n++) yield* copy(`question-${n}`, ASKED);
+        yield* copy("late-question", late);
+        const archive = (threadId: ThreadId) =>
+          f.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make(f.nextId("archive")),
+            threadId,
+          });
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            const closed = yield* engine.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "thread.message-sent" &&
+                  event.payload.messageId.startsWith("cp-push:"),
+              ),
+              Stream.take(1),
+              Stream.runForEach(() => archive(late)),
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* archive(ASKED);
+            yield* Fiber.join(closed);
+            yield* drain;
+            yield* drain;
+          }),
+        );
+        const told = (yield* f.answers).map((row) => row.id);
+        assert.lengthOf(told, 22);
+        assert.include(told, pushIdOf(late, M("late-question")));
+      }).pipe(Effect.provide(layer)),
+    );
 
     it.effect("does not start a closed question when its thread is unarchived", () =>
       Effect.gen(function* () {
