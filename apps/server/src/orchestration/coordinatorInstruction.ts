@@ -30,6 +30,7 @@ const REFUSALS = {
     detail: "The agent was stopped. Ask the user to open it and send it a message to restart it.",
   },
   "agent-waiting": { final: false, detail: "Agent awaits approval or user input." },
+  "turn-undone": { final: true, detail: "The turn that sent it was undone." },
   unverifiable: { final: true, detail: "Cannot verify the original coordinator instruction." },
 } as const;
 
@@ -100,7 +101,15 @@ export const instructionRefusal = Effect.fnUntraced(function* (
    AND (${remoteProject ?? null} IS NULL OR p.project_id=${remoteProject ?? null})
    AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts WHERE command_id='cp-instruction-refused:' || a.activity_id)
  `;
-  const reason = owner ? owner.reason : "unverifiable";
+  // Undoing a turn removes its claims for good.
+  const undone = owner
+    ? []
+    : yield* sql`SELECT 1 FROM orchestration_events
+        WHERE aggregate_kind='thread' AND stream_id=${sender} AND event_type='thread.reverted'
+          AND NOT EXISTS (SELECT 1 FROM projection_thread_activities WHERE activity_id=${claim})
+          AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts
+            WHERE command_id='cp-instruction-refused:' || ${claim}) LIMIT 1`;
+  const reason = owner ? owner.reason : undone.length ? "turn-undone" : "unverifiable";
   return reason === null ? null : (REFUSALS[reason] satisfies InstructionRefusal);
 });
 
