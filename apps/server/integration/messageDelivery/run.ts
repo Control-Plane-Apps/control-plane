@@ -1,0 +1,218 @@
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalConsole:off preferSchemaOverJson:off - A command line tool.
+/**
+ * Runs the message delivery failure scenarios. See README.md.
+ *
+ *   node apps/server/integration/messageDelivery/run.ts --build <worktree or commit>
+ */
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
+
+import type { FixtureSize } from "../LargeDatabaseFixture.integration.ts";
+import { measureLoad } from "./load.ts";
+import { createRunRoot } from "./sandbox.ts";
+import { SCENARIOS, succeeded, type Report, type Scenario } from "./scenarios.ts";
+import { World } from "./world.ts";
+
+const { values } = NodeUtil.parseArgs({
+  options: {
+    build: { type: "string" },
+    only: { type: "string", default: "" },
+    concurrency: { type: "string", default: "8" },
+    deadline: { type: "string", default: "120" },
+    out: { type: "string" },
+    load: { type: "boolean", default: false },
+    database: { type: "string", default: "mini" },
+    list: { type: "boolean", default: false },
+    keep: { type: "boolean", default: false },
+  },
+});
+
+const REPO = NodePath.resolve(import.meta.dirname, "../../../..");
+const git = (cwd: string, ...args: Array<string>) =>
+  NodeChildProcess.execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+
+/** A path is used as it is. A commit or tag gets its own installed worktree. */
+function checkout(ref: string): string {
+  if (NodeFS.existsSync(NodePath.join(ref, "apps/server/src/bin.ts")))
+    return NodeFS.realpathSync(ref);
+  const sha = git(REPO, "rev-parse", "--verify", `${ref}^{commit}`);
+  const existing = git(REPO, "worktree", "list", "--porcelain")
+    .split("\n\n")
+    .filter((entry) => entry.includes(`HEAD ${sha}`) && entry.includes("\ndetached"))
+    .map((entry) => /^worktree (.+)$/m.exec(entry)![1]!)
+    .find(
+      (path) =>
+        NodeFS.existsSync(NodePath.join(path, "node_modules")) &&
+        git(path, "status", "--porcelain") === "",
+    );
+  if (existing) return existing;
+  const main = NodePath.dirname(
+    git(REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"),
+  );
+  const path = NodePath.join(main, ".worktrees", `delivery-build-${sha.slice(0, 12)}`);
+  if (!NodeFS.existsSync(path)) git(REPO, "worktree", "add", "--detach", path, sha);
+  if (!NodeFS.existsSync(NodePath.join(path, "node_modules")))
+    NodeChildProcess.execFileSync("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], {
+      cwd: path,
+      stdio: "inherit",
+    });
+  return path;
+}
+
+/**
+ * Runs this same command in its own network and process namespace: only
+ * loopback exists, no process outside can be signalled, and everything inside
+ * dies with it. Resolves the checkouts first, since installing needs a network.
+ */
+function isolate(builds: Record<string, string>): never {
+  const { error, status } = NodeChildProcess.spawnSync(
+    "unshare",
+    [
+      "--user",
+      "--map-current-user",
+      "--keep-caps",
+      "--net",
+      "--pid",
+      "--fork",
+      "--kill-child",
+      "sh",
+      "-c",
+      'ip link set lo up && exec "$@"',
+      "sh",
+      process.execPath,
+      ...process.argv.slice(1),
+    ],
+    {
+      stdio: "inherit",
+      env: { ...process.env, MESSAGE_DELIVERY_BUILDS: JSON.stringify(builds) },
+    },
+  );
+  if (error) throw new Error("Needs Linux with unshare, to isolate the servers.", { cause: error });
+  process.exit(status ?? 1);
+}
+
+interface Row {
+  readonly id: string;
+  readonly result: "pass" | "FAIL" | "ERROR";
+  readonly seconds: number;
+  readonly report?: Report;
+  readonly error?: string;
+}
+
+const describe = (row: Row) =>
+  row.error ??
+  [
+    ...(row.report?.messages.map(
+      ({ outcome, seconds, notices, blockedBy }) =>
+        outcome +
+        (seconds === null ? "" : ` after ${seconds}s`) +
+        (notices.length ? ` [${notices.map((n) => `${n.meaning}: ${n.text}`).join(" | ")}]` : "") +
+        (blockedBy ? ` [blocked: ${blockedBy}]` : ""),
+    ) ?? []),
+    ...(row.report?.problems ?? []),
+  ].join("; ");
+
+async function runScenario(
+  scenario: Scenario,
+  root: string,
+  builds: Record<string, string>,
+): Promise<Row> {
+  const started = performance.now();
+  const seconds = () => Math.round((performance.now() - started) / 1000);
+  let world: World | undefined;
+  try {
+    world = await World.open({
+      root: createRunRoot(NodePath.join(root, scenario.id.replaceAll("/", "_"))),
+      homeBuild: builds[scenario.home]!,
+      peerBuild: builds[scenario.peer]!,
+      agents: { worker: !scenario.manager, manager: scenario.manager },
+    });
+    const report = await scenario.run({
+      world,
+      deadlineMs: Number(values.deadline) * 1000,
+      oldPeer: scenario.home !== "build" || scenario.peer !== "build",
+    });
+    return {
+      id: scenario.id,
+      result: succeeded(report) ? "pass" : "FAIL",
+      seconds: seconds(),
+      report,
+    };
+  } catch (error) {
+    return { id: scenario.id, result: "ERROR", seconds: seconds(), error: String(error) };
+  } finally {
+    await world?.close();
+  }
+}
+
+if (values.list) {
+  for (const { id } of SCENARIOS) console.log(id);
+  process.exit(0);
+}
+const inherited = process.env.MESSAGE_DELIVERY_BUILDS;
+if (!inherited) {
+  isolate({
+    build: checkout(values.build ?? REPO),
+    ...(values.load ? {} : { "0.0.143": checkout("0.0.143"), "0.0.146": checkout("0.0.146") }),
+  });
+}
+const builds = JSON.parse(inherited) as Record<string, string>;
+const head = git(builds.build!, "rev-parse", "HEAD");
+const out = NodePath.resolve(
+  values.out ??
+    NodePath.join(
+      NodeOS.homedir(),
+      ".cache/message-delivery",
+      `${head.slice(0, 10)}-${new Date().toISOString().replaceAll(/[:.]/g, "-")}`,
+    ),
+);
+const root = createRunRoot(out);
+console.log(`Build under test: ${head}\nOutput: ${out}`);
+
+if (values.load) {
+  const numbers = await measureLoad(root, builds.build!, values.database as FixtureSize);
+  NodeFS.writeFileSync(NodePath.join(out, "load.json"), JSON.stringify({ head, numbers }, null, 2));
+  console.table(numbers);
+  process.exit(0);
+}
+
+const sameBuild = (version: string) => git(builds[version]!, "rev-parse", "HEAD") === head;
+const wanted = SCENARIOS.filter(
+  ({ id, home, peer }) =>
+    new RegExp(values.only).test(id) &&
+    // Two copies of the build under test are not a mixed pair.
+    !(id.startsWith("6-") && sameBuild(home) && sameBuild(peer)),
+);
+const queue = [...wanted];
+const rows: Array<Row> = [];
+await Promise.all(
+  Array.from({ length: Math.min(Number(values.concurrency), queue.length) }, async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      const row = await runScenario(next, root, builds);
+      rows.push(row);
+      console.log(
+        `${String(rows.length).padStart(3)}/${wanted.length} ${row.result.padEnd(5)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : describe(row)}`,
+      );
+      if (row.result === "pass" && !values.keep)
+        NodeFS.rmSync(NodePath.join(root, row.id.replaceAll("/", "_")), { recursive: true });
+    }
+  }),
+);
+rows.sort((a, b) => a.id.localeCompare(b.id));
+const table = [
+  "| Scenario | Result | What happened |",
+  "| --- | --- | --- |",
+  ...rows.map(
+    (row) => `| ${row.id} | ${row.result} | ${describe(row).replaceAll(/\s*[\n|]\s*/g, " ")} |`,
+  ),
+].join("\n");
+NodeFS.writeFileSync(NodePath.join(out, "results.md"), `Build ${head}\n\n${table}\n`);
+NodeFS.writeFileSync(NodePath.join(out, "results.json"), JSON.stringify({ head, rows }, null, 2));
+const count = (result: Row["result"]) => rows.filter((row) => row.result === result).length;
+console.log(
+  `${count("pass")} passed, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
+);
+process.exit(count("pass") === rows.length ? 0 : 1);

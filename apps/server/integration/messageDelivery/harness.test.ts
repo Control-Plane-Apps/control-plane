@@ -1,0 +1,80 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
+
+import { assertSandboxHome, createRunRoot, sandboxEnv } from "./sandbox.ts";
+import { judge, readNotice, type Evidence } from "./verdict.ts";
+
+describe("sandbox homes", () => {
+  let outside: string;
+  let root: string;
+  beforeEach(() => {
+    outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "message-delivery-"));
+    root = createRunRoot(NodePath.join(outside, "run"));
+  });
+  afterEach(() => NodeFS.rmSync(outside, { recursive: true }));
+  const home = (parent: string, name: string) => {
+    const path = NodePath.join(parent, name);
+    NodeFS.mkdirSync(NodePath.join(path, "userdata"), { recursive: true });
+    return path;
+  };
+
+  it("accepts a new home inside the run folder", () => {
+    expect(assertSandboxHome(root, home(root, "a"), false)).toBe(NodePath.join(root, "a"));
+  });
+  it("refuses a home outside it, also through a link", () => {
+    const live = home(outside, "live");
+    NodeFS.symlinkSync(live, NodePath.join(root, "link"));
+    expect(() => assertSandboxHome(root, live, false)).toThrow("outside");
+    expect(() => assertSandboxHome(root, NodePath.join(root, "link"), false)).toThrow("outside");
+    expect(() => assertSandboxHome(root, root, false)).toThrow("outside");
+  });
+  it("refuses a home that already holds state unless this run started it", () => {
+    const used = home(root, "used");
+    NodeFS.writeFileSync(NodePath.join(used, "userdata", "state.sqlite"), "");
+    expect(() => assertSandboxHome(root, used, false)).toThrow("already holds state");
+    expect(assertSandboxHome(root, used, true)).toBe(used);
+  });
+  it("refuses a folder that is not a run folder", () => {
+    expect(() => assertSandboxHome(outside, home(outside, "a"), false)).toThrow("not a run folder");
+  });
+  it("inherits nothing from the caller's environment", () => {
+    process.env.T3CODE_HOME = "/live";
+    try {
+      expect(sandboxEnv(home(root, "a"))).not.toHaveProperty("T3CODE_HOME");
+    } finally {
+      delete process.env.T3CODE_HOME;
+    }
+  });
+});
+
+describe("verdicts", () => {
+  const failed = readNotice("tool error", "Could not send the message.");
+  const unsure = readNotice("agent-send.unconfirmed", "It may or may not have arrived.");
+  const waiting = readNotice("agent-send.waiting", "It keeps checking.");
+  const verdict = (evidence: Partial<Evidence>) =>
+    judge({ deliveries: 0, notices: [], pending: false, oldPeer: false, ...evidence });
+
+  it("passes only one delivery or one notice", () => {
+    expect(verdict({ deliveries: 1 })).toBe("delivered once");
+    expect(verdict({ notices: [failed] })).toBe("reported once");
+    expect(verdict({ deliveries: 2 })).toBe("duplicate delivery");
+    expect(verdict({ notices: [failed, failed] })).toBe("reported more than once");
+    expect(verdict({ deliveries: 1, notices: [failed] })).toBe("delivered and reported as failed");
+  });
+  it("does not count a message that is still waiting as reported", () => {
+    expect(verdict({ notices: [waiting], pending: true })).toBe("silent, still queued");
+    expect(verdict({ notices: [waiting] })).toBe("silent, lost");
+    expect(verdict({ deliveries: 1, notices: [waiting] })).toBe("delivered once");
+  });
+  it("excuses an unconfirmed delivery only for an old peer", () => {
+    expect(verdict({ deliveries: 1, notices: [unsure], oldPeer: true })).toBe(
+      "unconfirmed (old peer)",
+    );
+    expect(verdict({ deliveries: 1, notices: [unsure] })).toBe("delivered and reported as failed");
+    expect(verdict({ deliveries: 2, notices: [unsure], oldPeer: true })).toBe("duplicate delivery");
+  });
+});

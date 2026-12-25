@@ -1,0 +1,173 @@
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off preferSchemaOverJson:off - Talks newline-delimited JSON to the fake provider.
+/**
+ * The harness's side of the fake provider. Every turn any server starts is
+ * recorded here, outside the servers, so killing one loses no evidence.
+ */
+import * as NodeFS from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
+
+import { until } from "./sandbox.ts";
+
+interface Session {
+  readonly server: string;
+  readonly endpoint: string;
+  readonly token: string;
+  readonly socket: NodeNet.Socket;
+}
+export interface Turn {
+  readonly session: Session;
+  readonly providerThreadId: string;
+  readonly turnId: string;
+  readonly text: string;
+  readonly at: number;
+  finished: boolean;
+}
+type Report =
+  | { type: "hello"; server: string; endpoint?: string; token?: string }
+  | { type: "turn"; providerThreadId: string; turnId: string; text: string }
+  | { type: "answer"; id: string };
+
+const DEFAULT_REPLY = "Done.";
+
+export class FakeProvider {
+  readonly turns: Array<Turn> = [];
+  /** Turns whose input contains one of these stay open until the scenario finishes them. */
+  readonly hold = new Set<string>();
+  private readonly server = NodeNet.createServer((socket) => this.connect(socket));
+
+  /** Starts listening and returns the launcher to configure as a server's Codex binary. */
+  async listen(folder: string): Promise<(server: string) => string> {
+    await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve));
+    const address = this.server.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const script = NodePath.join(import.meta.dirname, "fakeCodex.mjs");
+    return (name) => {
+      const launcher = NodePath.join(folder, `codex-${name}`);
+      NodeFS.writeFileSync(
+        launcher,
+        `#!/bin/sh\nexec '${process.execPath}' '${script}' ${port} ${name} "$@"\n`,
+        { mode: 0o755 },
+      );
+      return launcher;
+    };
+  }
+  close() {
+    this.server.close();
+  }
+
+  private connect(socket: NodeNet.Socket) {
+    let session: Session | undefined;
+    socket.on("error", () => socket.destroy());
+    NodeReadline.createInterface({ input: socket }).on("line", (line) => {
+      const report = JSON.parse(line) as Report;
+      if (report.type === "hello")
+        session = {
+          server: report.server,
+          endpoint: report.endpoint ?? "",
+          token: report.token ?? "",
+          socket,
+        };
+      if (report.type !== "turn" || !session) return;
+      const { providerThreadId, turnId, text } = report;
+      const turn: Turn = {
+        session,
+        providerThreadId,
+        turnId,
+        text,
+        at: performance.now(),
+        finished: false,
+      };
+      this.turns.push(turn);
+      if (![...this.hold].some((marker) => text.includes(marker))) this.finish(turn);
+    });
+  }
+
+  finish(turn: Turn, text = DEFAULT_REPLY, status: "completed" | "failed" = "completed") {
+    turn.finished = true;
+    this.order(turn, { type: "finish", turnId: turn.turnId, status, text });
+  }
+  askApproval(turn: Turn) {
+    this.order(turn, { type: "approval", turnId: turn.turnId });
+  }
+  private order(turn: Turn, message: Record<string, string>) {
+    if (turn.session.socket.writable) turn.session.socket.write(`${JSON.stringify(message)}\n`);
+  }
+
+  /** Turns on one server whose input carries the marker: the delivery count. */
+  deliveries(server: string, marker: string): Array<Turn> {
+    return this.turns.filter(
+      (turn) => turn.session.server === server && turn.text.includes(marker),
+    );
+  }
+  turn(server: string, marker: string, timeoutMs?: number): Promise<Turn> {
+    return until(
+      `a turn with ${marker} on ${server}`,
+      () => this.deliveries(server, marker)[0],
+      timeoutMs,
+    );
+  }
+}
+
+export type ToolOutcome =
+  | { readonly ok: true; readonly value: Record<string, unknown> }
+  | { readonly ok: false; readonly error: string }
+  /** The connection died, so the caller was told nothing. */
+  | { readonly ok: null; readonly error: string };
+
+/** Calls a Control Plane tool as the agent whose turn this is. */
+export async function callTool(
+  turn: Turn,
+  name: string,
+  input: Record<string, unknown>,
+): Promise<ToolOutcome> {
+  const headers = {
+    authorization: `Bearer ${turn.session.token}`,
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": "2025-06-18",
+  };
+  const post = async (body: Record<string, unknown>, session?: string) => {
+    const response = await fetch(turn.session.endpoint, {
+      method: "POST",
+      headers: { ...headers, ...(session ? { "mcp-session-id": session } : {}) },
+      body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+    });
+    const text = await response.text();
+    return { response, text };
+  };
+  try {
+    const opened = await post({
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "message-delivery-harness", version: "0.0.0" },
+      },
+    });
+    const session = opened.response.headers.get("mcp-session-id") ?? undefined;
+    await post({ method: "notifications/initialized" }, session);
+    const { response, text } = await post(
+      { id: 2, method: "tools/call", params: { name, arguments: input } },
+      session,
+    );
+    const data = text.startsWith("{") ? text : /^data: (.*)$/m.exec(text)?.[1];
+    if (!response.ok || !data) return { ok: false, error: `HTTP ${response.status}: ${text}` };
+    const answer = JSON.parse(data) as {
+      error?: { message: string };
+      result?: {
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+        content?: Array<{ text?: string }>;
+      };
+    };
+    const said = answer.result?.content?.map((part) => part.text ?? "").join("\n") ?? "";
+    if (answer.error || answer.result?.isError)
+      return { ok: false, error: answer.error?.message ?? said };
+    return { ok: true, value: answer.result?.structuredContent ?? {} };
+  } catch (error) {
+    return { ok: null, error: String(error) };
+  }
+}
