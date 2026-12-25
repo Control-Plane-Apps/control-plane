@@ -13,6 +13,7 @@ import {
   type ChatAttachment,
   type OrchestrationAgentMessageSource,
   type OrchestrationSessionStatus,
+  type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@cp/contracts";
 import * as Deferred from "effect/Deferred";
@@ -20,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -28,6 +30,7 @@ import type { SqlError } from "effect/unstable/sql/SqlError";
 import type { RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeMemoryRemoteAgentStore, makeRecord } from "../agentMachines/testFixtures.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import { ServerConfig } from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -52,8 +55,10 @@ import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import { ProviderCommandReactorLive } from "./Layers/ProviderCommandReactor.ts";
+import { ProviderRuntimeIngestionLive } from "./Layers/ProviderRuntimeIngestion.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProviderCommandReactor } from "./Services/ProviderCommandReactor.ts";
+import { ProviderRuntimeIngestionService } from "./Services/ProviderRuntimeIngestion.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
@@ -68,10 +73,16 @@ const OTHER = ThreadId.make("other");
 type Step = "start" | "send" | "compact";
 
 /** A provider that hangs at the chosen step, so the test can kill the server there. */
-const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => false) => {
+const makeProvider = (
+  hangAt: (step: Step, threadId: string) => boolean = () => false,
+  /** What the provider reports, for a test that runs the ingestion as well. */
+  events?: Queue.Queue<ProviderRuntimeEvent>,
+) => {
   const sent: Array<{ readonly threadId: string; readonly text: string }> = [];
   const compacted: string[] = [];
   const interrupted: string[] = [];
+  const stopped: string[] = [];
+  const held = Deferred.makeUnsafe<void>();
   const sessions = new Map<string, ProviderSession>();
   const reached = new Map<string, Deferred.Deferred<void>>();
   const signal = (key: string) => {
@@ -83,7 +94,7 @@ const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => 
     Deferred.succeed(signal(`${name} ${threadId}`), undefined).pipe(
       Effect.andThen(
         hangAt(name, threadId)
-          ? Effect.never.pipe(
+          ? Deferred.await(held).pipe(
               Effect.onInterrupt(() => Effect.sync(() => void interrupted.push(threadId))),
             )
           : Effect.void,
@@ -128,13 +139,23 @@ const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => 
         Effect.andThen(step("compact", threadId)),
       ),
     interruptTurn: () => Effect.void,
-    stopSession: ({ threadId }) => Effect.sync(() => void sessions.delete(threadId)),
+    stopSession: ({ threadId }) =>
+      Effect.sync(() => {
+        stopped.push(threadId);
+        sessions.delete(threadId);
+      }),
+    streamEvents: events ? Stream.fromQueue(events) : Stream.never,
   });
   return {
     sent,
     compacted,
     interrupted,
+    stopped,
     layer,
+    /** Lets every step that hangs answer. */
+    release: Deferred.succeed(held, undefined),
+    emit: (event: ProviderRuntimeEvent) =>
+      events ? Queue.offer(events, event) : Effect.die("This provider reports nothing."),
     reached: (name: Step, threadId: string) => Deferred.await(signal(`${name} ${threadId}`)),
   };
 };
@@ -266,7 +287,7 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
           ),
         );
       });
-    const second = makeProvider(options.hangAfter);
+    const second = makeProvider(options.hangAfter, yield* Queue.unbounded<ProviderRuntimeEvent>());
     if (!options.killedAgain)
       return yield* restart(
         "after.sqlite",
@@ -795,15 +816,16 @@ describe("messages waiting when the server is killed", () => {
     });
   });
 
-  it.live("drops a user's message the user stopped", () =>
+  it.live("shows each message that waited when the user stopped the agent", () =>
     killAndRestart({
       reactors: false,
-      before: () => send(WORKER, "user").pipe(Effect.andThen(stop)),
+      before: () =>
+        send(WORKER, "one").pipe(Effect.andThen(send(WORKER, "two")), Effect.andThen(stop)),
       after: (fake) =>
         Effect.gen(function* () {
           yield* settle;
           assert.deepStrictEqual(sentTo(fake, WORKER), []);
-          assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["one", "two"]);
         }),
     }),
   );
@@ -1097,6 +1119,255 @@ describe("messages waiting when the server is killed", () => {
       }),
     );
 
+    /**
+     * What each adapter reports for a turn, and whether its send stays open until
+     * the turn ends. The adapters' own tests cover that they report it.
+     */
+    for (const [driver, open, reportsState] of [
+      ["codex", false, false],
+      ["claudeAgent", false, false],
+      ["opencode", false, false],
+      ["muse", false, true],
+      ["cursor", true, false],
+      ["grok", true, false],
+      ["antigravity", true, false],
+    ] as const)
+      it.effect(`lets a long turn of ${driver} finish`, () =>
+        killAndRestart({
+          reactors: false,
+          before: () => askThatCanContinue,
+          hangAfter: (step, threadId) => open && step === "send" && threadId === WORKER,
+          after: (fake) =>
+            Effect.gen(function* () {
+              const ingestion = yield* ProviderRuntimeIngestionService;
+              yield* ingestion.start();
+              const report = (event: Pick<ProviderRuntimeEvent, "type" | "payload">) =>
+                fake.emit({
+                  eventId: EventId.make(commandId("event")),
+                  provider: ProviderDriverKind.make(driver),
+                  threadId: WORKER,
+                  createdAt,
+                  turnId: TurnId.make("resumed"),
+                  ...event,
+                } as ProviderRuntimeEvent);
+              yield* fake.reached("send", WORKER);
+              const runs = yield* nextSession("running");
+              if (reportsState)
+                yield* report({ type: "session.state.changed", payload: { state: "running" } });
+              yield* report({ type: "turn.started", payload: {} });
+              yield* runs;
+              yield* ingestion.drain;
+              for (let hour = 0; hour < 3; hour++) yield* TestClock.adjust("1 hour");
+              yield* settle;
+              assert.deepStrictEqual(yield* session, [
+                { status: "running", turn: "resumed", error: null },
+              ]);
+              assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+
+              const ready = yield* nextSession("ready");
+              yield* report({ type: "turn.completed", payload: { state: "completed" } });
+              yield* fake.release;
+              yield* ready;
+              yield* ingestion.drain;
+              yield* settle;
+              yield* TestClock.adjust(LIMIT);
+              yield* settle;
+              assert.deepStrictEqual(yield* session, [
+                { status: "ready", turn: null, error: null },
+              ]);
+              assert.lengthOf(sentTo(fake, COORDINATOR), 1);
+              assert.deepStrictEqual(
+                { interrupted: fake.interrupted, stopped: fake.stopped },
+                { interrupted: [], stopped: [] },
+              );
+            }).pipe(
+              Effect.provide(
+                ProviderRuntimeIngestionLive.pipe(
+                  Layer.provide(ThreadPlanProgress.layer),
+                  Layer.provide(
+                    Layer.mock(CheckpointStore.CheckpointStore)({
+                      isGitRepository: () => Effect.succeed(false),
+                    }),
+                  ),
+                ),
+              ),
+            ),
+        }),
+      );
+
+    const activity = (kind: string, turnId: string | null, payload = {}) =>
+      Effect.gen(function* () {
+        const id = commandId("activity");
+        yield* (yield* OrchestrationEngineService).dispatch({
+          type: "thread.activity.append",
+          commandId: id,
+          threadId: WORKER,
+          activity: {
+            id: EventId.make(id),
+            turnId: turnId === null ? null : TurnId.make(turnId),
+            createdAt,
+            tone: "info",
+            kind,
+            summary: kind,
+            payload,
+          },
+          createdAt,
+        });
+      });
+
+    for (const [name, sign] of [
+      [
+        "an open approval",
+        activity("approval.requested", null, { requestId: "one", requestKind: "command" }),
+      ],
+      ["an open question", activity("user-input.requested", null, { requestId: "one" })],
+      ["a tool step", activity("tool.completed", "resumed")],
+    ] as const)
+      it.effect(`is left alone with ${name} and no recorded turn`, () =>
+        killAndRestart({
+          reactors: false,
+          before: () => askThatCanContinue,
+          hangAfter: (step, threadId) => step === "send" && threadId === WORKER,
+          after: (fake) =>
+            Effect.gen(function* () {
+              yield* fake.reached("send", WORKER);
+              yield* sign;
+              yield* TestClock.adjust("1 hour");
+              yield* settle;
+              assert.deepStrictEqual(yield* session, [
+                { status: "starting", turn: null, error: null },
+              ]);
+              assert.deepStrictEqual(
+                { interrupted: fake.interrupted, stopped: fake.stopped },
+                { interrupted: [], stopped: [] },
+              );
+            }),
+        }),
+      );
+
+    const rewind = Effect.gen(function* () {
+      yield* (yield* OrchestrationEngineService).dispatch({
+        type: "thread.revert.complete",
+        commandId: commandId("rewind"),
+        threadId: WORKER,
+        turnCount: 0,
+        createdAt,
+      });
+    });
+    const settleThread = Effect.gen(function* () {
+      yield* (yield* OrchestrationEngineService).dispatch({
+        type: "thread.settle",
+        commandId: commandId("settle"),
+        threadId: WORKER,
+      });
+    });
+
+    for (const [name, act] of [
+      ["a rewind", rewind],
+      ["a Stop", stop],
+      ["settling", settleThread],
+    ] as const)
+      // A thread that is starting cannot be settled.
+      for (const finished of act === settleThread ? [true] : [true, false])
+        it.effect(
+          `adds no error after ${name} ${finished ? "once it finished" : "before it"}`,
+          () =>
+            killAndRestart({
+              reactors: false,
+              before: () => askThatCanContinue,
+              hangAfter: (step, threadId) => !finished && step === "send" && threadId === WORKER,
+              after: (fake) =>
+                Effect.gen(function* () {
+                  yield* fake.reached("send", WORKER);
+                  if (finished) {
+                    yield* setSession(WORKER, "running", "resumed");
+                    yield* setSession(WORKER, "ready");
+                    yield* settle;
+                  }
+                  yield* act;
+                  yield* settle;
+                  const before = yield* session;
+                  const stopped = [...fake.stopped];
+                  yield* TestClock.adjust("1 hour");
+                  yield* settle;
+                  assert.deepStrictEqual(yield* session, before);
+                  assert.strictEqual(before[0]?.error, null);
+                  assert.deepStrictEqual(fake.stopped, stopped);
+                }),
+            }),
+        );
+
+    it.effect("does not send what a rewind took out of the chat", () =>
+      killAndRestart({
+        reactors: false,
+        before: () => steerARunningTurn,
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            yield* rewind;
+            yield* settle;
+            assert.deepStrictEqual((yield* outcome(WORKER)).bubbles, []);
+            assert.deepStrictEqual(yield* waitingRows, []);
+            assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+          }),
+      }),
+    );
+
+    it.effect("gives a session with another permission mode its own time", () => {
+      let sends = 0;
+      return killAndRestart({
+        reactors: false,
+        before: () => steerARunningTurn,
+        hangAfter: (step, threadId) => step === "send" && threadId === WORKER && ++sends === 1,
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            yield* TestClock.adjust("9 minutes");
+            yield* (yield* OrchestrationEngineService).dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: commandId("mode"),
+              threadId: WORKER,
+              runtimeMode: "approval-required",
+              createdAt,
+            });
+            yield* settle;
+            yield* TestClock.adjust("9 minutes");
+            yield* settle;
+            assert.strictEqual((yield* session)[0]?.error, null);
+            const ended = yield* nextSession("error");
+            yield* TestClock.adjust("2 minutes");
+            yield* ended;
+            yield* settle;
+            assert.deepStrictEqual(sentTo(fake, WORKER), [
+              CONTINUE,
+              "text of steer",
+              "text of second",
+            ]);
+          }),
+      });
+    });
+
+    it.effect("shows the older messages of the user when a newer one hangs and is stopped", () =>
+      killAndRestart({
+        reactors: false,
+        before: () => steerARunningTurn,
+        hangAfter: (step, threadId) => step === "send" && threadId === WORKER,
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            yield* send(WORKER, "newer");
+            yield* settle;
+            yield* TestClock.adjust(LIMIT);
+            yield* stop;
+            yield* settle;
+            const { failed } = yield* outcome(WORKER);
+            assert.includeMembers(failed, ["steer", "second"]);
+            assert.lengthOf(new Set(failed), failed.length);
+            assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE, "text of newer"]);
+          }),
+      }),
+    );
+
     it.effect("does not take a newer message of the user with it", () => {
       let sends = 0;
       return killAndRestart({
@@ -1137,6 +1408,7 @@ describe("messages waiting when the server is killed", () => {
           yield* settle;
           assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
           assert.deepStrictEqual(yield* waitingRows, []);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer", "second"]);
         }),
     }),
   );

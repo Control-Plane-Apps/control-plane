@@ -941,37 +941,56 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           }).pipe(Effect.forkChild);
 
           // Neither a new turn nor a failure: end it, or its result and every
-          // message behind it wait for ever.
-          yield* Effect.sleep(CONTINUATION_START_LIMIT);
+          // message behind it wait for ever. An open provider call says nothing,
+          // because some answer only when the turn ends, so anything the turn
+          // left in the log counts. The log also survives a rewind.
+          const began = sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+            AND stream_id=${thread.id} AND sequence>${snapshotSequence} AND CASE event_type
+              WHEN 'thread.session-set' THEN json_extract(payload_json,'$.session.status')='running'
+                AND json_extract(payload_json,'$.session.activeTurnId') IS NOT NULL
+              WHEN 'thread.message-sent' THEN json_extract(payload_json,'$.role')='assistant'
+                AND json_extract(payload_json,'$.turnId')<>${previous}
+              WHEN 'thread.activity-appended' THEN
+                json_extract(payload_json,'$.activity.turnId')<>${previous}
+                OR json_extract(payload_json,'$.activity.kind')
+                  IN ('approval.requested','user-input.requested')
+              WHEN 'thread.turn-diff-completed' THEN json_extract(payload_json,'$.turnId')<>${previous}
+              ELSE 0 END LIMIT 1`;
+          // A newer message, a Stop or another change to the thread decides from here on.
           const takenOver = sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
             AND stream_id=${thread.id} AND sequence>${snapshotSequence}
-            AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested')`;
-          // Events, because a rewind removes the turn itself.
-          const unstarted = sql`SELECT 1 FROM projection_thread_sessions
-            WHERE thread_id=${thread.id} AND status IN ('starting','ready','running')
-              AND active_turn_id IS NULL
-              AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
-                AND stream_id=${thread.id} AND sequence>${snapshotSequence}
-                AND event_type='thread.session-set'
-                AND json_extract(payload_json,'$.session.status')='running'
-                AND json_extract(payload_json,'$.session.activeTurnId') IS NOT NULL)`;
-          if ((yield* unstarted).length === 0) {
-            // Some providers answer only when the turn ends, and returning here
-            // would interrupt it.
-            yield* Fiber.await(resuming);
-            return;
+            AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested',
+              'thread.reverted','thread.settled','thread.archived','thread.deleted') LIMIT 1`;
+          const unstarted = Effect.gen(function* () {
+            const waits = yield* sql`SELECT 1 FROM projection_thread_sessions
+              WHERE thread_id=${thread.id} AND status IN ('starting','ready','running')
+                AND active_turn_id IS NULL`;
+            return (
+              waits.length > 0 && (yield* began).length === 0 && (yield* takenOver).length === 0
+            );
+          });
+          // Another permission mode replaces the provider session, which gets its own time.
+          let sessionSince = snapshotSequence;
+          for (;;) {
+            yield* Effect.sleep(CONTINUATION_START_LIMIT);
+            if (!(yield* unstarted)) return yield* Fiber.await(resuming);
+            const [replaced] = yield* sql<{
+              sequence: number | null;
+            }>`SELECT MAX(sequence) AS sequence
+              FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${thread.id}
+                AND sequence>${sessionSince} AND event_type='thread.runtime-mode-set'`;
+            if (!replaced?.sequence) break;
+            sessionSince = replaced.sequence;
           }
           abandoned = true;
           yield* Effect.logWarning("Continued turn never started", { threadId: thread.id });
           yield* Fiber.interrupt(resuming).pipe(Effect.timeoutOption("30 seconds"));
-          // A newer message or a Stop decides about the session from here on.
-          if ((yield* takenOver).length > 0) return;
+          if (!(yield* unstarted)) return;
           // Its provider must not start the turn after all.
           yield* providerService
             .stopSession({ threadId: thread.id })
             .pipe(Effect.timeoutOption("30 seconds"), Effect.ignoreCause({ log: true }));
-          if ((yield* takenOver).length === 0 && (yield* unstarted).length > 0)
-            yield* settleAsError(UNSTARTED_CONTINUATION_ERROR);
+          if (yield* unstarted) yield* settleAsError(UNSTARTED_CONTINUATION_ERROR);
         }).pipe(
           Effect.catchCause((cause) =>
             Cause.hasInterrupts(cause)

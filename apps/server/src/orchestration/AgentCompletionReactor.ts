@@ -40,6 +40,7 @@ import {
   isStatusMessageId,
   statusStallMinutesOf,
   type OrchestrationEvent,
+  type OrchestrationSession,
   type OrchestrationThreadActivityTone,
   type ProviderInstanceId,
   type RuntimeMode,
@@ -1585,15 +1586,14 @@ export const make = Effect.gen(function* () {
       warnOnFailure("waiting messages not recovered", {}),
     );
   /** The interrupted turn runs again, or will not: its waiting messages follow now. */
-  const sendDeferred = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) => {
-    const { threadId, session } = event.payload;
+  const sendDeferred = (threadId: ThreadId, session?: OrchestrationSession) => {
     const starts = deferredStarts.get(threadId);
     // A provider reports ready before the turn is submitted.
     if (
       !starts ||
-      session.status === "starting" ||
-      session.status === "ready" ||
-      (session.status === "running" && session.activeTurnId === null)
+      session?.status === "starting" ||
+      session?.status === "ready" ||
+      (session?.status === "running" && session.activeTurnId === null)
     )
       return Effect.void;
     deferredStarts.delete(threadId);
@@ -1688,7 +1688,7 @@ export const make = Effect.gen(function* () {
       // Turn ends are frequent, so a plain workspace checks for a held delivery
       // first; the rest are rare.
       case "thread.session-set":
-        return sendDeferred(event).pipe(
+        return sendDeferred(event.payload.threadId, event.payload.session).pipe(
           Effect.andThen(
             event.payload.session.status === "starting" ||
               event.payload.session.status === "running"
@@ -1696,6 +1696,9 @@ export const make = Effect.gen(function* () {
               : enqueueThreadProject(event.payload.threadId, false, event),
           ),
         );
+      // The interrupted turn is gone, so nothing else lets its waiting messages go.
+      case "thread.reverted":
+        return sendDeferred(event.payload.threadId);
       case "thread.message-sent":
         return event.payload.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
           isScheduleMessageId(event.payload.messageId) ||

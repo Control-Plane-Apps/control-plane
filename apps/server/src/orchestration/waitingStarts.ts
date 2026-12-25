@@ -598,7 +598,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       return "An approved phase is only ever sent once. Its manager has to assign it again.";
     if (row.deletedAt !== null) return "The agent was deleted while this message waited.";
     if (stopped !== null)
-      return source?.kind !== "agent"
+      return source?.kind !== "agent" && stopped === "agent"
         ? "The agent was stopped, but not by you, while this message waited."
         : "The agent was stopped while this message waited.";
     if (row.projectClosed || row.archivedAt !== null)
@@ -628,9 +628,6 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       return yield* removeWaitingStart(sql, threadId, messageId);
     const source = message.source ?? null;
     const stopped = yield* stoppedBy(sql, row);
-    // The user stopped their own message. That is not news to them.
-    if (stopped === "user" && source?.kind !== "agent")
-      return yield* removeWaitingStart(sql, threadId, messageId);
     // A result has its own retry, which takes the whole batch and checks every
     // hold again. It gets one, so only a second interruption is handled here.
     if (messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) && !row.retried && row.deletedAt === null)
