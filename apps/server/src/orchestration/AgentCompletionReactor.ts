@@ -46,6 +46,7 @@ import {
   type ProjectAssistant,
   type ProjectId,
   ThreadId,
+  TurnId,
 } from "@cp/contracts";
 import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -82,6 +83,7 @@ import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
+  AGENT_CONTINUATION_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   AGENT_DELIVERY_RETRY_PREFIX,
   REGISTRY_RETRY_PREFIX,
@@ -101,9 +103,10 @@ import {
   makeAgentPushQueries,
   openMessageQuestions,
   type AgentDelivery,
+  type AgentResult,
   type OwedResult,
 } from "./agentPushes.ts";
-import { formatProjectAnswer } from "./projectQuestions.ts";
+import { answerMark, formatProjectAnswer, markedAnswer } from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
@@ -844,6 +847,39 @@ export const make = Effect.gen(function* () {
       : null;
   });
 
+  /**
+   * The part of a result that may leave the Project: its last reply that marks
+   * an answer to the question. A continuation is looked up by its question, and
+   * with no answer it only repeats what the asker was already told.
+   */
+  const answerTo = Effect.fn("AgentCompletionReactor.answerTo")(function* (
+    { agentThreadId, requestId }: OwedResult,
+    result: AgentResult,
+  ) {
+    const turnId = requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+      ? TurnId.make(requestId.slice(AGENT_CONTINUATION_PREFIX.length))
+      : null;
+    const questionId = turnId
+      ? (Option.getOrNull(yield* turns.getContinuationRequest({ threadId: agentThreadId, turnId }))
+          ?.messageId ?? requestId)
+      : requestId;
+    const reply = result.text?.includes(answerMark(questionId))
+      ? result
+      : result.text
+        ? yield* queries.readAgentResult({
+            agentThreadId,
+            requestId,
+            containing: answerMark(questionId),
+          })
+        : null;
+    const text = reply?.text ?? result.text;
+    return {
+      questionId,
+      result: { ...result, text },
+      repeatsNoAnswer: turnId !== null && !(text && markedAnswer(questionId, text)),
+    };
+  });
+
   /** The recipient if it can still take the result, else the coordinator. */
   const resolveTarget = Effect.fn("AgentCompletionReactor.resolveTarget")(function* (
     project: ActiveProject,
@@ -953,6 +989,20 @@ export const make = Effect.gen(function* () {
     const asking = yield* askingCoordinator(project, agent, owed.replyTo);
     // Its Project's pass starts the delivery; nothing in this one would.
     if (asking) yield* enqueueOther(asking.projectId);
+    const answered = asking ? yield* answerTo(owed, result) : null;
+    if (answered?.repeatsNoAnswer) {
+      yield* appendActivity({
+        id: pushId,
+        threadId: agentThreadId,
+        tone: "info",
+        kind: "agent-results.undelivered",
+        summary: "No answer sent",
+        detail:
+          "The coordinator that asked already knows there was no answer, and this turn did not mark one.",
+        createdAt,
+      });
+      return;
+    }
     const route = asking
       ? { target: asking.target, blockedManagerId: undefined, manager: null }
       : yield* resolveTarget(project, agent, owed.replyTo);
@@ -1038,12 +1088,13 @@ export const make = Effect.gen(function* () {
           threadId: target,
           message: {
             messageId: MessageId.make(pushId),
-            text: asking
+            text: answered
               ? formatProjectAnswer({
+                  questionId: answered.questionId,
                   // A coordinator is always titled with its Project's name.
                   project: agent.title,
                   threadId: agentThreadId,
-                  result,
+                  result: answered.result,
                   awaitsUser: questions.length > 0,
                 })
               : formatAgentResult({

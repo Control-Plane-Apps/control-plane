@@ -352,18 +352,26 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  const replyContaining = (text: string | undefined) =>
+    text === undefined ? sql`` : sql`AND instr(am.text, ${text}) > 0`;
+
   // Only a completed continuation is owed. Read its own state even if a
   // later, unrelated turn failed before the next reconciliation.
   const findContinuationResult = SqlSchema.findOne({
-    Request: Schema.Struct({ agentThreadId: Schema.String, turnId: Schema.String }),
+    Request: Schema.Struct({
+      agentThreadId: Schema.String,
+      turnId: Schema.String,
+      containing: Schema.optional(Schema.String),
+    }),
     Result: AgentResultRow,
-    execute: ({ agentThreadId, turnId }) => sql`
+    execute: ({ agentThreadId, turnId, containing }) => sql`
       WITH reply AS (
         SELECT am.text AS text
         FROM projection_thread_messages am
         WHERE am.thread_id = ${agentThreadId} AND am.role = 'assistant'
           AND am.turn_id = ${turnId}
           AND am.is_streaming = 0 AND length(trim(am.text)) > 0
+          ${replyContaining(containing)}
         ORDER BY am.rowid DESC
         LIMIT 1
       )
@@ -386,9 +394,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // started before it (a held request appended mid-turn) is not its result,
   // and a request no turn took has no reply at all.
   const findAgentResult = SqlSchema.findOneOption({
-    Request: Schema.Struct({ agentThreadId: Schema.String, requestId: Schema.String }),
+    Request: Schema.Struct({
+      agentThreadId: Schema.String,
+      requestId: Schema.String,
+      containing: Schema.optional(Schema.String),
+    }),
     Result: AgentResultRow,
-    execute: ({ agentThreadId, requestId }) => sql`
+    execute: ({ agentThreadId, requestId, containing }) => sql`
       WITH own AS (
         SELECT rowid AS message_row,
                (
@@ -489,6 +501,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             AND am.rowid > request.message_row
             AND (request.folded_turn IS NULL OR am.turn_id = request.folded_turn)
             AND am.turn_id IN (SELECT turn_id FROM answers)
+            ${replyContaining(containing)}
           ORDER BY am.rowid DESC
           LIMIT 1
         ) AS "text"
@@ -772,10 +785,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   const readAgentResult = (input: {
     readonly agentThreadId: ThreadId;
     readonly requestId: MessageId;
+    /** Read the last reply with this text in it instead of the last reply. */
+    readonly containing?: string;
   }): Effect.Effect<AgentResult | null, ProjectionRepositoryError> =>
     (input.requestId.startsWith(AGENT_CONTINUATION_PREFIX)
       ? findContinuationResult({
           agentThreadId: input.agentThreadId,
+          containing: input.containing,
           turnId: input.requestId.slice(AGENT_CONTINUATION_PREFIX.length),
         }).pipe(Effect.map(Option.some))
       : findAgentResult(input)

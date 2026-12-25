@@ -217,6 +217,9 @@ tests. A tool call that blocks until the agent finishes is not either: Codex's d
 timeout is 60 seconds, and the [Codex adapter](../../apps/server/src/provider/Layers/CodexAdapter.ts)
 sets no override.
 
+Between Projects, only text the asked coordinator marks with the question's key is appended. A turn
+can be steered or taken over, so its last reply may hold unrelated work of that Project.
+
 ## Attachments and stored history
 
 Attachments live outside the project workspace. [ProviderService](../../apps/server/src/provider/Layers/ProviderService.ts)

@@ -1386,7 +1386,7 @@ const make = Effect.gen(function* () {
         asked.source.replyTo === target.id &&
         (yield* answerStillReturns(sql, sender.id, messageId, own?.pendingMessageId == null))
       ) {
-        const detail = `"${target.title}" asked for this answer, and the final message of this turn goes back to it automatically. Nothing was sent now. Put the whole answer in that final message.`;
+        const detail = `"${target.title}" asked for this answer, and it goes back to it automatically when this turn ends. Nothing was sent now. Put the whole answer in your reply, between the two answer lines its question gave you.`;
         return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
       }
     }
@@ -2525,13 +2525,8 @@ const make = Effect.gen(function* () {
             cause._tag === "ThreadSendFailedError" ? cause : new ThreadSendFailedError({ cause }),
           ),
         );
-        const text = question
-          ? formatProjectQuestion({
-              project: question.project,
-              threadId: sender.value.id,
-              message: input.message,
-            })
-          : workerId === null
+        const text =
+          workerId === null
             ? input.message
             : `Manage this follow-up for worker ${workerId}. Check pending work before dispatch.\n\n${input.message}`;
         const route = yield* toSendFailure(
@@ -2734,7 +2729,18 @@ const make = Effect.gen(function* () {
         const messageId = queued && parent ? agentSendId(target.id, `managed-v2:${commandId}`) : id;
         const message = {
           messageId: MessageId.make(messageId),
-          text: reply.completedAnswer ? assignmentAnswer(text) : text,
+          // A question names its own message id, which a retry may mint anew, so
+          // that text is built last and stays out of the command id.
+          text: question
+            ? formatProjectQuestion({
+                questionId: messageId,
+                project: question.project,
+                threadId: sender.value.id,
+                message: input.message,
+              })
+            : reply.completedAnswer
+              ? assignmentAnswer(text)
+              : text,
           attachments: [],
           source,
         };
