@@ -561,6 +561,10 @@ describe("other queue heads that can never start", () => {
       yield* bridge.pollOnce;
       expect(h.notices()).toHaveLength(1);
       expect(h.notices()[0]!.message.text).toMatch(/may or may not have arrived/);
+      // It may have run, so its claim stays and the same instruction cannot go out again.
+      const recorded = h.appended.map((command) => command.commandId);
+      expect(recorded).toContain(`cp-queued-failed:${instructionId("one")}`);
+      expect(recorded).not.toContain("cp-instruction-refused:one");
       expect(h.started()).toEqual([report("next").messageId]);
     }).pipe(Effect.provide(h.layer));
   });
