@@ -946,14 +946,21 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           const takenOver = sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
             AND stream_id=${thread.id} AND sequence>${snapshotSequence}
             AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested')`;
+          // Events, because a rewind removes the turn itself.
           const unstarted = sql`SELECT 1 FROM projection_thread_sessions
             WHERE thread_id=${thread.id} AND status IN ('starting','ready','running')
               AND active_turn_id IS NULL
-              AND NOT EXISTS (SELECT 1 FROM projection_turns old JOIN projection_turns later
-                ON later.thread_id=old.thread_id AND later.row_id>old.row_id
-                WHERE old.thread_id=${thread.id} AND old.turn_id=${previous}
-                  AND later.turn_id IS NOT NULL)`;
-          if ((yield* unstarted).length === 0) return;
+              AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+                AND event_type='thread.session-set'
+                AND json_extract(payload_json,'$.session.status')='running'
+                AND json_extract(payload_json,'$.session.activeTurnId') IS NOT NULL)`;
+          if ((yield* unstarted).length === 0) {
+            // Some providers answer only when the turn ends, and returning here
+            // would interrupt it.
+            yield* Fiber.await(resuming);
+            return;
+          }
           abandoned = true;
           yield* Effect.logWarning("Continued turn never started", { threadId: thread.id });
           yield* Fiber.interrupt(resuming).pipe(Effect.timeoutOption("30 seconds"));

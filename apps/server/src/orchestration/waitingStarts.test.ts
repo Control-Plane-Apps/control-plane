@@ -71,6 +71,7 @@ type Step = "start" | "send" | "compact";
 const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => false) => {
   const sent: Array<{ readonly threadId: string; readonly text: string }> = [];
   const compacted: string[] = [];
+  const interrupted: string[] = [];
   const sessions = new Map<string, ProviderSession>();
   const reached = new Map<string, Deferred.Deferred<void>>();
   const signal = (key: string) => {
@@ -80,7 +81,13 @@ const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => 
   };
   const step = (name: Step, threadId: string) =>
     Deferred.succeed(signal(`${name} ${threadId}`), undefined).pipe(
-      Effect.andThen(hangAt(name, threadId) ? Effect.never : Effect.void),
+      Effect.andThen(
+        hangAt(name, threadId)
+          ? Effect.never.pipe(
+              Effect.onInterrupt(() => Effect.sync(() => void interrupted.push(threadId))),
+            )
+          : Effect.void,
+      ),
     );
   const layer = Layer.mock(ProviderService)({
     getInstanceInfo: (instanceId) =>
@@ -126,6 +133,7 @@ const makeProvider = (hangAt: (step: Step, threadId: string) => boolean = () => 
   return {
     sent,
     compacted,
+    interrupted,
     layer,
     reached: (name: Step, threadId: string) => Deferred.await(signal(`${name} ${threadId}`)),
   };
@@ -1026,28 +1034,65 @@ describe("messages waiting when the server is killed", () => {
         });
       });
 
-    it.effect("is left alone once it runs", () =>
+    const askThatCanContinue = Effect.gen(function* () {
+      yield* send(WORKER, "earlier", undefined, ask);
+      yield* began(WORKER, "earlier", "earlier-turn");
+      yield* canContinue(WORKER, "earlier-turn");
+    });
+    const session = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql`SELECT status, active_turn_id AS turn, last_error AS error
+        FROM projection_thread_sessions WHERE thread_id = ${WORKER}`;
+    });
+
+    // Some providers answer a send at once, others only when the turn ends.
+    for (const [name, open] of [
+      ["at once", false],
+      ["when the turn ends", true],
+    ] as const)
+      it.effect(`is left alone once it runs when the provider answers ${name}`, () =>
+        killAndRestart({
+          reactors: false,
+          before: () => askThatCanContinue,
+          hangAfter: (step, threadId) => open && step === "send" && threadId === WORKER,
+          after: (fake) =>
+            Effect.gen(function* () {
+              yield* fake.reached("send", WORKER);
+              yield* setSession(WORKER, "running", "resumed");
+              yield* TestClock.adjust(LIMIT);
+              yield* settle;
+              assert.deepStrictEqual(fake.interrupted, []);
+              assert.deepStrictEqual(yield* session, [
+                { status: "running", turn: "resumed", error: null },
+              ]);
+              assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+              yield* setSession(WORKER, "ready");
+              yield* settle;
+              assert.lengthOf(sentTo(fake, COORDINATOR), 1);
+            }),
+        }),
+      );
+
+    it.effect("is left alone when the user rewinds it after it finished", () =>
       killAndRestart({
         reactors: false,
-        before: () =>
-          Effect.gen(function* () {
-            yield* send(WORKER, "earlier", undefined, ask);
-            yield* began(WORKER, "earlier", "earlier-turn");
-            yield* canContinue(WORKER, "earlier-turn");
-          }),
+        before: () => askThatCanContinue,
         after: (fake) =>
           Effect.gen(function* () {
             yield* fake.reached("send", WORKER);
             yield* setSession(WORKER, "running", "resumed");
+            yield* setSession(WORKER, "ready");
+            yield* (yield* OrchestrationEngineService).dispatch({
+              type: "thread.revert.complete",
+              commandId: commandId("rewind"),
+              threadId: WORKER,
+              turnCount: 0,
+              createdAt,
+            });
+            yield* settle;
             yield* TestClock.adjust(LIMIT);
             yield* settle;
-            const sql = yield* SqlClient.SqlClient;
-            assert.deepStrictEqual(
-              yield* sql`SELECT status, active_turn_id AS turn FROM projection_thread_sessions
-                WHERE thread_id = ${WORKER}`,
-              [{ status: "running", turn: "resumed" }],
-            );
-            assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+            assert.deepStrictEqual(yield* session, [{ status: "ready", turn: null, error: null }]);
           }),
       }),
     );
