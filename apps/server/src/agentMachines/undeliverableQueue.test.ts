@@ -608,6 +608,36 @@ describe("a head nobody can explain", () => {
     }).pipe(Effect.provide(h.layer));
   });
 
+  it.effect("a user's answer nobody can confirm is kept and shown once in their chat", () => {
+    const h = setup();
+    return Effect.gen(function* () {
+      const answer = { ...userAnswer(), baselineTurnId: "turn-0" };
+      yield* seed(
+        h,
+        [answer, report("next")],
+        {},
+        {
+          record: {
+            manager: true,
+            firstMessageAccepted: true,
+            firstMessageId: "root",
+            assignment: { version: 1, requestId: "root", action: "Design", since: at(0) },
+          },
+        },
+      );
+      h.peer.details.set("remote-1", { messages: [] });
+      yield* pollFor(8);
+      expect(h.started()).toEqual([report("next").messageId]);
+      yield* finish;
+      yield* pollFor(60);
+      expect((yield* queue).queuedSends).toEqual([answer]);
+      expect(activities(h, "user-message.waiting")).toHaveLength(1);
+      expect(activities(h, "user-message.undelivered")).toEqual([]);
+      expect(h.notices()).toEqual([]);
+      expect(h.started()).toEqual([report("next").messageId]);
+    }).pipe(Effect.provide(h.layer));
+  });
+
   it.effect("the clock starts again after a clear answer in between", () => {
     const h = setup();
     return Effect.gen(function* () {
