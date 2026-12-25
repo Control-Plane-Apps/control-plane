@@ -1020,6 +1020,7 @@ describe("DatabaseRetention", () => {
           streamVersion: 1,
           eventType: "thread.activity-appended",
           occurredAt: oldIso,
+          commandId: "cp-handoff-hf-1",
           payloadJson: encodeJson({
             activity: {
               id: "act-hf-1",
@@ -1862,6 +1863,7 @@ describe("DatabaseRetention", () => {
           streamVersion: 2,
           eventType: "thread.activity-appended",
           occurredAt: oldIso,
+          commandId: "cp-handoff-af-stale-released",
           payloadJson: encodeJson({
             activity: {
               id: "act-af-stale-released",
@@ -1887,6 +1889,7 @@ describe("DatabaseRetention", () => {
           streamVersion: 4,
           eventType: "thread.activity-appended",
           occurredAt: oldIso,
+          commandId: "cp-handoff-af-fenced",
           payloadJson: encodeJson({
             activity: {
               id: "act-af-fenced",
@@ -1935,6 +1938,7 @@ describe("DatabaseRetention", () => {
           streamVersion: 2,
           eventType: "thread.activity-appended",
           occurredAt: oldIso,
+          commandId: "cp-handoff-ah-held",
           payloadJson: encodeJson({
             activity: {
               id: "act-ah-held",

@@ -1802,10 +1802,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   // Handoff markers live in the event log, which is the only record that
-  // survives a trimmed conversation. Reading them means decoding every activity
-  // event of the thread, which on a long coordinator thread froze the server
-  // for seconds on every call. The log is append-only, so the markers are kept
-  // per thread and only events after the last one read are scanned.
+  // survives a trimmed conversation. Finding them by payload decodes every
+  // activity event of the thread, which on a long coordinator thread froze the
+  // server for seconds. The first read of a thread, and the first after
+  // retention advances, looks them up by command ID instead
+  // (indexedHandoffMarkerRows). The log is append-only, so the markers are then
+  // kept per thread and only events after the last one read are scanned.
   const threadStreamHeadRow = SqlSchema.findOneOption({
     Request: ThreadId,
     Result: Schema.Struct({
@@ -1848,6 +1850,44 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
       ORDER BY sequence`,
   });
+  // Every marker is written by a `cp-handoff-*` command (AgentMachines.ts), so
+  // the command ID index leads to them without reading other payloads. Command
+  // IDs are only a naming convention, so a caller must compare the result with
+  // projectedHandoffMarkerIds before trusting it.
+  const indexedHandoffMarkerRows = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: ThreadId, throughSequence: Schema.Number }),
+    Result: Schema.Struct({
+      activity: Schema.NullOr(Schema.String),
+      activityId: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ threadId, throughSequence }) => sql`SELECT
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity') END AS activity,
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity.id') END AS "activityId"
+      FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+      AND sequence IN (
+        SELECT sequence FROM orchestration_events WHERE aggregate_kind = 'thread'
+          AND stream_id = ${threadId} AND event_type = 'thread.created'
+        UNION ALL
+        SELECT sequence FROM orchestration_events
+          WHERE command_id >= 'cp-handoff-' AND command_id < 'cp-handoff.')
+      AND sequence <= ${throughSequence}
+      AND (event_type = 'thread.created' OR (event_type = 'thread.activity-appended'
+        AND json_extract(payload_json,'$.activity.kind')
+          IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
+      ORDER BY sequence`,
+  });
+  // Written in the same transaction as the marker's event and kept by reverts
+  // and retention, so an ID here that the lookup above missed means it missed a
+  // marker. Not enough by itself: a repeated marker is one row here.
+  const projectedHandoffMarkerIds = SqlSchema.findAll({
+    Request: ThreadId,
+    Result: Schema.Struct({ activityId: Schema.String }),
+    execute: (threadId) => sql`SELECT activity_id AS "activityId"
+      FROM projection_thread_activities WHERE thread_id = ${threadId}
+      AND kind IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')`,
+  });
   const decodeHandoffMarker = Schema.decodeUnknownEffect(
     Schema.fromJsonString(OrchestrationThreadActivity),
   );
@@ -1887,11 +1927,19 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ? cached
           : undefined;
       if (base?.sequence === head.value.sequence) return base.markers;
-      const rows = yield* handoffMarkerRows({
+      const throughSequence = head.value.sequence;
+      const scan = handoffMarkerRows({
         threadId: id,
         afterSequence: base?.sequence ?? 0,
-        throughSequence: head.value.sequence,
+        throughSequence,
       });
+      const lookup = Effect.gen(function* () {
+        const found = yield* indexedHandoffMarkerRows({ threadId: id, throughSequence });
+        const ids = new Set(found.map((row) => row.activityId));
+        const projected = yield* projectedHandoffMarkerIds(id);
+        return projected.every((row) => ids.has(row.activityId)) ? found : yield* scan;
+      });
+      const rows = yield* base ? scan : lookup;
       let markers = base ? [...base.markers] : [];
       let appended: Array<string> = [];
       for (const row of rows) {
