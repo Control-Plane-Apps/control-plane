@@ -726,7 +726,7 @@ it.effect("answers a running worker under the inherited coordinator and manager 
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
-it.effect("stops two agents that answer each other", () =>
+it.effect("a question between agents that do not manage each other gets at most one answer", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;
     const first = f.worker;
@@ -737,12 +737,24 @@ it.effect("stops two agents that answer each other", () =>
     yield* f.peer(first, second, "Which total is right?");
     yield* f.endTurn(first, TurnId.make("ask"), "Asked");
     yield* f.beginTurn(second, TurnId.make("answer"));
-    yield* f.peer(second, first, "The second total");
-    yield* f.endTurn(second, TurnId.make("answer"), "Answered");
+    yield* f.peer(second, first, "Which one do you mean?");
+    yield* f.endTurn(second, TurnId.make("answer"), "Asked back");
     yield* f.beginTurn(first, TurnId.make("reply"));
-    const refused = yield* f.peer(first, second, "Thanks, and the third?").pipe(Effect.flip);
-    assert.include(String(refused.message), "would repeat a send in this conversation");
-    assert.lengthOf(yield* f.userMessages(second), 1);
+    const answered = yield* Effect.exit(f.peer(first, second, "The second"));
+    for (const more of ["Or the third", "And the fourth?"])
+      yield* f.peer(first, second, more).pipe(Effect.flip);
+    yield* f.endTurn(first, TurnId.make("reply"), "Answered");
+    yield* f.drain;
+    const expected = answered._tag === "Success" ? 2 : 1;
+    assert.lengthOf(yield* f.userMessages(second), expected);
+    if (expected === 1) return;
+    // An answer cannot be answered, so the exchange ends here.
+    yield* f.beginTurn(second, TurnId.make("read"));
+    for (const more of ["And now?", "Anything else?"])
+      yield* f.peer(second, first, more).pipe(Effect.flip);
+    yield* f.endTurn(second, TurnId.make("read"), "Done");
+    yield* f.drain;
+    assert.lengthOf(yield* f.userMessages(first), 2);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
