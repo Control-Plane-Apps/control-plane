@@ -1,4 +1,4 @@
-import type { ThreadFeedEntry } from "../../lib/threadActivity";
+import { LIVE_ACTIVITY_ROW_ID, type ThreadFeedEntry } from "../../lib/threadActivity";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 
 export type PendingThreadFeedEntry = ThreadFeedEntry & {
@@ -16,8 +16,11 @@ export function appendPendingThreadMessages(
   const deliveredIds = new Set(
     feed.flatMap((entry) => (entry.type === "message" ? [entry.message.id] : [])),
   );
+  // The live line stays under the newest message, where the reply will start.
+  const live = presentedFeed.at(-1);
+  const trailing = live?.type === "thinking" && live.id === LIVE_ACTIVITY_ROW_ID ? [live] : [];
   return [
-    ...presentedFeed,
+    ...presentedFeed.slice(0, presentedFeed.length - trailing.length),
     ...queuedMessages
       .filter((message) => !deliveredIds.has(message.messageId))
       .map((pendingMessage): PendingThreadFeedEntry => ({
@@ -36,5 +39,6 @@ export function appendPendingThreadMessages(
           streaming: false,
         },
       })),
+    ...trailing,
   ];
 }

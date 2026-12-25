@@ -44,6 +44,7 @@ import {
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { buildThreadFeed } from "../lib/threadActivity";
+import { useTurnProgress } from "./use-turn-progress";
 import { acknowledgedThreadMessagesAtom } from "./acknowledged-thread-messages";
 import { appendPendingThreadMessages } from "../features/threads/pending-thread-feed";
 import { appAtomRegistry } from "../state/atom-registry";
@@ -326,6 +327,29 @@ export function useThreadComposerState() {
       null,
     );
   }, [selectedThreadDetail, selectedThreadSessionActivity, selectedThreadShell]);
+
+  // The outbox is durable, so an unsent message keeps its line through a reload.
+  const pendingSend = useMemo(() => {
+    const queued = selectedThreadQueuedMessages.at(-1);
+    if (queued) return { messageId: queued.messageId, sentAt: queued.createdAt, acceptedAt: null };
+    const acknowledged = acknowledgedMessages.findLast(
+      (message) =>
+        message.creation === undefined &&
+        scopedThreadKey(message.environmentId, message.threadId) === selectedThreadKey,
+    );
+    return acknowledged
+      ? {
+          messageId: acknowledged.messageId,
+          sentAt: acknowledged.createdAt,
+          acceptedAt: acknowledged.acknowledgedAt,
+        }
+      : null;
+  }, [acknowledgedMessages, selectedThreadKey, selectedThreadQueuedMessages]);
+  const turnProgress = useTurnProgress(
+    selectedEnvironmentRuntime?.connectionState ?? "available",
+    pendingSend,
+    selectedThreadDetail,
+  );
 
   const onSendMessage = useCallback(async () => {
     if (!selectedThreadShell) {
@@ -793,6 +817,7 @@ export function useThreadComposerState() {
     selectedThreadQueuedMessages,
     dispatchingQueuedMessageId,
     activeWorkStartedAt,
+    turnProgress,
     sessionActivity,
     draftMessage,
     draftAttachments,
