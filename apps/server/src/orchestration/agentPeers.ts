@@ -52,6 +52,11 @@ export function refusedAnswerDetail(detail: string): string {
   return `${detail}${unsent} This did not use up your one answer: send your answer again once the agent can receive messages.`;
 }
 
+/** The same after an earlier try with an unknown outcome: only that text may be repeated. */
+export function unconfirmedAnswerDetail(detail: string): string {
+  return `${detail} That is about this try. An earlier try may have arrived, so do not assume your answer is missing.`;
+}
+
 /** An answer is information only: nothing answers it. */
 export function isPeerAnswer(id: string): boolean {
   return isPeerDelivery(id) && id.includes(`:${ANSWER_SEGMENT}`);

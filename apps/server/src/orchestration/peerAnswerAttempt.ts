@@ -6,6 +6,20 @@ import { peerAnswerId } from "./agentPeers.ts";
 import { agentDeliveryStartId } from "./agentProtocol.ts";
 import { supersededId } from "./resultHandover.ts";
 
+const linkedId = (target: string, id: string) => `cp-remote-send:${target}:peer:${id}`;
+
+/** Whether the home already took answer `id` for a linked agent: it still waits there, or was sent on. */
+export const heldPeerAnswer = (
+  record: Pick<RemoteAgentRecord, "threadId" | "peerReceipts" | "queuedSends">,
+  id: string,
+) => {
+  const messageId = linkedId(record.threadId, id);
+  if (record.queuedSends.some((send) => send.messageId === messageId)) return "waiting";
+  return record.peerReceipts?.some((r) => r.messageId === messageId && r.refusal === undefined)
+    ? "sent"
+    : null;
+};
+
 /**
  * Which attempt at `sender`'s one answer to `question` is current. A new attempt
  * starts only once durable state proves the previous one can never be read: the
@@ -24,7 +38,7 @@ export const peerAnswerAttempt = Effect.fn("peerAnswerAttempt")(function* (
   for (let attempt = 0; ; attempt++) {
     const id = peerAnswerId(target, sender, question, attempt);
     if (record) {
-      const linked = `cp-remote-send:${target}:peer:${id}`;
+      const linked = linkedId(target, id);
       if (record.peerReceipts?.some((r) => r.messageId === linked && r.refusal !== undefined))
         continue;
       const [dropped] = yield* sql`

@@ -2257,6 +2257,62 @@ for (const asker of ["peer", "home"] as const)
       ),
     );
 
+for (const asker of ["peer", "home"] as const) {
+  /** The answer goes out, but the one who sent it cannot tell whether it arrived. */
+  const unconfirmed = <A, E, R>(link: Link, answer: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      if (asker === "peer") link.silent.read = "peer answer";
+      else link.refusals.push(new PeerError({ kind: "timeout", detail: "No reply." }));
+      const failed = yield* answer;
+      expect(link.refusals).toEqual([]);
+      delete link.silent.read;
+      return failed;
+    });
+
+  it.effect(`only the same text confirms an answer that may have arrived (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+        yield* unconfirmed(link, outcome(answer("The release branch.")));
+        const other = yield* outcome(answer("No, main."));
+        expect(other).toContain("may have arrived");
+        expect(other).toContain("send exactly this text again:\n\nThe release branch.");
+        expect(yield* answer("The release branch.")).toMatchObject({
+          answer: true,
+          duplicate: true,
+        });
+        expect(yield* outcome(answer("No, main."))).toContain("already answered");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(pair.asked.threadId, "The release branch.")).toBe(1);
+        expect(yield* team.received(pair.asked.threadId, "No, main.")).toBe(0);
+      }),
+    ),
+  );
+
+  it.effect(`an unconfirmed answer is never called unsent after a settle (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const answer = pair.asker.message(pair.asked.threadId, "The release branch.");
+        yield* unconfirmed(link, outcome(answer));
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(pair.asked.threadId, "The release branch.")).toBe(1);
+        yield* team.begin(pair.asked.threadId, "read");
+        yield* team.finish(pair.asked.threadId, "read", "Noted");
+        yield* team.settle(pair.asked.threadId);
+        yield* team.poll;
+        const again = yield* outcome(answer);
+        expect(again).not.toContain("did not use up");
+        expect(again).not.toContain("send your answer again");
+        expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(1);
+      }),
+    ),
+  );
+}
+
 for (const asker of ["peer", "home"] as const)
   it.effect(`an answer refused after it waited can be sent again (${asker} answers)`, () =>
     withTeam({ manager: "home", worker: "home" }, (team, link) =>

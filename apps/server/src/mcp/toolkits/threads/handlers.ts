@@ -69,7 +69,7 @@ import {
   ThreadFindResult as ReachFindResult,
   ThreadSendResult as ReachSendResult,
 } from "../../../reach/reachProtocol.ts";
-import { peerAnswerAttempt } from "../../../orchestration/peerAnswerAttempt.ts";
+import { heldPeerAnswer, peerAnswerAttempt } from "../../../orchestration/peerAnswerAttempt.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import {
   AGENT_PEER_FYI_KIND,
@@ -80,6 +80,7 @@ import {
   peerAnswerId,
   peerQuestionKind,
   refusedAnswerDetail,
+  unconfirmedAnswerDetail,
   peerFyiPreview,
   peerFyiSummary,
   peerWindow,
@@ -1842,6 +1843,8 @@ const make = Effect.gen(function* () {
    * current attempt already sent: the same text is a duplicate, any other text is
    * refused. `record` shows it in the sender's thread and outlives the recipient's
    * window. Only its home knows the attempts at a linked agent (`target.kind` "home").
+   * Every attempt keeps one id until it is proven unsent, so a linked send first
+   * claims its text with `trying`: until its outcome is known, no other text goes out.
    */
   const peerAnswerOf = Effect.fnUntraced(function* (
     sender: OrchestrationThreadShell,
@@ -1869,59 +1872,145 @@ const make = Effect.gen(function* () {
           )
         : 0;
     const recordId = `cp-peer-answered:${peerAnswerId(to.id, sender.id, question)}`;
-    const [prior] = sql
-      ? yield* toSendFailure(sql<{ text: string; attempt: number }>`
-          SELECT json_extract(payload_json,'$.detail') AS text,
-            json_extract(payload_json,'$.attempt') AS attempt
-          FROM projection_thread_activities WHERE activity_id=${recordId}`)
-      : [];
+    const readState = Effect.gen(function* () {
+      const [row] = sql
+        ? yield* toSendFailure(sql<{
+            text: string | null;
+            attempt: number | null;
+            trying: string | null;
+            tryingAttempt: number | null;
+            changes: number;
+          }>`
+            SELECT json_extract(payload_json,'$.sent') AS text,
+              json_extract(payload_json,'$.attempt') AS attempt,
+              json_extract(payload_json,'$.trying') AS trying,
+              json_extract(payload_json,'$.tryingAttempt') AS "tryingAttempt",
+              json_extract(payload_json,'$.changes') AS changes
+            FROM projection_thread_activities WHERE activity_id=${recordId}`)
+        : [];
+      return {
+        sent:
+          row && row.text !== null && row.attempt !== null
+            ? { text: row.text, attempt: row.attempt }
+            : undefined,
+        // A later attempt means the claimed one is proven unsent.
+        trying: row && row.trying !== null && row.tryingAttempt === attempt ? row.trying : null,
+        changes: row?.changes ?? 0,
+      };
+    });
+    const { sent: prior, trying: unconfirmed, changes } = yield* readState;
+    const writeState = (
+      command: string,
+      summary: string,
+      state: {
+        readonly detail: string;
+        readonly sent?: { readonly text: string; readonly attempt: number } | undefined;
+        readonly trying?: string;
+        readonly changes: number;
+      },
+    ) =>
+      Effect.gen(function* () {
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        yield* toSendFailure(
+          engine.dispatch({
+            type: "thread.activity.append",
+            threadId: sender.id,
+            commandId: CommandId.make(`${recordId}:${command}`),
+            activity: {
+              // One row for the answer, one command for each change to it.
+              id: EventId.make(recordId),
+              kind: "agent-peer.answered",
+              tone: "info",
+              summary,
+              payload: {
+                detail: state.detail,
+                question,
+                target: to.id,
+                sent: state.sent?.text ?? null,
+                attempt: state.sent?.attempt ?? null,
+                trying: state.trying ?? null,
+                tryingAttempt: state.trying === undefined ? null : attempt,
+                changes: state.changes,
+              },
+              turnId: sender.session?.activeTurnId ?? null,
+              createdAt,
+            },
+            createdAt,
+          }),
+        );
+      });
+    const repeated = (queued: boolean) =>
+      ({
+        threadId: to.id,
+        title: to.title,
+        queued,
+        duplicate: true,
+        answer: true,
+        coordinatorNotified: false,
+        machine:
+          target.kind === "home"
+            ? (target.peer.machine ?? target.machine.label)
+            : target.kind === "remote"
+              ? target.record.machineLabel
+              : null,
+      }) satisfies AgentMessageResult;
     /** `message` against the text on record for the attempt that was sent. */
     const duplicate = (message: string) =>
-      !prior || prior.text === message
-        ? Effect.succeed({
-            threadId: to.id,
-            title: to.title,
-            queued: false,
-            duplicate: true,
-            answer: true,
-            coordinatorNotified: false,
-            machine:
-              target.kind === "home"
-                ? (target.peer.machine ?? target.machine.label)
-                : target.kind === "remote"
-                  ? target.record.machineLabel
-                  : null,
-          } satisfies AgentMessageResult)
-        : alreadyAnswered(to.title);
+      prior?.text === message ? Effect.succeed(repeated(false)) : alreadyAnswered(to.title);
     return {
       id: peerAnswerId(to.id, sender.id, question, attempt),
       question,
       text,
       recorded: prior?.attempt,
+      /** An earlier try of this same answer has an unknown outcome. */
+      retry: unconfirmed !== null,
       duplicate,
+      repeated,
+      /** Before a linked send. The first of two calls at once wins the text. */
+      claim: (message: string) =>
+        Effect.gen(function* () {
+          if (!sql) return;
+          if (unconfirmed === null)
+            yield* writeState(`try:${attempt}:${changes}`, `Answering "${to.title}"`, {
+              detail: message,
+              sent: prior,
+              trying: message,
+              changes,
+            });
+          const current = yield* readState;
+          if (current.trying === message) return;
+          // Another call finished in between.
+          if (current.trying === null && current.sent) {
+            if (current.sent.text === message) return;
+            return yield* alreadyAnswered(to.title);
+          }
+          const detail =
+            current.trying === null
+              ? `Another call with your answer to "${to.title}" was just refused. Nothing was sent now. Send your answer again.`
+              : `Your earlier answer to "${to.title}" may have arrived, and that is not confirmed yet. Nothing was sent now. To confirm it, send exactly this text again:\n\n${current.trying}`;
+          return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+        }),
+      /** After a linked send that is proven not to have gone out: any text may follow. */
+      release: Effect.gen(function* () {
+        const current = yield* readState;
+        if (current.trying === null) return;
+        yield* writeState(
+          `unsent:${attempt}:${current.changes}`,
+          current.sent ? `Answered "${to.title}"` : `Answer to "${to.title}" was not sent`,
+          {
+            detail: current.sent?.text ?? current.trying,
+            sent: current.sent,
+            changes: current.changes + 1,
+          },
+        );
+      }),
       sent: (message: string) =>
         prior && prior.attempt >= attempt ? duplicate(message) : Effect.succeed(null),
       record: (message: string, sentAttempt = attempt) =>
-        Effect.gen(function* () {
-          const createdAt = DateTime.formatIso(yield* DateTime.now);
-          yield* toSendFailure(
-            engine.dispatch({
-              type: "thread.activity.append",
-              threadId: sender.id,
-              // One row for the answer, one command for each attempt at it.
-              commandId: CommandId.make(`${recordId}:${sentAttempt}`),
-              activity: {
-                id: EventId.make(recordId),
-                kind: "agent-peer.answered",
-                tone: "info",
-                summary: `Answered "${to.title}"`,
-                payload: { detail: message, question, target: to.id, attempt: sentAttempt },
-                turnId: sender.session?.activeTurnId ?? null,
-                createdAt,
-              },
-              createdAt,
-            }),
-          );
+        writeState(`${sentAttempt}`, `Answered "${to.title}"`, {
+          detail: message,
+          sent: { text: message, attempt: sentAttempt },
+          changes: changes + 1,
         }),
     };
   });
@@ -1981,6 +2070,7 @@ const make = Effect.gen(function* () {
         const detail = `${target.machine.label} runs an older Control Plane that cannot deliver answers between agents. Nothing was sent. Update Control Plane on ${target.machine.label}.`;
         return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
       }
+      if (answer) yield* answer.claim(message);
       const { attempt, ...result } = yield* homeCall(
         target.machine,
         sender,
@@ -1993,6 +2083,7 @@ const make = Effect.gen(function* () {
                 answerTo: answer.question,
                 question: answer.text,
                 ...(answer.recorded === undefined ? {} : { recorded: answer.recorded }),
+                ...(answer.retry ? { retry: true } : {}),
               }
             : { action: "message" }),
           thread: target.peer.threadId,
@@ -2006,11 +2097,29 @@ const make = Effect.gen(function* () {
         }),
         target.direct,
       ).pipe(
-        Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.detail })),
+        Effect.tapError((error) =>
+          answer && !answer.retry && provenUnsent(error) ? answer.release : Effect.void,
+        ),
+        Effect.mapError(
+          (cause) =>
+            new ThreadSendFailedError({
+              cause,
+              detail:
+                answer?.retry && provenUnsent(cause)
+                  ? unconfirmedAnswerDetail(cause.detail ?? cause.message)
+                  : cause.detail,
+            }),
+        ),
       );
       if (answer) {
-        if (result.duplicate && answer.recorded !== undefined && answer.recorded >= (attempt ?? 0))
+        if (
+          result.duplicate &&
+          answer.recorded !== undefined &&
+          answer.recorded >= (attempt ?? 0)
+        ) {
+          yield* answer.release;
           return yield* answer.duplicate(message);
+        }
         yield* answer.record(message, attempt);
       }
       return {
@@ -2049,6 +2158,15 @@ const make = Effect.gen(function* () {
               ? { message: `Answer to ${reply.route.requiredAnswer.question}:\n${message}` }
               : {}),
           });
+      if (answer) {
+        yield* answer.claim(message);
+        // It already arrived or waits, whatever happened to the recipient since.
+        const held = heldPeerAnswer(record, answer.id);
+        if (held) {
+          yield* answer.record(message);
+          return answer.repeated(held === "waiting");
+        }
+      }
       const { queued, duplicate, messageId } = yield* remote
         .send(record, {
           ...reply.route,
@@ -2095,15 +2213,23 @@ const make = Effect.gen(function* () {
               }),
             );
           }),
-          Effect.mapError(
-            (cause) =>
-              new ThreadSendFailedError({
-                cause,
-                detail:
-                  answer && "turnRefused" in cause && cause.turnRefused
-                    ? refusedAnswerDetail(cause.detail)
-                    : cause.detail,
-              }),
+          Effect.catch((cause) =>
+            Effect.gen(function* () {
+              let detail = cause.detail ?? cause.message;
+              if (answer) {
+                const latest = Option.getOrUndefined(
+                  yield* toSendFailure(remote.get(record.threadId)),
+                );
+                // Not at the home, so this try saved and sent nothing.
+                if (latest && !heldPeerAnswer(latest, answer.id)) {
+                  detail = answer.retry
+                    ? unconfirmedAnswerDetail(detail)
+                    : refusedAnswerDetail(detail);
+                  if (!answer.retry) yield* answer.release;
+                }
+              }
+              return yield* new ThreadSendFailedError({ cause, detail });
+            }),
           ),
         );
       if (claimed?.reservation && !queued && !duplicate) {

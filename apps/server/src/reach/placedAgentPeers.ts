@@ -44,7 +44,7 @@ import {
   refusedAnswerDetail,
   peerWindow,
 } from "../orchestration/agentPeers.ts";
-import { peerAnswerAttempt } from "../orchestration/peerAnswerAttempt.ts";
+import { heldPeerAnswer, peerAnswerAttempt } from "../orchestration/peerAnswerAttempt.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { capAgentReadTurns } from "../mcp/toolkits/agents/agentScope.ts";
 import { AgentReadInput } from "../mcp/toolkits/agents/tools.ts";
@@ -76,6 +76,8 @@ const Input = Schema.Union([
     question: Schema.String,
     // The latest attempt the sender recorded as sent.
     recorded: Schema.optionalKey(Schema.Number),
+    // The sender does not know whether an earlier try arrived.
+    retry: Schema.optionalKey(Schema.Literal(true)),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -309,6 +311,18 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       const messageId = answer
         ? peerAnswerId(threadId, caller.threadId, answer.answerTo, attempt)
         : agentPeerMessageId(threadId, ThreadId.make(caller.threadId), request.requestId);
+      // It already arrived or waits, whatever happened to the recipient since.
+      const held = answer && record && heldPeerAnswer(record, messageId);
+      if (held)
+        return {
+          threadId,
+          title,
+          queued: held === "waiting",
+          duplicate: true,
+          coordinatorNotified: false,
+          machine,
+          ...sent,
+        };
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       let queued = false;
       if (record) {
@@ -324,10 +338,16 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             receiptId: messageId,
           })
           .pipe(
-            Effect.mapError((error) =>
-              answer && error.turnRefused
-                ? opFailed(refusedAnswerDetail(error.detail), true)
-                : error,
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                if (!answer) return yield* error;
+                const latest = Option.getOrUndefined(yield* remote.get(record.threadId));
+                if (!latest || heldPeerAnswer(latest, messageId)) return yield* error;
+                return yield* opFailed(
+                  answer.retry ? error.detail : refusedAnswerDetail(error.detail),
+                  true,
+                );
+              }),
             ),
           );
         queued = receipt.queued;
