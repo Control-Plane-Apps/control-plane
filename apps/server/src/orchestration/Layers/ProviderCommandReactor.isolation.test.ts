@@ -519,7 +519,7 @@ describe("ProviderCommandReactor thread isolation", () => {
 
   /** Message 1's start is interrupted, and `during` runs while that start cleans up. */
   const interruptedStart = (
-    during: Effect.Effect<unknown, unknown, OrchestrationEngineService>,
+    during: ReturnType<typeof sendMessage>,
     options: Pick<NonNullable<Parameters<typeof makeProvider>[0]>, "isBusy"> & {
       readonly onRestart?: Effect.Effect<void>;
     } = {},
