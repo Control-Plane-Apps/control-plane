@@ -34,12 +34,7 @@ import {
 } from "./ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
-import {
-  PREVIEW_KEY_LIMIT,
-  previewMarks,
-  PROJECT_QUESTION_START,
-  questionKeyRows,
-} from "../answerMarks.ts";
+import { questionKeyRows } from "../answerMarks.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { encodeThreadDetailPageCursor } from "../threadDetailCursor.ts";
 import { projectThreadDetailSnapshot } from "../ActivityPayloadProjection.ts";
@@ -238,7 +233,7 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
   }).pipe(Effect.provide(layer));
 });
 
-it.effect("looks up answer marks for a coordinator's preview only when its reply has some", () => {
+it.effect("hides lines shaped like answer marks in a coordinator's preview without a query", () => {
   const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
     Layer.provide(ThreadBackgroundLiveness.layer),
     Layer.provide(ThreadPlanProgress.layer),
@@ -262,8 +257,7 @@ it.effect("looks up answer marks for a coordinator's preview only when its reply
       VALUES (${thread},'turn','reply','completed',${now},${now},'[]')`;
     yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
       WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 100)
-      SELECT printf('ask-%08d', n), ${thread}, NULL, 'user',
-        CASE WHEN n = 99 THEN 'Hello' ELSE ${PROJECT_QUESTION_START} || 'A"' END, 0, ${now}, ${now} FROM ids
+      SELECT printf('ask-%08d', n), ${thread}, NULL, 'user', 'Hello', 0, ${now}, ${now} FROM ids
       UNION ALL SELECT 'reply', ${thread}, 'turn', 'assistant', '', 0, ${now}, ${now}`;
     const read = Effect.fnUntraced(function* (reply: string) {
       yield* sql`UPDATE projection_thread_messages SET text=${reply} WHERE message_id='reply'`;
@@ -281,27 +275,15 @@ it.effect("looks up answer marks for a coordinator's preview only when its reply
     assert.strictEqual(ordinary.text, "The answer 00000001] and [answers are ready.");
     assert.deepStrictEqual([ordinary.single, ordinary.list], [plain.single, plain.list]);
 
-    // A real mark goes, one that only looks real stays. The list reuses the first lookup.
     const marked = yield* read(
-      "[answer 00000001]\nPort 4100.\n[/answer 00000001]\n[answer 00000099]",
+      ["[answer 00000001]", "Port 4100.", "[/answer 00000001]", "[answer 00000099]", "x [answer a]"]
+        .concat("```", "[answer 00000001]", "```")
+        .join("\n"),
     );
     assert.include(marked.text, "Port 4100.");
-    assert.notInclude(marked.text, "00000001");
-    assert.include(marked.text, "[answer 00000099]");
-    assert.deepStrictEqual([marked.single, marked.list], [plain.single + 1, plain.list]);
-
-    // Many made-up marks still cost one lookup of a few keys. A mark past them is hidden.
-    const made = Array.from(
-      { length: 300 },
-      (_, n) => `[answer fake${String(n).padStart(4, "0")}]`,
-    );
-    const many = yield* read(made.join("\n"));
-    assert.include(many.text, "[answer fake0000]");
-    assert.deepStrictEqual([many.single, many.list], [plain.single + 1, plain.list]);
-    const isMark = yield* previewMarks(sql, thread, ["[answer 00000001]", ...made].join("\n"));
-    assert.isTrue(isMark?.("00000001"));
-    assert.isFalse(isMark?.(`fake${String(PREVIEW_KEY_LIMIT - 2).padStart(4, "0")}`));
-    assert.isTrue(isMark?.(`fake${String(PREVIEW_KEY_LIMIT - 1).padStart(4, "0")}`));
+    assert.include(marked.text, "x [answer a]");
+    assert.notInclude(marked.text, "00000099");
+    assert.deepStrictEqual([marked.single, marked.list], [plain.single, plain.list]);
 
     const plan = yield* sql<{
       detail: string;

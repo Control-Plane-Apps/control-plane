@@ -184,22 +184,9 @@ export const questionKeys = (
         Effect.orElseSucceed(() => new Set(keys)),
       );
 
-/** Most keys looked up for one preview, so a reply full of made-up marks stays cheap. */
-export const PREVIEW_KEY_LIMIT = 32;
-
-/**
- * Which marks to hide in a preview's source. Null, without a read, when it has
- * none. Past the limit every mark is hidden, since a real one must not show.
- */
-export const previewMarks = (sql: SqlClient.SqlClient, threadId: string, source: string) => {
-  const keys = [...new Set(new ShownReply().keysIn(source))];
-  if (keys.length === 0) return Effect.succeed(null);
-  const checked = keys.slice(0, PREVIEW_KEY_LIMIT);
-  return Effect.map(
-    questionKeys(sql, threadId, checked),
-    (known) => (key: string) => known.has(key) || !checked.includes(key),
-  );
-};
+/** A preview's text without any line shaped like a mark, whoever's key it has. Reads nothing. */
+export const withoutMarkLines = (text: string, partial: boolean) =>
+  withoutMarks(text, () => true, partial);
 
 /** The thread's oldest question, or null. Reads message text only for requests that want a reply. */
 export const firstQuestion = (sql: SqlClient.SqlClient, threadId: string) =>
@@ -254,6 +241,10 @@ export const shownMessages = <M extends ShownMessage>(
     let changed = false;
     const shown: Array<M> = [];
     for (const message of messages) {
+      if (keys.size === 0 && message.role !== "user" && !message.streaming) {
+        shown.push(message);
+        continue;
+      }
       let text =
         message.role === "user"
           ? shownQuestion(message.id, message.text)
