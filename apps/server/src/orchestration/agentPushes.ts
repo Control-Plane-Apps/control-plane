@@ -543,6 +543,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 
   // Only a registry failure after the ordinary retry can authorize another
   // start. Its own sequence names a single-use receipt across restarts.
+  // Keep the unary plus on m.message_id here and in pendingDelivery. A bare TEXT
+  // column compares with TEXT affinity, which the index expression does not have,
+  // so SQLite skips idx_orch_events_turn_start_failed and parses every activity
+  // event in the thread for each failed delivery.
   const deferredSequence = sql`(
     SELECT f.sequence FROM orchestration_events f
     JOIN orchestration_command_receipts retry
@@ -551,7 +555,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
       AND json_valid(f.payload_json)
       AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
-      AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
+      AND json_extract(f.payload_json, '$.activity.payload.requestId') = +m.message_id
       AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred'
       AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts used
         WHERE used.command_id = ${REGISTRY_RETRY_PREFIX} || f.sequence)
@@ -606,7 +610,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             WHERE f.aggregate_kind = 'thread' AND f.stream_id = m.thread_id AND f.event_type = 'thread.activity-appended'
               AND json_valid(f.payload_json)
               AND json_extract(f.payload_json, '$.activity.kind') = 'provider.turn.start.failed'
-              AND json_extract(f.payload_json, '$.activity.payload.requestId') = m.message_id
+              AND json_extract(f.payload_json, '$.activity.payload.requestId') = +m.message_id
               AND json_extract(f.payload_json, '$.activity.payload.resultDelivery') = 'registry-deferred')
       )
       -- A Stop during spawn also produces a start failure. A retry
@@ -676,8 +680,6 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       FROM projection_thread_messages m
       JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE m.thread_id = ${threadId} AND m.message_id GLOB ${pushPattern} AND ${isDelivery}
-        AND NOT EXISTS (SELECT 1 FROM projection_turns t
-          WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
         AND (${pendingDelivery({ threadId })} OR (${notStarted} AND (
           SELECT result_sequence FROM orchestration_command_receipts
           WHERE command_id = m.message_id) > COALESCE((
@@ -685,6 +687,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             WHERE aggregate_kind = 'thread' AND stream_id = ${threadId} AND sequence < ${closedAt}
               AND event_type IN ('thread.settled','thread.session-stop-requested','thread.turn-interrupt-requested')
           ), 0)))
+        -- Last, because no index covers pending_message_id: each check reads all
+        -- of the thread's turns, and most pushes are ruled out above.
+        AND NOT EXISTS (SELECT 1 FROM projection_turns t
+          WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
       ORDER BY m.rowid
     `,
   });

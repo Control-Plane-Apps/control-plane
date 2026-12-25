@@ -1,8 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type {
-  OrchestrationThreadActivity,
-  OrchestrationThreadDetailSnapshot,
-} from "@cp/contracts";
+import type { OrchestrationThreadActivity, OrchestrationThreadDetailSnapshot } from "@cp/contracts";
 import {
   hasCheckpointedEdit,
   markActivitiesProjected,
@@ -50,6 +47,27 @@ describe("projectActivityPayload", () => {
     // Slimming itself still applies to data.
     const data = payload.data as Record<string, unknown>;
     expect(data.somethingClientNeverReads).toBeUndefined();
+  });
+
+  it("keeps what a coordinator's live line needs, through repeated projection", () => {
+    const hint = (itemType: string, toolName: string, input: Record<string, unknown>) => {
+      const once = projectActivityPayload(activity({ itemType, data: { toolName, input } }));
+      const twice = projectActivityPayload(once);
+      expect(twice.payload).toEqual(once.payload);
+      const data = (once.payload as { data: Record<string, unknown> }).data;
+      if (itemType !== "mcp_tool_call") expect(data.input).toBeUndefined();
+      return data.activityHint;
+    };
+    expect(hint("command_execution", "Bash", { command: "ls", description: "List files" })).toEqual(
+      { description: "List files" },
+    );
+    expect(hint("command_execution", "Bash", { command: "ls" })).toBeUndefined();
+    expect(
+      hint("collab_agent_tool_call", "mcp__cplane__cp_agent_message", { to: "Site", message: "m" }),
+    ).toEqual({ agent: "Site" });
+    expect(
+      hint("collab_agent_tool_call", "Agent", { title: "x", prompt: "private" }),
+    ).toBeUndefined();
   });
 
   it("keeps a bounded Codex command output summary", () => {

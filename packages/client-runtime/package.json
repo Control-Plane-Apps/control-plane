@@ -242,6 +242,10 @@
       "types": "./src/state/subagentRuntime.ts",
       "default": "./src/state/subagentRuntime.ts"
     },
+    "./state/coordinator-activity": {
+      "types": "./src/state/coordinatorActivity.ts",
+      "default": "./src/state/coordinatorActivity.ts"
+    },
     "./state/session-activity": {
       "types": "./src/state/sessionActivity.ts",
       "default": "./src/state/sessionActivity.ts"

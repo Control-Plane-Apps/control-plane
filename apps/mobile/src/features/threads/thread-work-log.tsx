@@ -66,6 +66,12 @@ import {
   workEntryRowToolIcon,
   workEntryViewedImagePath,
 } from "@cp/client-runtime/work-log/presentation";
+import {
+  coordinatorActivityElapsed,
+  holdCoordinatorActivity,
+  type CoordinatorActivity,
+} from "@cp/client-runtime/state/coordinator-activity";
+import { formatDuration } from "@cp/shared/orchestrationTiming";
 import { resolveWorkGroupScrollAnchor } from "@cp/client-runtime/work-log/scroll-anchor";
 import {
   WORK_LOG_GLYPH_SIZE,
@@ -231,6 +237,8 @@ export function ShimmeringWorkContent(props: {
   readonly showIcon: boolean;
   readonly themeAppearance?: "light" | "dark";
   readonly toolIcon?: ToolActivityIcon;
+  /** Still text after the label, outside the shimmer. */
+  readonly trailing?: ReactNode;
 }) {
   const [labelBoxWidth, setLabelBoxWidth] = useState(0);
   const [textWidth, setTextWidth] = useState(0);
@@ -356,6 +364,7 @@ export function ShimmeringWorkContent(props: {
           </Animated.View>
         ) : null}
       </View>
+      {props.trailing}
     </View>
   );
 }
@@ -1152,14 +1161,52 @@ export const ThreadAgentSpawnCard = memo(function ThreadAgentSpawnCard(props: {
   );
 });
 
+/** The step to show now: steady across quick calls, gone when `next` clears. */
+function useHeldCoordinatorActivity(next: CoordinatorActivity | null) {
+  const [held, setHeld] = useState(() => holdCoordinatorActivity(null, next, Date.now()));
+  useEffect(() => {
+    setHeld((current) => holdCoordinatorActivity(current, next, Date.now()));
+  }, [next]);
+  useEffect(() => {
+    if (held.wakeAt === null) return;
+    const id = setTimeout(
+      () => setHeld((current) => holdCoordinatorActivity(current, next, Date.now())),
+      // Timers can fire a moment early, which would leave the label stuck.
+      Math.max(0, held.wakeAt - Date.now()) + 20,
+    );
+    return () => clearTimeout(id);
+  }, [held, next]);
+  return next === null ? null : held.shown;
+}
+
+/** Quiet running time beside a step that has taken a while. */
+function LiveStepElapsed(props: { readonly activity: CoordinatorActivity }) {
+  const [now, setNow] = useState(() => Date.now());
+  const ticking = props.activity.running && props.activity.startedAt !== null;
+  useEffect(() => {
+    if (!ticking) return;
+    const id = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [ticking]);
+  const elapsed = coordinatorActivityElapsed(props.activity, now);
+  return elapsed === null ? null : (
+    <Text className="shrink-0 text-base tabular-nums text-foreground-muted">
+      {formatDuration(elapsed)}
+    </Text>
+  );
+}
+
 export function ThreadThinkingRow(props: {
+  readonly activity: CoordinatorActivity | null;
   readonly rowSizing: ReturnType<typeof deriveThreadWorkLogSizing>;
   readonly iconSubtleColor: ColorValue;
 }) {
+  const held = useHeldCoordinatorActivity(props.activity);
+  const label = held?.label ?? "Thinking";
   return (
     <View
       accessible
-      accessibilityLabel="Thinking"
+      accessibilityLabel={label}
       className="-mx-1 min-h-8 flex-row items-center px-1.5 py-0"
       style={{
         minHeight: props.rowSizing.estimatedRowHeight,
@@ -1170,8 +1217,9 @@ export function ThreadThinkingRow(props: {
       <ShimmeringWorkContent
         key={props.rowSizing.textSizeKey}
         iconSubtleColor={props.iconSubtleColor}
-        label="Thinking"
+        label={label}
         showIcon={false}
+        trailing={held ? <LiveStepElapsed activity={held} /> : null}
       />
     </View>
   );

@@ -393,3 +393,123 @@ it("offers retry only for the live, latest unanswered user message", () => {
       ?.retryable,
   ).toBe(false);
 });
+
+it("hides only a bare no-change reply to an agent in a coordinator conversation", () => {
+  const at = "2026-12-24T00:00:00Z";
+  const quietThread: QuietThreadState = {
+    revision: 0,
+    readRevision: 0,
+    activeCount: 0,
+    items: [],
+    decisions: [],
+    history: [],
+    alertIds: [],
+    updatedAt: at,
+    activity: [{ id: "1", source: "Worker", action: "Agent turn", at, turnId: "t" }],
+  };
+  const report = {
+    id: "report",
+    role: "user",
+    source: { kind: "agent", quietOrigin: true },
+  };
+  const reply = { id: "reply", role: "assistant", turnId: "t", text: "No change." };
+  const shown = (
+    messages: Parameters<typeof quietMessageGroups>[0]["messages"],
+    state: QuietThreadState = quietThread,
+  ) =>
+    quietMessageGroups({ coordinator: true, quietThread: state, messages }).visible.some(
+      (m) => m.id === "reply",
+    );
+
+  for (const text of ["No change.", "No change", " No change.\n"])
+    expect(shown([report, { ...reply, text }])).toBe(false);
+  // Streaming holds back a possible match, then shows it as soon as it differs.
+  for (const text of ["No", "No change", "No change."])
+    expect(shown([report, { ...reply, text, streaming: true }])).toBe(false);
+  expect(shown([report, { ...reply, text: "No changes", streaming: true }])).toBe(true);
+
+  for (const text of ["No", "no change.", "No change. The build failed.", "No change?", ""])
+    expect(shown([report, { ...reply, text }])).toBe(true);
+  expect(shown([report, { ...reply, attachments: [{}] }])).toBe(true);
+  // A reply to a person, a steered turn, a schedule or an unknown origin always shows.
+  const human = { id: "human", role: "user" };
+  expect(shown([human, { ...reply, turnId: "direct" }])).toBe(true);
+  expect(shown([report, human, reply])).toBe(true);
+  expect(shown([report, { ...reply, quiet: false }])).toBe(true);
+  expect(
+    shown([report, reply], {
+      ...quietThread,
+      activity: [
+        ...quietThread.activity,
+        { id: "2", source: "User", action: "Direct steer", at, turnId: "t" },
+      ],
+    }),
+  ).toBe(true);
+  expect(shown([{ ...report, source: { ...report.source, scheduleId: "brief" } }, reply])).toBe(
+    true,
+  );
+  expect(shown([report, { ...reply, turnId: "unknown" }])).toBe(true);
+  // An older page can start at the reply. The server's own marker still identifies it.
+  expect(shown([{ ...reply, quiet: true }], { ...quietThread, activity: [] })).toBe(false);
+  expect(quietMessageGroups({ coordinator: true, messages: [report, reply] }).visible).toHaveLength(
+    2,
+  );
+});
+
+it("keeps a no-change reply to a message sent into an agent's turn, even when no steer was recorded", () => {
+  const at = "2026-12-24T00:00:00Z";
+  const event = (turnId: string) => ({
+    id: turnId,
+    source: "Worker",
+    action: "Agent turn",
+    at,
+    turnId,
+  });
+  const quietThread: QuietThreadState = {
+    revision: 0,
+    readRevision: 0,
+    activeCount: 0,
+    items: [],
+    decisions: [],
+    history: [],
+    alertIds: [],
+    updatedAt: at,
+    activity: [event("t1"), event("t2")],
+  };
+  const report = (id: string) => ({
+    id,
+    role: "user",
+    source: { kind: "agent", quietOrigin: true },
+  });
+  const human = { id: "human", role: "user", turnId: null };
+  const says = (id: string, turnId: string, text: string) => ({
+    id,
+    role: "assistant",
+    turnId,
+    text,
+  });
+  const visible = (...messages: Parameters<typeof quietMessageGroups>[0]["messages"][number][]) =>
+    quietMessageGroups({ coordinator: true, quietThread, messages }).visible.map((m) => m.id);
+
+  const reply = says("reply", "t1", "No change.");
+  expect(visible(report("r1"), human, report("r2"), reply)).toEqual(["human", "reply"]);
+  // A first line before the tools does not settle it: the turn's last word still counts.
+  expect(
+    visible(report("r1"), human, says("first", "t1", "Checking now."), report("r2"), reply),
+  ).toEqual(["human", "first", "reply"]);
+  // Text from before the message is not an answer to it.
+  expect(
+    visible(report("r1"), says("early", "t1", "Working."), human, report("r2"), {
+      ...reply,
+      turnId: "t2",
+    }),
+  ).toEqual(["early", "human", "reply"]);
+  // Once answered, a later agent's turn is hidden again.
+  expect(
+    visible(report("r1"), human, reply, report("r2"), says("later", "t2", "No change.")),
+  ).toEqual(["human", "reply"]);
+  // An agent's note is not a person waiting for an answer.
+  expect(
+    visible({ id: "note", role: "user", source: { kind: "agent" } }, report("r1"), reply),
+  ).toEqual([]);
+});

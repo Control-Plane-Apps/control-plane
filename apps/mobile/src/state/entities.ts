@@ -1,16 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
 
 import { appAtomRegistry } from "./atom-registry";
-import type {
-  EnvironmentProject,
-  EnvironmentThreadShell,
-} from "@cp/client-runtime/state/shell";
-import type {
-  EnvironmentId,
-  ScopedProjectRef,
-  ScopedThreadRef,
-  ServerConfig,
-} from "@cp/contracts";
+import type { EnvironmentProject, EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import type { EnvironmentId, ScopedProjectRef, ScopedThreadRef, ServerConfig } from "@cp/contracts";
 import { Atom } from "effect/unstable/reactivity";
 
 import { environmentProjects } from "./projects";
@@ -58,6 +50,10 @@ export function useProjects(): ReadonlyArray<EnvironmentProject> {
 
 export function useThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
   return useAtomValue(environmentThreadShells.threadShellsAtom);
+}
+
+export function readThreadShells(): ReadonlyArray<EnvironmentThreadShell> {
+  return appAtomRegistry.get(environmentThreadShells.threadShellsAtom);
 }
 
 export function useProject(ref: ScopedProjectRef | null): EnvironmentProject | null {

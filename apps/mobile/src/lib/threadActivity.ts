@@ -19,6 +19,7 @@ import type {
   TurnId,
   UserInputQuestion,
 } from "@cp/contracts";
+import type { CoordinatorActivity } from "@cp/client-runtime/state/coordinator-activity";
 import { formatDuration } from "@cp/shared/orchestrationTiming";
 import {
   commandDetailRepeatsCommand,
@@ -205,6 +206,8 @@ export type ThreadFeedEntry =
       readonly id: string;
       readonly createdAt: string;
       readonly turnId: TurnId | null;
+      /** What a coordinator is doing, shown in place of "Thinking". */
+      readonly activity?: CoordinatorActivity | null;
     }
   | {
       /**
@@ -1808,6 +1811,7 @@ export function deriveThreadFeedPresentation(
   expandedTurnIds: ReadonlySet<TurnId>,
   expandedWorkGroupIds: ReadonlySet<string> = new Set(),
   activeWorkStartedAt: string | null = null,
+  coordinatorActivity: CoordinatorActivity | null = null,
 ): ThreadFeedEntry[] {
   const sourceFeed = feed.filter(
     (entry) =>
@@ -1918,7 +1922,7 @@ export function deriveThreadFeedPresentation(
           row.turnId === unsettledTurnId),
     )
   ) {
-    result.push(thinkingRow(activeWorkStartedAt, unsettledTurnId));
+    result.push(thinkingRow(activeWorkStartedAt, unsettledTurnId, coordinatorActivity));
   }
   return result;
 }
@@ -2078,9 +2082,23 @@ function groupConsecutiveReasoningMessages(
  */
 export const LIVE_ACTIVITY_ROW_ID = "live-activity-row";
 
-function thinkingRow(createdAt: string, turnId: TurnId | null) {
-  if (cachedThinkingRow?.createdAt !== createdAt || cachedThinkingRow.turnId !== turnId) {
-    cachedThinkingRow = { type: "thinking", id: LIVE_ACTIVITY_ROW_ID, createdAt, turnId };
+function thinkingRow(
+  createdAt: string,
+  turnId: TurnId | null,
+  activity: CoordinatorActivity | null,
+) {
+  if (
+    cachedThinkingRow?.createdAt !== createdAt ||
+    cachedThinkingRow.turnId !== turnId ||
+    cachedThinkingRow.activity !== activity
+  ) {
+    cachedThinkingRow = {
+      type: "thinking",
+      id: LIVE_ACTIVITY_ROW_ID,
+      createdAt,
+      turnId,
+      activity,
+    };
   }
   return cachedThinkingRow;
 }

@@ -1,5 +1,6 @@
 import { statusOpening } from "../status/phoneStatus.logic";
 import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
+import type { CoordinatorActivity } from "@cp/client-runtime/state/coordinator-activity";
 import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import {
   quietDraftChanged,
@@ -159,6 +160,7 @@ export interface ThreadDetailScreenProps {
   readonly checkpoints: ThreadFeedProps["checkpoints"];
   readonly proposedPlans: ThreadFeedProps["proposedPlans"];
   readonly activeWorkStartedAt: string | null;
+  readonly coordinatorActivity: CoordinatorActivity | null;
   readonly sessionActivity: SessionActivityLabel;
   /**
    * The server has not created this thread yet. "preparing" runs while the
@@ -1137,6 +1139,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             agentLabel={agentLabel}
             latestTurn={props.selectedThread.latestTurn}
             activeWorkStartedAt={props.activeWorkStartedAt}
+            coordinatorActivity={props.coordinatorActivity}
             listRef={listRef}
             freeze={freeze}
             anchorMessageId={anchorMessageId}

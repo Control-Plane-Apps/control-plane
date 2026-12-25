@@ -12,7 +12,8 @@ import {
   type AssistantNeedsYouEntry,
 } from "@cp/contracts";
 import type { ChatMessage } from "../../types";
-import type { WorkLogEntry } from "../../session-logic";
+import { deriveTimelineEntries, type WorkLogEntry } from "../../session-logic";
+import { deriveMessagesTimelineRows } from "../chat/MessagesTimeline.logic";
 import { quietTimeline, quietState, matchDecision } from "./quietThread.logic";
 
 const plain = (view: { work: readonly WorkLogEntry[] }) =>
@@ -695,4 +696,39 @@ it("shows Thinking only for a live coordinator turn, never for an idle session o
   expect(coordinatorThinkingSince({ ...turn, completedAt: at })).toBeNull();
   expect(coordinatorThinkingSince({ ...turn, state: "completed" })).toBeNull();
   expect(coordinatorThinkingSince(undefined)).toBeNull();
+});
+
+it("keeps one live row for a coordinator's steps and none after the turn", () => {
+  const turnId = TurnId.make("live");
+  const work = [
+    {
+      id: "call",
+      createdAt: at,
+      turnId,
+      label: "Command run",
+      tone: "tool" as const,
+      itemType: "command_execution" as const,
+      toolLifecycleStatus: "inProgress" as const,
+      sourceActivityKind: "tool.updated" as const,
+      toolData: { command: "pnpm test" },
+    },
+  ];
+  const view = quietTimeline(state, [message("ask", "user", "live")], work);
+  expect(view.work).toEqual([]);
+  const rows = (isWorking: boolean) =>
+    deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntries([...view.messages], [], [...view.work]),
+      latestTurn: {
+        turnId,
+        state: isWorking ? "running" : "completed",
+        startedAt: at,
+        completedAt: isWorking ? null : at,
+      },
+      isWorking,
+      activeTurnStartedAt: isWorking ? at : null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    }).map((row) => row.kind);
+  expect(rows(true)).toEqual(["message", "thinking"]);
+  expect(rows(false)).toEqual(["message"]);
 });

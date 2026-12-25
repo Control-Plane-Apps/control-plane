@@ -2,6 +2,7 @@ import { StatusToggle } from "../status/PhoneStatusIcons";
 import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
 import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
 import { phoneHeaderTarget, phoneBoard, statusHeaderItems } from "../status/phoneStatus.logic";
+import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
 import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
@@ -54,7 +55,7 @@ import { Pressable, Alert, Platform, ScrollView, useWindowDimensions, View } fro
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
 import { remoteAgentConnectionHint } from "@cp/client-runtime/state/assistants";
-import { useProjects } from "../../state/entities";
+import { readThreadShells, useProjects } from "../../state/entities";
 import { useEnvironmentShellState } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
 import { clearPendingThreadCreationOutcome } from "../../state/pending-thread-creation";
@@ -640,6 +641,29 @@ function ThreadRouteContent(
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeConnectionError = routeEnvironmentRuntime?.connectionError ?? null;
+  // A lost connection leaves the last turn looking live, so claim nothing then.
+  const coordinatorSince =
+    quietHistory && routeConnectionState === "connected"
+      ? coordinatorThinkingSince(selectedThreadDetail?.latestTurn)
+      : null;
+  const coordinatorLive = coordinatorSince !== null;
+  const liveCoordinatorActivity = useMemo(
+    () =>
+      coordinatorLive && selectedThreadDetail
+        ? coordinatorActivity({
+            activities: selectedThreadDetail.activities,
+            turn: selectedThreadDetail.latestTurn,
+            sessionActivity: composer.sessionActivity,
+            agentTitle: (id) =>
+              findAgentTitle(
+                id,
+                readThreadShells(),
+                selectedThreadProject ? [selectedThreadProject] : [],
+              ),
+          })
+        : null,
+    [coordinatorLive, selectedThreadDetail, composer.sessionActivity, selectedThreadProject],
+  );
   const selectedThreadWithDraftSettings = useMemo(
     () =>
       selectedThread
@@ -1350,11 +1374,8 @@ function ThreadRouteContent(
             selectedThreadFeed={shownFeed}
             checkpoints={selectedThreadDetail?.checkpoints ?? []}
             proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
-            activeWorkStartedAt={
-              quietHistory
-                ? coordinatorThinkingSince(selectedThreadDetail?.latestTurn)
-                : composer.activeWorkStartedAt
-            }
+            activeWorkStartedAt={quietHistory ? coordinatorSince : composer.activeWorkStartedAt}
+            coordinatorActivity={liveCoordinatorActivity}
             sessionActivity={quietHistory ? null : composer.sessionActivity}
             creationState={creationState}
             setupWorkingStartedAt={

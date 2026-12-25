@@ -1,3 +1,4 @@
+import type { CoordinatorActivity } from "@cp/client-runtime/state/coordinator-activity";
 import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import { QuietThread, type QuietProps } from "../quiet/QuietThread";
 import { DeployProgress } from "../quiet/DeployProgress";
@@ -202,6 +203,7 @@ import {
   type AssistantCitationRequest,
   type AssistantCitationTarget,
 } from "./AssistantCitationSource";
+import { LiveStepElapsed, useHeldCoordinatorActivity } from "./LiveStep";
 import { useAssistantCitationTarget, type CitationHistoryPage } from "./useAssistantCitationTarget";
 import {
   computeStableMessagesTimelineRows,
@@ -372,6 +374,7 @@ interface TimelineRowActivityState {
   isWorking: boolean;
   isPreparingWorktree: boolean;
   sessionActivity: SessionActivityLabel;
+  coordinatorActivity: CoordinatorActivity | null;
   isRevertingCheckpoint: boolean;
   latestTurnId: TurnId | null;
   unsettledTurnId: TurnId | null;
@@ -476,6 +479,8 @@ interface MessagesTimelineProps {
   isWorking: boolean;
   isPreparingWorktree?: boolean;
   sessionActivity?: SessionActivityLabel;
+  /** What the coordinator is doing, shown in place of "Thinking". */
+  coordinatorActivity?: CoordinatorActivity | null;
   activeTurnStartedAt: string | null;
   /** Live bootstrap progress for this thread, or null when none is tracked. */
   worktreeSetup?: WorktreeSetupSnapshot | null;
@@ -568,6 +573,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
   onOpenWorktreeSetupTerminal,
   isPreparingWorktree = false,
   sessionActivity = null,
+  coordinatorActivity = null,
   activeTurnStartedAt,
   agentPanelModel,
   onOpenAgents = NOOP_OPEN_AGENTS,
@@ -1282,6 +1288,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
       isWorking,
       isPreparingWorktree,
       sessionActivity,
+      coordinatorActivity,
       isRevertingCheckpoint,
       latestTurnId: latestTurn?.turnId ?? null,
       // The same value the row-derivation uses, so a block and the placeholder
@@ -1292,6 +1299,7 @@ export const MessagesTimeline = memo(function MessagesTimeline({
     [
       backgroundWorktreeSetup,
       sessionActivity,
+      coordinatorActivity,
       isRevertingCheckpoint,
       isWorking,
       isPreparingWorktree,
@@ -3001,7 +3009,14 @@ function ActivityGroupTimelineRow({
 }
 
 function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
-  const { sessionActivity, isPreparingWorktree } = use(TimelineRowActivityCtx);
+  // Keyed by turn, so a new turn never opens on the last one's label.
+  return <LiveThinkingRow key={row.createdAt} row={row} />;
+}
+
+function LiveThinkingRow({ row }: { row: Extract<TimelineRow, { kind: "thinking" }> }) {
+  const { sessionActivity, isPreparingWorktree, coordinatorActivity } = use(TimelineRowActivityCtx);
+  const held = useHeldCoordinatorActivity(coordinatorActivity);
+  const settingUp = row.settingUp === true || isPreparingWorktree;
   // One row and one label span for every phase, so setup, compaction and
   // thinking swap text in place with no height change.
   return (
@@ -3011,7 +3026,9 @@ function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "think
           settingUp: row.settingUp === true,
           isPreparingWorktree,
           sessionActivity,
+          coordinatorActivity: held?.label,
         })}
+        trailing={!settingUp && held ? <LiveStepElapsed activity={held} /> : null}
         active
       />
     </div>
@@ -3386,8 +3403,10 @@ function LiveActivityRow({
   toolIcon,
   failed = false,
   active = false,
+  trailing,
 }: {
   label: ReactNode;
+  trailing?: ReactNode;
   iconName?: WorkEntryIconName | undefined;
   toolIcon?: ToolActivityIcon | undefined;
   failed?: boolean;
@@ -3425,6 +3444,7 @@ function LiveActivityRow({
         </span>
       ) : null}
       <span className={cn("min-w-0 flex-1 truncate", animated && "text-shimmer")}>{label}</span>
+      {trailing}
       {showTrailingFailureMark ? (
         <XIcon aria-hidden className={cn("size-3 shrink-0", failedToolIconClassName)} />
       ) : null}
