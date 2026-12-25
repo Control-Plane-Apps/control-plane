@@ -70,6 +70,7 @@ import {
   mayHaveArrived,
   userNotice,
 } from "./failedSends.ts";
+import { writtenBody } from "../orchestration/undeliveredSends.ts";
 import { findAttempt } from "./attemptedResult.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -957,25 +958,33 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const id = supersededId(send.messageId);
           const createdAt = yield* nowIso;
           const { summary, detail } = droppedNotice(record.title, send.text);
-          yield* engine.dispatch({
-            type: "thread.activity.append",
-            commandId: CommandId.make(id),
-            threadId,
-            activity: {
-              id: EventId.make(id),
-              tone: "error",
-              kind: "agent-send.dropped",
-              summary,
-              payload: {
-                detail,
-                agentThreadId: record.threadId,
-                messageId: send.messageId,
+          if (mayHaveArrived(send))
+            yield* recordFailed(
+              record,
+              send,
+              threadId,
+              `"${record.title}" took on newer work while Control Plane was confirming this message, so it may have arrived. Check with cp_agent_read before you send it again: ${writtenBody(send.text)}`,
+            );
+          else
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId,
+              activity: {
+                id: EventId.make(id),
+                tone: "error",
+                kind: "agent-send.dropped",
+                summary,
+                payload: {
+                  detail,
+                  agentThreadId: record.threadId,
+                  messageId: send.messageId,
+                },
+                turnId: null,
+                createdAt,
               },
-              turnId: null,
               createdAt,
-            },
-            createdAt,
-          });
+            });
           yield* update(record, (latest) => ({
             ...latest,
             queuedSends: latest.queuedSends.filter((item) => item.messageId !== send.messageId),
@@ -1026,6 +1035,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         });
       }
       for (const send of failed) {
+        if (!send.decision)
+          yield* recordFailed(
+            record,
+            send,
+            local ? ThreadId.make(replyTo) : route.target,
+            send.failure!.reason,
+          );
         const claim = instructionClaim(record, send);
         if (claim === null) continue;
         // Releases the claim, so it does not count toward the instruction limit.
@@ -1048,10 +1064,25 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       const pushId = `${agentPushId(record.threadId, failure!.notice)}:undelivered:${replyTo}:${queuedAt}`;
       const title = `${record.title} (on ${record.machineLabel})`;
-      const text = failedNotice(record, failed);
+      // A settle already told the sender that these may or may not have arrived.
+      const known = new Set(
+        sql
+          ? (yield* sql<{ id: string }>`SELECT command_id AS id FROM orchestration_command_receipts
+              WHERE status='accepted' AND ${sql.in(
+                "command_id",
+                failed
+                  .filter((send) => send.failure!.uncertain && !send.decision)
+                  .map((send) => `cp-queued-waiting:${send.messageId}`),
+              )}`).map((row) => row.id)
+          : [],
+      );
+      const news = failed.filter((send) => !known.has(`cp-queued-waiting:${send.messageId}`));
+      const text = news.length ? failedNotice(record, news) : "";
       const sender = { id: record.threadId, title };
       const replyPath = [ThreadId.make(record.threadId)];
-      if (route.manager && !managerResultBlocked(route.manager, pushId)) {
+      if (!news.length) {
+        // Nothing new to say.
+      } else if (route.manager && !managerResultBlocked(route.manager, pushId)) {
         const queued = yield* queueManagerResult(store, engine, route.manager, {
           pushId,
           replyPath,
@@ -1157,6 +1188,82 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     return Option.getOrNull(yield* store.get(record.threadId));
   });
 
+  const shownStuck = new Set<string>();
+  /** Says once that a result or a user's message waits, because nobody can confirm it. */
+  const showStuck = Effect.fn("RemoteAgentBridge.showStuck")(function* (
+    record: RemoteAgentRecord,
+    send: RemoteAgentQueuedSend,
+    reason: string,
+  ) {
+    const route = yield* resolveRecipient(record, send.replyTo);
+    const threadId = send.decision
+      ? ThreadId.make(send.replyTo)
+      : route?.project.assistant?.coordinatorThreadId;
+    if (!threadId) return;
+    const id = `cp-queued-waiting:${send.messageId}`;
+    const createdAt = yield* nowIso;
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      commandId: CommandId.make(id),
+      threadId,
+      activity: {
+        id: EventId.make(id),
+        tone: "error",
+        kind: send.decision ? "user-message.waiting" : "agent-send.waiting",
+        summary: send.decision
+          ? `Your message to ${record.title} is not confirmed yet`
+          : `Result waiting for ${record.title}`,
+        payload: {
+          detail: `${reason} Control Plane keeps it and keeps trying.${
+            send.decision
+              ? `\n\nYour message: ${writtenBody(send.text)}`
+              : send.sender
+                ? ` Read the result of "${send.sender.title}" (${send.sender.id}) with cp_agent_read.`
+                : ""
+          }`,
+          agentThreadId: record.threadId,
+          messageId: send.messageId,
+        },
+        turnId: null,
+        createdAt,
+      },
+      createdAt,
+    });
+    shownStuck.add(send.messageId);
+  });
+
+  /**
+   * Records that Control Plane gave up on a message between agents. It says
+   * nothing about whether the message arrived, unlike `agent-send.dropped`.
+   */
+  const recordFailed = Effect.fnUntraced(function* (
+    record: RemoteAgentRecord,
+    send: RemoteAgentQueuedSend,
+    threadId: ThreadId,
+    detail: string,
+  ) {
+    const id = `cp-queued-failed:${send.messageId}`;
+    const createdAt = yield* nowIso;
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      commandId: CommandId.make(id),
+      threadId,
+      activity: {
+        id: EventId.make(id),
+        tone: "error",
+        kind: "agent-send.failed",
+        summary:
+          send.failure?.uncertain || mayHaveArrived(send)
+            ? `A message to ${record.title} may not have arrived`
+            : `A message to ${record.title} was not delivered`,
+        payload: { detail, agentThreadId: record.threadId, messageId: send.messageId },
+        turnId: null,
+        createdAt,
+      },
+      createdAt,
+    });
+  });
+
   // Dismiss marks an agent lost but leaves its queue so each sender hears
   // that its message was dropped. One notice per message, then dequeue.
   const dropDismissedQueue = (record: RemoteAgentRecord) =>
@@ -1183,7 +1290,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const sender = Option.getOrNull(
             yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
           );
-          if (sender && sender.archivedAt === null) {
+          if (sender && sender.archivedAt === null && mayHaveArrived(send)) {
+            yield* recordFailed(
+              current,
+              send,
+              sender.id,
+              `"${current.title}" was dismissed while Control Plane was confirming this message, so it may have arrived: ${writtenBody(send.text)}`,
+            );
+          } else if (sender && sender.archivedAt === null) {
             const id = `cp-remote-dismissed:${send.messageId}`;
             const createdAt = yield* nowIso;
             yield* engine.dispatch({
@@ -1842,11 +1956,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           if (
             manager &&
             next.replyTo === manager.threadId &&
-            (manager.waitId || manager.handoff || manager.state === "pending")
+            (manager.waitId ||
+              manager.handoff ||
+              manager.state === "pending" ||
+              // An unconfirmed Stop decides nothing yet, so the message keeps its place.
+              (manager.stoppingAt && manager.state === "open"))
           )
             continue;
           const permitted = manager
-            ? manager.state === "open" && !manager.stoppingAt && next.replyTo === manager.threadId
+            ? manager.state === "open" && next.replyTo === manager.threadId
             : route.target === next.replyTo && route.blockedManagerId === undefined;
           // Keep the result until the manager's machine can say why it is down.
           if (halt) {
@@ -1889,7 +2007,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           ) {
             // A stale pin or changed route cannot prove settlement.
             if (result) continue;
-            yield* remote.failQueued(record, thread, "The agent has another manager now.").pipe(
+            const reason =
+              next.replyTo !== record.creatorThreadId
+                ? "The agent has another manager now."
+                : "The manager that sent this was settled or closed.";
+            yield* remote.failQueued(record, thread, reason).pipe(
               Effect.catch((error) =>
                 Effect.logWarning("undeliverable message not marked", {
                   agentThreadId: record.threadId,
@@ -1905,7 +2027,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             Effect.logWarning("queued send to a remote agent was not started", {
               agentThreadId: record.threadId,
               detail: error.detail,
-            }),
+            }).pipe(
+              Effect.andThen(
+                error.stuck && !shownStuck.has(next.messageId)
+                  ? showStuck(record, next, error.detail)
+                  : Effect.void,
+              ),
+            ),
           ),
         );
       }

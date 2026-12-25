@@ -549,7 +549,11 @@ describe("RemoteAgentBridge delivery", () => {
               expect(restarted.peer.commands.map((c) => c.commandId)).toEqual(
                 refuseStep ? ids.slice(0, h.peer.commands.length) : ids,
               );
-              expect(restarted.pushes()).toEqual([]);
+              expect(restarted.pushes()).toHaveLength(refuseStep ? 0 : 1);
+              if (!refuseStep)
+                expect(restarted.pushes()[0]!.message.text).toMatch(
+                  /did not run[^]*was stopped[^]*Follow up/,
+                );
             }),
           );
         }
@@ -2898,6 +2902,10 @@ describe("RemoteAgentBridge routing", () => {
                     ),
                     source: { threadId: "child", threadTitle: "Helper" },
                   },
+                },
+                {
+                  threadId: COORDINATOR,
+                  message: { text: expect.stringMatching(/did not run[^]*was stopped[^]*Next\./) },
                 },
               ]);
             }),

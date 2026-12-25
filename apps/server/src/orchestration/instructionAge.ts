@@ -24,7 +24,9 @@ export const readServerStart = Effect.fn("readServerStart")(function* (sql: SqlC
   const before = DateTime.formatIso(DateTime.makeUnsafe(startedAt));
   const [row] = yield* sql<{ at: string }>`
     SELECT occurred_at AS at FROM orchestration_events
-    WHERE occurred_at < ${before} ORDER BY sequence DESC LIMIT 1`;
+    WHERE occurred_at < ${before} ORDER BY sequence DESC LIMIT 1`.pipe(
+    Effect.orElseSucceed(() => []),
+  );
   return { lastRun: row ? Date.parse(row.at) || null : null, startedAt } satisfies ServerStart;
 });
 

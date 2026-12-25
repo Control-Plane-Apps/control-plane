@@ -1,5 +1,6 @@
 import { haltDetail, isAsleep, isResting, sessionHalt } from "../orchestration/sessionStop.ts";
 import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
+import { readServerStart } from "../orchestration/instructionAge.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
  * The MCP handlers call this for any agent the registry knows; the bridge
@@ -10,6 +11,7 @@ import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
  */
 import {
   currentDecision,
+  decisionEnded,
   decisionScopeMatches,
   enqueueDecision,
   independentPeer,
@@ -49,6 +51,7 @@ import { CREATE_REFUSED, PeerError, type PeerCommand } from "./AgentMachineClien
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import {
+  ableSince,
   failuresBehind,
   instructionClaim,
   markFailed,
@@ -100,6 +103,8 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
   uncertain: Schema.optionalKey(Schema.Literal(true)),
   /** The machine answered with an error that does not say whether a retry can work. */
   unexplained: Schema.optionalKey(Schema.Literal(true)),
+  /** Kept in the queue, though nobody could confirm it for a while. Its sender is told once. */
+  stuck: Schema.optionalKey(Schema.Literal(true)),
   /**
    * `create`: nothing reached the peer and the record is gone, so the caller may
    * place the agent elsewhere. `start`: the peer thread may exist; only a retry
@@ -133,30 +138,37 @@ const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
   send.messageId.startsWith(`${REMOTE_SEND_PREFIX}${record.threadId}:result:`);
 
 /**
- * What stays queued once a manager is closed. Its requests are cancelled. A
- * finished worker's result is receipted here only, so the bridge sends it to
- * the coordinator. One that may have reached the manager stays unmarked until
- * the manager's machine has answered. A replaced message stays until its sender
- * has been told, and a message the user wrote until the user has.
+ * Ends the queue of a closed agent. What it never took is marked as failed, so
+ * each sender is told once. A finished worker's result is receipted here only,
+ * so the bridge sends it to the coordinator. One that may have reached the agent
+ * stays unmarked until its machine has answered.
  */
-const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled") =>
-  record.queuedSends
-    .filter((send) => isQueuedResult(record, send) || send.superseded || send.decision)
-    .map((send) =>
-      send.decision && !send.superseded
-        ? {
-            ...send,
-            superseded: true as const,
-            failure: {
-              reason: `The agent was ${reason} before it took this message.`,
-              notice: send.messageId,
-              ...(mayHaveArrived(send) ? { uncertain: true as const } : {}),
-            },
-          }
-        : send.superseded || send.baselineTurnId !== undefined
-          ? send
-          : { ...send, handover: send.handover ?? reason },
-    );
+const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled"): RemoteAgentRecord => {
+  const unsent = record.queuedSends.filter(
+    (send) => !isQueuedResult(record, send) && !send.superseded,
+  );
+  const marked = markFailed(
+    record,
+    unsent[0]?.messageId ?? "",
+    new Map(
+      unsent.map((send) => [
+        send.messageId,
+        {
+          reason: `The agent was ${reason} before it took this message.`,
+          ...(mayHaveArrived(send) ? { uncertain: true as const } : {}),
+        },
+      ]),
+    ),
+  );
+  return {
+    ...marked,
+    queuedSends: marked.queuedSends.map((send) =>
+      send.superseded || send.baselineTurnId !== undefined
+        ? send
+        : { ...send, handover: send.handover ?? reason },
+    ),
+  };
+};
 
 /**
  * Marks requests that waited through a settle as out of date. Results still
@@ -425,7 +437,8 @@ export function remoteSettlementBlocked(record: RemoteAgentRecord): boolean {
     record.state === "pending" ||
     record.state === "lost" ||
     record.inFlight !== null ||
-    record.queuedSends.length > 0 ||
+    // A message Control Plane gave up on is only owed a report, which goes out either way.
+    record.queuedSends.some((send) => !send.failure) ||
     record.stoppingAt != null ||
     record.handoff != null ||
     record.waitId != null ||
@@ -604,6 +617,7 @@ const make = Effect.gen(function* () {
     );
   const machines = yield* AgentMachines;
   const store = yield* RemoteAgentStore;
+  const server = yield* readServerStart(sql);
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 
   const storeFailed = () => new RemoteAgentError({ detail: "Could not read the remote agents." });
@@ -2134,12 +2148,11 @@ const make = Effect.gen(function* () {
       if (record.state === "pending" && record.createAttempted === false) {
         yield* store
           .update(record.threadId, (current) => ({
-            ...current,
+            ...handOver(current, "stopped"),
             state: "settled",
             endedAt: createdAt,
             stoppingAt: null,
             inFlight: null,
-            queuedSends: [],
           }))
           .pipe(Effect.mapError(storeFailed));
         return { stopped: true, archived: false };
@@ -2197,9 +2210,8 @@ const make = Effect.gen(function* () {
         );
         yield* store
           .update(record.threadId, (current) => ({
-            ...current,
+            ...handOver(current, "stopped"),
             stoppingAt: null,
-            queuedSends: handOver(current, "stopped"),
             state: "settled",
             archiveConfirmed: true,
             endedAt: createdAt,
@@ -2209,13 +2221,12 @@ const make = Effect.gen(function* () {
       } else {
         yield* store
           .update(record.threadId, (current) => ({
-            ...current,
+            ...handOver(current, "stopped"),
             ...(current.state === "pending"
               ? { state: "settled" as const, endedAt: createdAt }
               : {}),
             stoppingAt: null,
             inFlight: null,
-            queuedSends: handOver(current, "stopped"),
           }))
           .pipe(Effect.mapError(storeFailed));
       }
@@ -2253,9 +2264,8 @@ const make = Effect.gen(function* () {
       }
       yield* store
         .update(record.threadId, (current) => ({
-          ...current,
+          ...handOver(current, "settled"),
           state: "settled",
-          queuedSends: handOver(current, "settled"),
           ...(options.archive ? { archiveConfirmed: true as const } : {}),
           endedAt: createdAt,
           ...(current.waitId ? { waitId: null } : {}),
@@ -2954,17 +2964,60 @@ const make = Effect.gen(function* () {
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
 
-  // When this server first saw a head it could not explain. A restart starts over.
-  const unresolved = new Map<string, number>();
-  const unresolvedTooLong = (messageId: string) =>
+  // When this server first saw a head it could not explain. A restart starts
+  // over, and so does any poll that got a clear answer about the head.
+  const unresolved = new Map<string, { since: number; seen: boolean }>();
+  /** Whether the head stayed unexplained for 5 minutes in which the agent could run it. */
+  const unresolvedTooLong = (messageId: string, record: RemoteAgentRecord, view: PeerThreadView) =>
     DateTime.now.pipe(
       Effect.map((time) => {
         const now = DateTime.toEpochMillis(time);
-        const since = unresolved.get(messageId) ?? now;
-        unresolved.set(messageId, since);
+        const since = Math.max(
+          unresolved.get(messageId)?.since ?? now,
+          Math.min(now, ableSince(record, view) ?? now),
+        );
+        unresolved.set(messageId, { since, seen: true });
         return now - since >= UNRESOLVED_HEAD_MS;
       }),
     );
+  const isStuck = (messageId: string, now: number) => {
+    const entry = unresolved.get(messageId);
+    return entry !== undefined && now - entry.since >= UNRESOLVED_HEAD_MS;
+  };
+  /** A result or something the user wrote waits for as long as it takes. */
+  const neverGivenUp = (record: RemoteAgentRecord, send: QueuedSend) =>
+    send.decision !== undefined || isQueuedResult(record, send);
+
+  /** Lets the messages behind a stuck head go first, unless they are all stuck too. */
+  const letOthersPass = Effect.fnUntraced(function* (record: RemoteAgentRecord, head: QueuedSend) {
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    if (
+      !record.queuedSends.some(
+        (send) =>
+          send.messageId !== head.messageId &&
+          !send.superseded &&
+          !send.handover &&
+          !isStuck(send.messageId, now),
+      )
+    )
+      return;
+    yield* store
+      .update(record.threadId, (latest) =>
+        samePlacement(latest, record) &&
+        !latest.inFlight &&
+        latest.queuedSends[0]?.messageId === head.messageId
+          ? {
+              ...latest,
+              queuedSends: [
+                ...latest.queuedSends.slice(1).filter((send) => !send.superseded),
+                latest.queuedSends[0],
+                ...latest.queuedSends.filter((send) => send.superseded),
+              ],
+            }
+          : latest,
+      )
+      .pipe(Effect.mapError(storeFailed));
+  });
 
   /** The manager behind a queued request, or why that request can never start. */
   const queuedManager = Effect.fnUntraced(function* (child: RemoteAgentRecord, send: QueuedSend) {
@@ -2995,16 +3048,26 @@ const make = Effect.gen(function* () {
   /**
    * Runs the head once. A final refusal marks it, and whatever behind it can no
    * longer be delivered, in one registry write, and still fails so the caller can
-   * log it. The bridge then tells the senders.
+   * log it. The bridge then tells the senders. A result or a user's message that
+   * nobody can confirm stays queued behind the others instead.
    */
-  const runQueued: RemoteAgentsShape["startQueued"] = (record, view, shell) =>
-    startQueued(record, view, shell).pipe(
+  const runQueued: RemoteAgentsShape["startQueued"] = (record, view, shell) => {
+    const id = record.queuedSends[0]?.messageId ?? "";
+    const entry = unresolved.get(id);
+    if (entry) entry.seen = false;
+    return startQueued(record, view, shell).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const head = record.queuedSends[0];
           if (!head) return yield* error;
-          const final =
-            error.final || (error.unexplained && (yield* unresolvedTooLong(head.messageId)));
+          const tooLong =
+            (error.unexplained || error.uncertain) &&
+            (yield* unresolvedTooLong(head.messageId, record, view));
+          if (tooLong && neverGivenUp(record, head)) {
+            yield* letOthersPass(record, head);
+            return yield* new RemoteAgentError({ detail: error.detail, stuck: true });
+          }
+          const final = error.final || tooLong;
           if (!final) return yield* error;
           yield* failHead(
             record,
@@ -3020,7 +3083,13 @@ const make = Effect.gen(function* () {
           return yield* error;
         }),
       ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (!unresolved.get(id)?.seen) unresolved.delete(id);
+        }),
+      ),
     );
+  };
 
   const failHead = Effect.fnUntraced(function* (
     record: RemoteAgentRecord,
@@ -3033,7 +3102,10 @@ const make = Effect.gen(function* () {
     );
     const head = record.queuedSends[0];
     if (!current || !head || current.queuedSends[0]?.messageId !== head.messageId) return;
-    const reasons = yield* failuresBehind(sql, current, view);
+    const manager = Option.getOrNull(
+      yield* store.get(head.replyTo).pipe(Effect.mapError(storeFailed)),
+    );
+    const reasons = yield* failuresBehind(sql, current, view, manager, server);
     // Only a recorded refusal proves that an earlier attempt did not arrive.
     reasons.set(
       head.messageId,
@@ -3061,7 +3133,8 @@ const make = Effect.gen(function* () {
       );
       const next = current?.queuedSends[0];
       if (!current || !next || current.inFlight || next.messageId !== expected.messageId) return;
-      if (next.handover) return;
+      // A Stop may have ended it since the caller looked.
+      if (next.handover || next.superseded) return;
       if (!samePlacement(current, record) || next.managedOneOff !== expected.managedOneOff)
         return yield* placementChanged();
       const answer = next.text.startsWith(answerPrefix);
@@ -3276,7 +3349,7 @@ const make = Effect.gen(function* () {
           ) {
             // Keep the attempt as a barrier for dependent work. Only an
             // unrelated immediate peer may advance, through normal admission.
-            if (yield* unresolvedTooLong(next.messageId))
+            if (yield* unresolvedTooLong(next.messageId, current, view))
               return yield* new RemoteAgentError({
                 detail:
                   "It may or may not have arrived, and the agent's machine cannot confirm it.",
@@ -3315,7 +3388,7 @@ const make = Effect.gen(function* () {
             Effect.mapError(storeFailed),
           ));
         if (outdated && !attempted)
-          return yield* cannotStart("The user's decision changed before this could be delivered.");
+          return yield* cannotStart(decisionEnded(current, next.decision!));
         if (repeated || outdated) {
           yield* store
             .update(current.threadId, (latest) =>
@@ -3525,9 +3598,8 @@ const make = Effect.gen(function* () {
                   const endedAt = yield* nowIso;
                   yield* store
                     .update(current.threadId, (latest) => ({
-                      ...latest,
+                      ...handOver(latest, "stopped"),
                       stoppingAt: null,
-                      queuedSends: handOver(latest, "stopped"),
                       state: "settled",
                       archiveConfirmed: true,
                       endedAt,
