@@ -37,6 +37,7 @@ import {
 import { OrchestrationEventStore } from "../../persistence/Services/OrchestrationEventStore.ts";
 import { ProjectionPendingApprovalRepository } from "../../persistence/Services/ProjectionPendingApprovals.ts";
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
+import { isBackgroundSessionSet } from "../backgroundTurns.ts";
 import { withStatus } from "../statusDecider.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
 import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
@@ -1549,13 +1550,16 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
 
         case "thread.session-set": {
           const turnId = event.payload.session.activeTurnId;
+          // No message started this turn, so one that is waiting keeps waiting.
+          const background = isBackgroundSessionSet(event.commandId);
           if (turnId === null || event.payload.session.status !== "running") {
             if (
-              (event.payload.session.status === "ready" &&
+              !background &&
+              ((event.payload.session.status === "ready" &&
                 event.commandId?.startsWith("server:provider-session-set:") === true) ||
-              event.payload.session.status === "error" ||
-              event.payload.session.status === "stopped" ||
-              event.payload.session.status === "interrupted"
+                event.payload.session.status === "error" ||
+                event.payload.session.status === "stopped" ||
+                event.payload.session.status === "interrupted")
             ) {
               // Ready may precede provider adoption. Keep only a request
               // awaiting a result, and still settle earlier running turns.
@@ -1575,7 +1579,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             // Leaving the "running" session status is the turn-end signal:
             // settle still-running turns so their duration reflects the whole
             // turn rather than the last assistant message.
-            const settledTurnState = settledTurnStateForSessionStatus(event.payload.session.status);
+            // A background turn that ends in "starting" gave way to its waiting message.
+            const settledTurnState =
+              settledTurnStateForSessionStatus(event.payload.session.status) ??
+              (background && event.payload.session.status === "starting" ? "completed" : null);
             if (settledTurnState === null) {
               return;
             }
@@ -1627,9 +1634,11 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             threadId: event.payload.threadId,
             turnId,
           });
-          const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
-            threadId: event.payload.threadId,
-          });
+          const pendingTurnStart = background
+            ? Option.none()
+            : yield* projectionTurnRepository.getPendingTurnStartByThreadId({
+                threadId: event.payload.threadId,
+              });
           if (Option.isSome(existingTurn)) {
             const nextState =
               existingTurn.value.state === "completed" || existingTurn.value.state === "error"
@@ -1691,9 +1700,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             });
           }
 
-          yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
-            threadId: event.payload.threadId,
-          });
+          if (!background)
+            yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
+              threadId: event.payload.threadId,
+            });
           return;
         }
 

@@ -43,6 +43,7 @@ import { ProjectionThreadMessageRepository } from "../../persistence/Services/Pr
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import { ProjectionThreadProposedPlanRepository } from "../../persistence/Services/ProjectionThreadProposedPlans.ts";
 import { ProjectionThreadProposedPlanRepositoryLive } from "../../persistence/Layers/ProjectionThreadProposedPlans.ts";
+import { BACKGROUND_SESSION_TAG, isBackgroundTurnStart } from "../backgroundTurns.ts";
 import { livePhaseDelivery, type PhaseDelivery } from "../managerPhaseDelivery.ts";
 import {
   OrchestrationEngineService,
@@ -1776,6 +1777,9 @@ const make = Effect.gen(function* () {
   );
 
   const phaseRequests = makeLivePhaseRequests();
+  // Each thread's latest background turn, until another turn starts, and
+  // whether it cut in on a message that was being prepared.
+  const backgroundTurns = new Map<ThreadId, { turnId: TurnId; wasStarting: boolean }>();
 
   const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
     function* (
@@ -1904,11 +1908,26 @@ const make = Effect.gen(function* () {
             return true;
         }
       })();
+      if (event.type === "turn.started" && shouldApplyThreadLifecycle && eventTurnId) {
+        if (isBackgroundTurnStart(event))
+          backgroundTurns.set(thread.id, {
+            turnId: eventTurnId,
+            wasStarting: thread.session?.status === "starting",
+          });
+        else backgroundTurns.delete(thread.id);
+      }
+      // A session that exits also ends the message that was waiting for it.
+      const backgroundTurn =
+        event.type !== "session.exited" &&
+        sameId(backgroundTurns.get(thread.id)?.turnId, eventTurnId ?? activeTurnId)
+          ? backgroundTurns.get(thread.id)
+          : undefined;
       const expectedTurnId =
         event.type === "turn.started" && shouldApplyThreadLifecycle && eventTurnId !== undefined
           ? yield* getExpectedProviderTurnIdForThread(thread.id)
           : activeTurnId;
       const acceptedTurnStartedSourcePlan =
+        !backgroundTurn &&
         event.type === "turn.started" &&
         shouldApplyThreadLifecycle &&
         eventTurnId !== undefined &&
@@ -2004,7 +2023,7 @@ const make = Effect.gen(function* () {
         event.type === "turn.started" ||
         isTerminalTurn
       ) {
-        const status = (() => {
+        const nextStatus = (() => {
           switch (event.type) {
             case "session.state.changed": {
               const runtimeStatus = orchestrationSessionStatusFromRuntimeState(event.payload.state);
@@ -2027,6 +2046,11 @@ const make = Effect.gen(function* () {
               return activeTurnId !== null ? "running" : hasPendingTurnStart ? "starting" : "ready";
           }
         })();
+        // The message is still being prepared, so the thread is not idle yet.
+        const status =
+          nextStatus === "ready" && backgroundTurn?.wasStarting && Option.isSome(pendingTurnStart)
+            ? "starting"
+            : nextStatus;
         const nextActiveTurnId =
           event.type === "turn.started"
             ? (eventTurnId ?? null)
@@ -2072,7 +2096,10 @@ const make = Effect.gen(function* () {
           yield* orchestrationEngine.dispatch(
             {
               type: "thread.session.set",
-              commandId: yield* providerCommandId(event, "thread-session-set"),
+              commandId: yield* providerCommandId(
+                event,
+                backgroundTurn ? BACKGROUND_SESSION_TAG : "thread-session-set",
+              ),
               threadId: thread.id,
               session: {
                 threadId: thread.id,
@@ -2088,11 +2115,13 @@ const make = Effect.gen(function* () {
               },
               createdAt: now,
             },
-            phaseRequests.delivery(
-              event,
-              Option.getOrUndefined(pendingTurnStart)?.messageId,
-              expectedTurnId,
-            ),
+            backgroundTurn
+              ? undefined
+              : phaseRequests.delivery(
+                  event,
+                  Option.getOrUndefined(pendingTurnStart)?.messageId,
+                  expectedTurnId,
+                ),
           );
         }
       }
@@ -2500,7 +2529,10 @@ const make = Effect.gen(function* () {
         if (shouldApplyRuntimeError) {
           yield* orchestrationEngine.dispatch({
             type: "thread.session.set",
-            commandId: yield* providerCommandId(event, "runtime-error-session-set"),
+            commandId: yield* providerCommandId(
+              event,
+              backgroundTurn ? BACKGROUND_SESSION_TAG : "runtime-error-session-set",
+            ),
             threadId: thread.id,
             session: {
               threadId: thread.id,

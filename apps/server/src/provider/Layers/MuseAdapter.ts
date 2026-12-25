@@ -127,6 +127,8 @@ interface MuseTurn {
   readonly streamed: Map<string, number>;
   readonly started: Set<string>;
   interruptRequested: boolean;
+  /** Muse started this turn on its own and no message has joined it. */
+  background: boolean;
   tokenUsage?: TurnTokenUsage;
 }
 
@@ -482,7 +484,12 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       });
     });
 
-  const startTurnRecord = (ctx: MuseSessionContext, nativeId: string, model?: string) =>
+  const startTurnRecord = (
+    ctx: MuseSessionContext,
+    nativeId: string,
+    model?: string,
+    background = false,
+  ) =>
     Effect.gen(function* () {
       const turn: MuseTurn = {
         turnId: TurnId.make(nativeId),
@@ -492,6 +499,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         streamed: new Map(),
         started: new Set(),
         interruptRequested: false,
+        background,
       };
       ctx.active = turn;
       ctx.session = { ...ctx.session, activeTurnId: turn.turnId, updatedAt: yield* nowIso };
@@ -500,6 +508,15 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         type: "turn.started",
         turnId: turn.turnId,
         payload: model ? { model } : {},
+        ...(background
+          ? {
+              raw: {
+                source: "acp.muse.extension" as const,
+                method: "muse/synthetic-turn-start",
+                payload: {},
+              },
+            }
+          : {}),
       });
       return turn;
     });
@@ -672,7 +689,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       if (method === "turn/started" && typeof params.turnId === "string") {
         const nativeTurnId = params.turnId;
         if (ctx.active && !owns(ctx.active, nativeTurnId)) ctx.active.joined.add(nativeTurnId);
-        else if (!ctx.active) yield* startTurnRecord(ctx, nativeTurnId, ctx.model);
+        else if (!ctx.active) yield* startTurnRecord(ctx, nativeTurnId, ctx.model, true);
         return;
       }
 
@@ -1168,6 +1185,19 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
             }).pipe(Effect.flatMap((value) => decode("turn/steer", MuseTurnStartResult, value)));
             if (result.turnId !== running.nativeId)
               return yield* requestError("turn/steer", "Muse steered a different turn.");
+            if (running.background) {
+              // The message joined a turn Muse started on its own. Announce the
+              // turn again without that label, so the message is linked to it.
+              running.background = false;
+              const turnId = running.turnId;
+              yield* publish(ctx, { type: "turn.started", turnId, payload: {} });
+              if (ctx.active !== running)
+                yield* publish(ctx, {
+                  type: "turn.completed",
+                  turnId,
+                  payload: { state: "completed" },
+                });
+            }
             return {
               threadId: input.threadId,
               turnId: running.turnId,

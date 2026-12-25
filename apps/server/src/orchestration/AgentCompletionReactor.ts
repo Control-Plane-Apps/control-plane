@@ -7,6 +7,7 @@ import {
 import * as ServerSettings from "../serverSettings.ts";
 import { managerPhases, decodeRoute } from "./managerPhases.ts";
 import { boundManagerPlacement } from "../agentMachines/verifiedManagerCreator.ts";
+import { BACKGROUND_SESSION_GLOB } from "./backgroundTurns.ts";
 import { isCapacityShortage } from "../agentMachines/launchCheck.ts";
 import { AgentAdmission } from "../agentMachines/admission.ts";
 /**
@@ -135,6 +136,8 @@ const lostUserMessages = (sql: SqlClient.SqlClient) =>
         WHERE ran.aggregate_kind = 'thread' AND ran.stream_id = p.thread_id
           AND ran.event_type = 'thread.session-set'
           AND json_extract(ran.payload_json, '$.session.status') IN ('running', 'stopped', 'interrupted')
+          -- A turn the agent started by itself never takes a waiting message.
+          AND (ran.command_id GLOB ${BACKGROUND_SESSION_GLOB}) IS NOT 1
         ORDER BY ran.sequence DESC LIMIT 1
       ), 0)
       -- Settling and moving a thread also stop its session. Neither is a Stop.
@@ -163,6 +166,7 @@ const lostUserMessages = (sql: SqlClient.SqlClient) =>
           SELECT json_extract(prior.payload_json, '$.session.status') FROM orchestration_events prior
           WHERE prior.aggregate_kind = 'thread' AND prior.stream_id = p.thread_id
             AND prior.event_type = 'thread.session-set' AND prior.sequence < e.sequence
+            AND (prior.command_id GLOB ${BACKGROUND_SESSION_GLOB}) IS NOT 1
           ORDER BY prior.sequence DESC LIMIT 1
         ), '') = 'running'
         AND EXISTS (
@@ -230,6 +234,32 @@ const unfinishedUserStops = (sql: SqlClient.SqlClient) =>
       )
   `;
 
+export const ORPHANED_PROVIDER_SESSION_ERROR =
+  "Provider session did not survive a server restart. Send a new message to continue.";
+
+/** Threads whose exited server left a message waiting behind a running background turn. */
+const waitingBehindBackgroundTurn = (sql: SqlClient.SqlClient) =>
+  sql<{
+    threadId: string;
+    turnId: string;
+    providerName: string | null;
+    providerInstanceId: ProviderInstanceId | null;
+    runtimeMode: RuntimeMode;
+  }>`
+    SELECT s.thread_id AS threadId, s.active_turn_id AS turnId, s.provider_name AS providerName,
+      s.provider_instance_id AS providerInstanceId, s.runtime_mode AS runtimeMode
+    FROM projection_turns p
+    CROSS JOIN projection_thread_sessions s ON s.thread_id = p.thread_id
+    WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL
+      AND s.status = 'running' AND s.active_turn_id IS NOT NULL
+      AND (
+        SELECT last.command_id FROM orchestration_events last
+        WHERE last.aggregate_kind = 'thread' AND last.stream_id = p.thread_id
+          AND last.event_type = 'thread.session-set'
+        ORDER BY last.sequence DESC LIMIT 1
+      ) GLOB ${BACKGROUND_SESSION_GLOB}
+  `;
+
 /**
  * Cold process startup only, before any new starts can be dispatched. A
  * provider command accepted by the old process is not replayed. Fail that
@@ -240,6 +270,34 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
+  // End these turns first, so each waiting message is recovered below like one
+  // that had no turn in front of it. The thread itself reports the restart last.
+  const cutOff = (yield* waitingBehindBackgroundTurn(sql)).filter(
+    ({ threadId }) => !protectedThreads.has(ThreadId.make(threadId)),
+  );
+  const endCutOff = (status: "ready" | "error") =>
+    Effect.forEach(cutOff, ({ turnId, providerInstanceId, ...session }) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(session.threadId);
+        const createdAt = DateTime.formatIso(yield* DateTime.now);
+        yield* engine.dispatch({
+          type: "thread.session.set",
+          threadId,
+          commandId: CommandId.make(`cp-background-cut-off:${status}:${turnId}`),
+          createdAt,
+          session: {
+            ...session,
+            threadId,
+            status,
+            ...(providerInstanceId ? { providerInstanceId } : {}),
+            activeTurnId: null,
+            lastError: status === "error" ? ORPHANED_PROVIDER_SESSION_ERROR : null,
+            updatedAt: createdAt,
+          },
+        });
+      }),
+    );
+  yield* endCutOff("ready");
   // Read before the recovery below releases any pending slot.
   const lost = yield* lostUserMessages(sql);
   // A crash after the interrupt but before session shutdown can leave a
@@ -462,6 +520,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
       },
     });
   }
+  yield* endCutOff("error");
 });
 
 export class AgentCompletionReactor extends Context.Service<
