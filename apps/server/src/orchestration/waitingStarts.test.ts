@@ -753,6 +753,15 @@ describe("messages waiting when the server is killed", () => {
     });
   });
 
+  const stopByManager = Effect.gen(function* () {
+    yield* (yield* OrchestrationEngineService).dispatch({
+      type: "thread.session.stop",
+      commandId: CommandId.make("mcp-agent-session-stop:worker:one"),
+      threadId: WORKER,
+      createdAt,
+    });
+  });
+
   it.live("drops a user's message the user stopped", () =>
     killAndRestart({
       reactors: false,
@@ -769,16 +778,7 @@ describe("messages waiting when the server is killed", () => {
   it.live("shows the user that a manager stopped the agent before their message", () =>
     killAndRestart({
       reactors: false,
-      before: () =>
-        Effect.gen(function* () {
-          yield* send(WORKER, "user");
-          yield* (yield* OrchestrationEngineService).dispatch({
-            type: "thread.session.stop",
-            commandId: CommandId.make("mcp-agent-session-stop:worker:one"),
-            threadId: WORKER,
-            createdAt,
-          });
-        }),
+      before: () => send(WORKER, "user").pipe(Effect.andThen(stopByManager)),
       after: (fake) => expectReported(fake, WORKER, "user"),
     }),
   );
@@ -814,36 +814,74 @@ describe("messages waiting when the server is killed", () => {
       }),
     );
 
-  it.live("continues the interrupted turn and reports a message that may have reached it", () => {
-    let sends = 0;
-    const steering = Deferred.makeUnsafe<void>();
-    return killAndRestart({
-      hangAt: (step) => {
-        if (step !== "send" || ++sends < 2) return false;
-        Deferred.doneUnsafe(steering, Effect.void);
-        return true;
-      },
+  it.live("shows the user that a manager stopped the agent while the server runs", () =>
+    killAndRestart({
+      hangAt: (step) => step === "start",
       before: (fake) =>
         Effect.gen(function* () {
-          yield* send(WORKER, "earlier", undefined, ask);
-          yield* fake.reached("send", WORKER);
-          yield* (yield* ProviderCommandReactor).drain;
-          yield* began(WORKER, "earlier", "earlier-turn");
-          yield* canContinue(WORKER, "earlier-turn");
-          yield* send(WORKER, "steer");
-          yield* Deferred.await(steering);
+          yield* send(WORKER, "user");
+          yield* fake.reached("start", WORKER);
+          yield* stopByManager;
+          yield* expectReported(fake, WORKER, "user");
         }),
+      after: () => Effect.void,
+    }),
+  );
+
+  for (const again of [false, true])
+    it.live(
+      `continues the interrupted turn and reports a message that may have reached it${again ? " once, over two restarts" : ""}`,
+      () => {
+        let sends = 0;
+        const steering = Deferred.makeUnsafe<void>();
+        return killAndRestart({
+          hangAt: (step) => {
+            if (step !== "send" || ++sends < 2) return false;
+            Deferred.doneUnsafe(steering, Effect.void);
+            return true;
+          },
+          before: (fake) =>
+            Effect.gen(function* () {
+              yield* send(WORKER, "earlier", undefined, ask);
+              yield* fake.reached("send", WORKER);
+              yield* (yield* ProviderCommandReactor).drain;
+              yield* began(WORKER, "earlier", "earlier-turn");
+              yield* canContinue(WORKER, "earlier-turn");
+              yield* send(WORKER, "steer");
+              yield* Deferred.await(steering);
+            }),
+          ...(again ? { killedAgain: (fake: FakeProvider) => fake.reached("send", WORKER) } : {}),
+          after: (fake) =>
+            Effect.gen(function* () {
+              if (!again) {
+                yield* fake.reached("send", WORKER);
+                yield* setSession(WORKER, "running", "resumed");
+              }
+              yield* settle;
+              assert.deepStrictEqual(sentTo(fake, WORKER), again ? [] : [CONTINUE]);
+              assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer"]);
+              if (!again) assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+            }),
+        });
+      },
+    );
+
+  it.live("reports what waited for a running turn that has an open question", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => steerARunningTurn,
+      whileDown: change(
+        (sql) =>
+          sql`UPDATE projection_threads SET pending_user_input_count = 1 WHERE thread_id = ${WORKER}`,
+      ),
       after: (fake) =>
         Effect.gen(function* () {
-          yield* fake.reached("send", WORKER);
-          yield* setSession(WORKER, "running", "resumed");
           yield* settle;
-          assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
-          assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer"]);
-          assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+          assert.deepStrictEqual(sentTo(fake, WORKER), []);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer", "second"]);
         }),
-    });
-  });
+    }),
+  );
 
   /** A user's message waits while a turn that was asked for by the coordinator runs. */
   const steerARunningTurn = Effect.gen(function* () {

@@ -280,6 +280,11 @@ const isConcluded = (sql: SqlClient.SqlClient, row: WaitingRow) =>
       AND COALESCE(json_extract(payload_json, '$.requestId'),
         json_extract(payload_json, '$.messageId')) = ${row.messageId}
     UNION ALL
+    -- The sender already has its result.
+    SELECT 1 FROM orchestration_command_receipts
+    WHERE command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || ${row.threadId} || ':' || ${row.messageId}
+      AND status = 'accepted'
+    UNION ALL
     -- A retry reuses the id, so only a failure after this start counts.
     SELECT 1 FROM orchestration_events
     WHERE aggregate_kind = 'thread' AND stream_id = ${row.threadId}
