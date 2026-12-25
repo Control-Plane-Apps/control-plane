@@ -1636,6 +1636,103 @@ for (const reason of ["refused for good", "left behind by a user's Stop"] as con
     }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
   );
 
+for (const end of ["error", "interrupted", "a user's Stop", "a rewind"] as const)
+  it.effect(`instructions that ${end} ended are reported once and free their slots`, () =>
+    Effect.gen(function* () {
+      const f = yield* coordinating;
+      const busy = TurnId.make("busy");
+      const checkpoint = (turn: string, count: number) =>
+        f.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make("checkpoint-" + turn),
+          threadId: COORDINATOR,
+          turnId: TurnId.make(turn),
+          checkpointRef: CheckpointRef.make("refs/test/" + turn),
+          checkpointTurnCount: count,
+          status: "ready",
+          files: [],
+          completedAt: NOW,
+          createdAt: NOW,
+        });
+      // A report starts each later turn, so no user message resets the limits.
+      const report = Effect.fnUntraced(function* (name: string) {
+        const push = agentPushId(f.manager, name);
+        const source = { kind: "agent" as const, threadId: f.manager };
+        const replyPath = [COORDINATOR, f.manager];
+        yield* f.startTurn(COORDINATOR, MessageId.make(push), { ...source, replyPath }, push);
+        yield* f.beginTurn(COORDINATOR, TurnId.make(name));
+      });
+      const sql = yield* SqlClient.SqlClient;
+      const dropped = sql<{ id: string }>`
+        SELECT json_extract(payload_json,'$.messageId') AS id FROM projection_thread_activities
+        WHERE thread_id=${f.manager} AND kind='agent-send.dropped' ORDER BY rowid
+      `.pipe(Effect.map((rows) => rows.map((row) => row.id)));
+      const notices = f
+        .userMessages(COORDINATOR)
+        .pipe(Effect.map((rows) => rows.filter((row) => row.id.includes(":undelivered"))));
+
+      yield* f.endTurn(COORDINATOR, TurnId.make("long"), "Done");
+      yield* checkpoint("long", 1);
+      yield* report("report-1");
+      yield* f.send("running");
+      yield* f.beginTurn(f.manager, busy);
+      for (let i = 1; i < INSTRUCTION_LIMIT; i++) yield* f.send("old " + i);
+      assert.include(yield* f.refusal("more"), `${INSTRUCTION_LIMIT} unfinished instructions`);
+      const old = (yield* f.userMessages(f.manager)).slice(1).map((row) => row.id);
+      assert.lengthOf(old, INSTRUCTION_LIMIT - 1);
+
+      const failed = end === "error" || end === "interrupted";
+      yield* f.endTurn(COORDINATOR, TurnId.make("report-1"), "", failed ? end : "ready");
+      if (end === "a rewind") {
+        yield* checkpoint("report-1", 2);
+        yield* f.dispatch({
+          type: "thread.revert.complete",
+          commandId: CommandId.make("rewind"),
+          threadId: COORDINATOR,
+          turnCount: 1,
+          createdAt: NOW,
+        });
+      }
+      if (end === "a user's Stop")
+        yield* f.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("user-interrupt"),
+          threadId: f.manager,
+          createdAt: NOW,
+        });
+      yield* TestClock.adjust("61 minutes");
+      yield* report("report-2");
+      if (end === "a user's Stop") {
+        yield* f.endTurn(f.manager, busy, "", "interrupted");
+        yield* f.drain;
+        // The user writes to the agent, so it works again.
+        yield* f.startTurn(f.manager, MessageId.make("human-to-agent"));
+        yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
+      } else yield* f.endTurn(f.manager, busy, "Done");
+      yield* f.drain;
+      yield* f.drain;
+
+      assert.sameMembers(yield* dropped, old);
+      const [notice, ...more] = yield* notices;
+      assert.isEmpty(more);
+      for (let i = 1; i < INSTRUCTION_LIMIT; i++)
+        assert.lengthOf(notice!.text.split(`Instruction old ${i}\n`), 2, `old ${i}`);
+
+      // Every slot is free again, and the new instructions run in order.
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++) yield* f.send("new " + i);
+      assert.include(yield* f.refusal("last"), `${INSTRUCTION_LIMIT} unfinished instructions`);
+      const added = (yield* f.userMessages(f.manager)).slice(-INSTRUCTION_LIMIT);
+      for (let i = 0; i < 3; i++) {
+        assert.include(added[i]!.text, "Instruction new " + i);
+        assert.deepStrictEqual(yield* f.pending(f.manager), [added[i]!.id]);
+        yield* f.work("new " + i);
+        yield* f.drain;
+      }
+      assert.lengthOf(yield* notices, 1);
+      assert.sameMembers(yield* dropped, old);
+    }).pipe(Effect.provide(instructionLayer)),
+  );
+
 it.effect("concurrent instructions stop exactly at the limit, and copies of one count once", () =>
   Effect.gen(function* () {
     const f = yield* coordinating;

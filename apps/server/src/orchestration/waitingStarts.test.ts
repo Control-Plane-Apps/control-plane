@@ -16,6 +16,7 @@ import {
   type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@cp/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -50,7 +51,7 @@ import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { NUDGE_MESSAGE_PREFIX } from "../quietThreads/coordinatorNudge.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
-import { agentPeerMessageId, agentPushId } from "./agentProtocol.ts";
+import { agentDeliveryStartId, agentPeerMessageId, agentPushId } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -1813,6 +1814,112 @@ describe("messages waiting when the server is killed", () => {
             }),
         });
       });
+
+  // The report on queued instructions and the report on accepted ones must not overlap.
+  for (const accepted of ["never sent", "may have arrived"] as const)
+    for (const end of ["cut off by the crash", "failed", "stopped by the user"] as const)
+      it.live(
+        `reports each instruction once when the first ${accepted} and ${end === "stopped by the user" ? "the agent was" : "the sending turn"} ${end}`,
+        () => {
+          const claims = ["one", "two", "three"];
+          const idOf = (claim: string) =>
+            `cp-send:${WORKER}:managed-v2:cp-managed-send:instruction-${claim}`;
+          return killAndRestart({
+            reactors: false,
+            before: () =>
+              Effect.gen(function* () {
+                const { dispatch } = yield* OrchestrationEngineService;
+                // A Stop from long ago is not reported any more.
+                const now = DateTime.formatIso(yield* DateTime.now);
+                yield* send(COORDINATOR, "work");
+                yield* began(COORDINATOR, "work", "sending");
+                for (const claim of claims) {
+                  yield* dispatch({
+                    type: "thread.activity.append",
+                    commandId: commandId("claim"),
+                    threadId: COORDINATOR,
+                    activity: {
+                      id: EventId.make(claim),
+                      kind: "agent-instruction.claim",
+                      tone: "info",
+                      summary: "Reserved a coordinator instruction",
+                      payload: { target: WORKER },
+                      turnId: TurnId.make("sending"),
+                      createdAt,
+                    },
+                    createdAt,
+                  });
+                  yield* dispatch({
+                    type: "thread.message.user.append",
+                    commandId: CommandId.make(`cp-managed-send:instruction-${claim}`),
+                    threadId: WORKER,
+                    message: {
+                      messageId: MessageId.make(idOf(claim)),
+                      text: `text of ${idOf(claim)}`,
+                      attachments: [],
+                      source: ask,
+                    },
+                    createdAt: now,
+                  });
+                }
+                yield* send(WORKER, idOf("one"), undefined, ask, {
+                  commandId: agentDeliveryStartId(MessageId.make(idOf("one"))),
+                });
+                if (accepted === "may have arrived")
+                  yield* change(
+                    (sql) => sql`UPDATE waiting_turn_starts SET handed_over_at = ${createdAt}
+                      WHERE message_id = ${idOf("one")}`,
+                  );
+                if (end === "failed") yield* setSession(COORDINATOR, "error");
+                if (end === "stopped by the user") {
+                  yield* setSession(COORDINATOR, "ready");
+                  yield* dispatch({
+                    type: "thread.session.stop",
+                    commandId: commandId("user-stop"),
+                    threadId: WORKER,
+                    createdAt,
+                  });
+                }
+              }),
+            after: (fake) =>
+              Effect.gen(function* () {
+                yield* settle;
+                // A new turn of the coordinator makes a cut off one final.
+                yield* setSession(COORDINATOR, "ready");
+                yield* send(COORDINATOR, "again");
+                yield* settle;
+                yield* setSession(COORDINATOR, "running", "again");
+                yield* setSession(COORDINATOR, "ready");
+                const completion = yield* AgentCompletionReactor.AgentCompletionReactor;
+                for (let pass = 0; pass < 2; pass++) {
+                  yield* completion.enqueueProject(PROJECT);
+                  yield* settle;
+                }
+                assert.deepStrictEqual(sentTo(fake, WORKER), []);
+                const sql = yield* SqlClient.SqlClient;
+                const told = yield* sql<{ text: string }>`
+                  SELECT text FROM projection_thread_messages
+                  WHERE thread_id = ${COORDINATOR} AND role = 'user'
+                  UNION ALL
+                  SELECT payload_json FROM projection_thread_activities
+                  WHERE thread_id = ${COORDINATOR} AND kind = 'agent-send.dropped'`;
+                const reports = told.filter(({ text }) => text.includes(`threadId ${WORKER}`));
+                assert.lengthOf(reports, 2);
+                const accepts = reports.find(({ text }) => text.includes("failed to start"));
+                const queued = reports.find((report) => report !== accepts);
+                assert.include(
+                  accepts?.text,
+                  accepted === "never sent" ? "It was not sent." : "it may have arrived",
+                );
+                assert.notInclude(queued?.text, idOf("one"));
+                for (const claim of ["two", "three"])
+                  assert.lengthOf(queued!.text.split(`text of ${idOf(claim)}\n`), 2);
+                assert.deepStrictEqual((yield* outcome(WORKER)).failed, [idOf("one")]);
+                assert.sameMembers(yield* notices(WORKER), [idOf("two"), idOf("three")]);
+              }),
+          });
+        },
+      );
 
   it.live("keeps a message of a Project that is being moved until the move is over", () =>
     killAndRestart({
