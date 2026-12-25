@@ -528,8 +528,19 @@ const exerciseMove = (firstOffice: string, nextOffice: string, awake: boolean) =
           message: "Synthetic reply after move",
           notify: false,
         };
+        // What the former home keeps while it passes a message on.
+        yield* src.sql`CREATE TABLE passed_on (detail TEXT)`;
+        yield* src.sql`CREATE TRIGGER note_passed_on AFTER INSERT ON orchestration_command_receipts
+          WHEN NEW.aggregate_kind = 'reach-sent'
+          BEGIN INSERT INTO passed_on VALUES (NEW.error); END`;
         yield* guest.message(worker, reply.message);
         yield* guest.message(worker, reply.message);
+        yield* guest.send("origin", reply);
+        expect(
+          yield* src.sql`SELECT DISTINCT json_extract(detail, '$.op') AS op,
+            json_extract(detail, '$.relay.callerId') AS caller FROM passed_on`,
+        ).toEqual([{ op: "agent.peerRelay", caller: guest.machine }]);
+        yield* src.sql`DROP TRIGGER note_passed_on`;
         const messages = (query: typeof dst.query, sender = worker) =>
           query
             .getThreadDetailById(coordinator)

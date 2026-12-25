@@ -28,6 +28,8 @@ import {
   PeerError,
   classifyPeerFailure,
   NOT_SENT,
+  postPeerReach,
+  REACH_REFUSED,
   CREATE_REFUSED,
   dispatchPeerCommand,
   exchangePairingCredential,
@@ -228,6 +230,49 @@ const bodyText = (request: HttpClientRequest.HttpClientRequest): string | null =
       return null;
   }
 };
+
+describe("postPeerReach", () => {
+  const answer = (status: number, body: string, type: string) =>
+    postPeerReach(BASE_URL, "token", {}).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(body, { status, headers: { "content-type": type } }),
+            ),
+          ),
+        ),
+      ),
+      Effect.flip,
+      Effect.map(({ kind, code }) => ({ kind, code })),
+    );
+
+  it.effect("takes only Control Plane's own answer as a refusal", () =>
+    Effect.gen(function* () {
+      for (const [status, body] of [
+        [400, "Bad Request"],
+        [413, "Request too large"],
+      ] as const)
+        expect(yield* answer(status, body, "text/plain")).toEqual({
+          kind: "rejected",
+          code: REACH_REFUSED,
+        });
+      expect(yield* answer(401, "Unauthorized", "text/plain")).toMatchObject({
+        kind: "unauthorized",
+      });
+      const unknown = { kind: "rejected", code: undefined };
+      for (const status of [408, 429, 500, 502, 503, 504, 530])
+        expect(yield* answer(status, "error", "text/plain"), `${status}`).toEqual(unknown);
+      for (const status of [400, 401, 403, 404, 413, 502])
+        expect(
+          yield* answer(status, "<!DOCTYPE html>", "text/html; charset=UTF-8"),
+          `${status} page`,
+        ).toEqual(unknown);
+    }),
+  );
+});
 
 /** A fake peer: each request is recorded and answered by `respond`. */
 const fakePeer = (

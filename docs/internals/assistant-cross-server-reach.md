@@ -200,7 +200,22 @@ are linked both ways; the answers are collected by the asking server, which only
   message to it is never repeated and is reported as uncertain.
 - Open messages are kept until their outcome is known (`reach/reachOutbox.ts`). When the call or
   the server ends first, `ReachBridge` asks for the outcome with `close`, which withdraws a
-  message that never arrived, and tells the sending thread. It never sends one late.
+  message that never arrived, and tells the sending thread. It never sends one late, and it
+  forgets the message only once that report is stored.
+- A cancelled call or an ended turn is not a Stop: the agent reads the report as a message. After
+  a Stop or a settle the report only shows. The start of the turn checks the Stop again, for the
+  coordinator's own thread too (`agentStartBlock`).
+- A sending tool holds its turn for at most about half a minute, finding the recipient included
+  (`withSendDeadline`), because the shortest tool time limit of a provider is a minute. A create
+  that takes longer is reported by the bridge with what it answered.
+- A former home that passes a message on may not learn its outcome in time. It then answers
+  `open`, keeps finding out, and writes the outcome into the receipt of the machine that asked,
+  whose own bridge reports it. The text of that answer must also be true for older callers, which
+  never ask again.
+- A message waits for one that an earlier turn sent to the same machine and that still runs there,
+  so it cannot overtake it. Messages one turn sends in parallel have no order.
+- Only the statuses the reach route itself answers with count as a refusal. A page or a 5xx from a
+  tunnel says nothing about the message, so it is looked up.
 - Both records are rows in `orchestration_command_receipts` under their own aggregate kinds, so
   there is no migration and an older server ignores them. Thread retention does not reach them;
   each module removes its own.

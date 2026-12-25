@@ -26,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
@@ -1004,6 +1005,65 @@ describe("cp_thread_send to an agent on a linked machine", () => {
       expect(yield* Ref.get(harness.commands)).toEqual([]);
     }),
   );
+
+  for (const { name, stopped, fails, expected } of [
+    { name: "arrives", expected: /"Pricing" on .*: it arrived\. Do not send it again/ },
+    { name: "fails", fails: true, expected: /: The agent is settled\. Nothing was sent\.$/ },
+    { name: "arrives after a Stop", stopped: true, expected: /it arrived/ },
+  ])
+    it.effect(`a cancelled send goes on, and its sender reads that it ${name}`, () =>
+      Effect.gen(function* () {
+        let sends = 0;
+        const harness = yield* projectHarness({
+          threads: projectThreads.map((thread) =>
+            thread.id === COORDINATOR && stopped
+              ? { ...thread, sessionStop: "requested" as const }
+              : thread,
+          ),
+          remote: {
+            ...found(),
+            send: () =>
+              Effect.gen(function* () {
+                sends++;
+                yield* Effect.sleep("5 seconds");
+                if (fails)
+                  return yield* new RemoteAgentError({
+                    detail: "The agent is settled. Nothing was sent.",
+                  });
+                return { queued: false };
+              }),
+          },
+        });
+        const call = yield* Effect.forkChild(
+          harness.send({ message: "Also annual.", threadId: "remote-agent-1" }, COORDINATOR),
+        );
+        for (let i = 0; i < 1000 && sends === 0; i++) yield* Effect.yieldNow;
+        yield* TestClock.adjust("2 seconds");
+        expect(sends).toBe(1);
+        yield* Fiber.interrupt(call);
+        const reports = Ref.get(harness.commands).pipe(
+          Effect.map((commands) =>
+            commands.filter(({ commandId }) => commandId.includes("reach-report:")),
+          ),
+        );
+        expect(yield* reports).toEqual([]);
+        yield* TestClock.adjust("5 seconds");
+        const [report, ...more] = yield* reports;
+        expect(more).toEqual([]);
+        if (stopped)
+          expect(report).toMatchObject({
+            type: "thread.activity.append",
+            threadId: COORDINATOR,
+            activity: { kind: "agent.send.report", summary: expect.stringMatching(expected) },
+          });
+        else
+          expect(report).toMatchObject({
+            type: "thread.message.user.append",
+            threadId: COORDINATOR,
+            message: { text: expect.stringMatching(expected) },
+          });
+      }),
+    );
 
   it.effect("hands linked work to its local manager once, and blocks an unavailable owner", () =>
     Effect.gen(function* () {

@@ -76,6 +76,7 @@ import {
   agentSendId,
   agentDeliveryStartId,
   agentStopId,
+  deliveryReportId,
   resumeAssignment,
 } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
@@ -4782,6 +4783,75 @@ describe("queued instructions that can no longer run", () => {
         assert.lengthOf(yield* f.notices, 1);
       }),
     );
+
+  test(
+    "a delivery report shows but never wakes a stopped coordinator",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      const append = (id: string, text: string) =>
+        Effect.gen(function* () {
+          yield* f.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(id),
+            threadId: COORDINATOR,
+            message: {
+              messageId: M(id),
+              text,
+              attachments: [],
+              source: { kind: "agent", threadId: COORDINATOR, threadTitle: "Control Plane" },
+            },
+            createdAt: yield* f.now,
+          });
+        });
+      // The Stop lands after the report was written as a message.
+      const report = deliveryReportId(COORDINATOR, "late");
+      yield* append(report, "Delivery report: it arrived.");
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(f.nextId("stop")),
+        threadId: COORDINATOR,
+        createdAt: NOW,
+      });
+      yield* f.endTurn(COORDINATOR, T("c1"), "", "stopped");
+      yield* f.pass;
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(report), 0);
+      assert.include(
+        (yield* f.userMessages(COORDINATOR)).map(({ id }) => id),
+        report,
+      );
+      // A pass that looked before the Stop is refused as it starts the turn.
+      const start = yield* Effect.result(
+        f.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cp-start:${report}`),
+          threadId: COORDINATOR,
+          message: {
+            messageId: M(report),
+            role: "user",
+            text: "Delivery report: it arrived.",
+            attachments: [],
+            source: { kind: "agent", threadId: COORDINATOR, threadTitle: "Control Plane" },
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }),
+      );
+      assert.strictEqual(start._tag, "Failure");
+      assert.strictEqual(yield* f.turnStartsOf(report), 0);
+      // What an agent sends still reaches its coordinator past the held report.
+      const question = `cp-send:${COORDINATOR}:peer:${agent}:q1`;
+      yield* append(question, "Which total is right?");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(question), 1);
+      // The coordinator runs again, so it reads the report.
+      yield* f.finishTurn(COORDINATOR, T("c2"), "The second one.");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(report), 1);
+    }),
+  );
 
   test(
     "a message whose start was accepted is left to its own report",

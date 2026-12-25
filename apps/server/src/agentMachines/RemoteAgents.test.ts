@@ -11,6 +11,7 @@ import {
   MessageId,
   type OrchestrationThreadDetailPage,
 } from "@cp/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";
@@ -35,7 +36,8 @@ import {
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
 import { linkTokenSubject } from "./linkToken.ts";
-import { PeerError } from "./AgentMachineClient.ts";
+import { PEER_REQUEST_TIMEOUT, PeerError } from "./AgentMachineClient.ts";
+import { withSendDeadline } from "./patientShell.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import {
   RemoteAgentError,
@@ -1284,6 +1286,48 @@ describe("RemoteAgents.find, list", () => {
       );
       expect(found.byId.map((record) => record.threadId)).toEqual(["b"]);
       expect(found.byTitle.map((record) => record.threadId)).toEqual(["a"]);
+    }),
+  );
+
+  it.effect("a send to a silent machine answers its tool within half a minute", () =>
+    Effect.gen(function* () {
+      let shells = 0;
+      // Each check takes as long as it may, and gets no answer.
+      const { peer, run } = harness({
+        bare: true,
+        duringShell: () => {
+          shells++;
+          return Effect.sleep(PEER_REQUEST_TIMEOUT).pipe(
+            Effect.andThen(Effect.fail(new PeerError({ kind: "timeout", detail: "No answer." }))),
+          ) as Effect.Effect<never>;
+        },
+      });
+      const error = yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const record = makeRecord({ lastPhase: "idle" });
+          yield* store.put(record);
+          const send = remote.send(record, {
+            text: "Check the total",
+            sender: { id: record.creatorThreadId, title: "Acme" },
+            replyTo: record.creatorThreadId,
+            runtimeMode: "full-access",
+          });
+          const from = yield* Clock.currentTimeMillis;
+          const fiber = yield* Effect.forkChild(withSendDeadline(send).pipe(Effect.flip));
+          const clock = yield* Effect.forkChild(
+            TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+          );
+          const failed = yield* Fiber.join(fiber).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+          // One more attempt, start included, would still have fitted.
+          expect((yield* Clock.currentTimeMillis) - from).toBeLessThanOrEqual(30_000);
+          return failed;
+        }),
+      );
+      expect(shells).toBeGreaterThan(1);
+      expect(peer.commands).toEqual([]);
+      expect(error).toMatchObject({ turnRefused: true });
     }),
   );
 
