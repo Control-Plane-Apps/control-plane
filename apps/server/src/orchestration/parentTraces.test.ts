@@ -793,6 +793,7 @@ it.effect(
       const review = MessageId.make("cp-agent-message:linked-manager:review");
       const poll = makeRemoteAgentBridge.pipe(
         Effect.provideService(AgentCompletionReactor.AgentCompletionReactor, {
+          recoverWaitingStarts: () => Effect.void,
           start: () => Effect.void,
           drain: Effect.void,
           enqueueProject: () => Effect.void,

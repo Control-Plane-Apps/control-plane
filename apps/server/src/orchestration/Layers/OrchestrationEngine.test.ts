@@ -1575,6 +1575,13 @@ describe("OrchestrationEngine", () => {
             }),
           );
         if (scenario === "newer pending steer") await steer("newer");
+        // Only a steer that may have reached the provider blocks the turn.
+        await system.run(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`UPDATE waiting_turn_starts SET handed_over_at=${createdAt}`,
+          ),
+        );
       }
       if (scenario === "intervening stop" || scenario.endsWith("then Stop"))
         await system.run(
@@ -1634,14 +1641,12 @@ describe("OrchestrationEngine", () => {
             WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`;
           }),
         );
-        expect(pending).toEqual(
-          accepted
-            ? []
-            : [{ pending_message_id: scenario === "newer pending steer" ? "newer" : "steer" }],
-        );
+        expect(pending).toEqual([]);
         const current = Option.getOrThrow(await system.readThread(threadId));
         if (scenario.endsWith("then Stop")) expect(current.session?.status).toBe("stopped");
-        if (!accepted) expect(current.session?.activeTurnId).toBe("resumed-second");
+        // Not continued, so it is ended: no provider runs that turn any more.
+        if (!accepted)
+          expect(current.session).toMatchObject({ status: "error", activeTurnId: null });
         expect(current.messages.filter((m) => m.id === "steer")).toHaveLength(1);
         // Rebuild only turns. The sessions projector already points at the
         // continuation, not the turn that received the historical steer.

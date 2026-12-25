@@ -416,6 +416,9 @@ it.layer(layer)("AntigravityAdapter", (it) => {
           .sendTurn({ threadId, input: "answer", modelSelection }, { ...guard, expectedTurnId })
           .pipe(Effect.exit, Effect.forkChild);
         yield* Deferred.await(queued);
+        // The send answers only when the turn ends. The start is reported before that.
+        expect(h.seen.filter((event) => event.type === "turn.started")).toHaveLength(1);
+        expect(first.pollUnsafe()).toBeUndefined();
         yield* Deferred.succeed(original.result, { stopReason: "end_turn" });
         yield* Fiber.join(first);
         const result = yield* Fiber.join(answer);

@@ -54,6 +54,8 @@ export interface ProviderAuthServiceShape {
       readonly text: string;
       readonly hasAttachments: boolean;
       readonly phaseAuthorized?: Effect.Effect<boolean>;
+      /** Runs once this is known to be a command, right before the provider acts on it. */
+      readonly beforeHandover?: Effect.Effect<void>;
     },
   ) => Effect.Effect<boolean, ProviderSetupError>;
 }

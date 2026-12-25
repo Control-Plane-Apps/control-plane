@@ -211,6 +211,7 @@ for (const scenario of ["provider", "human Stop"] as const) {
       }).pipe(
         Effect.provide(layer),
         Effect.provideService(AgentCompletionReactor, {
+          recoverWaitingStarts: () => Effect.void,
           start: () => Effect.void,
           drain: Effect.void,
           enqueueProject: (id) =>
