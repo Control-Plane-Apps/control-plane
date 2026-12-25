@@ -1641,6 +1641,7 @@ describe("messages waiting when the server is killed", () => {
     for (const [form, id] of [
       ["direct", "agent-message:reportee:one"],
       ["queued", "cp-send:reportee:one"],
+      ["first", "cp-agent-message:remote-manager:one"],
     ] as const) {
       it.live(`sends a ${form} one while the manager is there`, () =>
         killAndRestart({
@@ -1716,6 +1717,27 @@ describe("messages waiting when the server is killed", () => {
               }),
           );
     }
+  });
+
+  it.live("sends the first message of an agent that another machine started here", () => {
+    const placed = ThreadId.make("placed");
+    const id = "cp-agent-message:their-coordinator:one";
+    const source = { kind: "agent", threadId: "their-coordinator", replyTo: "their-coordinator" };
+    return killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          // Its creator is known on the other machine only, so none is recorded here.
+          yield* createThread(placed);
+          yield* send(placed, id, undefined, ask);
+          yield* change(
+            (sql) =>
+              sql`UPDATE projection_thread_messages SET source_json = ${JSON.stringify(source)}
+                WHERE message_id = ${id}`,
+          );
+        }),
+      after: (fake) => expectSentOnce(fake, placed, id),
+    });
   });
 
   it.live("sends a direct instruction from an agent to the agent it created", () => {
