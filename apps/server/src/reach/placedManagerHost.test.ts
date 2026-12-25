@@ -651,14 +651,14 @@ it.effect("a refused send says who created the agent only when that is the reaso
     for (const [reason, threadId, change] of cases) {
       const f = yield* fixture;
       change?.(f);
-      const error = yield* Effect.flip(
-        f.call(
+      const error = yield* f
+        .call(
           request({
             op: "send",
             input: { threadId, message: "New work", replyPath: [manager.id] },
           }),
-        ),
-      );
+        )
+        .pipe(Effect.asVoid, Effect.flip);
       expect(error.message).toContain(reason);
       expect(error.message).toMatch(/Nothing was sent\.$/);
       expect(error.message.includes(notCreated)).toBe(reason === notCreated);
@@ -705,14 +705,14 @@ it.effect("a valid manager that cannot work now is told why and that nothing was
       change(f);
       if (reason === "Project is moving")
         yield* f.sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${project.id},'move')`;
-      const error = yield* Effect.flip(
-        f.call(
+      const error = yield* f
+        .call(
           request({
             op: "send",
             input: { threadId: child.id, message: "New work", replyPath: [manager.id] },
           }),
-        ),
-      );
+        )
+        .pipe(Effect.asVoid, Effect.flip);
       expect(error.message).toContain(reason);
       expect(error.message).toContain("Nothing was sent.");
       expect(error.message).not.toContain("Only an active Project's coordinator");
