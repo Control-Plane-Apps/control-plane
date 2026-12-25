@@ -398,6 +398,40 @@ describe("createEnvironmentThreadStateAtoms", () => {
       }),
   );
 
+  it.effect.each(["same session", "replacement session"] as const)(
+    "reloads an empty thread whose first load was interrupted (%s)",
+    (recovery) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ connected: true, httpNone: true });
+        const unmount = h.registry.mount(h.stateAtom);
+        const first = yield* Queue.take(h.subscriptions);
+        // Closing an RPC client interrupts its open streams. That can reach the
+        // subscription before the supervisor publishes the next session.
+        yield* Queue.failCause(first.events, Cause.interrupt(123));
+        yield* Deferred.await(first.closed);
+        if (recovery === "replacement session") {
+          yield* SubscriptionRef.set(h.sessionRef, Option.none());
+          yield* TestClock.adjust("1 second");
+          expect(h.counts().opened).toBe(1);
+          yield* SubscriptionRef.set(h.sessionRef, Option.some({ ...h.session }));
+        }
+        yield* TestClock.adjust("250 millis");
+        expect(h.counts().opened).toBe(2);
+        const next = yield* Queue.take(h.subscriptions);
+        yield* Queue.offer(next.events, { kind: "snapshot", snapshot: SNAPSHOT });
+        yield* Queue.offer(next.events, { kind: "synchronized" });
+        const live = yield* observeState(
+          h.registry,
+          h.stateAtom,
+          (state) => state.status === "live",
+        );
+        expect(live.data).toEqual(Option.some(THREAD));
+        expect(live.error).toEqual(Option.none());
+        unmount();
+        yield* Deferred.await(next.closed);
+      }),
+  );
+
   it.effect("retries a protocol failure on foreground without replacing the session", () =>
     Effect.gen(function* () {
       const h = yield* makeHarness({ connected: true, httpNone: true });
