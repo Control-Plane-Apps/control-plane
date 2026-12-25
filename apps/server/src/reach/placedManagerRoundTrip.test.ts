@@ -43,6 +43,10 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlers } from "../mcp/toolkits/threads/handlers.ts";
 import {
+  INSTRUCTION_LIMIT,
+  INSTRUCTION_RATE_LIMIT,
+} from "../mcp/toolkits/threads/instructionWindow.ts";
+import {
   AgentMessageResult,
   AgentPeersResult,
   ThreadSendResult,
@@ -2449,53 +2453,58 @@ const nextReport = (team: Team, round: number, messages: number) =>
 for (const on of TEAMS) {
   const where = `${on.manager} manager, ${on.worker} worker`;
 
-  it.effect(`a manager and worker that only answer each other stop at 32 (${where})`, () =>
-    withTeam(on, (team) =>
-      Effect.gen(function* () {
-        yield* team.finish(team.worker, "draft", "Draft corrected");
-        yield* team.poll;
-        yield* team.begin(team.manager, "turn-0");
-        let sent = 0;
-        for (let round = 0; round < 16; round++) {
-          for (const part of ["a", "b"]) {
-            expect(yield* tell(team, `Point ${round}${part}`), `${round}${part}`).toBe("sent");
-            sent++;
+  it.effect(
+    `a manager and worker that only answer each other stop at the hourly limit (${where})`,
+    () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* team.poll;
+          yield* team.begin(team.manager, "turn-0");
+          const rounds = INSTRUCTION_RATE_LIMIT / 2;
+          let sent = 0;
+          for (let round = 0; round < rounds; round++) {
+            for (const part of ["a", "b"]) {
+              expect(yield* tell(team, `Point ${round}${part}`), `${round}${part}`).toBe("sent");
+              sent++;
+            }
+            yield* nextReport(team, round, 2);
           }
-          yield* nextReport(team, round, 2);
-        }
-        expect(sent).toBe(32);
-        expect(yield* limitNotices(team)).toBe(0);
-        // Each try has new text, and a report between them starts a new turn.
-        for (const text of ["One more", "And another", "Please"]) {
-          const refused = yield* tell(team, text);
-          expect(refused).toContain("Hourly limit: its manager sent 32 instructions");
-          expect(refused).toMatch(/The next send is allowed at \d{4}-/);
-          expect(refused).toContain("Nothing was sent");
-          expect(yield* team.received(team.worker, text)).toBe(0);
-        }
-        expect(yield* limitNotices(team)).toBe(1);
+          expect(sent).toBe(INSTRUCTION_RATE_LIMIT);
+          expect(yield* limitNotices(team)).toBe(0);
+          // Each try has new text, and a report between them starts a new turn.
+          for (const text of ["One more", "And another", "Please"]) {
+            const refused = yield* tell(team, text);
+            expect(refused).toContain(
+              `Hourly limit: its manager sent ${INSTRUCTION_RATE_LIMIT} instructions`,
+            );
+            expect(refused).toMatch(/The next send is allowed at \d{4}-/);
+            expect(refused).toContain("Nothing was sent");
+            expect(yield* team.received(team.worker, text)).toBe(0);
+          }
+          expect(yield* limitNotices(team)).toBe(1);
 
-        // The coordinator answers the notice. That is no message from the user.
-        yield* team.finish(coordinator, "plan", "Planned");
-        yield* team.poll;
-        yield* team.begin(coordinator, "notice");
-        yield* outcome(
-          team.asCoordinator(team.owner.send({ threadId: team.manager, message: "Go on" })),
-        );
-        yield* team.finish(coordinator, "notice", "Told it");
-        yield* team.finish(team.manager, "turn-16", "Waiting");
-        yield* team.poll;
-        yield* team.begin(team.manager, "told");
-        expect(yield* tell(team, "Going on")).toContain("Hourly limit");
-        yield* team.poll;
-        expect(yield* limitNotices(team)).toBe(1);
+          // The coordinator answers the notice. That is no message from the user.
+          yield* team.finish(coordinator, "plan", "Planned");
+          yield* team.poll;
+          yield* team.begin(coordinator, "notice");
+          yield* outcome(
+            team.asCoordinator(team.owner.send({ threadId: team.manager, message: "Go on" })),
+          );
+          yield* team.finish(coordinator, "notice", "Told it");
+          yield* team.finish(team.manager, `turn-${rounds}`, "Waiting");
+          yield* team.poll;
+          yield* team.begin(team.manager, "told");
+          expect(yield* tell(team, "Going on")).toContain("Hourly limit");
+          yield* team.poll;
+          expect(yield* limitNotices(team)).toBe(1);
 
-        yield* team.finish(team.manager, "told", "Waiting");
-        yield* team.human(team.manager, "The work is fine, go on");
-        yield* team.begin(team.manager, "user");
-        expect(yield* tell(team, "Going on")).toBe("sent");
-      }),
-    ),
+          yield* team.finish(team.manager, "told", "Waiting");
+          yield* team.human(team.manager, "The work is fine, go on");
+          yield* team.begin(team.manager, "user");
+          expect(yield* tell(team, "Going on")).toBe("sent");
+        }),
+      ),
   );
 
   it.effect(`a long assignment of steps, corrections and reports goes on (${where})`, () =>
@@ -2519,35 +2528,40 @@ for (const on of TEAMS) {
     ),
   );
 
-  it.effect(`32 unfinished steps wait for one to finish, also when sent at once (${where})`, () =>
-    withTeam(on, (team) =>
-      Effect.gen(function* () {
-        yield* team.human(team.manager, "Plan the parts");
-        yield* team.begin(team.manager, "parts");
-        for (let i = 0; i < 28; i++) expect(yield* tell(team, `Part ${i}`)).toBe("sent");
-        yield* TestClock.adjust("61 minutes");
-        const results = yield* Effect.all(
-          ["w", "x", "y", "z", "y", "s", "t", "u", "v"].map((part) => tell(team, `Part ${part}`)),
-          { concurrency: "unbounded" },
-        );
-        expect(results.filter((result) => result === "sent")).toHaveLength(4);
-        const refused = yield* tell(team, "Part last");
-        expect(refused).toContain("32 unfinished instructions from its manager");
-        expect(refused).toContain("A slot opens when one of them finishes");
-        expect(refused).toContain("Nothing was sent");
-        expect(yield* limitNotices(team)).toBe(1);
-        yield* team.finish(team.worker, "draft", "Draft corrected");
-        yield* team.poll;
-        yield* team.begin(team.worker, "part-0");
-        expect(yield* tell(team, "Part last")).toContain("32 unfinished");
-        yield* team.finish(team.worker, "part-0", "Part done");
-        yield* team.poll;
-        expect(yield* tell(team, "Part last")).toBe("sent");
-        // Held back again right away: still the same episode.
-        expect(yield* tell(team, "Part after")).toContain("32 unfinished");
-        expect(yield* limitNotices(team)).toBe(1);
-      }),
-    ),
+  it.effect(
+    `steps beyond the unfinished limit wait for one to finish, also when sent at once (${where})`,
+    () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* team.human(team.manager, "Plan the parts");
+          yield* team.begin(team.manager, "parts");
+          for (let i = 0; i < INSTRUCTION_LIMIT - 4; i++)
+            expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+          yield* TestClock.adjust("61 minutes");
+          const results = yield* Effect.all(
+            ["w", "x", "y", "z", "y", "s", "t", "u", "v"].map((part) => tell(team, `Part ${part}`)),
+            { concurrency: "unbounded" },
+          );
+          expect(results.filter((result) => result === "sent")).toHaveLength(4);
+          const refused = yield* tell(team, "Part last");
+          expect(refused).toContain(
+            `${INSTRUCTION_LIMIT} unfinished instructions from its manager`,
+          );
+          expect(refused).toContain("A slot opens when one of them finishes");
+          expect(refused).toContain("Nothing was sent");
+          expect(yield* limitNotices(team)).toBe(1);
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* team.poll;
+          yield* team.begin(team.worker, "part-0");
+          expect(yield* tell(team, "Part last")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+          yield* team.finish(team.worker, "part-0", "Part done");
+          yield* team.poll;
+          expect(yield* tell(team, "Part last")).toBe("sent");
+          // Held back again right away: still the same episode.
+          expect(yield* tell(team, "Part after")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+          expect(yield* limitNotices(team)).toBe(1);
+        }),
+      ),
   );
 
   it.effect(`limits, repeats and the notice survive a restart (${where})`, () =>
@@ -2576,14 +2590,14 @@ for (const on of TEAMS) {
       yield* Effect.gen(function* () {
         const tell = yield* reopened;
         expect(yield* tell("Part 3")).toContain("already claimed");
-        for (let i = 20; i < 32; i++) expect(yield* tell(`Part ${i}`)).toBe("sent");
-        expect(yield* tell("Part 32")).toContain("32 unfinished");
+        for (let i = 20; i < INSTRUCTION_LIMIT; i++) expect(yield* tell(`Part ${i}`)).toBe("sent");
+        expect(yield* tell("Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
         expect(yield* count).toBe(1);
       }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
       yield* Effect.gen(function* () {
         yield* TestClock.adjust("3 hours");
         const tell = yield* reopened;
-        expect(yield* tell("Part 33")).toContain("32 unfinished");
+        expect(yield* tell("Part later")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
         expect(yield* count).toBe(1);
       }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -2622,15 +2636,17 @@ for (const worker of ["home", "peer"] as const) {
       withTeam(on, (team, link) =>
         Effect.gen(function* () {
           yield* questionTurn(team, link, on);
-          for (let i = 0; i < 32; i++)
+          for (let i = 0; i < INSTRUCTION_LIMIT; i++)
             expect(
               yield* i % 2 ? viaPeer(team, team.worker, `Part ${i}`) : tell(team, `Part ${i}`),
             ).toBe("sent");
           for (const refused of [
-            yield* viaPeer(team, team.worker, "Part 32"),
-            yield* tell(team, "Part 33"),
+            yield* viaPeer(team, team.worker, "Part next"),
+            yield* tell(team, "Part later"),
           ]) {
-            expect(refused).toContain("32 unfinished instructions from its manager");
+            expect(refused).toContain(
+              `${INSTRUCTION_LIMIT} unfinished instructions from its manager`,
+            );
             expect(refused).toContain("Nothing was sent");
           }
           expect(yield* limitNotices(team)).toBe(1);
@@ -2855,7 +2871,7 @@ for (const on of TEAMS) {
           outcome(link.home(team.owner.send({ threadId: team.manager, message, as })));
         let sent = 0;
         let refused = "";
-        for (let round = 0; round < 40 && !refused; round++) {
+        for (let round = 0; round <= INSTRUCTION_RATE_LIMIT && !refused; round++) {
           yield* team.begin(coordinator, `ping-${round}`);
           const told = yield* order(`Thought ${round}`, round % 2 ? "answer" : undefined);
           if (told === "sent") sent++;
@@ -2872,7 +2888,7 @@ for (const on of TEAMS) {
           yield* team.finish(team.manager, `pong-${round}`, `Report ${round}`);
           yield* team.poll;
         }
-        expect(sent).toBe(32);
+        expect(sent).toBe(INSTRUCTION_RATE_LIMIT);
         expect(refused).toContain("Hourly limit");
       }),
     ),

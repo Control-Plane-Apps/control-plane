@@ -50,6 +50,10 @@ import {
   makeRecord,
 } from "../agentMachines/testFixtures.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
+import {
+  INSTRUCTION_LIMIT,
+  INSTRUCTION_RATE_LIMIT,
+} from "../mcp/toolkits/threads/instructionWindow.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
 import { ThreadsToolkit } from "../mcp/toolkits/threads/tools.ts";
 import { ServerConfig } from "../config.ts";
@@ -1428,9 +1432,12 @@ it.effect(
       );
       yield* send(0).pipe(Effect.flip);
       yield* Effect.all([send(1), send(2)], { concurrency: 2 });
-      for (let i = 3; i < 32; i++) yield* send(i);
-      assert.lengthOf(yield* f.userMessages(f.manager), 32);
-      assert.include((yield* send(32).pipe(Effect.flip)).message, "32");
+      for (let i = 3; i < INSTRUCTION_LIMIT; i++) yield* send(i);
+      assert.lengthOf(yield* f.userMessages(f.manager), INSTRUCTION_LIMIT);
+      assert.include(
+        (yield* send(INSTRUCTION_LIMIT).pipe(Effect.flip)).message,
+        `the limit is ${INSTRUCTION_LIMIT}.`,
+      );
       yield* f.send(COORDINATOR, other, "Independent");
       yield* f.endTurn(COORDINATOR, turn, "Done");
       yield* f.startTurn(
@@ -1445,7 +1452,10 @@ it.effect(
       );
       const report = TurnId.make("another-report");
       yield* f.beginTurn(COORDINATOR, report);
-      assert.include((yield* send(33).pipe(Effect.flip)).message, "32");
+      assert.include(
+        (yield* send(INSTRUCTION_LIMIT + 1).pipe(Effect.flip)).message,
+        `the limit is ${INSTRUCTION_LIMIT}.`,
+      );
       yield* f.endTurn(COORDINATOR, report, "Reviewed");
       yield* f.startTurn(COORDINATOR, MessageId.make("human-reset"));
       yield* f.beginTurn(COORDINATOR, TurnId.make("reset"));
@@ -1460,14 +1470,17 @@ it.effect("a user's reply on a Status line resets the instruction limit", () =>
     const first = TurnId.make("first");
     yield* f.startTurn(COORDINATOR, MessageId.make("human"));
     yield* f.beginTurn(COORDINATOR, first);
-    for (let i = 0; i < 32; i++) yield* send(i);
-    assert.include((yield* send(32).pipe(Effect.flip)).message, "32");
+    for (let i = 0; i < INSTRUCTION_LIMIT; i++) yield* send(i);
+    assert.include(
+      (yield* send(INSTRUCTION_LIMIT).pipe(Effect.flip)).message,
+      `the limit is ${INSTRUCTION_LIMIT}.`,
+    );
     yield* f.endTurn(COORDINATOR, first, "Done");
     const reply = statusLineMessageId(PROJECT, "export", "98ab3cee-99ac-47d9-b102-b8613b300cd2");
     yield* f.startTurn(COORDINATOR, MessageId.make(reply));
     yield* f.beginTurn(COORDINATOR, TurnId.make("replied"));
-    yield* send(32);
-    assert.lengthOf(yield* f.userMessages(f.manager), 33);
+    yield* send(INSTRUCTION_LIMIT);
+    assert.lengthOf(yield* f.userMessages(f.manager), INSTRUCTION_LIMIT + 1);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
@@ -1495,17 +1508,20 @@ it.effect("finished instructions free their slots through a long day of work", (
   }).pipe(Effect.provide(instructionLayer)),
 );
 
-it.effect("a fast loop of finished instructions stops at 32 within 60 minutes", () =>
+it.effect("a fast loop of finished instructions stops at the hourly limit", () =>
   Effect.gen(function* () {
     const f = yield* coordinating;
-    for (let i = 0; i < 32; i++) {
+    for (let i = 0; i < INSTRUCTION_RATE_LIMIT; i++) {
       yield* f.send("" + i);
       yield* f.work("" + i);
       yield* TestClock.adjust("1 minute");
     }
-    const refused = yield* f.refusal("32");
+    const refused = yield* f.refusal("next");
     assert.include(refused, "Hourly limit");
-    assert.include(refused, "32 instructions to this agent in the last 60 minutes");
+    assert.include(
+      refused,
+      `${INSTRUCTION_RATE_LIMIT} instructions to this agent in the last 60 minutes`,
+    );
     assert.include(refused, "The next send is allowed at 2026-09-28T13:00:00.000Z");
     assert.include(refused, "Nothing was sent");
     // A report starts another coordinator turn. It does not reset the count.
@@ -1518,17 +1534,20 @@ it.effect("a fast loop of finished instructions stops at 32 within 60 minutes", 
       push,
     );
     yield* f.beginTurn(COORDINATOR, TurnId.make("report"));
-    assert.include(yield* f.refusal("32"), "in the last 60 minutes");
+    assert.include(yield* f.refusal("next"), "in the last 60 minutes");
     yield* TestClock.setTime(Date.parse("2026-09-28T12:59:59.999Z"));
-    assert.include(yield* f.refusal("32"), "in the last 60 minutes");
+    assert.include(yield* f.refusal("next"), "in the last 60 minutes");
     yield* TestClock.setTime(Date.parse("2026-09-28T13:00:00.000Z"));
-    yield* f.send("32");
-    assert.include(yield* f.refusal("33"), "The next send is allowed at 2026-09-28T13:01:00.000Z");
-    assert.lengthOf(yield* f.userMessages(f.manager), 33);
+    yield* f.send("next");
+    assert.include(
+      yield* f.refusal("later"),
+      "The next send is allowed at 2026-09-28T13:01:00.000Z",
+    );
+    assert.lengthOf(yield* f.userMessages(f.manager), INSTRUCTION_RATE_LIMIT + 1);
     yield* f.endTurn(COORDINATOR, TurnId.make("report"), "Done");
     yield* f.startTurn(COORDINATOR, MessageId.make("human-again"));
     yield* f.beginTurn(COORDINATOR, TurnId.make("again"));
-    yield* f.send("33");
+    yield* f.send("later");
   }).pipe(Effect.provide(instructionLayer)),
 );
 
@@ -1537,12 +1556,12 @@ it.effect("waiting and running instructions keep their slots for as long as they
     const f = yield* coordinating;
     yield* f.send("0");
     yield* f.beginTurn(f.manager, TurnId.make("work-0"));
-    for (let i = 1; i < 32; i++) yield* f.send("" + i);
+    for (let i = 1; i < INSTRUCTION_LIMIT; i++) yield* f.send("" + i);
     yield* TestClock.adjust("5 hours");
-    const refused = yield* f.refusal("32");
-    assert.include(refused, "32 unfinished instructions");
+    const refused = yield* f.refusal("next");
+    assert.include(refused, `${INSTRUCTION_LIMIT} unfinished instructions`);
     assert.include(refused, "Nothing was sent");
-    assert.lengthOf(yield* f.userMessages(f.manager), 32);
+    assert.lengthOf(yield* f.userMessages(f.manager), INSTRUCTION_LIMIT);
     // One slot opens. Only one of the concurrent senders may take it.
     yield* f.endTurn(f.manager, TurnId.make("work-0"), "", "error", "Provider failed");
     const raced = yield* Effect.all(
@@ -1553,7 +1572,7 @@ it.effect("waiting and running instructions keep their slots for as long as they
       raced.filter((exit) => exit._tag === "Success"),
       1,
     );
-    assert.lengthOf(yield* f.userMessages(f.manager), 33);
+    assert.lengthOf(yield* f.userMessages(f.manager), INSTRUCTION_LIMIT + 1);
   }).pipe(Effect.provide(instructionLayer)),
 );
 
@@ -1672,7 +1691,7 @@ it.effect("a busy ten-hour day with several agents never reaches a limit", () =>
     );
     // The day is busy enough to mean something, and still well inside the limits.
     assert.isAtLeast(Math.max(...peakHour), 12);
-    assert.isAtMost(Math.max(...peakHour), 24);
+    assert.isAtMost(Math.max(...peakHour), INSTRUCTION_RATE_LIMIT / 2);
     assert.isAbove(corrections, 10);
   }).pipe(Effect.provide(instructionLayer)),
 );
@@ -1716,18 +1735,21 @@ it.effect("a linked instruction keeps its slot until its result arrives", () =>
       turn = TurnId.make("report-" + message + outcome);
       yield* f.beginTurn(COORDINATOR, turn);
     });
-    for (let i = 0; i < 32; i++) yield* send(i);
+    for (let i = 0; i < INSTRUCTION_LIMIT; i++) yield* send(i);
     yield* TestClock.adjust("5 hours");
-    const refused = Effect.map(Effect.flip(send(32)), String);
-    assert.include(yield* refused, "32 unfinished instructions");
+    const refused = Effect.map(Effect.flip(send(INSTRUCTION_LIMIT)), String);
+    assert.include(yield* refused, `${INSTRUCTION_LIMIT} unfinished instructions`);
     // Nobody knows how these ended, so they still hold their slots.
     yield* report(sent[0]!, ":lost");
     yield* report(sent[1]!, ":unverified");
-    assert.include(yield* refused, "32 unfinished instructions");
+    assert.include(yield* refused, `${INSTRUCTION_LIMIT} unfinished instructions`);
     yield* report(sent[2]!);
-    yield* send(32);
-    assert.include(String(yield* Effect.flip(send(33))), "32 unfinished instructions");
-    assert.lengthOf(sent, 33);
+    yield* send(INSTRUCTION_LIMIT);
+    assert.include(
+      String(yield* Effect.flip(send(INSTRUCTION_LIMIT + 1))),
+      `${INSTRUCTION_LIMIT} unfinished instructions`,
+    );
+    assert.lengthOf(sent, INSTRUCTION_LIMIT + 1);
   }).pipe(Effect.provide(instructionLayer)),
 );
 

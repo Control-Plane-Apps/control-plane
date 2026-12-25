@@ -11,7 +11,7 @@ import { supersededId } from "../../../orchestration/resultHandover.ts";
 /** Unfinished instructions a coordinator or manager may have with one of its agents. */
 export const INSTRUCTION_LIMIT = 32;
 /** New instructions, finished or not, it may send that agent per window. */
-export const INSTRUCTION_RATE_LIMIT = 32;
+export const INSTRUCTION_RATE_LIMIT = 48;
 export const INSTRUCTION_RATE_WINDOW_MS = 60 * 60 * 1000;
 
 /** A claim of a manager whose thread lives on a linked machine. */

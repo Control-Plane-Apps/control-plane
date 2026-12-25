@@ -11,6 +11,7 @@ import {
   claimedAnswerReceipt,
   claimedCommandId,
   claimedMessageId,
+  INSTRUCTION_RATE_LIMIT,
   instructionWindow,
   PLACED_CLAIM_KIND,
 } from "./instructionWindow.ts";
@@ -65,19 +66,19 @@ it.effect("resolves instruction resets without scanning history for each message
       /SCAN ([amrst]\b|refused|projection|orch)|SEARCH ([amrst]|refused) USING AUTOMATIC/,
     );
     expect((yield* read(sql))[0]).toMatchObject({ reset: "m3000", last: null });
-    yield* claims(sql, 32);
+    yield* claims(sql, INSTRUCTION_RATE_LIMIT);
     expect((yield* read(sql))[0]).toMatchObject({
-      last: "claim32",
-      unfinished: 32,
-      recent: 32,
+      last: `claim${INSTRUCTION_RATE_LIMIT}`,
+      unfinished: INSTRUCTION_RATE_LIMIT,
+      recent: INSTRUCTION_RATE_LIMIT,
       rateSlot: NOW,
       duplicate: 1,
     });
     yield* receipt(sql, "cp-instruction-refused:claim1");
     expect((yield* read(sql))[0]).toMatchObject({
-      last: "claim32",
-      unfinished: 31,
-      recent: 31,
+      last: `claim${INSTRUCTION_RATE_LIMIT}`,
+      unfinished: INSTRUCTION_RATE_LIMIT - 1,
+      recent: INSTRUCTION_RATE_LIMIT - 1,
       rateSlot: null,
       duplicate: 0,
     });
@@ -89,7 +90,7 @@ it.effect("resolves instruction resets without scanning history for each message
         json_object('requestId','cp-status:id:answer'),${NOW})`;
     expect((yield* read(sql))[0]).toMatchObject({
       reset: "cp-status:id:answer",
-      last: "claim32",
+      last: `claim${INSTRUCTION_RATE_LIMIT}`,
       unfinished: 0,
       recent: 0,
     });
