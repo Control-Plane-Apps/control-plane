@@ -111,13 +111,18 @@ import {
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
-import { recoverWaitingStarts, type WaitingMessage } from "./waitingStarts.ts";
+import {
+  recoverWaitingStarts,
+  reportUnconfirmedStarts,
+  type DeferredStarts,
+  type WaitingMessage,
+} from "./waitingStarts.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "./Services/OrchestrationEngine.ts";
 
-/** Starts with a row of their own are left to `recoverWaitingStarts`, which knows how far they got. */
+/** Starts with a row of their own are left to `waitingStarts.ts`, which knows how far they got. */
 const notRecorded = (sql: SqlClient.SqlClient, threadId: Fragment, messageId: Fragment) =>
   sql`NOT EXISTS (SELECT 1 FROM waiting_turn_starts recorded
     WHERE recorded.thread_id = ${threadId} AND recorded.message_id = ${messageId})`;
@@ -249,11 +254,23 @@ const unfinishedUserStops = (sql: SqlClient.SqlClient) =>
  */
 export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* (
   protectedThreads: ReadonlySet<ThreadId>,
+  /** Threads with a provider session here. The others may only be marked to continue a turn. */
+  live: ReadonlySet<ThreadId> = protectedThreads,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
   // Read before the recovery below releases any pending slot.
   const lost = yield* lostUserMessages(sql);
+  yield* reportUnconfirmedStarts({
+    sql,
+    engine,
+    messages: yield* ProjectionThreadMessageRepository.pipe(
+      Effect.provide(ProjectionThreadMessageRepositoryLive),
+    ),
+    live,
+  }).pipe(
+    Effect.ignoreCause({ log: true, message: "Could not report messages that may have been sent" }),
+  );
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -1493,12 +1510,16 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const recoverWaiting = (live: ReadonlySet<string>) =>
+  // Waiting messages of threads whose interrupted turn continues first.
+  let deferredStarts: DeferredStarts = new Map();
+  const recoverStarts = (
+    scope: Pick<Parameters<typeof recoverWaitingStarts>[0], "live" | "deferred">,
+  ) =>
     recoverWaitingStarts({
       sql,
       engine,
       messages,
-      live,
+      ...scope,
       obsolete: (message) =>
         Effect.gen(function* () {
           const thread = yield* getThread(message.threadId);
@@ -1511,7 +1532,30 @@ export const make = Effect.gen(function* () {
             !message.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX),
           );
         }),
-    }).pipe(warnOnFailure("waiting messages not recovered", {}));
+    });
+  const recoverWaiting = (live: ReadonlySet<string>) =>
+    recoverStarts({ live }).pipe(
+      Effect.map((later) => void (deferredStarts = later)),
+      warnOnFailure("waiting messages not recovered", {}),
+    );
+  /** The interrupted turn runs again, or will not: its waiting messages follow now. */
+  const sendDeferred = (event: Extract<OrchestrationEvent, { type: "thread.session-set" }>) => {
+    const { threadId, session } = event.payload;
+    const starts = deferredStarts.get(threadId);
+    // A provider reports ready before the turn is submitted.
+    if (
+      !starts ||
+      session.status === "starting" ||
+      session.status === "ready" ||
+      (session.status === "running" && session.activeTurnId === null)
+    )
+      return Effect.void;
+    deferredStarts.delete(threadId);
+    return recoverStarts({ live: new Set(), deferred: { threadId, starts } }).pipe(
+      Effect.asVoid,
+      warnOnFailure("waiting messages not recovered", { threadId }),
+    );
+  };
 
   // Project ids with a pass queued but not begun. That pass reads everything
   // after it begins, so it covers later events for the same Project too.
@@ -1598,10 +1642,14 @@ export const make = Effect.gen(function* () {
       // Turn ends are frequent, so a plain workspace checks for a held delivery
       // first; the rest are rare.
       case "thread.session-set":
-        return event.payload.session.status === "starting" ||
-          event.payload.session.status === "running"
-          ? Effect.void
-          : enqueueThreadProject(event.payload.threadId, false, event);
+        return sendDeferred(event).pipe(
+          Effect.andThen(
+            event.payload.session.status === "starting" ||
+              event.payload.session.status === "running"
+              ? Effect.void
+              : enqueueThreadProject(event.payload.threadId, false, event),
+          ),
+        );
       case "thread.message-sent":
         return event.payload.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
           isScheduleMessageId(event.payload.messageId) ||

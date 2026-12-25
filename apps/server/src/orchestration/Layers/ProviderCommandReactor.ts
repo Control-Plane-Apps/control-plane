@@ -135,7 +135,7 @@ import {
   type ProviderCommandReactorShape,
 } from "../Services/ProviderCommandReactor.ts";
 import { forkParked, ServerActivation } from "../../serverActivation.ts";
-import { markHandedOver, removeWaitingStart } from "../waitingStarts.ts";
+import { markAccepted, markHandedOver, removeWaitingStart } from "../waitingStarts.ts";
 import {
   formatThreadTitleContext,
   type ThreadTitleMessage,
@@ -3264,18 +3264,22 @@ const make = Effect.gen(function* () {
           Effect.andThen(activity.finish(exit)),
         );
       }),
-      Effect.tap(() => noLongerWaiting),
       Effect.tap((accepted) => {
         // A same-turn steer leaves projection_turns.pending_message_id on
         // the original prompt. Record only an acknowledged user message.
-        if (
-          !thread.session?.activeTurnId ||
-          accepted.turnId !== thread.session.activeTurnId ||
-          accepted.threadId !== thread.id ||
-          message.source?.kind === "agent"
-        )
-          return Effect.void;
+        const userSteer =
+          !!thread.session?.activeTurnId &&
+          accepted.turnId === thread.session.activeTurnId &&
+          accepted.threadId === thread.id &&
+          message.source?.kind !== "agent";
         return Effect.gen(function* () {
+          yield* markAccepted(
+            sql,
+            { threadId: thread.id, messageId: message.id, sequence: receivedEvent.sequence },
+            accepted.turnId,
+            userSteer,
+          ).pipe(Effect.ignore({ log: true, message: "failed to note an accepted message" }));
+          if (!userSteer) return;
           const createdAt = DateTime.formatIso(yield* DateTime.now);
           yield* orchestrationEngine.dispatch({
             type: "thread.activity.append",

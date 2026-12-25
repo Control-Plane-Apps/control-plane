@@ -32,12 +32,14 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import { ProviderSessionDirectoryLive } from "../provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderAuthService } from "../provider/Services/ProviderAuthService.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
+import { ProviderSessionDirectory } from "../provider/Services/ProviderSessionDirectory.ts";
 import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import { reconcileProviderSessions } from "../serverRuntimeStartup.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import { NUDGE_MESSAGE_PREFIX } from "../quietThreads/coordinatorNudge.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { agentPeerMessageId, agentPushId } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
@@ -194,7 +196,7 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   /** Kills the second server as well, once this is done. `after` then runs on a third. */
   readonly killedAgain?: (
     fake: FakeProvider,
-  ) => Effect.Effect<unknown, SqlError, SqlClient.SqlClient>;
+  ) => Effect.Effect<unknown, SqlError, SqlClient.SqlClient | OrchestrationEngineService>;
   /** Threads that already have a provider session when the server recovers. */
   readonly live?: ReadonlySet<ThreadId>;
   readonly hangAfter?: (step: Step, threadId: string) => boolean;
@@ -350,6 +352,30 @@ const setSession = (
     });
   });
 
+const change = (statement: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, SqlError>) =>
+  Effect.flatMap(SqlClient.SqlClient, statement);
+
+/** What a server without reactors would have recorded once the provider ran `id`. */
+const began = (threadId: ThreadId, id: string, turnId: string) =>
+  change(
+    (sql) =>
+      sql`UPDATE waiting_turn_starts SET handed_over_at = ${createdAt} WHERE message_id = ${id}`,
+  ).pipe(Effect.andThen(setSession(threadId, "running", turnId)));
+
+/** The provider session a restart needs to continue the running turn. */
+const canContinue = (threadId: ThreadId, turnId: string) =>
+  Effect.gen(function* () {
+    yield* (yield* ProviderSessionDirectory).upsert({
+      threadId,
+      provider,
+      providerInstanceId,
+      runtimeMode: "full-access",
+      status: "running",
+      resumeCursor: { threadId },
+      runtimePayload: { activeTurnId: turnId },
+    });
+  });
+
 /** Records one finished turn, as the live server does. */
 const finishTurn = (fake: FakeProvider, threadId: ThreadId, id: string) =>
   Effect.gen(function* () {
@@ -359,6 +385,27 @@ const finishTurn = (fake: FakeProvider, threadId: ThreadId, id: string) =>
     yield* setSession(threadId, "running", `turn-of-${id}`);
     yield* setSession(threadId, "ready");
   });
+
+/** An event of a release that does not know the table, so it leaves every row as it was. */
+const olderRelease = (
+  options: { readonly type?: string; readonly payload?: Record<string, unknown> } = {},
+) =>
+  change(
+    (sql) => sql`
+      INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+        event_type, occurred_at, command_id, actor_kind, payload_json, metadata_json)
+      VALUES ('older', 'thread', ${WORKER}, 1000, ${options.type ?? "thread.meta-updated"},
+        ${createdAt}, 'older', 'server',
+        ${JSON.stringify({ threadId: WORKER, updatedAt: createdAt, ...options.payload })}, '{}')`,
+  );
+
+const waitingRows = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  return (yield* sql<{ id: string }>`
+    SELECT message_id AS id FROM waiting_turn_starts WHERE thread_id = ${WORKER}`).map(
+    (row) => row.id,
+  );
+});
 
 const outcome = (threadId: ThreadId) =>
   Effect.gen(function* () {
@@ -432,13 +479,22 @@ const expectReported = (fake: FakeProvider, threadId: ThreadId, id: string) =>
     );
   });
 
+/** The sender heard about the message once, as a result or as a notice. */
+const expectSenderTold = (fake: FakeProvider, source?: OrchestrationAgentMessageSource) =>
+  Effect.gen(function* () {
+    if (!source || source.scheduleId) return;
+    const told = [
+      ...sentTo(fake, COORDINATOR).filter((text) => text.includes(`threadId ${WORKER}`)),
+      ...(yield* notices(COORDINATOR)),
+      ...(yield* notices(OTHER)),
+    ];
+    assert.lengthOf(told, 1);
+  });
+
+const CONTINUE = "Continue where you left off.";
+
 describe("messages waiting when the server is killed", () => {
   for (const { name, id, source } of kinds) {
-    const reportsTo =
-      source?.kind !== "agent" || source.scheduleId
-        ? null
-        : { owner: source.threadId ?? COORDINATOR, asked: source.replyTo !== undefined };
-
     it.live(`sends ${name} that nothing had picked up`, () =>
       killAndRestart({
         reactors: false,
@@ -453,7 +509,7 @@ describe("messages waiting when the server is killed", () => {
         before: () =>
           Effect.gen(function* () {
             yield* send(WORKER, "earlier");
-            yield* setSession(WORKER, "running", "earlier-turn");
+            yield* began(WORKER, "earlier", "earlier-turn");
             yield* setSession(WORKER, "stopped");
             yield* send(WORKER, id, undefined, source);
           }),
@@ -501,11 +557,36 @@ describe("messages waiting when the server is killed", () => {
         after: (fake) =>
           Effect.gen(function* () {
             yield* expectReported(fake, WORKER, id);
-            if (!reportsTo) return;
-            const told = reportsTo.asked
-              ? sentTo(fake, COORDINATOR).filter((text) => text.includes(`threadId ${WORKER}`))
-              : yield* notices(reportsTo.owner);
-            assert.lengthOf(told, 1);
+            yield* expectSenderTold(fake, source);
+          }),
+      }),
+    );
+
+    it.live(`reports ${name} the provider took before its turn was recorded`, () =>
+      killAndRestart({
+        before: (fake) =>
+          Effect.gen(function* () {
+            yield* send(WORKER, id, undefined, source);
+            yield* fake.reached("send", WORKER);
+            yield* settle;
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* expectReported(fake, WORKER, id);
+            yield* expectSenderTold(fake, source);
+          }),
+      }),
+    );
+
+    it.live(`reports ${name} left behind by another release`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () => send(WORKER, id, undefined, source),
+        whileDown: olderRelease(),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* expectReported(fake, WORKER, id);
+            yield* expectSenderTold(fake, source);
           }),
       }),
     );
@@ -568,6 +649,7 @@ describe("messages waiting when the server is killed", () => {
             "text of three",
           ]);
           assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+          assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
         }),
     }),
   );
@@ -578,7 +660,7 @@ describe("messages waiting when the server is killed", () => {
       before: () =>
         Effect.gen(function* () {
           yield* send(WORKER, "earlier");
-          yield* setSession(WORKER, "running", "earlier-turn");
+          yield* began(WORKER, "earlier", "earlier-turn");
           yield* send(WORKER, "later");
         }),
       after: (fake) => expectSentOnce(fake, WORKER, "later"),
@@ -681,6 +763,221 @@ describe("messages waiting when the server is killed", () => {
     }),
   );
 
+  it.live("shows the user that a manager stopped the agent before their message", () =>
+    killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "user");
+          yield* (yield* OrchestrationEngineService).dispatch({
+            type: "thread.session.stop",
+            commandId: CommandId.make("mcp-agent-session-stop:worker:one"),
+            threadId: WORKER,
+            createdAt,
+          });
+        }),
+      after: (fake) => expectReported(fake, WORKER, "user"),
+    }),
+  );
+
+  for (const [name, closed] of [
+    ["archived", "archived_at"],
+    ["settled", "settled_at"],
+    ["deleted", "deleted_at"],
+  ] as const)
+    it.live(`tells the sender once that an agent was ${name} before its request`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () => send(WORKER, `cp-send:${WORKER}:ask`, undefined, ask),
+        whileDown: change(
+          (sql) =>
+            sql`UPDATE projection_threads SET ${sql(closed)} = ${createdAt} WHERE thread_id = ${WORKER}`,
+        ),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* settle;
+            assert.deepStrictEqual(sentTo(fake, WORKER), []);
+            assert.deepStrictEqual(yield* waitingRows, []);
+            yield* expectSenderTold(fake, ask);
+            if (name !== "archived") return;
+            yield* change(
+              (sql) =>
+                sql`UPDATE projection_threads SET archived_at = NULL WHERE thread_id = ${WORKER}`,
+            );
+            yield* (yield* AgentCompletionReactor.AgentCompletionReactor).enqueueProject(PROJECT);
+            yield* settle;
+            yield* expectSenderTold(fake, ask);
+          }),
+      }),
+    );
+
+  it.live("continues the interrupted turn and reports a message that may have reached it", () => {
+    let sends = 0;
+    const steering = Deferred.makeUnsafe<void>();
+    return killAndRestart({
+      hangAt: (step) => {
+        if (step !== "send" || ++sends < 2) return false;
+        Deferred.doneUnsafe(steering, Effect.void);
+        return true;
+      },
+      before: (fake) =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "earlier", undefined, ask);
+          yield* fake.reached("send", WORKER);
+          yield* (yield* ProviderCommandReactor).drain;
+          yield* began(WORKER, "earlier", "earlier-turn");
+          yield* canContinue(WORKER, "earlier-turn");
+          yield* send(WORKER, "steer");
+          yield* Deferred.await(steering);
+        }),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* fake.reached("send", WORKER);
+          yield* setSession(WORKER, "running", "resumed");
+          yield* settle;
+          assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer"]);
+          assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+        }),
+    });
+  });
+
+  /** A user's message waits while a turn that was asked for by the coordinator runs. */
+  const steerARunningTurn = Effect.gen(function* () {
+    yield* send(WORKER, "earlier", undefined, ask);
+    yield* began(WORKER, "earlier", "earlier-turn");
+    yield* canContinue(WORKER, "earlier-turn");
+    yield* send(WORKER, "steer");
+    yield* send(WORKER, "second");
+  });
+
+  for (const [end, status] of [
+    ["runs again", "running"],
+    ["cannot be continued", "error"],
+  ] as const)
+    it.live(`sends what waited for a running turn once that turn ${end}`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () => steerARunningTurn,
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            // A provider can be ready before it takes the turn.
+            if (status === "error") yield* setSession(WORKER, "ready");
+            yield* settle;
+            assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+            yield* setSession(WORKER, status, status === "running" ? "resumed" : null);
+            yield* settle;
+            assert.deepStrictEqual(sentTo(fake, WORKER), [
+              CONTINUE,
+              "text of steer",
+              "text of second",
+            ]);
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+            if (status === "running") assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+          }),
+      }),
+    );
+
+  it.live("sends what waited for a turn when the server is killed while continuing it", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => steerARunningTurn,
+      hangAfter: (step) => step === "send",
+      killedAgain: (fake) => fake.reached("send", WORKER),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* settle;
+          // The turn may be running at the provider, so it is not continued twice.
+          assert.deepStrictEqual(sentTo(fake, WORKER), ["text of steer", "text of second"]);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+        }),
+    }),
+  );
+
+  it.live("does not send into a continued turn after the user stopped it", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => steerARunningTurn,
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* fake.reached("send", WORKER);
+          yield* stop;
+          yield* settle;
+          assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+          assert.deepStrictEqual(yield* waitingRows, []);
+        }),
+    }),
+  );
+
+  it.live("forgets a message once its turn or its receipt is recorded", () =>
+    killAndRestart({
+      before: (fake) =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "ask", undefined, ask);
+          yield* fake.reached("send", WORKER);
+          yield* settle;
+          assert.deepStrictEqual(yield* waitingRows, ["ask"]);
+          yield* setSession(WORKER, "running", "turn-worker-1");
+          assert.deepStrictEqual(yield* waitingRows, []);
+        }),
+      after: () => Effect.void,
+    }),
+  );
+
+  it.live("sends a message that was accepted before one requested again after a compaction", () =>
+    killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "first");
+          yield* send(WORKER, "second");
+          yield* send(WORKER, "first");
+          yield* began(WORKER, "first", "first-turn");
+          yield* setSession(WORKER, "ready");
+        }),
+      after: (fake) => expectSentOnce(fake, WORKER, "second"),
+    }),
+  );
+
+  it.live("leaves a message it sends where it is in the conversation", () => {
+    const id = `${NUDGE_MESSAGE_PREFIX}one`;
+    const stored = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      return yield* sql<{ events: number }>`
+        SELECT created_at, updated_at, source_json, (
+          SELECT COUNT(*) FROM orchestration_events WHERE event_type = 'thread.message-sent'
+        ) AS events FROM projection_thread_messages WHERE message_id = ${id}`;
+    });
+    let before: unknown;
+    return killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          const source = { kind: "agent" as const, hidden: true as const };
+          yield* (yield* OrchestrationEngineService).dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(id),
+            threadId: WORKER,
+            message: {
+              messageId: MessageId.make(id),
+              text: `text of ${id}`,
+              attachments: [],
+              source,
+            },
+            createdAt,
+          });
+          yield* send(WORKER, id, undefined, source);
+          before = yield* stored;
+        }),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* expectSentOnce(fake, WORKER, id);
+          assert.deepStrictEqual(yield* stored, before);
+        }),
+    });
+  });
+
   it.live("sends only what came after a Stop", () =>
     killAndRestart({
       reactors: false,
@@ -694,9 +991,6 @@ describe("messages waiting when the server is killed", () => {
         ),
     }),
   );
-
-  const change = (statement: (sql: SqlClient.SqlClient) => Effect.Effect<unknown, SqlError>) =>
-    Effect.flatMap(SqlClient.SqlClient, statement);
 
   /** What must hold an agent's message back, although it was never sent. */
   const holds: ReadonlyArray<{
@@ -728,7 +1022,20 @@ describe("messages waiting when the server is killed", () => {
       name: "it was tried too often",
       whileDown: change((sql) => sql`UPDATE waiting_turn_starts SET attempts = 3`),
     },
+    {
+      name: "it waited for days",
+      whileDown: change((sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}`),
+    },
   ];
+  it.live("shows the user that their message waited for days", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => send(WORKER, "user"),
+      whileDown: change((sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}`),
+      after: (fake) => expectReported(fake, WORKER, "user"),
+    }),
+  );
+
   for (const { name, whileDown } of holds)
     it.live(`reports a peer message to its sender when ${name}`, () =>
       killAndRestart({
@@ -809,7 +1116,7 @@ describe("messages waiting when the server is killed", () => {
           before: () =>
             Effect.gen(function* () {
               yield* send(COORDINATOR, "work");
-              yield* setSession(COORDINATOR, "running", "sending");
+              yield* began(COORDINATOR, "work", "sending");
               yield* (yield* OrchestrationEngineService).dispatch({
                 type: "thread.activity.append",
                 commandId: commandId("claim"),
@@ -872,16 +1179,71 @@ describe("messages waiting when the server is killed", () => {
     }),
   );
 
-  it.live("leaves out a message an older release ran in between", () =>
+  it.live("leaves out a message another release ran in between", () =>
     killAndRestart({
       reactors: false,
       before: () => send(WORKER, "one").pipe(Effect.andThen(send(WORKER, "two"))),
-      // That release does not know the record, so both rows stay behind.
-      whileDown: change(
-        (sql) => sql`UPDATE projection_turns SET turn_id = 'ran', state = 'completed'
-          WHERE thread_id = ${WORKER} AND pending_message_id = 'two'`,
+      whileDown: olderRelease().pipe(
+        Effect.andThen(
+          change(
+            (sql) => sql`UPDATE projection_turns SET turn_id = 'ran', state = 'completed'
+              WHERE thread_id = ${WORKER} AND pending_message_id = 'two'`,
+          ),
+        ),
       ),
       after: (fake) => expectReported(fake, WORKER, "one"),
+    }),
+  );
+
+  it.live("does not repeat what another release reported", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => send(WORKER, "user"),
+      whileDown: olderRelease({
+        type: "thread.activity-appended",
+        payload: {
+          activity: {
+            id: "older",
+            tone: "error",
+            kind: "provider.turn.start.failed",
+            summary: "Message interrupted by restart",
+            payload: { requestId: "user" },
+            turnId: null,
+            createdAt,
+          },
+        },
+      }),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* settle;
+          assert.deepStrictEqual(sentTo(fake, WORKER), []);
+          assert.deepStrictEqual(yield* waitingRows, []);
+          const sql = yield* SqlClient.SqlClient;
+          const ours = yield* sql`SELECT 1 FROM orchestration_events
+            WHERE command_id GLOB 'cp-waiting-*'`;
+          assert.lengthOf(ours, 0);
+        }),
+    }),
+  );
+
+  it.live("still knows on a later start that another release ran", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => send(WORKER, "user"),
+      whileDown: olderRelease().pipe(
+        Effect.andThen(
+          change(
+            (sql) =>
+              sql`INSERT INTO project_move_fences (project_id, move_id) VALUES (${PROJECT}, 'move')`,
+          ),
+        ),
+      ),
+      killedAgain: () =>
+        Effect.gen(function* () {
+          yield* change((sql) => sql`DELETE FROM project_move_fences`);
+          yield* setSession(OTHER, "ready").pipe(Effect.orDie);
+        }),
+      after: (fake) => expectReported(fake, WORKER, "user"),
     }),
   );
 

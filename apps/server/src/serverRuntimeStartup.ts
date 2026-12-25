@@ -1176,13 +1176,14 @@ export const make = (options?: StartupOptions) =>
         "assistant-asks.reconcile",
         Effect.gen(function* () {
           const provider = yield* ProviderService.ProviderService;
-          const protectedThreads = new Set((yield* provider.listSessions()).map((s) => s.threadId));
+          const live = new Set((yield* provider.listSessions()).map((s) => s.threadId));
+          const protectedThreads = new Set(live);
           for (const binding of yield* providerSessionDirectory.listBindings()) {
             if (readServerUpdateContinuationTurnId(binding.runtimePayload) !== null) {
               protectedThreads.add(binding.threadId);
             }
           }
-          yield* recoverUnadoptedAsks(protectedThreads);
+          yield* recoverUnadoptedAsks(protectedThreads, live);
         }).pipe(
           Effect.ignore({
             log: true,

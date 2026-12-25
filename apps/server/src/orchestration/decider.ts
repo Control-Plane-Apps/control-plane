@@ -2154,12 +2154,16 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       }
       // A worktree bootstrap persists the message ahead of the turn with
       // `thread.message.user.append`; the turn then only references it.
-      const persistedUserMessage = targetThread.messages.find(
-        (message) =>
-          message.id === command.message.messageId &&
-          message.role === "user" &&
-          message.turnId === null,
-      );
+      // A resent message is in the conversation too. Sending it as new would move it
+      // to the end and drop what only the server may set on its source.
+      const persistedUserMessage =
+        resendsWaitingStart ||
+        targetThread.messages.some(
+          (message) =>
+            message.id === command.message.messageId &&
+            message.role === "user" &&
+            message.turnId === null,
+        );
       yield* requireReplyTo(
         readModel,
         command.threadId,

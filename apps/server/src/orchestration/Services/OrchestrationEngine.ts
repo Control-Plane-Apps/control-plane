@@ -121,8 +121,8 @@ export interface OrchestrationEngineShape {
       /** Server-only. Release a canceled startup only while it still owns the session. */
       readonly canceledPushSequence?: number;
       /**
-       * Server-only, cold startup. This start was accepted before the restart and
-       * never reached a provider, so its send limits were already spent.
+       * Server-only. This start was accepted before the last restart and never
+       * reached a provider: its message is stored and its send limits are spent.
        */
       readonly resendsWaitingStart?: true;
       /** Local startup only. Persist the directory marker inside the session write transaction. */

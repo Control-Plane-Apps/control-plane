@@ -923,6 +923,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       = ${command.session.status === "stopped" ? 0 : 1}
                     AND NOT EXISTS (SELECT 1 FROM projection_turns newer
                       WHERE newer.thread_id=s.thread_id AND newer.turn_id IS NULL AND newer.state='pending'
+                        -- Proven unsent, so it is sent once this turn runs again.
+                        AND NOT EXISTS (SELECT 1 FROM waiting_turn_starts unsent
+                          WHERE unsent.thread_id=newer.thread_id
+                            AND unsent.message_id=newer.pending_message_id
+                            AND unsent.handed_over_at IS NULL)
                         AND NOT EXISTS (
                           SELECT 1 FROM projection_turns active
                           JOIN projection_thread_messages m ON m.thread_id=active.thread_id
@@ -957,7 +962,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   } as const;
                 // Same-turn steering has an acceptance receipt instead of turn.started.
                 // Under this writer lock every remaining pending row passed the exact
-                // receipt check above. Never let a resumed turn adopt the steer as its root.
+                // receipt check above or waits to be sent. Never let a resumed turn adopt
+                // either as its root.
                 yield* sql`DELETE FROM projection_turns WHERE thread_id=${command.threadId}
                   AND turn_id IS NULL AND state='pending'`;
                 yield* restart.persist;
