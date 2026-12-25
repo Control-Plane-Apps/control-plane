@@ -351,6 +351,8 @@ const connect = Effect.fn("connect")(function* (
     older?: boolean;
     twice?: boolean;
     loseSend?: boolean;
+    /** The home refuses the next send with this text, as an older version words it. */
+    refusal?: string;
     /** What the manager's machine says about the turn that sends. */
     origin?: { readonly turnId?: string; readonly userMessageId?: string | null };
   } = {};
@@ -371,6 +373,17 @@ const connect = Effect.fn("connect")(function* (
             machineLabel: machine.label,
             detail: `${machine.label} did not answer in time.`,
           });
+        const { refusal } = wire;
+        if (refusal && (input as { operation?: { op: string } }).operation?.op === "send") {
+          delete wire.refusal;
+          return yield* new ReachError({
+            kind: "refused",
+            machineId: machine.id,
+            machineLabel: machine.label,
+            detail: refusal,
+            unsent: true,
+          });
+        }
         const receive = supportsManage ? host : legacyHost;
         if (options?.beforeReceive) yield* options.beforeReceive;
         const request = {
@@ -2974,6 +2987,31 @@ for (const worker of ["home", "peer"] as const) {
           expect(yield* team.received(team.worker, "The second total")).toBe(1);
         }),
       ),
+  );
+
+  it.effect(`only a refusal that an update prevents asks for one (${worker} worker)`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        link.wire.older = true;
+        yield* reviewTurn(team);
+        for (const [refusal, update] of [
+          ["Only a one-off agent you manage can receive this request.", true],
+          ['"Worker" is archived. Create a new agent for this work. Nothing was sent.', false],
+          ["Your own thread is on hold. This is temporary. Nothing was sent.", false],
+        ] as const) {
+          link.wire.refusal = refusal;
+          const refused = yield* tell(team, "Correct the total");
+          expect(link.wire.refusal).toBeUndefined();
+          expect(refused).toContain(refusal);
+          expect(refused.split("Nothing was sent.")).toHaveLength(2);
+          expect(refused.includes("Update Control Plane on Home")).toBe(update);
+        }
+        // A real refusal about the report, from a home that names its reasons.
+        const refused = yield* tell(team, "Correct the total");
+        expect(refused.split("Nothing was sent.")).toHaveLength(2);
+        expect(refused).toContain("Update Control Plane on Home");
+      }),
+    ),
   );
 
   it.effect(`the home runs a repeated request once (${worker} worker)`, () =>
