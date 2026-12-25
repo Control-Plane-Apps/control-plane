@@ -76,6 +76,7 @@ const request = (operation: PlacedManagerOperation): PlacedManagerRequest => ({
 const fixture = Effect.gen(function* () {
   let record = makeRecord({ threadId: manager.id, manager: true });
   let live = manager;
+  let assistant: Record<string, unknown> = project.assistant;
   let timeouts = 0;
   let linked = makeRecord({
     threadId: "linked-child",
@@ -126,7 +127,11 @@ const fixture = Effect.gen(function* () {
     }),
     Layer.mock(ProjectionSnapshotQuery)({
       getProjectShellById: (id) =>
-        Effect.succeed(id === project.id ? Option.some(project) : Option.none()),
+        Effect.sync(() =>
+          id === project.id
+            ? Option.some({ ...project, assistant } as unknown as typeof project)
+            : Option.none(),
+        ),
       getThreadShellById: (id) =>
         Effect.succeed(Option.fromNullishOr(local.find((thread) => thread.id === id))),
       getShellSnapshot: () =>
@@ -254,6 +259,12 @@ const fixture = Effect.gen(function* () {
           updatedAt: TEST_NOW,
         },
       };
+    },
+    changeManager: (patch: Partial<typeof live>) => {
+      live = { ...live, ...patch };
+    },
+    changeAssistant: (patch: Record<string, unknown>) => {
+      assistant = { ...assistant, ...patch };
     },
     unpin: () => {
       live = { ...live, pinnedAt: null };
@@ -619,7 +630,7 @@ it.effect("a refused send says who created the agent only when that is the reaso
   Effect.gen(function* () {
     const linked = ThreadId.make("linked-child");
     type Fixture = Effect.Success<typeof fixture>;
-    const notCreated = "Another agent or the user created this agent";
+    const notCreated = "You do not manage this agent";
     const cases: ReadonlyArray<[string, ThreadId, ((f: Fixture) => void) | null]> = [
       ["your own thread", manager.id, null],
       ["your coordinator", project.assistant.coordinatorThreadId, null],
@@ -651,6 +662,59 @@ it.effect("a refused send says who created the agent only when that is the reaso
       expect(error.message).toContain(reason);
       expect(error.message).toMatch(/Nothing was sent\.$/);
       expect(error.message.includes(notCreated)).toBe(reason === notCreated);
+      expect(error).toMatchObject({ unsent: true });
+      expect([...f.sent, ...f.commands]).toEqual([]);
+    }
+  }),
+);
+
+it.effect("a valid manager that cannot work now is told why and that nothing was sent", () =>
+  Effect.gen(function* () {
+    type Fixture = Effect.Success<typeof fixture>;
+    const cases: ReadonlyArray<[string, (f: Fixture) => unknown]> = [
+      ["still confirming your own state", (f) => f.change({ unreachableSince: TEST_NOW })],
+      ["still confirming your own state", (f) => f.change({ lastPhase: "stale" })],
+      ["still confirming your own state", (f) => f.change({ state: "pending" })],
+      ["on hold", (f) => f.change({ waitId: "hold" })],
+      ["on hold", (f) => f.change({ preservedMoveWaitId: "hold" })],
+      ["stopped or settled", (f) => f.change({ stoppingAt: TEST_NOW })],
+      ["stopped or settled", (f) => f.change({ state: "settled", endedAt: TEST_NOW })],
+      ["thread is moving", (f) => f.change({ handoff: {} as never })],
+      ["archived or settled", (f) => f.changeManager({ settledAt: TEST_NOW })],
+      ["archived or settled", (f) => f.changeManager({ archivedAt: TEST_NOW })],
+      ["no longer a manager's", (f) => f.unpin()],
+      ["does not list your own thread", (f) => f.changeManager({ id: ThreadId.make("gone") })],
+      ["another coordinator", (f) => f.changeAssistant({ coordinatorThreadId: "newer" })],
+      ["Project is archived", (f) => f.changeAssistant({ archivedAt: TEST_NOW })],
+      ["Project is moving", () => undefined],
+      ["Shell timed out", (f) => f.failReads(2)],
+    ];
+    const temporary = [
+      "still confirming your own state",
+      "on hold",
+      "thread is moving",
+      "Project is moving",
+      "does not list your own",
+    ];
+    for (const [reason, change] of cases) {
+      const f = yield* fixture;
+      change(f);
+      if (reason === "Project is moving")
+        yield* f.sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${project.id},'move')`;
+      const error = yield* Effect.flip(
+        f.call(
+          request({
+            op: "send",
+            input: { threadId: child.id, message: "New work", replyPath: [manager.id] },
+          }),
+        ),
+      );
+      expect(error.message).toContain(reason);
+      expect(error.message).toContain("Nothing was sent.");
+      expect(error.message).not.toContain("Only an active Project's coordinator");
+      expect(/temporary|Try again/.test(error.message)).toBe(
+        temporary.some((text) => reason.startsWith(text)) || reason === "Shell timed out",
+      );
       expect(error).toMatchObject({ unsent: true });
       expect([...f.sent, ...f.commands]).toEqual([]);
     }

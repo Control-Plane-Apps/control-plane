@@ -1,10 +1,4 @@
-import {
-  CommandId,
-  MessageId,
-  ProjectId,
-  type RemoteAgentRecord,
-  type OrchestrationThreadShell,
-} from "@cp/contracts";
+import { CommandId, MessageId, ProjectId, type RemoteAgentRecord } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -63,30 +57,41 @@ import { opFailed, type ReachRequest } from "./reachProtocol.ts";
 
 const isPeerError = Schema.is(PeerError);
 
-function matchesManagerPlacement(
+/** Whether the home's record names this very manager, whatever its state is now. */
+function matchesManagerRecord(
   input: PlacedManagerRequest,
   machineId: string,
   projectId: string,
-  record: RemoteAgentRecord | null,
-  thread: OrchestrationThreadShell | undefined,
+  record: RemoteAgentRecord,
 ) {
   return (
-    record?.manager === true &&
-    isActivePlacement(record) &&
+    record.manager === true &&
     record.homeProjectId === projectId &&
     record.creatorThreadId === input.creatorThreadId &&
     (record.placementOrigin?.projectId ?? projectId) === input.homeProjectId &&
     record.threadId === input.threadId &&
     record.machineId === machineId &&
     record.peerProjectId === input.projectId &&
-    (record.peerCreatedAt ?? record.createdAt) === input.createdAt &&
-    thread?.id === input.threadId &&
-    thread.projectId === input.projectId &&
-    thread.createdAt === input.createdAt &&
-    thread.pinnedAt === thread.createdAt &&
-    thread.archivedAt === null &&
-    thread.settledAt === null
+    (record.peerCreatedAt ?? record.createdAt) === input.createdAt
   );
+}
+
+/** Why a manager cannot work right now, from its own record at home. Null when it can. */
+function inactiveManager(record: RemoteAgentRecord) {
+  if (isActivePlacement(record)) return null;
+  if (
+    record.state === "settled" ||
+    record.state === "lost" ||
+    record.endedAt !== null ||
+    record.stoppingAt ||
+    record.inFlight?.suppressed
+  )
+    return "Your own work was stopped or settled, so you cannot manage agents. Wait for a new message.";
+  if (record.handoff)
+    return "Your own thread is moving to another machine. This is temporary. Try again in a few minutes.";
+  if (record.waitId || record.preservedMoveWaitId)
+    return `Your own thread is on hold because ${record.machineLabel} was unreachable. This is temporary. Try again in a few minutes. If it stays on hold, ask the user to resume it.`;
+  return `Control Plane is still confirming your own state on ${record.machineLabel}. This is temporary. Try again in a few minutes.`;
 }
 
 type Send = Extract<PlacedManagerOperation, { op: "send" }>["input"];
@@ -134,6 +139,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
     const check = Effect.gen(function* () {
       const machineId = request.caller.environmentId;
       const denied = new AgentsUnavailableError();
+      const refuse = (detail: string) =>
+        new AgentsUnavailableError({ detail: `${detail} Nothing was sent.` });
       if (request.caller.threadId !== input.threadId) return yield* denied;
       // Only retry the read. A lost response to the operation itself can follow a commit.
       const shell = yield* machines.shell(machineId, { fresh: true }).pipe(
@@ -143,26 +150,55 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         }),
       );
       const workspace = shell.projects.find((p) => p.id === input.projectId);
-      if (!workspace || workspace.assistant != null) return yield* denied;
       const thread = shell.threads.find((t) => t.id === input.threadId);
       const project = Option.getOrNull(
         yield* snapshots.getProjectShellById(ProjectId.make(projectId)),
       );
       const record = Option.getOrNull(yield* remote.get(input.threadId));
+      if (!record || !matchesManagerRecord(input, machineId, projectId, record))
+        return yield* denied;
+      if (yield* projectMoveFenceOwner(sql, projectId))
+        return yield* refuse(
+          "Your Project is moving to another machine. This is temporary. Try again once the move has finished.",
+        );
       if (
         !project?.assistant ||
         project.assistant.archivedAt != null ||
-        project.assistant.retiredAt != null ||
+        project.assistant.retiredAt != null
+      )
+        return yield* refuse(
+          "Your Project is archived or no longer on this Control Plane, so you cannot manage agents. Ask the user to restore it.",
+        );
+      if (
         project.assistant.scope === "global" ||
         project.assistant.coordinatorThreadId === input.threadId ||
-        project.assistant.coordinatorThreadId !== input.creatorThreadId ||
-        !thread ||
-        !record ||
-        !matchesManagerPlacement(input, machineId, projectId, record, thread) ||
-        (yield* projectMoveFenceOwner(sql, projectId)) ||
-        Option.isSome(yield* snapshots.getThreadShellById(input.threadId))
+        workspace?.assistant != null
       )
         return yield* denied;
+      if (project.assistant.coordinatorThreadId !== input.creatorThreadId)
+        return yield* refuse(
+          "Your Project has another coordinator than the one that created you, so you cannot manage agents. Ask the user what to do next.",
+        );
+      const inactive = inactiveManager(record);
+      if (inactive) return yield* refuse(inactive);
+      if (!thread || !workspace)
+        return yield* refuse(
+          `${record.machineLabel} does not list your own thread right now. This is usually temporary. Try again in a few minutes. If it stays missing, ask the user to check it.`,
+        );
+      if (thread.projectId !== input.projectId || thread.createdAt !== input.createdAt)
+        return yield* denied;
+      if (thread.archivedAt !== null || thread.settledAt !== null)
+        return yield* refuse(
+          "Your own thread is archived or settled, so you cannot manage agents. Wait for a new message.",
+        );
+      if (thread.pinnedAt !== thread.createdAt)
+        return yield* refuse(
+          "Your own thread is no longer a manager's, so you cannot manage agents. Ask your coordinator for a new manager.",
+        );
+      if (Option.isSome(yield* snapshots.getThreadShellById(input.threadId)))
+        return yield* refuse(
+          "Your own thread is recorded on two machines, so Control Plane cannot tell which one to trust. Ask the user to check it.",
+        );
       return {
         invocation: null,
         machineId,
@@ -181,15 +217,17 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         },
       };
     }).pipe(
-      Effect.mapError(
-        (error) =>
-          new AgentsUnavailableError(
-            isPeerError(error)
-              ? {
-                  detail: `Could not verify the linked manager on ${request.caller.label}. ${error.detail} Nothing was sent. Try again once that machine answers.`,
-                }
-              : {},
-          ),
+      Effect.mapError((error) =>
+        isPeerError(error)
+          ? new AgentsUnavailableError({
+              detail: `Could not verify the linked manager on ${request.caller.label}. ${error.detail} Nothing was sent. Try again once that machine answers.`,
+            })
+          : error._tag === "AgentsUnavailableError"
+            ? error
+            : new AgentsUnavailableError({
+                detail:
+                  "Control Plane could not read your own state. This is temporary. Try again in a few minutes. Nothing was sent.",
+              }),
       ),
     );
     const authority: ManagerAuthority = {
@@ -200,7 +238,9 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
 
     const send = Effect.fn("PlacedManager.send")(function* (target: Send) {
       const { caller, project } = yield* authority.validate.pipe(
-        Effect.mapError((error) => opFailed(error.message, true)),
+        Effect.mapError((error) =>
+          opFailed(error.detail ? error.message : `${error.message} Nothing was sent.`, true),
+        ),
       );
       // Each refusal says what is wrong, whether it passes, and what to do. Only a
       // refusal that checked who created the agent may say it is not the caller's.
@@ -242,7 +282,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         (record ? record.creatorThreadId : yield* lineage.creatorOf(target.threadId)) !== caller.id
       )
         return yield* refuse(
-          "Another agent or the user created this agent, so you cannot give it work. Reach it with cp_agent_message.",
+          "You do not manage this agent: another agent or the user created it, or it was moved to another manager. If it is still active, reach it with cp_agent_message.",
         );
       const agent = `"${record?.title ?? thread?.title}"`;
       const notOneOff = refuse(
@@ -336,15 +376,8 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
         return yield* refuse(
           `${agent} is still yours, but its report started this turn, so new work for it would repeat a send in this conversation. ${laterTurn}`,
         );
-      if (repeated && manager && !isActivePlacement(manager))
-        return yield* refuse(
-          manager.state !== "open" ||
-            manager.endedAt !== null ||
-            manager.stoppingAt ||
-            manager.inFlight?.suppressed
-            ? `Your own work was stopped or settled, so you cannot send ${agent} more. Wait for a new message.`
-            : `Control Plane is still confirming your own state on ${manager.machineLabel}. ${agent} is still yours. This is temporary. Try again in a few minutes.`,
-        );
+      const inactive = repeated && manager ? inactiveManager(manager) : null;
+      if (inactive) return yield* refuse(inactive);
       if (repeated && manager?.queuedSends.length)
         return yield* refuse(
           `${agent} is still yours, but another message is waiting for you, so this turn can no longer answer its report. This is temporary. End your turn: the waiting message starts your next one, and you can send this then.`,
