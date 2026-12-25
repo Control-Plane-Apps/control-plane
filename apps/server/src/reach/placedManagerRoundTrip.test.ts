@@ -2263,7 +2263,7 @@ for (const asker of ["peer", "home"] as const) {
   const unconfirmed = <A, E, R>(link: Link, answer: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       if (asker === "peer") link.silent.read = "peer answer";
-      else link.refusals.push(new PeerError({ kind: "timeout", detail: "No reply." }));
+      else link.refusals.push(new PeerError({ kind: "rejected", detail: "No reply." }));
       const failed = yield* answer;
       expect(link.refusals).toEqual([]);
       delete link.silent.read;
@@ -2275,8 +2275,9 @@ for (const asker of ["peer", "home"] as const) {
   const forget = ({ asked }: Pair) =>
     Effect.gen(function* () {
       const records = yield* RemoteAgentStore;
-      yield* records.update(asked.threadId, ({ peerReceipts: _, ...record }) => ({
+      yield* records.update(asked.threadId, (record) => ({
         ...record,
+        peerReceipts: [],
         queuedSends: [],
       }));
     });
