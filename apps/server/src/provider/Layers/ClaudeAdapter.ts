@@ -1766,6 +1766,15 @@ function isOverloadedResult(result: SDKResultMessage): boolean {
 }
 
 /**
+ * The running turn a user message started, if any. A turn Claude started on its
+ * own (a background task woke it) does not count: it can come and go while a
+ * message is being sent, and the message then ends it instead of steering it.
+ */
+function promptedTurn(context: ClaudeSessionContext): ClaudeTurnState | undefined {
+  return context.turnState?.synthetic ? undefined : context.turnState;
+}
+
+/**
  * True when a result answers a different Claude turn than the active real
  * turn. Claude runs turns of its own between user prompts (a resumed session
  * first reports background tasks the previous process left behind; peer
@@ -2300,11 +2309,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       turnStartMessageIds: [...context.turnStartMessageIds],
     };
 
-    context.session = {
-      ...context.session,
-      resumeCursor,
-      updatedAt: yield* nowIso,
-    };
+    const updatedAt = yield* nowIso;
+    context.session = { ...context.session, resumeCursor, updatedAt };
   });
 
   const ensureAssistantTextBlock = Effect.fn("ensureAssistantTextBlock")(function* (
@@ -2377,6 +2383,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (!options?.force && !block.streamClosed) {
       return;
     }
+    block.completionEmitted = true;
 
     if (!block.emittedTextDelta && block.fallbackText.length > 0) {
       const deltaStamp = yield* makeEventStamp();
@@ -2405,7 +2412,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
     }
 
-    block.completionEmitted = true;
     if (turnState.assistantTextBlocks.get(block.blockIndex) === block) {
       turnState.assistantTextBlocks.delete(block.blockIndex);
     }
@@ -2761,6 +2767,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
   });
 
+  /**
+   * Ends the running turn. A woken turn can be ended by its own result and by a
+   * new message at the same time, so only the first one to finish ends it.
+   */
   const completeTurn = Effect.fn("completeTurn")(function* (
     context: ClaudeSessionContext,
     status: ProviderRuntimeTurnStatus,
@@ -2769,7 +2779,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   ) {
     if (context.turnState) {
       context.turnState.finishing = true;
-      context.cancelPending?.();
+      if (!context.turnState.synthetic) context.cancelPending?.();
     }
     const resultContextWindow = maxClaudeContextWindowFromModelUsage(result?.modelUsage);
     if (resultContextWindow !== undefined) {
@@ -2875,6 +2885,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     for (const [index, tool] of context.inFlightTools.entries()) {
+      context.inFlightTools.delete(index);
       const toolStamp = yield* makeEventStamp();
       yield* offerRuntimeEvent({
         type: "item.completed",
@@ -2903,7 +2914,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           payload: result ?? { status },
         },
       });
-      context.inFlightTools.delete(index);
     }
     // Clear any remaining stale entries (e.g. from interrupted content blocks)
     context.inFlightTools.clear();
@@ -2916,16 +2926,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
     }
 
-    context.turns.push(turnState.turnId);
-    context.dispatchGeneration++;
-
     yield* emitThreadTokenUsage(context, usageSnapshot, {
       rawMethod: "claude/result",
       rawPayload: result ?? { status },
     });
 
     const stamp = yield* makeEventStamp();
-    yield* offerRuntimeEvent({
+    // No yield from here until the turn is cleared, so this can neither end the
+    // turn twice nor clear a newer one.
+    if (context.turnState !== turnState) return;
+    context.turns.push(turnState.turnId);
+    if (!turnState.synthetic) context.dispatchGeneration++;
+    Queue.offerUnsafe(runtimeEventQueue, {
       type: "turn.completed",
       eventId: stamp.eventId,
       provider: PROVIDER,
@@ -2946,13 +2958,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       providerRefs: nativeProviderRefs(context),
     });
 
-    const updatedAt = yield* nowIso;
     context.turnState = undefined;
     context.session = {
       ...context.session,
       status: "ready",
       activeTurnId: undefined,
-      updatedAt,
+      updatedAt: stamp.createdAt,
       ...(status === "failed" && errorMessage ? { lastError: errorMessage } : {}),
     };
     yield* updateResumeCursor(context);
@@ -3482,51 +3493,55 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // an active turn (e.g., background agent/subagent responses between user prompts).
     if (!context.turnState) {
       const turnId = TurnId.make(yield* randomUUIDv4);
-      const startedAt = yield* nowIso;
-      context.turnStartMessageIds.push(message.uuid);
-      context.turnState = {
-        turnId,
-        startedAt,
-        synthetic: true,
-        assistantTextBlocks: new Map(),
-        assistantTextBlockOrder: [],
-        capturedProposedPlanKeys: new Set(),
-        latestAssistantUsage: undefined,
-        compactedSinceLatestAssistantUsage: false,
-        hasSubagents: false,
-        nextSyntheticAssistantBlockIndex: -1,
-        authenticationFailureMessage: undefined,
-        rejectedRateLimitTypes: new Set(),
-        latestAssistantRateLimited: false,
-        emittedThinkingText: false,
-        thinkingSnapshotIds: new Set(),
-      };
-      context.session = {
-        ...context.session,
-        status: "running",
-        activeTurnId: turnId,
-        updatedAt: startedAt,
-      };
-      yield* updateResumeCursor(context);
       const turnStartedStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "turn.started",
-        eventId: turnStartedStamp.eventId,
-        provider: PROVIDER,
-        createdAt: turnStartedStamp.createdAt,
-        threadId: context.session.threadId,
-        turnId,
-        payload: {},
-        providerRefs: {
-          ...nativeProviderRefs(context),
-          providerTurnId: turnId,
-        },
-        raw: {
-          source: "claude.sdk.message",
-          method: "claude/synthetic-turn-start",
+      const startedAt = turnStartedStamp.createdAt;
+      // A message can start its own turn while the lines above yield. This
+      // output then belongs to that turn. No yield between check and start.
+      if (!context.turnState) {
+        context.turnStartMessageIds.push(message.uuid);
+        context.turnState = {
+          turnId,
+          startedAt,
+          synthetic: true,
+          assistantTextBlocks: new Map(),
+          assistantTextBlockOrder: [],
+          capturedProposedPlanKeys: new Set(),
+          latestAssistantUsage: undefined,
+          compactedSinceLatestAssistantUsage: false,
+          hasSubagents: false,
+          nextSyntheticAssistantBlockIndex: -1,
+          authenticationFailureMessage: undefined,
+          rejectedRateLimitTypes: new Set(),
+          latestAssistantRateLimited: false,
+          emittedThinkingText: false,
+          thinkingSnapshotIds: new Set(),
+        };
+        context.session = {
+          ...context.session,
+          status: "running",
+          activeTurnId: turnId,
+          updatedAt: startedAt,
+        };
+        Queue.offerUnsafe(runtimeEventQueue, {
+          type: "turn.started",
+          eventId: turnStartedStamp.eventId,
+          provider: PROVIDER,
+          createdAt: turnStartedStamp.createdAt,
+          threadId: context.session.threadId,
+          turnId,
           payload: {},
-        },
-      });
+          providerRefs: {
+            ...nativeProviderRefs(context),
+            providerTurnId: turnId,
+          },
+          raw: {
+            source: "claude.sdk.message",
+            method: "claude/synthetic-turn-start",
+            payload: {},
+          },
+        });
+        yield* updateResumeCursor(context);
+      }
     }
 
     const content = message.message?.content;
@@ -5490,14 +5505,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const context = sessions.get(threadId);
     if (context?.conflictingModel) return yield* refused(context.conflictingModel);
     if (!context || !context.pinned || !context.query.getContextUsage) return undefined;
-    const { query, querySessionId, turnState, dispatchGeneration, expectedModel } = context;
+    const { query, querySessionId, dispatchGeneration, expectedModel } = context;
+    const turnState = promptedTurn(context);
     if (!expectedModel) return undefined;
     const isCurrent = () =>
       sessions.get(threadId) === context &&
       context.query === query &&
       context.pinned &&
       !context.stopped &&
-      context.turnState === turnState &&
+      promptedTurn(context) === turnState &&
       !turnState?.finishing &&
       context.dispatchGeneration === dispatchGeneration &&
       context.session.provider === PROVIDER &&
@@ -5539,7 +5555,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return yield* context.sends.withPermit(
         sendLocked(
           context,
-          context.turnState,
+          promptedTurn(context),
           context.dispatchGeneration,
           input,
           beforeDispatch,
@@ -5561,7 +5577,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       sessions.get(input.threadId) !== context ||
       context.stopped ||
       ((requiredModel !== undefined || beforeDispatch) &&
-        (context.turnState !== originalTurn || context.dispatchGeneration !== generation))
+        (promptedTurn(context) !== originalTurn || context.dispatchGeneration !== generation))
     )
       return yield* refused();
     if (
@@ -5593,14 +5609,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
     // A sendTurn while a real turn is running is a steer: the message is
     // queued into the live SDK agent loop and the work continues as the same
-    // turn — no synthetic turn boundary. Stale synthetic turns (from
-    // background agent responses between user prompts) are auto-closed
-    // instead, so they don't block the user's next turn.
-    const steeringTurnState =
-      context.turnState && context.turnState.synthetic !== true ? context.turnState : null;
-    if (context.turnState && steeringTurnState === null) {
-      yield* completeTurn(context, "completed");
-    }
+    // turn, with no synthetic turn boundary. Synthetic turns (from background
+    // agent responses between user prompts) are auto-closed instead, so they
+    // don't block the user's next turn. That waits until this message is
+    // ready to go, because one can still start during the preparation below.
+    const steeringTurnState = promptedTurn(context) ?? null;
 
     if (modelSelection?.model) {
       const apiModelId = resolveClaudeCatalogApiModelId(modelCatalog, modelSelection);
@@ -5643,43 +5656,47 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     const turnId = steeringTurnState?.turnId ?? TurnId.make(yield* randomUUIDv4);
+    let startStamp = yield* makeEventStamp();
+    // Repeat until no synthetic turn is left. The stamp is renewed so this turn
+    // never predates the one it ended.
+    const endSyntheticTurn = Effect.gen(function* () {
+      if (context.turnState?.synthetic) yield* completeTurn(context, "completed");
+      startStamp = yield* makeEventStamp();
+    });
     let start: (() => void) | undefined;
 
     if (steeringTurnState === null) {
-      const turnState: ClaudeTurnState = {
-        turnId,
-        startedAt: yield* nowIso,
-        assistantTextBlocks: new Map(),
-        assistantTextBlockOrder: [],
-        capturedProposedPlanKeys: new Set(),
-        latestAssistantUsage: undefined,
-        compactedSinceLatestAssistantUsage: false,
-        hasSubagents: false,
-        nextSyntheticAssistantBlockIndex: -1,
-        authenticationFailureMessage: undefined,
-        rejectedRateLimitTypes: new Set(),
-        latestAssistantRateLimited: false,
-        emittedThinkingText: false,
-        thinkingSnapshotIds: new Set(),
-      };
-
-      const updatedAt = yield* nowIso;
-      const turnStartedStamp = yield* makeEventStamp();
       start = () => {
-        context.turnState = turnState;
+        const { eventId, createdAt } = startStamp;
+        context.turnState = {
+          turnId,
+          startedAt: createdAt,
+          assistantTextBlocks: new Map(),
+          assistantTextBlockOrder: [],
+          capturedProposedPlanKeys: new Set(),
+          latestAssistantUsage: undefined,
+          compactedSinceLatestAssistantUsage: false,
+          hasSubagents: false,
+          nextSyntheticAssistantBlockIndex: -1,
+          authenticationFailureMessage: undefined,
+          rejectedRateLimitTypes: new Set(),
+          latestAssistantRateLimited: false,
+          emittedThinkingText: false,
+          thinkingSnapshotIds: new Set(),
+        };
         context.turnStartMessageIds.push(turnId);
         context.session = {
           ...context.session,
           status: "running",
           activeTurnId: turnId,
-          updatedAt,
+          updatedAt: createdAt,
         };
 
         Queue.offerUnsafe(runtimeEventQueue, {
           type: "turn.started",
-          eventId: turnStartedStamp.eventId,
+          eventId,
           provider: PROVIDER,
-          createdAt: turnStartedStamp.createdAt,
+          createdAt,
           threadId: context.session.threadId,
           turnId,
           payload: modelSelection?.model ? { model: modelSelection.model } : {},
@@ -5713,6 +5730,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ),
     });
 
+    do yield* endSyntheticTurn;
+    while (context.turnState?.synthetic);
+    // An ordinary send must not yield between these checks and start().
     if (
       sessions.get(input.threadId) !== context ||
       context.stopped ||
@@ -5778,6 +5798,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         if (!pending || (proof && (!proof.isCurrent() || !(yield* confirmedModel(input.threadId)))))
           return;
         if (beforeDispatch && !(yield* beforeDispatch)) return;
+        // commit() refuses if another one starts before Claude takes the message.
+        do yield* endSyntheticTurn;
+        while (context.turnState?.synthetic);
         allowed.resolve(true);
         yield* Effect.promise(() => delivered.promise);
       }).pipe(
