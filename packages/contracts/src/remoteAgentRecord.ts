@@ -62,7 +62,14 @@ export const RemoteAgentQueuedSend = Schema.Struct({
    * Why this can never be delivered. Always set with `superseded`, which an older
    * server also refuses to start. `notice` names the one report that lists it.
    */
-  failure: Schema.optionalKey(Schema.Struct({ reason: Schema.String, notice: Schema.String })),
+  failure: Schema.optionalKey(
+    Schema.Struct({
+      reason: Schema.String,
+      notice: Schema.String,
+      /** An attempt may have arrived, so nobody may say that it did not run. */
+      uncertain: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
   /** The settle time this was sent after. Only such a message may wake the agent. */
   wakes: Schema.optionalKey(Schema.String),
   /** This result goes to the coordinator, because its manager was stopped or settled first. */

@@ -63,7 +63,13 @@ import { forkParked } from "../serverActivation.ts";
 import { linkedQuestions as readLinkedQuestions } from "./linkedQuestions.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import { PeerError } from "./AgentMachineClient.ts";
-import { failedNotice, instructionClaim, markFailed } from "./failedSends.ts";
+import {
+  failedNotice,
+  instructionClaim,
+  markFailed,
+  mayHaveArrived,
+  userNotice,
+} from "./failedSends.ts";
 import { findAttempt } from "./attemptedResult.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -916,7 +922,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         new Map(
           unsent.map((send) => [
             send.messageId,
-            `The agent's thread is gone from ${current.machineLabel}.${send.baselineTurnId === undefined ? "" : " It may have arrived before that."}`,
+            {
+              reason: `The agent's thread is gone from ${current.machineLabel}.`,
+              ...(mayHaveArrived(send) ? { uncertain: true as const } : {}),
+            },
           ]),
         ),
       );
@@ -994,6 +1003,28 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const route = yield* resolveRecipient(record, replyTo, local, true);
       if (!route) continue;
       const createdAt = yield* nowIso;
+      for (const send of failed) {
+        if (!send.decision) continue;
+        // The user wrote this one. Coordinator chats hide agent messages and
+        // agent activity, so it is shown under a kind of its own.
+        const id = `cp-user-message-undelivered:${send.messageId}:${send.queuedAt}`;
+        const { summary, detail } = userNotice(record, send);
+        yield* engine.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(id),
+          threadId: local ? ThreadId.make(replyTo) : route.target,
+          createdAt,
+          activity: {
+            id: EventId.make(id),
+            kind: "user-message.undelivered",
+            tone: "error",
+            summary,
+            payload: { detail, agentThreadId: record.threadId, messageId: send.messageId },
+            turnId: null,
+            createdAt,
+          },
+        });
+      }
       for (const send of failed) {
         const claim = instructionClaim(record, send);
         if (claim === null) continue;
@@ -1090,8 +1121,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           activity: {
             id: EventId.make(id),
             tone: "error",
-            kind: "agent-send.waiting",
-            summary: `Message waiting: ${record.title} was settled`,
+            kind: send.decision ? "user-message.waiting" : "agent-send.waiting",
+            summary: send.decision
+              ? `Your message waits: ${record.title} was settled`
+              : `Message waiting: ${record.title} was settled`,
             payload: {
               detail: send.decision
                 ? `"${record.title}" was settled before it took the user's decision, so the decision waits. Send it again to wake the agent: ${send.text}`

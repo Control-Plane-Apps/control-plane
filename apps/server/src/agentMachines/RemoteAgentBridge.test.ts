@@ -3901,12 +3901,16 @@ describe("RemoteAgentBridge machine health", () => {
         expect(h.peer.commands).toEqual([]);
         const ids = h.appended.flatMap((command) =>
           command.type === "thread.activity.append" &&
-          command.activity.kind === "agent-send.waiting"
-            ? [command.commandId]
+          /^(agent-send|user-message)\.waiting$/.test(command.activity.kind)
+            ? [`${command.activity.kind} ${command.commandId}`]
             : [],
         );
         expect(new Set(ids)).toEqual(
-          new Set(["cp-queued-waiting:attempted", "cp-queued-waiting:decided"]),
+          new Set([
+            "agent-send.waiting cp-queued-waiting:attempted",
+            // The user wrote this one, so their chat shows it.
+            "user-message.waiting cp-queued-waiting:decided",
+          ]),
         );
       }),
   );
