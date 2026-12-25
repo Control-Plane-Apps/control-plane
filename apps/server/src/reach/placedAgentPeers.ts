@@ -229,7 +229,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       const thread = local.find((t) => t.id === id);
       const record = linked.find((t) => t.record.threadId === id)?.record;
       if ((!thread && !record) || id === caller.threadId)
-        return yield* opFailed("No active peer with this id in the Project.");
+        return yield* opFailed("No active peer with this id in the Project.", true);
       if (input.action === "read") {
         const limit = input.target.turns ?? 1;
         if (record) {
@@ -263,16 +263,22 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       let queued = false;
       if (record) {
-        const receipt = yield* remote.send(record, {
-          ...route,
-          text,
-          sender: { id: caller.threadId, title: caller.title },
-          replyTo: null,
-          runtimeMode: record.runtimeMode,
-          peer: true,
-          peerMessageLimits: project.assistant?.peerMessageLimits,
-          receiptId: messageId,
-        });
+        const receipt = yield* remote
+          .send(record, {
+            ...route,
+            text,
+            sender: { id: caller.threadId, title: caller.title },
+            replyTo: null,
+            runtimeMode: record.runtimeMode,
+            peer: true,
+            peerMessageLimits: project.assistant?.peerMessageLimits,
+            receiptId: messageId,
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              opFailed(error.detail, error.turnRefused === true || error.capacityDeferred === true),
+            ),
+          );
         queued = receipt.queued;
         if (receipt.duplicate)
           return { threadId, title, queued, duplicate: true, coordinatorNotified: false, machine };
@@ -302,6 +308,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         if (budget.kind !== "send")
           return yield* opFailed(
             `Peer message budget exhausted (${budget.limit} ${budget.kind === "pair-exhausted" ? "per sender" : "total"}). Wait for a user or manager instruction.`,
+            true,
           );
         yield* engine.dispatch({
           type: "thread.message.user.append",

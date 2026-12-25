@@ -43,6 +43,7 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlers } from "../mcp/toolkits/threads/handlers.ts";
 import { claimInstruction } from "../mcp/toolkits/threads/instructionClaim.ts";
+import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
 import {
   INSTRUCTION_LIMIT,
   INSTRUCTION_RATE_LIMIT,
@@ -193,6 +194,15 @@ const withoutInstruction = (request: unknown) => {
   return { ...manage, operation: { ...manage.operation, input } };
 };
 
+/** The request with another origin than the manager's machine really reported. */
+const claimOrigin = (request: unknown, origin: object | undefined) => {
+  const manage = request as { operation?: { op: string; input: { instruction?: object } } };
+  if (!origin || manage.operation?.op !== "send") return request;
+  const { input } = manage.operation;
+  const instruction = { ...input.instruction, ...origin };
+  return { ...manage, operation: { ...manage.operation, input: { ...input, instruction } } };
+};
+
 const connect = Effect.fn("connect")(function* (
   dir: string,
   options?: {
@@ -337,7 +347,13 @@ const connect = Effect.fn("connect")(function* (
   // "older": the home never learns that a send is a new instruction, as when one of the two
   // machines predates it. "twice": each request to the home runs a second time.
   // "loseSend": the home finishes the next message, but its answer never comes back.
-  const wire: { older?: boolean; twice?: boolean; loseSend?: boolean } = {};
+  const wire: {
+    older?: boolean;
+    twice?: boolean;
+    loseSend?: boolean;
+    /** What the manager's machine says about the turn that sends. */
+    origin?: { readonly turnId?: string; readonly userMessageId?: string | null };
+  } = {};
   const reach: ReachShape = {
     ...unlinkedReach,
     managerInstructionsFor: () => !wire.older,
@@ -361,7 +377,7 @@ const connect = Effect.fn("connect")(function* (
           op,
           requestId: `${options?.requestPrefix ?? "manager"}-${++calls}`,
           caller: { ...caller, environmentId: "peer", label: "Peer" },
-          input: wire.older ? withoutInstruction(input) : input,
+          input: wire.older ? withoutInstruction(input) : claimOrigin(input, wire.origin),
         };
         const response = yield* receive(request).pipe(
           Effect.mapError(
@@ -3331,3 +3347,179 @@ for (const on of ANSWERS)
           ),
       );
     }
+
+const peerTo = (team: Team, to: ThreadId, message: string) =>
+  outcome(team.asManager(team.managerTools.message({ to, message })));
+
+for (const on of TEAMS) {
+  const where = `${on.manager} manager, ${on.worker} worker`;
+
+  it.effect(`a limit notice and the manager's own messages do not cost each other (${where})`, () =>
+    withTeam(on, (team) =>
+      Effect.gen(function* () {
+        yield* team.human(team.manager, "Plan the parts");
+        yield* team.begin(team.manager, "parts");
+        for (let i = 0; i < 3; i++)
+          expect(yield* peerTo(team, coordinator, `Progress ${i}`)).toBe("sent");
+        for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+          expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+        expect(yield* tell(team, "Part next")).toContain("The coordinator has been told");
+        expect(yield* limitNotices(team)).toBe(1);
+        // The notice took none of the four messages, and did not start them again either.
+        expect(yield* peerTo(team, coordinator, "Progress 3")).toBe("sent");
+        expect(yield* peerTo(team, coordinator, "Progress 4")).not.toBe("sent");
+
+        yield* team.finish(team.manager, "parts", "Sent");
+        yield* team.human(team.manager, "More parts");
+        yield* team.begin(team.manager, "more");
+        for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+          expect(yield* tell(team, `More ${i}`)).toBe("sent");
+        expect(yield* tell(team, "More next")).toContain("The coordinator has been told");
+        expect(yield* limitNotices(team)).toBe(2);
+      }),
+    ),
+  );
+
+  for (const woke of ["user", "report", "question"] as const)
+    it.effect(`the same words with both send tools at once arrive once (${where}, ${woke})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          if (woke === "report") yield* reviewTurn(team);
+          else if (woke === "question") yield* questionTurn(team, link, on);
+          else {
+            yield* team.human(team.manager, "Go on");
+            yield* team.begin(team.manager, "next");
+          }
+          const message = peerTo(team, team.worker, "Correct the total");
+          const send = tell(team, "Correct the total");
+          const said = yield* Effect.all([message, send, message, send], {
+            concurrency: "unbounded",
+          });
+          expect(said.filter((result) => result === "sent")).toHaveLength(1);
+          for (const again of [message, send])
+            expect(yield* again).toContain("already claimed in this turn");
+          if (woke !== "report") yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "Correct the total")).toBe(1);
+        }),
+      ),
+    );
+
+  it.effect(`a refused message leaves its words free for the other send tool (${where})`, () =>
+    withTeam(on, (team) =>
+      Effect.gen(function* () {
+        yield* team.human(team.manager, "Go on");
+        yield* team.begin(team.manager, "next");
+        let refused = "sent";
+        let text = "";
+        for (let i = 0; refused === "sent"; i++) {
+          expect(i).toBeLessThan(6);
+          text = `Detail ${i}`;
+          refused = yield* peerTo(team, team.worker, text);
+        }
+        expect(refused).toMatch(/budget exhausted|You already sent/);
+        expect(yield* tell(team, text)).toBe("sent");
+        yield* team.finish(team.worker, "draft", "Draft corrected");
+        yield* workOff(team);
+        yield* workOff(team);
+        expect(yield* team.received(team.worker, text)).toBe(1);
+      }),
+    ),
+  );
+}
+
+it.effect("a limit refusal does not claim that the coordinator was told when it was not", () =>
+  withTeam({ manager: "home", worker: "home" }, (team) =>
+    Effect.gen(function* () {
+      yield* team.human(team.manager, "Plan the parts");
+      yield* team.begin(team.manager, "parts");
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+        expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+      const engine = yield* OrchestrationEngineService;
+      const refused = yield* claimInstruction(
+        yield* SqlClient.SqlClient,
+        {
+          ...engine,
+          dispatch: (command, options) =>
+            command.type === "thread.message.user.append"
+              ? Effect.fail(
+                  new OrchestrationCommandInvariantError({
+                    commandType: command.type,
+                    detail: "Refused",
+                  }),
+                )
+              : engine.dispatch(command, options),
+        },
+        {
+          sender: team.manager,
+          target: team.worker,
+          active: TurnId.make("parts"),
+          parent: null,
+          text: "Part next",
+          manager: { title: "Manager", targetTitle: "Worker", coordinator },
+        },
+      ).pipe(Effect.flip);
+      if (!("detail" in refused)) return yield* Effect.die(refused);
+      expect(refused.detail).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+      expect(refused.detail).not.toContain("has been told");
+      // The next refusal tries again.
+      expect(yield* tell(team, "Part next")).toContain("The coordinator has been told");
+      expect(yield* limitNotices(team)).toBe(1);
+    }),
+  ),
+);
+
+for (const worker of ["home", "peer"] as const) {
+  const on = { manager: "peer", worker } as const;
+
+  it.effect(`a linked manager sends only from the turn it runs (${worker} worker)`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* team.human(team.manager, "Go on");
+        yield* team.begin(team.manager, "next");
+        link.wire.origin = { turnId: "earlier" };
+        const refused = yield* tell(team, "Correct the total");
+        expect(refused).toContain("The turn that sends this has ended. Nothing was sent");
+        expect(yield* team.received(team.worker, "Correct the total")).toBe(0);
+        delete link.wire.origin;
+        expect(yield* tell(team, "Correct the total")).toBe("sent");
+      }),
+    ),
+  );
+
+  for (const reported of ["unknown", "none", "from an agent"] as const)
+    it.effect(
+      `a linked manager's limits restart only for a real user message (${worker} worker, ${reported})`,
+      () =>
+        withTeam(on, (team, link) =>
+          Effect.gen(function* () {
+            yield* team.human(team.manager, "Plan the parts");
+            yield* team.begin(team.manager, "parts");
+            for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+              expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+            yield* team.finish(team.manager, "parts", "Sent");
+            yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+            yield* team.poll;
+            yield* team.begin(team.manager, "told");
+            const { thread } = Option.getOrThrow(
+              yield* link.peerQuery.getThreadDetailSnapshot(team.manager),
+            );
+            const request = thread.messages.findLast(({ text }) => text.includes("Go on"))!;
+            link.wire.origin = {
+              userMessageId:
+                reported === "none" ? null : reported === "unknown" ? "made-up" : request.id,
+            };
+            expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+            delete link.wire.origin;
+            yield* team.finish(team.manager, "told", "Waiting");
+            yield* team.human(team.manager, "The work is fine, go on");
+            yield* team.begin(team.manager, "user");
+            // While its machine cannot show the message, the limits go on as before.
+            link.silent.read = "history";
+            expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+            delete link.silent.read;
+            expect(yield* tell(team, "Part next")).toBe("sent");
+          }),
+        ),
+    );
+}

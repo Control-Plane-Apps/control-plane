@@ -1264,10 +1264,12 @@ it.effect("suppresses identical peer text within one parent generation", () =>
     const f = yield* makeFixture;
     yield* f.parent("cp-send:manager:first");
     yield* f.beginTurn(f.manager, TurnId.make("first"));
-    const post = () =>
-      f.peer(f.manager, f.worker, correction).pipe(Effect.map((rows) => rows.at(-1)?.result));
-    expect(yield* post()).toMatchObject({ duplicate: false });
-    expect(yield* post()).toMatchObject({ duplicate: true, queued: false });
+    const post = f.peer(f.manager, f.worker, correction);
+    const replies = yield* Effect.all([Effect.result(post), Effect.result(post)], {
+      concurrency: 2,
+    });
+    expect(replies.map((reply) => reply._tag).sort()).toEqual(["Failure", "Success"]);
+    expect((yield* Effect.flip(post)).message).toContain("already claimed in this turn");
     assert.lengthOf(yield* f.userMessages(f.worker), 1);
     assert.isEmpty(yield* f.cycles);
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
