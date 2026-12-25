@@ -227,7 +227,12 @@ const connect = Effect.fn("connect")(function* (
   const refusals: PeerError[] = [];
   // Runs once on the peer, after the home's checks and before the peer admits the next turn.
   // With `loseReply`, the peer admits that turn and its answer never comes back, or an error does.
-  const race: { next?: Effect.Effect<void, PeerError>; loseReply?: boolean | PeerError } = {};
+  // With `drop`, a manager's answer never reaches the home.
+  const race: {
+    next?: Effect.Effect<void, PeerError>;
+    loseReply?: boolean | PeerError;
+    drop?: boolean;
+  } = {};
   // Reads that get no answer. "worker" fails only after the manager itself was checked.
   // "old" is a machine from before archived threads could be read. "missing" answers without the
   // threads in `hidden`, for example while its Project moves. "no evidence" predates turn evidence.
@@ -424,6 +429,13 @@ const connect = Effect.fn("connect")(function* (
             unsent: true,
           });
         }
+        if (race.drop && (input as { action?: string }).action === "answer")
+          return yield* new ReachError({
+            kind: "offline",
+            machineId: machine.id,
+            machineLabel: machine.label,
+            detail: "The connection dropped. It is unknown whether the message arrived.",
+          });
         const receive = supportsManage ? host : legacyHost;
         if (options?.beforeReceive) yield* options.beforeReceive;
         const request = {
@@ -5257,6 +5269,62 @@ for (const uncertain of [true, false])
           const again = yield* say("Part 0");
           if (uncertain) expect(again).toContain("already claimed");
           else expect(again).toBe("sent");
+        }),
+      ),
+  );
+
+// The words of a message count once only for the manager's own agents.
+for (const lost of ["the home got it", "the home never got it", "nothing"] as const)
+  it.effect(
+    `a linked manager can repeat its answer to an agent it did not create (lost: ${lost})`,
+    () =>
+      withTeam({ manager: "peer", worker: "home" }, (team, link) =>
+        Effect.gen(function* () {
+          const asked = (yield* link.home(
+            team.owner.create({ title: "Asked", message: "Asked", machine: "peer" }),
+          )).threadId;
+          team.place(asked, "peer");
+          yield* team.begin(asked, "asked");
+          yield* team.finish(asked, "asked", "Ready");
+          yield* team.poll;
+          yield* team.finish(coordinator, "plan", "Planned");
+          yield* reviewTurn(team);
+          yield* team.finish(team.manager, "review", "Reviewed");
+          yield* team.poll;
+          yield* team.human(team.manager, "Go on");
+          yield* team.begin(team.manager, "ask");
+          expect(yield* peerTo(team, asked, "Can you take the review?")).toBe("sent");
+          yield* team.finish(team.manager, "ask", "Asked");
+          yield* team.poll;
+          yield* team.begin(asked, "ask-back");
+          const tools = yield* link.destination(toolsFor("peer", asked));
+          yield* link.destination(
+            tools.message({ to: team.manager, message: "Which branch should I review?" }),
+          );
+          yield* team.finish(asked, "ask-back", "Asked back");
+          yield* team.poll;
+          yield* team.poll;
+          yield* team.begin(team.manager, "answer");
+          const answer = peerTo(team, asked, "The release branch.");
+          if (lost === "the home got it") link.silent.read = "peer answer";
+          if (lost === "the home never got it") link.race.drop = true;
+          const first = yield* answer;
+          if (lost === "nothing") expect(first).toBe("sent");
+          else expect(first).toContain("unknown whether the message arrived");
+          delete link.silent.read;
+          link.race.drop = false;
+          if (lost === "the home never got it")
+            expect(yield* peerTo(team, asked, "No, main.")).toContain(
+              "send exactly this text again",
+            );
+          const again = yield* answer;
+          for (let i = 0; i < 3; i++) yield* team.poll;
+          expect(yield* team.received(asked, "The release branch.")).toBe(1);
+          expect(again).toBe("sent");
+          // The question has its answer now, however often another one is tried.
+          for (let i = 0; i < 2; i++)
+            expect(yield* peerTo(team, asked, "No, main.")).toContain("already answered");
+          expect(yield* team.received(asked, "No, main.")).toBe(0);
         }),
       ),
   );

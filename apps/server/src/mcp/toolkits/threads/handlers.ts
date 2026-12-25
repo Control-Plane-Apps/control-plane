@@ -2293,7 +2293,9 @@ const make = Effect.gen(function* () {
     if (target.kind === "home") {
       const reply = yield* resolveReply(sender, target.peer.threadId, target.peer.title, {
         peer: target,
-        said,
+        // Without a record of its own this repeats words to an agent the sender did not
+        // create. The rules for one answer per question decide about that, not the words.
+        said: spoken && said,
         spoken,
       });
       if (reply.completedAnswer) {
