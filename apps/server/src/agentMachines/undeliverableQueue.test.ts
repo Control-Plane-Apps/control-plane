@@ -770,3 +770,30 @@ it.effect("a message that waited through a settle is not reported a second time"
     expect((yield* queue).queuedSends).toEqual([]);
   }).pipe(Effect.provide(h.layer));
 });
+
+it.effect("a message that wakes a settled agent does not repeat what its report says", () => {
+  const h = setup();
+  return Effect.gen(function* () {
+    const bridge = yield* RemoteAgentBridge;
+    const remote = yield* RemoteAgents;
+    yield* seed(h, [instruction("one")], { one: "completed" });
+    yield* remote.stop(yield* queue, { archive: false });
+    yield* remote.settle(yield* queue, { archive: false });
+    h.peer.threads.set("remote-1", {
+      ...h.peer.threads.get("remote-1")!,
+      settledAt: at(0),
+    });
+    // Sent before the next poll reports what the Stop ended.
+    const sent = yield* remote.send(yield* queue, {
+      text: "New work",
+      sender: { id: COORDINATOR, title: "Acme" },
+      replyTo: COORDINATOR,
+      runtimeMode: "full-access",
+    });
+    expect(sent.dropped).toBeUndefined();
+    yield* bridge.pollOnce;
+    yield* bridge.pollOnce;
+    expect(h.notices()).toHaveLength(1);
+    expect(h.notices()[0]!.message.text).toContain("Do one");
+  }).pipe(Effect.provide(h.layer));
+});

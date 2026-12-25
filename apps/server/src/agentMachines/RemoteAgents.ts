@@ -200,9 +200,10 @@ const supersede = (
   };
 };
 
+/** What a waking message replaced. A failed send has its own report. */
 const replaced = (record: RemoteAgentRecord) => {
   const dropped = record.queuedSends
-    .filter((send) => send.superseded)
+    .filter((send) => send.superseded && !send.failure)
     .map(({ text }) =>
       (text.startsWith(answerPrefix) ? text.slice(answerPrefix.length) : text).trim(),
     );
