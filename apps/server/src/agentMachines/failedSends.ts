@@ -9,8 +9,8 @@ import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
-import { peerMessageBody } from "../orchestration/agentPeers.ts";
 import { answerPrefix } from "../orchestration/agentProtocol.ts";
+import { undeliveredReport, writtenBody } from "../orchestration/undeliveredSends.ts";
 import { sessionHalt } from "../orchestration/sessionStop.ts";
 import { isThreadBusy, type PeerThreadView } from "./remoteAgentState.ts";
 import type { RemoteAgentQueuedSend, RemoteAgentRecord } from "./RemoteAgentStore.ts";
@@ -156,71 +156,28 @@ export const failuresBehind = Effect.fn("failuresBehind")(function* (
   return reasons;
 });
 
-/** The message as its sender wrote it. */
-export const writtenText = (send: RemoteAgentQueuedSend) =>
-  send.text.startsWith(answerPrefix)
-    ? send.text.slice(answerPrefix.length)
-    : peerMessageBody(send.text);
-
-const quote = (send: RemoteAgentQueuedSend, limit: number) => {
-  const text = writtenText(send);
-  return text.length > limit
-    ? `${text.slice(0, limit)}... [${(text.length - limit).toLocaleString("en-US")} more characters]`
-    : text;
-};
-
-const NOTICE_MESSAGE_CHARS = 2_000;
-const NOTICE_RESULT_CHARS = 4_000;
-const NOTICE_TOTAL_CHARS = 60_000;
-
-/**
- * What one sender reads about its failed messages and about those that still go.
- * It quotes enough of each to decide whether to send it again.
- */
-export const failedNotice = (
-  record: RemoteAgentRecord,
-  failed: readonly RemoteAgentQueuedSend[],
-) => {
-  const waiting = record.queuedSends.filter(
-    (send) => !send.superseded && !send.handover && send.replyTo === failed[0]?.replyTo,
+/** What one sender reads about its failed messages and about those that still go. */
+export const failedNotice = (record: RemoteAgentRecord, failed: readonly RemoteAgentQueuedSend[]) =>
+  undeliveredReport(
+    { title: `${record.title} (on ${record.machineLabel})`, threadId: record.threadId },
+    failed.map((send) => ({
+      queuedAt: send.queuedAt,
+      text: send.text,
+      reason: send.failure?.reason ?? "",
+      uncertain: send.failure?.uncertain,
+      resultOf: send.messageId.startsWith(sendPrefix(record) + "result:")
+        ? send.sender?.id
+        : undefined,
+    })),
+    record.queuedSends
+      .filter((send) => !send.superseded && !send.handover && send.replyTo === failed[0]?.replyTo)
+      .map((send) => send.text),
   );
-  const share = Math.floor(NOTICE_TOTAL_CHARS / failed.length);
-  const list = (sends: readonly RemoteAgentQueuedSend[]) =>
-    sends.map((send) => {
-      const result = send.messageId.startsWith(sendPrefix(record) + "result:");
-      const limit = Math.min(share, result ? NOTICE_RESULT_CHARS : NOTICE_MESSAGE_CHARS);
-      return `- Queued ${send.queuedAt}. ${send.failure?.reason ?? ""}\n  Message: ${quote(send, limit)}`;
-    });
-  const unrun = failed.filter((send) => !send.failure?.uncertain);
-  const uncertain = failed.filter((send) => send.failure?.uncertain);
-  return [
-    ...(unrun.length
-      ? [
-          unrun.length === 1
-            ? "This message did not run. Send it again only if it still applies:"
-            : `None of these ${unrun.length} messages ran. Decide for each one whether it still applies, and send only those again:`,
-          ...list(unrun),
-        ]
-      : []),
-    ...(uncertain.length
-      ? [
-          "These may have arrived. Check with cp_agent_read before you send one again:",
-          ...list(uncertain),
-        ]
-      : []),
-    ...(waiting.length
-      ? [
-          "\nStill in line and delivered in order. Do not send these again:",
-          ...waiting.map((send) => `- ${quote(send, 200)}`),
-        ]
-      : ["\nNothing else from you is waiting for this agent."]),
-  ].join("\n");
-};
 
 /** What the user reads in their chat when a message they wrote cannot be delivered. */
 export const userNotice = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) => ({
   summary: send.failure?.uncertain
     ? `Your message to ${record.title} may not have arrived`
     : `Your message to ${record.title} was not delivered`,
-  detail: `${send.failure?.reason ?? ""}\n\nYour message: ${writtenText(send)}`,
+  detail: `${send.failure?.reason ?? ""}\n\nYour message: ${writtenBody(send.text)}`,
 });

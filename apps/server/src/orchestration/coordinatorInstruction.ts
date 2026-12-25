@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
 import { sessionStopReason } from "./sessionStop.ts";
@@ -32,6 +33,9 @@ const REFUSALS = {
   unverifiable: { final: true, detail: "Cannot verify the original coordinator instruction." },
 } as const;
 
+/** How long a failed turn without a checkpoint may still turn out to have completed. */
+const TURN_SETTLE_MS = 5 * 60_000;
+
 export type InstructionRefusal = { readonly final: boolean; readonly detail: string };
 
 // The admission turn may have finished before the target becomes idle.
@@ -44,6 +48,9 @@ export const instructionRefusal = Effect.fnUntraced(function* (
   queued: boolean,
   remoteProject?: string,
 ) {
+  const settledBefore = DateTime.formatIso(
+    DateTime.subtract(yield* DateTime.now, { milliseconds: TURN_SETTLE_MS }),
+  );
   const [owner] = yield* sql<{ reason: keyof typeof REFUSALS | null }>`
  SELECT CASE
    WHEN p.deleted_at IS NULL AND json_extract(p.assistant_json,'$.archivedAt') IS NOT NULL THEN 'project-archived'
@@ -52,8 +59,16 @@ export const instructionRefusal = Effect.fnUntraced(function* (
      OR json_extract(p.assistant_json,'$.coordinatorThreadId') IS NOT c.thread_id
      OR json_extract(p.assistant_json,'$.scope')='global' THEN 'coordinator-changed'
    WHEN c.pending_approval_count>0 OR c.pending_user_input_count>0 THEN 'coordinator-waiting'
-   WHEN t.state NOT IN ('running','completed')
-     OR (${queued ? 0 : 1}=1 AND t.state!='running') THEN 'turn-ended'
+   WHEN ${queued ? 0 : 1}=1 AND t.state!='running' THEN 'turn-ended'
+   -- A session can take back a turn it still holds, and the checkpoint decides
+   -- whether a failed one completed. After that, or once a newer turn runs, it is over.
+   WHEN t.state NOT IN ('running','completed') THEN CASE
+     WHEN EXISTS (SELECT 1 FROM projection_turns newer WHERE newer.thread_id=t.thread_id
+         AND newer.row_id>t.row_id AND newer.turn_id IS NOT NULL)
+       OR (s.active_turn_id IS NOT t.turn_id
+         AND (t.state='interrupted' OR t.checkpoint_status IN ('ready','error')))
+       OR (s.status NOT IN ('starting','running') AND s.updated_at<${settledBefore})
+     THEN 'turn-ended' ELSE 'turn-settling' END
    WHEN s.status='interrupted' OR (s.status='stopped' AND ${sessionStopReason(sql, "s")} IS NOT 'idle')
      THEN 'coordinator-stopped'
    -- The next session update ends a turn that another one replaced.

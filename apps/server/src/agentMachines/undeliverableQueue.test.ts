@@ -165,8 +165,8 @@ const seed = (
     yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at)
       VALUES ('coordinator','ready',${TEST_NOW})`;
     for (const [claim, state] of Object.entries(claims)) {
-      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
-        VALUES ('coordinator',${"turn-" + claim},${state},${TEST_NOW},'[]')`;
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_status,checkpoint_files_json)
+        VALUES ('coordinator',${"turn-" + claim},${state},${TEST_NOW},${state === "error" ? "error" : null},'[]')`;
       yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
         VALUES (${claim},'coordinator',${"turn-" + claim},'info','agent-instruction.claim','','{"target":"remote-1"}',${TEST_NOW})`;
     }

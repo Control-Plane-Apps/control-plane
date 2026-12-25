@@ -1048,7 +1048,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       const pushId = `${agentPushId(record.threadId, failure!.notice)}:undelivered:${replyTo}:${queuedAt}`;
       const title = `${record.title} (on ${record.machineLabel})`;
-      const text = `${failed.length === 1 ? "A queued message" : `${failed.length} queued messages`} to agent "${title}" (threadId ${record.threadId}) could not be delivered.\n\n${failedNotice(record, failed)}`;
+      const text = failedNotice(record, failed);
       const sender = { id: record.threadId, title };
       const replyPath = [ThreadId.make(record.threadId)];
       if (route.manager && !managerResultBlocked(route.manager, pushId)) {
