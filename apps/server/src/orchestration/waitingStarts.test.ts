@@ -279,26 +279,29 @@ const createThread = (threadId: ThreadId, createdByThreadId?: ThreadId) =>
     });
   });
 
-const seed = Effect.gen(function* () {
-  const engine = yield* OrchestrationEngineService;
-  yield* engine.dispatch({
-    type: "project.create",
-    commandId: commandId("project"),
-    projectId: PROJECT,
-    title: "Project",
-    workspaceRoot: "/synthetic/project",
-    createdAt,
+/** `manager` is the thread the worker belongs to. */
+const seedFor = (manager: ThreadId) =>
+  Effect.gen(function* () {
+    const engine = yield* OrchestrationEngineService;
+    yield* engine.dispatch({
+      type: "project.create",
+      commandId: commandId("project"),
+      projectId: PROJECT,
+      title: "Project",
+      workspaceRoot: "/synthetic/project",
+      createdAt,
+    });
+    yield* createThread(COORDINATOR);
+    yield* engine.dispatch({
+      type: "project.meta.update",
+      commandId: commandId("coordinator"),
+      projectId: PROJECT,
+      assistant: { coordinatorThreadId: COORDINATOR },
+    });
+    yield* createThread(OTHER, COORDINATOR);
+    yield* createThread(WORKER, manager);
   });
-  yield* createThread(COORDINATOR);
-  yield* engine.dispatch({
-    type: "project.meta.update",
-    commandId: commandId("coordinator"),
-    projectId: PROJECT,
-    assistant: { coordinatorThreadId: COORDINATOR },
-  });
-  yield* createThread(WORKER, COORDINATOR);
-  yield* createThread(OTHER, COORDINATOR);
-});
+const seed = seedFor(COORDINATOR);
 
 const send = (
   threadId: ThreadId,
@@ -869,19 +872,35 @@ describe("messages waiting when the server is killed", () => {
   it.live("reports what waited for a running turn that has an open question", () =>
     killAndRestart({
       reactors: false,
-      before: () => steerARunningTurn,
-      whileDown: change(
-        (sql) =>
-          sql`UPDATE projection_threads SET pending_user_input_count = 1 WHERE thread_id = ${WORKER}`,
-      ),
+      before: () => steerARunningTurn.pipe(Effect.andThen(askTheUser)),
       after: (fake) =>
         Effect.gen(function* () {
           yield* settle;
           assert.deepStrictEqual(sentTo(fake, WORKER), []);
           assert.deepStrictEqual((yield* outcome(WORKER)).failed, ["steer", "second"]);
+          // Nothing can take the answer any more, so the turn is over for whoever asked.
+          assert.lengthOf(sentTo(fake, COORDINATOR), 1);
         }),
     }),
   );
+
+  const askTheUser = Effect.gen(function* () {
+    yield* (yield* OrchestrationEngineService).dispatch({
+      type: "thread.activity.append",
+      commandId: commandId("question"),
+      threadId: WORKER,
+      createdAt,
+      activity: {
+        id: EventId.make("question"),
+        kind: "user-input.requested",
+        tone: "info",
+        summary: "User input requested",
+        createdAt,
+        turnId: TurnId.make("earlier-turn"),
+        payload: { requestId: "question", questions: [] },
+      },
+    });
+  });
 
   /** A user's message waits while a turn that was asked for by the coordinator runs. */
   const steerARunningTurn = Effect.gen(function* () {
@@ -1318,4 +1337,155 @@ describe("messages waiting when the server is killed", () => {
         }),
     }),
   );
+});
+
+/** How far a server gets with continuing a turn before it is killed. */
+const RESUME_STEPS = [
+  "before it is asked for",
+  "while the provider starts",
+  "after the provider is ready",
+  "while it runs unconfirmed",
+  "after it finished unconfirmed",
+  "after the provider took it",
+  "while it runs",
+  "after it finished",
+] as const;
+type ResumeStep = (typeof RESUME_STEPS)[number];
+
+describe("a turn that is continued when the server is killed again", () => {
+  const askers = [
+    { name: "the coordinator", id: COORDINATOR },
+    { name: "a manager", id: OTHER },
+  ];
+
+  const workerSession = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [row] = yield* sql<{ status: string; turn: string | null }>`
+      SELECT status, active_turn_id AS turn FROM projection_thread_sessions
+      WHERE thread_id = ${WORKER}`;
+    return row!;
+  });
+
+  /** Whether this server continues the turn: it prepared that, and none tried it before. */
+  const continues = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql`
+      SELECT 1 FROM projection_thread_sessions s JOIN provider_session_runtime r USING (thread_id)
+      WHERE thread_id = ${WORKER} AND s.status = 'starting' AND NOT EXISTS (
+        SELECT 1 FROM provider_restart_attempts a WHERE a.thread_id = s.thread_id
+          AND a.previous_turn = json_extract(r.runtime_payload_json, '$.continueAfterServerUpdate'))`;
+    return rows.length > 0;
+  });
+
+  /** Leaves the thread as the provider and `ProviderService` do at `step`. */
+  const reach = (step: ResumeStep, turn: string) =>
+    Effect.gen(function* () {
+      if (step === "while the provider starts") return;
+      if (step === "after the provider is ready") return yield* setSession(WORKER, "ready");
+      // The provider's events can arrive before it answers the request itself.
+      if (step.endsWith("unconfirmed")) {
+        yield* setSession(WORKER, "running", turn);
+        if (step === "after it finished unconfirmed") yield* setSession(WORKER, "ready");
+        return;
+      }
+      const sql = yield* SqlClient.SqlClient;
+      yield* (yield* ProviderSessionDirectory).upsert({
+        threadId: WORKER,
+        provider,
+        providerInstanceId,
+        status: "running",
+        runtimePayload: {
+          activeTurnId: turn,
+          continueAfterServerUpdate: null,
+          continueAfterServerUpdatePrepared: null,
+        },
+      });
+      yield* sql`INSERT INTO provider_restart_lineage
+        SELECT a.* , ${turn} FROM provider_restart_attempts a
+        WHERE NOT EXISTS (SELECT 1 FROM provider_restart_lineage l
+          WHERE l.previous_turn = a.previous_turn)`;
+      if (step === "after the provider took it") return;
+      yield* setSession(WORKER, "running", turn);
+      if (step === "after it finished") yield* setSession(WORKER, "ready");
+    });
+
+  /**
+   * Boots one server per entry on what the last one left behind and kills each
+   * at its step. The last server is not killed. Returns what every server sent.
+   */
+  const survive = (asker: ThreadId, steps: ReadonlyArray<ResumeStep>) =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const told: string[] = [];
+      const continued: string[] = [];
+      let last = { status: "", turn: null as string | null };
+      const copy = (index: number) => change((sql) => sql`VACUUM INTO ${`${dir}/${index}.sqlite`}`);
+      const active = Deferred.makeUnsafe<void>();
+      Deferred.doneUnsafe(active, Effect.void);
+      yield* Effect.gen(function* () {
+        yield* seedFor(asker);
+        // A manager is a standing agent.
+        yield* change(
+          (sql) =>
+            sql`UPDATE projection_threads SET pinned_at = ${createdAt} WHERE thread_id = ${OTHER}`,
+        );
+        yield* send(WORKER, "work", undefined, { ...ask, threadId: asker, replyTo: asker });
+        yield* began(WORKER, "work", "turn-0");
+        yield* canContinue(WORKER, "turn-0");
+        yield* copy(0);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(server(`${dir}/first.sqlite`, makeProvider(), Deferred.await(active))),
+      );
+      for (const [index, step] of [...steps, null].entries()) {
+        const activation = Deferred.makeUnsafe<void>();
+        const fake = makeProvider((at, threadId) => at === "send" && threadId === WORKER);
+        yield* Effect.gen(function* () {
+          yield* boot();
+          const resuming = yield* continues;
+          if (step !== RESUME_STEPS[0]) {
+            yield* Deferred.succeed(activation, undefined);
+            if (resuming) {
+              yield* fake.reached("send", WORKER);
+              // The server that survives finishes the turn it continued.
+              yield* reach(step ?? "after it finished", `turn-${index + 1}`);
+            }
+            yield* settle;
+            // The asker works on what it was told, so nothing is delivered again.
+            for (const { id } of askers)
+              if (sentTo(fake, id).length > 0) {
+                yield* setSession(id, "running", `told-${index}`);
+                yield* setSession(id, "ready");
+              }
+            yield* settle;
+          }
+          told.push(...sentTo(fake, asker));
+          continued.push(...sentTo(fake, WORKER));
+          last = yield* workerSession;
+          yield* copy(index + 1);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(server(`${dir}/${index}.sqlite`, fake, Deferred.await(activation))),
+        );
+      }
+      return { told, continued, last };
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+  const once = RESUME_STEPS.map((step) => [step]);
+  const twice = RESUME_STEPS.flatMap((one) => RESUME_STEPS.map((two) => [one, two]));
+  for (const asker of askers)
+    for (const steps of asker.id === COORDINATOR ? [...once, ...twice] : once)
+      it.live(`tells ${asker.name} once when killed ${steps.join(", then ")}`, () =>
+        Effect.gen(function* () {
+          const { told, continued, last } = yield* survive(asker.id, steps);
+          assert.notInclude(["starting", "running"], last.status);
+          assert.isNull(last.turn);
+          assert.lengthOf(told, 1);
+          // One attempt for each turn that was seen running.
+          const ran = steps.filter(
+            (step) => step === "while it runs" || step === "while it runs unconfirmed",
+          ).length;
+          assert.isAtMost(continued.length, ran + 1);
+        }),
+      );
 });

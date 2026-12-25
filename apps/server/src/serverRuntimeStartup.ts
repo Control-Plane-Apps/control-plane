@@ -355,6 +355,8 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
 
 const ORPHANED_PROVIDER_SESSION_ERROR =
   "Provider session did not survive a server restart. Send a new message to continue.";
+const INTERRUPTED_CONTINUATION_ERROR =
+  "The server stopped again while it continued this turn, so the turn may not be finished. Check what was done, then send a new message to continue.";
 const SERVER_UPDATE_CONTINUATION_KEY = "continueAfterServerUpdate";
 const SERVER_UPDATE_CONTINUATION_PROMPT = "Continue where you left off.";
 
@@ -674,14 +676,18 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           USING(thread_id,thread_created_at,previous_turn)
         WHERE a.thread_id=${thread.id} AND a.thread_created_at=${thread.createdAt} AND a.previous_turn=${previous}`;
       if (prior) {
-        // A provider call cannot share our transaction. Only an exact
-        // receipt permits cleanup. An unresolved attempt must never replay.
-        if (prior.resumed && continuationMarked)
+        // A provider call cannot share our transaction, so the provider may have
+        // run this attempt. It must never replay. No process runs it any more
+        // either, so end it, or everyone waiting for its result waits forever.
+        if (preparedWhileReady && thread.latestTurn && thread.latestTurn.turnId !== previous) {
           yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(Effect.ignore);
-        else if (!prior.resumed)
-          yield* Effect.logWarning("Unconfirmed provider restart, withholding replay", {
-            threadId: thread.id,
-          });
+          continue;
+        }
+        yield* Effect.logWarning("Interrupted provider restart, withholding replay", {
+          threadId: thread.id,
+          confirmed: prior.resumed !== null,
+        });
+        yield* settleAsError(INTERRUPTED_CONTINUATION_ERROR);
         continue;
       }
       const transition = (stopped: boolean) =>
@@ -758,12 +764,25 @@ export const reconcileProviderSessions = Effect.gen(function* () {
       if (!prepared.value) {
         // A committed Stop can outlive its provider. The same transaction
         // guard checks the inverse Stop condition and exact snapshot owner.
-        yield* transition(true).pipe(
+        const stopped = yield* transition(true).pipe(
           Effect.retry({ times: 1 }),
           Effect.catch((cause) =>
-            Effect.logWarning("Failed to settle a stopped restart", { threadId: thread.id, cause }),
+            Effect.logWarning("Failed to settle a stopped restart", {
+              threadId: thread.id,
+              cause,
+            }).pipe(Effect.as(false)),
           ),
         );
+        if (stopped) continue;
+        // Neither continued nor stopped, for example because it asked the user
+        // something. Its provider is gone, unless someone else took over since.
+        const [untouched] = yield* sql`SELECT 1 FROM projection_thread_sessions
+          WHERE thread_id=${thread.id} AND status=${session.status}
+            AND active_turn_id IS ${session.activeTurnId} AND updated_at=${session.updatedAt}
+            AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+              AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+              AND event_type IN ('thread.session-stop-requested','thread.session-set','thread.turn-start-requested'))`;
+        if (untouched) yield* settleAsError(ORPHANED_PROVIDER_SESSION_ERROR);
         continue;
       }
       yield* forkParked(
