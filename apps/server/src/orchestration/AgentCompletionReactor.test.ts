@@ -4314,6 +4314,97 @@ describe("Causal agent replies", () => {
       }).pipe(Effect.provide(layer)),
     );
 
+    for (const second of ["The release branch.", "No, main."])
+      it.effect(`an answer refused by a settle can be sent again as "${second}"`, () => {
+        const race: { next?: Effect.Effect<void> } = {};
+        // Runs after the tool's own checks and just before the answer is stored.
+        const racing = Layer.effect(
+          OrchestrationEngineService,
+          Effect.map(OrchestrationEngineService, (engine) => ({
+            ...engine,
+            dispatch: ((command, options) => {
+              const next = race.next;
+              if (!next || command.type !== "thread.message.user.append")
+                return engine.dispatch(command, options);
+              delete race.next;
+              return Effect.andThen(next, engine.dispatch(command, options));
+            }) satisfies typeof engine.dispatch,
+          })),
+        );
+        return Effect.gen(function* () {
+          const f = yield* askedBack;
+          yield* f.finishTurn(f.two, T("idle"), "Waiting");
+          yield* f.beginTurn(f.one, T("answer"));
+          race.next = f
+            .dispatch({
+              type: "thread.settle",
+              commandId: CommandId.make("settle-recipient"),
+              threadId: f.two,
+            })
+            .pipe(Effect.orDie, Effect.asVoid);
+          const refused = yield* f.refused(f.one, f.two, "The release branch.");
+          assert.isUndefined(race.next);
+          assert.include(refused, "Nothing was sent");
+          assert.include(refused, "send your answer again");
+          assert.isEmpty(yield* f.activities(f.one, "agent-peer.answered"));
+          yield* f.dispatch({
+            type: "thread.unsettle",
+            commandId: CommandId.make("unsettle-recipient"),
+            threadId: f.two,
+            reason: "user",
+          });
+          const [sent] = yield* f.peer(f.one, f.two, second);
+          assert.include(sent?.result, { answer: true, duplicate: false });
+          const [again] = yield* f.peer(f.one, f.two, second);
+          assert.include(again?.result, { answer: true, duplicate: true });
+          assert.include(yield* f.refused(f.one, f.two, "Neither."), "already answered");
+          const answers = (yield* f.userMessages(f.two)).filter((m) => m.id.includes(":answer:"));
+          assert.lengthOf(answers, 1);
+          assert.include(answers[0]!.text, second);
+        }).pipe(
+          Effect.provide(
+            RemoteAgentsLocalOnly.pipe(Layer.provideMerge(racing), Layer.provideMerge(EngineLayer)),
+          ),
+        );
+      });
+
+    it.effect("an answer dropped by a settle while it waited can be sent again", () =>
+      Effect.gen(function* () {
+        const f = yield* askedBack;
+        yield* f.startTurn(f.two, M("own-work"));
+        yield* f.beginTurn(f.two, T("own-work"));
+        yield* f.beginTurn(f.one, T("answer"));
+        yield* f.peer(f.one, f.two, "The release branch.");
+        const first = (yield* f.userMessages(f.two)).at(-1)!.id;
+        // What a settle records for a message that still waits.
+        yield* f.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(`cp-start:${first}`),
+          threadId: f.two,
+          activity: {
+            id: EventId.make("dropped-answer"),
+            tone: "info",
+            kind: "agent-send.dropped",
+            summary: "Dropped",
+            payload: { messageId: first },
+            turnId: null,
+            createdAt: NOW,
+          },
+          createdAt: NOW,
+        });
+        const [sent] = yield* f.peer(f.one, f.two, "The release branch.");
+        assert.include(sent?.result, { answer: true, duplicate: false });
+        const [again] = yield* f.peer(f.one, f.two, "The release branch.");
+        assert.include(again?.result, { answer: true, duplicate: true });
+        const second = (yield* f.userMessages(f.two)).at(-1)!.id;
+        assert.notStrictEqual(second, first);
+        yield* f.endTurn(f.two, T("own-work"), "Done");
+        yield* f.withReactor(() => Effect.void);
+        assert.strictEqual(yield* f.turnStartsOf(first), 0);
+        assert.strictEqual(yield* f.turnStartsOf(second), 1);
+      }).pipe(Effect.provide(layer)),
+    );
+
     it.effect("two agents cannot keep each other going with new text or new questions", () =>
       Effect.gen(function* () {
         const f = yield* askedBack;

@@ -34,9 +34,22 @@ const ANSWER_SEGMENT = "answer:";
 /**
  * Message and command id of `senderThreadId`'s one answer to the peer message
  * `questionId`. Built from the question, so a retry is the same delivery.
+ * `attempt` comes from `peerAnswerAttempt`: refused attempts are not reused.
  */
-export function peerAnswerId(target: string, sender: string, questionId: string): string {
-  return agentPeerMessageId(target, sender, ANSWER_SEGMENT + questionId);
+export function peerAnswerId(
+  target: string,
+  sender: string,
+  questionId: string,
+  attempt = 0,
+): string {
+  const retry = attempt ? `:retry:${attempt}` : "";
+  return agentPeerMessageId(target, sender, ANSWER_SEGMENT + questionId + retry);
+}
+
+/** What the sender hears when its answer was refused. The question stays open. */
+export function refusedAnswerDetail(detail: string): string {
+  const unsent = detail.includes("Nothing was sent") ? "" : " Nothing was sent.";
+  return `${detail}${unsent} This did not use up your one answer: send your answer again once the agent can receive messages.`;
 }
 
 /** An answer is information only: nothing answers it. */

@@ -35,7 +35,11 @@ import {
   type RuntimeMode,
 } from "@cp/contracts";
 import * as NodeCrypto from "node:crypto";
-import { decidePeerBudget, type PeerBudgetDecision } from "../orchestration/agentPeers.ts";
+import {
+  decidePeerBudget,
+  isPeerAnswer,
+  type PeerBudgetDecision,
+} from "../orchestration/agentPeers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -2502,7 +2506,10 @@ const make = Effect.gen(function* () {
             item.senderThreadId === input.sender.id &&
             (item.messageId === messageId ||
               // An answer holds its own claim, so equal wording is a new attempt.
-              (!input.revisionOf && !item.refusalWindowClosed && item.text === input.text)),
+              (!input.revisionOf &&
+                !isPeerAnswer(messageId) &&
+                !item.refusalWindowClosed &&
+                item.text === input.text)),
         );
         if (refused?.refusal !== undefined)
           return yield* new RemoteAgentError({ detail: refused.refusal, turnRefused: true });

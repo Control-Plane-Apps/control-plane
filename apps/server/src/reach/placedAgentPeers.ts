@@ -41,8 +41,10 @@ import {
   peerFyiPreview,
   peerFyiSummary,
   peerQuestionKind,
+  refusedAnswerDetail,
   peerWindow,
 } from "../orchestration/agentPeers.ts";
+import { peerAnswerAttempt } from "../orchestration/peerAnswerAttempt.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { capAgentReadTurns } from "../mcp/toolkits/agents/agentScope.ts";
 import { AgentReadInput } from "../mcp/toolkits/agents/tools.ts";
@@ -72,6 +74,8 @@ const Input = Schema.Union([
     replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
     answerTo: MessageId,
     question: Schema.String,
+    // The latest attempt the sender recorded as sent.
+    recorded: Schema.optionalKey(Schema.Number),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -287,25 +291,56 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       const threadId = ThreadId.make(id);
       const title = thread?.title ?? record!.title;
       const machine = record?.machineLabel ?? null;
+      const attempt =
+        answer && record
+          ? yield* peerAnswerAttempt(sql, threadId, caller.threadId, answer.answerTo, record)
+          : 0;
+      const sent = answer ? { attempt } : {};
+      if (answer?.recorded !== undefined && answer.recorded >= attempt)
+        return {
+          threadId,
+          title,
+          queued: false,
+          duplicate: true,
+          coordinatorNotified: false,
+          machine,
+          ...sent,
+        };
       const messageId = answer
-        ? peerAnswerId(threadId, caller.threadId, answer.answerTo)
+        ? peerAnswerId(threadId, caller.threadId, answer.answerTo, attempt)
         : agentPeerMessageId(threadId, ThreadId.make(caller.threadId), request.requestId);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       let queued = false;
       if (record) {
-        const receipt = yield* remote.send(record, {
-          ...route,
-          text,
-          sender: { id: caller.threadId, title: caller.title },
-          replyTo: null,
-          runtimeMode: record.runtimeMode,
-          peer: true,
-          peerMessageLimits: project.assistant?.peerMessageLimits,
-          receiptId: messageId,
-        });
+        const receipt = yield* remote
+          .send(record, {
+            ...route,
+            text,
+            sender: { id: caller.threadId, title: caller.title },
+            replyTo: null,
+            runtimeMode: record.runtimeMode,
+            peer: true,
+            peerMessageLimits: project.assistant?.peerMessageLimits,
+            receiptId: messageId,
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              answer && error.turnRefused
+                ? opFailed(refusedAnswerDetail(error.detail), true)
+                : error,
+            ),
+          );
         queued = receipt.queued;
         if (receipt.duplicate)
-          return { threadId, title, queued, duplicate: true, coordinatorNotified: false, machine };
+          return {
+            threadId,
+            title,
+            queued,
+            duplicate: true,
+            coordinatorNotified: false,
+            machine,
+            ...sent,
+          };
       } else {
         const history = yield* rows.listByThreadId({ threadId, users: "all" });
         const budget = decidePeerBudget({
@@ -388,6 +423,6 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             Effect.as(true),
             Effect.orElseSucceed(() => false),
           ));
-      return { threadId, title, queued, duplicate: false, coordinatorNotified, machine };
+      return { threadId, title, queued, duplicate: false, coordinatorNotified, machine, ...sent };
     });
 });

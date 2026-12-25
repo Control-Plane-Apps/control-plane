@@ -2228,6 +2228,61 @@ for (const on of [
     ),
   );
 
+for (const asker of ["peer", "home"] as const)
+  for (const second of ["The release branch.", "No, main."])
+    it.effect(`a refused answer can be sent again (${asker} sends "${second}")`, () =>
+      withTeam({ manager: "home", worker: "home" }, (team, link) =>
+        Effect.gen(function* () {
+          const pair = yield* askBack(team, link, { asker, asked: "peer" });
+          const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+          link.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted." }));
+          const refused = yield* outcome(answer("The release branch."));
+          expect(link.refusals).toEqual([]);
+          expect(refused).toContain("Not accepted.");
+          expect(refused).toContain("send your answer again");
+          if (asker === "peer") {
+            // The next attempt arrives, but the sender never hears so.
+            link.silent.read = "peer answer";
+            expect(yield* outcome(answer(second))).toContain("unknown whether the message arrived");
+            delete link.silent.read;
+            expect(yield* answer(second)).toMatchObject({ answer: true, duplicate: true });
+          } else expect(yield* answer(second)).toMatchObject({ answer: true, duplicate: false });
+          expect(yield* answer(second)).toMatchObject({ answer: true, duplicate: true });
+          expect(yield* outcome(answer("Neither."))).toContain("already answered");
+          yield* team.poll;
+          yield* team.poll;
+          expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(1);
+          expect(yield* team.received(pair.asked.threadId, second)).toBe(1);
+        }),
+      ),
+    );
+
+for (const asker of ["peer", "home"] as const)
+  it.effect(`an answer refused after it waited can be sent again (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+        yield* team.human(pair.asked.threadId, "Own work");
+        yield* team.begin(pair.asked.threadId, "own");
+        expect(yield* answer("The release branch.")).toMatchObject({ queued: true });
+        yield* team.finish(pair.asked.threadId, "own", "Done");
+        link.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted." }));
+        yield* team.poll;
+        expect(link.refusals).toEqual([]);
+        expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(0);
+        // The sender had recorded the first one as sent.
+        expect(yield* answer("No, main.")).toMatchObject({ answer: true, duplicate: false });
+        expect(yield* answer("No, main.")).toMatchObject({ answer: true, duplicate: true });
+        expect(yield* outcome(answer("The release branch."))).toContain("already answered");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(1);
+        expect(yield* team.received(pair.asked.threadId, "No, main.")).toBe(1);
+      }),
+    ),
+  );
+
 it.effect("a linked agent answers a home agent's question with its final message, once", () =>
   withTeam({ manager: "home", worker: "home" }, (team, link) =>
     Effect.gen(function* () {
