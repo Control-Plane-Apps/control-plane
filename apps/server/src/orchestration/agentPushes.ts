@@ -125,6 +125,9 @@ const SettledRequestRow = Schema.Struct({
   messageId: MessageId,
   text: Schema.String,
   senderId: Schema.NullOr(ThreadId),
+  queuedAt: Schema.String,
+  /** The event of the Stop that ended the message, or null when a settle did. */
+  stop: Schema.NullOr(Schema.Number),
 });
 
 const AgentDeliveryRow = Schema.Struct({
@@ -730,14 +733,31 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
-  // Messages from agents that never started before their thread was settled. The
-  // settle ended them, so reopening the thread does not run them.
+  // Messages from agents that never started before their thread was settled, or
+  // managed requests before it was stopped (see isDelivery). That ended them, so
+  // they do not run later. A move to another machine is no one's Stop. The unary
+  // plus keeps SQLite on idx_orch_events_stream_type: ordering by the bare column
+  // makes it walk every event after the message instead.
   const findSettledRequests = SqlSchema.findAll({
     Request: Schema.Struct({ projectId: Schema.String, since: Schema.String }),
     Result: SettledRequestRow,
     execute: ({ projectId, since }) => sql`
+      SELECT "threadId", title, "messageId", text, "senderId", "queuedAt",
+             CASE WHEN boundary.event_type = 'thread.settled' THEN NULL ELSE boundary.sequence END AS stop
+      FROM (
       SELECT m.thread_id AS "threadId", r.title, m.message_id AS "messageId", m.text,
-             json_extract(m.source_json, '$.threadId') AS "senderId"
+             json_extract(m.source_json, '$.threadId') AS "senderId",
+             m.created_at AS "queuedAt", m.rowid AS position,
+             (SELECT ended.sequence FROM orchestration_events ended
+              WHERE ended.aggregate_kind = 'thread' AND ended.stream_id = m.thread_id
+                AND ended.event_type IN ('thread.settled', 'thread.session-stop-requested', 'thread.turn-interrupt-requested')
+                AND (ended.event_type = 'thread.settled'
+                  OR (m.message_id GLOB 'cp-send:*:managed-v2:cp-managed-send:*'
+                    AND (ended.command_id GLOB 'cp-handoff-stop:*') IS NOT 1))
+                AND ended.sequence > (SELECT own.result_sequence FROM orchestration_command_receipts own
+                  WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
+                    substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1)))
+              ORDER BY +ended.sequence LIMIT 1) AS "endedBy"
       FROM projection_threads r
       JOIN projection_thread_messages m ON m.thread_id = r.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
@@ -747,13 +767,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         AND ${notStarted}
         AND NOT EXISTS (SELECT 1 FROM projection_turns t
           WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
-        AND EXISTS (SELECT 1 FROM orchestration_events settled
-          WHERE settled.aggregate_kind = 'thread' AND settled.stream_id = m.thread_id
-            AND settled.event_type = 'thread.settled'
-            AND settled.sequence > (SELECT own.result_sequence FROM orchestration_command_receipts own
-              WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
-                substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1))))
-      ORDER BY m.rowid
+      ) JOIN orchestration_events boundary ON boundary.sequence = "endedBy"
+      ORDER BY position
     `,
   });
 

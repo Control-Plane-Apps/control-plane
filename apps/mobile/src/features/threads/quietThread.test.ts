@@ -535,8 +535,12 @@ describe("coordinator interactions in a steered turn", () => {
       (kind) => ({ ...claim, kind }),
     );
     const failure = { ...claim, kind: "session.error", tone: "error" as const };
-    const mixed = { messages: [ask], activities: [claim, ...requests, ...activities, failure] };
-    expect(quietConversation(mixed, quiet).activities).toEqual([...requests, failure]);
+    const undelivered = { ...failure, kind: "user-message.undelivered" };
+    const mixed = {
+      messages: [ask],
+      activities: [claim, ...requests, ...activities, failure, undelivered],
+    };
+    expect(quietConversation(mixed, quiet).activities).toEqual([...requests, failure, undelivered]);
     expect(quietConversation(mixed, undefined)).toBe(mixed);
     for (const activeCount of [0, 3]) {
       const history = quietMobileHistory({ ...quiet, activeCount, decisions: [] }, [ask]);

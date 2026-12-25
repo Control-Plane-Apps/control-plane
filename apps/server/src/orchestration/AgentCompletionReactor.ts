@@ -129,6 +129,8 @@ import {
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
+import { readServerStart } from "./instructionAge.ts";
+import { makeUndeliveredSends } from "./undeliveredSends.ts";
 import {
   recoverWaitingStarts,
   reportUnconfirmedStarts,
@@ -853,6 +855,7 @@ export const make = Effect.gen(function* () {
   const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const sql = yield* SqlClient.SqlClient;
   const queries = makeAgentPushQueries(sql);
+  const undelivered = makeUndeliveredSends(sql, engine, yield* readServerStart(sql));
 
   const phases = managerPhases(sql);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -1524,10 +1527,14 @@ export const make = Effect.gen(function* () {
       (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
     );
     let waiting: Effect.Error<ReturnType<typeof startDelivery>> | undefined;
+    const dropped = new Set<MessageId>();
     for (const [index, head] of pending.entries()) {
+      if (dropped.has(head.messageId)) continue;
       const result = head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX);
       // Only a result may pass a request that is held for its own reasons.
       if (waiting && !result) continue;
+      for (const id of yield* undelivered.resume(head)) dropped.add(id);
+      if (dropped.has(head.messageId)) continue;
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
       if (!(yield* obsoleteRequest(project, head))) {
         const followers: MessageId[] = [];
@@ -1575,7 +1582,14 @@ export const make = Effect.gen(function* () {
           ),
         );
         if (refused) {
-          waiting = refused;
+          const behind = pending.slice(index + 1);
+          const ended = yield* undelivered.dropRefused(
+            head,
+            behind,
+            project?.assistant.coordinatorThreadId,
+          );
+          for (const id of ended) dropped.add(id);
+          if (!ended.length) waiting = refused;
           continue;
         }
         if (head.started) {
@@ -1605,7 +1619,7 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * Tells each sender whose message a settle ended, then takes the message's
+   * Tells each sender whose message a settle or Stop ended, then takes the message's
    * start id so it never runs. Both ids are fixed, so a restart in between
    * repeats neither. A sender on another machine is reported to the coordinator.
    */
@@ -1614,13 +1628,31 @@ export const make = Effect.gen(function* () {
       project: { readonly id: ProjectId; readonly title: string },
       coordinatorId: ThreadId | undefined,
     ) {
-      for (const request of yield* queries.listSettledRequests(project.id)) {
-        const { threadId, messageId, senderId } = request;
-        const sender = senderId === null ? null : yield* getThread(senderId);
-        const target =
-          sender && sender.deletedAt === null && sender.archivedAt === null
-            ? sender.threadId
-            : coordinatorId;
+      const ended = yield* queries.listSettledRequests(project.id);
+      const senderOf = (request: (typeof ended)[number]) =>
+        request.senderId === null ? Effect.succeed(null) : getThread(request.senderId);
+      const targetOf = (sender: Effect.Success<ReturnType<typeof senderOf>>) =>
+        sender && sender.deletedAt === null && sender.archivedAt === null
+          ? sender.threadId
+          : coordinatorId;
+      for (const requests of Map.groupBy(
+        ended.filter((request) => request.stop !== null),
+        (request) => `${request.stop}:${request.senderId}`,
+      ).values()) {
+        const first = requests[0]!;
+        const target = targetOf(yield* senderOf(first));
+        yield* undelivered.dropStopped(
+          first,
+          first.stop!,
+          target === first.threadId ? undefined : target,
+          requests,
+        );
+      }
+      for (const request of ended) {
+        if (request.stop !== null) continue;
+        const { threadId, messageId } = request;
+        const sender = yield* senderOf(request);
+        const target = targetOf(sender);
         const createdAt = yield* nowIso;
         if (target !== undefined)
           yield* appendActivity({
