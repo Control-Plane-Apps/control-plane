@@ -16,6 +16,7 @@ import {
   REGISTRY_RETRY_PREFIX,
 } from "./agentProtocol.ts";
 import { makeAgentPushQueries } from "./agentPushes.ts";
+import { resultMayWake } from "./agentResultReconciliation.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const at = "2026-12-24T00:00:00.000Z";
@@ -134,9 +135,72 @@ it.layer(NodeSqliteClient.layerMemory())("agent push query plans", (it) => {
       const waiting = lookups.listWaitingResults[0];
       const first = (text: string) => waiting.findIndex((line) => line.includes(text));
       assert.isAbove(first("SEARCH t "), first("SEARCH f "));
+      // A long thread has many events after a result, and few that close the thread.
+      for (const [caller, [plan]] of Object.entries(lookups)) {
+        const closings = plan.filter((line) =>
+          /^(SEARCH|SCAN) boundary .*idx_orch_events/.test(line),
+        );
+        assert.isNotEmpty(closings, caller);
+        for (const line of closings)
+          assert.include(
+            line,
+            "idx_orch_events_stream_type (aggregate_kind=? AND stream_id=? AND event_type=? AND sequence>?)",
+            caller,
+          );
+      }
     }),
   );
 });
+
+const settled = "thread.settled";
+const sessionStop = "thread.session-stop-requested";
+const interrupt = "thread.turn-interrupt-requested";
+/** Whether a result appended at sequence 10 may still wake its recipient after one event. */
+const closings: ReadonlyArray<
+  readonly [name: string, sequence: number, type: string, commandId: string, mayWake: boolean]
+> = [
+  ["settled", 11, settled, "settle", false],
+  ["session stop by an agent", 11, sessionStop, "mcp-agent-session-stop:x", false],
+  ["session stop by a linked agent", 11, sessionStop, "cp-remote-session-stop:x", false],
+  ["session stop by anything else", 11, sessionStop, "client-stop", true],
+  ["session stop with an interrupt's command", 11, sessionStop, "mcp-agent-stop:x", true],
+  ["interrupt by an agent", 11, interrupt, "mcp-agent-stop:x", false],
+  ["interrupt by a linked agent", 11, interrupt, "cp-remote-stop:x", false],
+  ["interrupt by anything else", 11, interrupt, "client-interrupt", true],
+  ["interrupt with a session stop's command", 11, interrupt, "mcp-agent-session-stop:x", true],
+  ["unrelated event", 11, "thread.unsettled", "mcp-agent-stop:x", true],
+  ["settled at the result's own sequence", 10, settled, "settle", true],
+  ["settled before the result", 9, settled, "settle", true],
+  ["session stop before the result", 9, sessionStop, "mcp-agent-session-stop:x", true],
+  ["interrupt before the result", 9, interrupt, "mcp-agent-stop:x", true],
+];
+const mayWake = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql`SELECT 1 FROM projection_thread_messages m
+    WHERE m.message_id = ${push} AND ${resultMayWake(sql)}`;
+  return rows.length === 1;
+});
+
+for (const [name, sequence, type, commandId, expected] of closings) {
+  it.effect(`a result ${expected ? "may" : "may not"} wake: ${name}`, () =>
+    Effect.gen(function* () {
+      yield* prepare;
+      yield* append;
+      assert.isTrue(yield* mayWake);
+      yield* event(sequence, type, {}, commandId);
+      assert.strictEqual(yield* mayWake, expected);
+    }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+  );
+}
+
+it.effect("a result without a receipt may wake, whatever closed the thread", () =>
+  Effect.gen(function* () {
+    yield* prepare;
+    yield* message(push);
+    yield* event(11, settled);
+    assert.isTrue(yield* mayWake);
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
 
 interface Expected {
   /** `[started, handled, deferredSequence]` of the listed delivery, or null when none is. */
