@@ -11263,12 +11263,16 @@ export default function ChatView(props: ChatViewProps) {
                 />,
               )}
 
-              {/* Loading lines fill the chat until a thread with nothing cached loads. */}
+              {/* Loading lines fill the chat until a thread with nothing cached loads.
+                  They wait a moment, so a copy read from disk paints without a flash. */}
               {threadSyncPhase !== null &&
               !activeEnvironmentUnavailable &&
               !hasQuietUpdates &&
               displayedTimeline.entries.length === 0 ? (
-                <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px]">
+                <div
+                  key={displayedTimelineKey}
+                  className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px] transition-opacity delay-150 duration-0 starting:opacity-0"
+                >
                   <ThreadLoadingLines phase={threadSyncPhase} />
                 </div>
               ) : null}
