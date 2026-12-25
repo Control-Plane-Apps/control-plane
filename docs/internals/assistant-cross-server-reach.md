@@ -173,7 +173,9 @@ are linked both ways; the answers are collected by the asking server, which only
   pinned by descriptor, whether it sent this exact request (`confirm` op, `reach/reachSent.ts`):
   the same request id, op and input hash, sent to this receiver, within five minutes. So a machine
   that received a real request cannot replay it to another machine, or with another op or input,
-  and each request id is accepted once. The confirmation never reuses a recent "offline" verdict
+  and each request id is accepted once. A message is the exception: its id may come back, is
+  confirmed again every time, and gets the recorded answer instead of a second run. The
+  confirmation never reuses a recent "offline" verdict
   for the caller. Writes therefore need the machines linked both ways; reads (describe, overview,
   results, status list, thread find, schedule list) do not. A callee also refuses calls whose
   `caller.environmentId` is its own.
@@ -187,9 +189,42 @@ are linked both ways; the answers are collected by the asking server, which only
 
 ## Loops and duplicates
 
-- Each op carries a fresh `requestId` that the callee builds its command ids from. The caller
-  never retries an op itself: a failure goes back to the agent as an error, so one call lands at
-  most once.
+- A message keeps one `requestId` for its whole life, and the callee builds its command ids from
+  it. The callee records the id with its input and answer (`reach/reachReceipts.ts`), so a repeat
+  returns that answer and the same id with other input is refused.
+- The caller sends a message again only when it is proven that it did not arrive: no connection
+  was made, the callee says nothing was started, or the `outcome` op finds no trace of the id. A
+  missing answer alone proves nothing. Every attempt repeats all checks, and stops when the turn
+  that sent it has ended.
+- No trace of an id is proof only while the callee must still have its receipt. It keeps receipts
+  for at least three days, so the caller stops taking "unknown" for proof after 24 hours and reports
+  the message as uncertain. Either clock may jump: a receipt is deleted only after a prune saw it as
+  old twice, three days apart, and a send date a day or more in the future also counts as old.
+- A callee that does not know `outcome` (0.0.146 and older) answers it with HTTP 400. An uncertain
+  message to it is never repeated and is reported as uncertain.
+- Open messages are kept until their outcome is known (`reach/reachOutbox.ts`). When the call or
+  the server ends first, `ReachBridge` asks for the outcome with `close`, which withdraws a
+  message that never arrived, and tells the sending thread. It never sends one late, and it
+  forgets the message only once that report is stored.
+- A cancelled call or an ended turn is not a Stop: the agent reads the report as a message. After
+  a Stop or a settle the report only shows. The start of the turn checks the Stop again, for the
+  coordinator's own thread too (`agentStartBlock`).
+- A sending tool holds its turn for at most about half a minute, finding the recipient included
+  (`withSendDeadline`), because the shortest tool time limit of a provider is a minute. A create
+  that takes longer is reported by the bridge with what it answered.
+- A former home that passes a message on may not learn its outcome in time. It then answers
+  `open`, keeps finding out, and writes the outcome into the receipt of the machine that asked,
+  whose own bridge reports it. The text of that answer must also be true for older callers, which
+  never ask again.
+- A message waits for one that an earlier turn sent to the same machine and that still runs there,
+  so it cannot overtake it. Messages one turn sends in parallel have no order.
+- Only the statuses the reach route itself answers with count as a refusal. A page or a 5xx from a
+  tunnel says nothing about the message, so it is looked up.
+- Both records are rows in `orchestration_command_receipts` under their own aggregate kinds, so
+  there is no migration and an older server ignores them. Thread retention does not reach them;
+  each module removes its own.
+- Reads and receipts are asked again with a fresh id. Creating, stopping and settling agents and
+  the other writes keep a single attempt.
 - Answers are pushes with no `replyTo`, so an answer never owes an answer.
 - Thread sends and notes carry no `replyTo`; nothing chains across machines.
 - The bridge appends with the callee's push id, so a repeated poll never doubles an answer.
@@ -198,7 +233,8 @@ are linked both ways; the answers are collected by the asking server, which only
 
 1. **Pull, not push, for answers.** Survives either machine sleeping, and the answering machine
    never has to call out. Costs a 5 second poll only while asks are open.
-2. **Explicit errors, no queued sends** when a machine is offline. Queued cross-machine sends can
+2. **Explicit errors, no queued sends** when a machine is offline. A short stall is waited out
+   while the call is open, but nothing is sent after it ends. Queued cross-machine sends can
    fire hours later out of context; the Assistant can retry, and schedules rerun.
 3. **Coordinator `cp_assistant_ping` becomes a note to the Assistant,** not a direct user ping.
    The Assistant stays the only thing that pings the user.

@@ -121,6 +121,12 @@ export function formatPeerMessage(input: {
   return `${from} ${reply}\n\n${input.message}`;
 }
 
+/** A peer message as its sender wrote it, without the introduction added above. */
+export const peerMessageBody = (text: string) =>
+  /^Message from (?:the coordinator|agent) "/.test(text)
+    ? text.slice(text.indexOf("\n\n") + 1).trimStart()
+    : text;
+
 function toSingleLine(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }

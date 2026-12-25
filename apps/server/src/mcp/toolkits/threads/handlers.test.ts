@@ -26,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
@@ -1005,6 +1006,65 @@ describe("cp_thread_send to an agent on a linked machine", () => {
     }),
   );
 
+  for (const { name, stopped, fails, expected } of [
+    { name: "arrives", expected: /"Pricing" on .*: it arrived\. Do not send it again/ },
+    { name: "fails", fails: true, expected: /: The agent is settled\. Nothing was sent\.$/ },
+    { name: "arrives after a Stop", stopped: true, expected: /it arrived/ },
+  ])
+    it.effect(`a cancelled send goes on, and its sender reads that it ${name}`, () =>
+      Effect.gen(function* () {
+        let sends = 0;
+        const harness = yield* projectHarness({
+          threads: projectThreads.map((thread) =>
+            thread.id === COORDINATOR && stopped
+              ? { ...thread, sessionStop: "requested" as const }
+              : thread,
+          ),
+          remote: {
+            ...found(),
+            send: () =>
+              Effect.gen(function* () {
+                sends++;
+                yield* Effect.sleep("5 seconds");
+                if (fails)
+                  return yield* new RemoteAgentError({
+                    detail: "The agent is settled. Nothing was sent.",
+                  });
+                return { queued: false };
+              }),
+          },
+        });
+        const call = yield* Effect.forkChild(
+          harness.send({ message: "Also annual.", threadId: "remote-agent-1" }, COORDINATOR),
+        );
+        for (let i = 0; i < 1000; i++) yield* Effect.yieldNow;
+        yield* TestClock.adjust("2 seconds");
+        expect(sends).toBe(1);
+        yield* Fiber.interrupt(call);
+        const reports = Ref.get(harness.commands).pipe(
+          Effect.map((commands) =>
+            commands.filter(({ commandId }) => commandId.includes("reach-report:")),
+          ),
+        );
+        expect(yield* reports).toEqual([]);
+        yield* TestClock.adjust("5 seconds");
+        const [report, ...more] = yield* reports;
+        expect(more).toEqual([]);
+        if (stopped)
+          expect(report).toMatchObject({
+            type: "thread.activity.append",
+            threadId: COORDINATOR,
+            activity: { kind: "agent.send.report", summary: expect.stringMatching(expected) },
+          });
+        else
+          expect(report).toMatchObject({
+            type: "thread.message.user.append",
+            threadId: COORDINATOR,
+            message: { text: expect.stringMatching(expected) },
+          });
+      }),
+    );
+
   it.effect("hands linked work to its local manager once, and blocks an unavailable owner", () =>
     Effect.gen(function* () {
       const remote = {
@@ -1642,6 +1702,11 @@ it.effect("resolves instruction resets without scanning history for each message
       SELECT 'claim'||n,${SENDER_ID},'info','agent-instruction.claim','',
         json_object('target',${TARGET_ID},'reset','m3000','key',CASE WHEN n=1 THEN 'key' ELSE n END,'parent','parent'),${NOW} FROM claims`;
     expect((yield* read)[0]).toMatchObject({ serial: 32, used: 32, duplicate: 1 });
+    // One that may have arrived has only this record, so the same words stay refused.
+    yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+      VALUES (${`cp-queued-failed:cp-send:${TARGET_ID}:managed-v2:cp-managed-send:instruction-claim1`},'thread',${SENDER_ID},${NOW},1,'accepted')`;
+    expect((yield* read)[0]).toMatchObject({ duplicate: 1 });
+    // One that provably did not arrive can go out again.
     yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
       VALUES ('cp-instruction-refused:claim1','thread',${SENDER_ID},${NOW},1,'accepted')`;
     expect((yield* read)[0]).toMatchObject({ serial: 32, used: 31, duplicate: 0 });

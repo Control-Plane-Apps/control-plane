@@ -93,6 +93,8 @@ import {
   agentDeliveryStartId,
   agentPushFailedId,
   agentPushId,
+  isDeliveryReport,
+  isUndeliveredReport,
 } from "./agentProtocol.ts";
 import {
   followsDeliveryStart,
@@ -106,6 +108,8 @@ import {
 import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
+import { readServerStart } from "./instructionAge.ts";
+import { makeUndeliveredSends, stopsReportedAfter } from "./undeliveredSends.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -756,6 +760,9 @@ export const make = Effect.gen(function* () {
   const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const sql = yield* SqlClient.SqlClient;
   const queries = makeAgentPushQueries(sql);
+  const undelivered = makeUndeliveredSends(sql, engine, yield* readServerStart(sql));
+  // Read before the server takes commands. After a failure, the first use tries again.
+  let reportedAfter = yield* stopsReportedAfter(sql).pipe(Effect.orElseSucceed(() => undefined));
 
   const phases = managerPhases(sql);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -1185,16 +1192,24 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const directResult = ({ started, source, messageId, threadId }: AgentDelivery) =>
-    !started &&
-    source?.kind === "agent" &&
-    !!source.threadId &&
-    !source.replyTo &&
-    !source.answerTurnId &&
-    messageId.startsWith(agentPushId(source.threadId, "")) &&
-    source.replyPath?.length === 2 &&
-    source.replyPath[0] === threadId &&
-    source.replyPath[1] === source.threadId;
+  /**
+   * What may share a turn with others of its kind: a direct result, or a report
+   * about messages that were not delivered. Its reply path is the agent alone.
+   */
+  const batchKind = ({ started, source, messageId, threadId }: AgentDelivery) => {
+    if (
+      started ||
+      source?.kind !== "agent" ||
+      !source.threadId ||
+      source.replyTo ||
+      source.answerTurnId ||
+      !messageId.startsWith(agentPushId(source.threadId, "")) ||
+      source.replyPath?.at(-1) !== source.threadId
+    )
+      return null;
+    if (source.replyPath.length === 2 && source.replyPath[0] === threadId) return "result";
+    return source.replyPath.length === 1 && isUndeliveredReport(messageId) ? "report" : null;
+  };
 
   const fromAgent = ({ source }: AgentDelivery) => source?.kind === "agent" && !source.scheduleId;
 
@@ -1240,6 +1255,10 @@ export const make = Effect.gen(function* () {
     // the user has answered.
     const agentSent = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery));
     const held = agentSent ? yield* agentStartBlock(sql, recipientId, false) : null;
+    const isReport = (delivery: AgentDelivery) => isDeliveryReport(delivery.messageId, recipientId);
+    const reportsHeld =
+      deliveries.some((delivery) => !delivery.handled && isReport(delivery)) &&
+      (yield* agentStartBlock(sql, recipientId, true, true)) !== null;
     // A stopped manager's results go to the coordinator and never come back to it.
     if (held?.reason === "stopped" && project) {
       const coordinator = yield* getThread(project.assistant.coordinatorThreadId);
@@ -1257,23 +1276,29 @@ export const make = Effect.gen(function* () {
     if (held?.reason === "waiting") parkedDeliveries.add(projectId);
     // The query orders both first attempts and retries by append order.
     const pending = deliveries.filter(
-      (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
+      (delivery) =>
+        !delivery.handled && !(held && fromAgent(delivery)) && !(reportsHeld && isReport(delivery)),
     );
     let waiting: Effect.Error<ReturnType<typeof startDelivery>> | undefined;
+    const dropped = new Set<MessageId>();
     for (const [index, head] of pending.entries()) {
+      if (dropped.has(head.messageId)) continue;
       const result = head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX);
       // Only a result may pass a request that is held for its own reasons.
       if (waiting && !result) continue;
+      for (const id of yield* undelivered.resume(head)) dropped.add(id);
+      if (dropped.has(head.messageId)) continue;
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
       if (!(yield* obsoleteRequest(project, head))) {
         const followers: MessageId[] = [];
         let bytes = Buffer.byteLength(head.text);
         // Keep retries, requests, schedules and nonstandard routes as FIFO
-        // boundaries. Direct returns can share a turn with all edges intact.
-        if (directResult(head)) {
+        // boundaries. Direct returns, or reports, can share a turn with all edges intact.
+        const kind = batchKind(head);
+        if (kind !== null) {
           for (const next of pending.slice(index + 1, index + 16)) {
             bytes += Buffer.byteLength(next.text);
-            if (!directResult(next) || bytes > 32 * 1024) break;
+            if (batchKind(next) !== kind || bytes > 32 * 1024) break;
             followers.push(next.messageId);
           }
         }
@@ -1311,7 +1336,14 @@ export const make = Effect.gen(function* () {
           ),
         );
         if (refused) {
-          waiting = refused;
+          const behind = pending.slice(index + 1);
+          const ended = yield* undelivered.dropRefused(
+            head,
+            behind,
+            project?.assistant.coordinatorThreadId,
+          );
+          for (const id of ended) dropped.add(id);
+          if (!ended.length) waiting = refused;
           continue;
         }
         if (head.started) {
@@ -1341,19 +1373,41 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * Tells each sender whose message a settle ended, then takes the message's
+   * Tells each sender whose message a settle or Stop ended, then takes the message's
    * start id so it never runs. Both ids are fixed, so a restart in between
    * repeats neither. A sender on another machine is reported to the coordinator.
    */
   const reportSettledRequests = Effect.fn("AgentCompletionReactor.reportSettledRequests")(
     function* (projectId: ProjectId, coordinatorId: ThreadId | undefined) {
-      for (const request of yield* queries.listSettledRequests(projectId)) {
-        const { threadId, messageId, senderId } = request;
+      const ended = yield* queries.listSettledRequests(projectId);
+      if (ended.length === 0) return;
+      const after = (reportedAfter ??= yield* stopsReportedAfter(sql));
+      const targetOf = Effect.fnUntraced(function* (senderId: ThreadId | null) {
         const sender = senderId === null ? null : yield* getThread(senderId);
-        const target =
-          sender && sender.deletedAt === null && sender.archivedAt === null
-            ? sender.threadId
-            : coordinatorId;
+        return sender && sender.deletedAt === null && sender.archivedAt === null
+          ? sender.threadId
+          : coordinatorId;
+      });
+      for (const request of ended)
+        if (request.stop !== null && request.stop <= after)
+          yield* undelivered.endQuietly(request, request.messageId);
+      for (const requests of Map.groupBy(
+        ended.filter((request) => request.stop !== null && request.stop > after),
+        (request) => `${request.stop}:${request.senderId}`,
+      ).values()) {
+        const first = requests[0]!;
+        const target = yield* targetOf(first.senderId);
+        yield* undelivered.dropStopped(
+          first,
+          first.stop!,
+          target === first.threadId ? undefined : target,
+          requests,
+        );
+      }
+      for (const request of ended) {
+        if (request.stop !== null) continue;
+        const { threadId, messageId } = request;
+        const target = yield* targetOf(request.senderId);
         const createdAt = yield* nowIso;
         if (target !== undefined)
           yield* appendActivity({

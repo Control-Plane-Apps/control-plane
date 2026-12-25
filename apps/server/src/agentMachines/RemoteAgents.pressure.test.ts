@@ -108,7 +108,10 @@ for (const stop of [false, true]) {
         pressure = false;
         yield* Effect.all([retry, remote.startQueued(parked, idle)], { concurrency: 2 });
         const final = yield* read;
-        expect(final.queuedSends).toEqual([]);
+        // A stopped request stays only until its sender was told.
+        expect(final.queuedSends).toMatchObject(
+          stop ? [{ messageId, superseded: true, failure: { notice: messageId } }] : [],
+        );
         const starts = peer.commands.filter((command) => command.type === "thread.turn.start");
         if (stop) {
           expect(starts).toEqual([]);

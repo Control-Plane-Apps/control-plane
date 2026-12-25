@@ -140,6 +140,8 @@ const isPeerError = Schema.is(PeerError);
 
 /** `PeerError.code` when the request never left this machine, so it may be repeated. */
 export const NOT_SENT = "not-sent";
+/** `PeerError.code` when the reach route itself turned the request away, such as an op it does not know. */
+export const REACH_REFUSED = "reach-refused";
 const CONNECT_FAILURES = new Set([
   "ECONNREFUSED",
   "ENOTFOUND",
@@ -671,7 +673,9 @@ export const REACH_REQUEST_TIMEOUT = Duration.seconds(8);
 /**
  * Posts one reach op. Answers with the peer's JSON body; a 401 or 403 is
  * `unauthorized`, any other non-2xx `rejected`, a transport failure or
- * timeout `unreachable`.
+ * timeout `unreachable`. Only the statuses the reach route itself answers with
+ * carry `REACH_REFUSED`: a tunnel or proxy in between answers with a page or
+ * with a status of its own, which says nothing about the request.
  */
 export const postPeerReach = (
   baseUrl: string,
@@ -686,13 +690,14 @@ export const postPeerReach = (
       HttpClientRequest.bodyJsonUnsafe(body),
     );
     const response = yield* client.execute(request);
-    if (response.status === 401 || response.status === 403) {
+    const page = (response.headers["content-type"] ?? "").includes("text/html");
+    if (!page && (response.status === 401 || response.status === 403)) {
       return yield* new PeerError({
         kind: "unauthorized",
         detail: "The linked machine rejected the token.",
       });
     }
-    if (response.status === 404) {
+    if (!page && response.status === 404) {
       return yield* new PeerError({
         kind: "incompatible",
         detail: "The linked machine does not serve cross-server reach yet. Update it.",
@@ -701,8 +706,14 @@ export const postPeerReach = (
     if (response.status < 200 || response.status >= 300) {
       const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
       const reason = text.trim().slice(0, 200);
+      if (page || reason.startsWith("<") || (response.status !== 400 && response.status !== 413))
+        return yield* new PeerError({
+          kind: "rejected",
+          detail: `The link answered with an error (${response.status}) that did not come from Control Plane there.`,
+        });
       return yield* new PeerError({
         kind: "rejected",
+        code: REACH_REFUSED,
         detail: `The linked machine refused the request (${response.status}${reason.length > 0 ? `: ${reason}` : ""}).`,
       });
     }
