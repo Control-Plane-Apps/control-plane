@@ -111,6 +111,7 @@ import {
   projectActivityEvent,
   projectThreadDetailSnapshot,
 } from "./orchestration/ActivityPayloadProjection.ts";
+import { shownThreadStream } from "./orchestration/shownThreadStream.ts";
 import { makeThreadLiveEventCoalescer } from "./orchestration/ThreadLiveEventCoalescer.ts";
 import { makeLiveStreamBudget, type RetainedLiveItem } from "./orchestration/LiveStreamBudget.ts";
 import {
@@ -2506,6 +2507,7 @@ const makeWsRpcLayer = (
                 { startImmediately: true },
               );
               const bufferedLiveStream = liveBuffer.stream;
+              const shown = shownThreadStream(sql, orchestrationEngine, input.threadId);
               let replayOnMissingSnapshot: typeof bufferedLiveStream | undefined;
 
               // When the client already loaded the snapshot over HTTP it passes
@@ -2580,7 +2582,7 @@ const makeWsRpcLayer = (
                             .pipe(Effect.as(bufferedLiveStream)),
                         )
                       : bufferedLiveStream;
-                  const replay = Stream.concat(catchUpStream, afterCatchUp);
+                  const replay = shown(Stream.concat(catchUpStream, afterCatchUp));
                   if (!replayStats.hasCreateEvent) {
                     return replay;
                   }
@@ -2630,15 +2632,17 @@ const makeWsRpcLayer = (
                         .pipe(Effect.as(bufferedLiveStream)),
                     )
                   : bufferedLiveStream;
-              return Stream.concat(
-                Stream.make({
-                  kind: "snapshot" as const,
-                  snapshot: projectThreadDetailSnapshot(
-                    snapshot.value,
-                    input.reasoningMessages === true,
-                  ),
-                }),
-                afterSnapshot,
+              return shown(
+                Stream.concat(
+                  Stream.make({
+                    kind: "snapshot" as const,
+                    snapshot: projectThreadDetailSnapshot(
+                      snapshot.value,
+                      input.reasoningMessages === true,
+                    ),
+                  }),
+                  afterSnapshot,
+                ),
               );
             }),
             { "rpc.aggregate": "orchestration" },

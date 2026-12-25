@@ -106,6 +106,8 @@ const OwedResultRow = Schema.Struct({
   replyPath: Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadId))),
 });
 
+const decodeReplies = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 const AgentResultRow = Schema.Struct({
   latestTurnState: Schema.NullOr(Schema.String),
   requestStarted: Schema.BooleanFromBit,
@@ -352,6 +354,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  // One reply, or with `containing` every reply with that text in it, as JSON. Newest first.
+  const replyLimit = (containing: string | undefined) => (containing === undefined ? 1 : -1);
+  const replyColumn = (containing: string | undefined) =>
+    containing === undefined ? sql`text` : sql`json_group_array(text)`;
   const replyContaining = (text: string | undefined) =>
     text === undefined ? sql`` : sql`AND instr(am.text, ${text}) > 0`;
 
@@ -373,7 +379,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           AND am.is_streaming = 0 AND length(trim(am.text)) > 0
           ${replyContaining(containing)}
         ORDER BY am.rowid DESC
-        LIMIT 1
+        LIMIT ${replyLimit(containing)}
       )
       SELECT
         (
@@ -386,7 +392,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         NULL AS "lastError",
         0 AS "startFailed",
         NULL AS "startFailureDetail",
-        (SELECT text FROM reply) AS "text"
+        (SELECT ${replyColumn(containing)} FROM reply) AS "text"
     `,
   });
 
@@ -494,7 +500,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           LIMIT 1
         ) AS "startFailureDetail",
         (
-          SELECT am.text FROM projection_thread_messages am
+          SELECT ${replyColumn(containing)} FROM (SELECT am.text AS text
+          FROM projection_thread_messages am
           WHERE request.turn_row IS NOT NULL
             AND am.thread_id = ${agentThreadId} AND am.role = 'assistant'
             AND am.is_streaming = 0 AND length(trim(am.text)) > 0
@@ -503,7 +510,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             AND am.turn_id IN (SELECT turn_id FROM answers)
             ${replyContaining(containing)}
           ORDER BY am.rowid DESC
-          LIMIT 1
+          LIMIT ${replyLimit(containing)})
         ) AS "text"
       FROM request
     `,
@@ -782,12 +789,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       Effect.mapError(toRepositoryError("listOwedContinuations")),
     );
 
-  const readAgentResult = (input: {
+  const readResultRow = (input: {
     readonly agentThreadId: ThreadId;
     readonly requestId: MessageId;
-    /** Read the last reply with this text in it instead of the last reply. */
     readonly containing?: string;
-  }): Effect.Effect<AgentResult | null, ProjectionRepositoryError> =>
+  }) =>
     (input.requestId.startsWith(AGENT_CONTINUATION_PREFIX)
       ? findContinuationResult({
           agentThreadId: input.agentThreadId,
@@ -795,8 +801,24 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           turnId: input.requestId.slice(AGENT_CONTINUATION_PREFIX.length),
         }).pipe(Effect.map(Option.some))
       : findAgentResult(input)
-    ).pipe(
-      Effect.mapError(toRepositoryError("readAgentResult")),
+    ).pipe(Effect.mapError(toRepositoryError("readAgentResult")));
+
+  /** The replies to a request that contain `containing`, newest first. */
+  const readAgentReplies = (input: {
+    readonly agentThreadId: ThreadId;
+    readonly requestId: MessageId;
+    readonly containing: string;
+  }): Effect.Effect<ReadonlyArray<string>, ProjectionRepositoryError> =>
+    readResultRow(input).pipe(
+      Effect.flatMap((row) => decodeReplies(Option.getOrUndefined(row)?.text ?? "[]")),
+      Effect.mapError(toRepositoryError("readAgentReplies")),
+    );
+
+  const readAgentResult = (input: {
+    readonly agentThreadId: ThreadId;
+    readonly requestId: MessageId;
+  }): Effect.Effect<AgentResult | null, ProjectionRepositoryError> =>
+    readResultRow(input).pipe(
       Effect.map(
         Option.match({
           onNone: () => null,
@@ -875,6 +897,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   return {
     listOwedResults,
     listOwedContinuations,
+    readAgentReplies,
     readAgentResult,
     listDeliveries,
     listSettledRequests,

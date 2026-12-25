@@ -48,6 +48,7 @@ import {
   RemoteAgents,
   remoteSettlementBlockedByWork,
 } from "../../../agentMachines/RemoteAgents.ts";
+import { shownQuestion, shownReply } from "../../../orchestration/answerMarks.ts";
 import { makeAgentPushQueries } from "../../../orchestration/agentPushes.ts";
 import { handOverResults } from "../../../orchestration/resultHandover.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
@@ -1252,13 +1253,20 @@ export const makeAgentHandlers = Effect.gen(function* () {
           Effect.gen(function* () {
             const request = yield* textOf(turn.requestId);
             const result = yield* textOf(turn.resultId);
+            const reply = Option.getOrNull(result)?.text ?? "";
+            const shown = Option.isSome(sql)
+              ? yield* shownReply(sql.value, agent.id, reply)
+              : reply;
             return {
               state: turn.state,
-              request: Option.match(request, { onNone: () => "", onSome: ({ text }) => text }),
+              request: Option.match(request, {
+                onNone: () => "",
+                onSome: ({ text }) => shownQuestion(turn.requestId ?? "", text),
+              }),
               // The last finished message: a streaming one is still being written.
               result: Option.match(result, {
                 onNone: () => null,
-                onSome: ({ text, streaming }) => (streaming ? null : text),
+                onSome: ({ streaming }) => (streaming ? null : shown),
               }),
             };
           }),
