@@ -1559,12 +1559,16 @@ export const make = Effect.gen(function* () {
     terminals: readonly Terminal[],
   ) {
     const row = Option.getOrNull(yield* projects.getById({ projectId }));
-    parkedDeliveries.delete(projectId);
-    if (row === null) return;
+    if (row === null) {
+      parkedDeliveries.delete(projectId);
+      return;
+    }
     const assistant = row.assistant;
     const closed = row.deletedAt !== null || assistant == null;
     // Before any delivery starts: a held question must not run once nobody can answer it.
     if (closing.has(projectId) || closed) {
+      // First, so a thread that closes during this pass is read by the next one.
+      closing.delete(projectId);
       yield* closedQuestions(sql, { projectId, closed }).pipe(
         Effect.flatMap(Effect.forEach((question) => closeQuestion(row.title, question))),
         Effect.tapError(() =>
@@ -1574,9 +1578,11 @@ export const make = Effect.gen(function* () {
           }),
         ),
       );
-      closing.delete(projectId);
     }
-    if (row.deletedAt !== null) return;
+    if (row.deletedAt !== null) {
+      parkedDeliveries.delete(projectId);
+      return;
+    }
     // Archive holds everything; Unarchive delivers.
     if (assistant?.archivedAt != null) return;
     if (assistant != null) {
@@ -1607,6 +1613,7 @@ export const make = Effect.gen(function* () {
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
     const deliveries = yield* queries.listDeliveries(projectId);
+    parkedDeliveries.delete(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
       yield* startNextDelivery(
         projectId,
