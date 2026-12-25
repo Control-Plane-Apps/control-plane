@@ -1957,6 +1957,15 @@ describe("checking off finished workstreams", () => {
   });
   const LINE = { id: "export", title: "Report export", summary: "The export is ready." } as const;
   const exportRow = Effect.map(readMarker(PROJECT_ID), (marker) => statusOf(marker, "export"));
+  // Only the app's own Project plans its releases from the installed version.
+  const nameControlPlane = Effect.suspend(() =>
+    dispatch({
+      type: "project.meta.update",
+      commandId: nextCommandId(),
+      projectId: PROJECT_ID,
+      title: "Control Plane",
+    }),
+  );
 
   it.effect("clears a superseded release once no machine is older, offline or unknown", () =>
     withSeededEngine(
@@ -2016,6 +2025,7 @@ describe("checking off finished workstreams", () => {
   it.effect("moves slipped work to the release that ships it, once, across restarts", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* nameControlPlane;
         install("0.0.141");
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, { ...LINE, ...release(false), kind: "in-progress" });
@@ -2045,6 +2055,7 @@ describe("checking off finished workstreams", () => {
   it.effect("moves a slipped line on Done, Undo Done and Done, unless its version was chosen", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* nameControlPlane;
         const tools = yield* statusTools;
         const act = (id: string, action: "done" | "undo-done", version: string) =>
           Effect.flatMap(DateTime.now, (now) =>

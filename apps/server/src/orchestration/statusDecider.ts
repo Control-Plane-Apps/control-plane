@@ -245,11 +245,26 @@ export function includesRelease(version: string, target: string) {
   );
 }
 
+type StatusProject = OrchestrationReadModel["projects"][number];
+
+/**
+ * This server's version, for the one Project it describes: the app's own. Any other Project has
+ * its own releases, so its targets come only from its coordinator. The folder of a coordinated
+ * Project need not be a checkout, so the product name counts as well as the repository.
+ */
+function ownRelease(project: StatusProject | undefined) {
+  const own =
+    project?.repositoryIdentity?.canonicalKey.toLowerCase() ===
+      "github.com/control-plane-apps/control-plane" ||
+    project?.title?.trim().toLowerCase() === "control plane";
+  return own ? packageJson.version : undefined;
+}
+
 /** Work finished after its automatic target went live ships in the next release instead. */
-function releaseWhenDone(status: ProjectStatus | undefined) {
+function releaseWhenDone(status: ProjectStatus | undefined, version: string | undefined) {
   const target = status?.deployVersion;
-  return target && !status.deployVersionExplicit && includesRelease(packageJson.version, target)
-    ? (plannedRelease(packageJson.version) ?? target)
+  return target && version && !status.deployVersionExplicit && includesRelease(version, target)
+    ? (plannedRelease(version) ?? target)
     : target;
 }
 
@@ -505,14 +520,17 @@ export function applyStatusUpsert(input: {
   const doneAt =
     state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
+  const version = ownRelease(input.readModel.projects.find((p) => p.id === input.projectId));
   const entering =
-    nextDeploy && (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
+    version !== undefined &&
+    nextDeploy &&
+    (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
   const deployVersion = nextDeploy
     ? (change.deployVersion ??
       (entering
-        ? plannedRelease(packageJson.version)
+        ? plannedRelease(version)
         : state === "done" && stored?.state !== "done"
-          ? releaseWhenDone(stored)
+          ? releaseWhenDone(stored, version)
           : stored?.deployVersion))
     : undefined;
   const deployVersionExplicit =
@@ -1180,8 +1198,9 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
     const { deployVersion, deployVersionExplicit, ...rest } = status;
+    const version = ownRelease(project);
     const planned =
-      command.action === "next-deploy" ? plannedRelease(packageJson.version) : undefined;
+      command.action === "next-deploy" && version ? plannedRelease(version) : undefined;
     const target =
       command.action === "next-deploy" && status.nextDeploy
         ? {
@@ -1229,7 +1248,7 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "task-added" && !status.taskId) {
     return yield* invariant(command.type, "Reserve the task before marking it added.");
   }
-  const deployVersion = releaseWhenDone(status);
+  const deployVersion = releaseWhenDone(status, ownRelease(project));
   return yield* statusEvent(command, status.id, {
     ...status,
     ...(deployVersion ? { deployVersion } : {}),

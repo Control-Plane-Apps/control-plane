@@ -8,6 +8,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { ChildProcessSpawner } from "effect/unstable/process";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
@@ -23,6 +24,7 @@ import { sanitizeThreadTitle } from "./TextGenerationUtils.ts";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
 import { writeFakeCli } from "../testUtils/fakeCli.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const ClaudeTextGenerationTestLayer = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "cp-claude-text-generation-test-",
@@ -309,6 +311,115 @@ it.layer(ClaudeTextGenerationTestLayer)("ClaudeTextGeneration", (it) => {
         question: "What passed?",
       });
       expect(answer).toBe("The build passed.");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "passes the sign-in name and nothing else from the environment to a status update",
+    () =>
+      Effect.gen(function* () {
+        if (yield* isHostWindows) return;
+        const real = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawned: unknown[] = [];
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "status-fixture-" });
+        const binaryPath = writeFakeCli({
+          directory: dir,
+          name: "status-fixture",
+          source: `console.log(JSON.stringify({
+          type: "result", subtype: "success", is_error: false, result: '{"changes":[]}'
+        }));`,
+        });
+        const service = yield* makeClaudeTextGeneration(
+          decodeClaudeSettings({ binaryPath, homePath: dir }),
+          {
+            HOME: dir,
+            PATH: process.env.PATH,
+            USER: "sample-user",
+            LOGNAME: "sample-user",
+            CLAUDE_CODE_SESSION_ID: "unrelated",
+            CP_MCP_BEARER_TOKEN: "fixture",
+            OPENAI_API_KEY: "fixture",
+          },
+        ).pipe(
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            ChildProcessSpawner.make((command) => {
+              if (command._tag === "StandardCommand") spawned.push(command.options);
+              return real.spawn(command);
+            }),
+          ),
+        );
+        const provider = yield* service.openStatusProvider;
+        const session = yield* provider.open({
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("claudeAgent"),
+            "claude-test",
+          ),
+          instructions: "Return JSON.",
+          prompt: "",
+        });
+        expect(yield* session.generate("{}")).toBe('{"changes":[]}');
+        expect(spawned).toHaveLength(1);
+        expect(spawned[0]).toMatchObject({ extendEnv: false, shell: false });
+        expect((spawned[0] as { env: unknown }).env).toStrictEqual({
+          HOME: dir,
+          PATH: process.env.PATH,
+          USER: "sample-user",
+          CLAUDE_CONFIG_DIR: dir,
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+          CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("records why Claude failed without secrets, addresses or supplied text", () =>
+    Effect.gen(function* () {
+      if (yield* isHostWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const prefix = "Claude could not produce an isolated answer (exit code 1)";
+      const prompt = "Private board: the launch moves to Friday after the review.";
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "failure-fixture-" });
+      const binaryPath = writeFakeCli({
+        directory: dir,
+        name: "failure-fixture",
+        source: `
+          import { readFileSync } from "node:fs";
+          process.stdout.write(readFileSync(process.env.CLAUDE_CONFIG_DIR + "/output", "utf8"));
+          process.exitCode = 1;
+        `,
+      });
+      const service = yield* makeClaudeTextGeneration(
+        decodeClaudeSettings({ binaryPath, homePath: dir }),
+        { HOME: dir, PATH: process.env.PATH },
+      );
+      const provider = yield* service.openStatusProvider;
+      const session = yield* provider.open({
+        modelSelection: createModelSelection(ProviderInstanceId.make("claudeAgent"), "claude-test"),
+        instructions: "Cannot follow Return JSON for the board.",
+        prompt: "",
+      });
+      for (const [result, detail] of [
+        ["Not logged in · Please run /login", ": Not logged in · Please run /login"],
+        ['API Error: 529 {"message":"internal"}', ": API Error: 529"],
+        ["Usage limit reached\nsecond line", ": Usage limit reached"],
+        [
+          "Invalid key sk-ant-REDACTED for someone@example.com at https://example.com/a and /tmp/private/file",
+          ": Invalid key [removed] for [removed] at [removed] and [removed]",
+        ],
+        ["Cannot answer: the launch moves to Friday after the review", "."],
+        ["Cannot follow Return JSON for the board", "."],
+        [undefined, "."],
+      ] as const) {
+        yield* fs.writeFileString(
+          dir + "/output",
+          result === undefined
+            ? "unreadable output"
+            : encodeJson({ type: "result", subtype: "success", is_error: true, result }),
+        );
+        const error = yield* Effect.flip(session.generate(prompt));
+        expect(error).toMatchObject({ detail: prefix + detail });
+      }
     }).pipe(Effect.scoped),
   );
 

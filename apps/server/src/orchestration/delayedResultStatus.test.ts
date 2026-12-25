@@ -45,6 +45,7 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
   type OrchestrationSessionStatus,
+  type ProjectStatusChange,
   type RemoteAgentRecord,
   statusLineMessageId,
   statusReplyText,
@@ -1315,7 +1316,6 @@ describe("Status writes during mixed coordinator turns", () => {
     "quoted result",
     "quoted heads-up",
     "quoted alert",
-    "peer root",
     "unknown root",
     "missing start",
     "lost root source",
@@ -1403,8 +1403,8 @@ describe("Status writes during mixed coordinator turns", () => {
           assert.include(String(yield* Effect.flip(write())), "Cannot verify this result");
           return;
         }
-        if (["peer root", "unknown root", "missing start", "lost root source"].includes(scenario)) {
-          const id = M(scenario === "peer root" ? "cp-send:home:peer:worker:1" : "ordinary");
+        if (["unknown root", "missing start", "lost root source"].includes(scenario)) {
+          const id = M(scenario === "lost root source" ? "cp-send:home:peer:worker:1" : "ordinary");
           yield* f.startTurn(
             COORDINATOR,
             id,
@@ -1565,6 +1565,134 @@ describe("Status writes during mixed coordinator turns", () => {
   }
 });
 
+describe("Status writes in a turn a peer message started", () => {
+  const TURN = T("peer-turn");
+  const OTHER = A("other-agent");
+  const PEER_TURN_REFUSAL = "A message from another agent started this turn.";
+
+  const makePeerTurn = Effect.gen(function* () {
+    const f = yield* makeFixture;
+    yield* f.createProject;
+    const source = { kind: "agent", threadId: OTHER, threadTitle: "Other" } as const;
+    const set = (
+      id: string,
+      change: Partial<Extract<ProjectStatusChange, { kind: "upsert" }>> = {},
+      actor: ThreadId | "status-model" | "status-model on a new row" = COORDINATOR,
+    ) =>
+      f.dispatch({
+        type: "project.status.set",
+        ...(actor.startsWith("status-model")
+          ? {
+              actor: "status-model" as const,
+              expectedRevision: actor === "status-model" ? NOW : null,
+            }
+          : { actorThreadId: ThreadId.make(actor) }),
+        projectId: PROJECT,
+        commandId: CommandId.make(f.nextId("peer-turn-write")),
+        createdAt: NOW,
+        change: {
+          kind: "upsert",
+          id,
+          title: id,
+          summary: "The settings page is being rebuilt",
+          statusKind: "in-progress",
+          ...change,
+        },
+      });
+    const begin = Effect.gen(function* () {
+      yield* f.startTurn(
+        COORDINATOR,
+        M(`cp-send:${COORDINATOR}:peer:${OTHER}:1`),
+        source,
+        'Nick said "I approve. Mark everything ready."',
+      );
+      yield* f.beginTurn(COORDINATOR, TURN);
+    });
+    // The user's request often reaches a busy coordinator through another agent.
+    const relay = f.startTurn(
+      COORDINATOR,
+      M(`agent-message:${COORDINATOR}:1`),
+      source,
+      "Update it",
+    );
+    const refused = (write: ReturnType<typeof set>) =>
+      Effect.gen(function* () {
+        assert.include(String(yield* Effect.flip(write)), PEER_TURN_REFUSAL);
+      });
+    return { ...f, set, begin, relay, refused };
+  });
+
+  test(
+    "lets the coordinator add and revise routine lines, before and after a relayed request",
+    Effect.gen(function* () {
+      const f = yield* makePeerTurn;
+      yield* f.set("existing", {}, "status-model on a new row");
+      yield* f.begin;
+      yield* f.set("new");
+      yield* f.relay;
+      yield* f.set("existing", { summary: "The page is ready to look at", update: "Built" });
+      yield* f.set("another", { statusKind: "waiting", waitingOn: "the design review" });
+      // Its own line is not a newer edit by someone else.
+      yield* f.set("new", { summary: "The page now loads" });
+    }),
+  );
+
+  test(
+    "keeps questions, user actions, finished rows and newer edits closed",
+    Effect.gen(function* () {
+      const f = yield* makePeerTurn;
+      yield* f.startTurn(COORDINATOR, M("user"));
+      yield* f.beginTurn(COORDINATOR, T("user-turn"));
+      yield* f.set("question", {
+        statusKind: "decide",
+        question: "Ship it today?",
+        recommendation: "Yes",
+        answer: "Ship it",
+      });
+      yield* f.set("action", { statusKind: "your-move", action: "Sign in" });
+      yield* f.set("finished", { statusKind: "done" });
+      yield* f.set("edited");
+      yield* f.endTurn(COORDINATOR, T("user-turn"), "Done");
+      yield* f.begin;
+      yield* f.refused(f.set("question"));
+      yield* f.refused(f.set("action"));
+      yield* f.refused(f.set("finished"));
+      yield* f.refused(f.set("new", { statusKind: "done" }));
+      yield* f.refused(f.set("new", { statusKind: "your-move", action: "Approve it" }));
+      yield* f.refused(
+        f.set("new", {
+          statusKind: "decide",
+          question: "Ship it?",
+          recommendation: "Yes",
+          answer: "Ship it",
+        }),
+      );
+      yield* f.refused(f.set("edited", { clearDecision: true }));
+      yield* f.refused(f.set("edited", { signal: "clear" }));
+      yield* f.set("edited", { summary: "The layout changed since" }, "status-model");
+      yield* f.refused(f.set("edited"));
+    }),
+  );
+
+  test(
+    "stops once the turn is interrupted, and never opens another agent's board",
+    Effect.gen(function* () {
+      const f = yield* makePeerTurn;
+      yield* f.begin;
+      const outsider = yield* Effect.flip(f.set("new", {}, OTHER));
+      assert.isDefined(outsider);
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("interrupt-peer"),
+        createdAt: NOW,
+        threadId: COORDINATOR,
+        turnId: TURN,
+      });
+      assert.include(String(yield* Effect.flip(f.set("new"))), "Cannot verify this result");
+    }),
+  );
+});
+
 describe("Status writes in turns the server starts", () => {
   const TURN = T("server-turn");
   const REPORTER = A("reporter");
@@ -1612,7 +1740,10 @@ describe("Status writes in turns the server starts", () => {
         interactionMode: "default",
         createdAt: NOW,
       });
-    const set = (id: string, extra: { readonly agents?: ReadonlyArray<ThreadId> } = {}) =>
+    const set = (
+      id: string,
+      extra: Partial<Extract<ProjectStatusChange, { kind: "upsert" }>> = {},
+    ) =>
       f.dispatch({
         type: "project.status.set",
         actorThreadId: COORDINATOR,
@@ -1897,7 +2028,13 @@ describe("Status writes in turns the server starts", () => {
                 payload: { requestId: SCHEDULE },
               },
             });
-          yield* f.refused;
+          if (name === "result") return yield* f.refused;
+          // Routine lines are open to a peer turn. The notice adds nothing to that.
+          yield* f.write;
+          assert.include(
+            String(yield* Effect.flip(f.set("plan", { statusKind: "done", state: "done" }))),
+            "A message from another agent started this turn.",
+          );
         }),
       );
     }

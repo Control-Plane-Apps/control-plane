@@ -1,11 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off
 // @effect-diagnostics globalDate:off
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+
+import { processGeneration } from "../processGeneration.ts";
 import { findById, listArchive, listCurrent, listDropped, listInbox } from "./ledgerReader.ts";
 import { renderIndex } from "./ledgerIndex.ts";
 import {
@@ -113,6 +117,8 @@ export interface LedgerWriterOptions {
   readonly now?: () => Date;
   /** Index byte budget per scope; defaults to 16 KB. */
   readonly indexBudgetBytes?: number;
+  /** Who takes the lock; defaults to this process on this machine. Tests stand in for others. */
+  readonly lockOwner?: Partial<LockOwner>;
   /** Called after each commit, for sync. Errors are ignored. */
   readonly onCommit?: (commit: string) => void;
 }
@@ -137,6 +143,7 @@ export class LedgerWriter {
   private readonly onCommit: ((commit: string) => void) | undefined;
   private queue: Promise<unknown> = Promise.resolve();
   private lockPath: string | null = null;
+  private readonly lockOwner: Partial<LockOwner>;
 
   constructor(options: LedgerWriterOptions) {
     this.root = options.root;
@@ -144,6 +151,7 @@ export class LedgerWriter {
     this.now = options.now ?? (() => new Date());
     this.indexBudgetBytes = options.indexBudgetBytes;
     this.onCommit = options.onCommit;
+    this.lockOwner = options.lockOwner ?? {};
   }
 
   get rootDir(): string {
@@ -816,34 +824,136 @@ export class LedgerWriter {
 
   private async acquireLock() {
     const lockPath = NodePath.join(this.root, ".git", LOCK_FILE);
-    const me = JSON.stringify({ pid: process.pid, host: NodeOS.hostname() });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await NodeFSP.writeFile(lockPath, me, { flag: "wx" });
+    const me: LockOwner = {
+      pid: process.pid,
+      host: NodeOS.hostname(),
+      machine: await machineIdentity(),
+      started: processGeneration(HostProcessPlatform.defaultValue(), process.pid),
+      ...this.lockOwner,
+    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (await createLock(lockPath, JSON.stringify(me))) {
         this.lockPath = lockPath;
         return;
-      } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
-        const holder = await NodeFSP.readFile(lockPath, "utf8").catch(() => "");
-        if (!isStaleLock(holder)) throw new LedgerLockedError(holder);
-        await NodeFSP.rm(lockPath, { force: true });
       }
+      const holder = await readLock(lockPath);
+      // Released since the attempt above.
+      if (!holder) continue;
+      if (!isStaleLock(holder, me)) throw new LedgerLockedError(holder.text);
+      await removeStaleLock(lockPath, holder.text);
     }
     throw new LedgerLockedError("unknown");
   }
 }
 
-function isStaleLock(holder: string): boolean {
+interface LockOwner {
+  readonly pid: number;
+  /** Shown to people. It changes with the network, so it can't identify the machine. */
+  readonly host: string;
+  /** Stays the same for this machine. Null when the system doesn't say. */
+  readonly machine: string | null;
+  /** When the process started, which tells a reused pid from the original. */
+  readonly started: string | null;
+}
+
+/** Hashed, because the lock's contents appear in error messages. */
+const machineIdentity = async (): Promise<string | null> => {
+  let id: string | undefined;
   try {
-    const parsed = JSON.parse(holder) as { pid?: number; host?: string };
-    if (parsed.host !== NodeOS.hostname() || typeof parsed.pid !== "number") return false;
-    if (parsed.pid === process.pid) return false;
-    process.kill(parsed.pid, 0);
-    return false;
-  } catch (cause) {
-    // ESRCH: the holder is gone. Unparseable: a torn write from a crash.
-    return (cause as NodeJS.ErrnoException).code === "ESRCH" || cause instanceof SyntaxError;
+    if (HostProcessPlatform.defaultValue() === "darwin") {
+      const { stdout } = await execFile(
+        "/usr/sbin/ioreg",
+        ["-rd1", "-c", "IOPlatformExpertDevice"],
+        { timeout: 2000 },
+      );
+      id = /"IOPlatformUUID" = "([^"]+)"/.exec(stdout)?.[1];
+    } else if (HostProcessPlatform.defaultValue() === "linux") {
+      const machine = (await NodeFSP.readFile("/etc/machine-id", "utf8")).trim();
+      // Containers can share a machine id but can't see each other's processes.
+      if (machine) id = `${machine}/${await NodeFSP.readlink("/proc/self/ns/pid")}`;
+    }
+  } catch {
+    // Unknown. The host name has to match instead.
   }
+  return id ? NodeCrypto.createHash("sha256").update(id).digest("hex").slice(0, 16) : null;
+};
+
+/** The lock appears complete or not at all, so nobody reads a half-written one. */
+async function createLock(lockPath: string, contents: string): Promise<boolean> {
+  const temp = `${lockPath}.${NodeCrypto.randomUUID()}`;
+  try {
+    await NodeFSP.writeFile(temp, contents, { flag: "wx" });
+    try {
+      await NodeFSP.link(temp, lockPath);
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "EEXIST") throw cause;
+      // No hard links on this file system.
+      await NodeFSP.writeFile(lockPath, contents, { flag: "wx" });
+    }
+    return true;
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
+    return false;
+  } finally {
+    await NodeFSP.rm(temp, { force: true });
+  }
+}
+
+interface HeldLock {
+  readonly text: string;
+  readonly ageMs: number;
+}
+
+async function readLock(lockPath: string): Promise<HeldLock | null> {
+  try {
+    const { mtimeMs } = await NodeFSP.stat(lockPath);
+    return { text: await NodeFSP.readFile(lockPath, "utf8"), ageMs: Date.now() - mtimeMs };
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw cause;
+  }
+}
+
+/** Another starting process may have replaced the stale lock with its own. Put that one back. */
+async function removeStaleLock(lockPath: string, stale: string) {
+  const aside = `${lockPath}.${NodeCrypto.randomUUID()}`;
+  try {
+    await NodeFSP.rename(lockPath, aside);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw cause;
+  }
+  try {
+    const taken = await NodeFSP.readFile(aside, "utf8");
+    if (taken !== stale) await createLock(lockPath, taken);
+  } finally {
+    await NodeFSP.rm(aside, { force: true });
+  }
+}
+
+/** True only when the holder ran on this machine and is certainly gone. */
+function isStaleLock({ text, ageMs }: HeldLock, me: LockOwner): boolean {
+  let holder: Partial<LockOwner> | null;
+  try {
+    holder = JSON.parse(text) as Partial<LockOwner> | null;
+  } catch {
+    // An older version crashed while writing it, unless it is writing it right now.
+    return ageMs > 10_000;
+  }
+  const pid = holder?.pid;
+  if (!holder || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  // Locks from before 0.0.143 only name the host.
+  const sameMachine =
+    holder.machine && me.machine ? holder.machine === me.machine : holder.host === me.host;
+  if (!sameMachine) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ESRCH") return true;
+  }
+  // The pid is in use, but maybe by a process that started later.
+  const started = processGeneration(HostProcessPlatform.defaultValue(), pid);
+  return !!holder.started && !!started && holder.started !== started;
 }
 
 /** Proposals in the inbox, newest first, for the morning brief. */

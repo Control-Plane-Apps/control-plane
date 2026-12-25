@@ -83,6 +83,42 @@ const decodeIsolatedAnswer = Schema.decodeEffect(
     }),
   ),
 );
+const decodeIsolatedFailure = Schema.decodeOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      type: Schema.Literal("result"),
+      is_error: Schema.Literal(true),
+      result: Schema.String,
+    }),
+  ),
+);
+
+const plainWords = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+
+/**
+ * The CLI's own short error, safe to record. Response bodies, credentials, addresses and paths
+ * are removed, and a message that repeats any of the supplied text is left out.
+ */
+function isolatedFailureReason(stdout: string, supplied: string): string | undefined {
+  const failure = decodeIsolatedFailure(stdout);
+  if (Option.isNone(failure)) return undefined;
+  const reason = (failure.value.result.trim().split(/[\r\n{]/, 1)[0] ?? "")
+    .replace(/https?:\/\/\S+|\S+@\S+|(?:~|\.{1,2}|[a-z]:)?[\\/][^\s\\/]+[\\/]\S*/gi, "[removed]")
+    .replace(
+      /\b(?:bearer|authorization|token|key|secret|password)\b\s*[:=]?\s*\S*\d\S*/gi,
+      "[removed]",
+    )
+    .replace(/\bsk-\S+|[\w-]{20,}/g, "[removed]")
+    .trim()
+    .slice(0, 160);
+  const words = plainWords(reason);
+  const source = ` ${plainWords(supplied).join(" ")} `;
+  const repeats = words.some(
+    (_, index) =>
+      index + 5 <= words.length && source.includes(` ${words.slice(index, index + 5).join(" ")} `),
+  );
+  return reason && !repeats ? reason : undefined;
+}
 const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeClaudeOutput = Schema.decodeEffect(
   Schema.fromJsonString(Schema.Union([ClaudeOutputEnvelope, Schema.Array(ClaudeOutputMessage)])),
@@ -208,9 +244,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "Cannot isolate this Claude configuration without changing account.",
         );
       }
+      const instructions = "instructions" in input ? input.instructions : answerInstructions;
       const env = {
         HOME: source.HOME,
         PATH: source.PATH,
+        // macOS files the Claude sign-in in the Keychain under this name.
+        USER: source.USER,
         CLAUDE_CONFIG_DIR: source.CLAUDE_CONFIG_DIR,
         CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
         CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
@@ -242,7 +281,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "--settings",
           '{"disableAllHooks":true}',
           "--system-prompt",
-          "instructions" in input ? input.instructions : answerInstructions,
+          instructions,
           "--tools",
           "",
           "--disable-slash-commands",
@@ -279,7 +318,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         ],
         { concurrency: "unbounded" },
       );
-      if (code !== 0) return yield* answerError("Claude could not produce an isolated answer.");
+      const reason = isolatedFailureReason(stdout, instructions + "\n" + prompt);
+      if (code !== 0 || reason) {
+        return yield* answerError(
+          `Claude could not produce an isolated answer (exit code ${code})${reason ? `: ${reason}` : "."}`,
+        );
+      }
       const response = yield* decodeIsolatedAnswer(stdout);
       return response.result;
     },
