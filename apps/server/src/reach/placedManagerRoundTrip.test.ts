@@ -283,25 +283,28 @@ const connect = Effect.fn("connect")(function* (
             ),
           );
         }
-        yield* peerEngine.dispatch(decoded, manager ? { remoteManager: manager } : {}).pipe(
-          // The home's authority never crosses the link. Both servers share this process.
-          Effect.updateContext((context: Context.Context<never>) =>
-            Context.omit(PlacedManagerAuthority)(
-              context as Context.Context<PlacedManagerAuthority>,
+        const accepted = yield* peerEngine
+          .dispatch(decoded, manager ? { remoteManager: manager } : {})
+          .pipe(
+            // The home's authority never crosses the link. Both servers share this process.
+            Effect.updateContext((context: Context.Context<never>) =>
+              Context.omit(PlacedManagerAuthority)(
+                context as Context.Context<PlacedManagerAuthority>,
+              ),
             ),
-          ),
-          // The peer answers a deferral as one that committed nothing.
-          Effect.catchTag("AgentCapacityDeferred", (error) =>
-            Effect.fail(new PeerError({ kind: "deferred", detail: error.detail })),
-          ),
-          Effect.catchIf((error) => error._tag !== "PeerError", Effect.die),
-        );
+            // The peer answers a deferral as one that committed nothing.
+            Effect.catchTag("AgentCapacityDeferred", (error) =>
+              Effect.fail(new PeerError({ kind: "deferred", detail: error.detail })),
+            ),
+            Effect.catchIf((error) => error._tag !== "PeerError", Effect.die),
+          );
         if (race.loseReply && command.type === "thread.turn.start") {
           race.loseReply = false;
           // Nothing else gets through until the test brings the link back.
           silent.read = "manager";
           return yield* timeout;
         }
+        return accepted;
       }),
   };
   const remote = yield* Layer.build(
@@ -2282,6 +2285,23 @@ for (const asker of ["peer", "home"] as const) {
       }));
     });
 
+  /** The coordinator's next instruction reaches `asked`, so nothing before it blocks the queue. */
+  const expectNextInstruction = (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+    asked: ThreadId,
+    message = "Now the changelog",
+  ) =>
+    Effect.gen(function* () {
+      yield* team.human(coordinator, `Send: ${message}`);
+      yield* team.begin(coordinator, message);
+      yield* link.home(team.owner.send({ threadId: asked, message }));
+      yield* team.finish(coordinator, message, "Sent");
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(asked, message)).toBe(1);
+    });
+
   it.effect(`other text is refused with the answer that did arrive (${asker} answers)`, () =>
     withTeam({ manager: "home", worker: "home" }, (team, link) =>
       Effect.gen(function* () {
@@ -2425,9 +2445,40 @@ for (const asker of ["peer", "home"] as const) {
             yield* team.poll;
             expect(yield* team.received(asked, "Answer from agent")).toBe(1);
             expect(yield* team.received(asked, "The release branch.")).toBe(1);
+            if (!arrived) {
+              yield* team.begin(asked, "read");
+              yield* team.finish(asked, "read", "Noted");
+              yield* team.poll;
+            }
+            yield* expectNextInstruction(team, link, asked);
           }),
         ),
     );
+
+  it.effect(`a repeat of an answer that was read holds nothing back (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const asked = pair.asked.threadId;
+        const answer = pair.asker.message(asked, "The release branch.");
+        yield* unconfirmed(link, outcome(answer));
+        yield* team.poll;
+        yield* team.poll;
+        yield* team.begin(asked, "read");
+        yield* team.finish(asked, "read", "Noted");
+        yield* team.poll;
+        // A new instruction clears the home's record of the answer.
+        yield* expectNextInstruction(team, link, asked);
+        yield* team.begin(asked, "next");
+        yield* team.finish(asked, "next", "Done");
+        yield* team.poll;
+        yield* answer;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+        yield* expectNextInstruction(team, link, asked, "And the notes");
+      }),
+    ),
+  );
 }
 
 for (const asker of ["peer", "home"] as const)
