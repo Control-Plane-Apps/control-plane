@@ -5,6 +5,7 @@ import {
   assignmentDecision,
   receiptResult,
 } from "../../../orchestration/assignmentReceipts.ts";
+import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
 import { RemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
 import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
 import {
@@ -114,6 +115,7 @@ import {
   type InstructionRequest,
   releaseInstruction,
 } from "./instructionClaim.ts";
+import { makeInstructionLookup } from "./instructionLookup.ts";
 import {
   PeerAmbiguousError,
   PeerBudgetExhaustedError,
@@ -354,9 +356,16 @@ const make = Effect.gen(function* () {
   };
   const instructionDenied = (reason: string) => checkReceipts(reason + " Nothing was sent.");
 
+  const lookup =
+    sql &&
+    makeInstructionLookup(
+      sql,
+      remote,
+      Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines)),
+    );
   const claimedInstruction = (request: InstructionRequest) =>
     sql
-      ? claimInstruction(sql, engine, request).pipe(
+      ? claimInstruction(sql, engine, request, lookup).pipe(
           Effect.catchTag("InstructionRefused", (error) =>
             Effect.fail(checkReceipts(error.detail)),
           ),

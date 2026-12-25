@@ -14,6 +14,8 @@ export const INSTRUCTION_LIMIT = 32;
 export const INSTRUCTION_RATE_LIMIT = 48;
 export const INSTRUCTION_RATE_WINDOW_MS = 60 * 60 * 1000;
 
+/** Receipt of a claim whose message a lookup proved to be over. The claim id follows. */
+export const ENDED_CLAIM_PREFIX = "cp-instruction-ended:";
 /** A claim of a manager whose thread lives on a linked machine. */
 export const PLACED_CLAIM_KIND = "agent-instruction.managed";
 
@@ -90,52 +92,32 @@ export const alreadySaid = (
         'cp-clarification-refused:' || a.activity_id))
   LIMIT 1`;
 
-/**
- * What a coordinator or manager already sent an agent since the last user message.
- *
- * A claim is finished only when a durable record says so: its result was
- * delivered, its own turn ended, or it was dropped or never started. Queued,
- * running, unverified, lost and unknown sends all lack one and stay unfinished.
- * That evidence is read only once the claims alone could reach the limit, so
- * `unfinished` is an upper bound below it.
- *
- * Returns no row when `active` is no longer the sender's running turn. A `placed`
- * manager runs on a linked machine, which reports its turn and last user message.
- * Its claims are kept in the `holder` thread here.
- */
-export function instructionWindow(
+interface PlacedClaims {
+  readonly holder: ThreadId;
+  readonly reset: string | null;
+}
+
+/** The claims of `sender` on `target`, the messages they cover, and which are finished. */
+const claimTables = (
   sql: SqlClient.SqlClient,
   sender: ThreadId,
   target: ThreadId,
   active: TurnId,
-  key: string,
-  /** Claims after this time count toward the rate limit. */
-  since: string,
-  placed?: { readonly holder: ThreadId; readonly reset: string | null },
-) {
+  placed: PlacedClaims | undefined,
+) => {
   const push = agentPushId(target, "");
   const remote = `cp-remote-send:${target}:`;
-  // Eligibility is built once per call. CROSS JOIN keeps accepted steers on the
-  // outside so SQLite looks up each associated turn by (thread_id, turn_id).
-  // The unary + keeps receipt lookups on their key instead of an index built on status.
-  return sql<{
-    reset: string | null;
-    last: string | null;
-    unfinished: number;
-    recent: number;
-    rateSlot: string | null;
-    duplicate: number;
-  }>`
-      WITH ${
-        placed
-          ? sql`current_turn AS (SELECT 1 AS row_id),
+  return sql`${
+    placed
+      ? sql`current_turn AS (SELECT 1 AS row_id),
               boundary AS (SELECT ${placed.reset} AS message_id)`
-          : userBoundary(sql, sender, active)
-      }, claims AS MATERIALIZED (
+      : userBoundary(sql, sender, active)
+  }, claims AS MATERIALIZED (
         SELECT c.rowid AS position, c.activity_id AS id, c.created_at,
           json_extract(c.payload_json,'$.key') AS key,
           json_extract(c.payload_json,'$.parent') AS parent,
           json_extract(c.payload_json,'$.message') AS message,
+          json_extract(c.payload_json,'$.tracked') AS tracked,
           refused.command_id AS refused,
           refused.command_id IS NULL
             AND json_extract(c.payload_json,'$.reset') IS (SELECT message_id FROM boundary) AS live
@@ -203,7 +185,49 @@ export function instructionWindow(
             AND r.command_id < ${push} || json_extract(a.payload_json,'$.assignment') || ';'
         WHERE c.live AND json_extract(a.payload_json,'$.claim')=c.id
           AND r.command_id NOT GLOB '*:lost' AND r.command_id NOT GLOB '*:unverified'
-      )
+        UNION ALL
+        -- A lookup found it neither waiting nor running.
+        SELECT c.id FROM claims c CROSS JOIN orchestration_command_receipts r
+          ON r.command_id=${ENDED_CLAIM_PREFIX} || c.id
+        WHERE c.live AND +r.status='accepted'
+      )`;
+};
+
+/**
+ * What a coordinator or manager already sent an agent since the last user message.
+ *
+ * A claim is finished only when a durable record says so: its result was
+ * delivered, its own turn ended, or it was dropped or never started. Queued,
+ * running, unverified, lost and unknown sends all lack one and stay unfinished.
+ * That evidence is read only once the claims alone could reach the limit, so
+ * `unfinished` is an upper bound below it.
+ *
+ * Returns no row when `active` is no longer the sender's running turn. A `placed`
+ * manager runs on a linked machine, which reports its turn and last user message.
+ * Its claims are kept in the `holder` thread here.
+ */
+export function instructionWindow(
+  sql: SqlClient.SqlClient,
+  sender: ThreadId,
+  target: ThreadId,
+  active: TurnId,
+  key: string,
+  /** Claims after this time count toward the rate limit. */
+  since: string,
+  placed?: PlacedClaims,
+) {
+  // Eligibility is built once per call. CROSS JOIN keeps accepted steers on the
+  // outside so SQLite looks up each associated turn by (thread_id, turn_id).
+  // The unary + keeps receipt lookups on their key instead of an index built on status.
+  return sql<{
+    reset: string | null;
+    last: string | null;
+    unfinished: number;
+    recent: number;
+    rateSlot: string | null;
+    duplicate: number;
+  }>`
+      WITH ${claimTables(sql, sender, target, active, placed)}
       SELECT (SELECT message_id FROM boundary) AS reset,
         (SELECT id FROM claims ORDER BY position DESC LIMIT 1) AS last,
         CASE WHEN count(*) FILTER (WHERE live) < ${INSTRUCTION_LIMIT} THEN count(*) FILTER (WHERE live)
@@ -216,3 +240,20 @@ export function instructionWindow(
         count(*) FILTER (WHERE refused IS NULL AND key=${key}) AS duplicate
       FROM claims HAVING EXISTS (SELECT 1 FROM current_turn)`;
 }
+
+/**
+ * Unfinished claims made before `before`, with every id their message can have. Leaves
+ * out those of versions whose messages did not carry the claim.
+ */
+export const unfinishedClaims = (
+  sql: SqlClient.SqlClient,
+  sender: ThreadId,
+  target: ThreadId,
+  active: TurnId,
+  before: string,
+  placed?: PlacedClaims,
+) => sql<{ claim: EventId; message: string }>`
+  WITH ${claimTables(sql, sender, target, active, placed)}
+  SELECT sent.claim, sent.message FROM sent JOIN claims ON claims.id=sent.claim
+  WHERE claims.tracked AND claims.created_at < ${before} AND sent.claim NOT IN (SELECT claim FROM finished)
+  ORDER BY claims.position`;

@@ -12,12 +12,15 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentPeerMessageId } from "../../../orchestration/agentProtocol.ts";
 import type { OrchestrationEngineShape } from "../../../orchestration/Services/OrchestrationEngine.ts";
+import type { InstructionLookup } from "./instructionLookup.ts";
 import {
+  ENDED_CLAIM_PREFIX,
   INSTRUCTION_LIMIT,
   INSTRUCTION_RATE_LIMIT,
   INSTRUCTION_RATE_WINDOW_MS,
   instructionWindow,
   PLACED_CLAIM_KIND,
+  unfinishedClaims,
 } from "./instructionWindow.ts";
 
 /**
@@ -62,6 +65,56 @@ export const instructionDigest = (parts: readonly unknown[]) =>
   );
 
 type Limit = "hourly" | "unfinished";
+
+// A send this young can still be on its way, so nothing is said about it yet.
+const LOOKUP_AFTER_MS = 2 * 60 * 1000;
+
+/**
+ * Closes the claims whose message neither waits nor runs where the agent works, such as a
+ * lost one or one with an unverified result. Returns how many, or why nobody can tell.
+ */
+const closeEnded = Effect.fn("closeEndedInstructions")(function* (
+  sql: SqlClient.SqlClient,
+  engine: OrchestrationEngineShape,
+  { sender, target, active, placed }: InstructionRequest,
+  holder: ThreadId,
+  lookup: InstructionLookup,
+) {
+  const now = yield* DateTime.now;
+  const rows = yield* unfinishedClaims(
+    sql,
+    sender,
+    target,
+    active,
+    DateTime.formatIso(DateTime.subtract(now, { milliseconds: LOOKUP_AFTER_MS })),
+    placed && { holder, reset: placed.reset },
+  );
+  if (!rows.length) return 0;
+  const found = yield* lookup(target, new Set(rows.map(({ message }) => message)));
+  if ("unknown" in found) return found.unknown;
+  const open = new Set(rows.filter((row) => found.open.has(row.message)).map((row) => row.claim));
+  const ended = new Set(rows.map((row) => row.claim).filter((claim) => !open.has(claim)));
+  const createdAt = DateTime.formatIso(now);
+  for (const claim of ended) {
+    const id = ENDED_CLAIM_PREFIX + claim;
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId: holder,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        kind: "agent-instruction.ended",
+        tone: "info",
+        summary: "Instruction no longer waits or runs",
+        payload: { claim },
+        turnId: null,
+        createdAt,
+      },
+    });
+  }
+  return ended.size;
+});
 
 // One notice at a time, so two refusals never both find that none was sent.
 const noticeLock = Semaphore.makeUnsafe(1);
@@ -146,6 +199,8 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,
   request: InstructionRequest,
+  /** Asked once, only when the unfinished limit would refuse this send. */
+  lookup?: InstructionLookup,
 ) {
   const { sender, target, active, parent, manager, placed } = request;
   const refuse = (reason: string) =>
@@ -170,6 +225,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
   const key = yield* instructionDigest([sender, target, active, request.text.trim()]);
   // Concurrent distinct sends can observe the same next slot. Re-read only
   // after a confirmed collision, never after an uncertain dispatch.
+  let checked: number | string | undefined;
   for (let attempt = 0; attempt < INSTRUCTION_LIMIT; attempt++) {
     const now = yield* DateTime.now;
     const [window] = yield* instructionWindow(
@@ -183,11 +239,15 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
     );
     if (!window) return yield* refuse(`The turn of ${user} is no longer active.`);
     if (window.duplicate) return yield* new InstructionRefused({ detail: ALREADY_CLAIMED });
+    if (window.unfinished >= INSTRUCTION_LIMIT && lookup && checked === undefined) {
+      checked = yield* closeEnded(sql, engine, request, holder, lookup);
+      if (checked !== 0 && typeof checked === "number") continue;
+    }
     if (window.unfinished >= INSTRUCTION_LIMIT)
       return yield* limited(
         "unfinished",
         window,
-        `This agent already has ${window.unfinished} unfinished instructions from ${owner}, and the limit is ${INSTRUCTION_LIMIT}. A slot opens when one of them finishes. A new user message to ${user} resets this limit.`,
+        `This agent already has ${window.unfinished} unfinished instructions from ${owner}, and the limit is ${INSTRUCTION_LIMIT}. ${typeof checked === "string" ? checked + " " : ""}A slot opens when one of them finishes. A new user message to ${user} resets this limit.`,
       );
     if (window.recent >= INSTRUCTION_RATE_LIMIT && window.rateSlot) {
       const opens = DateTime.add(DateTime.makeUnsafe(window.rateSlot), {
@@ -221,6 +281,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
           parent,
           reset: window.reset,
           key,
+          tracked: true,
           ...(placed ? { sender, message: placed.message } : {}),
         },
         turnId: placed ? null : active,

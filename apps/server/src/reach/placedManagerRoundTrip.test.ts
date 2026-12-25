@@ -42,6 +42,7 @@ import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import { ThreadsToolkitHandlers } from "../mcp/toolkits/threads/handlers.ts";
+import { claimInstruction } from "../mcp/toolkits/threads/instructionClaim.ts";
 import {
   INSTRUCTION_LIMIT,
   INSTRUCTION_RATE_LIMIT,
@@ -212,9 +213,9 @@ const connect = Effect.fn("connect")(function* (
   const race: { next?: Effect.Effect<void, PeerError>; loseReply?: boolean } = {};
   // Reads that get no answer. "worker" fails only after the manager itself was checked.
   // "old" is a machine from before archived threads could be read. "missing" answers without the
-  // threads in `hidden`, for example while its Project moves.
+  // threads in `hidden`, for example while its Project moves. "no evidence" predates turn evidence.
   const silent: {
-    read?: "manager" | "worker" | "history" | "home" | "answer" | "old" | "missing";
+    read?: "manager" | "worker" | "history" | "home" | "answer" | "old" | "missing" | "no evidence";
     hidden?: ThreadId;
     shells: number;
   } = {
@@ -248,7 +249,7 @@ const connect = Effect.fn("connect")(function* (
             : peerQuery
                 .getThreadDetailSnapshot(ThreadId.make(threadId), {
                   turnLimit: turnLimit ?? 16,
-                  agentTurns: true,
+                  agentTurns: silent.read !== "no evidence",
                   ...(beforeCursor ? { beforeCursor } : {}),
                   ...(includeArchived && silent.read !== "old" ? { includeArchived } : {}),
                 })
@@ -2603,6 +2604,140 @@ for (const on of TEAMS) {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 }
+
+/** Fills the manager's unfinished limit with sends that never come to an end. */
+const LOST = {
+  "never arrived": (team: Team, link: Link) =>
+    Effect.gen(function* () {
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++) {
+        link.refusals.push(new PeerError({ kind: "timeout", detail: "No answer" }));
+        expect(yield* tell(team, `Part ${i}`)).not.toBe("sent");
+      }
+      expect(link.refusals).toEqual([]);
+    }),
+  "arrived, but the home never heard so": (team: Team, link: Link) =>
+    Effect.gen(function* () {
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++) {
+        link.race.loseReply = true;
+        expect(yield* tell(team, `Part ${i}`)).not.toBe("sent");
+        delete link.silent.read;
+        yield* team.begin(team.worker, `part-${i}`);
+        yield* team.finish(team.worker, `part-${i}`, "Done");
+      }
+    }),
+  "cleared by a Stop": (team: Team) =>
+    Effect.gen(function* () {
+      yield* ownWork(team);
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+        expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+      yield* team.asManager(team.managerTools.stop(team.worker));
+      yield* team.sleep(team.worker);
+      yield* team.poll;
+      yield* team.human(team.worker, "Carry on");
+      yield* team.begin(team.worker, "resumed");
+      yield* team.finish(team.worker, "resumed", "Back");
+    }),
+};
+
+for (const on of TEAMS.filter(({ manager, worker }) => manager === "home" && worker === "peer")) {
+  const where = `${on.manager} manager, ${on.worker} worker`;
+
+  for (const [how, lose] of Object.entries(LOST))
+    it.effect(`instructions that were lost give their slots back (${where}, ${how})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* reviewTurn(team);
+          yield* lose(team, link);
+          yield* TestClock.adjust("3 minutes");
+          expect(yield* tell(team, "Part next")).toBe("sent");
+          expect(yield* limitNotices(team)).toBe(0);
+          // All of them were cleared at once, so the machine is not asked again.
+          link.silent.read = "history";
+          expect(yield* tell(team, "Part later")).toBe("sent");
+          delete link.silent.read;
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "Part next")).toBe(1);
+          expect(yield* team.received(team.worker, "Part later")).toBe(1);
+        }),
+      ),
+    );
+
+  for (const [state, says] of [
+    ["history", "Peer did not answer"],
+    ["no evidence", "Update Control Plane on Peer"],
+  ] as const)
+    it.effect(`lost instructions keep counting while nobody can tell (${where}, ${state})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* reviewTurn(team);
+          yield* LOST["never arrived"](team, link);
+          yield* TestClock.adjust("3 minutes");
+          link.silent.read = state;
+          const refused = yield* tell(team, "Part next");
+          expect(refused).toContain(`${INSTRUCTION_LIMIT} unfinished instructions`);
+          expect(refused).toContain(says);
+          expect(refused).toContain("Nothing was sent");
+          expect(yield* team.received(team.worker, "Part next")).toBe(0);
+          expect(yield* limitNotices(team)).toBe(1);
+          delete link.silent.read;
+          expect(yield* tell(team, "Part next")).toBe("sent");
+        }),
+      ),
+    );
+
+  it.effect(`instructions that wait or run are never given back (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* reviewTurn(team);
+        expect(yield* tell(team, "Part 0")).toBe("sent");
+        yield* team.begin(team.worker, "part-0");
+        for (let i = 1; i < INSTRUCTION_LIMIT; i++)
+          expect(yield* tell(team, `Part ${i}`)).toBe("sent");
+        yield* TestClock.adjust("3 minutes");
+        expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+        // Its end is known, but the home has not heard of it.
+        yield* team.finish(team.worker, "part-0", "Done");
+        expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+        yield* team.poll;
+        expect(yield* tell(team, "Part next")).toBe("sent");
+        expect(link.silent.read).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect(`a send that may still be on its way keeps its slot (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* reviewTurn(team);
+        yield* LOST["never arrived"](team, link);
+        expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+      }),
+    ),
+  );
+}
+
+it.effect("claims whose send was cut off before it left give their slots back (home worker)", () =>
+  withTeam({ manager: "home", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const engine = yield* OrchestrationEngineService;
+      yield* reviewTurn(team);
+      for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+        yield* claimInstruction(sql, engine, {
+          sender: team.manager,
+          target: team.worker,
+          active: TurnId.make("review"),
+          parent: null,
+          text: `Part ${i}`,
+        });
+      expect(yield* tell(team, "Part next")).toContain(`${INSTRUCTION_LIMIT} unfinished`);
+      yield* TestClock.adjust("3 minutes");
+      expect(yield* tell(team, "Part next")).toBe("sent");
+      expect(yield* tell(team, "Part later")).toBe("sent");
+      expect(link.silent.read).toBeUndefined();
+    }),
+  ),
+);
 
 for (const worker of ["home", "peer"] as const) {
   const on = { manager: "peer", worker } as const;
