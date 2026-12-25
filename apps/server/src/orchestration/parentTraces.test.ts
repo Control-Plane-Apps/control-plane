@@ -1551,6 +1551,124 @@ it.effect("a fast loop of finished instructions stops at the hourly limit", () =
   }).pipe(Effect.provide(instructionLayer)),
 );
 
+for (const rewound of [1, INSTRUCTION_LIMIT + 1])
+  it.effect(`instructions go on after ${rewound} of them were rewound`, () =>
+    Effect.gen(function* () {
+      const f = yield* coordinating;
+      const checkpoint = (turn: string, count: number) =>
+        f.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make("checkpoint-" + turn),
+          threadId: COORDINATOR,
+          turnId: TurnId.make(turn),
+          checkpointRef: CheckpointRef.make("refs/test/" + turn),
+          checkpointTurnCount: count,
+          status: "ready",
+          files: [],
+          completedAt: NOW,
+          createdAt: NOW,
+        });
+      const report = Effect.fnUntraced(function* (name: string) {
+        const push = agentPushId(f.manager, name);
+        const source = { kind: "agent" as const, threadId: f.manager };
+        const replyPath = [COORDINATOR, f.manager];
+        yield* f.startTurn(COORDINATOR, MessageId.make(push), { ...source, replyPath }, push);
+        yield* f.beginTurn(COORDINATOR, TurnId.make(name));
+      });
+      const deliver = Effect.fnUntraced(function* (label: string) {
+        yield* f.send(label);
+        yield* f.work(label);
+      });
+      yield* deliver("first");
+      yield* f.endTurn(COORDINATOR, TurnId.make("long"), "Done");
+      yield* checkpoint("long", 1);
+      yield* report("report-1");
+      for (let i = 0; i < rewound; i++) yield* deliver("rewound " + i);
+      yield* f.endTurn(COORDINATOR, TurnId.make("report-1"), "Done");
+      yield* checkpoint("report-1", 2);
+      yield* f.dispatch({
+        type: "thread.revert.complete",
+        commandId: CommandId.make("rewind"),
+        threadId: COORDINATOR,
+        turnCount: 1,
+        createdAt: NOW,
+      });
+      yield* TestClock.adjust("61 minutes");
+      yield* report("report-2");
+      const before = (yield* f.userMessages(f.manager)).length;
+      // Concurrent senders all pass the slots that the rewind left taken.
+      const results = yield* Effect.all(
+        ["a", "b", "b", "c"].map((label) => Effect.exit(f.send(label))),
+        { concurrency: "unbounded" },
+      );
+      assert.lengthOf(
+        results.filter((result) => result._tag === "Success"),
+        3,
+      );
+      for (let i = 3; i < INSTRUCTION_LIMIT; i++) yield* f.send("next " + i);
+      assert.include(yield* f.refusal("last"), `${INSTRUCTION_LIMIT} unfinished instructions`);
+      assert.lengthOf(yield* f.userMessages(f.manager), before + INSTRUCTION_LIMIT);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+
+for (const reason of ["refused for good", "left behind by a user's Stop"] as const)
+  it.effect(`waiting instructions recorded as dropped free their slots (${reason})`, () =>
+    Effect.gen(function* () {
+      const f = yield* coordinating;
+      const turn = TurnId.make("busy");
+      yield* f.send("0");
+      yield* f.beginTurn(f.manager, turn);
+      for (let i = 1; i < INSTRUCTION_LIMIT; i++) yield* f.send("" + i);
+      if (reason === "refused for good") {
+        yield* f.endTurn(COORDINATOR, TurnId.make("long"), "", "interrupted");
+      } else {
+        yield* f.dispatch({
+          type: "thread.turn.interrupt",
+          commandId: CommandId.make("user-interrupt"),
+          threadId: f.manager,
+          turnId: turn,
+          createdAt: NOW,
+        });
+        yield* f.endTurn(f.manager, turn, "", "interrupted");
+        // The user writes to the agent, so it works again.
+        yield* f.startTurn(f.manager, MessageId.make("human-to-agent"));
+        yield* f.finishTurn(f.manager, TurnId.make("resumed"), "Back");
+      }
+      if (reason === "refused for good") {
+        yield* f.endTurn(f.manager, turn, "Done");
+        const push = agentPushId(f.manager, "report");
+        const source = { kind: "agent" as const, threadId: f.manager };
+        const replyPath = [COORDINATOR, f.manager];
+        yield* f.startTurn(COORDINATOR, MessageId.make(push), { ...source, replyPath }, push);
+        yield* f.beginTurn(COORDINATOR, TurnId.make("report"));
+      }
+      // Only the instruction whose turn ended has given its slot back.
+      yield* f.send("next");
+      assert.include(yield* f.refusal("later"), `${INSTRUCTION_LIMIT} unfinished instructions`);
+      const waiting = (yield* f.userMessages(f.manager)).slice(1, INSTRUCTION_LIMIT);
+      for (const { id } of waiting)
+        yield* f.appendActivity(f.manager, "agent-send.dropped", { messageId: id });
+      yield* TestClock.adjust("61 minutes");
+      for (let i = 1; i < INSTRUCTION_LIMIT; i++) yield* f.send("later " + i);
+      assert.include(yield* f.refusal("last"), `${INSTRUCTION_LIMIT} unfinished instructions`);
+    }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+  );
+
+it.effect("concurrent instructions stop exactly at the limit, and copies of one count once", () =>
+  Effect.gen(function* () {
+    const f = yield* coordinating;
+    const sentOf = (labels: string[]) =>
+      Effect.all(
+        labels.map((label) => Effect.exit(f.send(label))),
+        { concurrency: "unbounded" },
+      ).pipe(Effect.map((all) => all.filter((result) => result._tag === "Success").length));
+    assert.equal(yield* sentOf(Array.from({ length: 8 }, () => "same")), 1);
+    const distinct = Array.from({ length: 40 }, (_, i) => "distinct " + i);
+    assert.equal(yield* sentOf(distinct), INSTRUCTION_LIMIT - 1);
+    assert.lengthOf(yield* f.userMessages(f.manager), INSTRUCTION_LIMIT);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 it.effect("waiting and running instructions keep their slots for as long as they take", () =>
   Effect.gen(function* () {
     const f = yield* coordinating;

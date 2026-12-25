@@ -223,10 +223,13 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
     return yield* refuse(reason + " The coordinator has been told.");
   });
   const key = yield* instructionDigest([sender, target, active, request.text.trim()]);
-  // Concurrent distinct sends can observe the same next slot. Re-read only
-  // after a confirmed collision, never after an uncertain dispatch.
+  // Concurrent distinct sends can observe the same next slot, and a rewind takes claims
+  // away but leaves their slots taken. After a confirmed collision, never after an
+  // uncertain dispatch, re-read and go on behind the claim that holds the slot. Each
+  // round passes one more claim, so this ends at a free slot or at a limit.
+  let taken: { readonly by: EventId; readonly reset: string | null } | undefined;
   let checked: number | string | undefined;
-  for (let attempt = 0; attempt < INSTRUCTION_LIMIT; attempt++) {
+  while (true) {
     const now = yield* DateTime.now;
     const [window] = yield* instructionWindow(
       sql,
@@ -265,8 +268,9 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
     const createdAt = DateTime.formatIso(now);
     // Each slot follows the claim before it. Unlike a count, that stays unique
     // after retention removes old claims.
+    const last = taken?.reset === window.reset ? taken.by : window.last;
     const slot =
-      "cp-instruction:" + (yield* instructionDigest([sender, target, window.reset, window.last]));
+      "cp-instruction:" + (yield* instructionDigest([sender, target, window.reset, last]));
     const receipt = yield* engine.dispatch({
       type: "thread.activity.append",
       threadId: holder,
@@ -295,8 +299,8 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
     if (event?.type !== "thread.activity-appended" || event.commandId !== slot)
       return yield* refuse("Cannot verify the delivery slot.");
     if (event.payload.activity.id === id) return { key: id, turnId: active };
+    taken = { by: event.payload.activity.id, reset: window.reset };
   }
-  return yield* refuse("Too many instructions were sent to this agent at once.");
 });
 
 /** Frees a claim whose message provably never left. `holder` is the thread that keeps it. */
