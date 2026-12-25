@@ -2638,7 +2638,8 @@ const make = Effect.gen(function* () {
                     }
                   }
 
-                  while (messagesDrained) {
+                  for (;;) {
+                    if (!messagesDrained) break;
                     let anyFullBatch = false;
 
                     const eventRows =
