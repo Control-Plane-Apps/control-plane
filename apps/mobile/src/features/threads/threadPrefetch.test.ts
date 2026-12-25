@@ -89,6 +89,35 @@ describe("selectPrefetchTargets", () => {
     expect(targets).toHaveLength(8);
   });
 
+  it("keeps room for running, pinned and recently opened threads beside many coordinators", () => {
+    const coordinators = Array.from({ length: 10 }, (_, index) => `coordinator-${index}`);
+    const targets = selectPrefetchTargets({
+      projects: coordinators.map(
+        (id) =>
+          ({
+            id: `project-${id}`,
+            environmentId: MACBOOK,
+            assistant: { coordinatorThreadId: ThreadId.make(id) },
+          }) as unknown as EnvironmentProject,
+      ),
+      threads: [
+        ...coordinators.map((id) =>
+          thread(id, { session: { status: "running" } as EnvironmentThreadShell["session"] }),
+        ),
+        thread("running", { session: { status: "running" } as EnvironmentThreadShell["session"] }),
+        thread("pinned", { pinnedAt: "2026-11-20T00:00:00.000Z" }),
+        thread("visited"),
+      ],
+      lastVisitedAtByKey: {
+        [scopedThreadKey(MACBOOK, ThreadId.make("visited"))]: "2026-11-24T11:00:00.000Z",
+      },
+      connectedEnvironmentIds: connected,
+      nowMs: NOW,
+    });
+    expect(targets).toHaveLength(8);
+    expect(ids(targets)).toEqual(expect.arrayContaining(["running", "pinned", "visited"]));
+  });
+
   it("leaves archived, settled, snoozed and disconnected threads cold", () => {
     const targets = selectPrefetchTargets({
       projects: [],
