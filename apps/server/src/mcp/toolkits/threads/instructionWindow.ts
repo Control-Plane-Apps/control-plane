@@ -212,8 +212,9 @@ const claimTables = (
           ON r.command_id >= ${push} || sent.message AND r.command_id < ${push} || sent.message || ';'
         WHERE r.command_id NOT GLOB '*:lost' AND r.command_id NOT GLOB '*:unverified'
         UNION ALL
+        -- A failed one was given up and may have arrived, so its claim still counts per hour.
         SELECT claim FROM sent CROSS JOIN (VALUES
-          (${supersededId("")}), ('cp-remote-dismissed:'), ('cp-queued-handoff-blocked:')
+          (${supersededId("")}), ('cp-queued-failed:'), ('cp-remote-dismissed:'), ('cp-queued-handoff-blocked:')
         ) ending CROSS JOIN orchestration_command_receipts r
           ON r.command_id = ending.column1 || sent.message
         WHERE +r.status='accepted'
