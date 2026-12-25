@@ -356,3 +356,51 @@ describe("memory toolkit", () => {
     ).pipe(Effect.scoped),
   );
 });
+
+it.effect("an explicit scope cannot widen Project recall", () =>
+  withRoot((root) =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(root, []);
+      const error = yield* harness
+        .call("memory_recall", { query: "release", scope: "projects/other" })
+        .pipe(Effect.flip);
+      expect(error).toMatchObject({ _tag: "MemoryInvalidInputError" });
+    }),
+  ).pipe(Effect.scoped),
+);
+
+it.effect("simultaneous tools from separate layers share the queue and release the lease", () =>
+  withRoot((root) =>
+    Effect.gen(function* () {
+      const quote = "Remember the report format";
+      const a = yield* makeHarness(root, [quote]);
+      const b = yield* makeHarness(root, [quote]);
+      const rule = {
+        type: "decision",
+        title: "Report format",
+        body: "CSV",
+        origin: "user",
+        quote,
+      } as const;
+      const old = yield* a.call("memory_record", rule);
+      const [current, extra] = yield* Effect.all(
+        [
+          a.call("memory_supersede", {
+            ...rule,
+            type: "correction",
+            body: "JSON",
+            supersedes: [old.id],
+          }),
+          b.call("memory_record", { ...rule, scope: "global", body: "PDF" }),
+        ],
+        { concurrency: 2 },
+      );
+      const { hits } = yield* a.call("memory_recall", { query: "report format" });
+      expect(hits.map((h) => h.id)).toEqual([current.id, extra.id]);
+      expect(hits[0]?.notes.join(" ")).toContain("Possible conflict");
+      expect(hits[0]?.notes.join(" ")).not.toContain(old.id);
+      const files = yield* Effect.promise(() => NodeFSP.readdir(NodePath.join(root, ".git")));
+      expect(files).not.toContain("ledger-writer.lock");
+    }),
+  ).pipe(Effect.scoped),
+);

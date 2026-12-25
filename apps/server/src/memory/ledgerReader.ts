@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { recallGroups, displayOrder } from "./recallGroups.ts";
 import {
   ARCHIVE_DIR,
   DROPPED_DIR,
@@ -151,6 +152,7 @@ export interface RecallOptions {
 }
 
 export interface RecallHit {
+  readonly notes: readonly string[];
   readonly id: string;
   readonly title: string;
   readonly type: MemoryType;
@@ -192,17 +194,20 @@ function tokenize(text: string): string[] {
 
 /**
  * Keyword recall over current memories. Title and description matches weigh
- * more than body matches; ties go to the newer memory. Superseded memories
+ * more than body matches. Ties prefer corrections, Project scope, then date. Superseded memories
  * live only in archive/, which this never reads.
  */
 export async function recall(root: string, options: RecallOptions): Promise<RecallHit[]> {
   const terms = [...new Set(tokenize(options.query))];
-  const memories = await listCurrent(root, {
-    ...(options.scopes ? { scopes: options.scopes } : {}),
-    ...(options.types ? { types: options.types } : {}),
-  });
+  const current = (
+    await listCurrent(root, options.scopes ? { scopes: options.scopes } : {})
+  ).filter((m) => m.path.startsWith(m.scope + "/"));
+  const retired = new Set(current.flatMap((m) => m.supersedes));
+  const visible = current.filter(
+    (m) => !retired.has(m.id) && (!options.types || options.types.includes(m.type)),
+  );
   const hits: RecallHit[] = [];
-  for (const memory of memories) {
+  const relevance = (memory: LedgerMemory) => {
     const head = tokenize(
       `${memory.title} ${memory.description ?? ""} ${memory.name ?? ""} ${memory.id} ${memory.scope} ${(memory.keywords ?? []).join(" ")}`,
     );
@@ -214,8 +219,13 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
       const bodyCount = body.filter((word) => word === term || word.startsWith(term)).length;
       score += Math.min(bodyCount, 3);
     }
+    return score;
+  };
+  for (const { primary: memory, members, notes } of recallGroups(visible, "search")) {
+    const score = Math.max(...members.map(relevance));
     if (terms.length > 0 && score === 0) continue;
     hits.push({
+      notes,
       id: memory.id,
       title: memory.title,
       type: memory.type,
@@ -227,9 +237,6 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
       body: memory.body,
     });
   }
-  hits.sort(
-    (a, b) =>
-      b.score - a.score || b.validFrom.localeCompare(a.validFrom) || a.id.localeCompare(b.id),
-  );
+  hits.sort((a, b) => b.score - a.score || displayOrder(a, b));
   return hits.slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)));
 }

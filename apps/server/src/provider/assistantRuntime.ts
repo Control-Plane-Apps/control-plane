@@ -911,7 +911,7 @@ export const loadPlacedAgentContext = Effect.fnUntraced(function* (input: {
 
 /** How every role reads the memory block. */
 const MEMORY_READING_RULE =
-  "The memory below was read when this session started: the index is always included, files that match your task are inlined in full, and the rest are listed by path. Before acting on a topic that has a listed file, read that file. Retired (superseded) memories are left out; if two rules still conflict, the one with the later date wins.";
+  "The memory below was read when this session started: the index is always included, files that match your task are inlined in full, and the rest are listed by path. Before acting on a topic that has a listed file, read that file. Retired (superseded) memories are left out. Compare scope, corrections, dates and sources for possible conflicts. Ask if a material conflict remains unresolved.";
 
 interface BlockMemory {
   readonly inline: string;

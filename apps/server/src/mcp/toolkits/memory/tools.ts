@@ -122,6 +122,7 @@ export const MemoryRecallInput = Schema.Struct({
 export type MemoryRecallInput = typeof MemoryRecallInput.Type;
 
 export const MemoryHit = Schema.Struct({
+  notes: Schema.Array(Schema.String),
   id: Schema.String,
   title: Schema.String,
   type: Schema.String,

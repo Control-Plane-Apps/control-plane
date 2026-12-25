@@ -211,3 +211,33 @@ describe("loadMemoryScope and renderMemory", () => {
     }),
   );
 });
+
+effectIt.effect("shows overlap sources in both prompts and only one copy of a rule", () =>
+  Effect.gen(function* () {
+    const fields = { title: "Release report format", valid_from: "2026-12-01", type: "decision" };
+    const scope = yield* loadMemoryScope(
+      projectMemoryDir(ROOT),
+      io({
+        "memory/first.md": memoryFile({ ...fields, source: "original" }, "Choose CSV"),
+        "memory/copy.md": memoryFile({ ...fields, source: "copy" }, "Choose CSV"),
+        "memory/next.md": memoryFile(
+          { ...fields, type: "correction", valid_from: "2026-12-02" },
+          "Choose JSON",
+        ),
+        "memory/proposal.md": memoryFile(
+          { ...fields, status: "proposed", supersedes: "[next]" },
+          "Choose XML",
+        ),
+      }),
+    );
+    const result = renderMemory({ scopes: [scope], task: "Release report" });
+    expect(result.inline.match(/Choose CSV/g)).toHaveLength(1);
+    expect(result.inline).toContain("Choose JSON");
+    for (const text of [result.inline, result.pointer]) {
+      expect(text).toContain("Possible conflict");
+      expect(text).toContain("original");
+      expect(text).toContain("2026-12-02");
+      expect(text).not.toContain("Choose XML");
+    }
+  }),
+);

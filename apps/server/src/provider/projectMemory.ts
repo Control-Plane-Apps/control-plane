@@ -3,6 +3,7 @@ import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 
+import { recallGroups } from "../memory/recallGroups.ts";
 import { capUtf8 } from "../orchestration/agentProtocol.ts";
 
 // Fork-owned. Project memory for every agent, worker or coordinator.
@@ -46,8 +47,15 @@ const MEMORY_PREAMBLE_CAP_BYTES = 2_048;
 const POINTER_MATCHED_PATHS = 8;
 
 /** Folders that hold memories no agent should be given. */
-const RETIRED_FOLDERS = new Set(["archive", "inbox"]);
-const RETIRED_STATUSES = new Set(["superseded", "proposed", "archived", "retired"]);
+const RETIRED_FOLDERS = new Set(["archive", "inbox", "dropped"]);
+const RETIRED_STATUSES = new Set([
+  "superseded",
+  "proposed",
+  "archived",
+  "retired",
+  "dropped",
+  "inbox",
+]);
 
 export interface MemoryScopeDir {
   /** "projects/hometrace", "global", or "project" for a Project folder. */
@@ -99,6 +107,9 @@ export function projectMemoryDir(workspaceRoot: string): MemoryScopeDir {
 }
 
 export interface MemoryEntry {
+  readonly source?: string | undefined;
+  readonly recordedBy?: string | undefined;
+  readonly design?: string | undefined;
   readonly id: string;
   readonly title: string;
   readonly description: string;
@@ -258,6 +269,9 @@ export function parseMemoryFile(input: {
       : {};
   const fileName = NodePath.posix.basename(input.relativePath, ".md");
   return {
+    source: asString(data.source) ?? undefined,
+    recordedBy: asString(data.recorded_by) ?? undefined,
+    design: asString(data.design) ?? undefined,
     id: asString(data.id) ?? asString(data.name) ?? fileName,
     title: asString(data.title) ?? asString(data.name) ?? firstHeading(body) ?? fileName,
     description: asString(data.description) ?? "",
@@ -303,7 +317,7 @@ export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir,
       indexPath,
       indexText,
       entries: [],
-      legacy: topicFiles.length === 0,
+      legacy: !dir.ledger && topicFiles.length === 0,
       archivedIds,
     } satisfies LoadedMemoryScope;
   }
@@ -311,7 +325,14 @@ export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir,
   for (const relativePath of topicFiles) {
     const text = yield* io.readFile(NodePath.join(dir.root, ...relativePath.split("/")));
     if (!text.trim()) continue;
-    entries.push(parseMemoryFile({ scope: dir.scope, root: dir.root, relativePath, text }));
+    const entry = parseMemoryFile({ scope: dir.scope, root: dir.root, relativePath, text });
+    if (
+      dir.ledger &&
+      (entry.status !== "current" ||
+        !(entry.scope === dir.scope || entry.scope.startsWith(dir.scope + "/")))
+    )
+      continue;
+    entries.push(entry);
   }
   return {
     dir,
@@ -388,7 +409,7 @@ export function retiredIds(scopes: ReadonlyArray<LoadedMemoryScope>): ReadonlySe
   }
   for (const scope of scopes) {
     for (const entry of scope.entries) {
-      if (retired.has(entry.id)) continue;
+      if (RETIRED_STATUSES.has(entry.status) || scope.archivedIds?.includes(entry.id)) continue;
       for (const id of entry.supersedes) retired.add(id);
     }
   }
@@ -818,7 +839,46 @@ export function renderMemory(input: {
   let matchedLeft = MEMORY_MATCHED_BUDGET_BYTES;
   // One index budget for the agent: the global scope is capped, the rest share what is left.
   let indexPool = MEMORY_INDEX_BUDGET_BYTES;
-  for (const scope of input.scopes) {
+  const groups = recallGroups(
+    input.scopes.flatMap((scope) => scope.entries.filter((entry) => !retired.has(entry.id))),
+    "prompt",
+  );
+  const selected = new Map(
+    groups.map(({ primary, members }) => [
+      primary.path,
+      {
+        ...primary,
+        pinned: members.some((entry) => entry.pinned),
+        keywords: [
+          ...primary.keywords,
+          ...members
+            .slice(1)
+            .flatMap((entry) => [...entry.keywords, entry.description, entry.scope, entry.path]),
+        ],
+      },
+    ]),
+  );
+  const notes = groups
+    .filter((group) => group.notes.length)
+    .map((group) => ({
+      score: Math.max(...group.members.map((entry) => scoreEntry(entry, task))),
+      notes: group.notes,
+    }))
+    .toSorted((a, b) => b.score - a.score)
+    .flatMap((group) => group.notes);
+  const guidance = notes.length
+    ? capLines(notes.join("\n"), 2048, "[More overlaps. Use memory_recall for details.]")
+    : "";
+  if (guidance) {
+    parts.push(guidance);
+    indexPool -= bytes(guidance);
+    indexBytes += bytes(guidance);
+  }
+  for (const original of input.scopes) {
+    const scope = {
+      ...original,
+      entries: original.entries.map((entry) => selected.get(entry.path)).filter(isPresent),
+    };
     const rendered = renderScope(scope, task, retired, matchedLeft, indexPool);
     matchedLeft = rendered.matchedLeft;
     indexPool = Math.max(0, indexPool - rendered.indexUsed);
@@ -833,6 +893,7 @@ export function renderMemory(input: {
   const indexPaths = input.scopes.map((scope) => `\`${scope.indexPath}\``).join(", ");
   const pointer = [
     `Project memory (the user's standing rules and decisions; they override your defaults): read ${indexPaths} before acting.`,
+    ...(guidance ? [guidance] : []),
     ...(matchedPaths.length
       ? [
           `Read these too, they match your task: ${matchedPaths
