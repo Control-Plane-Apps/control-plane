@@ -12,6 +12,7 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
   TaskId,
   ThreadId,
@@ -27,7 +28,9 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -68,6 +71,13 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import { ProviderService } from "../provider/Services/ProviderService.ts";
+import {
+  ProviderSessionDirectory,
+  type ProviderRuntimeBinding,
+} from "../provider/Services/ProviderSessionDirectory.ts";
+import { reconcileProviderSessions } from "../serverRuntimeStartup.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
@@ -4592,6 +4602,69 @@ describe("Causal agent replies", () => {
       }).pipe(Effect.provide(layer)),
     );
 
+    it.effect("tells the asker once when the server stops again before the resume starts", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        yield* f.ask;
+        yield* f.beginTurn(ASKED, T("cut-off"));
+        let binding: ProviderRuntimeBinding = {
+          threadId: ASKED,
+          provider: ProviderDriverKind.make("codex"),
+          providerInstanceId: CODEX,
+          status: "running",
+          resumeCursor: { threadId: ASKED },
+          runtimePayload: { activeTurnId: "cut-off" },
+        };
+        const resumed: ThreadId[] = [];
+        /** One server run with the real startup code and a provider that never answers. */
+        const serverRun = (resumes: boolean) =>
+          Effect.gen(function* () {
+            const reached = yield* Deferred.make<void>();
+            yield* f.withReactor((drain) =>
+              Effect.gen(function* () {
+                yield* reconcileProviderSessions;
+                if (resumes) yield* Deferred.await(reached);
+                yield* drain;
+              }).pipe(
+                Effect.provide(
+                  Layer.mergeAll(
+                    ServerSettingsService.layerTest({ continueThreadsAfterServerUpdate: true }),
+                    Layer.mock(ProviderSessionDirectory)({
+                      listBindings: () => Effect.succeed([]),
+                      getBinding: (threadId) =>
+                        Effect.sync(() =>
+                          threadId === ASKED ? Option.some(binding) : Option.none(),
+                        ),
+                      upsert: (next) => Effect.sync(() => void (binding = next)),
+                    }),
+                    Layer.mock(ProviderService)({
+                      listSessions: () => Effect.succeed([]),
+                      getCapabilities: () =>
+                        Effect.succeed({ sessionModelSwitch: "in-session" as const }),
+                      sendTurn: ({ threadId }) =>
+                        Effect.sync(() => void resumed.push(threadId)).pipe(
+                          Effect.andThen(Deferred.succeed(reached, undefined)),
+                          Effect.andThen(Effect.never),
+                        ),
+                    }),
+                  ),
+                ),
+              ),
+            );
+          });
+        yield* serverRun(true);
+        const early = yield* f.answers;
+        yield* serverRun(false);
+        yield* serverRun(false);
+        const answers = yield* f.answers;
+        assert.deepStrictEqual(
+          { resumed, early: early.length, answers: answers.length },
+          { resumed: [ASKED], early: 0, answers: 1 },
+        );
+        noLeak(answers);
+      }).pipe(Effect.provide(layer)),
+    );
+
     /** Another thread takes over the asked Project, and the old one gets a private title. */
     const replaceAsked = (f: Effect.Success<typeof twoProjects>) =>
       Effect.gen(function* () {
@@ -4696,6 +4769,64 @@ describe("Causal agent replies", () => {
                 assert.lengthOf(yield* f.answers, 1);
               }).pipe(Effect.provide(layer)),
           );
+
+    it.effect("tells the asker about a thread that closes while others are being told", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        const engine = yield* OrchestrationEngineService;
+        const sql = yield* SqlClient.SqlClient;
+        const question = yield* f.ask;
+        yield* replaceAsked(f);
+        const late = A("late");
+        yield* f.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(f.nextId("create")),
+          projectId: f.projectId,
+          threadId: late,
+          title: "Late",
+          modelSelection: { instanceId: CODEX, model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: NOW,
+        });
+        // Enough questions that the second thread closes before the pass has told all of them.
+        const copy = (id: string, threadId: ThreadId) => sql`INSERT INTO projection_thread_messages
+          (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+          SELECT ${id}, ${threadId}, role, text, 0, created_at, updated_at, source_json
+          FROM projection_thread_messages WHERE message_id = ${question}`;
+        for (let n = 0; n < 20; n++) yield* copy(`question-${n}`, ASKED);
+        yield* copy("late-question", late);
+        const archive = (threadId: ThreadId) =>
+          f.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make(f.nextId("archive")),
+            threadId,
+          });
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            const closed = yield* engine.streamDomainEvents.pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "thread.message-sent" &&
+                  event.payload.messageId.startsWith("cp-push:"),
+              ),
+              Stream.take(1),
+              Stream.runForEach(() => archive(late)),
+              Effect.forkChild({ startImmediately: true }),
+            );
+            yield* archive(ASKED);
+            yield* Fiber.join(closed);
+            yield* drain;
+            yield* drain;
+          }),
+        );
+        const told = (yield* f.answers).map((row) => row.id);
+        assert.lengthOf(told, 22);
+        assert.include(told, pushIdOf(late, M("late-question")));
+      }).pipe(Effect.provide(layer)),
+    );
 
     it.effect("does not start a closed question when its thread is unarchived", () =>
       Effect.gen(function* () {
