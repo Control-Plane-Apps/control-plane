@@ -25,7 +25,6 @@ import {
   pullRequestHostOf,
   pullRequestProviderRequirement,
   resolvePullRequestAuthorFilter,
-  type OrchestrationProjectShell,
   type ProjectId,
   type PullRequestAction,
   type PullRequestActionInput,
@@ -321,7 +320,7 @@ const LABEL_CHANGE_REFUSAL = "You need triage access on this repository to chang
 /** A project this page can read: its remote is on a host with an implementation. */
 export interface SupportedProject {
   readonly cursorKey: string;
-  readonly project: OrchestrationProjectShell;
+  readonly project: ProjectionSnapshotQuery.ProjectionProjectRepository;
   readonly api: PullRequestProviderApi;
   readonly repository: string;
   /** The host the repository lives on, which is the account boundary rather than the kind. */
@@ -631,11 +630,11 @@ export const make = Effect.gen(function* () {
   const readCache = yield* PullRequestReadCache.PullRequestReadCache;
 
   const refineUnknownProjectKinds = (
-    projects: ReadonlyArray<OrchestrationProjectShell>,
+    projects: ReadonlyArray<ProjectionSnapshotQuery.ProjectionProjectRepository>,
     filter: Pick<PullRequestListInput, "projectId" | "host">,
   ) => {
     type RefinementCandidate = {
-      readonly project: OrchestrationProjectShell;
+      readonly project: ProjectionSnapshotQuery.ProjectionProjectRepository;
       readonly provider: SourceControlProviderInfo;
       readonly remoteName: string;
       readonly remoteUrl: string;
@@ -707,13 +706,16 @@ export const make = Effect.gen(function* () {
     ).pipe(Effect.map((resolved) => new Map(resolved)));
   };
 
+  const readProjects = ({
+    projectId,
+    projectIds,
+  }: Pick<PullRequestListInput, "projectId" | "projectIds">) =>
+    projections.getProjectRepositories(projectId === undefined ? projectIds : [projectId]);
+
   const listWorkspaceProjects = (
     filter: Pick<PullRequestListInput, "projectId" | "projectIds" | "host">,
   ): Effect.Effect<WorkspaceProjects, PullRequestError> =>
-    (filter.projectId === undefined
-      ? projections.getProjectShells(filter.projectIds)
-      : projections.getProjectShellById(filter.projectId).pipe(Effect.map(Option.toArray))
-    ).pipe(
+    readProjects(filter).pipe(
       Effect.mapError(
         (error) =>
           new PullRequestOperationError({

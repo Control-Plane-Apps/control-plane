@@ -136,6 +136,9 @@ const ProjectionProjectDbRowSchema = ProjectionProject.mapFields(
     scripts: Schema.fromJsonString(Schema.Array(ProjectScript)),
   }),
 );
+const ProjectionProjectRepositoryDbRowSchema = ProjectionProject.mapFields(
+  Struct.pick(["projectId", "title", "workspaceRoot", "deletedAt"]),
+);
 const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
   Struct.assign({
     isStreaming: Schema.Number,
@@ -691,7 +694,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const resolveRepositoryIdentitiesForProjects = Effect.fn(
     "ProjectionSnapshotQuery.resolveRepositoryIdentitiesForProjects",
   )(function* (
-    projectRows: ReadonlyArray<Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>>,
+    projectRows: ReadonlyArray<Schema.Schema.Type<typeof ProjectionProjectRepositoryDbRowSchema>>,
     options?: {
       readonly includeDeleted?: boolean;
     },
@@ -749,6 +752,23 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_projects
         WHERE ${filter?.activeOnly === true ? sql`deleted_at IS NULL` : sql`1 = 1`}
           AND ${filter?.projectIds === undefined ? sql`1 = 1` : sql.in("project_id", filter.projectIds)}
+        ORDER BY created_at ASC, project_id ASC
+      `,
+  });
+
+  const listActiveProjectRepositoryRows = SqlSchema.findAll({
+    Request: Schema.Struct({ projectIds: Schema.optional(Schema.Array(ProjectId)) }),
+    Result: ProjectionProjectRepositoryDbRowSchema,
+    execute: ({ projectIds }) =>
+      sql`
+        SELECT
+          project_id AS "projectId",
+          title,
+          workspace_root AS "workspaceRoot",
+          deleted_at AS "deletedAt"
+        FROM projection_projects
+        WHERE deleted_at IS NULL
+          AND ${projectIds === undefined ? sql`1 = 1` : sql.in("project_id", projectIds)}
         ORDER BY created_at ASC, project_id ASC
       `,
   });
@@ -3535,6 +3555,32 @@ pending_approval_requests AS (
     );
   };
 
+  const getProjectRepositories: ProjectionSnapshotQueryShape["getProjectRepositories"] = (
+    projectIds,
+  ) => {
+    if (projectIds?.length === 0) return Effect.succeed([]);
+    return listActiveProjectRepositoryRows({ projectIds }).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.getProjectRepositories:query",
+          "ProjectionSnapshotQuery.getProjectRepositories:decodeRows",
+        ),
+      ),
+      Effect.flatMap((projects) =>
+        resolveRepositoryIdentitiesForProjects(projects).pipe(
+          Effect.map((identities) =>
+            projects.map((row) => ({
+              id: row.projectId,
+              title: row.title,
+              workspaceRoot: row.workspaceRoot,
+              repositoryIdentity: identities.get(row.projectId) ?? null,
+            })),
+          ),
+        ),
+      ),
+    );
+  };
+
   const getProjectShellById: ProjectionSnapshotQueryShape["getProjectShellById"] = (projectId) =>
     getActiveProjectRowById({ projectId }).pipe(
       Effect.mapError(
@@ -4484,6 +4530,7 @@ pending_approval_requests AS (
     getActiveProjectByWorkspaceRoot,
     getProjectShellById,
     getProjectShells,
+    getProjectRepositories,
     getFirstActiveThreadIdByProjectId,
     getImportedAgentSessionSources,
     getThreadCheckpointContext,
