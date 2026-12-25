@@ -356,6 +356,7 @@ export interface WaitingMessage {
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
   readonly source: OrchestrationMessageSource | null;
+  readonly text: string;
 }
 
 interface Deps {
@@ -593,6 +594,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
     row: WaitingRow,
     source: OrchestrationMessageSource | null,
     stopped: "agent" | "user" | null,
+    text: string,
   ) {
     if (row.messageId.startsWith(MANAGER_PHASE_PREFIX))
       return "An approved phase is only ever sent once. Its manager has to assign it again.";
@@ -616,7 +618,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       if (block) return block;
     }
     const { threadId, messageId } = row;
-    return (yield* deps.obsolete({ threadId, messageId, source }))
+    return (yield* deps.obsolete({ threadId, messageId, source, text }))
       ? "Its sender no longer manages this agent."
       : null;
   });
@@ -641,7 +643,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
           detail: "The server exited before it sent this result. It is sent again.",
         },
       });
-    const reason = yield* heldBack(row, source, stopped);
+    const reason = yield* heldBack(row, source, stopped, message.text);
     if (reason !== null) return yield* report(row, source, message.text, reason);
 
     const start = yield* decodeStart(row.start);
