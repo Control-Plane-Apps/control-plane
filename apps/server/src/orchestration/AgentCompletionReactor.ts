@@ -94,6 +94,7 @@ import {
   agentPushFailedId,
   agentPushId,
   isDeliveryReport,
+  isUndeliveredReport,
 } from "./agentProtocol.ts";
 import {
   followsDeliveryStart,
@@ -108,11 +109,7 @@ import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import { readServerStart } from "./instructionAge.ts";
-import {
-  makeUndeliveredSends,
-  stopsReportedAfter,
-  UNDELIVERED_REPORT,
-} from "./undeliveredSends.ts";
+import { makeUndeliveredSends, stopsReportedAfter } from "./undeliveredSends.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -1211,7 +1208,7 @@ export const make = Effect.gen(function* () {
     )
       return null;
     if (source.replyPath.length === 2 && source.replyPath[0] === threadId) return "result";
-    return source.replyPath.length === 1 && UNDELIVERED_REPORT.test(messageId) ? "report" : null;
+    return source.replyPath.length === 1 && isUndeliveredReport(messageId) ? "report" : null;
   };
 
   const fromAgent = ({ source }: AgentDelivery) => source?.kind === "agent" && !source.scheduleId;
@@ -1391,6 +1388,9 @@ export const make = Effect.gen(function* () {
           ? sender.threadId
           : coordinatorId;
       });
+      for (const request of ended)
+        if (request.stop !== null && request.stop <= after)
+          yield* undelivered.endQuietly(request, request.messageId);
       for (const requests of Map.groupBy(
         ended.filter((request) => request.stop !== null && request.stop > after),
         (request) => `${request.stop}:${request.senderId}`,

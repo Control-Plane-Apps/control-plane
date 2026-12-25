@@ -4848,7 +4848,7 @@ describe("queued instructions that can no longer run", () => {
     Effect.gen(function* () {
       const f = yield* setup;
       yield* f.endTurn(agent, T("agent-busy"), "");
-      for (const claim of ["one", "two", "three"]) {
+      for (const claim of ["one", "two", "three", "four", "five"]) {
         yield* f.startTurn(agent, M(`user-${claim}`));
         yield* f.beginTurn(agent, T(`busy-${claim}`));
         yield* f.beginTurn(COORDINATOR, T(`c-${claim}`));
@@ -4864,22 +4864,72 @@ describe("queued instructions that can no longer run", () => {
       }
       yield* f.pass;
       const notices = yield* f.notices;
-      assert.lengthOf(notices, 3);
+      assert.lengthOf(notices, 5);
       const started = yield* Effect.forEach(notices, ({ id }) => f.turnStartsOf(M(id)));
-      assert.deepStrictEqual(started, [1, 0, 0]);
+      assert.deepStrictEqual(started, [1, 0, 0, 0, 0]);
       const [shared] = yield* f.sql<{ count: number }>`
         SELECT count(*) AS count FROM orchestration_command_receipts
         WHERE status='accepted' AND ${f.sql.in(
           "command_id",
           notices.map(({ id }) => agentDeliveryStartId(M(id))),
         )}`;
-      assert.strictEqual(shared?.count, 3);
+      assert.strictEqual(shared?.count, 5);
       yield* f.finishTurn(COORDINATOR, T("read"), "Noted.");
       yield* f.pass;
       assert.deepStrictEqual(
         yield* Effect.forEach(notices, ({ id }) => f.turnStartsOf(M(id))),
-        [1, 0, 0],
+        [1, 0, 0, 0, 0],
       );
+    }),
+  );
+
+  test(
+    "a report about undelivered messages never wakes a stopped coordinator",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      for (const [threadId, turn] of [
+        [agent, T("agent-busy")],
+        [COORDINATOR, T("c1")],
+      ] as const) {
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId,
+          createdAt: yield* f.now,
+        });
+        yield* f.endTurn(threadId, turn, "", "stopped");
+      }
+      yield* f.pass;
+      yield* f.pass;
+      const [notice, ...more] = yield* f.notices;
+      assert.isEmpty(more);
+      assert.strictEqual(yield* f.turnStartsOf(M(notice!.id)), 0);
+      // A pass that looked before the Stop is refused as it starts the turn.
+      const start = yield* Effect.result(
+        f.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cp-start:${notice!.id}`),
+          threadId: COORDINATOR,
+          message: {
+            messageId: M(notice!.id),
+            role: "user",
+            text: notice!.text,
+            attachments: [],
+            source: { kind: "agent", threadId: agent, threadTitle: "Agent", replyPath: [agent] },
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }),
+      );
+      assert.strictEqual(start._tag, "Failure");
+      // The user writes to it again, so it reads the report.
+      yield* f.startTurn(COORDINATOR, M("user-back"));
+      yield* f.finishTurn(COORDINATOR, T("c2"), "Hello.");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(M(notice!.id)), 1);
     }),
   );
 
@@ -5026,16 +5076,25 @@ describe("queued instructions that can no longer run", () => {
         });
         yield* f.endTurn(agent, T("agent-busy"), "", "stopped");
       });
-      yield* f.beginTurn(COORDINATOR, T("c1"));
-      yield* f.instruct("old", T("c1"));
-      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      const old = Array.from({ length: 30 }, (_, index) => `old-${index}`);
+      for (const claim of old) {
+        yield* f.beginTurn(COORDINATOR, T(`c-${claim}`));
+        yield* f.instruct(claim, T(`c-${claim}`));
+        yield* f.endTurn(COORDINATOR, T(`c-${claim}`), "Sent.");
+        yield* stop;
+        yield* f.startTurn(agent, M(`user-${claim}`));
+        yield* f.beginTurn(agent, T("agent-busy"));
+      }
       yield* stop;
+      const starts = f.sql<{ count: number }>`SELECT count(*) AS count FROM orchestration_events
+        WHERE event_type='thread.turn-start-requested' AND stream_id=${COORDINATOR}`;
+      const before = yield* starts;
       // The first two starts of this version.
       yield* f.pass;
       yield* f.pass;
       assert.isEmpty(yield* f.notices);
-      assert.isEmpty(yield* f.dropped);
-      assert.strictEqual(yield* f.turnStartsOf(f.idOf("old")), 0);
+      assert.sameMembers([...(yield* f.dropped)], old.map(f.idOf));
+      assert.deepStrictEqual(yield* starts, before);
 
       yield* f.startTurn(agent, M("user-back"));
       yield* f.beginTurn(agent, T("agent-busy"));
@@ -5048,9 +5107,8 @@ describe("queued instructions that can no longer run", () => {
       const notices = yield* f.notices;
       assert.lengthOf(notices, 1);
       assert.match(notices[0]!.text, /Do new\./);
-      assert.notMatch(notices[0]!.text, /Do old\./);
-      assert.deepStrictEqual(yield* f.dropped, [f.idOf("new")]);
-      assert.strictEqual(yield* f.turnStartsOf(f.idOf("old")), 0);
+      assert.notMatch(notices[0]!.text, /Do old/);
+      assert.sameMembers([...(yield* f.dropped)], [...old, "new"].map(f.idOf));
     }),
   );
 

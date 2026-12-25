@@ -97,13 +97,18 @@ export function agentSendId(targetThreadId: string, uuid: string): string {
   return `${AGENT_SEND_MESSAGE_PREFIX}${targetThreadId}:${uuid}`;
 }
 
-/** Message id of Control Plane's own word to a thread on what became of a message it sent. */
+/** Message id of what the reach link reports to a thread about a message it sent. */
 export function deliveryReportId(threadId: string, sendId: string): string {
   return agentSendId(threadId, `${DELIVERY_REPORT}${sendId}`);
 }
 const DELIVERY_REPORT = "reach-report:";
+
+/** Message id of a report about messages that were not delivered, from here or a linked agent. */
+export const isUndeliveredReport = (messageId: string) =>
+  messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) && /:undelivered(:|$)/.test(messageId);
+/** Whether a message is Control Plane's own word on what became of an earlier one. */
 export const isDeliveryReport = (messageId: string, threadId: string) =>
-  messageId.startsWith(deliveryReportId(threadId, ""));
+  messageId.startsWith(deliveryReportId(threadId, "")) || isUndeliveredReport(messageId);
 
 /**
  * Message id of a `cp_agent_message` from `senderThreadId`. It sits in the

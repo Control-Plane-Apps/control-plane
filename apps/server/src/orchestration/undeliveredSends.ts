@@ -26,9 +26,6 @@ const quote = (body: string, limit: number) =>
     ? `${body.slice(0, limit)}... [${(body.length - limit).toLocaleString("en-US")} more characters]`
     : body;
 
-/** The message ids of reports about undelivered messages, from here and from linked agents. */
-export const UNDELIVERED_REPORT = /:undelivered(:|$)/;
-
 const MESSAGE_CHARS = 2_000;
 const RESULT_CHARS = 4_000;
 const TOTAL_CHARS = 60_000;
@@ -169,6 +166,7 @@ export const makeUndeliveredSends = (
     agent: Recipient,
     plan: Omit<typeof Plan.Type, "target"> & { readonly target: ThreadId | undefined },
     summary: string,
+    detail = "Its sender was told that it did not run.",
   ) {
     // With no one left to tell, the records alone keep the messages from running.
     if (plan.target !== undefined)
@@ -196,7 +194,7 @@ export const makeUndeliveredSends = (
         threadId: agent.threadId,
         kind: "agent-send.dropped",
         summary,
-        payload: { messageId, detail: "Its sender was told that it did not run." },
+        payload: { messageId, detail },
       });
   });
 
@@ -340,5 +338,14 @@ export const makeUndeliveredSends = (
     );
   });
 
-  return { resume, dropRefused, dropStopped };
+  /** Ends what a Stop from before this version left behind. It is old work, so no one is told. */
+  const endQuietly = (agent: Recipient, messageId: MessageId) =>
+    report(
+      agent,
+      { target: undefined, noticeId: messageId, text: "", messageIds: [messageId] },
+      "Queued message ended: the agent was stopped",
+      "The Stop came before an update of Control Plane, so its sender was not told.",
+    );
+
+  return { resume, dropRefused, dropStopped, endQuietly };
 };
