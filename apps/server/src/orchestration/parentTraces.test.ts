@@ -52,6 +52,7 @@ import {
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import {
   INSTRUCTION_LIMIT,
+  instructionWindow,
   INSTRUCTION_RATE_LIMIT,
 } from "../mcp/toolkits/threads/instructionWindow.ts";
 import { ThreadsToolkitHandlersLive } from "../mcp/toolkits/threads/handlers.ts";
@@ -1477,6 +1478,121 @@ const coordinating = Effect.gen(function* () {
   return { ...f, send, work, refusal };
 });
 const instructionLayer = Layer.merge(RemoteAgentsLocalOnly, EngineLayer);
+
+it.effect("a linked instruction that was given up frees its slot", () => {
+  const peer = makeFakePeer();
+  const manager = ThreadId.make("linked-manager");
+  let lost = "";
+  const machines = Layer.succeed(AgentMachines, {
+    ...peer.service,
+    dispatch: (...args) =>
+      args[1].type === "thread.turn.start" && args[1].message.messageId === lost
+        ? Effect.fail(new PeerError({ kind: "timeout", detail: "No answer." }))
+        : peer.service.dispatch(...args),
+    shell: (...args) =>
+      peer.service.shell(...args).pipe(
+        Effect.map((shell) => ({
+          ...shell,
+          projects: shell.projects.map((project) => ({ ...project, assistant: null })),
+        })),
+      ),
+  });
+  const busy = (running: boolean) =>
+    peer.threads.set(
+      manager,
+      makePeerThread(manager, {
+        pinnedAt: TEST_NOW,
+        latestTurn: {
+          turnId: TurnId.make("work"),
+          state: running ? "running" : "completed",
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: running ? null : TEST_NOW,
+          assistantMessageId: null,
+        },
+      }),
+    );
+  return Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const store = yield* RemoteAgentStore;
+    busy(true);
+    peer.details.set(manager, { messages: [] });
+    yield* store.put(
+      makeRecord({
+        manager: true,
+        threadId: manager,
+        homeProjectId: PROJECT,
+        creatorThreadId: COORDINATOR,
+        inFlight: {
+          messageId: "earlier",
+          replyTo: COORDINATOR,
+          sentAt: NOW,
+          baselineTurnId: null,
+          suppressed: false,
+        },
+      }),
+    );
+    const bridge = yield* makeRemoteAgentBridge.pipe(
+      Effect.provideService(AgentCompletionReactor.AgentCompletionReactor, {
+        recoverWaitingStarts: () => Effect.void,
+        start: () => Effect.void,
+        drain: Effect.void,
+        enqueueProject: () => Effect.void,
+      }),
+    );
+    const queued = store
+      .get(manager)
+      .pipe(Effect.map((record) => Option.getOrThrow(record).queuedSends.map((m) => m.messageId)));
+    const send = (i: number) => f.send(COORDINATOR, manager, "Instruction " + i);
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("human"));
+    for (let i = 0; i < INSTRUCTION_LIMIT; i++) yield* send(i);
+    const refusal = (i: number) => send(i).pipe(Effect.flip, Effect.map(String));
+    const sql = yield* SqlClient.SqlClient;
+    const unfinished = instructionWindow(
+      sql,
+      COORDINATOR,
+      manager,
+      TurnId.make("human"),
+      MessageId.make("human"),
+      "",
+      "",
+    ).pipe(Effect.map(([row]) => row!.unfinished));
+    const givenUp = Effect.suspend(
+      () => sql`SELECT 1 FROM orchestration_command_receipts
+      WHERE command_id=${`cp-queued-failed:${lost}`} AND status='accepted'`,
+    );
+    const full = `${INSTRUCTION_LIMIT} unfinished instructions`;
+    assert.include(yield* refusal(INSTRUCTION_LIMIT), full);
+    assert.lengthOf(yield* queued, INSTRUCTION_LIMIT);
+    lost = (yield* queued)[0]!;
+    yield* store.update(manager, (record) => ({ ...record, inFlight: null }));
+    busy(false);
+    yield* bridge.pollOnce;
+    // Its attempt may still arrive, so it is unfinished.
+    busy(true);
+    assert.include(yield* refusal(INSTRUCTION_LIMIT), full);
+    busy(false);
+    yield* bridge.pollOnce;
+    yield* TestClock.adjust("6 minutes");
+    yield* bridge.pollOnce;
+    yield* bridge.pollOnce;
+    busy(true);
+    assert.notInclude(yield* queued, lost);
+    assert.lengthOf(yield* givenUp, 1);
+    assert.strictEqual(yield* unfinished, INSTRUCTION_LIMIT - 1);
+    yield* send(INSTRUCTION_LIMIT);
+    assert.include(yield* refusal(INSTRUCTION_LIMIT + 1), full);
+  }).pipe(
+    Effect.provide(
+      RemoteAgentsLive.pipe(
+        Layer.provideMerge(machines),
+        Layer.provideMerge(MemoryRemoteAgentStore),
+        Layer.provideMerge(EngineLayer),
+      ),
+    ),
+  );
+});
 
 it.effect("finished instructions free their slots through a long day of work", () =>
   Effect.gen(function* () {
