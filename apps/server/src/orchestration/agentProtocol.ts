@@ -101,6 +101,10 @@ export function agentSendId(targetThreadId: string, uuid: string): string {
   return `${AGENT_SEND_MESSAGE_PREFIX}${targetThreadId}:${uuid}`;
 }
 
+/** Message id of a report about messages that were not delivered, from here or a linked agent. */
+export const isUndeliveredReport = (messageId: string) =>
+  messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) && /:undelivered(:|$)/.test(messageId);
+
 /**
  * Message id of a `cp_agent_message` from `senderThreadId`. It sits in the
  * held-send namespace, so a busy recipient starts it like a held send.
