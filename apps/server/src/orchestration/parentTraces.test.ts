@@ -1445,6 +1445,145 @@ it.effect("a user's reply on a Status line resets the instruction limit", () =>
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+/** A coordinator turn that starts from a user message and stays open. */
+const coordinating = Effect.gen(function* () {
+  const f = yield* makeFixture;
+  yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+  yield* f.beginTurn(COORDINATOR, TurnId.make("long"));
+  const send = (label: string) => f.send(COORDINATOR, f.manager, "Instruction " + label);
+  const work = (label: string) => f.finishTurn(f.manager, TurnId.make("work-" + label), "Done");
+  const refusal = (label: string) => send(label).pipe(Effect.flip, Effect.map(String));
+  return { ...f, send, work, refusal };
+});
+const instructionLayer = Layer.merge(RemoteAgentsLocalOnly, EngineLayer);
+
+it.effect("finished instructions free their slots through a long day of work", () =>
+  Effect.gen(function* () {
+    const f = yield* coordinating;
+    for (let i = 0; i < 100; i++) {
+      yield* f.send("" + i);
+      yield* f.work("" + i);
+      yield* TestClock.adjust("10 minutes");
+    }
+    assert.lengthOf(yield* f.userMessages(f.manager), 100);
+  }).pipe(Effect.provide(instructionLayer)),
+);
+
+it.effect("a fast loop of finished instructions stops at 32 within 60 minutes", () =>
+  Effect.gen(function* () {
+    const f = yield* coordinating;
+    for (let i = 0; i < 32; i++) {
+      yield* f.send("" + i);
+      yield* f.work("" + i);
+      yield* TestClock.adjust("1 minute");
+    }
+    const refused = yield* f.refusal("32");
+    assert.include(refused, "32 instructions to this agent in the last 60 minutes");
+    assert.include(refused, "The next slot opens at 2026-09-28T13:00:00.000Z");
+    assert.include(refused, "Nothing was sent");
+    // A report starts another coordinator turn. It does not reset the count.
+    yield* f.endTurn(COORDINATOR, TurnId.make("long"), "Done");
+    const push = agentPushId(f.manager, "report");
+    yield* f.startTurn(
+      COORDINATOR,
+      MessageId.make(push),
+      { kind: "agent", threadId: f.manager, replyPath: [COORDINATOR, f.manager] },
+      push,
+    );
+    yield* f.beginTurn(COORDINATOR, TurnId.make("report"));
+    assert.include(yield* f.refusal("32"), "in the last 60 minutes");
+    yield* TestClock.setTime(Date.parse("2026-09-28T12:59:59.999Z"));
+    assert.include(yield* f.refusal("32"), "in the last 60 minutes");
+    yield* TestClock.setTime(Date.parse("2026-09-28T13:00:00.000Z"));
+    yield* f.send("32");
+    assert.include(yield* f.refusal("33"), "The next slot opens at 2026-09-28T13:01:00.000Z");
+    assert.lengthOf(yield* f.userMessages(f.manager), 33);
+    yield* f.endTurn(COORDINATOR, TurnId.make("report"), "Done");
+    yield* f.startTurn(COORDINATOR, MessageId.make("human-again"));
+    yield* f.beginTurn(COORDINATOR, TurnId.make("again"));
+    yield* f.send("33");
+  }).pipe(Effect.provide(instructionLayer)),
+);
+
+it.effect("waiting and running instructions keep their slots for as long as they take", () =>
+  Effect.gen(function* () {
+    const f = yield* coordinating;
+    yield* f.send("0");
+    yield* f.beginTurn(f.manager, TurnId.make("work-0"));
+    for (let i = 1; i < 32; i++) yield* f.send("" + i);
+    yield* TestClock.adjust("5 hours");
+    const refused = yield* f.refusal("32");
+    assert.include(refused, "32 unfinished instructions");
+    assert.include(refused, "Nothing was sent");
+    assert.lengthOf(yield* f.userMessages(f.manager), 32);
+    // One slot opens. Only one of the concurrent senders may take it.
+    yield* f.endTurn(f.manager, TurnId.make("work-0"), "", "error", "Provider failed");
+    const raced = yield* Effect.all(
+      ["a", "b", "c"].map((label) => Effect.exit(f.send(label))),
+      { concurrency: 3 },
+    );
+    assert.lengthOf(
+      raced.filter((exit) => exit._tag === "Success"),
+      1,
+    );
+    assert.lengthOf(yield* f.userMessages(f.manager), 33);
+  }).pipe(Effect.provide(instructionLayer)),
+);
+
+it.effect("a linked instruction keeps its slot until its result arrives", () =>
+  Effect.gen(function* () {
+    const manager = ThreadId.make("linked-manager");
+    const record = makeRecord({
+      manager: true,
+      threadId: manager,
+      homeProjectId: PROJECT,
+      creatorThreadId: COORDINATOR,
+    });
+    const sent: string[] = [];
+    const f = yield* makeFixture.pipe(
+      Effect.provide(
+        Layer.mock(RemoteAgents)({
+          ...localOnlyRemoteAgents,
+          find: () => Effect.succeed([record]),
+          send: (_, input) =>
+            Effect.sync(() => {
+              sent.push(`cp-remote-send:${manager}:${input.receiptId}`);
+              return { queued: true };
+            }),
+        }),
+      ),
+    );
+    const send = (i: number) => f.send(COORDINATOR, manager, "Instruction " + i);
+    let turn = TurnId.make("human");
+    yield* f.startTurn(COORDINATOR, MessageId.make("human"));
+    yield* f.beginTurn(COORDINATOR, turn);
+    const report = Effect.fn(function* (message: string, outcome = "") {
+      yield* f.endTurn(COORDINATOR, turn, "Done");
+      const push = agentPushId(manager, `${message}:${record.machineId}@${NOW}${outcome}`);
+      yield* f.startTurn(
+        COORDINATOR,
+        MessageId.make(push),
+        { kind: "agent", threadId: manager, replyPath: [COORDINATOR, manager] },
+        push,
+      );
+      turn = TurnId.make("report-" + message + outcome);
+      yield* f.beginTurn(COORDINATOR, turn);
+    });
+    for (let i = 0; i < 32; i++) yield* send(i);
+    yield* TestClock.adjust("5 hours");
+    const refused = Effect.map(Effect.flip(send(32)), String);
+    assert.include(yield* refused, "32 unfinished instructions");
+    // Nobody knows how these ended, so they still hold their slots.
+    yield* report(sent[0]!, ":lost");
+    yield* report(sent[1]!, ":unverified");
+    assert.include(yield* refused, "32 unfinished instructions");
+    yield* report(sent[2]!);
+    yield* send(32);
+    assert.include(String(yield* Effect.flip(send(33))), "32 unfinished instructions");
+    assert.lengthOf(sent, 33);
+  }).pipe(Effect.provide(instructionLayer)),
+);
+
 for (const version of ["no evidence", "no peer limits", "139 and 140"] as const) {
   it.effect(
     `routes instructions without peer budget to a linked manager (peer: ${version})`,
@@ -1876,6 +2015,8 @@ for (const uncertain of [false, true])
                 Effect.gen(function* () {
                   assert.equal(input.revisionOf, turnId);
                   assert.isUndefined(input.coordinatorInstruction);
+                  // Its result is found by the claim in this id.
+                  assert.match(input.receiptId ?? "", /^answer-/);
                   messages.push(input.text);
                   if (messages.length === 1)
                     return yield* new RemoteAgentError({ detail: "Refused", turnRefused: true });

@@ -1,0 +1,174 @@
+import type { EventId, MessageId, ThreadId, TurnId } from "@cp/contracts";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import {
+  AGENT_STOP_PREFIX,
+  agentPushId,
+  agentSendId,
+} from "../../../orchestration/agentProtocol.ts";
+import { answerClaim } from "../../../orchestration/managedClarification.ts";
+import { supersededId } from "../../../orchestration/resultHandover.ts";
+
+/** Unfinished instructions one coordinator may have with one agent. */
+export const INSTRUCTION_LIMIT = 32;
+/** New instructions, finished or not, one coordinator may send one agent per window. */
+export const INSTRUCTION_RATE_LIMIT = 32;
+export const INSTRUCTION_RATE_WINDOW_MS = 60 * 60 * 1000;
+
+// Every message sent under a claim carries the claim in its id, so what became
+// of it can be looked up without a stored link. A message sent any other way
+// has no such id and counts as unfinished until the next user message.
+const instructionCommand = "cp-managed-send:instruction-";
+const answerCommand = "cp-managed-send:answer-";
+
+/** Command id of a local send under `claim`. */
+export const claimedCommandId = (claim: EventId, answer: boolean) =>
+  (answer ? answerCommand : instructionCommand) + claim;
+/** Message id of a local send that starts at once. A queued one is built from its command id. */
+export const claimedMessageId = (target: ThreadId, claim: EventId) =>
+  `agent-message:${target}:${claim}`;
+/** Receipt id of a linked answer to a report. `cp-remote-send:<target>:` precedes it. */
+export const claimedAnswerReceipt = (claim: EventId) => `answer-${claim}`;
+
+/**
+ * What a coordinator already sent an agent since the last user message.
+ *
+ * A claim is finished only when a durable record says so: its result was
+ * delivered, its own turn ended, or it was dropped or never started. Queued,
+ * running, unverified, lost and unknown sends all lack one and stay unfinished.
+ * That evidence is read only once the claims alone could reach the limit, so
+ * `unfinished` is an upper bound below it.
+ *
+ * Returns no row when `active` is no longer the coordinator's running turn.
+ */
+export function instructionWindow(
+  sql: SqlClient.SqlClient,
+  sender: ThreadId,
+  target: ThreadId,
+  active: TurnId,
+  parent: MessageId,
+  key: string,
+  /** Claims after this time count toward the rate limit. */
+  since: string,
+) {
+  const push = agentPushId(target, "");
+  const remote = `cp-remote-send:${target}:`;
+  // Eligibility is built once per call. CROSS JOIN keeps accepted steers on the
+  // outside so SQLite looks up each associated turn by (thread_id, turn_id).
+  // The unary + keeps receipt lookups on their key instead of an index built on status.
+  return sql<{
+    reset: string | null;
+    last: string | null;
+    unfinished: number;
+    recent: number;
+    rateSlot: string | null;
+    duplicate: number;
+    refusedAnswer: string | null;
+  }>`
+      WITH current_turn AS (
+        SELECT t.row_id FROM projection_thread_sessions s
+        JOIN projection_turns t ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id
+        WHERE s.thread_id=${sender} AND s.active_turn_id=${active} AND t.state='running'
+      ), boundary AS (
+        SELECT m.message_id FROM projection_thread_messages m
+        WHERE m.thread_id=${sender} AND m.role='user'
+          AND (json_extract(m.source_json,'$.kind')='remote-user' OR
+            (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
+              (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
+                OR m.message_id GLOB 'cp-status:*:question:*'
+                OR m.message_id GLOB 'cp-status:*:line:*')))
+          AND m.message_id IN (
+            SELECT t.pending_message_id FROM projection_turns t
+            WHERE t.thread_id=${sender} AND t.turn_id IS NOT NULL
+              AND t.row_id <= (SELECT row_id FROM current_turn)
+            UNION
+            SELECT json_extract(a.payload_json,'$.requestId')
+            FROM projection_thread_activities a CROSS JOIN projection_turns t
+              ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
+            WHERE a.thread_id=${sender} AND a.kind='provider.user-steer.accepted'
+              AND t.row_id <= (SELECT row_id FROM current_turn)
+          )
+        ORDER BY m.rowid DESC LIMIT 1
+      ), claims AS MATERIALIZED (
+        SELECT c.rowid AS position, c.activity_id AS id, c.created_at,
+          json_extract(c.payload_json,'$.key') AS key,
+          json_extract(c.payload_json,'$.parent') AS parent,
+          refused.command_id AS refused,
+          refused.command_id IS NULL
+            AND json_extract(c.payload_json,'$.reset') IS (SELECT message_id FROM boundary) AS live
+        FROM projection_thread_activities c LEFT JOIN orchestration_command_receipts refused
+          ON refused.command_id='cp-instruction-refused:' || c.activity_id AND refused.status='accepted'
+        WHERE c.thread_id=${sender} AND c.kind='agent-instruction.claim'
+          AND json_extract(c.payload_json,'$.target')=${target}
+      ), sent AS MATERIALIZED (
+        SELECT c.id AS claim, prefix.column1 || c.id AS message
+        FROM claims c CROSS JOIN (VALUES
+          (${claimedMessageId(target, "" as EventId)}),
+          (${agentSendId(target, `managed-v2:${instructionCommand}`)}),
+          (${agentSendId(target, `managed-v2:${answerCommand}`)}),
+          (${remote + "instruction-"}),
+          (${remote + claimedAnswerReceipt("" as EventId)})
+        ) prefix WHERE c.live
+      ), requests AS MATERIALIZED (
+        SELECT pending_message_id AS message, max(state IN ('pending','running')) AS open
+        FROM projection_turns WHERE thread_id=${target} AND pending_message_id IS NOT NULL
+        GROUP BY pending_message_id
+      ), finished AS (
+        SELECT claim FROM sent JOIN requests USING (message) WHERE NOT open
+        UNION ALL
+        SELECT claim FROM projection_thread_activities a CROSS JOIN sent
+          ON sent.message=json_extract(a.payload_json,'$.messageId')
+        WHERE a.thread_id=${target} AND a.kind='agent-send.dropped'
+        UNION ALL
+        SELECT claim FROM projection_thread_activities a CROSS JOIN sent
+          ON sent.message=json_extract(a.payload_json,'$.requestId')
+        WHERE a.thread_id=${target} AND a.kind='provider.turn.start.failed'
+          AND json_extract(a.payload_json,'$.deliveryHeld') IS NULL
+          AND json_extract(a.payload_json,'$.resultDelivery') IS NULL
+        UNION ALL
+        -- A linked result's id continues with its placement after a colon.
+        SELECT claim FROM sent CROSS JOIN orchestration_command_receipts r
+          ON r.command_id >= ${push} || sent.message AND r.command_id < ${push} || sent.message || ';'
+        WHERE r.command_id NOT GLOB '*:lost' AND r.command_id NOT GLOB '*:unverified'
+        UNION ALL
+        SELECT claim FROM sent CROSS JOIN (VALUES
+          (${supersededId("")}), ('cp-remote-dismissed:'), ('cp-queued-handoff-blocked:')
+        ) ending CROSS JOIN orchestration_command_receipts r
+          ON r.command_id = ending.column1 || sent.message
+        WHERE +r.status='accepted'
+        UNION ALL
+        -- Stopped before a turn adopted it.
+        SELECT claim FROM sent CROSS JOIN orchestration_command_receipts r
+          ON r.command_id=${`${AGENT_STOP_PREFIX}${sender}:${target}:`} || sent.message
+        WHERE +r.status='accepted'
+          AND NOT EXISTS (SELECT 1 FROM requests WHERE requests.message=sent.message AND open)
+        UNION ALL
+        -- An answer to a running agent joins the turn that asked.
+        SELECT claim FROM sent CROSS JOIN projection_thread_messages m ON m.message_id=sent.message
+          CROSS JOIN projection_turns t ON t.thread_id=${target}
+            AND t.turn_id=json_extract(m.source_json,'$.answerTurnId')
+        WHERE t.state IN ('completed','error','interrupted')
+        UNION ALL
+        SELECT c.id FROM claims c CROSS JOIN projection_thread_activities a
+          ON a.activity_id=${`cp-confirmed:${answerClaim(target, "" as MessageId)}`} || c.parent
+          CROSS JOIN orchestration_command_receipts r
+          ON r.command_id >= ${push} || json_extract(a.payload_json,'$.assignment')
+            AND r.command_id < ${push} || json_extract(a.payload_json,'$.assignment') || ';'
+        WHERE c.live AND json_extract(a.payload_json,'$.claim')=c.id
+          AND r.command_id NOT GLOB '*:lost' AND r.command_id NOT GLOB '*:unverified'
+      )
+      SELECT (SELECT message_id FROM boundary) AS reset,
+        (SELECT id FROM claims ORDER BY position DESC LIMIT 1) AS last,
+        CASE WHEN count(*) FILTER (WHERE live) < ${INSTRUCTION_LIMIT} THEN count(*) FILTER (WHERE live)
+          ELSE (SELECT count(*) FROM claims WHERE live AND id NOT IN (SELECT claim FROM finished))
+        END AS unfinished,
+        count(*) FILTER (WHERE live AND created_at > ${since}) AS recent,
+        -- Once this one leaves the window, the rate limit has room again.
+        (SELECT created_at FROM claims WHERE live
+          ORDER BY created_at DESC LIMIT 1 OFFSET ${INSTRUCTION_RATE_LIMIT - 1}) AS "rateSlot",
+        max(CASE WHEN refused IS NOT NULL AND key=${key} AND parent=${parent} THEN (
+            SELECT json_extract(a.payload_json,'$.revisionOf') FROM projection_thread_activities a
+            WHERE a.activity_id=refused AND a.kind='agent-instruction.refused'
+          ) END) AS "refusedAnswer",
+        count(*) FILTER (WHERE refused IS NULL AND key=${key}) AS duplicate
+      FROM claims HAVING EXISTS (SELECT 1 FROM current_turn)`;
+}

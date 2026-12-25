@@ -99,6 +99,15 @@ import { ProjectionThreadMessageRepository } from "../../../persistence/Services
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
+  claimedAnswerReceipt,
+  claimedCommandId,
+  claimedMessageId,
+  INSTRUCTION_LIMIT,
+  INSTRUCTION_RATE_LIMIT,
+  INSTRUCTION_RATE_WINDOW_MS,
+  instructionWindow,
+} from "./instructionWindow.ts";
+import {
   PeerAmbiguousError,
   PeerBudgetExhaustedError,
   PeerMessagingUnavailableError,
@@ -175,64 +184,6 @@ const encodeManagedSendKey = Schema.encodeEffect(Schema.fromJsonString(Schema.Un
 
 const isOpenRemote = (record: RemoteAgentRecord) =>
   record.state === "open" || record.state === "pending";
-
-// Build eligibility once per claim. CROSS JOIN keeps accepted steers on the
-// outside so SQLite looks up each associated turn by (thread_id, turn_id).
-export function instructionWindow(
-  sql: SqlClient.SqlClient,
-  sender: ThreadId,
-  target: ThreadId,
-  active: TurnId,
-  parent: MessageId,
-  key: string,
-) {
-  return sql<{
-    reset: string | null;
-    serial: number;
-    used: number;
-    duplicate: number;
-    refusedAnswer: string | null;
-  }>`
-      WITH current_turn AS (
-        SELECT t.row_id FROM projection_thread_sessions s
-        JOIN projection_turns t ON t.thread_id=s.thread_id AND t.turn_id=s.active_turn_id
-        WHERE s.thread_id=${sender} AND s.active_turn_id=${active} AND t.state='running'
-      ), boundary AS (
-        SELECT m.message_id FROM projection_thread_messages m
-        WHERE m.thread_id=${sender} AND m.role='user'
-          AND (json_extract(m.source_json,'$.kind')='remote-user' OR
-            (m.source_json IS NULL AND m.message_id NOT GLOB 'agent-*' AND
-              (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
-                OR m.message_id GLOB 'cp-status:*:question:*'
-                OR m.message_id GLOB 'cp-status:*:line:*')))
-          AND m.message_id IN (
-            SELECT t.pending_message_id FROM projection_turns t
-            WHERE t.thread_id=${sender} AND t.turn_id IS NOT NULL
-              AND t.row_id <= (SELECT row_id FROM current_turn)
-            UNION
-            SELECT json_extract(a.payload_json,'$.requestId')
-            FROM projection_thread_activities a CROSS JOIN projection_turns t
-              ON t.thread_id=a.thread_id AND t.turn_id=a.turn_id
-            WHERE a.thread_id=${sender} AND a.kind='provider.user-steer.accepted'
-              AND t.row_id <= (SELECT row_id FROM current_turn)
-          )
-        ORDER BY m.rowid DESC LIMIT 1
-      )
-      SELECT (SELECT message_id FROM boundary) AS reset,
-        count(*) AS serial,
-        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.reset') IS (SELECT message_id FROM boundary)) AS used,
-        max(CASE WHEN refused.command_id IS NOT NULL AND json_extract(payload_json,'$.key')=${key}
-          AND json_extract(payload_json,'$.parent')=${parent} THEN (
-            SELECT json_extract(a.payload_json,'$.revisionOf') FROM projection_thread_activities a
-            WHERE a.activity_id=refused.command_id AND a.kind='agent-instruction.refused'
-          ) END) AS refusedAnswer,
-        count(*) FILTER (WHERE refused.command_id IS NULL AND json_extract(payload_json,'$.key')=${key}) AS duplicate
-      FROM projection_thread_activities LEFT JOIN orchestration_command_receipts refused
-        ON refused.command_id='cp-instruction-refused:' || activity_id AND refused.status='accepted'
-      WHERE thread_id=${sender} AND kind='agent-instruction.claim'
-        AND json_extract(payload_json,'$.target')=${target}
-      HAVING EXISTS (SELECT 1 FROM current_turn)`;
-}
 
 const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
@@ -365,14 +316,14 @@ const make = Effect.gen(function* () {
       cause: new Error("Unverified follow-up"),
     });
 
-  const instructionLimit = 32;
   const instructionDenied = (reason: string) => {
     const detail = reason + " Nothing was sent. Check delivery receipts before continuing.";
     return new ThreadSendFailedError({ detail, cause: new Error(detail) });
   };
 
-  // A report can prompt several independent instructions. Bound that fan-out even
-  // across reports and restarts. Only an adopted human request resets the window.
+  // A report can prompt several independent instructions. Bound the unfinished ones,
+  // and how fast new ones follow, even across reports and restarts. Only an adopted
+  // human request resets both.
   const claimInstruction = Effect.fn("ThreadsToolkit.claimInstruction")(function* (
     sender: ThreadId,
     target: ThreadId,
@@ -390,23 +341,41 @@ const make = Effect.gen(function* () {
     const key = yield* digest([sender, target, active, text.trim()]);
     // Concurrent distinct sends can observe the same next slot. Re-read only
     // after a confirmed collision, never after an uncertain dispatch.
-    const exhausted = () =>
-      instructionDenied(
-        `The coordinator reached ${instructionLimit} instructions to this agent. A new user message to the coordinator resets this limit.`,
-      );
-    for (let attempt = 0; attempt < instructionLimit; attempt++) {
+    for (let attempt = 0; attempt < INSTRUCTION_LIMIT; attempt++) {
+      const now = yield* DateTime.now;
       const [window] = yield* toSendFailure(
-        instructionWindow(sql, sender, target, active, parent, key),
+        instructionWindow(
+          sql,
+          sender,
+          target,
+          active,
+          parent,
+          key,
+          DateTime.formatIso(DateTime.subtract(now, { milliseconds: INSTRUCTION_RATE_WINDOW_MS })),
+        ),
       );
       if (!window) return yield* instructionDenied("The coordinator turn is no longer active.");
       if (window.duplicate)
         return yield* instructionDenied("This instruction was already claimed for this request.");
-      if (window.used >= instructionLimit) return yield* exhausted();
+      if (window.unfinished >= INSTRUCTION_LIMIT)
+        return yield* instructionDenied(
+          `This agent already has ${window.unfinished} unfinished instructions from the coordinator, and the limit is ${INSTRUCTION_LIMIT}. A slot opens when one of them finishes. A new user message to the coordinator resets this limit.`,
+        );
+      if (window.recent >= INSTRUCTION_RATE_LIMIT && window.rateSlot) {
+        const opens = DateTime.add(DateTime.makeUnsafe(window.rateSlot), {
+          milliseconds: INSTRUCTION_RATE_WINDOW_MS,
+        });
+        return yield* instructionDenied(
+          `The coordinator sent ${window.recent} instructions to this agent in the last 60 minutes, and the limit is ${INSTRUCTION_RATE_LIMIT}, finished or not. The next slot opens at ${DateTime.formatIso(opens)}. A new user message to the coordinator resets this limit.`,
+        );
+      }
       // Contenders for the same slot share a command receipt. Only the winner
       // may deliver, even if the process exits before the receiver acknowledges.
       const id = EventId.make(yield* randomUuid);
-      const createdAt = DateTime.formatIso(yield* DateTime.now);
-      const slot = yield* digest([sender, target, window.reset, window.serial]);
+      const createdAt = DateTime.formatIso(now);
+      // Each slot follows the claim before it. Unlike a count, that stays unique
+      // after retention removes old claims.
+      const slot = yield* digest([sender, target, window.reset, window.last]);
       const receipt = yield* toSendFailure(
         engine.dispatch({
           type: "thread.activity.append",
@@ -435,7 +404,7 @@ const make = Effect.gen(function* () {
       if (event.payload.activity.id === id)
         return { key: id, turnId: active, refusedAnswer: window.refusedAnswer };
     }
-    return yield* exhausted();
+    return yield* instructionDenied("Too many instructions were sent to this agent at once.");
   });
 
   const releaseRefused = (
@@ -1443,6 +1412,9 @@ const make = Effect.gen(function* () {
             }
           : {}),
         assignmentContext: input.assignmentContext,
+        ...(reply.completedAnswer && reply.reservation
+          ? { receiptId: claimedAnswerReceipt(reply.reservation.key) }
+          : {}),
         ...(reply.completedAnswer && !reply.reservation
           ? {
               ...attemptId(reply),
@@ -1879,7 +1851,11 @@ const make = Effect.gen(function* () {
               kind: "agent-reply.clarification-confirmed",
               tone: "info",
               summary: "Linked manager received the answer",
-              payload: { target: toId, ...claimed.route.requiredAnswer },
+              payload: {
+                target: toId,
+                claim: claimed.reservation.key,
+                ...claimed.route.requiredAnswer,
+              },
               turnId: claimed.claim.turnId,
               createdAt,
             },
@@ -2622,17 +2598,20 @@ const make = Effect.gen(function* () {
             binding = ids;
           }
         }
+        const claim = (reply.instruction ?? reply.reservation)?.key;
         const id = binding
           ? binding.messageId
           : queued
             ? agentSendId(target.id, yield* randomUuid)
-            : yield* mintId("agent-message", target.id);
+            : claim
+              ? claimedMessageId(target.id, claim)
+              : yield* mintId("agent-message", target.id);
         const parent = "parent" in reply ? reply.parent : undefined;
         const commandId = CommandId.make(
           binding
             ? binding.startCommandId
-            : reply.instruction
-              ? "cp-managed-send:instruction-" + reply.instruction.key
+            : claim
+              ? claimedCommandId(claim, !reply.instruction)
               : parent
                 ? "cp-managed-send:" +
                   (yield* crypto
