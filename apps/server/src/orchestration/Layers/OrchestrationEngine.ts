@@ -109,7 +109,7 @@ import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreato
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
-import { recordWaitingStart, syncedToDisk } from "../waitingStarts.ts";
+import { recordWaitingStart } from "../waitingStarts.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -909,7 +909,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
             break;
           }
         }
-        const transaction = sql
+        const committedCommand = yield* sql
           .withTransaction(
             Effect.gen(function* () {
               const command = envelope.command;
@@ -1758,13 +1758,6 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               ),
             ),
           );
-
-        // An accepted message must outlive a power failure, or nobody hears of it again.
-        const committedCommand = yield* eventBases.some(
-          (event) => event.type === "thread.message-sent" && event.payload.role === "user",
-        )
-          ? syncedToDisk(sql, transaction)
-          : transaction;
 
         if (committedCommand.stagedReadModel !== null) {
           commandReadModelStore.commitStage(committedCommand.stagedReadModel);

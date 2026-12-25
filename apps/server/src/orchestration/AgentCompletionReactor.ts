@@ -1117,6 +1117,8 @@ export const make = Effect.gen(function* () {
   const obsoleteRequest = Effect.fn("AgentCompletionReactor.obsoleteRequest")(function* (
     project: ActiveProject | null,
     delivery: WaitingMessage,
+    /** The message was sent at once instead of queued, so its id says nothing about its kind. */
+    direct = false,
   ) {
     if (delivery.messageId.startsWith(recoveryPrefix)) {
       if (!project || project.assistant.coordinatorThreadId !== delivery.threadId) return true;
@@ -1136,7 +1138,7 @@ export const make = Effect.gen(function* () {
     }
     const source = delivery.source;
     if (
-      !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
+      (!direct && !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX)) ||
       source?.kind !== "agent" ||
       !source.replyTo ||
       source.replyTo !== source.threadId
@@ -1179,6 +1181,9 @@ export const make = Effect.gen(function* () {
     const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
     if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
     const sender = yield* getThread(source.threadId);
+    // Any agent may message one it created. An agent on another machine is not known here.
+    if (direct && (!sender || creator === source.threadId))
+      return !!sender && (sender.deletedAt ?? sender.archivedAt ?? sender.settledAt) !== null;
     if (!sender && Option.isSome(remoteStore)) {
       const remote = Option.getOrNull(yield* remoteStore.value.get(source.threadId));
       if (remote || creator === source.threadId) {
@@ -1503,6 +1508,7 @@ export const make = Effect.gen(function* () {
           return yield* obsoleteRequest(
             project && assistant ? { id: project.projectId, assistant } : null,
             message,
+            !message.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX),
           );
         }),
     }).pipe(warnOnFailure("waiting messages not recovered", {}));

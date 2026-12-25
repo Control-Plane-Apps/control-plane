@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   MessageId,
   ProjectId,
   ProviderDriverKind,
@@ -191,7 +192,9 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   readonly before: (fake: FakeProvider) => Effect.Effect<A, E, R>;
   readonly whileDown?: Effect.Effect<unknown, SqlError, SqlClient.SqlClient>;
   /** Kills the second server as well, once this is done. `after` then runs on a third. */
-  readonly killedAgain?: (fake: FakeProvider) => Effect.Effect<void>;
+  readonly killedAgain?: (
+    fake: FakeProvider,
+  ) => Effect.Effect<unknown, SqlError, SqlClient.SqlClient>;
   /** Threads that already have a provider session when the server recovers. */
   readonly live?: ReadonlySet<ThreadId>;
   readonly hangAfter?: (step: Step, threadId: string) => boolean;
@@ -302,12 +305,13 @@ const send = (
   options: {
     readonly attachments?: ReadonlyArray<ChatAttachment>;
     readonly runtimeMode?: "full-access" | "approval-required";
+    readonly commandId?: string;
   } = {},
 ) =>
   Effect.gen(function* () {
     yield* (yield* OrchestrationEngineService).dispatch({
       type: "thread.turn.start",
-      commandId: commandId("send"),
+      commandId: options.commandId ? CommandId.make(options.commandId) : commandId("send"),
       threadId,
       message: {
         messageId: MessageId.make(id),
@@ -751,23 +755,122 @@ describe("messages waiting when the server is killed", () => {
     }),
   );
 
-  it.live("reports an instruction from a manager that is gone", () => {
+  // Sent at once, or queued while the agent was busy. Only the second has an id of its own kind.
+  for (const [form, prefix] of [
+    ["direct", "mcp-agent-message:"],
+    ["queued", "cp-send:reportee:"],
+  ] as const) {
     const reportee = ThreadId.make("reportee");
-    const id = `cp-send:${reportee}:ask`;
+    const id = `${prefix}ask`;
+    const fromManager = { kind: "agent" as const, threadId: OTHER, replyTo: OTHER };
+
+    it.live(`reports a ${form} instruction from a manager that is gone`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          createThread(reportee, OTHER).pipe(
+            Effect.andThen(send(reportee, id, undefined, fromManager)),
+          ),
+        whileDown: change(
+          (sql) =>
+            sql`UPDATE projection_threads SET archived_at = ${createdAt} WHERE thread_id = ${OTHER}`,
+        ),
+        after: (fake) => expectReported(fake, reportee, id),
+      }),
+    );
+  }
+
+  it.live("sends a direct instruction from an agent to the agent it created", () => {
+    const reportee = ThreadId.make("reportee");
     return killAndRestart({
       reactors: false,
       before: () =>
-        Effect.gen(function* () {
-          yield* createThread(reportee, OTHER);
-          yield* send(reportee, id, undefined, { kind: "agent", threadId: OTHER, replyTo: OTHER });
-        }),
-      whileDown: change(
-        (sql) =>
-          sql`UPDATE projection_threads SET archived_at = ${createdAt} WHERE thread_id = ${OTHER}`,
-      ),
-      after: (fake) => expectReported(fake, reportee, id),
+        createThread(reportee, OTHER).pipe(
+          Effect.andThen(
+            send(reportee, "direct", undefined, {
+              kind: "agent",
+              threadId: OTHER,
+              replyTo: OTHER,
+            }),
+          ),
+        ),
+      after: (fake) => expectSentOnce(fake, reportee, "direct"),
     });
   });
+
+  for (const form of ["direct", "queued"] as const)
+    for (const turn of ["cut off by the crash", "finished before it"] as const)
+      it.live(`handles a ${form} instruction whose sending turn was ${turn}`, () => {
+        const command = "cp-managed-send:instruction-claim";
+        const id =
+          form === "direct" ? "mcp-agent-message:ask" : `cp-send:${WORKER}:managed-v2:${command}`;
+        return killAndRestart({
+          reactors: false,
+          before: () =>
+            Effect.gen(function* () {
+              yield* send(COORDINATOR, "work");
+              yield* setSession(COORDINATOR, "running", "sending");
+              yield* (yield* OrchestrationEngineService).dispatch({
+                type: "thread.activity.append",
+                commandId: commandId("claim"),
+                threadId: COORDINATOR,
+                activity: {
+                  id: EventId.make("claim"),
+                  kind: "agent-instruction.claim",
+                  tone: "info",
+                  summary: "Reserved a coordinator instruction",
+                  payload: { target: WORKER },
+                  turnId: TurnId.make("sending"),
+                  createdAt,
+                },
+                createdAt,
+              });
+              if (form === "queued") {
+                yield* (yield* OrchestrationEngineService).dispatch({
+                  type: "thread.message.user.append",
+                  commandId: CommandId.make(command),
+                  threadId: WORKER,
+                  message: {
+                    messageId: MessageId.make(id),
+                    text: `text of ${id}`,
+                    attachments: [],
+                    source: ask,
+                  },
+                  createdAt,
+                });
+                yield* send(WORKER, id, undefined, ask);
+              } else yield* send(WORKER, id, undefined, ask, { commandId: command });
+              if (turn === "finished before it") yield* setSession(COORDINATOR, "ready");
+            }),
+          after: (fake) =>
+            Effect.gen(function* () {
+              if (turn === "finished before it") return yield* expectSentOnce(fake, WORKER, id);
+              yield* expectReported(fake, WORKER, id);
+              const told = sentTo(fake, COORDINATOR).filter((text) =>
+                text.includes(`threadId ${WORKER}`),
+              );
+              assert.lengthOf(told, 1);
+            }),
+        });
+      });
+
+  it.live("keeps a message of a Project that is being moved until the move is over", () =>
+    killAndRestart({
+      reactors: false,
+      before: () => send(WORKER, "user"),
+      whileDown: change(
+        (sql) =>
+          sql`INSERT INTO project_move_fences (project_id, move_id) VALUES (${PROJECT}, 'move')`,
+      ),
+      killedAgain: (fake) =>
+        Effect.gen(function* () {
+          assert.deepStrictEqual(fake.sent, []);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+          yield* change((sql) => sql`DELETE FROM project_move_fences`);
+        }),
+      after: (fake) => expectSentOnce(fake, WORKER, "user"),
+    }),
+  );
 
   it.live("leaves out a message an older release ran in between", () =>
     killAndRestart({

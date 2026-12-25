@@ -13,8 +13,10 @@
  *
  * So a row without a stamp proves the provider never saw the message, and it can
  * be sent under its own id. A stamped one may have arrived. It is reported, never
- * repeated. Both writes are synced to disk, since the normal mode may lose the
- * last commits when the power fails.
+ * repeated. This holds for a killed or crashed process. A power failure can take
+ * the last commits with it: a message together with its row, or a stamp alone,
+ * and then a message may be sent twice. Syncing each write would close that, but
+ * it blocks the main thread for milliseconds per message.
  */
 import {
   AGENT_PUSH_MESSAGE_PREFIX,
@@ -36,40 +38,16 @@ import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import type { ProjectionThreadMessageRepositoryShape } from "../persistence/Services/ProjectionThreadMessages.ts";
-import { AGENT_DELIVERY_RETRY_PREFIX, MANAGER_PHASE_PREFIX } from "./agentProtocol.ts";
+import {
+  AGENT_DELIVERY_RETRY_PREFIX,
+  AGENT_SEND_MESSAGE_PREFIX,
+  MANAGER_PHASE_PREFIX,
+} from "./agentProtocol.ts";
+import { instructionBlock } from "./coordinatorInstruction.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
 /** A message that takes the server down on every start is given up after this many resends. */
 const MAX_RESENDS = 3;
-
-const setSync = (sql: SqlClient.SqlClient, mode: "FULL" | "NORMAL") =>
-  sql`PRAGMA synchronous = ${sql.literal(mode)}`.pipe(
-    Effect.ignore({ log: true, message: "could not change when commits reach the disk" }),
-  );
-
-const syncing = new WeakMap<SqlClient.SqlClient, { count: number }>();
-
-/**
- * Runs `effect` with its commits on disk before it returns. SQLite syncs the
- * whole log, so every earlier commit is safe as well. Never call this inside a
- * transaction: SQLite cannot change the mode there.
- */
-export const syncedToDisk = <A, E, R>(sql: SqlClient.SqlClient, effect: Effect.Effect<A, E, R>) => {
-  const users = syncing.get(sql) ?? { count: 0 };
-  syncing.set(sql, users);
-  return Effect.acquireUseRelease(
-    Effect.suspend(() => {
-      users.count += 1;
-      return users.count === 1 ? setSync(sql, "FULL") : Effect.void;
-    }),
-    () => effect,
-    () =>
-      Effect.suspend(() => {
-        users.count -= 1;
-        return users.count === 0 ? setSync(sql, "NORMAL") : Effect.void;
-      }),
-  );
-};
 
 /** Keeps the rows in step with an event, inside the transaction that commits it. */
 export const recordWaitingStart = Effect.fnUntraced(function* (
@@ -111,12 +89,10 @@ export const markHandedOver = (
   sequence: number,
 ) =>
   DateTime.now.pipe(
-    Effect.flatMap((now) =>
-      syncedToDisk(
-        sql,
+    Effect.flatMap(
+      (now) =>
         sql`UPDATE waiting_turn_starts SET handed_over_at = ${DateTime.formatIso(now)}
-          WHERE thread_id = ${threadId} AND message_id = ${messageId} AND sequence = ${sequence}`,
-      ),
+        WHERE thread_id = ${threadId} AND message_id = ${messageId} AND sequence = ${sequence}`,
     ),
     Effect.asVoid,
   );
@@ -129,6 +105,8 @@ interface WaitingRow {
   readonly attempts: number;
   /** The start as it was requested. Null when the thread or its event is gone. */
   readonly start: string | null;
+  /** The command that first asked for the start. */
+  readonly requestedBy: string | null;
   readonly title: string;
   readonly archivedAt: string | null;
   readonly settledAt: string | null;
@@ -156,6 +134,7 @@ const listWaitingStarts = (sql: SqlClient.SqlClient) =>
     SELECT w.thread_id AS "threadId", w.message_id AS "messageId", w.sequence,
       w.handed_over_at AS "handedOverAt", w.attempts,
       CASE WHEN t.deleted_at IS NULL AND m.role = 'user' THEN e.payload_json END AS start,
+      first.command_id AS "requestedBy",
       COALESCE(t.title, '') AS title, t.archived_at AS "archivedAt", t.settled_at AS "settledAt",
       COALESCE(t.pending_approval_count > 0 OR t.pending_user_input_count > 0, 0) AS "needsUser",
       p.deleted_at IS NOT NULL OR json_extract(p.assistant_json, '$.archivedAt') IS NOT NULL
@@ -211,6 +190,7 @@ const listWaitingStarts = (sql: SqlClient.SqlClient) =>
     LEFT JOIN projection_thread_messages m
       ON m.message_id = w.message_id AND m.thread_id = w.thread_id
     LEFT JOIN orchestration_events e ON e.sequence = w.sequence
+    LEFT JOIN orchestration_events first ON first.sequence = w.position
     ORDER BY w.position
   `;
 
@@ -235,6 +215,17 @@ const heldBack = (row: WaitingRow): string | null => {
   return null;
 };
 
+const INSTRUCTION_PREFIX = "cp-managed-send:instruction-";
+
+/** The coordinator turn's claim behind an instruction, whether it was sent at once or queued. */
+const instructionClaim = (row: WaitingRow) => {
+  const queued = `${AGENT_SEND_MESSAGE_PREFIX}${row.threadId}:managed-v2:`;
+  const command = row.messageId.startsWith(queued)
+    ? row.messageId.slice(queued.length)
+    : row.requestedBy;
+  return command?.startsWith(INSTRUCTION_PREFIX) ? command.slice(INSTRUCTION_PREFIX.length) : null;
+};
+
 export interface WaitingMessage {
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
@@ -244,6 +235,8 @@ export interface WaitingMessage {
 /**
  * Cold startup only: after orphaned sessions are settled, and before the server
  * accepts commands or its reactors run, so nothing can pass a waiting message.
+ * The engine refuses both a send and a report while a Project is being moved, so
+ * such a row stays for the next start.
  */
 export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* <E>(deps: {
   readonly sql: SqlClient.SqlClient;
@@ -366,8 +359,12 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
           detail: "The server exited before it sent this result. It is sent again.",
         },
       });
+    const claim = instructionClaim(row);
     const reason =
       heldBack(row) ??
+      (claim !== null && source?.kind === "agent"
+        ? yield* instructionBlock(sql, claim, source.threadId ?? "", threadId, true)
+        : null) ??
       ((yield* deps.obsolete({ threadId, messageId, source }))
         ? "Its sender no longer manages this agent."
         : null);
