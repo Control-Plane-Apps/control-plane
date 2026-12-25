@@ -3,10 +3,12 @@ import type {
   CommandId,
   OrchestrationProjectShell,
   OrchestrationThreadShell,
+  RemoteAgentRecord,
   TurnId,
 } from "@cp/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
+import * as Struct from "effect/Struct";
 import type * as Semaphore from "effect/Semaphore";
 import type { AgentsUnavailableError } from "./tools.ts";
 
@@ -19,6 +21,8 @@ export interface ValidatedPlacedManager {
   readonly role: "standing";
   readonly project: OrchestrationProjectShell;
   readonly environmentId: EnvironmentId;
+  /** Set for new work under a claim of its own. It does not wait for `confirmedPlacement`. */
+  readonly claimed?: boolean;
   /** The turn the manager's own machine shows as running. */
   readonly activeTurnId?: TurnId | null;
   readonly caller: Pick<
@@ -27,6 +31,19 @@ export interface ValidatedPlacedManager {
   >;
   readonly revalidate: Effect.Effect<void, AgentsUnavailableError>;
 }
+
+/**
+ * A manager's placement as it reads once its machine has answered. The home clears these
+ * marks only on its next look at the machine. Settled, stopped, held and moving ones stay so.
+ */
+export const confirmedPlacement = <
+  T extends Pick<RemoteAgentRecord, "lastPhase" | "unreachableSince">,
+>(
+  record: T,
+) => ({
+  ...Struct.omit(record, ["unreachableSince"]),
+  lastPhase: record.lastPhase === "stale" ? ("idle" as const) : record.lastPhase,
+});
 
 export interface ManagerAuthority {
   readonly validate: Effect.Effect<ValidatedPlacedManager, AgentsUnavailableError>;

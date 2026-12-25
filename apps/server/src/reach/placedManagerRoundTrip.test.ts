@@ -3523,3 +3523,148 @@ for (const worker of ["home", "peer"] as const) {
         ),
     );
 }
+
+for (const worker of ["home", "peer"] as const)
+  for (const cause of [
+    "another worker's report waits",
+    "a coordinator message waits",
+    "the report is unconfirmed",
+    "the report is closed",
+  ] as const)
+    it.effect(
+      `an answer is refused only for its own report, and new work never (${worker} worker, ${cause})`,
+      () =>
+        withTeam({ manager: "peer", worker }, (team, link) =>
+          Effect.gen(function* () {
+            const send = tell(team, "Redo part two", "answer");
+            yield* team.poll;
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            if (cause === "the report is unconfirmed") link.race.loseReply = true;
+            yield* team.poll;
+            yield* team.begin(team.manager, "review");
+            if (cause === "another worker's report waits") {
+              const { threadId: other } = yield* team.asManager(
+                team.managerTools.create({
+                  title: "Checker",
+                  message: "Check the draft",
+                  machine: worker === "peer" ? "peer" : "local",
+                }),
+              );
+              team.place(other, worker);
+              yield* team.begin(other, "check");
+              yield* team.finish(other, "check", "Checked");
+              yield* team.poll;
+            } else if (cause === "a coordinator message waits") {
+              expect(
+                yield* outcome(
+                  link.home(team.owner.send({ threadId: team.manager, message: "One more thing" })),
+                ),
+              ).toBe("sent");
+            } else if (cause === "the report is closed") {
+              yield* team.finish(team.manager, "review", "Reviewed");
+              yield* team.poll;
+              // The provider went on by itself, for example after background work.
+              yield* team.begin(team.manager, "background");
+            }
+            delete link.silent.read;
+            const listed = yield* team.asManager(team.managerTools.list());
+            expect(listed.agents.map((agent) => agent.threadId)).toContain(team.worker);
+            // New work has a claim of its own, so none of this holds it back.
+            expect(yield* tell(team, "Check part three")).toBe("sent");
+            const told = yield* send;
+            if (cause.endsWith("waits")) {
+              expect(told).toBe("sent");
+              yield* workOff(team);
+              expect(yield* team.received(team.worker, "Redo part two")).toBe(1);
+              return;
+            }
+            expect(told).toMatch(/"Writer" is still yours, but .* Nothing was sent\.$/);
+            expect(told).toContain(
+              cause === "the report is closed" ? "already closed" : "has not confirmed yet",
+            );
+            // The refusal's advice works, and the refused message never arrives by itself.
+            yield* team.finish(
+              team.manager,
+              cause === "the report is closed" ? "background" : "review",
+              "Reviewed",
+            );
+            yield* TestClock.adjust("2 minutes");
+            yield* team.poll;
+            yield* team.human(team.manager, "Go on");
+            yield* team.begin(team.manager, "next");
+            expect(yield* team.received(team.worker, "Redo part two")).toBe(0);
+            expect(yield* send).toBe("sent");
+            yield* workOff(team);
+            expect(yield* team.received(team.worker, "Redo part two")).toBe(1);
+          }),
+        ),
+    );
+
+for (const worker of ["home", "peer"] as const)
+  for (const state of ["confirmed", "unconfirmed"] as const) {
+    // RemoteAgents still refuses a linked worker until the home has confirmed its manager.
+    if (worker === "peer" && state === "unconfirmed") continue;
+    it.effect(
+      `a linked manager gives new work after a home restart while reports wait for it (${worker} worker, ${state})`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "waiting-restart-" });
+          const ids = yield* Effect.gen(function* () {
+            const link = yield* connect(dir);
+            const team = yield* makeTeam(link, yield* initializeHome(dir), {
+              manager: "peer",
+              worker,
+            });
+            yield* reviewTurn(team);
+            for (const title of ["Checker", "Reader"]) {
+              const { threadId } = yield* team.asManager(
+                team.managerTools.create({
+                  title,
+                  message: "Check the draft",
+                  machine: worker === "peer" ? "peer" : "local",
+                }),
+              );
+              team.place(threadId, worker);
+              yield* team.begin(threadId, title);
+              yield* team.finish(threadId, title, "Checked");
+              yield* team.poll;
+            }
+            return { manager: team.manager, worker: team.worker };
+          }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+
+          yield* Effect.gen(function* () {
+            const link = yield* connect(dir);
+            const store = yield* RemoteAgentStore;
+            const tools = yield* link.destination(toolsFor("peer", ids.manager));
+            const send = (message: string, as?: "answer") =>
+              outcome(link.destination(tools.send({ threadId: ids.worker, message, as })));
+            const kept = Option.getOrThrow(yield* store.get(ids.manager));
+            expect(kept.queuedSends).toHaveLength(2);
+            const set = (patch: Partial<typeof kept>) =>
+              store.update(ids.manager, () => ({ ...kept, ...patch }));
+            const mark =
+              state === "unconfirmed"
+                ? { unreachableSince: TEST_NOW, lastPhase: "stale" as const }
+                : {};
+            // Whatever really stops the manager still does.
+            yield* set({ ...mark, waitId: "hold" });
+            expect(yield* send("Correct the total")).toContain("on hold");
+            yield* set({ ...mark, stoppingAt: TEST_NOW });
+            expect(yield* send("Correct the total")).toContain("stopped or settled");
+            yield* set(mark);
+            if (state === "unconfirmed")
+              expect(yield* send("The second total", "answer")).toContain("still confirming");
+
+            expect(yield* send("Correct the total")).toBe("sent");
+            expect(yield* send("Then check the sources")).toBe("sent");
+            expect(yield* send("Correct the total")).toContain("already claimed");
+            const query = worker === "peer" ? link.peerQuery : yield* ProjectionSnapshotQuery;
+            const { thread } = Option.getOrThrow(yield* query.getThreadDetailSnapshot(ids.worker));
+            expect(
+              thread.messages.filter(({ text }) => text.includes("Correct the total")),
+            ).toHaveLength(1);
+          }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
+  }

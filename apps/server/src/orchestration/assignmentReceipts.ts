@@ -27,6 +27,9 @@ import { projectMoveFenceOwner } from "../reach/projectMoveFence.ts";
 
 const decodeContext = Schema.decodeUnknownSync(Schema.fromJsonString(AssignmentContext));
 const encodeId = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+// Every receipt ID starts with who assigned the work, to whom, and for which request.
+const receiptIdPrefix = (manager: string, target: string, request: string) =>
+  "cp-assignment-receipt:" + encodeId([manager, target, request]).slice(0, -1);
 interface Assignment {
   version: number;
   originalAction: string;
@@ -221,7 +224,17 @@ export const assignmentEvidence = (
       });
     }
     if (!requests.length) return [];
+    const journalOf = (q: Assignment) => journal.get(q.targetId) ?? q.managerId;
+    // This runs on most Project reads and covers every request the Project ever made, so
+    // look each one up by ID. Comparing them all with every receipt froze the server.
+    // IDs go on with a comma, and "-" is the next character. The unary plus keeps SQLite
+    // on the ID, since a coordinator's journal can hold most of a Project's receipts.
+    const lookups = requests.map((q) => {
+      const prefix = receiptIdPrefix(q.managerId, q.targetId, q.requestId);
+      return [prefix + ",", prefix + "-", journalOf(q)];
+    });
     const reports = yield* sql<{
+      lookup: number;
       version: number;
       assignment: string;
       owner: string | null;
@@ -233,17 +246,21 @@ export const assignmentEvidence = (
       state: string;
       evidence: string;
     }>`
-    SELECT json_extract(a.payload_json,'$.scopeVersion') AS version,
+    SELECT q.key AS lookup,json_extract(a.payload_json,'$.scopeVersion') AS version,
       json_extract(a.payload_json,'$.assignmentId') AS assignment,
       json_extract(a.payload_json,'$.managerId') AS owner,
       a.created_at AS at,a.thread_id AS manager,json_extract(a.payload_json,'$.target') AS target,
       json_extract(a.payload_json,'$.requestId') AS request,json_extract(a.payload_json,'$.revision') AS revision,
       json_extract(a.payload_json,'$.state') AS state,json_extract(a.payload_json,'$.evidence') AS evidence
-    FROM projection_thread_activities a JOIN projection_threads t ON t.thread_id=a.thread_id
-      WHERE t.project_id=${project} AND a.kind='agent.assignment.receipt' ORDER BY revision DESC`;
-    return requests.map((q) => {
-      const journalId = journal.get(q.targetId) ?? q.managerId;
-      const history = reports.filter(
+    FROM json_each(${encodeId(lookups)}) q CROSS JOIN projection_thread_activities a
+      ON a.activity_id>json_extract(q.value,'$[0]') AND a.activity_id<json_extract(q.value,'$[1]')
+      AND +a.thread_id=json_extract(q.value,'$[2]') AND +a.kind='agent.assignment.receipt'
+    CROSS JOIN projection_threads t ON t.thread_id=a.thread_id AND t.project_id=${project}
+    ORDER BY revision DESC,a.rowid`;
+    const histories = Map.groupBy(reports, (a) => a.lookup);
+    return requests.map((q, index) => {
+      const journalId = journalOf(q);
+      const history = (histories.get(index) ?? []).filter(
         (a) =>
           a.version === q.version &&
           a.assignment === q.assignmentId &&
@@ -332,8 +349,8 @@ export const assignmentDecision = (
         return "Assigning owner unavailable, held or placement stale.";
     }
     const id =
-      "cp-assignment-receipt:" +
-      encodeId([q.managerId, q.targetId, q.requestId, q.scopeVersion, input.revision]);
+      receiptIdPrefix(q.managerId, q.targetId, q.requestId) +
+      `,${q.scopeVersion},${input.revision}]`;
     const matches = () =>
       sql`SELECT 1 FROM projection_thread_activities WHERE activity_id=${id} AND thread_id=${q.journalId}
       AND kind='agent.assignment.receipt' AND json_extract(payload_json,'$.state')=${input.state}
