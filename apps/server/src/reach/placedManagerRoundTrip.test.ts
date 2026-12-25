@@ -2719,7 +2719,7 @@ for (const worker of ["home", "peer"] as const) {
           expect(yield* tell(team, "Correct the total", "answer")).toBe("sent");
           const repeat = yield* tell(team, "Correct the total");
           expect(repeat).toContain("already claimed");
-          expect(repeat).toContain("Nothing was sent");
+          expect(repeat).toContain("may have arrived");
           for (const as of [undefined, "answer"] as const) {
             const refused = yield* tell(team, "Then check the sources", as);
             expect(refused).toContain("Nothing was sent");
