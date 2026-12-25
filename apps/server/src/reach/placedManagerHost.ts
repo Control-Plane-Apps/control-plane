@@ -79,9 +79,11 @@ function matchesManagerRecord(
 /** Why a manager cannot work right now, from its own record at home. Null when it can. */
 function inactiveManager(record: RemoteAgentRecord) {
   if (isActivePlacement(record)) return null;
+  // Only a settled manager is woken by a message, so this one never comes back.
+  if (record.state === "lost")
+    return "Control Plane no longer tracks your thread, so you cannot manage agents. Ask your coordinator for a new manager.";
   if (
     record.state === "settled" ||
-    record.state === "lost" ||
     record.endedAt !== null ||
     record.stoppingAt ||
     record.inFlight?.suppressed
@@ -89,8 +91,10 @@ function inactiveManager(record: RemoteAgentRecord) {
     return "Your own work was stopped or settled, so you cannot manage agents. Wait for a new message.";
   if (record.handoff)
     return "Your own thread is moving to another machine. This is temporary. Try again in a few minutes.";
-  if (record.waitId || record.preservedMoveWaitId)
-    return `Your own thread is on hold because ${record.machineLabel} was unreachable. This is temporary. Try again in a few minutes. If it stays on hold, ask the user to resume it.`;
+  if (record.preservedMoveWaitId)
+    return "Your Project moved to another machine while your thread was on hold, so you cannot manage agents. Ask your coordinator for a new manager.";
+  if (record.waitId)
+    return "Your own thread is on hold. This is temporary. Try again in a few minutes. If it stays on hold, ask the user to resume it.";
   return `Control Plane is still confirming your own state on ${record.machineLabel}. This is temporary. Try again in a few minutes.`;
 }
 

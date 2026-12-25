@@ -676,7 +676,11 @@ it.effect("a valid manager that cannot work now is told why and that nothing was
       ["still confirming your own state", (f) => f.change({ lastPhase: "stale" })],
       ["still confirming your own state", (f) => f.change({ state: "pending" })],
       ["on hold", (f) => f.change({ waitId: "hold" })],
-      ["on hold", (f) => f.change({ preservedMoveWaitId: "hold" })],
+      [
+        "Your Project moved to another machine",
+        (f) => f.change({ waitId: "hold", preservedMoveWaitId: "hold" }),
+      ],
+      ["no longer tracks your thread", (f) => f.change({ state: "lost", endedAt: TEST_NOW })],
       ["stopped or settled", (f) => f.change({ stoppingAt: TEST_NOW })],
       ["stopped or settled", (f) => f.change({ state: "settled", endedAt: TEST_NOW })],
       ["thread is moving", (f) => f.change({ handoff: {} as never })],
