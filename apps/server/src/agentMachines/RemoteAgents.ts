@@ -1,5 +1,5 @@
 import { haltDetail, isAsleep, isResting, sessionHalt } from "../orchestration/sessionStop.ts";
-import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
+import { instructionRefusal, managerTurnUndone } from "../orchestration/coordinatorInstruction.ts";
 import { readServerStart } from "../orchestration/instructionAge.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
@@ -17,7 +17,10 @@ import {
   independentPeer,
 } from "./queuedDecision.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import {
+  confirmedPlacement,
+  PlacedManagerAuthority,
+} from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   type AssignmentContext,
@@ -68,6 +71,7 @@ import {
   ableSince,
   failuresBehind,
   instructionClaim,
+  managerClaim,
   markFailed,
   mayHaveArrived,
   type SendFailure,
@@ -688,6 +692,9 @@ const make = Effect.gen(function* () {
     });
 
   const readManager = Effect.fnUntraced(function* (child: RemoteAgentRecord, reserving = false) {
+    // New work was accepted on a fresh answer from the manager's machine. Nothing else,
+    // such as a queued message, may pass while the manager's state is unconfirmed.
+    const authority = Option.getOrUndefined(yield* Effect.serviceOption(PlacedManagerAuthority));
     const manager = Option.getOrNull(
       yield* store.get(child.creatorThreadId).pipe(Effect.mapError(storeFailed)),
     );
@@ -696,7 +703,7 @@ const make = Effect.gen(function* () {
       manager.threadId !== child.creatorThreadId ||
       manager.homeProjectId !== child.homeProjectId ||
       (!reserving && !sameIdentity(child.creatorPlacement, placementIdentity(manager))) ||
-      !isActivePlacement(manager)
+      !isActivePlacement(authority?.claimed ? confirmedPlacement(manager) : manager)
     )
       return yield* placementChanged();
     return manager;
@@ -2672,6 +2679,8 @@ const make = Effect.gen(function* () {
         !input.coordinatorInstruction &&
         // This answers an earlier report, not a question from the running turn.
         !ownerAnswer &&
+        // A claimed send is new work, which waits for the turn to end.
+        (!input.receiptId || input.requiredAnswer) &&
         request &&
         !request.suppressed &&
         !request.noResult &&
@@ -3388,6 +3397,13 @@ const make = Effect.gen(function* () {
       });
       // An attempt that may have arrived is reconciled below. That sends nothing.
       if (instruction && !attempted) yield* recheck;
+      const own = managerClaim(current, next);
+      if (own !== null && !attempted) {
+        const undone = yield* managerTurnUndone(sql, own, next.replyTo).pipe(
+          Effect.mapError(storeFailed),
+        );
+        if (undone) return yield* cannotStart(undone.detail);
+      }
       // A queued request waits behind a Stop or a settle. Only a message sent
       // after a settle wakes the agent.
       if (!isQueuedResult(current, next)) {

@@ -1,4 +1,5 @@
-import { instructionBlock } from "../coordinatorInstruction.ts";
+import { instructionBlock, managerTurnUndone } from "../coordinatorInstruction.ts";
+import { queuedManagerClaim } from "../undeliveredSends.ts";
 import { agentStartBlock } from "../sessionStop.ts";
 import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
@@ -25,6 +26,7 @@ import {
 import { isActiveManager } from "../../agentMachines/remoteAgentState.ts";
 import { remoteManagerCreation } from "../../agentMachines/remoteManager.ts";
 import {
+  confirmedPlacement,
   PlacedManagerAuthority,
   type ValidatedPlacedManager,
 } from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
@@ -1049,6 +1051,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   }
                 }
 
+                const ownClaim =
+                  command.type === "thread.turn.start"
+                    ? queuedManagerClaim({ threadId: command.threadId, messageId: id })
+                    : null;
+                if (ownClaim !== null && command.message.source?.kind === "agent") {
+                  const undone = yield* managerTurnUndone(
+                    sql,
+                    ownClaim,
+                    command.message.source.threadId ?? "",
+                  );
+                  if (undone) {
+                    staleResultBatch = true;
+                    return yield* new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: undone.detail + " Nothing was sent.",
+                    });
+                  }
+                }
+
                 // The sender's own check can be stale by now, or predate this rule.
                 // A deferral leaves no receipt, so the same delivery can start later.
                 const sender = command.message.source;
@@ -1190,7 +1211,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 if (
                   !record ||
                   !manager.project.assistant ||
-                  !isActiveManager(record, manager.project.assistant.coordinatorThreadId) ||
+                  !isActiveManager(
+                    manager.claimed ? confirmedPlacement(record) : record,
+                    manager.project.assistant.coordinatorThreadId,
+                  ) ||
                   record.homeProjectId !== manager.project.id ||
                   record.machineId !== manager.machineId ||
                   record.peerProjectId !== manager.peerProjectId ||

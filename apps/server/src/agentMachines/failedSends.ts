@@ -8,7 +8,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
-import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
+import { instructionRefusal, managerTurnUndone } from "../orchestration/coordinatorInstruction.ts";
 import { answerPrefix } from "../orchestration/agentProtocol.ts";
 import { holdEndedAt, outdatedReason, type ServerStart } from "../orchestration/instructionAge.ts";
 import { undeliveredReport, writtenBody } from "../orchestration/undeliveredSends.ts";
@@ -21,6 +21,12 @@ const sendPrefix = (record: RemoteAgentRecord) => `cp-remote-send:${record.threa
 /** The coordinator's claim behind an instruction, or null for any other message. */
 export const instructionClaim = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) => {
   const prefix = sendPrefix(record) + "instruction-";
+  return send.messageId.startsWith(prefix) ? send.messageId.slice(prefix.length) : null;
+};
+
+/** The claim behind an answer, or behind anything a manager on this machine sent. */
+export const managerClaim = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) => {
+  const prefix = sendPrefix(record) + "answer-";
   return send.messageId.startsWith(prefix) ? send.messageId.slice(prefix.length) : null;
 };
 
@@ -162,6 +168,15 @@ export const failuresBehind = Effect.fn("failuresBehind")(function* (
         reasons.set(send.messageId, { reason: refusal.detail });
         continue;
       }
+    }
+    const own = managerClaim(record, send);
+    const undone =
+      own === null
+        ? null
+        : yield* managerTurnUndone(sql, own, send.replyTo).pipe(Effect.orElseSucceed(() => null));
+    if (undone) {
+      reasons.set(send.messageId, { reason: undone.detail });
+      continue;
     }
     if (!isInstruction(record, send)) continue;
     const reason = outdatedReason({

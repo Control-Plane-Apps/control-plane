@@ -201,6 +201,7 @@ export interface AgentMachinesShape {
   readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
+  readonly managerInstructionsFor?: (id: string) => boolean | undefined;
   readonly linked: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly label: string }>>;
   /** Posts one cross-server reach op; fails fast for a few seconds after a failed call. */
   readonly reach: (
@@ -328,6 +329,7 @@ const make = Effect.gen(function* () {
       statusCard: boolean;
       statusActions: boolean;
       statusQuestions: boolean;
+      managerInstructions: boolean;
       remoteManagerV1: boolean;
     }
   >();
@@ -421,6 +423,7 @@ const make = Effect.gen(function* () {
               statusCard: descriptor.capabilities.statusCard === true,
               statusActions: supportsAssistantStatusActions(descriptor),
               statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+              managerInstructions: descriptor.capabilities.managerInstructions === true,
               remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
             });
         }
@@ -2122,6 +2125,7 @@ const make = Effect.gen(function* () {
     statusCardFor: (id) => identities.get(id)?.statusCard,
     statusActionsFor: (id) => identities.get(id)?.statusActions,
     statusQuestionsFor: (id) => identities.get(id)?.statusQuestions,
+    managerInstructionsFor: (id) => identities.get(id)?.managerInstructions,
     linked: settingsService.getSettings.pipe(
       Effect.map((settings) =>
         Object.entries(settings.agentPlacement.machines).map(([id, config]) => ({

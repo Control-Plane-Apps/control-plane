@@ -93,6 +93,7 @@ export interface ReachShape {
   readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
+  readonly managerInstructionsFor?: (id: string) => boolean | undefined;
   readonly healthOf: (machineId: string) => Effect.Effect<MachineHealth>;
   /** This server, as a caller: its environment id and label. */
   readonly self: Effect.Effect<{ readonly environmentId: string; readonly label: string }>;
@@ -861,6 +862,7 @@ export const make = Effect.gen(function* () {
     statusCardFor: (id) => agentMachines.statusCardFor?.(id),
     statusActionsFor: (id) => agentMachines.statusActionsFor?.(id),
     statusQuestionsFor: (id) => agentMachines.statusQuestionsFor?.(id),
+    managerInstructionsFor: (id) => agentMachines.managerInstructionsFor?.(id),
     healthOf: agentMachines.healthOf,
     self,
     call,

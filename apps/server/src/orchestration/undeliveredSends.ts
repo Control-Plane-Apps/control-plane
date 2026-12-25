@@ -13,7 +13,7 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import { peerAnswerBody, peerMessageBody } from "./agentPeers.ts";
 import { agentDeliveryStartId, agentPushId, agentSendId, answerPrefix } from "./agentProtocol.ts";
 import type { AgentDelivery } from "./agentPushes.ts";
-import { instructionRefusal } from "./coordinatorInstruction.ts";
+import { instructionRefusal, managerTurnUndone } from "./coordinatorInstruction.ts";
 import { holdEndedAt, outdatedReason, type ServerStart } from "./instructionAge.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
@@ -96,6 +96,12 @@ export const undeliveredReport = (
 /** The coordinator's claim behind an instruction queued on this server. */
 export const queuedClaim = (delivery: Pick<AgentDelivery, "threadId" | "messageId">) => {
   const prefix = agentSendId(delivery.threadId, "managed-v2:cp-managed-send:instruction-");
+  return delivery.messageId.startsWith(prefix) ? delivery.messageId.slice(prefix.length) : null;
+};
+
+/** The claim behind an answer, or behind anything a manager on this server queued here. */
+export const queuedManagerClaim = (delivery: Pick<AgentDelivery, "threadId" | "messageId">) => {
+  const prefix = agentSendId(delivery.threadId, "managed-v2:cp-managed-send:answer-");
   return delivery.messageId.startsWith(prefix) ? delivery.messageId.slice(prefix.length) : null;
 };
 
@@ -207,7 +213,7 @@ export const makeUndeliveredSends = (
 
   /** Ends a queued instruction that was already reported. Returns the messages it covers. */
   const resume = Effect.fn("undeliveredSends.resume")(function* (head: AgentDelivery) {
-    if (queuedClaim(head) === null) return [];
+    if (queuedClaim(head) === null && queuedManagerClaim(head) === null) return [];
     const [row] = yield* sql<{ payload: string; title: string }>`
       SELECT a.payload_json AS payload, t.title FROM projection_thread_activities a
       JOIN projection_threads t ON t.thread_id=a.thread_id
@@ -229,10 +235,14 @@ export const makeUndeliveredSends = (
     coordinatorId: ThreadId | undefined,
   ) {
     const refusalOf = (delivery: AgentDelivery) => {
+      if (delivery.source?.kind !== "agent") return Effect.succeed(null);
+      const from = delivery.source.threadId ?? "";
+      const own = queuedManagerClaim(delivery);
+      if (own !== null) return managerTurnUndone(sql, own, from);
       const claim = queuedClaim(delivery);
-      return claim === null || delivery.source?.kind !== "agent"
+      return claim === null
         ? Effect.succeed(null)
-        : instructionRefusal(sql, claim, delivery.source.threadId ?? "", delivery.threadId, true);
+        : instructionRefusal(sql, claim, from, delivery.threadId, true);
     };
     const refusal = yield* refusalOf(head);
     if (!refusal?.final || head.source?.kind !== "agent") return [];
@@ -260,11 +270,12 @@ export const makeUndeliveredSends = (
     ];
     for (const item of behind) {
       const from = item.source?.kind === "agent" ? item.source.threadId : null;
-      if (item.started || queuedClaim(item) === null || from !== sender) continue;
+      const own = queuedManagerClaim(item) !== null;
+      if (item.started || (!own && queuedClaim(item) === null) || from !== sender) continue;
       const next = yield* refusalOf(item);
       const reason = next?.final
         ? next.detail
-        : next === null && !item.text.startsWith(answerPrefix)
+        : next === null && !own && !item.text.startsWith(answerPrefix)
           ? outdatedReason({
               now,
               queuedAt: queuedAt(item),

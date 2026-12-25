@@ -477,6 +477,7 @@ describe("the Assistant across servers", () => {
           threadId: "ht-coord",
           threadTitle: "Hometrace (on MacBook)",
           queued: true,
+          deliveredAs: "message",
         });
       }),
     ),
@@ -512,6 +513,7 @@ describe("the Assistant across servers", () => {
               threadId: "remote-assistant",
               threadTitle: "Assistant (on MacBook)",
               queued: false,
+              deliveredAs: "message",
             });
             const pinged = yield* assistantTool(
               "cp_assistant_ping",
