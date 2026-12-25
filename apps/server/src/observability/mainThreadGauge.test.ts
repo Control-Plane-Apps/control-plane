@@ -147,14 +147,14 @@ it.effect("does not report machine sleep as a freeze", () =>
 );
 
 it.effect.each([
-  { part: "BEGIN", ms: [3_000, 1, 1] },
-  { part: "a statement", ms: [1, 3_000, 1] },
-  { part: "COMMIT", ms: [1, 1, 3_000] },
-] as const)("a slow disk during $part is a freeze, not machine sleep", ({ ms }) =>
+  { part: "BEGIN", begin: 3_000, statement: 1, commit: 1 },
+  { part: "a statement", begin: 1, statement: 3_000, commit: 1 },
+  { part: "COMMIT", begin: 1, statement: 1, commit: 3_000 },
+])("a slow disk during $part is a freeze, not machine sleep", ({ begin, statement, commit }) =>
   Effect.gen(function* () {
     const gauge = yield* makeHarness;
     yield* gauge.idle(500);
-    yield* gauge.transaction(...ms);
+    yield* gauge.transaction(begin, statement, commit);
     expect(gauge.named("mainThread.machinePause")).toEqual([]);
     expect(gauge.named("mainThread.stall")).toHaveLength(1);
     expect(gauge.messages).toHaveLength(1);

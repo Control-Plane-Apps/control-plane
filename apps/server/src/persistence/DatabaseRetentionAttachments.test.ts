@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as TestClock from "effect/testing/TestClock";
@@ -34,7 +35,7 @@ const layer = Layer.mergeAll(DatabaseRetentionLive, OrchestrationProjectionPipel
   Layer.provideMerge(NodeServices.layer),
 );
 
-const now = new Date("2026-04-15T12:00:00.000Z");
+const now = DateTime.toDateUtc(DateTime.makeUnsafe("2026-04-15T12:00:00.000Z"));
 const at = "2026-04-15T11:59:00.000Z";
 const oldIso = "2026-04-01T12:00:00.000Z";
 

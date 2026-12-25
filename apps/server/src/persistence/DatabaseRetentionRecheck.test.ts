@@ -7,6 +7,7 @@ import { ProjectId } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -29,7 +30,7 @@ import { SqlitePersistenceMemory } from "./Layers/Sqlite.ts";
  * same place every time.
  */
 
-const now = new Date("2026-04-15T12:00:00.000Z");
+const now = DateTime.toDateUtc(DateTime.makeUnsafe("2026-04-15T12:00:00.000Z"));
 const nowIso = now.toISOString();
 const oldIso = "2026-04-01T12:00:00.000Z";
 const recentIso = "2026-04-14T12:00:00.000Z";
@@ -918,7 +919,7 @@ describe("retention when owed results cannot be read", () => {
             SET source_json = json_set(source_json, '$.replyPath', 'unknown')
             WHERE message_id = 'request'`;
           const queries = makeAgentPushQueries(sql);
-          const failed = (read: Effect.Effect<unknown, unknown>) =>
+          const failed = <A, E>(read: Effect.Effect<A, E>) =>
             Effect.match(read, { onFailure: () => true, onSuccess: () => false });
           expect(yield* failed(queries.listOwedResults(ProjectId.make("proj-1")))).toBe(
             owed === "owedResult",
