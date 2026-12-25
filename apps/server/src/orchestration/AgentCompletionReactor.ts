@@ -107,7 +107,7 @@ import { isOrchestrationCommandRejection } from "./Errors.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import { readServerStart } from "./instructionAge.ts";
-import { makeUndeliveredSends } from "./undeliveredSends.ts";
+import { makeUndeliveredSends, stopsReportedAfter } from "./undeliveredSends.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
@@ -759,6 +759,8 @@ export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const queries = makeAgentPushQueries(sql);
   const undelivered = makeUndeliveredSends(sql, engine, yield* readServerStart(sql));
+  // Read before the server takes commands. After a failure, the first use tries again.
+  let reportedAfter = yield* stopsReportedAfter(sql).pipe(Effect.orElseSucceed(() => undefined));
 
   const phases = managerPhases(sql);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -1362,6 +1364,8 @@ export const make = Effect.gen(function* () {
   const reportSettledRequests = Effect.fn("AgentCompletionReactor.reportSettledRequests")(
     function* (projectId: ProjectId, coordinatorId: ThreadId | undefined) {
       const ended = yield* queries.listSettledRequests(projectId);
+      if (ended.length === 0) return;
+      const after = (reportedAfter ??= yield* stopsReportedAfter(sql));
       const targetOf = Effect.fnUntraced(function* (senderId: ThreadId | null) {
         const sender = senderId === null ? null : yield* getThread(senderId);
         return sender && sender.deletedAt === null && sender.archivedAt === null
@@ -1369,7 +1373,7 @@ export const make = Effect.gen(function* () {
           : coordinatorId;
       });
       for (const requests of Map.groupBy(
-        ended.filter((request) => request.stop !== null),
+        ended.filter((request) => request.stop !== null && request.stop > after),
         (request) => `${request.stop}:${request.senderId}`,
       ).values()) {
         const first = requests[0]!;

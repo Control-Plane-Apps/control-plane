@@ -4549,7 +4549,7 @@ describe("Causal agent replies", () => {
 
 describe("queued instructions that can no longer run", () => {
   const agent = A("instructed");
-  const setup = Effect.gen(function* () {
+  const prepare = Effect.gen(function* () {
     const f = yield* makeFixture;
     const sql = yield* SqlClient.SqlClient;
     yield* f.createProject;
@@ -4629,6 +4629,8 @@ describe("queued instructions that can no longer run", () => {
     const pass = f.withReactor(() => Effect.void);
     return { ...f, sql, idOf, instruct, checkpoint, rewind, dropped, notices, pass };
   });
+  /** On a database this version has run on before. */
+  const setup = prepare.pipe(Effect.tap((f) => f.pass));
 
   test(
     "a refused head is dropped once with one report, and the next one runs",
@@ -4865,6 +4867,47 @@ describe("queued instructions that can no longer run", () => {
         assert.lengthOf(yield* f.notices, 1);
       }),
     );
+
+  test(
+    "Stops from before the update start no turn, and later ones are reported once",
+    Effect.gen(function* () {
+      const f = yield* prepare;
+      const stop = Effect.gen(function* () {
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId: agent,
+          createdAt: yield* f.now,
+        });
+        yield* f.endTurn(agent, T("agent-busy"), "", "stopped");
+      });
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("old", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      yield* stop;
+      // The first two starts of this version.
+      yield* f.pass;
+      yield* f.pass;
+      assert.isEmpty(yield* f.notices);
+      assert.isEmpty(yield* f.dropped);
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("old")), 0);
+
+      yield* f.startTurn(agent, M("user-back"));
+      yield* f.beginTurn(agent, T("agent-busy"));
+      yield* f.beginTurn(COORDINATOR, T("c2"));
+      yield* f.instruct("new", T("c2"));
+      yield* f.endTurn(COORDINATOR, T("c2"), "Sent.");
+      yield* stop;
+      yield* f.pass;
+      yield* f.pass;
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 1);
+      assert.match(notices[0]!.text, /Do new\./);
+      assert.notMatch(notices[0]!.text, /Do old\./);
+      assert.deepStrictEqual(yield* f.dropped, [f.idOf("new")]);
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("old")), 0);
+    }),
+  );
 
   test(
     "a message whose start was accepted is left to its own report",
