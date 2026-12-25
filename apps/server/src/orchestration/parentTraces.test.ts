@@ -701,6 +701,26 @@ it.effect("answers a running worker under the inherited coordinator and manager 
   }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
 );
 
+it.effect("stops two agents that answer each other", () =>
+  Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const first = f.worker;
+    const second = ThreadId.make("second-worker");
+    yield* f.createThread(second, "Second worker", { createdBy: f.manager });
+    yield* f.startTurn(first, MessageId.make("human"));
+    yield* f.beginTurn(first, TurnId.make("ask"));
+    yield* f.peer(first, second, "Which total is right?");
+    yield* f.endTurn(first, TurnId.make("ask"), "Asked");
+    yield* f.beginTurn(second, TurnId.make("answer"));
+    yield* f.peer(second, first, "The second total");
+    yield* f.endTurn(second, TurnId.make("answer"), "Answered");
+    yield* f.beginTurn(first, TurnId.make("reply"));
+    const refused = yield* f.peer(first, second, "Thanks, and the third?").pipe(Effect.flip);
+    assert.include(String(refused.message), "would repeat a send in this conversation");
+    assert.lengthOf(yield* f.userMessages(second), 1);
+  }).pipe(Effect.provide(Layer.merge(RemoteAgentsLocalOnly, EngineLayer))),
+);
+
 it.effect("uses only a delivered user steer on the current event turn", () =>
   Effect.gen(function* () {
     const f = yield* makeFixture;

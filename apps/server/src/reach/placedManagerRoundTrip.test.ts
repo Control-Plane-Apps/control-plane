@@ -2217,3 +2217,150 @@ for (const on of [
       ),
   );
 }
+
+// A manager and a worker it created. Only who woke the manager changes.
+const TEAMS = [
+  { manager: "home", worker: "home" },
+  { manager: "home", worker: "peer" },
+  { manager: "peer", worker: "home" },
+  { manager: "peer", worker: "peer" },
+] as const;
+type Team = Effect.Success<ReturnType<typeof makeTeam>>;
+
+const tell = (team: Team, message: string) =>
+  outcome(team.asManager(team.managerTools.send({ threadId: team.worker, message })));
+
+/** The worker works through whatever waits for it. */
+const workOff = (team: Team) =>
+  Effect.gen(function* () {
+    for (const turn of ["rest-1", "rest-2", "rest-3", "rest-4"]) {
+      yield* team.poll;
+      yield* team.begin(team.worker, turn);
+      yield* team.finish(team.worker, turn, "Done");
+    }
+  });
+
+/** Opens a manager turn that the worker's finished report started. */
+const reviewTurn = (team: Team) =>
+  Effect.gen(function* () {
+    yield* team.finish(team.worker, "draft", "Draft corrected");
+    yield* team.poll;
+    yield* team.begin(team.manager, "review");
+  });
+
+const ownWork = (team: Team) =>
+  Effect.gen(function* () {
+    yield* team.human(team.worker, "Own work");
+    yield* team.begin(team.worker, "own");
+  });
+
+/** Opens a manager turn that the worker's question started, while the worker still works. */
+const questionTurn = (
+  team: Team,
+  link: Link,
+  on: { readonly manager: Side; readonly worker: Side },
+) =>
+  Effect.gen(function* () {
+    const asker =
+      on.worker === "peer"
+        ? yield* link.destination(toolsFor("peer", team.worker))
+        : yield* link.home(toolsFor("home", team.worker));
+    const ask = asker.message({ to: team.manager, message: "Which total is right?" });
+    yield* on.worker === "peer" ? link.destination(ask) : link.home(ask);
+    yield* team.poll;
+    yield* team.begin(team.manager, "question");
+  });
+
+for (const on of TEAMS) {
+  const where = `${on.manager} manager, ${on.worker} worker`;
+  for (const running of [true, false]) {
+    const state = running ? "running" : "finished";
+
+    it.effect(`two different steps follow a worker's report (${where}, ${state})`, () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* reviewTurn(team);
+          if (running) yield* ownWork(team);
+          expect(yield* tell(team, "Correct the total")).toBe("sent");
+          expect(yield* tell(team, "Then check the sources")).toBe("sent");
+          if (running) yield* team.finish(team.worker, "own", "Done");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "Correct the total")).toBe(1);
+          expect(yield* team.received(team.worker, "Then check the sources")).toBe(1);
+        }),
+      ),
+    );
+
+    it.effect(`two different steps follow a worker's question (${where}, ${state})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          yield* questionTurn(team, link, on);
+          if (running)
+            yield* outcome(
+              team.asManager(
+                team.managerTools.message({ to: team.worker, message: "The second total" }),
+              ),
+            );
+          else yield* team.finish(team.worker, "draft", "Draft corrected");
+          expect(yield* tell(team, "Correct the total")).toBe("sent");
+          expect(yield* tell(team, "Then check the sources")).toBe("sent");
+        }),
+      ),
+    );
+
+    for (const from of ["user", "report"] as const)
+      it.effect(
+        `two different steps follow an instruction the coordinator sent from a ${from} turn (${where}, ${state})`,
+        () =>
+          withTeam(on, (team, link) =>
+            Effect.gen(function* () {
+              if (from === "report") yield* team.finish(coordinator, "plan", "Planned");
+              if (from === "report" || !running) {
+                yield* reviewTurn(team);
+                yield* team.finish(team.manager, "review", "Reviewed");
+                yield* team.poll;
+              }
+              if (from === "report") {
+                yield* team.begin(coordinator, "report");
+                if (running) yield* ownWork(team);
+              }
+              yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+              yield* team.poll;
+              yield* team.begin(team.manager, "next");
+              expect(yield* tell(team, "Correct the total")).toBe("sent");
+              expect(yield* tell(team, "Then check the sources")).toBe("sent");
+            }),
+          ),
+      );
+  }
+
+  it.effect(`a manager answers its running worker's question (${where})`, () =>
+    withTeam(on, (team, link) =>
+      Effect.gen(function* () {
+        yield* questionTurn(team, link, on);
+        const answer = team.managerTools.message({ to: team.worker, message: "The second total" });
+        expect(yield* outcome(team.asManager(answer))).toBe("sent");
+        expect(yield* team.received(team.worker, "The second total")).toBe(1);
+      }),
+    ),
+  );
+
+  for (const woke of ["report", "instruction"] as const)
+    it.effect(`the same step is delivered once per turn (${where}, ${woke})`, () =>
+      withTeam(on, (team, link) =>
+        Effect.gen(function* () {
+          if (woke === "report") yield* reviewTurn(team);
+          else {
+            yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+            yield* team.poll;
+            yield* team.begin(team.manager, "next");
+          }
+          expect(yield* tell(team, "Correct the total")).toBe("sent");
+          yield* tell(team, "Correct the total");
+          if (woke === "instruction") yield* team.finish(team.worker, "draft", "Draft corrected");
+          yield* workOff(team);
+          expect(yield* team.received(team.worker, "Correct the total")).toBe(1);
+        }),
+      ),
+    );
+}
