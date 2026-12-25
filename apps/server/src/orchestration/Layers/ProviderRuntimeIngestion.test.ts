@@ -151,6 +151,8 @@ function createProviderServiceHarness() {
         },
       });
     },
+    isSessionBusy: () => Effect.succeed(false),
+    stopIdleSession: () => unsupported(),
     rollbackConversation: () => unsupported(),
     uploadFeedback: () => unsupported(),
     get streamEvents() {

@@ -144,6 +144,7 @@ import { resultBatch } from "../../persistence/Layers/ProjectionThreadMessages.t
 import {
   AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_PUSH_MESSAGE_PREFIX,
+  AGENT_STOP_PREFIX,
   MANAGER_PHASE_PREFIX,
   agentPushId,
   agentStopId,
@@ -218,6 +219,18 @@ function refusedBeforeDispatch(cause: Cause.Cause<unknown>) {
     (isProviderAdapterValidationError(only.error) && only.error.modelRefusedBeforeSend === true)
   );
 }
+
+/** Something that may start an agent, and what it takes to cancel it. */
+interface StoppableRequest {
+  readonly sequence: number;
+  /** The manager Stop that names this request, if a manager made it. */
+  readonly stopId?: string | undefined;
+}
+
+/** A manager's Stop for one request. It never cancels anyone else's message. */
+const isNamedStop = (event: ProviderIntentEvent) =>
+  event.type === "thread.turn-interrupt-requested" &&
+  event.commandId?.startsWith(AGENT_STOP_PREFIX) === true;
 
 const turnStartKeyForEvent = (event: ProviderIntentEvent): string =>
   event.commandId !== null ? `command:${event.commandId}` : `event:${event.eventId}`;
@@ -370,6 +383,8 @@ const make = Effect.gen(function* () {
   type QueuedTurnStart = Extract<ProviderIntentEvent, { type: "thread.turn-start-requested" }>;
   // Turn starts received while a thread compacts, replayed in order once its session is restored.
   const turnsAfterCompaction = new Map<ThreadId, Array<QueuedTurnStart>>();
+  // The newest turn start `settleRefusedStart` left to a compaction that was still ending.
+  const unsettledAfterCompaction = new Map<ThreadId, QueuedTurnStart>();
   // Replay command id → the queued turn start it re-requests. `sent` settles once the replay's
   // provider send finishes, which is what lets the next queued turn follow it in order.
   const resumedTurnStarts = new Map<
@@ -381,8 +396,92 @@ const make = Effect.gen(function* () {
     }
   >();
   const stoppingThreadIds = new Set<ThreadId>();
+  /**
+   * The Stops received for each thread, noted before they join its queue. A
+   * start runs inside that queue, so a queued Stop could only wait for it.
+   * Instead, a Stop voids every start and send requested before it.
+   */
+  const stopRequests = new Map<
+    ThreadId,
+    {
+      /** The newest Stop aimed at the whole thread. */
+      newest: number;
+      /** Queued manager Stops, each aimed at one request (`agentStopId`). */
+      readonly named: Set<string>;
+      /** The newest Stop that ended a start, which leaves no turn to interrupt. */
+      endedStart: number;
+      readonly starts: Map<Deferred.Deferred<void>, StoppableRequest>;
+    }
+  >();
+  const stopRequestsFor = (threadId: ThreadId) => {
+    const stops = stopRequests.get(threadId) ?? {
+      newest: -1,
+      named: new Set(),
+      endedStart: -1,
+      starts: new Map(),
+    };
+    stopRequests.set(threadId, stops);
+    return stops;
+  };
+  const isStopped = (threadId: ThreadId, request: StoppableRequest) => {
+    const stops = stopRequestsFor(threadId);
+    return (
+      request.sequence < stops.newest ||
+      (request.stopId !== undefined && stops.named.has(request.stopId))
+    );
+  };
+  const receiveStop = (event: ProviderIntentEvent) =>
+    Effect.suspend(() => {
+      // An interrupt that names a turn is for that turn, never for a newer start.
+      if (
+        event.type !== "thread.session-stop-requested" &&
+        (event.type !== "thread.turn-interrupt-requested" || event.payload.turnId !== undefined)
+      )
+        return Effect.void;
+      const { threadId } = event.payload;
+      const stops = stopRequestsFor(threadId);
+      if (event.commandId !== null && isNamedStop(event)) stops.named.add(event.commandId);
+      else stops.newest = event.sequence;
+      const ended = [...stops.starts].filter(([, request]) => isStopped(threadId, request));
+      if (ended.length > 0) stops.endedStart = event.sequence;
+      return Effect.forEach(ended, ([canceled]) => Deferred.succeed(canceled, undefined), {
+        discard: true,
+      });
+    });
+  /** Whether this Stop, or one since, ended a start instead of a running turn. */
+  const endedStart = (event: ProviderIntentEvent) =>
+    event.sequence <= stopRequestsFor(event.payload.threadId).endedStart;
+  const stoppedBeforeSend = Effect.suspend(() =>
+    Effect.fail(
+      new ProviderValidationError({
+        operation: "ProviderService.sendTurn",
+        issue: "The session was stopped while it was starting.",
+        stoppedWhileStarting: true,
+      }),
+    ),
+  );
+  /** Runs one agent start until it finishes or a Stop that covers its request arrives. */
+  const unlessStopped = <A, E, R>(
+    threadId: ThreadId,
+    request: StoppableRequest,
+    start: Effect.Effect<A, E, R>,
+  ) =>
+    Effect.suspend(() => {
+      const stops = stopRequestsFor(threadId);
+      if (isStopped(threadId, request)) {
+        stops.endedStart = Math.max(stops.endedStart, stops.newest);
+        return stoppedBeforeSend;
+      }
+      const canceled = Deferred.makeUnsafe<void>();
+      stops.starts.set(canceled, request);
+      return Effect.raceFirst(
+        start,
+        Deferred.await(canceled).pipe(Effect.andThen(stoppedBeforeSend)),
+      ).pipe(Effect.ensuring(Effect.sync(() => stops.starts.delete(canceled))));
+    });
   // A rollback runs in a forked send, so the thread's next start or send can
-  // overlap it and resume the replacement it is discarding.
+  // overlap it and resume the replacement it is discarding. Always taken before
+  // ProviderService's per-thread session lock, which never waits for this one.
   const withRotationLease = makeKeyedLease();
 
   const appendProviderFailureActivity = (input: {
@@ -517,16 +616,23 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly session: OrchestrationSession;
     readonly createdAt: string;
+    /** Skip the write if the thread got a newer start or Stop after this event. */
+    readonly unlessNewerThan?: number | undefined;
   }) =>
     serverCommandId("provider-session-set").pipe(
       Effect.flatMap((commandId) =>
-        orchestrationEngine.dispatch({
-          type: "thread.session.set",
-          commandId,
-          threadId: input.threadId,
-          session: input.session,
-          createdAt: input.createdAt,
-        }),
+        orchestrationEngine.dispatch(
+          {
+            type: "thread.session.set",
+            commandId,
+            threadId: input.threadId,
+            session: input.session,
+            createdAt: input.createdAt,
+          },
+          input.unlessNewerThan === undefined
+            ? undefined
+            : { canceledPushSequence: input.unlessNewerThan },
+        ),
       ),
     );
 
@@ -1012,7 +1118,9 @@ const make = Effect.gen(function* () {
   const startSessionForThread = Effect.fn("ensureSessionForThread")(function* (
     threadId: ThreadId,
     createdAt: string,
-    options?: {
+    options: {
+      /** What asked for this session. A Stop that covers it cancels the start. */
+      readonly request: StoppableRequest;
       readonly modelSelection?: ModelSelection;
       readonly pendingTurnStart?: boolean;
       /** Only a user turn can carry the earlier conversation to a new provider. */
@@ -1248,8 +1356,10 @@ const make = Effect.gen(function* () {
       readonly resumeCursor?: unknown;
       readonly provider?: ProviderDriverKind;
     }) =>
-      providerService
-        .startSession(
+      unlessStopped(
+        threadId,
+        options.request,
+        providerService.startSession(
           threadId,
           {
             threadId,
@@ -1264,8 +1374,8 @@ const make = Effect.gen(function* () {
             runtimeMode: desiredRuntimeMode,
           },
           input?.fresh ? { fresh: true } : undefined,
-        )
-        .pipe(Effect.tap(() => refreshWorkspaceSnapshot));
+        ),
+      ).pipe(Effect.tap(() => refreshWorkspaceSnapshot));
 
     const startProviderSession = (input?: { readonly resumeCursor?: unknown }) =>
       spawnProviderSession({
@@ -1566,8 +1676,15 @@ const make = Effect.gen(function* () {
               !activeSession && thread.session?.lastError === CLAUDE_CONVERSATION_MISSING_DETAIL,
             );
           }).pipe(
-            Effect.catch(() =>
+            Effect.catch((failure) =>
               Effect.gen(function* () {
+                // Restarting the old session would undo the stop. The binding
+                // still returns to it below, for the next message to resume.
+                if (isProviderValidationError(failure) && failure.stoppedWhileStarting) {
+                  activity?.cancel();
+                  yield* rotation.cancel(threadId, sourceKey);
+                  return yield* failure;
+                }
                 const remaining = yield* resolveActiveSession(threadId);
                 if (
                   remaining &&
@@ -1854,6 +1971,7 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly messageId: MessageId;
     readonly turnSequence: number;
+    readonly stopId?: string | undefined;
     readonly batch?: readonly MessageId[];
     readonly messageText: string;
     readonly peerDigest?: string;
@@ -1870,6 +1988,7 @@ const make = Effect.gen(function* () {
       );
     }
     const ensured = yield* ensureSessionForThread(input.threadId, input.createdAt, {
+      request: { sequence: input.turnSequence, stopId: input.stopId },
       ...(input.modelSelection !== undefined ? { modelSelection: input.modelSelection } : {}),
       pendingTurnStart: true,
       allowProviderHandoff: true,
@@ -2426,6 +2545,9 @@ const make = Effect.gen(function* () {
       return;
     }
     const { message, hasOtherUserMessages, handoffTranscript } = turnStart.value;
+    const owner = message.source?.kind === "agent" ? message.source.replyTo : undefined;
+    const stopId = owner ? agentStopId(owner, thread.id, message.id) : undefined;
+    const stoppable: StoppableRequest = { sequence: event.sequence, stopId };
     let refusedBeforeSend = false;
     let resultDelivery: "registry-deferred" | "uncertain" | undefined;
     const appendTurnStartFailure = (summary: string, detail: string, deliveryHeld = false) =>
@@ -2472,11 +2594,59 @@ const make = Effect.gen(function* () {
       );
     }
 
+    /** The user or a manager stopped this turn before it reached the agent. That is not an error. */
+    const settleStoppedStart = Effect.gen(function* () {
+      const session = (yield* resolveThreadShell(thread.id))?.session;
+      const live = (yield* providerService.listSessions()).some((s) => s.threadId === thread.id);
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      // Only while this start still owns the session: a queued Stop or a newer
+      // turn sets its own status.
+      if (session?.status === "starting")
+        yield* orchestrationEngine.dispatch(
+          {
+            type: "thread.session.set",
+            commandId: yield* serverCommandId("provider-session-set"),
+            threadId: thread.id,
+            session: { ...session, status: live ? "ready" : "stopped", updatedAt: createdAt },
+            createdAt,
+          },
+          { canceledPushSequence: event.sequence },
+        );
+      if (owner) {
+        // The Stop itself settles a managed request. Only one that nothing
+        // else will release needs an outcome of its own.
+        const waiting = yield* sql`
+          SELECT 1 FROM projection_turns
+          WHERE thread_id = ${thread.id} AND turn_id IS NULL AND state = 'pending'
+            AND pending_message_id = ${event.payload.messageId}
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_events
+              WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
+                AND sequence > ${event.sequence}
+                AND event_type = 'thread.session-stop-requested'
+            )
+          LIMIT 1`;
+        if (!waiting.length) return;
+      }
+      yield* appendTurnStartFailure(
+        "Message was not sent",
+        "The agent was stopped before it started on this message. Send it again to continue.",
+      );
+    });
+
     const handleTurnStartFailure = (cause: Cause.Cause<unknown>) => {
       if (Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
       const only = cause.reasons.length === 1 ? cause.reasons[0] : undefined;
+      if (
+        only &&
+        Cause.isFailReason(only) &&
+        isProviderValidationError(only.error) &&
+        only.error.stoppedWhileStarting &&
+        !answerTurnId
+      )
+        return settleStoppedStart;
       if (
         only &&
         Cause.isFailReason(only) &&
@@ -2662,6 +2832,15 @@ const make = Effect.gen(function* () {
       if (Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
+      if (
+        cause.reasons.some(
+          (reason) =>
+            Cause.isFailReason(reason) &&
+            isProviderValidationError(reason.error) &&
+            reason.error.stoppedWhileStarting,
+        )
+      )
+        return settleStoppedStart;
       const detail = formatFailureDetail(cause);
       if (!compactionSessionEnsured) {
         return setThreadSessionErrorOnTurnStartFailure({
@@ -2719,6 +2898,7 @@ const make = Effect.gen(function* () {
         return;
       }
       compactingThreadIds.add(event.payload.threadId);
+      unsettledAfterCompaction.delete(event.payload.threadId);
       const clearCompacting = Effect.sync(
         () => void compactingThreadIds.delete(event.payload.threadId),
       );
@@ -2730,8 +2910,12 @@ const make = Effect.gen(function* () {
             event.payload.threadId,
             event.payload.createdAt,
             event.payload.modelSelection !== undefined
-              ? { modelSelection: event.payload.modelSelection, pendingTurnStart: true }
-              : { pendingTurnStart: true },
+              ? {
+                  request: stoppable,
+                  modelSelection: event.payload.modelSelection,
+                  pendingTurnStart: true,
+                }
+              : { request: stoppable, pendingTurnStart: true },
           );
           compactionSessionEnsured = true;
           if (event.payload.modelSelection !== undefined) {
@@ -2757,6 +2941,12 @@ const make = Effect.gen(function* () {
                 event.payload.threadId,
                 "Context compaction failed. Send this message again to continue.",
               ),
+            ),
+            Effect.andThen(
+              Effect.suspend(() => {
+                const unsettled = unsettledAfterCompaction.get(event.payload.threadId);
+                return unsettled ? settleRefusedStart(unsettled) : Effect.void;
+              }),
             ),
           ),
         ),
@@ -2817,6 +3007,7 @@ const make = Effect.gen(function* () {
       threadId: event.payload.threadId,
       messageId: event.payload.messageId,
       turnSequence: event.sequence,
+      stopId,
       ...(batched ? { batch: results.map((item) => item.messageId) } : {}),
       ...(peerDigest ? { peerDigest } : {}),
       moved: Boolean(handoffTranscript),
@@ -2907,12 +3098,10 @@ const make = Effect.gen(function* () {
           // before its queued shutdown runs. Match only this managed request
           // or a shutdown after this start. For results, the same untargeted
           // interrupt that bars retry also cancels the entire pending send.
-          const owner = message.source?.kind === "agent" ? message.source.replyTo : undefined;
           if (owner || isAgentPushMessageId(event.payload.messageId)) {
-            const stopId = owner ? agentStopId(owner, thread.id, event.payload.messageId) : null;
             const canceled = yield* sql`
               SELECT 1 FROM orchestration_command_receipts
-              WHERE command_id = ${stopId} AND status = 'accepted'
+              WHERE command_id = ${stopId ?? null} AND status = 'accepted'
               UNION ALL
               SELECT 1 FROM orchestration_events
               WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
@@ -3028,6 +3217,7 @@ const make = Effect.gen(function* () {
             return yield* Effect.interrupt;
           }
         }
+        if (isStopped(thread.id, stoppable)) return yield* stoppedBeforeSend;
         markedSent = yield* markRotationSent(thread.id);
         dispatched = true;
         if (linked) resultDelivery = "uncertain";
@@ -3116,6 +3306,113 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /**
+   * An interrupted start leaves its thread "starting" when a newer request is
+   * waiting, for that request to take over. If it was refused instead, nothing
+   * is left to run, so the thread is stopped. While the thread compacts, a
+   * failed compaction runs this again once it has ended.
+   */
+  const settleRefusedStart = (event: QueuedTurnStart) =>
+    Effect.gen(function* () {
+      const { threadId } = event.payload;
+      const session = (yield* resolveThreadShell(threadId))?.session;
+      if (session?.status !== "starting") return;
+      if (compactingThreadIds.has(threadId) || turnsAfterCompaction.has(threadId)) {
+        unsettledAfterCompaction.set(threadId, event);
+        return;
+      }
+      if (
+        (yield* providerService.isSessionBusy(threadId)) ||
+        (yield* providerService.listSessions()).some((live) => live.threadId === threadId)
+      )
+        return;
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      yield* setThreadSession({
+        threadId,
+        session: { ...session, status: "stopped", updatedAt: createdAt },
+        createdAt,
+        unlessNewerThan: event.sequence,
+      });
+    }).pipe(Effect.ignoreCause({ log: true, message: "failed to settle a refused start" }));
+
+  const processSessionStopRequested = Effect.fn("processSessionStopRequested")(function* (
+    event: Extract<
+      ProviderIntentEvent,
+      { type: "thread.session-stop-requested" | "thread.turn-interrupt-requested" }
+    >,
+  ) {
+    const thread = yield* resolveThreadShell(event.payload.threadId);
+    if (!thread) {
+      return;
+    }
+
+    const now = event.payload.createdAt;
+    const wasCompacting = compactingThreadIds.has(thread.id);
+    stoppingThreadIds.add(thread.id);
+    const clearStopping = Effect.sync(() => void stoppingThreadIds.delete(thread.id));
+    yield* cancelTurnsAfterCompaction(
+      thread.id,
+      "The session was stopped during context compaction. Send this message again to continue.",
+    ).pipe(
+      Effect.andThen(
+        endedStart(event) || (thread.session && thread.session.status !== "stopped")
+          ? providerService.stopSession({ threadId: thread.id })
+          : Effect.void,
+      ),
+      Effect.matchCauseEffect({
+        onFailure: (cause) => {
+          if (Cause.hasInterruptsOnly(cause)) {
+            return Effect.interrupt;
+          }
+          const detail = formatFailureDetail(cause);
+          return Effect.sync(() => {
+            stoppingThreadIds.delete(thread.id);
+            return wasCompacting && !compactingThreadIds.has(thread.id);
+          }).pipe(
+            Effect.flatMap((compactionSettled) =>
+              compactionSettled ? restoreCompaction(thread.id) : Effect.void,
+            ),
+            Effect.andThen(
+              appendProviderFailureActivity({
+                threadId: thread.id,
+                kind: "provider.session.stop.failed",
+                summary: "Provider session stop failed",
+                detail,
+                turnId: null,
+                createdAt: now,
+              }),
+            ),
+          );
+        },
+        onSuccess: () =>
+          setThreadSession({
+            threadId: thread.id,
+            session: {
+              threadId: thread.id,
+              status: "stopped",
+              providerName: thread.session?.providerName ?? null,
+              ...(thread.session?.providerInstanceId !== undefined
+                ? { providerInstanceId: thread.session.providerInstanceId }
+                : {}),
+              runtimeMode: thread.session?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
+              activeTurnId: null,
+              lastError: thread.session?.lastError ?? null,
+              updatedAt: now,
+            },
+            createdAt: now,
+            // Writing "stopped" drops the waiting message. Still "starting" here
+            // means one arrived after this interrupt, and its start comes next.
+            unlessNewerThan:
+              event.type === "thread.turn-interrupt-requested" &&
+              thread.session?.status === "starting"
+                ? event.sequence
+                : undefined,
+          }),
+      }),
+      Effect.ensuring(clearStopping),
+    );
+  });
+
   const processTurnInterruptRequested = Effect.fn("processTurnInterruptRequested")(function* (
     event: Extract<ProviderIntentEvent, { type: "thread.turn-interrupt-requested" }>,
   ) {
@@ -3142,6 +3439,13 @@ const make = Effect.gen(function* () {
     if (!thread) {
       return;
     }
+    // This interrupt ended a start, so there is no turn left for the provider to
+    // interrupt, and asking it to would resume the agent.
+    if (
+      endedStart(event) &&
+      !(yield* providerService.listSessions()).some((live) => live.threadId === thread.id)
+    )
+      return yield* processSessionStopRequested(event);
     const session = thread.session;
     // Adoption replaces the pending row. A targeted Stop can only act
     // on the same running turn, even if the send won the race above.
@@ -3235,7 +3539,10 @@ const make = Effect.gen(function* () {
 
     // Orchestration turn ids are not provider turn ids, so interrupt by session.
     yield* providerService
-      .interruptTurn({ threadId: event.payload.threadId })
+      .interruptTurn(
+        { threadId: event.payload.threadId },
+        { olderTurn: event.payload.turnId !== undefined || isNamedStop(event) },
+      )
       .pipe(Effect.catchCause(recoverInterruptFailure));
   });
 
@@ -3330,74 +3637,6 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const processSessionStopRequested = Effect.fn("processSessionStopRequested")(function* (
-    event: Extract<ProviderIntentEvent, { type: "thread.session-stop-requested" }>,
-  ) {
-    const thread = yield* resolveThreadShell(event.payload.threadId);
-    if (!thread) {
-      return;
-    }
-
-    const now = event.payload.createdAt;
-    const wasCompacting = compactingThreadIds.has(thread.id);
-    stoppingThreadIds.add(thread.id);
-    const clearStopping = Effect.sync(() => void stoppingThreadIds.delete(thread.id));
-    yield* cancelTurnsAfterCompaction(
-      thread.id,
-      "The session was stopped during context compaction. Send this message again to continue.",
-    ).pipe(
-      Effect.andThen(
-        thread.session && thread.session.status !== "stopped"
-          ? providerService.stopSession({ threadId: thread.id })
-          : Effect.void,
-      ),
-      Effect.matchCauseEffect({
-        onFailure: (cause) => {
-          if (Cause.hasInterruptsOnly(cause)) {
-            return Effect.interrupt;
-          }
-          const detail = formatFailureDetail(cause);
-          return Effect.sync(() => {
-            stoppingThreadIds.delete(thread.id);
-            return wasCompacting && !compactingThreadIds.has(thread.id);
-          }).pipe(
-            Effect.flatMap((compactionSettled) =>
-              compactionSettled ? restoreCompaction(thread.id) : Effect.void,
-            ),
-            Effect.andThen(
-              appendProviderFailureActivity({
-                threadId: thread.id,
-                kind: "provider.session.stop.failed",
-                summary: "Provider session stop failed",
-                detail,
-                turnId: null,
-                createdAt: now,
-              }),
-            ),
-          );
-        },
-        onSuccess: () =>
-          setThreadSession({
-            threadId: thread.id,
-            session: {
-              threadId: thread.id,
-              status: "stopped",
-              providerName: thread.session?.providerName ?? null,
-              ...(thread.session?.providerInstanceId !== undefined
-                ? { providerInstanceId: thread.session.providerInstanceId }
-                : {}),
-              runtimeMode: thread.session?.runtimeMode ?? DEFAULT_RUNTIME_MODE,
-              activeTurnId: null,
-              lastError: thread.session?.lastError ?? null,
-              updatedAt: now,
-            },
-            createdAt: now,
-          }),
-      }),
-      Effect.ensuring(clearStopping),
-    );
-  });
-
   const processDomainEvent = Effect.fn("processDomainEvent")(function* (
     event: ProviderIntentEvent,
   ) {
@@ -3425,11 +3664,10 @@ const make = Effect.gen(function* () {
           return;
         }
         const cachedModelSelection = threadModelSelections.get(event.payload.threadId);
-        const resume = ensureSessionForThread(
-          event.payload.threadId,
-          event.occurredAt,
-          cachedModelSelection !== undefined ? { modelSelection: cachedModelSelection } : {},
-        );
+        const resume = ensureSessionForThread(event.payload.threadId, event.occurredAt, {
+          request: { sequence: event.sequence },
+          ...(cachedModelSelection !== undefined ? { modelSelection: cachedModelSelection } : {}),
+        });
         yield* thread.worktreePath
           ? withWorkspaceLease(path.resolve(thread.worktreePath), resume)
           : resume;
@@ -3437,13 +3675,31 @@ const make = Effect.gen(function* () {
       }
       case "thread.turn-start-requested": {
         const thread = yield* resolveThreadShell(event.payload.threadId);
+        const process = processTurnStartRequested(event);
+        const start =
+          thread?.session?.status === "starting"
+            ? process.pipe(
+                Effect.onExit((exit) =>
+                  Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)
+                    ? Effect.void
+                    : settleRefusedStart(event),
+                ),
+              )
+            : process;
         yield* thread?.worktreePath
-          ? withWorkspaceLease(path.resolve(thread.worktreePath), processTurnStartRequested(event))
-          : processTurnStartRequested(event);
+          ? withWorkspaceLease(path.resolve(thread.worktreePath), start)
+          : start;
         return;
       }
       case "thread.turn-interrupt-requested":
-        yield* processTurnInterruptRequested(event);
+        yield* processTurnInterruptRequested(event).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (event.commandId !== null)
+                stopRequests.get(event.payload.threadId)?.named.delete(event.commandId);
+            }),
+          ),
+        );
         return;
       case "thread.approval-response-requested":
         yield* processApprovalResponseRequested(event);
@@ -3633,6 +3889,7 @@ const make = Effect.gen(function* () {
         event.type === "thread.session-stop-requested" ||
         event.type === "thread.settled"
       ) {
+        yield* receiveStop(event);
         yield* worker.enqueue(event);
         commands.received(event);
       }

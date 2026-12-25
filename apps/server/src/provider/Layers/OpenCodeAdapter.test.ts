@@ -739,6 +739,30 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
     }),
   );
 
+  it.effect("closes its server when startup is interrupted before the session opens", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-opencode-open-interrupted");
+      const opening = promiseWithResolvers<void>();
+      runtimeMock.state.sessionGetObserved = () => opening.resolve(undefined);
+      runtimeMock.state.sessionGetImplementation = () => new Promise(() => {});
+
+      const startFiber = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("opencode"),
+          threadId,
+          runtimeMode: "full-access",
+          resumeCursor: { schemaVersion: 1, sessionId: "ses_open_interrupted" },
+        })
+        .pipe(Effect.forkChild);
+      yield* Effect.promise(() => opening.promise);
+      yield* Fiber.interrupt(startFiber);
+
+      NodeAssert.deepEqual(runtimeMock.state.closeCalls, ["http://127.0.0.1:9999"]);
+      NodeAssert.equal(yield* adapter.hasSession(threadId), false);
+    }),
+  );
+
   it.effect("closes a connecting session when startup is interrupted", () =>
     Effect.gen(function* () {
       const adapter = yield* OpenCodeAdapter;

@@ -29,6 +29,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Random from "effect/Random";
@@ -1165,6 +1166,46 @@ describe("ClaudeAdapterLive", () => {
             yield* adapter.stopSession(THREAD_ID);
           }
         }).pipe(Effect.provide(harness.layer));
+      },
+    );
+  }
+
+  for (const verifyClaudeResume of [false, true]) {
+    it.effect(
+      `never leaves an unknown process when a start is interrupted at launch (verify=${verifyClaudeResume})`,
+      () => {
+        const query = new FakeClaudeQuery();
+        query.initializationResult = () => new Promise(() => {});
+        let interruptStart = () => {};
+        const layer = Layer.effect(
+          ClaudeAdapter,
+          makeClaudeAdapter(decodeClaudeSettings({}), {
+            createQuery: () => {
+              interruptStart();
+              return query;
+            },
+          }),
+        ).pipe(
+          Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+          Layer.provideMerge(ServerSettingsService.layerTest()),
+          Layer.provideMerge(NodeServices.layer),
+        );
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const starting = yield* adapter
+            .startSession({
+              threadId: THREAD_ID,
+              runtimeMode: "full-access",
+              verifyClaudeResume,
+              resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+            })
+            .pipe(Effect.forkChild);
+          interruptStart = () => starting.interruptUnsafe();
+          assert.isTrue(Exit.isFailure(yield* Fiber.await(starting)));
+          // Either the start closed its process, or whoever cleans up can see it.
+          assert.equal(query.closeCalls, verifyClaudeResume ? 1 : 0);
+          assert.equal(yield* adapter.hasSession(THREAD_ID), !verifyClaudeResume);
+        }).pipe(Effect.provide(layer));
       },
     );
   }
