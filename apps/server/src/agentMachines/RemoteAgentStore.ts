@@ -2,7 +2,8 @@
 /**
  * The home's record of agents it started on linked machines. One JSON file in
  * the state dir, written atomically: a fork migration would renumber on every
- * upstream sync, and the file holds a few dozen small records at most.
+ * upstream sync. Settled managers never expire and records carry briefs, queued
+ * messages and receipts, so the file can reach several megabytes.
  * Fork-owned; see docs/internals/multi-machine-agents.md.
  *
  * @module RemoteAgentStore
@@ -35,7 +36,22 @@ const StoreFile = Schema.Struct({
 
 const StoreFileJson = Schema.fromJsonString(StoreFile);
 const decodeStoreFile = Schema.decodeUnknownOption(StoreFileJson);
-const encodeStoreFile = Schema.encodeSync(StoreFileJson);
+const RecordJson = Schema.fromJsonString(RemoteAgentRecord);
+const decodeRecord = Schema.decodeUnknownOption(RecordJson);
+const encodeRecord = Schema.encodeSync(RecordJson);
+
+const FILE_START = Buffer.from('{"version":1,"agents":[');
+const COMMA = Buffer.from(",");
+const FILE_END = Buffer.from("]}");
+
+/** Shared records are read-only: a caller must not change what the store believes is on disk. */
+const freeze = <A>(value: A): A => {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freeze(child);
+  }
+  return value;
+};
 
 export class RemoteAgentStoreError extends Schema.TaggedError<RemoteAgentStoreError>()(
   "RemoteAgentStoreError",
@@ -98,16 +114,61 @@ const make = Effect.gen(function* () {
   // Registry reads and writes run while registryWrite holds the server's only SQLite
   // connection. Keep them synchronous: async fs waits on libuv's small thread pool, and
   // a busy pool (slow DNS, slow disk) would then stall every query on the server.
+  //
+  // Every read still reads the file, because another server can replace it at any time.
+  // `seen` only saves the decode, and only while the bytes are identical. It is never
+  // evidence of what the file holds.
+  let seen: { readonly bytes: Buffer; readonly agents: readonly RemoteAgentRecord[] } | null = null;
+  /** The JSON of records this store decoded and froze, so an unchanged record is not encoded again. */
+  const encoded = new WeakMap<RemoteAgentRecord, Buffer>();
+
+  const decode = (bytes: Buffer | null): Option.Option<RemoteAgentRecord[]> => {
+    if (bytes !== null && seen?.bytes.equals(bytes)) return Option.some([...seen.agents]);
+    seen = null;
+    if (bytes === null) return Option.some([]);
+    return Option.map(decodeStoreFile(bytes.toString("utf8")), ({ agents }) => {
+      seen = { bytes, agents: freeze(agents) };
+      return [...agents];
+    });
+  };
+  const encode = (records: ReadonlyArray<RemoteAgentRecord>) => {
+    const texts = records.map((record) => {
+      const known = encoded.get(record);
+      if (known !== undefined) return known;
+      const text = Buffer.from(encodeRecord(record));
+      if (seen?.agents.includes(record)) encoded.set(record, text);
+      return text;
+    });
+    const parts = texts.flatMap((text, index) => (index === 0 ? [text] : [COMMA, text]));
+    return { texts, bytes: Buffer.concat([FILE_START, ...parts, FILE_END]) };
+  };
+  /** Keeps what was just written, taking new records from their JSON rather than from the caller. */
+  const remember = (
+    records: ReadonlyArray<RemoteAgentRecord>,
+    { texts, bytes }: ReturnType<typeof encode>,
+  ) => {
+    const agents: RemoteAgentRecord[] = [];
+    seen = null;
+    for (const [index, record] of records.entries()) {
+      const text = texts[index]!;
+      if (encoded.has(record)) {
+        agents.push(record);
+        continue;
+      }
+      const stored = decodeRecord(text.toString("utf8"));
+      if (Option.isNone(stored)) return;
+      encoded.set(freeze(stored.value), text);
+      agents.push(stored.value);
+    }
+    seen = { bytes, agents };
+  };
+
+  // Read and decode in one step. `listForStatus` takes no lock, so a pause between the two
+  // could set `seen` back to an older file while a writer is about to compare against it.
   const read = Effect.try({
-    try: () => (NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath, "utf8") : null),
+    try: () => decode(NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath) : null),
     catch: fail("read"),
-  }).pipe(
-    Effect.map((raw) =>
-      raw === null
-        ? Option.some([] as RemoteAgentRecord[])
-        : Option.map(decodeStoreFile(raw), (stored) => [...stored.agents]),
-    ),
-  );
+  });
   const load = Effect.gen(function* () {
     const records = yield* read;
     if (Option.isSome(records)) return records.value;
@@ -153,12 +214,14 @@ const make = Effect.gen(function* () {
       const kept = preserveAll
         ? next
         : prune(next, DateTime.toEpochMillis(now), new Set(fences.map((row) => row.project_id)));
-      const contents = encodeStoreFile({ version: 1, agents: kept });
+      const contents = encode(kept);
+      // The caller read the file under this same lock, so identical bytes are already in place.
+      if (seen?.bytes.equals(contents.bytes)) return;
       yield* Effect.try({
         try: () => {
           const temp = `${filePath}.${process.pid}.${DateTime.toEpochMillis(now)}.tmp`;
           try {
-            NodeFS.writeFileSync(temp, contents);
+            NodeFS.writeFileSync(temp, contents.bytes);
             NodeFS.renameSync(temp, filePath);
           } finally {
             NodeFS.rmSync(temp, { force: true });
@@ -166,6 +229,7 @@ const make = Effect.gen(function* () {
         },
         catch: fail("write"),
       });
+      remember(kept, contents);
     });
 
   const list = lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));
@@ -177,16 +241,12 @@ const make = Effect.gen(function* () {
     if (yield* fileSystem.exists(`${filePath}.unreadable`).pipe(Effect.mapError(() => unreadable)))
       return yield* unreadable;
     const exists = yield* fileSystem.exists(filePath).pipe(Effect.mapError(() => unreadable));
-    const records: RemoteAgentRecord[] = [];
-    if (exists) {
-      const raw = yield* fileSystem
-        .readFileString(filePath)
-        .pipe(Effect.mapError(() => unreadable));
-      const decoded = decodeStoreFile(raw);
-      if (Option.isNone(decoded)) return yield* unreadable;
-      records.push(...decoded.value.agents);
-    }
-    return records;
+    const raw = exists
+      ? yield* fileSystem.readFile(filePath).pipe(Effect.mapError(() => unreadable))
+      : null;
+    const records = decode(raw && Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength));
+    if (Option.isNone(records)) return yield* unreadable;
+    return records.value;
   });
   const listForMove = lock.withPermits(1)(loadForMove);
   const checkRemoteClaim = (threadId: string, projectId: string) =>
@@ -234,11 +294,7 @@ const make = Effect.gen(function* () {
             occupied.add(agent.threadId);
           }
           const next = [...other, ...agents];
-          if (
-            !verifyOnly &&
-            encodeStoreFile({ version: 1, agents: records }) !==
-              encodeStoreFile({ version: 1, agents: next })
-          )
+          if (!verifyOnly && !encode(records).bytes.equals(encode(next).bytes))
             yield* persist(next, true);
         }),
       ).pipe(
