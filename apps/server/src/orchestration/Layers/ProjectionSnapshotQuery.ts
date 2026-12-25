@@ -88,12 +88,11 @@ import {
   projectActivityPayload,
 } from "../ActivityPayloadProjection.ts";
 import {
-  previewMarks,
   searchedText,
   shownMessages,
   shownQuestion,
   shownReply,
-  withoutMarks,
+  withoutMarkLines,
 } from "../answerMarks.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
@@ -664,33 +663,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const threadPlanProgress = yield* ThreadPlanProgressService;
   const requestEdits = makeRequestEdits(sql);
   const repositoryIdentityResolver = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
-  type NoticeMarks = ((key: string) => boolean) | null;
-  type ShellTurn = typeof ShellLatestTurnRow.Type & { readonly noticeMarks?: NoticeMarks };
-  const formattedNotices = new Map<
-    ThreadId,
-    { source: string; text: string; marks: NoticeMarks }
-  >();
-  /** Finds the answer marks of a coordinator's new reply. Any other row reads nothing. */
-  const withNoticeMarks = <
-    Row extends {
-      readonly thread: { readonly threadId: ThreadId };
-      readonly turn: typeof ShellLatestTurnRow.Type | null;
-    },
-  >(
-    row: Row,
-  ): Effect.Effect<Row & { readonly turn: ShellTurn | null }> => {
-    const { turn } = row;
-    if (!turn?.noticeSource || turn.state !== "completed") return Effect.succeed(row);
-    const cached = formattedNotices.get(row.thread.threadId);
-    return Effect.map(
-      cached?.source === turn.noticeSource
-        ? Effect.succeed(cached.marks)
-        : previewMarks(sql, row.thread.threadId, turn.noticeSource),
-      (noticeMarks) => (noticeMarks ? { ...row, turn: { ...turn, noticeMarks } } : row),
-    );
-  };
+  const formattedNotices = new Map<ThreadId, { source: string; text: string }>();
   function shellNotice(
-    turn: ShellTurn | undefined,
+    turn: typeof ShellLatestTurnRow.Type | undefined,
     thread: typeof ProjectionThreadDbRowSchema.Type,
   ): Pick<OrchestrationThreadShell, "noticePreview"> {
     if (!turn?.noticeSource || turn.turnId !== thread.latestTurnId) return {};
@@ -703,13 +678,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       const clipped =
         source.length > NOTICE_SOURCE_LIMIT &&
         (!/[\uD800-\uDBFF]/.test(source) || Array.from(source).length > NOTICE_SOURCE_LIMIT);
-      const marks = turn.noticeMarks ?? null;
-      text = noticeExcerpt(marks ? withoutMarks(source, marks, clipped) : source, clipped);
+      text = noticeExcerpt(withoutMarkLines(source, clipped), clipped);
       // Validate the raw prefix even for the same turn/message ID: a projection
       // may replace the text of a request or a finalized reply.
       if (!cached && formattedNotices.size >= 128)
         formattedNotices.delete(formattedNotices.keys().next().value!);
-      formattedNotices.set(thread.threadId, { source, text, marks });
+      formattedNotices.set(thread.threadId, { source, text });
     }
     if (!text) return {};
     const kind =
@@ -3132,7 +3106,6 @@ pending_approval_requests AS (
             ),
           ),
           listShellCoreRows({ unsettledOnly }).pipe(
-            Effect.flatMap(Effect.forEach(withNoticeMarks)),
             Effect.mapError(
               toPersistenceSqlOrDecodeError(
                 "ProjectionSnapshotQuery.getShellSnapshot:listThreads:query",
@@ -3735,8 +3708,7 @@ pending_approval_requests AS (
         ),
       );
       if (Option.isNone(threadRow)) return Option.none<OrchestrationThreadShell>();
-      const { thread: row, session, sessionStop, hasLinks } = threadRow.value;
-      const { turn } = yield* withNoticeMarks(threadRow.value);
+      const { thread: row, turn, session, sessionStop, hasLinks } = threadRow.value;
       const pullRequestRows = hasLinks
         ? yield* listThreadPullRequestRowsByThread({ threadId }).pipe(
             Effect.mapError(
