@@ -64,6 +64,7 @@ import { makePlacedAgentPeerHost } from "./placedAgentPeers.ts";
 import { Reach } from "./Reach.ts";
 import { describeTaskState, pokeTaskAuthority } from "./taskAuthority.ts";
 import { acceptOnce, reachInputHash, wasAccepted, wasSent } from "./reachSent.ts";
+import { makeReachReceipts } from "./reachReceipts.ts";
 import { linkSubjectHolder } from "../agentMachines/linkToken.ts";
 import { assistantNoteText, remoteSenderTitle } from "./reachText.ts";
 import { ProjectMoveStep } from "./projectMoveProtocol.ts";
@@ -88,6 +89,9 @@ import {
   LinkBackInput,
   AskInput,
   AssistantNoteInput,
+  opNotStarted,
+  OutcomeInput,
+  reachRepeat,
   ProjectToolInput,
   ResultsInput,
   TaskDeliverInput,
@@ -142,6 +146,7 @@ export const make = Effect.gen(function* () {
   const memoryLedger = Option.getOrUndefined(yield* Effect.serviceOption(MemoryLedger));
   const placedPeers = yield* makePlacedAgentPeerHost;
   const scheduleCore = yield* makeScheduleCore;
+  const receipts = makeReachReceipts(sql);
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const shell = snapshots
@@ -502,6 +507,14 @@ export const make = Effect.gen(function* () {
             ),
           ),
         );
+      case "outcome":
+        return decode(OutcomeInput)(request.input).pipe(
+          Effect.flatMap((input) =>
+            receipts
+              .outcome(request.caller.environmentId, input)
+              .pipe(Effect.mapError(() => opFailed("Could not read what became of the request."))),
+          ),
+        );
       case "overview":
         return overview;
       case "ask":
@@ -667,7 +680,12 @@ export const make = Effect.gen(function* () {
           true,
         );
       }
-      if (wasAccepted(machine.id, request.requestId, DateTime.toEpochMillis(yield* DateTime.now))) {
+      // A recorded message may be asked for again: it runs once, and a repeat gets its outcome.
+      const recorded = isRecorded(request);
+      if (
+        !recorded &&
+        wasAccepted(machine.id, request.requestId, DateTime.toEpochMillis(yield* DateTime.now))
+      ) {
         return yield* opFailed("This request was already used.");
       }
       const answer = yield* reach
@@ -686,9 +704,8 @@ export const make = Effect.gen(function* () {
         )
         .pipe(
           Effect.mapError((error) =>
-            opFailed(
+            opNotStarted(
               `Could not confirm with ${machine.label} that it sent this request, so nothing was sent or done: ${error.detail}`,
-              true,
             ),
           ),
         );
@@ -698,6 +715,7 @@ export const make = Effect.gen(function* () {
           true,
         );
       }
+      if (recorded) return;
       // Spent only once confirmed: a link back that relinks first confirms again over the new link.
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       if (!acceptOnce(machine.id, request.requestId, nowMs)) {
@@ -737,28 +755,47 @@ export const make = Effect.gen(function* () {
           ? request
           : { ...request, caller: { ...request.caller, label: linkedLabel } };
       const verified = REACH_VERIFIED_OPS.has(request.op) ? verifyCaller(named) : Effect.void;
-      return yield* verified.pipe(Effect.andThen(run(named))).pipe(
-        Effect.map((result) => ({ ok: true as const, result })),
-        Effect.catch((error) =>
-          Effect.succeed({
-            ok: false as const,
-            error:
-              error.message.length > 0
-                ? error.message
-                : "The operation failed on the linked machine.",
-            ...("unsent" in error && error.unsent === true ? { unsent: true as const } : {}),
-          }),
-        ),
-        Effect.catchDefect((defect) =>
-          Effect.logWarning("reach op failed", { op: request.op, defect: String(defect) }).pipe(
-            Effect.as({ ok: false as const, error: "The operation failed on the linked machine." }),
-          ),
+      const answer = answerOf(request.op, run(named));
+      return yield* answerOf(request.op, verified).pipe(
+        Effect.flatMap((allowed) =>
+          !allowed.ok
+            ? Effect.succeed(allowed)
+            : isRecorded(request)
+              ? receipts.once(request, answer)
+              : answer,
         ),
       );
     });
 
   return { handle } satisfies ReachHostShape;
 });
+
+const isRecorded = (request: ReachRequest) => {
+  const repeat = reachRepeat(request.op, request.input);
+  return repeat === "message" || repeat === "once";
+};
+
+const answerOf = (
+  op: ReachRequest["op"],
+  effect: Effect.Effect<unknown, Error>,
+): Effect.Effect<ReachResponse> =>
+  effect.pipe(
+    Effect.map((result) => ({ ok: true as const, result })),
+    Effect.catch((error) =>
+      Effect.succeed({
+        ok: false as const,
+        error:
+          error.message.length > 0 ? error.message : "The operation failed on the linked machine.",
+        ...("unsent" in error && error.unsent === true ? { unsent: true as const } : {}),
+        ...("retry" in error && error.retry === true ? { retry: true as const } : {}),
+      }),
+    ),
+    Effect.catchDefect((defect) =>
+      Effect.logWarning("reach op failed", { op, defect: String(defect) }).pipe(
+        Effect.as({ ok: false as const, error: "The operation failed on the linked machine." }),
+      ),
+    ),
+  );
 
 /** The repositories the host reads, which the server's layer does not expose. */
 export const ReachHostDependencies = Layer.mergeAll(

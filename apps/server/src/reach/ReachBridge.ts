@@ -4,12 +4,13 @@
  * reactor would use; this polls each machine with open asks, appends every
  * answer into the Assistant with that same id (receipts make it idempotent)
  * and nudges the reactor to start it. Open asks live in `reach-requests.json`
- * so a restart loses none. Fork-owned; see
+ * so a restart loses none. It also reports what became of messages whose tool
+ * call ended without an answer. Fork-owned; see
  * docs/internals/assistant-cross-server-reach.md.
  *
  * @module ReachBridge
  */
-import { CommandId, MessageId, ThreadId } from "@cp/contracts";
+import { CommandId, EventId, MessageId, ThreadId } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -25,12 +26,13 @@ import type * as Scope from "effect/Scope";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import * as ServerConfig from "../config.ts";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
-import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { agentPushId, agentSendId } from "../orchestration/agentProtocol.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { forkParked } from "../serverActivation.ts";
-import { Reach } from "./Reach.ts";
+import { Reach, type SendOutcome } from "./Reach.ts";
+import type { OpenSend } from "./reachOutbox.ts";
 import { ResultsResult } from "./reachProtocol.ts";
 
 export const REACH_BRIDGE_INTERVAL = Duration.seconds(5);
@@ -260,7 +262,113 @@ export const makeReachBridge = Effect.gen(function* () {
       if (done.size > 0) yield* drop(done);
     });
 
+  /**
+   * Tells the sending thread what became of a message its tool call could not
+   * confirm. The fixed id keeps a repeat after a restart from reporting twice.
+   */
+  const reportSend = (send: OpenSend, outcome: SendOutcome) =>
+    Effect.gen(function* () {
+      const recipient = yield* snapshots.getThreadShellById(ThreadId.make(send.threadId)).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (recipient === undefined || recipient.archivedAt != null) return;
+      const what = send.preview === "" ? "" : ` ("${send.preview}")`;
+      const text = `Delivery report for your earlier message to ${send.machineLabel}${what}: ${
+        outcome.kind === "delivered"
+          ? "it arrived. Do not send it again."
+          : outcome.kind === "not-delivered"
+            ? "it did not arrive and will not be delivered. Send it again if it is still needed."
+            : outcome.kind === "refused"
+              ? `it arrived but was refused. ${outcome.detail}`
+              : `${send.machineLabel} cannot confirm whether it arrived. Check there before you send it again.`
+      }`;
+      const createdAt = yield* nowIso;
+      const id = agentSendId(recipient.id, `reach-report:${send.requestId}`);
+      // A stopped or settled thread sees the report without being woken by it.
+      const quiet = send.stopped || recipient.settledAt != null;
+      yield* engine
+        .dispatch(
+          quiet
+            ? {
+                type: "thread.activity.append",
+                commandId: CommandId.make(id),
+                threadId: recipient.id,
+                activity: {
+                  id: EventId.make(id),
+                  tone: "info",
+                  kind: "agent.send.report",
+                  summary: text,
+                  payload: { detail: text },
+                  turnId: null,
+                  createdAt,
+                },
+                createdAt,
+              }
+            : {
+                type: "thread.message.user.append",
+                commandId: CommandId.make(id),
+                threadId: recipient.id,
+                message: {
+                  messageId: MessageId.make(id),
+                  text,
+                  attachments: [],
+                  source: {
+                    kind: "agent",
+                    threadId: recipient.id,
+                    threadTitle: "Control Plane",
+                  },
+                },
+                createdAt,
+              },
+        )
+        .pipe(
+          Effect.catchIf(isOrchestrationCommandRejection, (error) =>
+            Effect.logWarning("reach delivery report rejected", { id, detail: error.message }),
+          ),
+        );
+      if (!quiet) yield* reactor.enqueueProject(recipient.projectId);
+    });
+
+  const sendChecks = new Map<string, { at: number; tries: number }>();
+  /** Messages whose tool call ended before their outcome was known. Never sends anything. */
+  const settleSends = Effect.gen(function* () {
+    if (!reach.unsettledSends || !reach.resolveSend || !reach.forgetSend) return;
+    const { resolveSend, forgetSend } = reach;
+    const now = yield* nowMs;
+    const due = (yield* reach.unsettledSends).filter(
+      (send) => (sendChecks.get(send.machineId)?.at ?? 0) <= now,
+    );
+    yield* Effect.forEach(
+      Map.groupBy(due, (send) => send.machineId),
+      ([machineId, sends]) =>
+        Effect.gen(function* () {
+          for (const send of sends) {
+            const outcome = yield* resolveSend(send);
+            if (outcome === null) {
+              const tries = (sendChecks.get(machineId)?.tries ?? 0) + 1;
+              const delay = Duration.toMillis(REACH_BRIDGE_INTERVAL) * 2 ** tries;
+              sendChecks.set(machineId, {
+                at: (yield* nowMs) + Math.min(BACKOFF_MAX_MS, delay),
+                tries,
+              });
+              return;
+            }
+            sendChecks.delete(machineId);
+            yield* reportSend(send, outcome);
+            yield* forgetSend(send.requestId);
+          }
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("reach send not settled", { machineId, cause: String(cause) }),
+          ),
+        ),
+      { concurrency: 4, discard: true },
+    );
+  });
+
   const pollOnce = Effect.gen(function* () {
+    yield* settleSends;
     const records = yield* open;
     const byMachine = new Map<string, Array<ReachAskRecord>>();
     for (const record of records) {

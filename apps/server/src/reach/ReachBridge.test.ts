@@ -10,6 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { TestClock } from "effect/testing";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { ServerConfig } from "../config.ts";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
@@ -26,6 +27,8 @@ import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/Pro
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import { Reach, type SendOutcome } from "./Reach.ts";
+import type { OpenSend } from "./reachOutbox.ts";
 import { makeReachBridge, type ReachAskRecord } from "./ReachBridge.ts";
 import type { ResultsResult } from "./reachProtocol.ts";
 import { makeScriptedReach, type ScriptedMachine } from "./testReach.ts";
@@ -121,6 +124,72 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   }).pipe(Effect.andThen(seed), Effect.andThen(effect), Effect.provide(TestLayer));
 
 describe("ReachBridge", () => {
+  it.effect("reports what became of a message once, and never wakes a stopped thread", () =>
+    run(
+      Effect.gen(function* () {
+        const send = (requestId: string, stopped = false): OpenSend => ({
+          requestId,
+          op: "agent.peers",
+          inputHash: "hash",
+          machineId: "env-macbook",
+          machineLabel: "MacBook",
+          threadId: ASSISTANT,
+          preview: "Check the total",
+          sentAt: NOW,
+          stopped,
+        });
+        const open = new Map(
+          [send("a"), send("b"), send("c"), send("d", true)].map((item) => [item.requestId, item]),
+        );
+        const outcomes = new Map<string, SendOutcome | null>([
+          ["a", null],
+          ["b", { kind: "not-delivered" }],
+          ["c", { kind: "refused", detail: "It is settled." }],
+          ["d", { kind: "delivered" }],
+        ]);
+        let asked = 0;
+        const bridge = yield* makeReachBridge.pipe(
+          Effect.updateService(Reach, (reach) => ({
+            ...reach,
+            unsettledSends: Effect.sync(() => [...open.values()]),
+            resolveSend: ({ requestId }: OpenSend) =>
+              Effect.sync(() => {
+                asked++;
+                return outcomes.get(requestId) ?? null;
+              }),
+            forgetSend: (requestId: string) => Effect.sync(() => void open.delete(requestId)),
+          })),
+        );
+        const texts = assistantMessages.pipe(Effect.map((all) => all.map(({ text }) => text)));
+        yield* bridge.pollOnce;
+        yield* bridge.pollOnce;
+        // The machine did not answer, so it is left alone for a while.
+        expect(asked).toBe(1);
+        expect(yield* texts).toEqual([]);
+
+        outcomes.set("a", { kind: "delivered" });
+        yield* TestClock.adjust("10 seconds");
+        yield* bridge.pollOnce;
+        yield* bridge.pollOnce;
+        expect(open.size).toBe(0);
+        expect(yield* texts).toEqual([
+          expect.stringMatching(/MacBook \("Check the total"\): it arrived/),
+          expect.stringMatching(/did not arrive and will not be delivered/),
+          expect.stringMatching(/refused\. It is settled\./),
+        ]);
+        expect(enqueued).toContain(HOME);
+        // Reported before a crash, and again after it: still once.
+        open.set("b", send("b"));
+        yield* bridge.pollOnce;
+        expect(yield* texts).toHaveLength(3);
+        const sql = yield* SqlClient.SqlClient;
+        expect(
+          yield* sql`SELECT summary FROM projection_thread_activities WHERE kind = 'agent.send.report'`,
+        ).toEqual([{ summary: expect.stringContaining("it arrived") }]);
+      }),
+    ),
+  );
+
   it.effect("appends a remote answer into the Assistant once, under the push id", () =>
     run(
       Effect.gen(function* () {

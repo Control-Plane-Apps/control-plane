@@ -140,6 +140,8 @@ const isPeerError = Schema.is(PeerError);
 
 /** `PeerError.code` when the request never left this machine, so it may be repeated. */
 export const NOT_SENT = "not-sent";
+/** `PeerError.code` when the reach route itself turned the request away, such as an op it does not know. */
+export const REACH_REFUSED = "reach-refused";
 const CONNECT_FAILURES = new Set([
   "ECONNREFUSED",
   "ENOTFOUND",
@@ -703,6 +705,7 @@ export const postPeerReach = (
       const reason = text.trim().slice(0, 200);
       return yield* new PeerError({
         kind: "rejected",
+        ...(response.status < 500 ? { code: REACH_REFUSED } : {}),
         detail: `The linked machine refused the request (${response.status}${reason.length > 0 ? `: ${reason}` : ""}).`,
       });
     }

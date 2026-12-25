@@ -3,13 +3,17 @@ import { EnvironmentId } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Duration from "effect/Duration";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { TestClock } from "effect/testing";
 
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
-import { NOT_SENT, PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { NOT_SENT, PeerError, REACH_REFUSED } from "../agentMachines/AgentMachineClient.ts";
 import { ServerConfig } from "../config.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { make as makeReach } from "./Reach.ts";
 import { reachInputHash, wasSent } from "./reachSent.ts";
@@ -17,7 +21,8 @@ import type { OverviewResult } from "./reachProtocol.ts";
 
 let next: () => Effect.Effect<unknown, PeerError> = () => Effect.succeed({ ok: true, result: 1 });
 const deadlines: Array<number | undefined> = [];
-const bodies: Array<{ requestId: string; caller?: unknown }> = [];
+const bodies: Array<{ requestId: string; op?: string; caller?: unknown; input?: unknown }> = [];
+let status: "connected" | "offline" = "offline";
 let descriptorReads = 0;
 
 const TestLayer = Layer.mergeAll(
@@ -29,7 +34,7 @@ const TestLayer = Layer.mergeAll(
         bodies.push(body as { requestId: string });
         return next();
       }),
-    healthOf: () => Effect.succeed({ status: "offline", detail: null, lastSeenAt: "10:42" }),
+    healthOf: () => Effect.sync(() => ({ status, detail: null, lastSeenAt: "10:42" })),
   }),
   Layer.succeed(ServerEnvironment.ServerEnvironment, {
     getEnvironmentId: Effect.succeed(EnvironmentId.make("env-macbook")),
@@ -42,6 +47,7 @@ const TestLayer = Layer.mergeAll(
     }),
   }),
 ).pipe(
+  Layer.provideMerge(SqlitePersistenceMemory),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-client-" })),
   Layer.provideMerge(NodeServices.layer),
 );
@@ -99,10 +105,89 @@ describe("Reach.call", () => {
     }),
   );
 
-  it.effect("never claims a message was not sent when its connection dropped", () =>
+  const message = { action: "message", message: "Check the total" };
+  const lost = (kind: "timeout" | "unreachable" = "timeout") =>
+    Effect.fail(new PeerError({ kind, detail: "socket hang up" }));
+  const answered = (response: unknown) => Effect.succeed(response);
+  const done = { ok: true, result: { state: "done", response: { ok: true, result: 1 } } };
+  const state = (value: string) => ({ ok: true, result: { state: value } });
+  /** Answers each request in turn, and the last one from then on. Up when the first call starts. */
+  const script = (...answers: Array<Effect.Effect<unknown, PeerError>>) => {
+    bodies.length = 0;
+    status = "connected";
+    next = () => (answers.length > 1 ? answers.shift()! : answers[0]!);
+  };
+  /** Runs the clock until the call is over. */
+  const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const fiber = yield* Effect.forkChild(effect);
+      const clock = yield* Effect.forkChild(
+        TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+      );
+      return yield* Fiber.join(fiber).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+    });
+  const sentOps = () => bodies.map((body) => body.op);
+  const oneId = () =>
+    new Set(bodies.filter((body) => body.op !== "outcome").map((body) => body.requestId)).size;
+
+  for (const [name, answers, ops] of [
+    ["is looked up when its answer is lost", [lost(), answered(done)], ["agent.peers", "outcome"]],
+    [
+      "is sent again when the machine never saw it",
+      [lost("unreachable"), answered(state("unknown")), answered({ ok: true, result: 1 })],
+      ["agent.peers", "outcome", "agent.peers"],
+    ],
+    [
+      "is not sent again while it still runs",
+      [lost(), answered(state("running")), lost(), answered(done)],
+      ["agent.peers", "outcome", "outcome", "outcome"],
+    ],
+    [
+      "is sent again when the machine could not reach this one to confirm it",
+      [
+        answered({ ok: false, error: "Could not confirm", unsent: true, retry: true }),
+        answered({ ok: true, result: 1 }),
+      ],
+      ["agent.peers", "agent.peers"],
+    ],
+    [
+      "is sent again when it never left this machine",
+      [
+        Effect.fail(new PeerError({ kind: "unreachable", detail: "down", code: NOT_SENT })),
+        answered({ ok: true, result: 1 }),
+      ],
+      ["agent.peers", "agent.peers"],
+    ],
+  ] as const)
+    it.effect(`a message ${name}`, () =>
+      Effect.gen(function* () {
+        const reach = yield* makeReach;
+        script(...answers);
+        const result = yield* overTime(
+          reach.call(machine, "agent.peers", message, caller, Schema.Number),
+        );
+        expect(result).toBe(1);
+        expect(sentOps()).toEqual(ops);
+        expect(oneId()).toBe(1);
+        expect(yield* reach.unsettledSends).toEqual([]);
+      }).pipe(Effect.provide(TestLayer)),
+    );
+
+  it.effect("a refusal is final and never repeated", () =>
     Effect.gen(function* () {
       const reach = yield* makeReach;
-      const message = { action: "message" };
+      script(answered({ ok: false, error: "It is stopped.", unsent: true }));
+      const error = yield* overTime(
+        reach.call(machine, "thread.send", {}, caller, Schema.Number).pipe(Effect.flip),
+      );
+      expect(error).toMatchObject({ kind: "refused", detail: "It is stopped.", unsent: true });
+      expect(sentOps()).toEqual(["thread.send"]);
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
+  it.effect("an older machine is never sent an uncertain message twice", () =>
+    Effect.gen(function* () {
+      const reach = yield* makeReach;
       for (const [op, input] of [
         ["agent.peers", message],
         // How a placed manager's cp_thread_send reaches its home.
@@ -112,16 +197,116 @@ describe("Reach.call", () => {
         ["thread.send", {}],
       ] as const)
         for (const kind of ["unreachable", "timeout"] as const) {
-          next = () => Effect.fail(new PeerError({ kind, detail: "socket hang up" }));
-          const error = yield* reach
-            .call(machine, op, input, caller, Schema.Number)
-            .pipe(Effect.flip);
+          script(
+            lost(kind),
+            Effect.fail(
+              new PeerError({
+                kind: "rejected",
+                code: REACH_REFUSED,
+                detail: "The linked machine refused the request (400: Bad Request).",
+              }),
+            ),
+          );
+          const error = yield* overTime(
+            reach.call(machine, op, input, caller, Schema.Number).pipe(Effect.flip),
+          );
           expect(error.unsent).toBeUndefined();
           expect(error.detail).toContain("Mac mini");
           expect(error.detail).toContain("It is unknown whether the message arrived");
           expect(error.detail).toContain("cp_agent_read");
           expect(error.detail).not.toMatch(/nothing was sent/i);
+          expect(sentOps()).toEqual([op, "outcome"]);
+          expect(yield* reach.unsettledSends).toEqual([]);
         }
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
+  it.effect("a message without an outcome survives a restart and is then withdrawn", () =>
+    Effect.gen(function* () {
+      const reach = yield* makeReach;
+      script(lost());
+      const error = yield* overTime(
+        reach.call(machine, "agent.peers", message, caller, Schema.Number).pipe(Effect.flip),
+      );
+      expect(error.unsent).toBeUndefined();
+      expect(error.detail).toContain("Do not send it again");
+      expect(sentOps().filter((op) => op === "agent.peers")).toHaveLength(1);
+      const { requestId } = bodies[0]!;
+
+      const restarted = yield* makeReach;
+      const [open] = yield* restarted.unsettledSends;
+      expect(open).toMatchObject({
+        requestId,
+        machineId: "env-mini",
+        threadId: "t",
+        preview: "Check the total",
+        stopped: false,
+      });
+      script(lost(), answered(state("running")), answered(state("unknown")));
+      expect(yield* restarted.resolveSend(open!)).toBeNull();
+      expect(yield* restarted.resolveSend(open!)).toBeNull();
+      expect(yield* restarted.resolveSend(open!)).toEqual({ kind: "not-delivered" });
+      expect(sentOps()).toEqual(["outcome", "outcome", "outcome"]);
+      expect(bodies[2]).toMatchObject({ input: { requestId, close: true } });
+      // A copy still on its way can no longer be confirmed either.
+      const sent = { requestId, op: "agent.peers", receiver: "env-mini" };
+      expect(wasSent({ ...sent, inputHash: reachInputHash(message) }, 0)).toBe(false);
+      yield* restarted.forgetSend(requestId);
+      expect(yield* (yield* makeReach).unsettledSends).toEqual([]);
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
+  it.effect("a Stop ends the retries, and the message is left to be withdrawn", () =>
+    Effect.gen(function* () {
+      const reach = yield* makeReach;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO projection_threads
+        (thread_id, project_id, title, model_selection_json, created_at, updated_at)
+        VALUES ('t', 'p', 'Agent', '{}', '1970-01-01', '1970-01-01')`;
+      yield* sql`INSERT INTO projection_thread_sessions
+        (thread_id, status, active_turn_id, updated_at) VALUES ('t', 'running', 'turn', '1970-01-01')`;
+      const stop = sql`UPDATE projection_thread_sessions SET status = 'stopped', active_turn_id = NULL`;
+      for (const [first, unsettled] of [
+        [lost(), 1],
+        [Effect.fail(new PeerError({ kind: "unreachable", detail: "down", code: NOT_SENT })), 0],
+      ] as const) {
+        yield* sql`UPDATE projection_thread_sessions SET status = 'running', active_turn_id = 'turn'`;
+        script(first.pipe(Effect.ensuring(Effect.orDie(stop))), answered(state("unknown")));
+        const error = yield* overTime(
+          reach.call(machine, "agent.peers", message, caller, Schema.Number).pipe(Effect.flip),
+        );
+        expect(error.detail).toContain("was not sent again");
+        expect(sentOps().filter((op) => op === "agent.peers")).toHaveLength(1);
+        const open = yield* reach.unsettledSends;
+        expect(open).toHaveLength(unsettled);
+        for (const send of open) {
+          expect(send.stopped).toBe(true);
+          yield* reach.forgetSend(send.requestId);
+        }
+      }
+    }).pipe(Effect.provide(TestLayer)),
+  );
+
+  it.effect("a read and a receipt are asked again until the machine answers", () =>
+    Effect.gen(function* () {
+      const reach = yield* makeReach;
+      for (const input of [{ action: "read" }, { action: "receipt" }]) {
+        script(lost(), lost("unreachable"), answered({ ok: true, result: 1 }));
+        expect(
+          yield* overTime(reach.call(machine, "agent.peers", input, caller, Schema.Number)),
+        ).toBe(1);
+        expect(oneId()).toBe(3);
+        script(lost());
+        const error = yield* overTime(
+          reach.call(machine, "agent.peers", input, caller, Schema.Number).pipe(Effect.flip),
+        );
+        expect(error.kind).toBe("timeout");
+        // A machine known to be asleep is not waited for.
+        script(lost());
+        status = "offline";
+        yield* reach.call(machine, "agent.peers", input, caller, Schema.Number).pipe(Effect.flip);
+        expect(bodies).toHaveLength(1);
+      }
     }).pipe(Effect.provide(TestLayer)),
   );
 

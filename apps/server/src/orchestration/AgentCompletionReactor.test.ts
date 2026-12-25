@@ -27,6 +27,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -468,6 +469,16 @@ const test = <A, E>(
 const T = (id: string) => TurnId.make(id);
 const M = (id: string) => MessageId.make(id);
 const A = (id: string) => ThreadId.make(id);
+
+/** Runs the clock until the effect is over. */
+const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const running = yield* Effect.forkChild(effect);
+    const clock = yield* Effect.forkChild(
+      TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+    );
+    return yield* Fiber.join(running).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+  });
 
 describe("AgentCompletionReactor", () => {
   it.effect(
@@ -3911,6 +3922,8 @@ describe("Causal agent replies", () => {
         const peer = makeFakePeer({
           refuseTurn: () => ++attempts === 1 && refused,
         });
+        // An unanswered reply is repeated under one command id, which the machine runs once.
+        const sentIds = () => new Set(peer.commands.map((command) => command.commandId));
         const linked = A("linked");
         const initial = mode === "initial" || mode === "manager-initial";
         const assignment = M(
@@ -4086,7 +4099,7 @@ describe("Causal agent replies", () => {
               peer.threads.set(linked, { ...peer.threads.get(linked)!, hasPendingApprovals: true });
             if (mode === "manager-owner")
               yield* store.update(linked, (r) => ({ ...r, creatorThreadId: f.other }));
-            const answer = f.send(COORDINATOR, linked, "Four GiB");
+            const answer = overTime(f.send(COORDINATOR, linked, "Four GiB"));
             if (mode === "manager-finished") {
               yield* answer;
               yield* store.update(linked, (r) => ({ ...r, inFlight: null }));
@@ -4118,7 +4131,7 @@ describe("Causal agent replies", () => {
               yield* answer.pipe(Effect.flip);
               yield* f.withReactor(() => Effect.void);
               yield* answer.pipe(Effect.flip);
-              assert.lengthOf(peer.commands, mode === "manager-uncertain" ? 1 : 0);
+              assert.equal(sentIds().size, mode === "manager-uncertain" ? 1 : 0);
             } else {
               yield* ask("question2", initial ? "What capacity remains?" : "Source location?");
               yield* answer;
@@ -4150,7 +4163,7 @@ describe("Causal agent replies", () => {
             return;
           }
           yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
-          const answer = f.peer(COORDINATOR, linked, "The annual plan");
+          const answer = overTime(f.peer(COORDINATOR, linked, "The annual plan"));
           if (refused || mode === "cached") {
             const error = yield* f.peer(COORDINATOR, linked, "First answer").pipe(Effect.flip);
             assert.include(error.message, "Destination peer budget exhausted");
@@ -4182,9 +4195,10 @@ describe("Causal agent replies", () => {
           if (stored._tag === "None") return;
           assert.isEmpty(stored.value.queuedSends);
           assert.strictEqual(stored.value.inFlight?.messageId, assignment);
-          assert.lengthOf(peer.commands, allowed || mode === "uncertain" ? 1 : 0);
-          if (mode === "uncertain" || mode === "stopped" || mode === "held")
-            assert.equal(attempts, 1);
+          assert.equal(sentIds().size, allowed || mode === "uncertain" ? 1 : 0);
+          if (allowed) assert.lengthOf(peer.commands, 1);
+          if (mode === "uncertain") assert.isAbove(attempts, 1);
+          if (mode === "stopped" || mode === "held") assert.equal(attempts, 1);
           if (recover) assert.equal(attempts, mode === "cached" ? 1 : 2);
           if (mode === "held") assert.equal(stored.value.waitId, "manual");
           if (mode === "stopped") assert.equal(stored.value.stoppingAt, NOW);
