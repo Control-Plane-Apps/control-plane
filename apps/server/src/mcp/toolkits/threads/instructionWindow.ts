@@ -11,7 +11,7 @@ import { supersededId } from "../../../orchestration/resultHandover.ts";
 /** Unfinished instructions one coordinator may have with one agent. */
 export const INSTRUCTION_LIMIT = 32;
 /** New instructions, finished or not, one coordinator may send one agent per window. */
-export const INSTRUCTION_RATE_LIMIT = 32;
+export const INSTRUCTION_RATE_LIMIT = 48;
 export const INSTRUCTION_RATE_WINDOW_MS = 60 * 60 * 1000;
 
 // Every message sent under a claim carries the claim in its id, so what became
