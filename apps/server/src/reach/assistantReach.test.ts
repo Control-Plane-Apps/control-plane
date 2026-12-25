@@ -563,7 +563,7 @@ describe("the Assistant across servers", () => {
           Effect.flip,
         );
         expect(String((sent as { message?: string }).message)).toBe(
-          "No thread matched Hometrace here, and MacBook is offline, last seen 2026-11-21T08:00:00.000Z, so it may be there. Nothing was sent; try again when it is awake.",
+          "No thread matched Hometrace here, and MacBook is offline, last seen 2026-11-21T08:00:00.000Z, so it may be there. Nothing was sent; try again when it answers.",
         );
       }),
     ),

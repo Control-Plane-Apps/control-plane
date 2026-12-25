@@ -102,7 +102,7 @@ import {
   REGISTRY_RETRY_PREFIX,
   agentDeliveryStartId,
   isAgentPushMessageId,
-  isUndeliveredReport,
+  isDeliveryReport,
 } from "../agentProtocol.ts";
 import { currentHandoffs } from "../handoffRecovery.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
@@ -1059,11 +1059,12 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   !recovery &&
                   !phaseTurn
                 ) {
-                  const report = isUndeliveredReport(id);
+                  const report = isDeliveryReport(id, command.threadId);
                   const blocked = yield* agentStartBlock(
                     sql,
                     command.threadId,
-                    isAgentPushMessageId(id) ||
+                    report ||
+                      isAgentPushMessageId(id) ||
                       id.startsWith(`cp-remote-send:${command.threadId}:result:`),
                     report,
                   );

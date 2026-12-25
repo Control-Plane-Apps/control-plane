@@ -44,14 +44,24 @@ import {
 } from "../orchestration/agentPeers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
+import { epochMs, sendDeadline, STALL_BUDGET_MS, stallDelayMs } from "./patientShell.ts";
+import { isSameSender, readSenderTurn } from "../orchestration/senderTurn.ts";
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
-import { CREATE_REFUSED, PeerError, type PeerCommand } from "./AgentMachineClient.ts";
+import {
+  CREATE_REFUSED,
+  NOT_SENT,
+  PEER_REQUEST_TIMEOUT,
+  PeerError,
+  type PeerCommand,
+  TURN_DISPATCH_TIMEOUT,
+} from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import {
@@ -110,6 +120,11 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
   unexplained: Schema.optionalKey(Schema.Literal(true)),
   /** Kept in the queue, though nobody could confirm it for a while. Its sender is told once. */
   stuck: Schema.optionalKey(Schema.Literal(true)),
+  /**
+   * The machine gave no answer. `not-sent`: the request never left. `unknown`:
+   * it may have been carried out.
+   */
+  noAnswer: Schema.optionalKey(Schema.Literals(["not-sent", "unknown"])),
   /**
    * `create`: nothing reached the peer and the record is gone, so the caller may
    * place the agent elsewhere. `start`: the peer thread may exist; only a retry
@@ -227,6 +242,9 @@ const enqueueWaking = (record: RemoteAgentRecord, item: QueuedSend) => {
   return at < 0 ? [...record.queuedSends, item] : record.queuedSends.toSpliced(at, 0, item);
 };
 
+/** The longest one attempt takes: a fresh shell, then the start. */
+const ATTEMPT_MS = Duration.toMillis(Duration.sum(PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT));
+
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
     ...(error.code === CREATE_REFUSED
@@ -243,6 +261,9 @@ const unavailable = (label: string, error: PeerError) =>
     // the same answer. A Stop, an approval or missing capacity is a deferral.
     ...(error.kind === "turn-refused" ? { final: true as const } : {}),
     ...(error.kind === "rejected" && !error.code ? { unexplained: true as const } : {}),
+    ...(error.kind === "timeout" || error.kind === "unreachable"
+      ? { noAnswer: error.code === NOT_SENT ? ("not-sent" as const) : ("unknown" as const) }
+      : {}),
     // A deferral commits nothing. One that no spare capacity can clear, such as a
     // Stop, is a refusal to the sender. A queued delivery keeps its place.
     ...(error.kind === "turn-refused" ||
@@ -306,7 +327,24 @@ const sameManagedState = (current: RemoteAgentRecord, expected: RemoteAgentRecor
 const placementChanged = () =>
   new RemoteAgentError({ detail: "The original agent placement is no longer available." });
 
+/**
+ * A follow-up to one finished turn. Once it arrives that turn is no longer the
+ * latest, so an unanswered attempt is looked up on the machine, never repeated blindly.
+ */
+const followsTurn = (send: Pick<QueuedSend, "revisionOf" | "text">) =>
+  send.revisionOf !== undefined &&
+  (isContinuation(send.text) || send.text.startsWith(answerPrefix));
+
 const cannotStart = (detail: string) => new RemoteAgentError({ detail, final: true });
+
+/** One logical send, kept across its retries. */
+interface SendAttempt {
+  readonly id: string;
+  /** Set once an attempt may have arrived. */
+  doubt?: RemoteAgentError;
+  /** That attempt answered the agent's question, under this message id. */
+  answered?: string;
+}
 
 /** How long an answering machine may leave a queue head unexplained before the queue goes on. */
 export const UNRESOLVED_HEAD_MS = 5 * 60_000;
@@ -958,7 +996,7 @@ const make = Effect.gen(function* () {
           input.origin === "queue" ? input.messageId : undefined,
         );
         observedTurn = live.latestTurn?.turnId ?? null;
-        if (!input.answering && isThreadBusy(live)) {
+        if (!input.answering && input.adoptedQueueId === undefined && isThreadBusy(live)) {
           if (input.origin === "queue") return;
           return yield* placementChanged();
         }
@@ -975,7 +1013,8 @@ const make = Effect.gen(function* () {
               (live.latestTurn?.turnId === input.revisionOf &&
                 live.latestTurn.state === "completed" &&
                 isResting(live)));
-      if (input.revisionOf) {
+      const adopted = input.adoptedQueueId !== undefined;
+      if (input.revisionOf && !adopted) {
         const live = yield* verifyRevisionTarget(current);
         if (!checkAvailability(live)) {
           if (input.origin === "queue") return;
@@ -990,12 +1029,11 @@ const make = Effect.gen(function* () {
       );
       // startQueued only admits an attempted delivery after the peer
       // proves adoption. Apply the normal acknowledgement without resending.
-      const adopted = input.adoptedQueueId !== undefined;
       if (
         adopted !==
           !!(
             queued &&
-            (queued.decision || instruction) &&
+            (queued.decision || instruction || followsTurn(queued)) &&
             queued.baselineTurnId !== undefined &&
             !queued.decisionPrepared
           ) ||
@@ -1074,7 +1112,7 @@ const make = Effect.gen(function* () {
         )
           return yield* placementChanged();
       }
-      if (input.revisionOf && (input.recheckCaller || queued)) {
+      if (input.revisionOf && !adopted && (input.recheckCaller || queued)) {
         // A new baseline is only needed for retries once dispatch was attempted.
         yield* verifyRevisionTarget(current).pipe(
           Effect.tap((live) =>
@@ -1226,9 +1264,10 @@ const make = Effect.gen(function* () {
           input.origin === "create" ? input.bundledCreate : undefined,
         ).pipe(
           Effect.tapError((error) => {
+            const follows = queued !== undefined && followsTurn(queued);
             if (
               queued &&
-              (queued.decision || instruction) &&
+              (queued.decision || instruction || follows) &&
               (error.capacityDeferred || error.turnRefused)
             ) {
               // Explicit deferral proves no effect. A lost response keeps the
@@ -1239,7 +1278,15 @@ const make = Effect.gen(function* () {
                   if (!sameManagedState(latest, current) || head?.messageId !== queued.messageId)
                     return latest;
                   const { baselineTurnId: _baseline, decisionClaimed: _claimed, ...rest } = head;
-                  return { ...latest, queuedSends: [rest, ...latest.queuedSends.slice(1)] };
+                  const deferred =
+                    follows && error.capacityDeferred && error.detail !== "stale capacity decision";
+                  return {
+                    ...latest,
+                    queuedSends: [
+                      deferred ? { ...rest, capacityDeferred: true } : rest,
+                      ...latest.queuedSends.slice(1),
+                    ],
+                  };
                 })
                 .pipe(Effect.mapError(storeFailed));
             }
@@ -2490,6 +2537,7 @@ const make = Effect.gen(function* () {
       readonly original: RemoteAgentRecord;
       readonly recheck: Effect.Effect<void, RemoteAgentError>;
     },
+    attempt: SendAttempt = { id: NodeCrypto.randomUUID() },
   ) =>
     Effect.gen(function* () {
       const stored = Option.getOrNull(
@@ -2547,7 +2595,7 @@ const make = Effect.gen(function* () {
         stored?.waitId && stored.machineId === record.machineId
           ? yield* recoverOutageHold(machines, store, stored).pipe(Effect.mapError(storeFailed))
           : stored;
-      let messageId = `${REMOTE_SEND_PREFIX}${record.threadId}:${input.peer === true ? REMOTE_PEER_SEGMENT : ""}${input.receiptId ?? NodeCrypto.randomUUID()}`;
+      let messageId = `${REMOTE_SEND_PREFIX}${record.threadId}:${input.peer === true ? REMOTE_PEER_SEGMENT : ""}${input.receiptId ?? attempt.id}`;
       if (input.peer && latest?.machineId === record.machineId) {
         const refused = latest.peerReceipts?.find(
           (item) =>
@@ -2721,6 +2769,9 @@ const make = Effect.gen(function* () {
           .digest("hex");
         messageId = `${REMOTE_SEND_PREFIX}${latest.threadId}:${input.peer ? REMOTE_PEER_SEGMENT : ""}reply:${digest}`;
       }
+      // An earlier attempt may have answered it. Only the same reply may go out again.
+      if (attempt.answered && attempt.answered !== (answering && messageId))
+        return yield* attempt.doubt!;
       const userDecision =
         !answering &&
         !input.revisionOf &&
@@ -2845,7 +2896,8 @@ const make = Effect.gen(function* () {
             Effect.as(false),
             Effect.catch((error) =>
               Effect.gen(function* () {
-                if (error.capacityDeferred) return true;
+                // The entry stays in the queue, which sends it again under the same id.
+                if (error.capacityDeferred || error.noAnswer) return true;
                 // The caller hears this refusal now, so nothing may deliver it later.
                 if (error.turnRefused || error.final)
                   yield* store
@@ -2960,8 +3012,12 @@ const make = Effect.gen(function* () {
           return yield* placementChanged();
         return { queued: true, ...(wakes ? replaced(saved.value) : {}) };
       }
-      yield* startRequest(latest, {
-        onDispatch,
+      let handedOver = false;
+      const kept = yield* startRequest(latest, {
+        onDispatch: () => {
+          handedOver = true;
+          onDispatch();
+        },
         managed,
         recheckCaller,
         origin: input.peer ? "peer" : "follow-up",
@@ -2978,7 +3034,55 @@ const make = Effect.gen(function* () {
         ...(input.peer && input.replyTo === null ? { noResult: true as const } : {}),
         baselineTurnId: view.latestTurn?.turnId ?? null,
         createdAt,
-      });
+      }).pipe(
+        Effect.as(undefined),
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            if (!handedOver || error.noAnswer !== "unknown") return yield* error;
+            if (answering) {
+              attempt.answered = messageId;
+              attempt.doubt = error;
+              return yield* error;
+            }
+            // It may have arrived. The queue finds that out under the same id,
+            // and tells the sender if it can never be delivered.
+            const saved = yield* store
+              .update(record.threadId, (current) =>
+                !sameManagedState(current, latest) || current.inFlight || current.stoppingAt
+                  ? current
+                  : {
+                      ...current,
+                      queuedSends: [
+                        {
+                          ...managed,
+                          ...waking,
+                          ...(input.assignmentContext
+                            ? { assignmentContext: input.assignmentContext }
+                            : {}),
+                          messageId,
+                          text: input.text,
+                          replyTo: input.replyTo ?? input.sender.id,
+                          ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+                          ...revision,
+                          queuedAt: createdAt,
+                          sender: input.sender,
+                          baselineTurnId: view.latestTurn?.turnId ?? null,
+                        },
+                        ...(wakes ? supersede(current, latest, wakes) : current).queuedSends,
+                      ],
+                    },
+              )
+              .pipe(Effect.mapError(storeFailed));
+            const entry = Option.getOrUndefined(saved)?.queuedSends[0];
+            return entry?.messageId === messageId ? saved : yield* error;
+          }),
+        ),
+      );
+      if (kept)
+        return {
+          queued: true,
+          ...(wakes && Option.isSome(kept) ? replaced(kept.value) : {}),
+        };
       if (wakes && latest.queuedSends.length) {
         const saved = yield* store
           .update(record.threadId, (current) => supersede(current, latest, wakes))
@@ -3164,6 +3268,7 @@ const make = Effect.gen(function* () {
       const answer = next.text.startsWith(answerPrefix);
       if (
         next.revisionOf &&
+        next.baselineTurnId === undefined &&
         (answer || isContinuation(next.text)) &&
         view.latestTurn &&
         view.latestTurn.turnId !== next.revisionOf
@@ -3230,6 +3335,7 @@ const make = Effect.gen(function* () {
       const claim = instructionClaim(current, next);
       const instruction = claim !== null;
       const attempted = next.baselineTurnId !== undefined && !next.decisionPrepared;
+      const lookedUp = instruction || (attempted && followsTurn(next));
       if (
         (instruction || next.decision) &&
         !attempted &&
@@ -3288,9 +3394,9 @@ const make = Effect.gen(function* () {
         if (sessionHalt(view)) return;
         if (settledAt !== null && !woken(settledAt)) return;
       }
-      if (next.decision || instruction) {
+      if (next.decision || lookedUp) {
         if (
-          (!instruction && !isActiveManager(current, next.sender?.id ?? "")) ||
+          (!lookedUp && !isActiveManager(current, next.sender?.id ?? "")) ||
           current.creatorThreadId !== next.replyTo ||
           (settledAt === null && view.session?.status === "stopped" && !isAsleep(view)) ||
           (settledAt !== null && !woken(settledAt))
@@ -3301,11 +3407,11 @@ const make = Effect.gen(function* () {
             yield* readView(
               current,
               16,
-              next.decisionClaimed || instruction ? next.messageId : undefined,
+              next.decisionClaimed || lookedUp ? next.messageId : undefined,
             ),
           );
           if (
-            (next.decisionClaimed || instruction) &&
+            (next.decisionClaimed || lookedUp) &&
             detail?.page?.uncommittedDecision === next.messageId &&
             detail.thread.id === current.threadId &&
             detail.thread.projectId === current.peerProjectId &&
@@ -3322,7 +3428,7 @@ const make = Effect.gen(function* () {
             yield* store
               .update(current.threadId, (latest) => {
                 const head = latest.queuedSends[0];
-                if (instruction) {
+                if (lookedUp) {
                   // The machine has no trace of it. The next poll checks authority
                   // again and sends it under the same command id.
                   if (!sameManagedState(latest, current) || head?.messageId !== next.messageId)
@@ -3380,7 +3486,7 @@ const make = Effect.gen(function* () {
                 final: true,
                 uncertain: true,
               });
-            if (instruction) return;
+            if (lookedUp) return;
             const peer = current.queuedSends[1];
             if (peer && independentPeer(current, next, peer)) {
               yield* store
@@ -3428,7 +3534,7 @@ const make = Effect.gen(function* () {
       yield* startRequest(current, {
         origin: "queue",
         recheckCaller: instruction && !attempted ? recheck : undefined,
-        ...((next.decision || instruction) &&
+        ...((next.decision || lookedUp) &&
         next.baselineTurnId !== undefined &&
         !next.decisionPrepared
           ? { adoptedQueueId: next.messageId }
@@ -3668,32 +3774,74 @@ const make = Effect.gen(function* () {
         withRemoteAgentLock(record.threadId, reassign(record, managerId, options)),
       ),
     send: (record, input) =>
-      Effect.suspend(() => {
+      Effect.gen(function* () {
+        const attempt: SendAttempt = { id: NodeCrypto.randomUUID() };
+        let caller: Effect.Success<ReturnType<typeof captureCaller>>;
+        let captured = false;
         let dispatched = false;
         const markDispatched = () => {
           dispatched = true;
         };
-        return write(
-          record.homeProjectId,
-          Effect.gen(function* () {
-            const caller = yield* captureCaller(record);
-            if ((input.managedOneOff === true) !== (caller !== undefined))
-              return yield* placementChanged();
-            return yield* withRemoteAgentLock(
-              record.threadId,
-              sendMessage(record, input, markDispatched, caller),
-            );
-          }),
-        ).pipe(
+        // One attempt, with every check of the sender, the agent and its queue.
+        // The locks are free between attempts, so a Stop is never held up.
+        const once = Effect.suspend(() => {
+          dispatched = false;
+          return write(
+            record.homeProjectId,
+            Effect.gen(function* () {
+              if (!captured) caller = yield* captureCaller(record);
+              captured = true;
+              if ((input.managedOneOff === true) !== (caller !== undefined))
+                return yield* placementChanged();
+              return yield* withRemoteAgentLock(
+                record.threadId,
+                sendMessage(record, input, markDispatched, caller, attempt),
+              );
+            }),
+          );
+        });
+        // The last attempt still has to fit before the sending tool must answer.
+        const lastStart = Math.min(
+          yield* sendDeadline(STALL_BUDGET_MS),
+          (yield* sendDeadline(Number.POSITIVE_INFINITY)) - ATTEMPT_MS,
+        );
+        const sender = readSenderTurn(sql, input.sender.id).pipe(Effect.mapError(storeFailed));
+        // A machine already known to be away is not waited for.
+        const wait = yield* machines.isReachable(record.machineId);
+        const turn = yield* sender;
+        const repeat = (tries: number): ReturnType<typeof sendMessage> =>
+          once.pipe(
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                const delay = stallDelayMs(tries);
+                if (
+                  !wait ||
+                  !error.noAnswer ||
+                  // Handed over and unanswered: only a reply is known by its own id.
+                  (dispatched && error.noAnswer === "unknown" && !attempt.answered) ||
+                  (yield* epochMs) + delay >= lastStart
+                )
+                  return yield* error;
+                yield* Effect.sleep(delay);
+                // Without proof that the turn goes on, nothing is sent again.
+                const latest = yield* Effect.option(sender);
+                if (Option.isNone(latest) || !isSameSender(turn, latest.value)) return yield* error;
+                return yield* repeat(tries + 1);
+              }),
+            ),
+          );
+        return yield* repeat(0).pipe(
           Effect.mapError((error) =>
-            // Nothing left this machine, so the caller may send again.
-            dispatched || error.turnRefused
-              ? error
-              : new RemoteAgentError({
-                  detail: error.detail,
-                  ...(error.capacityDeferred ? { capacityDeferred: true } : {}),
-                  turnRefused: true,
-                }),
+            attempt.doubt
+              ? new RemoteAgentError({ detail: attempt.doubt.detail })
+              : // Nothing left this machine, so the caller may send again.
+                (dispatched && error.noAnswer !== "not-sent") || error.turnRefused
+                ? error
+                : new RemoteAgentError({
+                    detail: error.detail,
+                    ...(error.capacityDeferred ? { capacityDeferred: true } : {}),
+                    turnRefused: true,
+                  }),
           ),
         );
       }),

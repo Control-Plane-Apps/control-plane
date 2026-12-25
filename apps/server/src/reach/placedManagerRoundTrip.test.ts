@@ -17,6 +17,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -239,7 +240,7 @@ const connect = Effect.fn("connect")(function* (
               })),
             ),
       ),
-    thread: (_machine, threadId, turnLimit, beforeCursor, _decision, includeArchived) =>
+    thread: (_machine, threadId, turnLimit, beforeCursor, decisionRequest, includeArchived) =>
       Effect.suspend(() =>
         silent.read === "history"
           ? Effect.fail(timeout)
@@ -250,6 +251,7 @@ const connect = Effect.fn("connect")(function* (
                   turnLimit: turnLimit ?? 16,
                   agentTurns: true,
                   ...(beforeCursor ? { beforeCursor } : {}),
+                  ...(decisionRequest ? { decisionRequest } : {}),
                   ...(includeArchived && silent.read !== "old" ? { includeArchived } : {}),
                 })
                 .pipe(Effect.orDie),
@@ -926,6 +928,16 @@ const reportedWorker = Effect.fn("reportedWorker")(function* (
   return { manager, child, client, query, records, replyPath, session };
 });
 
+/** Runs the clock until the effect is over. */
+const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const running = yield* Effect.forkChild(effect);
+    const clock = yield* Effect.forkChild(
+      TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+    );
+    return yield* Fiber.join(running).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+  });
+
 const outcome = <A, E extends { readonly message: string }, R>(sent: Effect.Effect<A, E, R>) =>
   Effect.match(sent, { onFailure: (error) => error.message, onSuccess: () => "sent" });
 
@@ -1020,7 +1032,7 @@ for (const { read, first, retry } of [
             ? outcome(link.destination(client.send({ threadId: child, message })))
             : outcome(link.destination(client.message({ to: child, message })));
         link.silent.read = read;
-        const told = yield* attempt(first);
+        const told = yield* overTime(attempt(first));
         // It names the machine to wait for and never says the worker is someone else's.
         expect(told).toMatch(/did not answer in time/);
         expect(told).toMatch(/again once that machine answers/);
@@ -1106,9 +1118,9 @@ for (const { relay, linked, state } of [
                     detail: "Not accepted",
                   }),
                 );
-                yield* Effect.flip(send);
+                yield* state === "uncertain" ? send : Effect.flip(send);
                 if (state === "uncertain") {
-                  // The answer may have landed, so neither call may repeat it.
+                  // The answer may have landed. The queue finds out, so no call repeats it.
                   yield* Effect.flip(send);
                   expect(link.calls()).toBe(2);
                   return { managerId: manager, workerId: child };
@@ -1258,7 +1270,7 @@ for (const from of ["coordinator", "manager"] as const)
             }
             const before = link.dispatched.length;
             link.refusals.push(lost);
-            expect(yield* attempt(link, manager, child)).not.toBe("sent");
+            expect(yield* attempt(link, manager, child)).toBe("sent");
             // It reached the link, so nobody knows whether it was delivered.
             expect(link.dispatched).toHaveLength(before + 1);
             return { manager, child };
@@ -2017,6 +2029,113 @@ for (const worker of ["home", "peer"] as const)
           ),
       );
 
+for (const worker of ["home", "peer"] as const)
+  for (const to of ["manager", "worker"] as const)
+    for (const link of ["answer lost", "message lost", "stalled"] as const) {
+      // A worker at home is reached without the link the message would be lost on.
+      if (to === "worker" && worker === "home") continue;
+      it.effect(`one message reaches its ${to} once (${worker} worker, ${link})`, () =>
+        withTeam({ manager: "peer", worker }, (team, { race, silent, home, dispatched }) =>
+          Effect.gen(function* () {
+            yield* team.poll;
+            yield* team.finish(team.worker, "draft", "Draft corrected");
+            yield* team.poll;
+            yield* team.begin(team.manager, "review");
+            if (to === "manager") yield* team.finish(team.manager, "review", "Done");
+            yield* team.poll;
+            const target = to === "manager" ? team.manager : team.worker;
+            const message = "Check the total again";
+            const send =
+              to === "manager"
+                ? home(team.owner.send({ threadId: target, message }))
+                : team.asManager(team.managerTools.send({ threadId: target, message }));
+            if (link === "answer lost") race.loseReply = true;
+            else if (link === "message lost")
+              race.next = Effect.fail(new PeerError({ kind: "timeout", detail: "No answer." }));
+            else silent.read = "manager";
+            const before = dispatched.length;
+            // The machine answers again after a while.
+            if (link === "stalled")
+              yield* Effect.forkChild(
+                Effect.sleep("6 seconds").pipe(
+                  Effect.andThen(Effect.sync(() => void delete silent.read)),
+                ),
+              );
+            const told = yield* overTime(send);
+            delete silent.read;
+            expect(told).toMatchObject({ threadId: target, queued: link !== "stalled" });
+            expect(dispatched.length).toBeGreaterThan(before);
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(target, message)).toBe(1);
+            // Its result still comes back, so nothing about the send is left open.
+            yield* team.begin(target, "again");
+            yield* team.finish(target, "again", "Total confirmed");
+            yield* team.poll;
+            yield* TestClock.adjust("2 minutes");
+            yield* team.poll;
+            const store = yield* RemoteAgentStore;
+            expect(Option.getOrThrow(yield* store.get(target))).toMatchObject({
+              inFlight: null,
+              queuedSends: [],
+            });
+            expect(yield* team.received(target, message)).toBe(1);
+          }),
+        ),
+      );
+    }
+
+it.effect("a stopped coordinator's message is not sent once its machine answers again", () =>
+  withTeam({ manager: "peer", worker: "peer" }, (team, { silent, home }) =>
+    Effect.gen(function* () {
+      yield* team.poll;
+      silent.read = "manager";
+      yield* Effect.forkChild(
+        Effect.sleep("4 seconds").pipe(
+          Effect.andThen(team.sleep(coordinator)),
+          Effect.andThen(Effect.sync(() => void delete silent.read)),
+        ),
+      );
+      const told = yield* overTime(
+        outcome(home(team.owner.send({ threadId: team.manager, message: "Check the plan" }))),
+      );
+      expect(told).not.toBe("sent");
+      yield* team.poll;
+      expect(yield* team.received(team.manager, "Check the plan")).toBe(0);
+      const store = yield* RemoteAgentStore;
+      expect(Option.getOrThrow(yield* store.get(team.manager)).queuedSends).toEqual([]);
+    }),
+  ),
+);
+
+it.effect("a peer message with a lost answer waits in the queue and arrives once", () =>
+  withTeam({ manager: "home", worker: "peer" }, (team, { race, silent, home }) =>
+    Effect.gen(function* () {
+      yield* team.finish(team.worker, "draft", "Draft corrected");
+      yield* team.poll;
+      yield* team.begin(team.manager, "review");
+      race.loseReply = true;
+      const message = "One more fact";
+      const told = yield* overTime(
+        home(team.managerTools.message({ to: team.worker, message, notifyCoordinator: false })),
+      );
+      expect(told).toMatchObject({ queued: true });
+      delete silent.read;
+      yield* team.poll;
+      yield* team.begin(team.worker, "fact");
+      yield* team.finish(team.worker, "fact", "Noted");
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(team.worker, message)).toBe(1);
+      const store = yield* RemoteAgentStore;
+      expect(Option.getOrThrow(yield* store.get(team.worker))).toMatchObject({
+        inFlight: null,
+        queuedSends: [],
+      });
+    }),
+  ),
+);
+
 for (const busy of [false, true])
   it.effect(`a manager missing from its machine keeps its result (request running: ${busy})`, () =>
     withTeam({ manager: "peer", worker: "home" }, (team, link) =>
@@ -2250,6 +2369,35 @@ for (const on of [
       }),
     ),
   );
+
+it.effect("a cancelled answer goes on, arrives once and is reported", () =>
+  withTeam({ manager: "home", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      const { asker, asked } = yield* askBack(team, link, { asker: "home", asked: "peer" });
+      const answer = asker.message(asked.threadId, "The release branch.");
+      const sending = yield* Deferred.make<void>();
+      const cancelled = yield* Deferred.make<void>();
+      link.race.next = Deferred.succeed(sending, undefined).pipe(
+        Effect.andThen(Deferred.await(cancelled)),
+      );
+      const call = yield* Effect.forkChild(answer);
+      yield* Deferred.await(sending);
+      yield* Fiber.interrupt(call);
+      yield* Deferred.succeed(cancelled, undefined);
+      while ((yield* team.received(asker.threadId, "Delivery report")) === 0)
+        yield* Effect.yieldNow;
+      expect(yield* team.received(asker.threadId, "it arrived. Do not send it again.")).toBe(1);
+      expect(yield* outcome(asker.message(asked.threadId, "No, main."))).toContain(
+        "already answered",
+      );
+      expect(yield* answer).toMatchObject({ answer: true, duplicate: true });
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(asked.threadId, "Answer from agent")).toBe(1);
+      expect(yield* team.received(asked.threadId, "The release branch.")).toBe(1);
+    }),
+  ),
+);
 
 for (const asker of ["peer", "home"] as const)
   for (const second of ["The release branch.", "No, main."])

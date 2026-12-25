@@ -87,6 +87,7 @@ import {
   agentSendId,
   agentDeliveryStartId,
   agentStopId,
+  deliveryReportId,
   resumeAssignment,
 } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
@@ -491,6 +492,16 @@ const test = <A, E>(
 const T = (id: string) => TurnId.make(id);
 const M = (id: string) => MessageId.make(id);
 const A = (id: string) => ThreadId.make(id);
+
+/** Runs the clock until the effect is over. */
+const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const running = yield* Effect.forkChild(effect);
+    const clock = yield* Effect.forkChild(
+      TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+    );
+    return yield* Fiber.join(running).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+  });
 
 describe("AgentCompletionReactor", () => {
   it.effect(
@@ -5455,6 +5466,8 @@ describe("Causal agent replies", () => {
         const peer = makeFakePeer({
           refuseTurn: () => ++attempts === 1 && refused,
         });
+        // An unanswered reply is repeated under one command id, which the machine runs once.
+        const sentIds = () => new Set(peer.commands.map((command) => command.commandId));
         const linked = A("linked");
         const initial = mode === "initial" || mode === "manager-initial";
         const assignment = M(
@@ -5630,7 +5643,7 @@ describe("Causal agent replies", () => {
               peer.threads.set(linked, { ...peer.threads.get(linked)!, hasPendingApprovals: true });
             if (mode === "manager-owner")
               yield* store.update(linked, (r) => ({ ...r, creatorThreadId: f.other }));
-            const answer = f.send(COORDINATOR, linked, "Four GiB");
+            const answer = overTime(f.send(COORDINATOR, linked, "Four GiB"));
             if (mode === "manager-finished") {
               yield* answer;
               yield* store.update(linked, (r) => ({ ...r, inFlight: null }));
@@ -5662,7 +5675,7 @@ describe("Causal agent replies", () => {
               yield* answer.pipe(Effect.flip);
               yield* f.withReactor(() => Effect.void);
               yield* answer.pipe(Effect.flip);
-              assert.lengthOf(peer.commands, mode === "manager-uncertain" ? 1 : 0);
+              assert.equal(sentIds().size, mode === "manager-uncertain" ? 1 : 0);
             } else {
               yield* ask("question2", initial ? "What capacity remains?" : "Source location?");
               yield* answer;
@@ -5694,7 +5707,7 @@ describe("Causal agent replies", () => {
             return;
           }
           yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
-          const answer = f.peer(COORDINATOR, linked, "The annual plan");
+          const answer = overTime(f.peer(COORDINATOR, linked, "The annual plan"));
           if (refused || mode === "cached") {
             const error = yield* f.peer(COORDINATOR, linked, "First answer").pipe(Effect.flip);
             assert.include(error.message, "Destination peer budget exhausted");
@@ -5726,9 +5739,10 @@ describe("Causal agent replies", () => {
           if (stored._tag === "None") return;
           assert.isEmpty(stored.value.queuedSends);
           assert.strictEqual(stored.value.inFlight?.messageId, assignment);
-          assert.lengthOf(peer.commands, allowed || mode === "uncertain" ? 1 : 0);
-          if (mode === "uncertain" || mode === "stopped" || mode === "held")
-            assert.equal(attempts, 1);
+          assert.equal(sentIds().size, allowed || mode === "uncertain" ? 1 : 0);
+          if (allowed) assert.lengthOf(peer.commands, 1);
+          if (mode === "uncertain") assert.isAbove(attempts, 1);
+          if (mode === "stopped" || mode === "held") assert.equal(attempts, 1);
           if (recover) assert.equal(attempts, mode === "cached" ? 1 : 2);
           if (mode === "held") assert.equal(stored.value.waitId, "manual");
           if (mode === "stopped") assert.equal(stored.value.stoppingAt, NOW);
@@ -6522,6 +6536,75 @@ describe("queued instructions that can no longer run", () => {
         assert.lengthOf(yield* f.notices, 1);
       }),
     );
+
+  test(
+    "a delivery report shows but never wakes a stopped coordinator",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      const append = (id: string, text: string) =>
+        Effect.gen(function* () {
+          yield* f.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(id),
+            threadId: COORDINATOR,
+            message: {
+              messageId: M(id),
+              text,
+              attachments: [],
+              source: { kind: "agent", threadId: COORDINATOR, threadTitle: "Control Plane" },
+            },
+            createdAt: yield* f.now,
+          });
+        });
+      // The Stop lands after the report was written as a message.
+      const report = deliveryReportId(COORDINATOR, "late");
+      yield* append(report, "Delivery report: it arrived.");
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(f.nextId("stop")),
+        threadId: COORDINATOR,
+        createdAt: NOW,
+      });
+      yield* f.endTurn(COORDINATOR, T("c1"), "", "stopped");
+      yield* f.pass;
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(report), 0);
+      assert.include(
+        (yield* f.userMessages(COORDINATOR)).map(({ id }) => id),
+        report,
+      );
+      // A pass that looked before the Stop is refused as it starts the turn.
+      const start = yield* Effect.result(
+        f.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cp-start:${report}`),
+          threadId: COORDINATOR,
+          message: {
+            messageId: M(report),
+            role: "user",
+            text: "Delivery report: it arrived.",
+            attachments: [],
+            source: { kind: "agent", threadId: COORDINATOR, threadTitle: "Control Plane" },
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }),
+      );
+      assert.strictEqual(start._tag, "Failure");
+      assert.strictEqual(yield* f.turnStartsOf(report), 0);
+      // What an agent sends still reaches its coordinator past the held report.
+      const question = `cp-send:${COORDINATOR}:peer:${agent}:q1`;
+      yield* append(question, "Which total is right?");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(question), 1);
+      // The coordinator runs again, so it reads the report.
+      yield* f.finishTurn(COORDINATOR, T("c2"), "The second one.");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(report), 1);
+    }),
+  );
 
   test(
     "Stops from before the update start no turn, and later ones are reported once",

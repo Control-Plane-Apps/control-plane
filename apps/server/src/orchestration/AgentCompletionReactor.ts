@@ -101,6 +101,7 @@ import {
   agentDeliveryStartId,
   agentPushFailedId,
   agentPushId,
+  isDeliveryReport,
   isUndeliveredReport,
 } from "./agentProtocol.ts";
 import {
@@ -1518,7 +1519,7 @@ export const make = Effect.gen(function* () {
     // the user has answered.
     const agentSent = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery));
     const held = agentSent ? yield* agentStartBlock(sql, recipientId, false) : null;
-    const isReport = (delivery: AgentDelivery) => isUndeliveredReport(delivery.messageId);
+    const isReport = (delivery: AgentDelivery) => isDeliveryReport(delivery.messageId, recipientId);
     const reportsHeld =
       deliveries.some((delivery) => !delivery.handled && isReport(delivery)) &&
       (yield* agentStartBlock(sql, recipientId, true, true)) !== null;
