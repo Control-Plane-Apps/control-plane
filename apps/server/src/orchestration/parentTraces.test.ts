@@ -1806,11 +1806,11 @@ it.effect("a busy ten-hour day with a restart and a rewind never reaches a limit
       yield* send(agent, "Task", agent.tasks[agent.next++ % agent.tasks.length]![0]);
     });
     yield* f.startTurn(COORDINATOR, MessageId.make("human"));
-    /** Runs the day up to a minute. Each call starts the server anew. */
-    const workUntil = (end: number) =>
+    /** Runs the day up to a minute, then on until `ready`. Each call starts the server anew. */
+    const workUntil = (end: number, ready = () => true) =>
       f.withReactor((drain) =>
         Effect.gen(function* () {
-          while (now < end) {
+          while (now < end || !ready()) {
             const [wake] = yield* f.pending(COORDINATOR);
             if (wake) {
               const turn = TurnId.make("coordinator-" + ++turns);
@@ -1891,7 +1891,7 @@ it.effect("a busy ten-hour day with a restart and a rewind never reaches a limit
       agent.failed = agent.finished;
       yield* f.endTurn(agent.id, agent.turn, "", "error", "The server restarted");
     }
-    yield* workUntil(410);
+    yield* workUntil(400, () => agents.every((agent) => agent.waiting <= 1));
     // The user rewinds the coordinator past its last turns. Everything they sent has started,
     // and the agents work on.
     const claims = sql<{ n: number }>`SELECT count(*) AS n FROM projection_thread_activities
