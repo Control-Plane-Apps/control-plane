@@ -197,6 +197,8 @@ const connect = Effect.fn("connect")(function* (
   const silent: {
     read?: "manager" | "worker" | "history" | "home" | "answer" | "peer answer" | "old" | "missing";
     hidden?: ThreadId;
+    /** A thread whose session and latest turn are gone, as after a reset. */
+    reset?: ThreadId;
     shells: number;
   } = {
     shells: 0,
@@ -229,6 +231,12 @@ const connect = Effect.fn("connect")(function* (
                   ? { ...shell, threads: shell.threads.filter((t) => t.id !== silent.hidden) }
                   : shell,
               ),
+              Effect.map((shell) => ({
+                ...shell,
+                threads: shell.threads.map((t) =>
+                  t.id === silent.reset ? { ...t, session: null, latestTurn: null } : t,
+                ),
+              })),
             ),
       ),
     thread: (_machine, threadId, turnLimit, beforeCursor, _decision, includeArchived) =>
@@ -2296,6 +2304,35 @@ for (const asker of ["peer", "home"] as const) {
       }));
     });
 
+  /** The linked machine accepted the answer and has not run it. The home knows nothing of it. */
+  const repeatUnread = Effect.fnUntraced(function* (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+  ) {
+    const pair = yield* askBack(team, link, { asker, asked: "peer" });
+    const asked = pair.asked.threadId;
+    const answer = pair.asker.message(asked, "The release branch.");
+    yield* unconfirmed(link, outcome(answer));
+    yield* team.poll;
+    yield* team.poll;
+    expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+    yield* forget(pair);
+    const records = yield* RemoteAgentStore;
+    yield* records.update(asked, (record) => ({ ...record, inFlight: null }));
+    return { answer, asked };
+  });
+
+  const instruct = Effect.fnUntraced(function* (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+    asked: ThreadId,
+  ) {
+    yield* team.human(coordinator, "Send the next task");
+    yield* team.begin(coordinator, "instruct");
+    yield* link.home(team.owner.send({ threadId: asked, message: "Now the changelog" }));
+    yield* team.finish(coordinator, "instruct", "Sent");
+  });
+
   /** The coordinator's next instruction reaches `asked`, so nothing before it blocks the queue. */
   const expectNextInstruction = (
     team: Effect.Success<ReturnType<typeof makeTeam>>,
@@ -2522,6 +2559,55 @@ for (const asker of ["peer", "home"] as const) {
           }),
         ),
     );
+
+  for (const machine of ["current", "older"] as const)
+    it.effect(
+      `an instruction after a repeated answer gets its own result (${asker} answers, ${machine} machine)`,
+      () =>
+        withTeam({ manager: "home", worker: "home" }, (team, link) =>
+          Effect.gen(function* () {
+            link.capabilities.shellExtras = machine === "current";
+            const { answer, asked } = yield* repeatUnread(team, link);
+            yield* answer;
+            yield* team.poll;
+            yield* instruct(team, link, asked);
+            yield* team.poll;
+            // The machine accepted the answer, but its turn has not started.
+            expect(yield* team.received(asked, "Now the changelog")).toBe(0);
+            yield* team.begin(asked, "read");
+            yield* team.finish(asked, "read", "Noted");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+            yield* team.begin(asked, "next");
+            yield* team.finish(asked, "next", "Changelog written");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+            expect(yield* team.received(coordinator, "Noted")).toBe(0);
+            expect(yield* team.received(coordinator, "Changelog written")).toBe(1);
+          }),
+        ),
+    );
+
+  it.effect(`a repeated answer to a reset agent holds nothing back (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const { answer, asked } = yield* repeatUnread(team, link);
+        yield* team.begin(asked, "read");
+        yield* team.finish(asked, "read", "Noted");
+        link.silent.reset = asked;
+        yield* answer;
+        yield* team.poll;
+        yield* instruct(team, link, asked);
+        yield* TestClock.adjust("3 minutes");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+        expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+      }),
+    ),
+  );
 }
 
 for (const asker of ["peer", "home"] as const)

@@ -60,6 +60,7 @@ import {
   isActiveManager,
   isActivePlacement,
   isThreadBusy,
+  latestMessageRan,
   matchesLifecyclePeerCreatedAt,
   remotePhase,
   remoteReadTurns,
@@ -783,6 +784,8 @@ const make = Effect.gen(function* () {
       readonly baselineTurnId: string | null;
       /** The peer's snapshot that `baselineTurnId` was read from. */
       readonly snapshotSequence?: number | undefined;
+      /** Whether that snapshot shows a turn for the thread's latest message. */
+      readonly latestMessageRan?: boolean;
       readonly createdAt: string;
       /** The thread's create, sent with this first turn under one peer launch check. */
       readonly bundledCreate?: PeerCommand;
@@ -1289,13 +1292,14 @@ const make = Effect.gen(function* () {
         input.messageId.startsWith(prefix) &&
         !isRemotePeerRequestId(input.messageId) &&
         (input.revisionOf || /^[^:]+$/.test(input.messageId.slice(prefix.length)));
-      // An answer can go out again under an id the peer has already run. It starts no
-      // turn then, so waiting for one would hold back everything behind it.
+      // An answer can go out again under an id the peer already has. Once it has run
+      // it starts no turn, so waiting for one would hold back everything behind it.
       const alreadyThere =
         isPeerAnswer(input.messageId) &&
         !!sent &&
         input.snapshotSequence !== undefined &&
         sent.sequence <= input.snapshotSequence;
+      const alreadyRan = alreadyThere && input.latestMessageRan === true;
       const request: RemoteAgentRequest = {
         messageId: input.messageId,
         replyTo: input.replyTo,
@@ -1303,6 +1307,7 @@ const make = Effect.gen(function* () {
         ...(input.noResult ? { noResult: true as const } : {}),
         sentAt: input.createdAt,
         baselineTurnId,
+        ...(alreadyThere ? { repeated: true as const } : {}),
         suppressed: false,
       };
       const stillCurrent =
@@ -1333,7 +1338,7 @@ const make = Effect.gen(function* () {
             ...current,
             state: "open",
             endedAt: null,
-            inFlight: alreadyThere ? null : request,
+            inFlight: alreadyRan ? null : request,
             ...(queued?.decision ? { deliveredDecision: queued.decision.answer } : {}),
             ...(direct &&
             !input.noResult &&
@@ -1396,7 +1401,7 @@ const make = Effect.gen(function* () {
             queuedSends: current.queuedSends.filter(
               (queued) => queued.messageId !== input.messageId,
             ),
-            lastPhase: alreadyThere ? current.lastPhase : "starting",
+            lastPhase: alreadyRan ? current.lastPhase : "starting",
           };
         })
         .pipe(Effect.mapError(storeFailed));
@@ -3193,6 +3198,7 @@ const make = Effect.gen(function* () {
         sender: next.sender ?? { id: next.replyTo, title: "Project thread" },
         baselineTurnId: view.latestTurn?.turnId ?? null,
         snapshotSequence: shell.snapshotSequence,
+        latestMessageRan: latestMessageRan(view),
         createdAt,
       });
     });
