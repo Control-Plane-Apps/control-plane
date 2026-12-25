@@ -246,22 +246,30 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
       checked = yield* closeEnded(sql, engine, request, holder, lookup);
       if (checked !== 0 && typeof checked === "number") continue;
     }
-    if (window.unfinished >= INSTRUCTION_LIMIT)
-      return yield* limited(
-        "unfinished",
-        window,
-        `This agent already has ${window.unfinished} unfinished instructions from ${owner}, and the limit is ${INSTRUCTION_LIMIT}. ${typeof checked === "string" ? checked + " " : ""}A slot opens when one of them finishes. A new user message to ${user} resets this limit.`,
-      );
+    const full = window.unfinished >= INSTRUCTION_LIMIT;
+    const note = typeof checked === "string" ? checked + " " : "";
     if (window.recent >= INSTRUCTION_RATE_LIMIT && window.rateSlot) {
-      const opens = DateTime.add(DateTime.makeUnsafe(window.rateSlot), {
-        milliseconds: INSTRUCTION_RATE_WINDOW_MS,
-      });
+      const opens = DateTime.formatIso(
+        DateTime.add(DateTime.makeUnsafe(window.rateSlot), {
+          milliseconds: INSTRUCTION_RATE_WINDOW_MS,
+        }),
+      );
       return yield* limited(
         "hourly",
         window,
-        `Hourly limit: ${owner} sent ${window.recent} instructions to this agent in the last 60 minutes, finished or not, and the limit is ${INSTRUCTION_RATE_LIMIT}. The next send is allowed at ${DateTime.formatIso(opens)}. A new user message to ${user} resets this limit.`,
+        `Hourly limit: ${owner} sent ${window.recent} instructions to this agent in the last 60 minutes, finished or not, and the limit is ${INSTRUCTION_RATE_LIMIT}. ${
+          full
+            ? `The agent also has ${window.unfinished} unfinished instructions, and that limit is ${INSTRUCTION_LIMIT}. ${note}The next send is allowed at ${opens} at the earliest, and only after one of them finishes. A new user message to ${user} resets both limits.`
+            : `The next send is allowed at ${opens}. A new user message to ${user} resets this limit.`
+        }`,
       );
     }
+    if (full)
+      return yield* limited(
+        "unfinished",
+        window,
+        `This agent already has ${window.unfinished} unfinished instructions from ${owner}, and the limit is ${INSTRUCTION_LIMIT}. ${note}A slot opens when one of them finishes. A new user message to ${user} resets this limit.`,
+      );
     // Contenders for the same slot share a command receipt. Only the winner
     // may deliver, even if the process exits before the receiver acknowledges.
     const id = EventId.make(NodeCrypto.randomUUID());
