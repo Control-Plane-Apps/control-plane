@@ -68,6 +68,7 @@ import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import { agentDeliveryStartId, agentPushId } from "./agentProtocol.ts";
 import { reportAssignment } from "./assignmentReceipts.ts";
+import { permitsResultStatusWrite } from "./statusResultGuard.ts";
 import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
@@ -337,7 +338,11 @@ const makeFixture = Effect.gen(function* () {
 
 const test = <A, E>(
   name: string,
-  body: Effect.Effect<A, E, OrchestrationEngineService | SqlClient.SqlClient>,
+  body: Effect.Effect<
+    A,
+    E,
+    OrchestrationEngineService | ProjectionSnapshotQuery | SqlClient.SqlClient
+  >,
 ) => it.effect(name, () => body.pipe(Effect.provide(EngineLayer)));
 
 const T = (id: string) => TurnId.make(id);
@@ -1864,6 +1869,136 @@ describe("Status writes in turns the server starts", () => {
         yield* arrange(f);
         yield* f.beginTurn(COORDINATOR, TURN);
         yield* f.refused;
+      }),
+    );
+  }
+
+  /** Older history no write may read: SQLite refuses to look inside these payloads. */
+  const buryInHistory = (f: Turns) =>
+    Effect.gen(function* () {
+      for (const type of ["thread.message-sent", "thread.activity-appended", "thread.session-set"])
+        yield* f.sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50)
+          INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,
+            occurred_at,command_id,actor_kind,payload_json,metadata_json)
+          SELECT ${type}||i,'thread',${COORDINATOR},(SELECT max(stream_version) FROM orchestration_events
+              WHERE aggregate_kind='thread' AND stream_id=${COORDINATOR})+i,
+            ${type},${NOW},'old:'||${type}||i,'server','unreadable','{}' FROM n`;
+    });
+  const acknowledge = (f: Turns, id: MessageId) =>
+    f.dispatch({
+      type: "thread.activity.append",
+      threadId: COORDINATOR,
+      commandId: CommandId.make(`server:user-steer:${id}`),
+      createdAt: NOW,
+      activity: {
+        id: EventId.make(`ack:${id}`),
+        kind: "provider.user-steer.accepted",
+        summary: "Accepted",
+        tone: "info",
+        createdAt: NOW,
+        turnId: TURN,
+        payload: { requestId: id },
+      },
+    });
+  const PEER_ROOT = M("cp-send:coordinator:peer:reporter:1");
+  const turns: Record<
+    string,
+    readonly [
+      allowed: boolean,
+      begin: (f: Turns) => Effect.Effect<unknown, Effect.Error<Turns["write"]>>,
+    ]
+  > = {
+    "a user turn": [true, (f) => f.start(M("user"), "client:user")],
+    "a user message that waited for its start": [
+      true,
+      (f) =>
+        f
+          .append(M("waited"), undefined, "client:waited")
+          .pipe(
+            Effect.andThen(f.append(SCHEDULE, NOTICE)),
+            Effect.andThen(f.start(M("waited"), "client:started")),
+          ),
+    ],
+    "a schedule turn": [
+      true,
+      (f) => f.append(SCHEDULE, NOTICE).pipe(Effect.andThen(f.start(SCHEDULE))),
+    ],
+    "a reminder compaction reissued": [
+      true,
+      (f) =>
+        f
+          .append(REMINDER, NOTICE)
+          .pipe(
+            Effect.andThen(f.start(REMINDER)),
+            Effect.andThen(f.start(REMINDER, "server:after-compaction:1")),
+          ),
+    ],
+    "a peer turn": [false, (f) => f.startTurn(COORDINATOR, PEER_ROOT, PEER)],
+    "a peer turn the user steered": [
+      true,
+      (f) =>
+        f
+          .startTurn(COORDINATOR, PEER_ROOT, PEER)
+          .pipe(
+            Effect.andThen(f.beginTurn(COORDINATOR, TURN)),
+            Effect.andThen(f.start(M("steer"), "client:steer")),
+            Effect.andThen(acknowledge(f, M("steer"))),
+          ),
+    ],
+  };
+  for (const [name, [allowed, begin]] of Object.entries(turns)) {
+    test(
+      `decides ${name} without reading older history`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* buryInHistory(f);
+        yield* begin(f);
+        yield* f.beginTurn(COORDINATOR, TURN);
+
+        // Record every statement the check runs, to see how SQLite serves it.
+        const run: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+        const recording = new Proxy(f.sql, {
+          apply: (target, self, args) => {
+            const statement = Reflect.apply(target, self, args);
+            const [text, params] = statement.compile();
+            if (text.trimStart().startsWith("SELECT")) run.push([text, params]);
+            return statement;
+          },
+        });
+        const model = yield* (yield* ProjectionSnapshotQuery).getCommandReadModel();
+        const answer = yield* permitsResultStatusWrite(
+          recording,
+          model,
+          {
+            type: "project.status.set",
+            actorThreadId: COORDINATOR,
+            projectId: PROJECT,
+            commandId: CommandId.make("check"),
+            createdAt: NOW,
+            change: { kind: "upsert", id: "plan", title: "plan" },
+          },
+          Effect.succeed([]),
+          { creatorOf: () => Effect.succeed(null) },
+          undefined,
+        );
+        assert.strictEqual(answer, allowed);
+        const plan = (yield* Effect.forEach(run, ([text, params]) =>
+          f.sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params),
+        ))
+          .flat()
+          .map((row) => row.detail);
+        assert.isNotEmpty(plan);
+        assert.isEmpty(plan.filter((step) => step.startsWith("SCAN")));
+        // A notice and an acknowledgment have a known command id. A turn can hold
+        // thousands of activities, so neither may be found by walking the thread.
+        for (const step of plan.filter((step) => /^SEARCH (ack|held) /.test(step)))
+          assert.include(step, "idx_orch_events_command_id");
+        assert.isTrue(
+          plan.some((step) => /^SEARCH original .*idx_orch_events_command_id/.test(step)) ||
+            name === "a peer turn the user steered",
+        );
+        if (allowed) yield* f.write;
+        else yield* f.refused;
       }),
     );
   }

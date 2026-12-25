@@ -158,18 +158,23 @@ export const carriedStatusAssignment = (
 
 // Check the original message as well as the projection. A lost source on a
 // projected agent message must never turn its quoted text into a user request.
+// A message id is stored only inside the payload, so finding its event reads
+// payloads. The message stands just before its own start, so search backwards
+// from there: forwards, every write read the whole thread's messages from disk.
 const directMessage = (sql: SqlClient.SqlClient) => sql`
   m.role='user' AND m.message_id NOT GLOB 'agent-*' AND m.message_id NOT GLOB 'server:*'
   AND (m.message_id NOT GLOB 'cp-*' OR m.message_id GLOB 'cp-status:*:answer'
     OR m.message_id GLOB 'cp-status:*:question:*' OR m.message_id GLOB 'cp-status:*:line:*')
-  AND EXISTS (SELECT 1 FROM orchestration_events original
+  AND (m.source_json IS NULL OR json_extract(m.source_json,'$.kind')='remote-user')
+  AND (SELECT 1 FROM orchestration_events original
     WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
       AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
       AND json_extract(original.payload_json,'$.messageId')=m.message_id
       AND json_extract(original.payload_json,'$.role')='user'
       AND ((m.source_json IS NULL AND json_type(original.payload_json,'$.source') IS NULL)
         OR (json_extract(m.source_json,'$.kind')='remote-user'
-          AND json_extract(original.payload_json,'$.source.kind')='remote-user')))`;
+          AND json_extract(original.payload_json,'$.source.kind')='remote-user'))
+    ORDER BY original.sequence DESC LIMIT 1) IS NOT NULL`;
 
 // A schedule, deadline reminder, handoff notice, stall nudge or task the user
 // handed over, written by this server for the coordinator. It may update Status
@@ -177,10 +182,12 @@ const directMessage = (sql: SqlClient.SqlClient) => sql`
 // acceptedDirectSteer. The id proves nothing: clients choose their own message
 // and command ids. Only the internal append stamps deferredTurn under the
 // message's own command id, and every agent or peer append names its sender.
+// The unary + makes SQLite look the event up by command id. It otherwise picks
+// the thread's index and reads every message in it.
 const serverNotice = (sql: SqlClient.SqlClient) => sql`
   m.role='user'
   AND EXISTS (SELECT 1 FROM orchestration_events original
-    WHERE original.aggregate_kind='thread' AND original.stream_id=m.thread_id
+    WHERE +original.aggregate_kind='thread' AND original.stream_id=m.thread_id
       AND original.event_type='thread.message-sent' AND original.sequence<request.sequence
       AND original.command_id=m.message_id
       AND json_extract(original.metadata_json,'$.deferredTurn')=1
@@ -199,7 +206,7 @@ const serverNotice = (sql: SqlClient.SqlClient) => sql`
     -- Compaction reissues a start it held. A notice that already ran cannot return.
     OR (request.command_id GLOB 'server:after-compaction:*'
       AND EXISTS (SELECT 1 FROM orchestration_events held
-        WHERE held.aggregate_kind='thread' AND held.stream_id=m.thread_id
+        WHERE +held.aggregate_kind='thread' AND held.stream_id=m.thread_id
           AND held.event_type='thread.turn-start-requested' AND held.sequence<request.sequence
           AND held.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id)
       AND NOT EXISTS (SELECT 1 FROM projection_turns ran WHERE ran.thread_id=m.thread_id
@@ -209,6 +216,8 @@ const serverNotice = (sql: SqlClient.SqlClient) => sql`
 // Consult the durable acknowledgment rather than the bounded activity list.
 // Providers can repeat the running session while acknowledging a steer. Require
 // the same turn at the request and uninterrupted ownership through the write.
+// The unary + finds acknowledgments by command id, not by reading every
+// activity of the turn. Event type and sequence bounds keep the rest in indexes.
 const acceptedDirectSteer = (
   sql: SqlClient.SqlClient,
   actor: ThreadId,
@@ -224,7 +233,7 @@ const acceptedDirectSteer = (
     JOIN projection_thread_messages m ON m.thread_id=ack.stream_id AND m.role='user'
       AND m.message_id=json_extract(request.payload_json,'$.messageId') AND m.source_json IS NULL
       AND m.message_id NOT GLOB 'cp-*' AND ${directMessage(sql)}
-    WHERE ack.aggregate_kind='thread' AND ack.stream_id=${actor} AND ack.sequence>${root}
+    WHERE +ack.aggregate_kind='thread' AND ack.stream_id=${actor} AND ack.sequence>${root}
       AND ack.event_type='thread.activity-appended' AND ack.command_id GLOB 'server:user-steer:*'
       AND json_extract(ack.payload_json,'$.activity.kind')='provider.user-steer.accepted'
       AND json_extract(ack.payload_json,'$.activity.turnId')=${turn}
@@ -234,7 +243,8 @@ const acceptedDirectSteer = (
         AND active.stream_id=ack.stream_id AND active.event_type='thread.session-set'
         AND active.sequence>${root} AND active.sequence<request.sequence
         AND active.sequence=(SELECT max(s.sequence) FROM orchestration_events s
-          WHERE s.aggregate_kind='thread' AND s.stream_id=ack.stream_id AND s.sequence<request.sequence
+          WHERE s.aggregate_kind='thread' AND s.stream_id=ack.stream_id
+            AND s.sequence>${root} AND s.sequence<request.sequence
             AND s.event_type IN ('thread.session-set','thread.history-restored','thread.created'))
         AND json_extract(active.payload_json,'$.session.activeTurnId')=${turn}
         AND json_extract(active.payload_json,'$.session.status')='running')
@@ -244,6 +254,7 @@ const acceptedDirectSteer = (
       AND NOT EXISTS (SELECT 1 FROM orchestration_events transition
         WHERE transition.aggregate_kind='thread' AND transition.stream_id=ack.stream_id
           AND transition.sequence>request.sequence
+          AND transition.event_type IN ('thread.created','thread.history-restored','thread.session-set')
           AND (transition.event_type IN ('thread.created','thread.history-restored')
             OR (transition.event_type='thread.session-set' AND (
               json_extract(transition.payload_json,'$.session.status') IS NOT 'running'
