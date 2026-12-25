@@ -262,6 +262,22 @@ layer("ProjectionSnapshotQuery handoff markers", (it) => {
     }),
   );
 
+  it.effect("does not count a marker from before the thread ID was created again as found", () =>
+    Effect.gen(function* () {
+      yield* reset;
+      const sql = yield* SqlClient.SqlClient;
+      yield* append("created-1", "thread.created", "{}");
+      yield* activity("fence-1", "agent.handoff.fenced");
+      yield* append("created-2", "thread.created", "{}");
+      yield* sql`DELETE FROM projection_thread_activities WHERE thread_id = ${thread}`;
+      yield* activity("fence-1", "agent.handoff.fenced", {
+        eventId: "event-fence-again",
+        commandId: "client-command",
+      });
+      assert.deepEqual(yield* markerIds, ["fence-1"]);
+    }),
+  );
+
   it.effect("ignores markers of other threads", () =>
     Effect.gen(function* () {
       yield* reset;

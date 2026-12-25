@@ -1854,6 +1854,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   // the command ID index leads to them without reading other payloads. Command
   // IDs are only a naming convention, so a caller must compare the result with
   // projectedHandoffMarkerIds before trusting it.
+  // The + on the last sequence keeps SQLite from using it as a range: with statistics
+  // from when the log was small, it walked every event up to it instead.
   const indexedHandoffMarkerRows = SqlSchema.findAll({
     Request: Schema.Struct({ threadId: ThreadId, throughSequence: Schema.Number }),
     Result: Schema.Struct({
@@ -1872,7 +1874,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         UNION ALL
         SELECT sequence FROM orchestration_events
           WHERE command_id >= 'cp-handoff-' AND command_id < 'cp-handoff.')
-      AND sequence <= ${throughSequence}
+      AND +sequence <= ${throughSequence}
       AND (event_type = 'thread.created' OR (event_type = 'thread.activity-appended'
         AND json_extract(payload_json,'$.activity.kind')
           IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
@@ -1935,7 +1937,9 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       });
       const lookup = Effect.gen(function* () {
         const found = yield* indexedHandoffMarkerRows({ threadId: id, throughSequence });
-        const ids = new Set(found.map((row) => row.activityId));
+        // A marker from before the ID was created again does not count as found.
+        const created = found.findLastIndex((row) => row.activity === null);
+        const ids = new Set(found.slice(created + 1).map((row) => row.activityId));
         const projected = yield* projectedHandoffMarkerIds(id);
         return projected.every((row) => ids.has(row.activityId)) ? found : yield* scan;
       });
