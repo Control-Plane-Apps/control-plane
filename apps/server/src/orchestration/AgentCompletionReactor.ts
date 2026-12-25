@@ -1010,7 +1010,8 @@ export const make = Effect.gen(function* () {
     let target = route.target;
     let assistant = project.assistant;
     if (target === agentThreadId) {
-      // Set as coordinator promoted the agent, so the result has nowhere to go.
+      // Set as coordinator promoted the agent, or the thread that asked from
+      // outside the Project is gone, so the result has nowhere to go.
       // The activity takes the push id, which marks the request handled.
       yield* appendActivity({
         id: pushId,
@@ -1019,7 +1020,9 @@ export const make = Effect.gen(function* () {
         kind: "agent-results.undelivered",
         summary: "Result not delivered",
         detail:
-          "This thread became the coordinator, so its result for an earlier request was not sent.",
+          (yield* getThread(owed.replyTo))?.projectId === project.id
+            ? "This thread became the coordinator, so its result for an earlier request was not sent."
+            : "The thread that asked, or its Project, is no longer available, so the answer was not sent.",
         createdAt,
       });
       return;

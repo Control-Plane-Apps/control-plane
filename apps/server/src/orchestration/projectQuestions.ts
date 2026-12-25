@@ -12,11 +12,13 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import {
   AGENT_CONTINUATION_PREFIX,
+  AGENT_DELIVERY_START_PREFIX,
+  AGENT_PUSH_MESSAGE_PREFIX,
   AGENT_RESULT_CAP_BYTES,
   agentPushId,
   capUtf8,
 } from "./agentProtocol.ts";
-import { type AgentResult, outcomeLabel } from "./agentPushes.ts";
+import { type AgentResult, followsDeliveryStart, outcomeLabel } from "./agentPushes.ts";
 
 type ProjectSide = Pick<OrchestrationProjectShell, "id" | "assistant">;
 
@@ -119,7 +121,7 @@ export const formatProjectAnswer = (input: {
 
 /**
  * Whether the asked thread's running turn still sends its marked answer back
- * for `question`. `continuation` is a turn no message started: it does so only
+ * for `question`. `continuation` is a turn no message started: it does so
  * only after a turn with no reply at all, once. Reads receipts by primary key.
  */
 export const answerStillReturns = (
@@ -145,3 +147,51 @@ export const answerStillReturns = (
       ) AS returns
   `.pipe(Effect.map(([row]) => row?.returns === 1));
 };
+
+/**
+ * Whether the turn that `userMessage` started still returns the answer to a
+ * question from `asker` whose accepted start that message displaced. The reply
+ * of the first turn after the start is what `findAgentResult` reads, so only
+ * that turn counts. Runs only when a coordinator writes to another Project's
+ * coordinator in a turn its user started. Reads the asked thread's requests
+ * from the index that lists owed results, then receipts and turns by key.
+ */
+export const displacedQuestionReturns = (
+  sql: SqlClient.SqlClient,
+  asked: ThreadId,
+  asker: ThreadId,
+  userMessage: string,
+) =>
+  sql<{ returns: number }>`
+    SELECT EXISTS (
+      SELECT 1 FROM projection_thread_messages m INDEXED BY idx_projection_thread_messages_user_requests
+      JOIN orchestration_command_receipts started
+        ON started.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
+          AND started.status = 'accepted'
+      WHERE m.thread_id = ${asked} AND m.role = 'user'
+        AND json_extract(m.source_json, '$.replyTo') = ${asker}
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_command_receipts pushed
+          WHERE pushed.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM projection_turns own
+          WHERE own.thread_id = m.thread_id AND own.pending_message_id = m.message_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM projection_thread_activities ended
+          WHERE ended.thread_id = m.thread_id
+            AND ((ended.kind = 'agent-send.dropped'
+                AND json_extract(ended.payload_json, '$.messageId') = m.message_id)
+              OR (ended.kind = 'provider.turn.start.failed'
+                AND json_extract(ended.payload_json, '$.requestId') = m.message_id))
+        )
+        AND ${userMessage} = (
+          SELECT first.pending_message_id FROM projection_turns first
+          JOIN projection_thread_messages lm ON lm.message_id = first.pending_message_id
+          WHERE first.thread_id = m.thread_id AND first.turn_id IS NOT NULL
+            AND lm.rowid > m.rowid AND ${followsDeliveryStart(sql)}
+          ORDER BY first.row_id ASC LIMIT 1
+        )
+    ) AS returns
+  `.pipe(Effect.map(([row]) => row?.returns === 1));

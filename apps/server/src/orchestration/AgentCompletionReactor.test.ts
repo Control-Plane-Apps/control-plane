@@ -81,6 +81,7 @@ import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
 
@@ -3660,6 +3661,8 @@ describe("Causal agent replies", () => {
           yield* f.send(COORDINATOR, ASKED, QUESTION);
           const question = (yield* f.userMessages(ASKED)).at(-1);
           assert.include(question?.text ?? "", QUESTION);
+          // An idle coordinator starts on it at once; a busy one when its turn ends.
+          yield* f.withReactor(() => Effect.void);
           return M(question!.id);
         });
         const answers = f
@@ -4064,6 +4067,132 @@ describe("Causal agent replies", () => {
         assert.lengthOf(answers, 1);
         noLeak(answers);
         assert.lengthOf(yield* f.activities(ASKED, "agent-results.undelivered"), 1);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    // The question was accepted, then a user message took its place before any turn did.
+    for (const [name, busy] of [
+      ["a held", true],
+      ["a direct", false],
+    ] as const)
+      it.effect(`answers ${name} question that a user message displaced exactly once`, () =>
+        Effect.gen(function* () {
+          const f = yield* twoProjects;
+          if (busy) {
+            yield* f.startTurn(ASKED, M("user-work"));
+            yield* f.beginTurn(ASKED, T("busy"));
+          }
+          const question = yield* f.ask;
+          if (busy) {
+            yield* f.endTurn(ASKED, T("busy"), PRIVATE);
+            yield* f.withReactor(() => Effect.void);
+          }
+          assert.strictEqual(yield* f.turnStartsOf(question), 1);
+          yield* f.startTurn(ASKED, M("user-takes-over"));
+          yield* f.beginTurn(ASKED, T("combined"));
+          assert.include(yield* f.refused(ASKED, COORDINATOR, "Port 4100."), "automatically");
+          yield* f.endTurn(
+            ASKED,
+            T("combined"),
+            `${PRIVATE}\n${marked(question, "Port 4100.")}\n${PRIVATE}`,
+          );
+          yield* f.withReactor(() => Effect.void);
+          yield* f.withReactor(() => Effect.void);
+          const rows = yield* f.userMessages(COORDINATOR);
+          assert.lengthOf(rows, 2);
+          assert.include(rows[1]?.text ?? "", "Port 4100.");
+          noLeak(rows);
+          // It is answered, so a later turn may write to the asker again.
+          yield* f.startTurn(ASKED, M("user-later"));
+          yield* f.beginTurn(ASKED, T("later"));
+          yield* f.send(ASKED, COORDINATOR, "The port changed to 4200.");
+          assert.lengthOf(yield* f.userMessages(COORDINATOR), 3);
+        }).pipe(Effect.provide(layer)),
+      );
+
+    it.effect("starts a question to an idle coordinator at once, and once", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        yield* f.startTurn(COORDINATOR, M("user-asks"));
+        yield* f.beginTurn(COORDINATOR, T("asking"));
+        yield* f.withReactor((drain) =>
+          Effect.gen(function* () {
+            yield* f.send(COORDINATOR, ASKED, QUESTION);
+            yield* drain;
+            yield* drain;
+          }),
+        );
+        const [question] = yield* f.userMessages(ASKED);
+        assert.strictEqual(yield* f.turnStartsOf(question!.id), 1);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("keeps later unprompted work out of the answer", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        const question = yield* f.ask;
+        yield* f.finishTurn(ASKED, T("answering"), marked(question, "Port 4100."));
+        // It resumes on its own before the answer is collected.
+        yield* f.beginTurn(ASKED, T("resumed"));
+        yield* f.endTurn(ASKED, T("resumed"), PRIVATE);
+        yield* f.withReactor(() => Effect.void);
+        yield* f.beginTurn(ASKED, T("resumed-again"));
+        yield* f.endTurn(ASKED, T("resumed-again"), PRIVATE);
+        yield* f.withReactor(() => Effect.void);
+        const answers = yield* f.answers;
+        assert.lengthOf(answers, 1);
+        assert.include(answers[0]?.text ?? "", "Port 4100.");
+        noLeak(answers);
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("marks a turn the user also wrote in as one that still notifies", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        const sql = yield* SqlClient.SqlClient;
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const latest = snapshots
+          .getThreadShellById(ASKED)
+          .pipe(Effect.map((shell) => Option.getOrThrow(shell).latestTurn));
+        const question = yield* f.ask;
+        yield* f.beginTurn(ASKED, T("answering"));
+        assert.deepInclude(yield* latest, { replyTo: COORDINATOR, quiet: true });
+        yield* sql`INSERT INTO projection_thread_activities
+          (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at)
+          VALUES ('steer', ${ASKED}, ${T("answering")}, 'info', 'provider.user-steer.accepted',
+            'Received', '{"requestId":"user-steers"}', ${NOW})`;
+        yield* f.endTurn(ASKED, T("answering"), marked(question, "Port 4100."));
+        assert.deepInclude(yield* latest, { quiet: false, state: "completed" });
+        // A turn the user's own message started is not a requested one at all.
+        yield* f.startTurn(ASKED, M("user-later"));
+        yield* f.finishTurn(ASKED, T("users-turn"), "Done.");
+        const own = yield* latest;
+        assert.notProperty(own, "replyTo");
+        assert.notProperty(own, "quiet");
+      }).pipe(Effect.provide(layer)),
+    );
+
+    it.effect("says why when nobody is left to take the answer", () =>
+      Effect.gen(function* () {
+        const f = yield* twoProjects;
+        const question = yield* f.ask;
+        yield* f.endTurn(COORDINATOR, T("asking"), "Asked.");
+        yield* f.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make(f.nextId("to-tasks")),
+          projectId: PROJECT,
+          assistant: null,
+        });
+        yield* f.finishTurn(ASKED, T("answering"), marked(question, "Port 4100."));
+        yield* f.withReactor(() => Effect.void);
+        yield* f.withReactor(() => Effect.void);
+        assert.lengthOf(yield* f.answers, 0);
+        assert.deepStrictEqual(
+          (yield* f.activities(ASKED, "agent-results.undelivered")).map((row) => row.detail),
+          [
+            "The thread that asked, or its Project, is no longer available, so the answer was not sent.",
+          ],
+        );
       }).pipe(Effect.provide(layer)),
     );
 

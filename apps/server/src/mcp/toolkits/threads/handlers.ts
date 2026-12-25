@@ -22,6 +22,7 @@ import {
 } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
+  assistantThreadRole,
   CommandId,
   EventId,
   MessageId,
@@ -92,6 +93,7 @@ import {
 import { isDeliveryIdle } from "../../../orchestration/agentPushes.ts";
 import {
   answerStillReturns,
+  displacedQuestionReturns,
   formatProjectQuestion,
   isProjectQuestion,
 } from "../../../orchestration/projectQuestions.ts";
@@ -1348,9 +1350,10 @@ const make = Effect.gen(function* () {
 
   /**
    * One Project's coordinator asks another's: the answer comes back like a
-   * result, and a busy recipient takes the question when its turn ends. Null
-   * for every other send. Refuses a hand-sent copy of an answer that the
-   * sender's running turn already returns.
+   * result, and a busy recipient takes the question when its turn ends. It is
+   * always held first: the receipt of its start is what still owes the answer
+   * when a user message takes its place. Null for every other send. Refuses a
+   * hand-sent copy of an answer that the sender's running turn already returns.
    */
   const questionAcrossProjects = Effect.fn("ThreadsToolkit.questionAcrossProjects")(function* (
     sender: OrchestrationThreadShell,
@@ -1382,9 +1385,10 @@ const make = Effect.gen(function* () {
         messageId && Option.getOrUndefined(yield* messageRows.getByMessageId({ messageId }));
       if (
         messageId &&
-        asked?.source?.kind === "agent" &&
-        asked.source.replyTo === target.id &&
-        (yield* answerStillReturns(sql, sender.id, messageId, own?.pendingMessageId == null))
+        (asked?.source?.kind === "agent"
+          ? asked.source.replyTo === target.id &&
+            (yield* answerStillReturns(sql, sender.id, messageId, own?.pendingMessageId == null))
+          : asked && (yield* displacedQuestionReturns(sql, sender.id, target.id, messageId)))
       ) {
         const detail = `"${target.title}" asked for this answer, and it goes back to it automatically when this turn ends. Nothing was sent now. Put the whole answer in your reply, between the two answer lines its question gave you.`;
         return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
@@ -2205,6 +2209,28 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /**
+   * A coordinator that named a thread this machine does not have may mean a
+   * Project on a linked one. Only the Assistant may look there, so say what is
+   * not possible instead of a bare "no match".
+   */
+  const refuseLinkedProject = Effect.fn("ThreadsToolkit.refuseLinkedProject")(function* (
+    ref: string,
+    sender: OrchestrationThreadShell,
+  ) {
+    const home = Option.getOrUndefined(
+      yield* toSendFailure(snapshots.getProjectShellById(sender.projectId)),
+    );
+    if (
+      home?.assistant?.scope === "global" ||
+      assistantThreadRole(home, sender.id) !== "coordinator" ||
+      (yield* reach.machines).length === 0
+    )
+      return;
+    const detail = `No thread matched ${ref} on this machine. The coordinator of a Project on another machine cannot be asked yet. Nothing was sent.`;
+    return yield* new ThreadSendFailedError({ detail, cause: new Error(detail) });
+  });
+
   const toSendFailure = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.catchCause((cause) => {
@@ -2499,7 +2525,9 @@ const make = Effect.gen(function* () {
                     Effect.flatMap((sent) =>
                       Option.isSome(sent)
                         ? Effect.succeed({ kind: "remote" as const, result: sent.value })
-                        : Effect.fail(notFound),
+                        : refuseLinkedProject(notFound.query, sender.value).pipe(
+                            Effect.andThen(Effect.fail(notFound)),
+                          ),
                     ),
                   ),
             ),
@@ -2647,7 +2675,7 @@ const make = Effect.gen(function* () {
           !answer &&
           ((route !== null &&
             (!route.idle || (isContinuation(text) && source.revisionOf !== undefined))) ||
-            (question !== null && !question.idle));
+            question !== null);
         // An interrupted local create may have committed just the shell.
         // Bind only the creator's explicit send to its original receipt pair.
         let binding: ReturnType<typeof agentCreateIds> | undefined;
@@ -2782,7 +2810,12 @@ const make = Effect.gen(function* () {
           }
           return { threadId: target.id, threadTitle: target.title, queued: false };
         }
-        if (!parent) return { threadId: target.id, threadTitle: target.title, queued };
+        if (!parent)
+          return {
+            threadId: target.id,
+            threadTitle: target.title,
+            queued: question ? !question.idle : queued,
+          };
         // Report the original outcome even if the worker has since changed state.
         const event = Option.getOrUndefined(
           yield* toSendFailure(engine.readEvents(receipt.sequence - 1, 1).pipe(Stream.runHead)),
