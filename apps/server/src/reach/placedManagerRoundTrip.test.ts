@@ -1735,14 +1735,14 @@ it.effect("a new message wakes a settled linked manager past an older queued one
 it.effect("an old answer never blocks a settled linked worker of a home manager", () =>
   withTeam({ manager: "home", worker: "peer" }, (team, link) =>
     Effect.gen(function* () {
-      const send = (message: string) =>
-        team.asManager(team.managerTools.send({ threadId: team.worker, message }));
+      const send = (message: string, as?: "answer") =>
+        team.asManager(team.managerTools.send({ threadId: team.worker, message, as }));
       yield* team.finish(team.worker, "draft", "Draft corrected");
       yield* team.poll;
       yield* team.begin(team.manager, "review");
       yield* team.human(team.worker, "Later work");
       yield* team.begin(team.worker, "later");
-      yield* send("Old answer");
+      yield* send("Old answer", "answer");
       const store = yield* RemoteAgentStore;
       const record = Option.getOrThrow(yield* store.get(team.worker));
       expect(record.queuedSends).toMatchObject([{ text: assignmentAnswer("Old answer") }]);
@@ -2705,9 +2705,12 @@ for (const worker of ["home", "peer"] as const) {
           const repeat = yield* tell(team, "Correct the total");
           expect(repeat).toContain("already claimed");
           expect(repeat).toContain("Nothing was sent");
-          const refused = yield* tell(team, "Then check the sources");
-          expect(refused).toContain("Nothing was sent");
-          expect(refused).toContain("Update Control Plane on Home");
+          for (const as of [undefined, "answer"] as const) {
+            const refused = yield* tell(team, "Then check the sources", as);
+            expect(refused).toContain("Nothing was sent");
+            expect(refused).toContain("Update Control Plane on Home");
+          }
+          expect(yield* viaPeer(team, team.worker, "Then check the sources")).not.toBe("sent");
           yield* workOff(team);
           expect(yield* team.received(team.worker, "Correct the total")).toBe(1);
           expect(yield* team.received(team.worker, "Then check the sources")).toBe(0);

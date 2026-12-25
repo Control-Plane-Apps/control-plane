@@ -58,6 +58,7 @@ import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTu
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import {
   PlacedManagerRpc,
+  UNBOUND_ANSWER,
   type PlacedManagerOperation,
   type PlacedManagerRequest,
 } from "./placedManagerProtocol.ts";
@@ -209,7 +210,11 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       ),
     };
 
-    const send = Effect.fn("PlacedManager.send")(function* (target: Send) {
+    const send = Effect.fn("PlacedManager.send")(function* (sent: Send) {
+      const target =
+        sent.instruction && sent.adoptedMessageId === UNBOUND_ANSWER
+          ? { ...sent, adoptedMessageId: undefined }
+          : sent;
       const { caller, project } = yield* authority.validate.pipe(
         Effect.mapError((error) => opFailed(error.message, true)),
       );

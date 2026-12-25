@@ -71,7 +71,7 @@ export const callManagerHome = <A, I>(
                 operation.op === "send" &&
                 operation.input.instruction &&
                 reach.managerInstructionsFor?.(machine.id) === false
-                  ? `${cause.detail} Nothing was sent. ${machine.label} runs an older Control Plane, which takes one answer to each report of a worker and no new work in that turn. Update Control Plane on ${machine.label}. Until then only a first answer sent with as set to answer can arrive.`
+                  ? `${cause.detail} Nothing was sent. ${machine.label} runs an older Control Plane, which takes only one answer to each report of a worker, and no new work in that turn. Update Control Plane on ${machine.label}. Until then, a first answer to a report can still go out with as set to answer.`
                   : cause.detail,
               ...(cause.unsent ? { unsent: true } : {}),
             }),

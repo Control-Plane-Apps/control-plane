@@ -53,6 +53,7 @@ import { isActiveManager, managerReport } from "../../../agentMachines/remoteAge
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { callManagerHome } from "../agents/placedManagerClient.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
+import { UNBOUND_ANSWER } from "../../../reach/placedManagerProtocol.ts";
 import { AgentListResult, AgentReadResult } from "../agents/tools.ts";
 import { capAgentReadTurns } from "../agents/agentScope.ts";
 import * as Option from "effect/Option";
@@ -1855,7 +1856,7 @@ const make = Effect.gen(function* () {
               threadId: target.peer.threadId,
               ...(yield* instructionOrigin(sender)),
               message: assignmentAnswer(message),
-              ...(reply.parent ? { adoptedMessageId: reply.parent } : {}),
+              adoptedMessageId: reply.parent ?? UNBOUND_ANSWER,
               ...(reply.revision?.retry ? { retryId: reply.revision.id } : {}),
               replyPath: reply.route.replyPath ?? [sender.id],
             },
@@ -2525,7 +2526,9 @@ const make = Effect.gen(function* () {
                   message: reply.completedAnswer ? assignmentAnswer(input.message) : input.message,
                   ...("parent" in reply && reply.parent && reply.route.replyPath
                     ? { adoptedMessageId: reply.parent }
-                    : {}),
+                    : reply.completedAnswer
+                      ? { adoptedMessageId: UNBOUND_ANSWER }
+                      : {}),
                   ...(reply.revision?.retry ? { retryId: reply.revision.id } : {}),
                   replyPath: reply.route.replyPath ?? [sender.value.id],
                 },

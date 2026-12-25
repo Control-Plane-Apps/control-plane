@@ -11,6 +11,13 @@ import {
   AgentStopInput,
 } from "../mcp/toolkits/agents/tools.ts";
 
+/**
+ * `adoptedMessageId` of an answer that belongs to no report. A home from before this value
+ * refuses it. Without it, that home replays the receipt of the report's first answer: the
+ * manager would read "sent" for a message that never went out.
+ */
+export const UNBOUND_ANSWER = "none";
+
 export const PlacedManagerOperation = Schema.Union([
   Schema.Struct({ op: Schema.Literal("create"), input: AgentCreateInput }),
   Schema.Struct({ op: Schema.Literal("list"), input: AgentListInput }),
