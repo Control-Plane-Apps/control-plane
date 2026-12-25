@@ -10,7 +10,7 @@
  *
  * @module ReachBridge
  */
-import { CommandId, EventId, MessageId, ThreadId } from "@cp/contracts";
+import { CommandId, MessageId, ThreadId } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -26,14 +26,15 @@ import type * as Scope from "effect/Scope";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import * as ServerConfig from "../config.ts";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
-import { agentPushId, agentSendId } from "../orchestration/agentProtocol.ts";
+import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { writeDeliveryReport } from "../orchestration/deliveryReport.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { forkParked } from "../serverActivation.ts";
 import { Reach, type SendOutcome } from "./Reach.ts";
 import type { OpenSend } from "./reachOutbox.ts";
-import { ResultsResult } from "./reachProtocol.ts";
+import { AskResult, ResultsResult } from "./reachProtocol.ts";
 
 export const REACH_BRIDGE_INTERVAL = Duration.seconds(5);
 const BACKOFF_MAX_MS = 60_000;
@@ -79,6 +80,31 @@ export const ReachBridge = Context.Reference<ReachBridgeShape>("cp/reach/ReachBr
     pollOnce: Effect.void,
   }),
 });
+
+const decodeAsk = Schema.decodeUnknownOption(AskResult);
+
+/** An ask that arrived, as the bridge waits for its answer. */
+export const askRecord = (
+  machine: { readonly id: string; readonly label: string },
+  answer: AskResult,
+  replyTo: string,
+  askedAt: string,
+): ReachAskRecord => ({
+  machineId: machine.id,
+  machineLabel: machine.label,
+  coordinatorThreadId: answer.coordinatorThreadId,
+  coordinatorTitle: answer.title,
+  messageId: answer.messageId,
+  replyTo,
+  askedAt,
+});
+
+/** What an operation that was no message answered, such as the id of the agent it created. */
+const answerText = (outcome: SendOutcome) => {
+  if (outcome.kind !== "delivered") return "";
+  const text = JSON.stringify(outcome.result ?? null);
+  return ` It answered: ${text.length > 2000 ? `${text.slice(0, 2000)}...` : text}`;
+};
 
 const keyOf = (record: Pick<ReachAskRecord, "coordinatorThreadId" | "messageId">) =>
   agentPushId(record.coordinatorThreadId, record.messageId);
@@ -129,12 +155,13 @@ export const makeReachBridge = Effect.gen(function* () {
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
       Effect.tap(() => Effect.sync(() => void (cache = [...next]))),
-      Effect.catch((cause) => Effect.logWarning("reach-requests.json not written", { cause })),
     );
+  const notWritten = (cause: unknown) =>
+    Effect.logWarning("reach-requests.json not written", { cause: String(cause) });
 
   const open = lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));
 
-  const track = (record: ReachAskRecord) =>
+  const trackSaved = (record: ReachAskRecord) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
         const records = yield* load;
@@ -142,13 +169,22 @@ export const makeReachBridge = Effect.gen(function* () {
         yield* persist([...records, record]);
       }),
     );
+  const track = (record: ReachAskRecord) =>
+    trackSaved(record).pipe(
+      // Still answered while this server runs, and saved with the next change.
+      Effect.catch((cause) =>
+        notWritten(cause).pipe(
+          Effect.andThen(Effect.sync(() => void (cache = [...(cache ?? []), record]))),
+        ),
+      ),
+    );
 
   const drop = (keys: ReadonlySet<string>) =>
     lock.withPermits(1)(
       Effect.gen(function* () {
         const records = yield* load;
         const next = records.filter((entry) => !keys.has(keyOf(entry)));
-        if (next.length !== records.length) yield* persist(next);
+        if (next.length !== records.length) yield* persist(next).pipe(Effect.catch(notWritten));
       }),
     );
 
@@ -265,72 +301,54 @@ export const makeReachBridge = Effect.gen(function* () {
   /**
    * Tells the sending thread what became of a message its tool call could not
    * confirm. The fixed id keeps a repeat after a restart from reporting twice.
+   * Fails when the report could not be stored, so the message stays open.
    */
   const reportSend = (send: OpenSend, outcome: SendOutcome) =>
     Effect.gen(function* () {
-      const recipient = yield* snapshots.getThreadShellById(ThreadId.make(send.threadId)).pipe(
-        Effect.map(Option.getOrUndefined),
-        Effect.orElseSucceed(() => undefined),
-      );
-      if (recipient === undefined || recipient.archivedAt != null) return;
-      const what = send.preview === "" ? "" : ` ("${send.preview}")`;
-      const text = `Delivery report for your earlier message to ${send.machineLabel}${what}: ${
-        outcome.kind === "delivered"
-          ? "it arrived. Do not send it again."
-          : outcome.kind === "not-delivered"
-            ? "it did not arrive and will not be delivered. Send it again if it is still needed."
-            : outcome.kind === "refused"
-              ? `it arrived but was refused. ${outcome.detail}`
-              : `${send.machineLabel} cannot confirm whether it arrived. Check there before you send it again.`
-      }`;
-      const createdAt = yield* nowIso;
-      const id = agentSendId(recipient.id, `reach-report:${send.requestId}`);
-      // A stopped or settled thread sees the report without being woken by it.
-      const quiet = send.stopped || recipient.settledAt != null;
-      yield* engine
-        .dispatch(
-          quiet
-            ? {
-                type: "thread.activity.append",
-                commandId: CommandId.make(id),
-                threadId: recipient.id,
-                activity: {
-                  id: EventId.make(id),
-                  tone: "info",
-                  kind: "agent.send.report",
-                  summary: text,
-                  payload: { detail: text },
-                  turnId: null,
-                  createdAt,
-                },
-                createdAt,
-              }
-            : {
-                type: "thread.message.user.append",
-                commandId: CommandId.make(id),
-                threadId: recipient.id,
-                message: {
-                  messageId: MessageId.make(id),
-                  text,
-                  attachments: [],
-                  source: {
-                    kind: "agent",
-                    threadId: recipient.id,
-                    threadTitle: "Control Plane",
-                  },
-                },
-                createdAt,
-              },
-        )
-        .pipe(
-          Effect.catchIf(isOrchestrationCommandRejection, (error) =>
-            Effect.logWarning("reach delivery report rejected", { id, detail: error.message }),
+      if (send.relay) return yield* reach.settleRelay?.(send, outcome) ?? Effect.void;
+      const ask =
+        send.op === "ask" && outcome.kind === "delivered"
+          ? Option.getOrUndefined(decodeAsk(outcome.result))
+          : undefined;
+      if (ask !== undefined)
+        yield* trackSaved(
+          askRecord(
+            { id: send.machineId, label: send.machineLabel },
+            ask,
+            send.threadId,
+            send.sentAt,
           ),
         );
-      if (!quiet) yield* reactor.enqueueProject(recipient.projectId);
+      const detail = "detail" in outcome && outcome.detail ? ` ${outcome.detail}` : "";
+      const what = send.preview === "" ? "" : ` ("${send.preview}")`;
+      const text = `Delivery report for your earlier ${send.ordered ? "message" : "request"} to ${send.machineLabel}${what}: ${
+        outcome.kind === "delivered"
+          ? ask !== undefined
+            ? "it arrived, and the answer will come here. Do not ask again."
+            : send.ordered
+              ? "it arrived. Do not send it again."
+              : `it was carried out. Do not repeat it.${answerText(outcome)}`
+          : outcome.kind === "not-delivered"
+            ? `it did not arrive and will not be delivered.${detail} Send it again if it is still needed.`
+            : outcome.kind === "refused"
+              ? `${send.machineLabel} answered with an error:${detail}`
+              : `it is unknown whether it arrived.${detail || ` ${send.machineLabel} cannot confirm it.`} Check there before you send it again.`
+      }`;
+      const projectId = yield* writeDeliveryReport(engine, snapshots, {
+        threadId: send.threadId,
+        sendId: send.requestId,
+        text,
+      });
+      if (projectId !== null) yield* reactor.enqueueProject(projectId);
     });
 
   const sendChecks = new Map<string, { at: number; tries: number }>();
+  const checkLater = (machineId: string) =>
+    Effect.gen(function* () {
+      const tries = (sendChecks.get(machineId)?.tries ?? 0) + 1;
+      const delay = Duration.toMillis(REACH_BRIDGE_INTERVAL) * 2 ** tries;
+      sendChecks.set(machineId, { at: (yield* nowMs) + Math.min(BACKOFF_MAX_MS, delay), tries });
+    });
   /** Messages whose tool call ended before their outcome was known. Never sends anything. */
   const settleSends = Effect.gen(function* () {
     if (!reach.unsettledSends || !reach.resolveSend || !reach.forgetSend) return;
@@ -345,22 +363,16 @@ export const makeReachBridge = Effect.gen(function* () {
         Effect.gen(function* () {
           for (const send of sends) {
             const outcome = yield* resolveSend(send);
-            if (outcome === null) {
-              const tries = (sendChecks.get(machineId)?.tries ?? 0) + 1;
-              const delay = Duration.toMillis(REACH_BRIDGE_INTERVAL) * 2 ** tries;
-              sendChecks.set(machineId, {
-                at: (yield* nowMs) + Math.min(BACKOFF_MAX_MS, delay),
-                tries,
-              });
-              return;
-            }
-            sendChecks.delete(machineId);
+            if (outcome === null) return yield* checkLater(machineId);
             yield* reportSend(send, outcome);
             yield* forgetSend(send.requestId);
+            sendChecks.delete(machineId);
           }
         }).pipe(
           Effect.catchCause((cause) =>
-            Effect.logWarning("reach send not settled", { machineId, cause: String(cause) }),
+            Effect.logWarning("reach send not settled", { machineId, cause: String(cause) }).pipe(
+              Effect.andThen(checkLater(machineId)),
+            ),
           ),
         ),
       { concurrency: 4, discard: true },

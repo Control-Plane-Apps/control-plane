@@ -21,12 +21,24 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import { NOT_SENT, REACH_REFUSED } from "../agentMachines/AgentMachineClient.ts";
-import { STALL_BUDGET_MS, stallDelayMs } from "../agentMachines/patientShell.ts";
+import {
+  NOT_SENT,
+  REACH_REFUSED,
+  REACH_REQUEST_TIMEOUT,
+} from "../agentMachines/AgentMachineClient.ts";
+import {
+  epochMs,
+  sendDeadline,
+  STALL_BUDGET_MS,
+  stallDelayMs,
+  TOOL_SEND_BUDGET_MS,
+  withSendDeadline,
+} from "../agentMachines/patientShell.ts";
 import { AgentMachines, type MachineHealth } from "../agentMachines/AgentMachines.ts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { isSameSender, readSenderTurn } from "../orchestration/senderTurn.ts";
 import { makeReachOutbox, type OpenSend } from "./reachOutbox.ts";
+import { settleOpenReceipt } from "./reachReceipts.ts";
 import { forgetSent, noteSent, reachInputHash } from "./reachSent.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -52,6 +64,10 @@ export class ReachError extends Schema.TaggedError<ReachError>()("ReachError", {
   detail: Schema.String,
   /** The machine proved that nothing was delivered. */
   unsent: Schema.optionalKey(Schema.Literal(true)),
+  /** It may have been delivered. */
+  uncertain: Schema.optionalKey(Schema.Literal(true)),
+  /** The bridge still finds out what became of it, for the machine that asked. */
+  open: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -87,7 +103,7 @@ export interface ReachShape {
     input: unknown,
     caller: { readonly threadId: string; readonly threadTitle: string },
     result: Schema.Codec<A, I>,
-    options?: CallOptions,
+    options?: CallOptions<A>,
   ) => Effect.Effect<A, ReachError>;
   /** Messages whose call ended without an outcome. The bridge resolves and reports them. */
   readonly unsettledSends?: Effect.Effect<ReadonlyArray<OpenSend>>;
@@ -96,6 +112,8 @@ export interface ReachShape {
    * sends. Null while that is still unknown.
    */
   readonly resolveSend?: (send: OpenSend) => Effect.Effect<SendOutcome | null>;
+  /** Gives the outcome of a relayed message to the machine that asked for it. */
+  readonly settleRelay?: (send: OpenSend, outcome: SendOutcome) => Effect.Effect<void, Error>;
   /** Its outcome was reported. */
   readonly forgetSend?: (requestId: string) => Effect.Effect<void>;
   /** The user's Assistant on a linked machine, cached for a minute. None when no machine has one. */
@@ -175,19 +193,30 @@ export function reachFailureDetail(
 }
 
 /** How long a tool call keeps trying before the bridge takes the message over. */
-export const REACH_SEND_BUDGET_MS = 45_000;
+const REACH_SEND_BUDGET_MS = TOOL_SEND_BUDGET_MS;
+const EARLIER_CHECK_MS = 1000;
 const LOOKUP_TIMEOUT = Duration.seconds(5);
 /** After this an unreachable machine's message is reported as uncertain. */
 export const REACH_SEND_GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
 const MAYBE_ARRIVED =
-  "It is unknown whether the message arrived. Check the agent with cp_agent_read before sending it again.";
+  "It is unknown whether the message arrived. Check the agent with cp_agent_read before you send it again.";
 const MAY_FINISH = "It may still finish what was asked.";
 
-interface CallOptions {
+interface AttemptOptions {
   readonly timeout?: Duration.Duration;
   /** Call even if the machine failed a moment ago (a confirmation must not reuse that). */
   readonly fresh?: boolean;
+}
+
+interface CallOptions<A = unknown> extends AttemptOptions {
+  /** The request of another machine that this one passes on. */
+  readonly relay?: { readonly callerId: string; readonly requestId: string };
+  /**
+   * Runs once a message is known to be delivered, before it is forgotten, so a
+   * cancelled call cannot lose it. The bridge does the same for a late outcome.
+   */
+  readonly onDelivered?: (result: A) => Effect.Effect<void>;
 }
 
 type Attempt =
@@ -200,8 +229,31 @@ type Attempt =
 
 /** What finally became of a message whose call ended without an answer. */
 export type SendOutcome =
-  | { readonly kind: "delivered" | "not-delivered" | "uncertain" }
+  | { readonly kind: "delivered"; readonly result: unknown }
+  | { readonly kind: "not-delivered" | "uncertain"; readonly detail?: string }
+  /** It answered with an error, without proof that nothing was delivered. */
   | { readonly kind: "refused"; readonly detail: string };
+
+function responseOf(send: OpenSend, outcome: SendOutcome): ReachResponse {
+  switch (outcome.kind) {
+    case "delivered":
+      return { ok: true, result: outcome.result };
+    case "refused":
+      return { ok: false, error: outcome.detail };
+    case "not-delivered":
+      return {
+        ok: false,
+        error: outcome.detail ?? `It never reached ${send.machineLabel}. Nothing was sent.`,
+        unsent: true,
+      };
+    case "uncertain":
+      return {
+        ok: false,
+        error: outcome.detail ?? `${send.machineLabel} cannot confirm it. ${MAYBE_ARRIVED}`,
+        uncertain: true,
+      };
+  }
+}
 
 const decodeOutcome = Schema.decodeUnknownOption(OutcomeResult);
 
@@ -212,6 +264,10 @@ const isManagedSend = (op: ReachOp, input: unknown) => {
   const inner = op === "agent.peerRelay" ? recordOf(recordOf(input).original).input : input;
   return recordOf(inner).action === "manage" && recordOf(recordOf(inner).operation).op === "send";
 };
+
+/** A message to an agent, whose order counts, and not a create, stop or settle. */
+const isMessage = (op: ReachOp, input: unknown) =>
+  reachRepeat(op, input) === "message" || isManagedSend(op, input);
 
 const PREVIEW_CHARS = 120;
 /** The start of the text a message carries, wherever its op keeps it. */
@@ -272,15 +328,13 @@ export const make = Effect.gen(function* () {
     machine: ReachMachine,
     request: { readonly requestId: string; readonly op: ReachOp; readonly input: unknown },
     caller: { readonly threadId: string; readonly threadTitle: string },
-    options: CallOptions | undefined,
+    options: AttemptOptions | undefined,
     uncertain: string,
   ): Effect.Effect<Attempt> =>
     Effect.gen(function* () {
       const { requestId, op, input } = request;
-      noteSent(
-        { requestId, op, inputHash: reachInputHash(input), receiver: machine.id },
-        DateTime.toEpochMillis(yield* DateTime.now),
-      );
+      const now = yield* epochMs;
+      const left = (yield* sendDeadline(Number.POSITIVE_INFINITY)) - now;
       const body = {
         op,
         requestId,
@@ -305,9 +359,22 @@ export const make = Effect.gen(function* () {
           machineLabel: machine.label,
           detail,
           ...(unsent ? { unsent: true } : {}),
+          ...(proof === "none" ? { uncertain: true } : {}),
         }),
       });
-      const outcome = yield* agentMachines.reach(machine.id, body, options).pipe(Effect.result);
+      if (left <= 0)
+        return failed(
+          "not-sent",
+          "timeout",
+          `There was no time left to reach ${machine.label}. Nothing was sent; try again.`,
+          true,
+        );
+      noteSent({ requestId, op, inputHash: reachInputHash(input), receiver: machine.id }, now);
+      const bound =
+        left < Duration.toMillis(options?.timeout ?? REACH_REQUEST_TIMEOUT)
+          ? { ...options, timeout: Duration.millis(left) }
+          : options;
+      const outcome = yield* agentMachines.reach(machine.id, body, bound).pipe(Effect.result);
       if (Result.isFailure(outcome)) {
         const error = outcome.failure;
         const unsent = error.code === NOT_SENT;
@@ -349,11 +416,9 @@ export const make = Effect.gen(function* () {
           default:
             // It answered: say what it said, never that it is offline. An error from
             // something in between, such as a tunnel, says nothing about the message.
-            return failed(
-              error.kind === "rejected" && error.code !== REACH_REFUSED ? "none" : "final",
-              "refused",
-              `${machine.label}: ${error.detail}`,
-            );
+            return error.kind === "rejected" && error.code !== REACH_REFUSED
+              ? failed("none", "refused", `${machine.label}: ${error.detail} ${uncertain}`.trim())
+              : failed("final", "refused", `${machine.label}: ${error.detail}`);
         }
       }
       const response = decodeResponse(outcome.success);
@@ -361,11 +426,12 @@ export const make = Effect.gen(function* () {
         return failed(
           "none",
           "refused",
-          `${machine.label} sent an answer this machine cannot read.`,
+          `${machine.label} sent an answer this machine cannot read. ${uncertain}`.trim(),
         );
       const answer = response.value;
       if (!answer.ok && answer.retry === true)
         return failed("not-sent", "refused", answer.error, answer.unsent);
+      if (!answer.ok && answer.open === true) return failed("none", "timeout", answer.error);
       return { proof: "answered", answer };
     });
 
@@ -379,8 +445,6 @@ export const make = Effect.gen(function* () {
     agentMachines
       .healthOf(machineId)
       .pipe(Effect.map(({ status }) => status === "connected" || status === "unknown"));
-
-  const nowMs = DateTime.now.pipe(Effect.map(DateTime.toEpochMillis));
 
   /** Asks the machine what became of a request. Null when it did not say. */
   const lookUp = (
@@ -409,18 +473,22 @@ export const make = Effect.gen(function* () {
 
   /**
    * One message under one id. It is repeated only when it is proven that it did
-   * not arrive; anything uncertain is looked up on the machine instead.
+   * not arrive; anything uncertain is looked up on the machine instead. Whatever
+   * is still open when the time is up is left to the bridge.
    */
   const deliver = (
     machine: ReachMachine,
     op: ReachOp,
     input: unknown,
     caller: { readonly threadId: string; readonly threadTitle: string },
-    options: CallOptions | undefined,
+    options: AttemptOptions & Pick<CallOptions, "relay">,
+    accept: (response: ReachResponse) => Effect.Effect<void>,
   ): Effect.Effect<ReachResponse, ReachError> =>
     Effect.gen(function* () {
       const requestId = yield* newRequestId;
+      const { relay, ...attemptOptions } = options;
       const send = { requestId, op, inputHash: reachInputHash(input) };
+      const deadline = yield* sendDeadline(REACH_SEND_BUDGET_MS);
       const wait = yield* maybeUp(machine.id);
       const refused = (detail: string, unsent = false) =>
         new ReachError({
@@ -436,34 +504,34 @@ export const make = Effect.gen(function* () {
           true,
         );
       const turn = yield* readSenderTurn(sql, caller.threadId).pipe(Effect.mapError(notRecorded));
-      yield* outbox
-        .add(requestId, {
-          op,
-          inputHash: send.inputHash,
-          machineId: machine.id,
-          machineLabel: machine.label,
-          threadId: caller.threadId,
-          preview: previewOf(input),
-        })
-        .pipe(Effect.mapError(notRecorded));
+      // Whether an attempt may have arrived, and whether one is out right now.
+      let doubt = false;
+      let out = false;
       const settle = Effect.suspend(() => {
         forgetSent(requestId);
         return outbox.remove(requestId);
       });
-      const deadline =
-        (yield* nowMs) +
-        Math.max(
-          REACH_SEND_BUDGET_MS,
-          options?.timeout ? Duration.toMillis(options.timeout) + REACH_SEND_BUDGET_MS / 2 : 0,
-        );
+      /** From here on only the bridge acts on it. A copy still on its way is refused. */
+      const release = (unsent: boolean) =>
+        Effect.suspend(() => {
+          forgetSent(requestId);
+          return outbox.release(requestId, unsent);
+        });
+      const finish = (response: ReachResponse) =>
+        accept(response).pipe(Effect.andThen(settle), Effect.as(response), Effect.uninterruptible);
       const work = Effect.gen(function* () {
-        // Whether an attempt may have arrived.
-        let doubt = false;
+        if (!(yield* earlierSettled(machine, requestId, caller, wait, deadline))) {
+          yield* settle;
+          return yield* refused(
+            `An earlier message to ${machine.label} is still being delivered, so this one was not sent, to keep their order. Send it again in a moment.`,
+            true,
+          );
+        }
         let last: ReachError | undefined;
         for (let tries = 0; ; tries++) {
           if (tries > 0) {
             const delay = stallDelayMs(tries - 1);
-            if ((!wait && !doubt) || (yield* nowMs) + delay >= deadline) break;
+            if ((!wait && !doubt) || (yield* epochMs) + delay >= deadline) break;
             yield* Effect.sleep(delay);
             if (doubt) {
               const found = yield* lookUp(machine, send, caller, false);
@@ -471,67 +539,107 @@ export const make = Effect.gen(function* () {
                 yield* settle;
                 return yield* last!;
               }
-              if (found === null || found.state === "running") continue;
-              if (found.state === "done") {
-                yield* settle;
-                return found.response;
-              }
+              if (found === null || found.state === "running" || found.state === "open") continue;
+              if (found.state === "done") return yield* finish(found.response);
               if (found.state === "mismatch") {
                 yield* settle;
                 return yield* refused(`${machine.label} used this request for something else.`);
               }
             }
             // A retry carries no more authority than the turn that asked for it.
-            const latest = yield* readSenderTurn(sql, caller.threadId).pipe(
-              Effect.orElseSucceed(() => undefined),
-            );
-            if (!isSameSender(turn, latest)) {
-              if (doubt) yield* outbox.release(requestId, true);
-              else yield* settle;
+            const latest = yield* readSenderTurn(sql, caller.threadId).pipe(Effect.option);
+            if (Option.isNone(latest)) continue;
+            if (!isSameSender(turn, latest.value)) {
+              yield* release(!doubt);
               return yield* refused(
                 `The turn that sent this ended before ${machine.label} answered, so it was not sent again.`,
                 !doubt,
               );
             }
           }
-          const left = Math.max(1000, deadline - (yield* nowMs));
+          out = true;
           const tried = yield* attempt(
             machine,
             { requestId, op, input },
             caller,
-            {
-              ...options,
-              ...(options?.timeout
-                ? { timeout: Duration.millis(Math.min(Duration.toMillis(options.timeout), left)) }
-                : {}),
-              ...(tries > 0 ? { fresh: true } : {}),
-            },
+            tries > 0 ? { ...attemptOptions, fresh: true } : attemptOptions,
             MAYBE_ARRIVED,
           );
-          if (tried.proof === "answered") {
-            yield* settle;
-            return tried.answer;
-          }
+          out = false;
+          if (tried.proof === "answered") return yield* finish(tried.answer);
           last = tried.error;
           if (tried.proof === "none") doubt = true;
-          else if (tried.proof === "final") {
-            if (!doubt) yield* settle;
-            break;
-          }
+          else if (tried.proof === "final") break;
         }
         if (!doubt) {
           yield* settle;
           return yield* last!;
         }
-        yield* outbox.release(requestId, false);
+        yield* release(false);
         return yield* new ReachError({
           kind: last!.kind,
           machineId: machine.id,
           machineLabel: machine.label,
-          detail: `${machine.label} has not confirmed this message, so it is unknown whether it arrived. Do not send it again: Control Plane keeps checking and will report the outcome in this thread.`,
+          // Whoever asked for a relay may be too old to ask for its outcome later.
+          detail: relay
+            ? `${machine.label} has not confirmed this yet. ${MAYBE_ARRIVED}`
+            : `${machine.label} has not confirmed this yet, so it is unknown whether it arrived. Do not send it again: Control Plane keeps checking, and the outcome follows in this thread.`,
+          uncertain: true,
+          ...(relay ? { open: true } : {}),
         });
       });
-      return yield* work.pipe(Effect.onInterrupt(() => outbox.release(requestId, true)));
+      return yield* outbox
+        .add(
+          requestId,
+          {
+            op,
+            inputHash: send.inputHash,
+            machineId: machine.id,
+            machineLabel: machine.label,
+            threadId: caller.threadId,
+            preview: previewOf(input),
+            ...(isMessage(op, input) ? { ordered: true } : {}),
+            ...(relay ? { relay } : {}),
+          },
+          turn?.turn ?? null,
+        )
+        .pipe(
+          Effect.mapError(notRecorded),
+          Effect.andThen(withSendDeadline(work, REACH_SEND_BUDGET_MS)),
+          Effect.onInterrupt(() => release(!doubt && !out)),
+        );
+    });
+
+  /**
+   * Whether every message an earlier turn of this thread sent there has come to
+   * rest, so a later one cannot overtake it. One that never arrived is withdrawn.
+   */
+  const earlierSettled = (
+    machine: ReachMachine,
+    requestId: string,
+    caller: { readonly threadId: string; readonly threadTitle: string },
+    wait: boolean,
+    deadline: number,
+  ) =>
+    Effect.gen(function* () {
+      const rested = new Set<string>();
+      while (true) {
+        let busy = false;
+        for (const { send, active } of outbox.earlier(requestId)) {
+          if (rested.has(send.requestId)) continue;
+          const found = active ? null : yield* lookUp(machine, send, caller, true);
+          if (found === "unsupported" || (found !== null && found.state !== "running")) {
+            rested.add(send.requestId);
+            continue;
+          }
+          busy = true;
+          break;
+        }
+        // A machine that is away takes neither message.
+        if (!busy || !wait) return true;
+        if ((yield* epochMs) + EARLIER_CHECK_MS >= deadline) return false;
+        yield* Effect.sleep(EARLIER_CHECK_MS);
+      }
     });
 
   /** Something safe to ask twice: again under a new id until the machine answers. */
@@ -540,11 +648,11 @@ export const make = Effect.gen(function* () {
     op: ReachOp,
     input: unknown,
     caller: { readonly threadId: string; readonly threadTitle: string },
-    options: CallOptions | undefined,
+    options: AttemptOptions | undefined,
   ): Effect.Effect<ReachResponse, ReachError> =>
     Effect.gen(function* () {
       const wait = yield* maybeUp(machine.id);
-      const deadline = (yield* nowMs) + STALL_BUDGET_MS;
+      const deadline = yield* sendDeadline(STALL_BUDGET_MS);
       for (let tries = 0; ; tries++) {
         const tried = yield* attempt(
           machine,
@@ -555,7 +663,7 @@ export const make = Effect.gen(function* () {
         );
         if (tried.proof === "answered") return tried.answer;
         const delay = stallDelayMs(tries);
-        if (tried.proof === "final" || !wait || (yield* nowMs) + delay >= deadline)
+        if (tried.proof === "final" || !wait || (yield* epochMs) + delay >= deadline)
           return yield* tried.error;
         yield* Effect.sleep(delay);
       }
@@ -576,19 +684,26 @@ export const make = Effect.gen(function* () {
                 ? 25
                 : undefined
             : undefined;
+      const { onDelivered, ...given } = options ?? {};
       const budget =
-        seconds && !options?.timeout ? { ...options, timeout: Duration.seconds(seconds) } : options;
-      const refused = (detail: string, unsent?: true) =>
+        seconds && !given.timeout ? { ...given, timeout: Duration.seconds(seconds) } : given;
+      const decodeResult = Schema.decodeUnknownEffect(result);
+      const accept = (response: ReachResponse) =>
+        response.ok && onDelivered
+          ? decodeResult(response.result).pipe(Effect.flatMap(onDelivered), Effect.ignore)
+          : Effect.void;
+      const refused = (detail: string, flags: Pick<ReachError, "unsent" | "uncertain"> = {}) =>
         new ReachError({
           kind: "refused",
           machineId: machine.id,
           machineLabel: machine.label,
           detail,
-          ...(unsent ? { unsent } : {}),
+          ...(flags.unsent ? { unsent: true } : {}),
+          ...(flags.uncertain ? { uncertain: true } : {}),
         });
       const response =
         repeat === "message" || repeat === "once"
-          ? yield* deliver(machine, op, input, caller, budget)
+          ? yield* deliver(machine, op, input, caller, budget, accept)
           : repeat === "read"
             ? yield* askAgain(machine, op, input, caller, budget)
             : yield* attempt(
@@ -604,45 +719,53 @@ export const make = Effect.gen(function* () {
                     : Effect.fail(tried.error),
                 ),
               );
-      if (!response.ok) return yield* refused(response.error, response.unsent);
-      return yield* Schema.decodeUnknownEffect(result)(response.result).pipe(
+      if (!response.ok) return yield* refused(response.error, response);
+      return yield* decodeResult(response.result).pipe(
         Effect.mapError(() => refused(`${machine.label} sent an answer this machine cannot read.`)),
       );
     });
 
   const resolveSend = (send: OpenSend): Effect.Effect<SendOutcome | null> =>
     Effect.gen(function* () {
+      if (send.unsent) return { kind: "not-delivered" };
       const machine = { id: send.machineId, label: send.machineLabel };
       // Refused from here on, by this side and then by the other: "not delivered" stays true.
       forgetSent(send.requestId);
       const found = yield* lookUp(machine, send, { threadId: "", threadTitle: "" }, true);
       if (found === "unsupported") return { kind: "uncertain" };
-      if (found === null || found.state === "running") {
-        const age = (yield* nowMs) - Date.parse(send.sentAt);
+      if (found === null || found.state === "running" || found.state === "open") {
+        const age = (yield* epochMs) - Date.parse(send.sentAt);
         return age >= REACH_SEND_GIVE_UP_MS ? { kind: "uncertain" } : null;
       }
       if (found.state === "unknown") return { kind: "not-delivered" };
       if (found.state !== "done") return { kind: "uncertain" };
-      if (found.response.ok) return { kind: "delivered" };
-      return { kind: "refused", detail: found.response.error };
+      const { response } = found;
+      if (response.ok) return { kind: "delivered", result: response.result };
+      const kind = response.uncertain ? "uncertain" : response.unsent ? "not-delivered" : "refused";
+      return { kind, detail: response.error };
     });
 
+  const settleRelay = (send: OpenSend, outcome: SendOutcome) =>
+    send.relay ? settleOpenReceipt(sql, send.relay, responseOf(send, outcome)) : Effect.void;
+
   const findAssistant = Effect.gen(function* () {
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const nowMs = yield* epochMs;
     if (assistantCache !== null && nowMs - assistantCache.atMs < ASSISTANT_CACHE_MS) {
       return assistantCache.value;
     }
     const machines = yield* agentMachines.linked;
     let found: Option.Option<RemoteAssistant> = Option.none();
     let unanswered = 0;
-    for (const machine of machines) {
-      const described = yield* call(
-        machine,
-        "describe",
-        {},
-        { threadId: "", threadTitle: "" },
-        DescribeResult,
-      ).pipe(Effect.option);
+    const answers = yield* Effect.forEach(
+      machines,
+      (machine) =>
+        call(machine, "describe", {}, { threadId: "", threadTitle: "" }, DescribeResult).pipe(
+          Effect.option,
+          Effect.map((described) => ({ machine, described })),
+        ),
+      { concurrency: 4 },
+    );
+    for (const { machine, described } of answers) {
       if (Option.isNone(described)) {
         unanswered += 1;
         continue;
@@ -736,6 +859,7 @@ export const make = Effect.gen(function* () {
     call,
     unsettledSends: outbox.unsettled,
     resolveSend,
+    settleRelay,
     forgetSend: outbox.remove,
     findAssistant,
   } satisfies ReachShape;

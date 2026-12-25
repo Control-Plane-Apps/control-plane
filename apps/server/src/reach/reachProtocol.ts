@@ -15,6 +15,7 @@ class ReachOpError extends Schema.TaggedError<ReachOpError>()("ReachOpError", {
   detail: Schema.String,
   unsent: Schema.optionalKey(Schema.Literal(true)),
   retry: Schema.optionalKey(Schema.Literal(true)),
+  uncertain: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -28,6 +29,9 @@ export const opFailed = (detail: string, unsent = false) =>
 /** The operation never began, for a reason that can pass: the same request may be tried again. */
 export const opNotStarted = (detail: string) =>
   new ReachOpError({ detail, unsent: true, retry: true });
+
+/** It may have been done all the same. */
+export const opUncertain = (detail: string) => new ReachOpError({ detail, uncertain: true });
 
 /** Who on the calling server makes the call. A claim made by a holder of an operate token. */
 export const ReachCaller = Schema.Struct({
@@ -129,6 +133,10 @@ export const ReachResponse = Schema.Union([
     unsent: Schema.optionalKey(Schema.Literal(true)),
     /** It never began and the id is not spent, so the same request may be tried again. */
     retry: Schema.optionalKey(Schema.Literal(true)),
+    /** It may have been delivered all the same, so this is no refusal. */
+    uncertain: Schema.optionalKey(Schema.Literal(true)),
+    /** This machine passed it on and still finds out what became of it: ask `outcome` later. */
+    open: Schema.optionalKey(Schema.Literal(true)),
   }),
 ]);
 export type ReachResponse = typeof ReachResponse.Type;
@@ -329,8 +337,11 @@ export type OutcomeInput = typeof OutcomeInput.Type;
 export const OutcomeResult = Schema.Union([
   Schema.Struct({ state: Schema.Literal("done"), response: ReachResponse }),
   Schema.Struct({
-    /** `interrupted`: the server restarted while it ran. `mismatch`: the id belongs to another request. */
-    state: Schema.Literals(["running", "unknown", "interrupted", "mismatch"]),
+    /**
+     * `open`: passed on, and its outcome is not known yet. `interrupted`: the server
+     * restarted while it ran. `mismatch`: the id belongs to another request.
+     */
+    state: Schema.Literals(["running", "open", "unknown", "interrupted", "mismatch"]),
   }),
 ]);
 export type OutcomeResult = typeof OutcomeResult.Type;

@@ -19,6 +19,8 @@ import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEn
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as ThreadBackgroundLiveness from "../orchestration/ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -127,7 +129,7 @@ describe("ReachBridge", () => {
   it.effect("reports what became of a message once, and never wakes a stopped thread", () =>
     run(
       Effect.gen(function* () {
-        const send = (requestId: string, stopped = false): OpenSend => ({
+        const send = (requestId: string): OpenSend => ({
           requestId,
           op: "agent.peers",
           inputHash: "hash",
@@ -135,17 +137,18 @@ describe("ReachBridge", () => {
           machineLabel: "MacBook",
           threadId: ASSISTANT,
           preview: "Check the total",
+          ordered: true,
           sentAt: NOW,
-          stopped,
+          unsent: false,
         });
         const open = new Map(
-          [send("a"), send("b"), send("c"), send("d", true)].map((item) => [item.requestId, item]),
+          [send("a"), send("b"), send("c"), send("d")].map((item) => [item.requestId, item]),
         );
         const outcomes = new Map<string, SendOutcome | null>([
           ["a", null],
           ["b", { kind: "not-delivered" }],
           ["c", { kind: "refused", detail: "It is settled." }],
-          ["d", { kind: "delivered" }],
+          ["d", { kind: "uncertain" }],
         ]);
         let asked = 0;
         const bridge = yield* makeReachBridge.pipe(
@@ -167,7 +170,7 @@ describe("ReachBridge", () => {
         expect(asked).toBe(1);
         expect(yield* texts).toEqual([]);
 
-        outcomes.set("a", { kind: "delivered" });
+        outcomes.set("a", { kind: "delivered", result: 1 });
         yield* TestClock.adjust("10 seconds");
         yield* bridge.pollOnce;
         yield* bridge.pollOnce;
@@ -175,17 +178,157 @@ describe("ReachBridge", () => {
         expect(yield* texts).toEqual([
           expect.stringMatching(/MacBook \("Check the total"\): it arrived/),
           expect.stringMatching(/did not arrive and will not be delivered/),
-          expect.stringMatching(/refused\. It is settled\./),
+          expect.stringMatching(/MacBook answered with an error: It is settled\.$/),
+          expect.stringMatching(/unknown whether it arrived.*Check there before you send it again/),
         ]);
         expect(enqueued).toContain(HOME);
         // Reported before a crash, and again after it: still once.
         open.set("b", send("b"));
         yield* bridge.pollOnce;
-        expect(yield* texts).toHaveLength(3);
+        expect(yield* texts).toHaveLength(4);
         const sql = yield* SqlClient.SqlClient;
+        // Only what the user stopped is left alone: the report shows, and wakes nothing.
+        yield* dispatch({
+          type: "thread.session.set",
+          commandId: CommandId.make("session"),
+          threadId: ASSISTANT,
+          session: {
+            threadId: ASSISTANT,
+            status: "running",
+            providerName: "codex",
+            providerInstanceId: CODEX,
+            runtimeMode: "full-access",
+            activeTurnId: null,
+            lastError: null,
+            updatedAt: NOW,
+          },
+          createdAt: NOW,
+        });
+        yield* dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop"),
+          threadId: ASSISTANT,
+          createdAt: NOW,
+        });
+        enqueued.length = 0;
+        open.set("e", send("e"));
+        outcomes.set("e", { kind: "delivered", result: 1 });
+        yield* bridge.pollOnce;
+        expect(yield* texts).toHaveLength(4);
+        expect(enqueued).toEqual([]);
         expect(
           yield* sql`SELECT summary FROM projection_thread_activities WHERE kind = 'agent.send.report'`,
         ).toEqual([{ summary: expect.stringContaining("it arrived") }]);
+      }),
+    ),
+  );
+
+  const settling = (send: OpenSend, outcome: SendOutcome) => {
+    const state = { open: true, asked: 0 };
+    return {
+      state,
+      bridge: makeReachBridge.pipe(
+        Effect.updateService(Reach, (reach) => ({
+          ...reach,
+          unsettledSends: Effect.sync(() => (state.open ? [send] : [])),
+          resolveSend: () =>
+            Effect.sync(() => {
+              state.asked++;
+              return outcome;
+            }),
+          forgetSend: () => Effect.sync(() => void (state.open = false)),
+        })),
+      ),
+    };
+  };
+  const openSend: OpenSend = {
+    requestId: "late",
+    op: "ask",
+    inputHash: "hash",
+    machineId: "env-macbook",
+    machineLabel: "MacBook",
+    threadId: ASSISTANT,
+    preview: "Is it done?",
+    sentAt: NOW,
+    unsent: false,
+  };
+
+  it.effect("an ask that turned out to have arrived is answered like any other, once", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const { bridge: make, state } = settling(openSend, {
+          kind: "delivered",
+          result: {
+            projectId: "ht",
+            title: "Hometrace",
+            coordinatorThreadId: "ht-coord",
+            messageId: MESSAGE,
+            startedNow: true,
+          },
+        });
+        const bridge = yield* make;
+        yield* bridge.pollOnce;
+        expect(state.open).toBe(false);
+        expect(yield* bridge.open).toEqual([record(NOW)]);
+        expect((yield* assistantMessages)[0]?.text).toContain("the answer will come here");
+        answers = {
+          results: [
+            { threadId: "ht-coord", messageId: MESSAGE, threadTitle: "Hometrace", text: "Yes." },
+          ],
+          lost: [],
+        };
+        yield* TestClock.adjust("5 seconds");
+        yield* bridge.pollOnce;
+        yield* bridge.pollOnce;
+        expect((yield* assistantMessages).map(({ text }) => text)).toEqual([
+          expect.stringContaining("the answer will come here"),
+          "Yes.",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("a create that turned out to have worked names what it made", () =>
+    run(
+      Effect.gen(function* () {
+        const { bridge: make } = settling(
+          { ...openSend, op: "agent.peers" },
+          { kind: "delivered", result: { threadId: "new-agent" } },
+        );
+        yield* (yield* make).pollOnce;
+        const [report] = yield* assistantMessages;
+        expect(report?.text).toContain("it was carried out. Do not repeat it.");
+        expect(report?.text).toContain("new-agent");
+      }),
+    ),
+  );
+
+  it.effect("a report that could not be stored is kept, and tried again after a pause", () =>
+    run(
+      Effect.gen(function* () {
+        let broken = true;
+        const { bridge: make, state } = settling(
+          { ...openSend, op: "thread.send", ordered: true },
+          { kind: "not-delivered" },
+        );
+        const bridge = yield* make.pipe(
+          Effect.updateService(ProjectionSnapshotQuery, (snapshots) => ({
+            ...snapshots,
+            getThreadShellById: (id: ThreadId) =>
+              broken
+                ? Effect.fail(new PersistenceSqlError({ operation: "read", detail: "busy" }))
+                : snapshots.getThreadShellById(id),
+          })),
+        );
+        for (let pass = 0; pass < 5; pass++) yield* bridge.pollOnce;
+        expect(state).toEqual({ open: true, asked: 1 });
+        broken = false;
+        yield* TestClock.adjust("10 seconds");
+        yield* bridge.pollOnce;
+        yield* bridge.pollOnce;
+        expect(state).toEqual({ open: false, asked: 2 });
+        expect(yield* assistantMessages).toHaveLength(1);
       }),
     ),
   );

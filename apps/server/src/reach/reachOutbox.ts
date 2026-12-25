@@ -22,6 +22,10 @@ const Detail = Schema.Struct({
   threadId: Schema.String,
   /** The start of the message, so a late report can name it. */
   preview: Schema.String,
+  /** A message, whose place before later ones from the same thread matters. */
+  ordered: Schema.optionalKey(Schema.Literal(true)),
+  /** Passed on for another machine, whose request waits for this outcome. */
+  relay: Schema.optionalKey(Schema.Struct({ callerId: Schema.String, requestId: Schema.String })),
 });
 const DetailJson = Schema.fromJsonString(Detail);
 const encodeDetail = Schema.encodeSync(DetailJson);
@@ -30,15 +34,15 @@ const decodeDetail = Schema.decodeUnknownOption(DetailJson);
 export interface OpenSend extends Schema.Schema.Type<typeof Detail> {
   readonly requestId: string;
   readonly sentAt: string;
-  /** Its turn was stopped, so its outcome must not wake the thread. */
-  readonly stopped: boolean;
+  /** Proven: nothing left this machine, or the other one never began it. */
+  readonly unsent: boolean;
 }
 
 const PREFIX = "cp-reach-sent:";
 
 export const makeReachOutbox = (sql: SqlClient.SqlClient) => {
-  // Sends a call is still working on. Everything else open is left to the bridge.
-  const active = new Set<string>();
+  // Sends a call is still working on, with its turn. Everything else open is left to the bridge.
+  const active = new Map<string, string | null>();
   // Read from the database once; this server is the only writer.
   let open: Map<string, OpenSend> | null = null;
 
@@ -57,14 +61,14 @@ export const makeReachOutbox = (sql: SqlClient.SqlClient) => {
           ...detail.value,
           requestId,
           sentAt: row.sentAt,
-          stopped: row.status === "stopped",
+          unsent: row.status === "unsent",
         });
     }
     open = found;
     return found;
   });
 
-  const add = (requestId: string, detail: typeof Detail.Type) =>
+  const add = (requestId: string, detail: typeof Detail.Type, turn: string | null) =>
     Effect.gen(function* () {
       const sends = yield* load;
       const sentAt = DateTime.formatIso(yield* DateTime.now);
@@ -73,8 +77,8 @@ export const makeReachOutbox = (sql: SqlClient.SqlClient) => {
           (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error)
         VALUES (${PREFIX + requestId}, 'reach-sent', ${detail.machineId}, ${sentAt}, 0, 'sending',
           ${encodeDetail(detail)})`;
-      active.add(requestId);
-      sends.set(requestId, { ...detail, requestId, sentAt, stopped: false });
+      active.set(requestId, turn);
+      sends.set(requestId, { ...detail, requestId, sentAt, unsent: false });
     });
 
   const remove = (requestId: string) =>
@@ -87,12 +91,12 @@ export const makeReachOutbox = (sql: SqlClient.SqlClient) => {
     );
 
   /** The call is over without an outcome: the bridge finds it out. */
-  const release = (requestId: string, stopped: boolean) =>
+  const release = (requestId: string, unsent: boolean) =>
     Effect.gen(function* () {
       const send = open?.get(requestId);
-      if (send !== undefined && stopped) {
-        open?.set(requestId, { ...send, stopped: true });
-        yield* sql`UPDATE orchestration_command_receipts SET status = 'stopped'
+      if (send !== undefined && unsent) {
+        open?.set(requestId, { ...send, unsent: true });
+        yield* sql`UPDATE orchestration_command_receipts SET status = 'unsent'
           WHERE command_id = ${PREFIX + requestId}`;
       }
     }).pipe(
@@ -109,5 +113,25 @@ export const makeReachOutbox = (sql: SqlClient.SqlClient) => {
     ),
   );
 
-  return { add, remove, release, unsettled };
+  /**
+   * Open messages from an earlier turn of the same thread to the same machine,
+   * oldest first. `active`: its call has not let go of it yet.
+   */
+  const earlier = (requestId: string) => {
+    const own = open?.get(requestId);
+    if (own === undefined) return [];
+    return [...open!.values()]
+      .filter(
+        (send) =>
+          send.ordered &&
+          !send.unsent &&
+          send.requestId !== requestId &&
+          send.threadId === own.threadId &&
+          send.machineId === own.machineId &&
+          !(active.has(send.requestId) && active.get(send.requestId) === active.get(requestId)),
+      )
+      .map((send) => ({ send, active: active.has(send.requestId) }));
+  };
+
+  return { add, remove, release, unsettled, earlier };
 };

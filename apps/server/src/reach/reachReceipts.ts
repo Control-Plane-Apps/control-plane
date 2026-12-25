@@ -39,15 +39,22 @@ const encodeRow = Schema.encodeSync(Row);
 const decodeRow = Schema.decodeUnknownOption(Row);
 
 const failed = (error: string): ReachResponse => ({ ok: false, error });
+const uncertain = (error: string): ReachResponse => ({ ok: false, error, uncertain: true });
 const REUSED = failed("This request was already used for something else.");
 const WITHDRAWN: ReachResponse = {
   ok: false,
   error: "The sender withdrew this request, so nothing was done.",
   unsent: true,
 };
-const INTERRUPTED = failed(
+const INTERRUPTED = uncertain(
   "The machine restarted while it handled this, so it is unknown whether it finished. Check before you repeat it.",
 );
+const PASSED_ON: ReachResponse = {
+  ok: false,
+  error: "This was passed on to another machine, and it is not known yet whether it arrived.",
+  uncertain: true,
+  open: true,
+};
 const NOT_RECORDED: ReachResponse = {
   ok: false,
   error: "The machine could not record the request, so nothing was sent or done.",
@@ -55,7 +62,43 @@ const NOT_RECORDED: ReachResponse = {
   retry: true,
 };
 
-export const makeReachReceipts = (sql: SqlClient.SqlClient) => {
+const idOf = (callerId: string, requestId: string) => `cp-reach:${callerId}:${requestId}`;
+
+const readReceipt = (sql: SqlClient.SqlClient, id: string) =>
+  sql<{ status: string; error: string | null }>`
+    SELECT status, error FROM orchestration_command_receipts WHERE command_id = ${id}`.pipe(
+    Effect.map((rows) =>
+      rows[0] === undefined
+        ? undefined
+        : {
+            closed: rows[0].status === "closed",
+            open: rows[0].status === "open",
+            row: Option.getOrNull(decodeRow(rows[0].error)),
+          },
+    ),
+  );
+
+/** Records what finally became of a request this machine had passed on. A known answer stays. */
+export const settleOpenReceipt = (
+  sql: SqlClient.SqlClient,
+  request: { readonly callerId: string; readonly requestId: string },
+  response: ReachResponse,
+) =>
+  Effect.gen(function* () {
+    const id = idOf(request.callerId, request.requestId);
+    const row = (yield* readReceipt(sql, id))?.row;
+    if (row)
+      yield* sql`UPDATE orchestration_command_receipts
+        SET status = 'done', error = ${encodeRow({ ...row, response })}
+        WHERE command_id = ${id} AND status IN ('running', 'open')`;
+  });
+
+/** `passedOn`: whether this machine still finds out what became of a request it passed on. */
+export const makeReachReceipts = (
+  sql: SqlClient.SqlClient,
+  passedOn: (callerId: string, requestId: string) => Effect.Effect<boolean> = () =>
+    Effect.succeed(false),
+) => {
   const running = new Map<
     string,
     {
@@ -65,7 +108,6 @@ export const makeReachReceipts = (sql: SqlClient.SqlClient) => {
     }
   >();
   const prunedAt = new Map<string, number>();
-  const idOf = (callerId: string, requestId: string) => `cp-reach:${callerId}:${requestId}`;
 
   /** Takes the id, or answers false when it is taken. */
   const claim = (id: string, callerId: string, status: "running" | "closed", row: Row) =>
@@ -86,22 +128,14 @@ export const makeReachReceipts = (sql: SqlClient.SqlClient) => {
       return taken.length > 0;
     });
 
-  const read = (id: string) =>
-    sql<{ status: string; error: string | null }>`
-      SELECT status, error FROM orchestration_command_receipts WHERE command_id = ${id}`.pipe(
-      Effect.map((rows) =>
-        rows[0] === undefined
-          ? undefined
-          : {
-              closed: rows[0].status === "closed",
-              row: Option.getOrNull(decodeRow(rows[0].error)),
-            },
-      ),
-    );
+  const read = (id: string) => readReceipt(sql, id);
 
+  // The outcome of a request that was passed on may be known before this is written.
   const record = (id: string, row: Row, response: ReachResponse) =>
     sql`UPDATE orchestration_command_receipts
-        SET status = 'done', error = ${encodeRow({ ...row, response })} WHERE command_id = ${id}`.pipe(
+        SET status = ${!response.ok && response.open ? "open" : "done"},
+          error = ${encodeRow({ ...row, response })}
+        WHERE command_id = ${id} AND status IN ('running', 'open')`.pipe(
       Effect.catch((cause) => Effect.logWarning("reach outcome not recorded", { id, cause })),
     );
 
@@ -128,10 +162,16 @@ export const makeReachReceipts = (sql: SqlClient.SqlClient) => {
           if (known.closed) return WITHDRAWN;
           if (known.row?.response !== undefined) return known.row.response;
           // An earlier run of this server took it and stopped before it finished.
+          if (yield* passedOn(callerId, request.requestId)) return PASSED_ON;
           if (reachRepeat(request.op, request.input) !== "message") return INTERRUPTED;
           const again = yield* execute;
           // The first run may have delivered it, so a refusal now proves nothing.
-          const response = again.ok ? again : failed(again.error);
+          const response =
+            again.ok || again.open
+              ? again
+              : uncertain(
+                  `The machine restarted while it handled this, so an earlier attempt may have been delivered. Check before you send it again. Trying it again was refused: ${again.error}`,
+                );
           yield* record(id, row, response);
           return response;
         }
@@ -171,9 +211,13 @@ export const makeReachReceipts = (sql: SqlClient.SqlClient) => {
       if (known.row === null || known.row.op !== row.op || known.row.inputHash !== row.inputHash)
         return { state: "mismatch" } satisfies OutcomeResult;
       if (known.closed) return { state: "unknown" } satisfies OutcomeResult;
+      if (known.open) return { state: "open" } satisfies OutcomeResult;
       if (known.row.response !== undefined)
         return { state: "done", response: known.row.response } satisfies OutcomeResult;
-      return { state: running.has(id) ? "running" : "interrupted" } satisfies OutcomeResult;
+      if (running.has(id)) return { state: "running" } satisfies OutcomeResult;
+      return {
+        state: (yield* passedOn(callerId, input.requestId)) ? "open" : "interrupted",
+      } satisfies OutcomeResult;
     });
 
   return { once, outcome };

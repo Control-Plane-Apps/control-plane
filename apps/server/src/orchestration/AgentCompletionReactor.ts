@@ -93,6 +93,7 @@ import {
   agentDeliveryStartId,
   agentPushFailedId,
   agentPushId,
+  isDeliveryReport,
 } from "./agentProtocol.ts";
 import {
   followsDeliveryStart,
@@ -1243,6 +1244,10 @@ export const make = Effect.gen(function* () {
     // the user has answered.
     const agentSent = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery));
     const held = agentSent ? yield* agentStartBlock(sql, recipientId, false) : null;
+    const isReport = (delivery: AgentDelivery) => isDeliveryReport(delivery.messageId, recipientId);
+    const reportsHeld =
+      deliveries.some((delivery) => !delivery.handled && isReport(delivery)) &&
+      (yield* agentStartBlock(sql, recipientId, true, true)) !== null;
     // A stopped manager's results go to the coordinator and never come back to it.
     if (held?.reason === "stopped" && project) {
       const coordinator = yield* getThread(project.assistant.coordinatorThreadId);
@@ -1260,7 +1265,8 @@ export const make = Effect.gen(function* () {
     if (held?.reason === "waiting") parkedDeliveries.add(projectId);
     // The query orders both first attempts and retries by append order.
     const pending = deliveries.filter(
-      (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
+      (delivery) =>
+        !delivery.handled && !(held && fromAgent(delivery)) && !(reportsHeld && isReport(delivery)),
     );
     let waiting: Effect.Error<ReturnType<typeof startDelivery>> | undefined;
     const dropped = new Set<MessageId>();

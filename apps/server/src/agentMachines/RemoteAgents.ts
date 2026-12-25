@@ -40,16 +40,24 @@ import * as NodeCrypto from "node:crypto";
 import { decidePeerBudget, type PeerBudgetDecision } from "../orchestration/agentPeers.ts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
-import { STALL_BUDGET_MS, stallDelayMs } from "./patientShell.ts";
+import { epochMs, sendDeadline, STALL_BUDGET_MS, stallDelayMs } from "./patientShell.ts";
 import { isSameSender, readSenderTurn } from "../orchestration/senderTurn.ts";
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
-import { CREATE_REFUSED, NOT_SENT, PeerError, type PeerCommand } from "./AgentMachineClient.ts";
+import {
+  CREATE_REFUSED,
+  NOT_SENT,
+  PEER_REQUEST_TIMEOUT,
+  PeerError,
+  type PeerCommand,
+  TURN_DISPATCH_TIMEOUT,
+} from "./AgentMachineClient.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import {
@@ -227,6 +235,9 @@ const enqueueWaking = (record: RemoteAgentRecord, item: QueuedSend) => {
   );
   return at < 0 ? [...record.queuedSends, item] : record.queuedSends.toSpliced(at, 0, item);
 };
+
+/** The longest one attempt takes: a fresh shell, then the start. */
+const ATTEMPT_MS = Duration.toMillis(Duration.sum(PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT));
 
 const unavailable = (label: string, error: PeerError) =>
   new RemoteAgentError({
@@ -3763,7 +3774,11 @@ const make = Effect.gen(function* () {
             }),
           );
         });
-        const startedAt = DateTime.toEpochMillis(yield* DateTime.now);
+        // The last attempt still has to fit before the sending tool must answer.
+        const lastStart = Math.min(
+          yield* sendDeadline(STALL_BUDGET_MS),
+          (yield* sendDeadline(Number.POSITIVE_INFINITY)) - ATTEMPT_MS,
+        );
         const sender = readSenderTurn(sql, input.sender.id).pipe(Effect.mapError(storeFailed));
         // A machine already known to be away is not waited for.
         const wait = yield* machines.isReachable(record.machineId);
@@ -3773,17 +3788,18 @@ const make = Effect.gen(function* () {
             Effect.catch((error) =>
               Effect.gen(function* () {
                 const delay = stallDelayMs(tries);
-                const now = DateTime.toEpochMillis(yield* DateTime.now);
                 if (
                   !wait ||
                   !error.noAnswer ||
                   // Handed over and unanswered: only a reply is known by its own id.
                   (dispatched && error.noAnswer === "unknown" && !attempt.answered) ||
-                  now + delay - startedAt >= STALL_BUDGET_MS
+                  (yield* epochMs) + delay >= lastStart
                 )
                   return yield* error;
                 yield* Effect.sleep(delay);
-                if (!isSameSender(turn, yield* sender)) return yield* error;
+                // Without proof that the turn goes on, nothing is sent again.
+                const latest = yield* Effect.option(sender);
+                if (Option.isNone(latest) || !isSameSender(turn, latest.value)) return yield* error;
                 return yield* repeat(tries + 1);
               }),
             ),

@@ -1,14 +1,43 @@
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import type { AgentMachinesShape } from "./AgentMachines.ts";
 
-/** How long a tool call waits out a machine that stopped answering. */
+/** How long a call keeps asking a machine that stopped answering. */
 export const STALL_BUDGET_MS = 25_000;
+/**
+ * The most a tool that sends something holds its agent's turn, finding the
+ * recipient included. Opening the link can add up to three seconds. The shortest
+ * tool time limit known for a provider is a minute.
+ */
+export const TOOL_SEND_BUDGET_MS = 27_000;
 const RETRY_DELAY_MAX_MS = 8_000;
 
 /** The wait before retry number `tries`, from zero: 1, 2, 4, then 8 seconds. */
 export const stallDelayMs = (tries: number) => Math.min(1000 * 2 ** tries, RETRY_DELAY_MAX_MS);
+
+/** When the tool call being served must have answered, in epoch ms. None outside a sending tool. */
+const SendDeadline = Context.Reference<number>("cp/agentMachines/SendDeadline", {
+  defaultValue: () => Number.POSITIVE_INFINITY,
+});
+
+export const epochMs = DateTime.now.pipe(Effect.map(DateTime.toEpochMillis));
+
+/** The earlier of the tool call's deadline and `budgetMs` from now. */
+export const sendDeadline = (budgetMs: number) =>
+  Effect.gen(function* () {
+    return Math.min(yield* SendDeadline, (yield* epochMs) + budgetMs);
+  });
+
+/** Bounds every wait and retry in `effect` together. A tighter bound around it still holds. */
+export const withSendDeadline = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  budgetMs = TOOL_SEND_BUDGET_MS,
+) =>
+  Effect.flatMap(sendDeadline(budgetMs), (deadline) =>
+    Effect.provideService(effect, SendDeadline, deadline),
+  );
 
 /**
  * A fresh shell for a check that comes before a send. It waits out a short stall,
@@ -20,8 +49,7 @@ export const patientShell = (
 ) =>
   Effect.gen(function* () {
     const wait = yield* machines.isReachable(machineId);
-    const nowMs = DateTime.now.pipe(Effect.map(DateTime.toEpochMillis));
-    const startedAt = yield* nowMs;
+    const deadline = yield* sendDeadline(STALL_BUDGET_MS);
     const ask = (tries: number): ReturnType<AgentMachinesShape["shell"]> =>
       machines.shell(machineId, { fresh: true }).pipe(
         Effect.catch((error) =>
@@ -30,7 +58,7 @@ export const patientShell = (
             if (
               !wait ||
               (error.kind !== "timeout" && error.kind !== "unreachable") ||
-              (yield* nowMs) + delay - startedAt >= STALL_BUDGET_MS
+              (yield* epochMs) + delay >= deadline
             )
               return yield* error;
             yield* Effect.sleep(delay);

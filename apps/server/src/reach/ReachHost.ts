@@ -146,7 +146,13 @@ export const make = Effect.gen(function* () {
   const memoryLedger = Option.getOrUndefined(yield* Effect.serviceOption(MemoryLedger));
   const placedPeers = yield* makePlacedAgentPeerHost;
   const scheduleCore = yield* makeScheduleCore;
-  const receipts = makeReachReceipts(sql);
+  const receipts = makeReachReceipts(sql, (callerId, requestId) =>
+    (reach.unsettledSends ?? Effect.succeed([])).pipe(
+      Effect.map((sends) =>
+        sends.some(({ relay }) => relay?.callerId === callerId && relay.requestId === requestId),
+      ),
+    ),
+  );
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const shell = snapshots
@@ -788,11 +794,20 @@ const answerOf = (
           error.message.length > 0 ? error.message : "The operation failed on the linked machine.",
         ...("unsent" in error && error.unsent === true ? { unsent: true as const } : {}),
         ...("retry" in error && error.retry === true ? { retry: true as const } : {}),
+        // An error nobody described may have come after the message was handed over.
+        ...(error.message.length === 0 || ("uncertain" in error && error.uncertain === true)
+          ? { uncertain: true as const }
+          : {}),
+        ...("open" in error && error.open === true ? { open: true as const } : {}),
       }),
     ),
     Effect.catchDefect((defect) =>
       Effect.logWarning("reach op failed", { op, defect: String(defect) }).pipe(
-        Effect.as({ ok: false as const, error: "The operation failed on the linked machine." }),
+        Effect.as({
+          ok: false as const,
+          error: "The operation failed on the linked machine, and it is unknown how far it got.",
+          uncertain: true as const,
+        }),
       ),
     ),
   );

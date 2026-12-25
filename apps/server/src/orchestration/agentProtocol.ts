@@ -97,6 +97,14 @@ export function agentSendId(targetThreadId: string, uuid: string): string {
   return `${AGENT_SEND_MESSAGE_PREFIX}${targetThreadId}:${uuid}`;
 }
 
+/** Message id of Control Plane's own word to a thread on what became of a message it sent. */
+export function deliveryReportId(threadId: string, sendId: string): string {
+  return agentSendId(threadId, `${DELIVERY_REPORT}${sendId}`);
+}
+const DELIVERY_REPORT = "reach-report:";
+export const isDeliveryReport = (messageId: string, threadId: string) =>
+  messageId.startsWith(deliveryReportId(threadId, ""));
+
 /**
  * Message id of a `cp_agent_message` from `senderThreadId`. It sits in the
  * held-send namespace, so a busy recipient starts it like a held send.
