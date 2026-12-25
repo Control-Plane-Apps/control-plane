@@ -9,6 +9,7 @@ import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MessageId, ProjectId, ThreadId } from "@cp/contracts";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -36,6 +37,12 @@ import {
   DEFAULT_DATABASE_RETENTION_POLICY,
 } from "../src/persistence/DatabaseRetentionPolicy.ts";
 import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
+import {
+  type Coldness,
+  diskBytesRead,
+  dropFileCache,
+  judgeColdness,
+} from "./LargeDatabaseColdFile.integration.ts";
 import {
   DELIVERY_CASES,
   FIXTURE_NOW_MS,
@@ -90,9 +97,23 @@ export interface SweepRest {
   readonly restMs: number;
 }
 
+/** The lookup a server runs once at startup, when its database is least likely to be in memory. */
+export interface ColdStartReport {
+  readonly name: string;
+  readonly coldness: Coldness;
+  /** Null when the file could not be dropped, so there was no such run. */
+  readonly run: {
+    readonly statementMs: number;
+    readonly stallMs: number;
+    /** Read from the disk, read-ahead included. Null where the system does not say. */
+    readonly readBytes: number | null;
+  } | null;
+}
+
 export interface StallReport {
   /** Opening the database and running any migration newer than the fixture. Not judged. */
   readonly startup: { readonly ms: number; readonly slowestStatementMs: number };
+  readonly coldStart: ColdStartReport;
   readonly operations: ReadonlyArray<OperationReport>;
   readonly statements: ReadonlyArray<StatementReport>;
   readonly sweeps: {
@@ -327,10 +348,13 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
   options: StallOptions,
 ) {
   // Fill the file cache, so the first query is not charged for the disk.
-  const file = NodeFS.openSync(database, "r");
-  const buffer = Buffer.allocUnsafe(8 * 1024 * 1024);
-  while (NodeFS.readSync(file, buffer) > 0);
-  NodeFS.closeSync(file);
+  const fillFileCache = () => {
+    const file = NodeFS.openSync(database, "r");
+    const buffer = Buffer.allocUnsafe(8 * 1024 * 1024);
+    while (NodeFS.readSync(file, buffer) > 0);
+    NodeFS.closeSync(file);
+  };
+  fillFileCache();
 
   addKeptReceipts(database);
 
@@ -395,6 +419,34 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
     const sql = yield* SqlClient.SqlClient;
     const queries = makeAgentPushQueries(sql);
     const longThread = ThreadId.make(manifest.longThreadId);
+
+    // First, as at a real startup. The other reads get the file back in memory after it.
+    const coldStart = yield* Effect.gen(function* () {
+      const name = "listProjectsWithHeldDeliveries, cold";
+      const [checkpoint] = yield* sql<{ readonly busy: number }>`
+        PRAGMA wal_checkpoint(TRUNCATE)
+      `;
+      // SQLite's own copies of pages would hide reads as well.
+      yield* sql`PRAGMA shrink_memory`;
+      const drop =
+        checkpoint?.busy === 0
+          ? dropFileCache(database, yield* HostProcessPlatform)
+          : ({ kind: "failed", reason: "the write-ahead log could not be emptied" } as const);
+      if (drop.kind === "unsupported") {
+        return { name, coldness: judgeColdness(drop, null), run: null };
+      }
+      const before = diskBytesRead();
+      const run = yield* probe.measure(queries.listProjectsWithHeldDeliveries());
+      const after = diskBytesRead();
+      const readBytes = before === null || after === null ? null : after - before;
+      recordStatements(name, run.statements);
+      fillFileCache();
+      return {
+        name,
+        coldness: judgeColdness(drop, readBytes),
+        run: { statementMs: run.statementMs, stallMs: run.stallMs, readBytes },
+      };
+    });
 
     /** One timed read, repeated unless it is already far past the limit. */
     const read = Effect.fnUntraced(function* <A, E, R>(
@@ -600,6 +652,7 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
     if (!frozen) yield* probe.measure(watchPace);
 
     return {
+      coldStart,
       sweeps: { count: sweepRuns.length, exhausted: last?.exhausted ?? false, deletedEvents },
       firstDelete,
       pace,
@@ -621,6 +674,7 @@ export const measureStalls = Effect.fn("measureStalls")(function* (
 
 /** Every reason the report fails its limits. Empty means the check passed. */
 export function stallFailures(report: StallReport, limits: StallLimits): ReadonlyArray<string> {
+  const { coldStart } = report;
   return [
     ...report.wrongResults.map((wrong) => `wrong result: ${wrong}`),
     ...(report.sweeps.exhausted
@@ -637,7 +691,14 @@ export function stallFailures(report: StallReport, limits: StallLimits): Readonl
     ...(report.pace.some(({ deletedRows }) => deletedRows === 0)
       ? []
       : ["no retention sweep was seen deleting nothing, so its rest was not measured"]),
-    ...report.operations.flatMap(({ name, statementMs, stallMs }) => [
+    // A warm run says nothing about a cold one, so it must not count as one.
+    ...(coldStart.coldness.kind === "not cold"
+      ? [`${coldStart.name}: not cold, so not measured (${coldStart.coldness.reason})`]
+      : []),
+    ...[
+      ...(coldStart.run === null ? [] : [{ name: coldStart.name, ...coldStart.run }]),
+      ...report.operations,
+    ].flatMap(({ name, statementMs, stallMs }) => [
       ...(statementMs > limits.statementMs
         ? [
             `${name}: one statement took ${Math.round(statementMs)} ms (limit ${limits.statementMs})`,

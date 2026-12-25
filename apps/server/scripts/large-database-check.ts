@@ -86,6 +86,17 @@ const main = Effect.gen(function* () {
       `\nOpened in ${ms(report.startup.ms)} ms including migrations` +
         ` (slowest statement ${ms(report.startup.slowestStatementMs)} ms, not judged)`,
     );
+    const { coldness, name: coldName, run: coldRun } = report.coldStart;
+    console.log(
+      `\n${coldName}: ${coldness.kind.toUpperCase()}` +
+        (coldness.kind === "cold" ? "" : ` (${coldness.reason})`) +
+        (coldRun === null
+          ? ""
+          : `, statement ${ms(coldRun.statementMs)} ms, stall ${ms(coldRun.stallMs)} ms, ` +
+            (coldRun.readBytes === null
+              ? "bytes read not known"
+              : `${(coldRun.readBytes / 1024 ** 2).toFixed(1)} MB read from the disk`)),
+    );
     console.log("\nSlowest operations");
     console.table(
       report.operations
@@ -142,7 +153,10 @@ const main = Effect.gen(function* () {
       `Finished in ${seconds(started)} s, peak memory ${Math.round(process.resourceUsage().maxRSS / 1024)} MB`,
     );
     if (failures.length === 0) {
-      console.log(`PASS: statements <= ${limits.statementMs} ms, stalls <= ${limits.stallMs} ms`);
+      console.log(
+        `PASS: statements <= ${limits.statementMs} ms, stalls <= ${limits.stallMs} ms` +
+          (coldness.kind === "cold" ? "" : `, but ${coldName} was SKIPPED and is not covered`),
+      );
     } else {
       console.log(`FAIL\n${failures.map((failure) => `  ${failure}`).join("\n")}`);
       process.exitCode = 1;

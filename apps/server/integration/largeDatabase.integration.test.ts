@@ -5,15 +5,21 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
+import { dropFileCache, judgeColdness } from "./LargeDatabaseColdFile.integration.ts";
 import {
   FAILED_DELIVERIES,
   generateFixture,
   RETRIED_DELIVERIES,
 } from "./LargeDatabaseFixture.integration.ts";
-import { measureStalls, stallFailures } from "./LargeDatabaseStalls.integration.ts";
+import {
+  measureStalls,
+  stallFailures,
+  type StallReport,
+} from "./LargeDatabaseStalls.integration.ts";
 
 const temporaryDirectory = Effect.acquireRelease(
   Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-large-db-"))),
@@ -101,6 +107,11 @@ it.live("answers every delivery case correctly and drains old history", () =>
     // Nothing is left to delete, so the server's own loop rests for its full interval.
     expect(report.pace.map(({ deletedRows }) => deletedRows)).toEqual([0, 0, 0]);
     expect(report.pace.every(({ restMs }) => restMs >= 300_000)).toBe(true);
+    // Whether the file can be cold depends on the machine. The answer must fit what was read.
+    const { coldness, run: coldRun } = report.coldStart;
+    if ((yield* HostProcessPlatform) !== "linux") expect(coldness.kind).toBe("skipped");
+    if (coldness.kind === "cold") expect(coldRun?.readBytes).toBeGreaterThan(0);
+    if (coldness.kind === "skipped") expect(coldRun).toBeNull();
     // Timing is judged only by the release check. This proves that time is recorded at all.
     expect(
       stallFailures(report, { statementMs: 0, stallMs: 0, emptySweepRestMs: 3_600_000 }),
@@ -112,3 +123,59 @@ it.live("answers every delivery case correctly and drains old history", () =>
     );
   }).pipe(Effect.scoped),
 );
+
+const limits = { statementMs: 250, stallMs: 500, emptySweepRestMs: 300_000 };
+const passing: StallReport = {
+  startup: { ms: 1, slowestStatementMs: 1 },
+  coldStart: {
+    name: "lookup, cold",
+    coldness: { kind: "cold" },
+    run: { statementMs: 250, stallMs: 500, readBytes: 1 },
+  },
+  operations: [],
+  statements: [],
+  sweeps: { count: 1, exhausted: true, deletedEvents: 1 },
+  firstDelete: null,
+  pace: [{ deletedRows: 0, restMs: 300_000 }],
+  wrongResults: [],
+};
+const failuresWith = (coldStart: Partial<StallReport["coldStart"]>) =>
+  stallFailures({ ...passing, coldStart: { ...passing.coldStart, ...coldStart } }, limits);
+
+it("holds a cold startup lookup to the same limits", () => {
+  expect(failuresWith({})).toEqual([]);
+  expect(failuresWith({ run: { statementMs: 564, stallMs: 565, readBytes: 1 } })).toEqual([
+    "lookup, cold: one statement took 564 ms (limit 250)",
+    "lookup, cold: main thread blocked 565 ms (limit 500)",
+  ]);
+});
+
+it("never passes a startup lookup that was not cold", () => {
+  const dropped = { kind: "dropped", residentBytes: 0, fileBytes: 1_000 } as const;
+  expect(judgeColdness(dropped, 4_096)).toEqual({ kind: "cold" });
+  const notCold = [
+    judgeColdness(dropped, 0),
+    judgeColdness(dropped, null),
+    judgeColdness({ ...dropped, residentBytes: 500 }, 4_096),
+    judgeColdness({ kind: "failed", reason: "no dd" }, 4_096),
+  ];
+  for (const coldness of notCold) {
+    expect(coldness.kind).toBe("not cold");
+    expect(failuresWith({ coldness })).toEqual([
+      expect.stringMatching(/^lookup, cold: not cold, so not measured \(.+\)$/),
+    ]);
+  }
+});
+
+it("skips the cold startup lookup where one file cannot be dropped", () => {
+  const drop = dropFileCache("/nowhere", "darwin");
+  expect(drop.kind).toBe("unsupported");
+  const coldness = judgeColdness(drop, null);
+  expect(coldness).toEqual({
+    kind: "skipped",
+    reason: expect.stringContaining("a fresh copy of the file is not cold by itself"),
+  });
+  expect(failuresWith({ coldness, run: null })).toEqual([]);
+  // A file that cannot be opened is a failure, not a skip.
+  expect(dropFileCache("/nowhere", "linux").kind).toBe("failed");
+});

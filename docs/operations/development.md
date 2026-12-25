@@ -132,6 +132,10 @@ event loop gets no turn for more than 500 ms, or when a delivery query answers w
 retention loses a row it must keep, or sweeps again within five minutes of a sweep that deleted nothing. The
 first sweep that deletes rows is reported on its own. Fix the cause rather than raising a limit.
 
+The lookup a server runs at startup is also timed with the database out of memory, as after a restart, and
+judged by the same limits. Only that one file is dropped from memory. The check fails if the run turns out not
+to be cold. This needs Linux with GNU `dd` and `fincore`: on macOS it is skipped, and the result says so.
+
 Run it on a quiet machine at normal priority: other work, or a wrapper that lowers CPU or disk priority,
 inflates the times. The time to open the database, migrations included, is printed but not judged. To see what
 new migrations cost, generate the database from the previous release first.
