@@ -1,5 +1,5 @@
 import { haltDetail, isAsleep, isResting, sessionHalt } from "../orchestration/sessionStop.ts";
-import { instructionRefusal } from "../orchestration/coordinatorInstruction.ts";
+import { instructionRefusal, managerTurnUndone } from "../orchestration/coordinatorInstruction.ts";
 import { readServerStart } from "../orchestration/instructionAge.ts";
 /**
  * Operations on agents that run on linked machines: start, read, stop, send.
@@ -57,6 +57,7 @@ import {
   ableSince,
   failuresBehind,
   instructionClaim,
+  managerClaim,
   markFailed,
   mayHaveArrived,
   type SendFailure,
@@ -3267,6 +3268,13 @@ const make = Effect.gen(function* () {
       });
       // An attempt that may have arrived is reconciled below. That sends nothing.
       if (instruction && !attempted) yield* recheck;
+      const own = managerClaim(current, next);
+      if (own !== null && !attempted) {
+        const undone = yield* managerTurnUndone(sql, own, next.replyTo).pipe(
+          Effect.mapError(storeFailed),
+        );
+        if (undone) return yield* cannotStart(undone.detail);
+      }
       // A queued request waits behind a Stop or a settle. Only a message sent
       // after a settle wakes the agent.
       if (!isQueuedResult(current, next)) {

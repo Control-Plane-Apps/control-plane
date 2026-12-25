@@ -114,5 +114,24 @@ export const instructionRefusal = Effect.fnUntraced(function* (
   return reason === null ? null : (REFUSALS[reason] satisfies InstructionRefusal);
 });
 
+/**
+ * Set when a rewind undid the turn of the manager on this machine that sent an instruction.
+ * Its claim stays, because the hourly limit counts it. Nothing else about a manager's queued
+ * message is judged here. The home cannot see a rewind on a linked manager's machine.
+ */
+export const managerTurnUndone = Effect.fnUntraced(function* (
+  sql: SqlClient,
+  claim: string,
+  sender: string,
+) {
+  const undone = yield* sql`SELECT 1 FROM projection_thread_activities a
+    WHERE a.activity_id=${claim} AND a.thread_id=${sender} AND a.kind='agent-instruction.claim'
+      AND json_extract(a.payload_json,'$.manager')
+      AND NOT EXISTS (SELECT 1 FROM projection_turns t WHERE t.thread_id=a.thread_id AND t.turn_id=a.turn_id)
+      AND EXISTS (SELECT 1 FROM orchestration_events e WHERE e.aggregate_kind='thread'
+        AND e.stream_id=a.thread_id AND e.event_type='thread.reverted' AND e.occurred_at>=a.created_at)`;
+  return undone.length ? (REFUSALS["turn-undone"] satisfies InstructionRefusal) : null;
+});
+
 export const instructionBlock = (...input: Parameters<typeof instructionRefusal>) =>
   instructionRefusal(...input).pipe(Effect.map((refusal) => refusal?.detail ?? null));

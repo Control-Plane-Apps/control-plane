@@ -4263,3 +4263,42 @@ for (const on of TEAMS)
         }),
       ),
   );
+
+for (const on of TEAMS.filter(({ manager }) => manager === "home"))
+  it.effect(
+    `instructions of an undone manager turn never run and block nothing (${on.worker} worker)`,
+    () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* team.checkpoint(team.manager, "delegate", 1);
+          yield* reviewTurn(team);
+          yield* ownWork(team);
+          expect(yield* tell(team, "Kept step")).toBe("sent");
+          yield* team.finish(team.manager, "review", "Sent");
+          yield* team.checkpoint(team.manager, "review", 2);
+          yield* team.begin(team.manager, "undone");
+          for (let i = 0; i < 14; i++) expect(yield* tell(team, `Undone step ${i}.`)).toBe("sent");
+          yield* team.finish(team.manager, "undone", "Sent");
+          yield* team.checkpoint(team.manager, "undone", 3);
+          yield* team.rewind(team.manager, 2);
+          yield* team.begin(team.manager, "after");
+          expect(yield* tell(team, "Later step")).toBe("sent");
+          yield* team.finish(team.worker, "own", "Done");
+          const before = yield* team.starts(team.worker);
+          yield* workOff(team);
+          expect(yield* team.starts(team.worker)).toBe(before + 2);
+          expect(yield* team.received(team.worker, "Kept step")).toBe(1);
+          expect(yield* team.received(team.worker, "Later step")).toBe(1);
+          yield* team.finish(team.manager, "after", "Sent");
+          yield* team.poll;
+          expect(yield* team.received(team.manager, "was undone")).toBe(1);
+          expect(yield* team.received(coordinator, "was undone")).toBe(0);
+          // Every slot is free again, and the hourly limit still counts the undone ones.
+          yield* team.begin(team.manager, "last");
+          yield* ownWork(team);
+          for (let i = 0; i < INSTRUCTION_LIMIT; i++)
+            expect(yield* tell(team, `New step ${i}.`)).toBe("sent");
+          expect(yield* tell(team, "One too many")).toContain("Hourly limit");
+        }),
+      ),
+  );
