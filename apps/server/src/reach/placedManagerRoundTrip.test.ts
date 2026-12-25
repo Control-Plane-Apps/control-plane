@@ -79,7 +79,16 @@ import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTu
 import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
+import { ProviderSessionDirectoryLive } from "../provider/Layers/ProviderSessionDirectory.ts";
+import { ProviderAuthService } from "../provider/Services/ProviderAuthService.ts";
+import { ProviderService } from "../provider/Services/ProviderService.ts";
+import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
+import { ProviderCommandReactorLive } from "../orchestration/Layers/ProviderCommandReactor.ts";
+import { ProviderCommandReactor } from "../orchestration/Services/ProviderCommandReactor.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { TextGeneration } from "../textGeneration/TextGeneration.ts";
+import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { makePlacedAgentPeerHost } from "./placedAgentPeers.ts";
 import { AgentCreateLockLive, makePlacedManagerRpc } from "./placedManagerHost.ts";
 import { PlacedManagerRpc } from "./placedManagerProtocol.ts";
@@ -322,7 +331,8 @@ const connect = Effect.fn("connect")(function* (
   let supportsManage = true;
   // "older": the home never learns that a send is a new instruction, as when one of the two
   // machines predates it. "twice": each request to the home runs a second time.
-  const wire: { older?: boolean; twice?: boolean } = {};
+  // "loseSend": the home finishes the next message, but its answer never comes back.
+  const wire: { older?: boolean; twice?: boolean; loseSend?: boolean } = {};
   const reach: ReachShape = {
     ...unlinkedReach,
     managerInstructionsFor: () => !wire.older,
@@ -361,8 +371,12 @@ const connect = Effect.fn("connect")(function* (
           ),
         );
         if (wire.twice) expect(yield* Effect.isFailure(receive(request))).toBe(true);
+        const asked = input as { action?: string; operation?: { op: string } };
+        const lose =
+          wire.loseSend && (asked.action === "message" || asked.operation?.op === "send");
+        if (lose) wire.loseSend = false;
         // The home finished the request, but its answer never came back.
-        if (silent.read === "answer")
+        if (silent.read === "answer" || lose)
           return yield* new ReachError({
             kind: "offline",
             machineId: machine.id,
@@ -376,6 +390,7 @@ const connect = Effect.fn("connect")(function* (
     Layer.mergeAll(Layer.succeedContext(peer), RemoteAgentsLocalOnly, Layer.succeed(Reach, reach)),
   );
   return {
+    peer,
     peerEngine,
     peerQuery,
     capabilities,
@@ -2881,3 +2896,170 @@ it.effect("an older manager's machine is told when its message went out as an an
     }),
   ),
 );
+
+/** A fake provider on the worker's machine. Returns what the worker's agent really gets to read. */
+const workerProvider = Effect.fn("workerProvider")(function* (team: Team, link: Link, side: Side) {
+  const query = side === "peer" ? link.peerQuery : yield* ProjectionSnapshotQuery;
+  // A session in another folder would be restarted, which ends the running turn.
+  const cwd = (yield* query.getShellSnapshot()).projects[0]!.workspaceRoot;
+  const prompts: string[] = [];
+  /** The turn the agent is working on. Only an answer to that turn may join it. */
+  const live: { activeTurnId?: TurnId } = {};
+  const driverKind = ProviderDriverKind.make("codex");
+  const session = {
+    threadId: team.worker,
+    provider: driverKind,
+    providerInstanceId: codex,
+    status: "ready" as const,
+    runtimeMode: "approval-required" as const,
+    resumeCursor: { threadId: "synthetic" },
+    createdAt: TEST_NOW,
+    updatedAt: TEST_NOW,
+    cwd,
+    model: "gpt-5.4",
+  };
+  const provider = Layer.mock(ProviderService)({
+    getInstanceInfo: (instanceId) =>
+      Effect.succeed({
+        instanceId,
+        driverKind,
+        displayName: undefined,
+        enabled: true,
+        continuationIdentity: { driverKind, continuationKey: "codex:home:/synthetic" },
+      }),
+    getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" as const }),
+    listSessions: () => Effect.sync(() => [{ ...session, ...live }]),
+    startSession: () => Effect.succeed(session),
+    sendTurn: (input) =>
+      Effect.sync(() => {
+        prompts.push(input.input ?? "");
+        return { threadId: input.threadId, turnId: TurnId.make(`provider-${prompts.length}`) };
+      }),
+  });
+  const commands = ProviderCommandReactorLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        provider,
+        ProviderSessionDirectoryLive.pipe(Layer.provide(ProviderSessionRuntime.layer)),
+        Layer.mock(ProviderAuthService, { tryHandlePromptCommand: () => Effect.succeed(false) }),
+        makeProviderRegistryLayer(),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+        Layer.mock(TextGeneration)({}),
+        Layer.mock(VcsStatusBroadcaster)({}),
+        ServerSettings.ServerSettingsService.layerTest({}),
+      ),
+    ),
+    Layer.provide(ServerConfig.layerTest(cwd, { prefix: "worker-provider-" })),
+  );
+  const start = Effect.gen(function* () {
+    const reactor = Context.get(yield* Layer.build(commands), ProviderCommandReactor);
+    yield* reactor.start();
+    return reactor.drain;
+  });
+  const drain = yield* side === "peer" ? start.pipe(Effect.provide(link.peer)) : start;
+  return { prompts, live, drain };
+});
+
+const ANSWERS = [
+  { by: "manager", manager: "peer", worker: "home" },
+  { by: "manager", manager: "peer", worker: "peer" },
+  { by: "manager", manager: "home", worker: "home" },
+  { by: "manager", manager: "home", worker: "peer" },
+  { by: "coordinator", manager: "home", worker: "home" },
+  { by: "coordinator", manager: "home", worker: "peer" },
+] as const;
+
+// "answer lost": the home sends the message, but the manager's machine never hears so.
+// "worker lost": the same between the home and the worker's machine.
+for (const on of ANSWERS)
+  for (const first of ["cp_agent_message", "cp_thread_send"] as const)
+    for (const state of [
+      "works",
+      "answer lost",
+      "worker lost",
+      "home silent",
+      "old home",
+    ] as const) {
+      if (on.manager === "home" && state !== "works" && state !== "worker lost") continue;
+      if (on.worker === "home" && state === "worker lost") continue;
+      it.effect(
+        `a retried answer never hides that it arrived (${on.by}, ${on.manager} to ${on.worker}, ${first}, ${state})`,
+        () =>
+          withTeam(on, (team, link) =>
+            Effect.gen(function* () {
+              const coordinates = on.by === "coordinator";
+              const asker = coordinates ? coordinator : team.manager;
+              const tools = coordinates ? team.owner : team.managerTools;
+              const act = coordinates ? team.asCoordinator : team.asManager;
+              const turn = coordinates ? "check" : "draft";
+              let worker = team.worker;
+              if (coordinates) {
+                const task = { title: "Checker", message: "Check the totals" };
+                const machine = on.worker === "peer" ? "peer" : "local";
+                worker = (yield* link.home(team.owner.create({ ...task, machine }))).threadId;
+                team.place(worker, on.worker);
+                yield* team.begin(worker, turn);
+                yield* team.finish(coordinator, "plan", "Planned");
+                yield* team.poll;
+                yield* team.begin(coordinator, "report");
+                yield* team.finish(coordinator, "report", "Read");
+                const side = on.worker === "peer" ? link.destination : link.home;
+                const question = yield* side(toolsFor(on.worker, worker));
+                yield* side(
+                  question.message({ to: coordinator, message: "Which total is right?" }),
+                );
+                yield* team.poll;
+                yield* team.begin(coordinator, "question");
+              } else yield* questionTurn(team, link, on);
+              const { prompts, live, drain } = yield* workerProvider(
+                { ...team, worker },
+                link,
+                on.worker,
+              );
+              live.activeTurnId = TurnId.make(turn);
+              const text = "The second total";
+              const viaPeer = outcome(act(tools.message({ to: worker, message: text })));
+              const viaSend = outcome(
+                act(tools.send({ threadId: worker, message: text, as: "answer" })),
+              );
+              link.wire.older = state === "old home";
+              link.wire.loseSend = state === "answer lost";
+              link.race.loseReply = state === "worker lost";
+              if (state === "home silent") link.silent.read = "home";
+              let left = false;
+              for (const send of first === "cp_agent_message"
+                ? [viaPeer, viaPeer, viaSend]
+                : [viaSend, viaSend, viaPeer]) {
+                const said = yield* send;
+                delete link.silent.read;
+                yield* TestClock.adjust("1 second");
+                yield* drain;
+                if (left) {
+                  expect(said).toContain("may have arrived");
+                  expect(said).not.toMatch(/nothing was sent|wasn't sent/i);
+                }
+                left ||= !/nothing was sent|wasn't sent/i.test(said);
+              }
+              yield* team.finish(asker, "question", "Answered");
+              yield* team.finish(worker, turn, "Checked");
+              delete live.activeTurnId;
+              for (let i = 0; i < 4; i++) {
+                yield* team.poll;
+                delete link.silent.read;
+                yield* TestClock.adjust("1 second");
+                yield* drain;
+                yield* team.begin(worker, `later-${i}`);
+                yield* team.finish(worker, `later-${i}`, "Done");
+              }
+              expect(left).toBe(state !== "old home");
+              // A home that never answered may still have taken the message, so no retry is sent.
+              const absent =
+                state === "old home" || (state === "home silent" && first === "cp_thread_send");
+              expect(yield* team.received(worker, text)).toBe(absent ? 0 : 1);
+              expect(prompts.filter((prompt) => prompt.includes(text))).toHaveLength(
+                absent ? 0 : 1,
+              );
+            }),
+          ),
+      );
+    }

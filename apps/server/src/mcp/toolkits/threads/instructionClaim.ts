@@ -20,6 +20,13 @@ import {
   PLACED_CLAIM_KIND,
 } from "./instructionWindow.ts";
 
+/**
+ * The refusal of a repeat. It never says that nothing was sent: the sender may be retrying
+ * because it did not hear back about the first attempt.
+ */
+export const ALREADY_CLAIMED =
+  "The same message was already claimed in this turn, so this attempt was not sent. The first one may have arrived.";
+
 /** No claim was taken, so nothing may be sent. `detail` is written for the sender. */
 export class InstructionRefused extends Schema.TaggedError<InstructionRefused>()(
   "InstructionRefused",
@@ -141,7 +148,8 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
   request: InstructionRequest,
 ) {
   const { sender, target, active, parent, manager, placed } = request;
-  const refuse = (detail: string) => new InstructionRefused({ detail });
+  const refuse = (reason: string) =>
+    new InstructionRefused({ detail: reason + " Nothing was sent." });
   const owner = manager ? "its manager" : "the coordinator";
   const user = manager ? "the manager" : "the coordinator";
   const holder = placed && manager ? manager.coordinator : sender;
@@ -174,8 +182,7 @@ export const claimInstruction = Effect.fn("claimInstruction")(function* (
       placed && { holder, reset: placed.reset },
     );
     if (!window) return yield* refuse(`The turn of ${user} is no longer active.`);
-    if (window.duplicate)
-      return yield* refuse("This instruction was already claimed for this request.");
+    if (window.duplicate) return yield* new InstructionRefused({ detail: ALREADY_CLAIMED });
     if (window.unfinished >= INSTRUCTION_LIMIT)
       return yield* limited(
         "unfinished",

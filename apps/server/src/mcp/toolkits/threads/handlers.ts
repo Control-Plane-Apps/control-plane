@@ -108,6 +108,7 @@ import {
   lastUserMessage,
 } from "./instructionWindow.ts";
 import {
+  ALREADY_CLAIMED,
   claimInstruction,
   instructionDigest,
   type InstructionRequest,
@@ -347,16 +348,17 @@ const make = Effect.gen(function* () {
       cause: new Error("Unverified follow-up"),
     });
 
-  const instructionDenied = (reason: string) => {
-    const detail = reason + " Nothing was sent. Check delivery receipts before continuing.";
+  const checkReceipts = (reason: string) => {
+    const detail = reason + " Check delivery receipts before continuing.";
     return new ThreadSendFailedError({ detail, cause: new Error(detail) });
   };
+  const instructionDenied = (reason: string) => checkReceipts(reason + " Nothing was sent.");
 
   const claimedInstruction = (request: InstructionRequest) =>
     sql
       ? claimInstruction(sql, engine, request).pipe(
           Effect.catchTag("InstructionRefused", (error) =>
-            Effect.fail(instructionDenied(error.detail)),
+            Effect.fail(checkReceipts(error.detail)),
           ),
           Effect.catchIf(
             (error) => error._tag !== "ThreadSendFailedError",
@@ -512,8 +514,7 @@ const make = Effect.gen(function* () {
         ? yield* instructionDigest([sender.id, target, active, words.trim()])
         : undefined;
     const keyed = wordsKey ? { key: wordsKey } : {};
-    const alreadyClaimed = () =>
-      instructionDenied("This instruction was already claimed for this request.");
+    const alreadyClaimed = () => checkReceipts(ALREADY_CLAIMED);
     // Either send tool may carry a manager's words, but only one of them, once.
     const saidOnce = (own?: { key: EventId; turnId: TurnId }) =>
       Effect.gen(function* () {
@@ -1207,7 +1208,7 @@ const make = Effect.gen(function* () {
           ? `Control Plane could not verify an unused report from "${title.trim() || target}" for the current assignment. Nothing was sent.`
           : !valid
             ? "Control Plane couldn't verify which request started this turn. Nothing was sent."
-            : `A reply to "${title.trim() || target}" would repeat a send in this conversation. The message wasn't sent.`;
+            : `A reply to "${title.trim() || target}" would repeat a send in this conversation. This attempt was not sent.`;
     const detail =
       reason +
       (mine ? " You created this agent: cp_thread_send can still send it work or an answer." : "") +

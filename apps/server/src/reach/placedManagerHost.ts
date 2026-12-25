@@ -268,7 +268,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           asHome,
           Effect.mapError((error) =>
             error._tag === "InstructionRefused"
-              ? opFailed(error.detail + " Nothing was sent.", true)
+              ? opFailed(error.detail, true)
               : opFailed("Could not record this instruction. Nothing was sent.", true),
           ),
         );
