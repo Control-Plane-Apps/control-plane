@@ -15,7 +15,10 @@ import {
   independentPeer,
 } from "./queuedDecision.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import {
+  confirmedPlacement,
+  PlacedManagerAuthority,
+} from "../mcp/toolkits/agents/placedManagerAuthority.ts";
 import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   type AssignmentContext,
@@ -588,6 +591,9 @@ const make = Effect.gen(function* () {
     });
 
   const readManager = Effect.fnUntraced(function* (child: RemoteAgentRecord, reserving = false) {
+    // New work was accepted on a fresh answer from the manager's machine. Nothing else,
+    // such as a queued message, may pass while the manager's state is unconfirmed.
+    const authority = Option.getOrUndefined(yield* Effect.serviceOption(PlacedManagerAuthority));
     const manager = Option.getOrNull(
       yield* store.get(child.creatorThreadId).pipe(Effect.mapError(storeFailed)),
     );
@@ -596,7 +602,7 @@ const make = Effect.gen(function* () {
       manager.threadId !== child.creatorThreadId ||
       manager.homeProjectId !== child.homeProjectId ||
       (!reserving && !sameIdentity(child.creatorPlacement, placementIdentity(manager))) ||
-      !isActivePlacement(manager)
+      !isActivePlacement(authority?.claimed ? confirmedPlacement(manager) : manager)
     )
       return yield* placementChanged();
     return manager;

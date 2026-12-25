@@ -46,6 +46,8 @@ export const confirmedPlacement = <
 });
 
 export interface ManagerAuthority {
+  /** As in the validated manager. */
+  readonly claimed?: boolean;
   readonly validate: Effect.Effect<ValidatedPlacedManager, AgentsUnavailableError>;
 }
 

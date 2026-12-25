@@ -3072,6 +3072,72 @@ for (const worker of ["home", "peer"] as const) {
         }),
     );
 
+  // The home has not confirmed the manager since an outage, so only its state can refuse new work.
+  for (const [state, text] of [
+    ["unconfirmed", null],
+    ["Stop pending", "stopped or settled"],
+    ["Stop unconfirmed", "stopped or settled"],
+    ["on hold", "on hold"],
+    ["moving", "moving to another machine"],
+    ["lost", "no longer tracks"],
+    ["ended", "stopped or settled"],
+    ["record removed", "No active placement"],
+    ["Project moving", "Project is moving"],
+  ] as const)
+    it.effect(`an unconfirmed linked manager gives new work (${worker} worker, ${state})`, () =>
+      withTeam(on, (team) =>
+        Effect.gen(function* () {
+          yield* reviewTurn(team);
+          const store = yield* RemoteAgentStore;
+          const kept = Option.getOrThrow(yield* store.get(team.manager));
+          const changes: Partial<Record<typeof state, Partial<RemoteAgentRecord>>> = {
+            "Stop pending": { stoppingAt: TEST_NOW },
+            "Stop unconfirmed": {
+              inFlight: {
+                messageId: "review",
+                replyTo: "peer-coordinator",
+                sentAt: TEST_NOW,
+                baselineTurnId: null,
+                ...kept.inFlight,
+                suppressed: true,
+              },
+            },
+            "on hold": { waitId: "hold" },
+            moving: {
+              handoff: {
+                waitId: "move",
+                destinationId: "office",
+                projectId: "peer-project",
+                sourceRoot: "/work/acme",
+                targetRoot: "/office/acme",
+                branch: "main",
+                commit: "c".repeat(40),
+                digest: "d",
+                createdAt: TEST_NOW,
+              },
+            },
+            lost: { state: "lost" },
+            ended: { endedAt: TEST_NOW },
+          };
+          yield* store.put({
+            ...kept,
+            unreachableSince: TEST_NOW,
+            lastPhase: "stale",
+            ...changes[state],
+          });
+          if (state === "record removed") yield* store.remove(team.manager);
+          if (state === "Project moving") {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`INSERT INTO project_move_fences (project_id, move_id) VALUES (${kept.homeProjectId}, 'move')`;
+          }
+          const result = yield* tell(team, "Redo part two");
+          if (text === null) expect(result).toBe("sent");
+          else expect(result).toContain(text);
+          expect(yield* team.received(team.worker, "Redo part two")).toBe(text === null ? 1 : 0);
+        }),
+      ),
+    );
+
   it.effect(
     `a linked manager's answers to questions count toward the limit (${worker} worker)`,
     () =>
@@ -4078,8 +4144,6 @@ for (const worker of ["home", "peer"] as const)
 
 for (const worker of ["home", "peer"] as const)
   for (const state of ["confirmed", "unconfirmed"] as const) {
-    // RemoteAgents still refuses a linked worker until the home has confirmed its manager.
-    if (worker === "peer" && state === "unconfirmed") continue;
     it.effect(
       `a linked manager gives new work after a home restart while reports wait for it (${worker} worker, ${state})`,
       () =>

@@ -157,13 +157,12 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
 
   return (request: ReachRequest, input: PlacedManagerRequest, projectId: string) => {
     const { operation } = input;
-    // Its claim already keeps new work from being sent twice, whatever else waits for the
-    // manager. An answer bound to a report has no such claim on that report.
+    // New work for a worker has a claim of its own, so it does not wait until the home has
+    // confirmed the manager's state again. Every answer does.
     const claimed =
       operation.op === "send" &&
       operation.input.instruction !== undefined &&
-      (operation.input.adoptedMessageId === undefined ||
-        operation.input.adoptedMessageId === UNBOUND_ANSWER);
+      operation.input.adoptedMessageId === undefined;
     const check = Effect.gen(function* () {
       const machineId = request.caller.environmentId;
       const denied = new AgentsUnavailableError();
@@ -262,6 +261,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       ),
     );
     const authority: ManagerAuthority = {
+      claimed,
       validate: check.pipe(
         Effect.map((manager) => ({ ...manager, revalidate: Effect.asVoid(check) })),
       ),
