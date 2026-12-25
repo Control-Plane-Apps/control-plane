@@ -997,6 +997,256 @@ describe("ClaudeAdapterLive", () => {
     });
   }
 
+  /** Holds the next send while it prepares, before anything reaches Claude. */
+  const holdNextSend = (harness: ReturnType<typeof makeHarness>) => {
+    const preparing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    Object.assign(harness.query, {
+      setPermissionMode: () => {
+        preparing.resolve();
+        return release.promise;
+      },
+    });
+    return {
+      input: { ...assignedPrompt, interactionMode: "default" as const },
+      preparing: Effect.promise(() => preparing.promise),
+      release: release.resolve,
+    };
+  };
+
+  for (const late of ["the woken turn", "another model"] as const) {
+    it.effect(`does not confirm an assigned turn from late output of ${late}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        const hold = holdNextSend(harness);
+        const sending = yield* session.adapter
+          .sendTurn(hold.input, undefined, opus)
+          .pipe(Effect.forkChild);
+        yield* hold.preparing;
+        session.say("woken");
+        yield* session.settle;
+        hold.release();
+        const turn = yield* Fiber.join(sending);
+        session.say("late", late === "another model" ? "claude-haiku-4-5" : opus);
+        session.end();
+        // An answer from the right model does not make up for another one.
+        if (late === "another model") session.say("answer");
+        session.end(turn.turnId);
+        yield* session.settle;
+        const ended = session.events.find(
+          (event) => event.type === "turn.completed" && event.turnId === turn.turnId,
+        );
+        assert.equal(ended?.type === "turn.completed" && ended.payload.state, "failed");
+        yield* session.finish;
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("keeps a woken turn's tool and text when a stop interrupts the send ending it", () =>
+    Effect.gen(function* () {
+      // Ending the turn makes one id per event. Hold each in turn, then stop.
+      for (const skip of [0, 1, 2, 3]) {
+        const reached = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let left = -1;
+        const harness = makeHarness({
+          beforeUuid: Effect.suspend(() => {
+            if (left < 0 || left-- > 0) return Effect.void;
+            reached.resolve();
+            return Effect.promise(() => release.promise);
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const session = yield* startWakeSession(harness);
+          const block = (index: number, content_block: Record<string, unknown>) =>
+            harness.query.emit({
+              type: "stream_event",
+              session_id: harness.getLastCreateQueryInput()!.options.sessionId,
+              uuid: `block-${index}`,
+              parent_tool_use_id: null,
+              event: { type: "content_block_start", index, content_block },
+            } as unknown as SDKMessage);
+          const sending = yield* Effect.flip(
+            session.adapter.sendTurn(
+              assignedPrompt,
+              Effect.gen(function* () {
+                session.say("woken");
+                block(1, { type: "text", text: "last text" });
+                block(2, { type: "tool_use", id: "tool", name: "Bash", input: { command: "ls" } });
+                yield* session.settle;
+                left = skip;
+                return true;
+              }),
+            ),
+          ).pipe(Effect.forkChild);
+          yield* Effect.promise(() => reached.promise);
+          // The stop finishes while the send is still held.
+          const { prompts } = yield* session.finish;
+          release.resolve();
+          assert.instanceOf(yield* Fiber.join(sending), ProviderAdapterValidationError);
+          assert.deepEqual(prompts, []);
+          const woken = wakeTurnId(session.events);
+          const events = session.events.filter((event) => event.turnId === woken);
+          const last = events.findIndex((event) => event.type === "turn.completed");
+          assert.equal(last, events.length - 1);
+          const ended = events.flatMap((event) =>
+            event.type === "item.completed" ? [event.payload.itemType] : [],
+          );
+          assert.deepEqual(ended.toSorted(), [
+            "assistant_message",
+            "assistant_message",
+            "command_execution",
+          ]);
+          assert.equal(
+            events.filter((e) => e.type === "content.delta" && e.payload.delta === "last text")
+              .length,
+            1,
+          );
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }
+    }),
+  );
+
+  for (const kind of ["ordinary", "authorized", "assigned"] as const) {
+    it.effect(`refuses a steer whose turn finished and leaves a woken turn open (${kind})`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        const real = yield* session.adapter.sendTurn(assignedPrompt);
+        const hold = holdNextSend(harness);
+        const failure = yield* Effect.flip(
+          session.adapter.sendTurn(
+            { ...hold.input, input: "steer" },
+            kind === "authorized" ? Effect.succeed(true) : undefined,
+            kind === "assigned" ? opus : undefined,
+          ),
+        ).pipe(Effect.forkChild);
+        yield* hold.preparing;
+        session.end(real.turnId);
+        session.say("woken");
+        yield* session.settle;
+        hold.release();
+        assert.instanceOf(yield* Fiber.join(failure), ProviderAdapterValidationError);
+        const active = (yield* session.adapter.listSessions())[0]?.activeTurnId;
+        assert.equal(active, wakeTurnId(session.events));
+        assert.equal((yield* session.finish).prompts.length, 1);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  for (const change of ["reroute", "other session"] as const) {
+    it.effect(`refuses an assigned message after a woken turn's ${change}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        const hold = holdNextSend(harness);
+        const failure = yield* Effect.flip(
+          session.adapter.sendTurn(hold.input, undefined, opus),
+        ).pipe(Effect.forkChild);
+        yield* hold.preparing;
+        session.say("woken");
+        harness.query.emit({
+          uuid: "change",
+          ...(change === "reroute"
+            ? {
+                type: "system",
+                subtype: "model_refusal_fallback",
+                session_id: harness.getLastCreateQueryInput()!.options.sessionId,
+                direction: "retry",
+                trigger: "refusal",
+                original_model: opus,
+                fallback_model: "claude-haiku-4-5",
+                content: "rerouted",
+              }
+            : {
+                type: "assistant",
+                session_id: "11111111-1111-4111-8111-111111111111",
+                parent_tool_use_id: null,
+                message: { id: "other", model: opus, content: [{ type: "text", text: "other" }] },
+              }),
+        } as unknown as SDKMessage);
+        session.end();
+        yield* session.settle;
+        hold.release();
+        assert.instanceOf(yield* Fiber.join(failure), ProviderAdapterValidationError);
+        assert.deepEqual((yield* session.finish).prompts, []);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect.each([
+    ["required model", "claude-sonnet-5-5", undefined],
+    ["selected model", opus, ["claudeAgent", "claude-sonnet-5-5"]],
+    ["instance", opus, ["other", opus]],
+  ] as const)("refuses an assigned message with the wrong %s", ([, required, selected]) => {
+    const harness = makeHarness({ catalog: assignmentCatalog });
+    return Effect.gen(function* () {
+      const session = yield* startWakeSession(harness);
+      session.say("woken");
+      yield* session.settle;
+      const failure = yield* Effect.flip(
+        session.adapter.sendTurn(
+          {
+            ...assignedPrompt,
+            ...(selected && {
+              modelSelection: createModelSelection(
+                ProviderInstanceId.make(selected[0]),
+                selected[1],
+              ),
+            }),
+          },
+          undefined,
+          required,
+        ),
+      );
+      assert.instanceOf(failure, ProviderAdapterValidationError);
+      assert.deepEqual(harness.query.setModelCalls, []);
+      assert.deepEqual((yield* session.finish).prompts, []);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("never delivers a guarded message over a turn that woke after its approval", () =>
+    Effect.gen(function* () {
+      // Moves the wake one step later each time, across the last check.
+      const outcomes = new Set<string>();
+      for (let delay = 0; delay < 40; delay++) {
+        const harness = makeHarness();
+        yield* Effect.gen(function* () {
+          const session = yield* startWakeSession(harness);
+          const wake = async () => {
+            for (let step = 0; step < delay; step++) await Promise.resolve();
+            session.say("woken");
+          };
+          const sent = yield* Effect.exit(
+            session.adapter.sendTurn(
+              assignedPrompt,
+              Effect.sync(() => {
+                void wake();
+                return true;
+              }),
+            ),
+          );
+          yield* session.settle;
+          outcomes.add(sent._tag);
+          session.end(sent._tag === "Success" ? sent.value.turnId : undefined);
+          yield* session.settle;
+          const { boundaries, prompts } = yield* session.finish;
+          assert.equal(prompts.length, sent._tag === "Success" ? 1 : 0);
+          // Every turn ends before the next one starts.
+          boundaries.forEach((line, index) =>
+            assert.equal(
+              line,
+              index % 2 ? boundaries[index - 1]!.replace("start", "end") : `start ${line.slice(6)}`,
+            ),
+          );
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }
+      // Both must happen, or the wake no longer lands on the last check.
+      assert.deepEqual([...outcomes].toSorted(), ["Failure", "Success"]);
+    }),
+  );
+
   it.effect("does not turn a queued clarification into a new Claude turn", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {

@@ -2383,11 +2383,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (!options?.force && !block.streamClosed) {
       return;
     }
+    // No yield after the check, so a caller that is interrupted or finishes late
+    // neither loses this text nor repeats it.
+    const deltaStamp = yield* makeEventStamp();
+    const stamp = yield* makeEventStamp();
+    if (block.completionEmitted) return;
     block.completionEmitted = true;
 
     if (!block.emittedTextDelta && block.fallbackText.length > 0) {
-      const deltaStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
+      Queue.offerUnsafe(runtimeEventQueue, {
         type: "content.delta",
         eventId: deltaStamp.eventId,
         provider: PROVIDER,
@@ -2416,8 +2420,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       turnState.assistantTextBlocks.delete(block.blockIndex);
     }
 
-    const stamp = yield* makeEventStamp();
-    yield* offerRuntimeEvent({
+    Queue.offerUnsafe(runtimeEventQueue, {
       type: "item.completed",
       eventId: stamp.eventId,
       provider: PROVIDER,
@@ -2885,9 +2888,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     for (const [index, tool] of context.inFlightTools.entries()) {
-      context.inFlightTools.delete(index);
       const toolStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
+      if (context.inFlightTools.get(index) !== tool) continue;
+      context.inFlightTools.delete(index);
+      Queue.offerUnsafe(runtimeEventQueue, {
         type: "item.completed",
         eventId: toolStamp.eventId,
         provider: PROVIDER,
@@ -3615,7 +3619,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (turn && isResultForOtherTurn(message, turn)) {
       // Completing here would end the user's turn before its prompt runs. A
       // `/compact` would then compact with no turn open and leave the thread
-      // looking busy.
+      // looking busy. Output before this result was the other turn's, so it does
+      // not confirm this one.
+      if (turn.assigned) turn.assigned.confirmed = false;
       yield* Effect.logInfo("claude.turn.result-for-other-turn", {
         threadId: context.session.threadId,
         turnId: turn.turnId,
@@ -5658,7 +5664,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const turnId = steeringTurnState?.turnId ?? TurnId.make(yield* randomUUIDv4);
     let startStamp = yield* makeEventStamp();
     // Repeat until no synthetic turn is left. The stamp is renewed so this turn
-    // never predates the one it ended.
+    // never predates the one it ended. A steer skips this: if a synthetic turn is
+    // running, the turn it was meant for is over and it is refused.
     const endSyntheticTurn = Effect.gen(function* () {
       if (context.turnState?.synthetic) yield* completeTurn(context, "completed");
       startStamp = yield* makeEventStamp();
@@ -5730,8 +5737,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ),
     });
 
-    do yield* endSyntheticTurn;
-    while (context.turnState?.synthetic);
+    if (steeringTurnState === null) {
+      do yield* endSyntheticTurn;
+      while (context.turnState?.synthetic);
+    }
     // An ordinary send must not yield between these checks and start().
     if (
       sessions.get(input.threadId) !== context ||
@@ -5799,8 +5808,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return;
         if (beforeDispatch && !(yield* beforeDispatch)) return;
         // commit() refuses if another one starts before Claude takes the message.
-        do yield* endSyntheticTurn;
-        while (context.turnState?.synthetic);
+        if (steeringTurnState === null) {
+          do yield* endSyntheticTurn;
+          while (context.turnState?.synthetic);
+        }
         allowed.resolve(true);
         yield* Effect.promise(() => delivered.promise);
       }).pipe(
