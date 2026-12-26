@@ -369,13 +369,23 @@ describe("a message written by the user", () => {
     ["the agent's thread is gone", { gone: true }],
     ["the agent was stopped", { stop: { archive: false } }],
     ["the agent was stopped and archived", { stop: { archive: true } }],
+    ["the agent's thread is gone and it may have arrived", { gone: true, attempted: true }],
   ] as const)
-    it.effect(`shows the user that it was not delivered when ${name}`, () => {
+    it.effect(`shows the user what happened to it when ${name}`, () => {
       const h = setup();
       return Effect.gen(function* () {
         const bridge = yield* RemoteAgentBridge;
         const remote = yield* RemoteAgents;
-        yield* seed(h, [userAnswer()], {}, "record" in end ? { record: end.record } : {});
+        const attempted = "attempted" in end;
+        yield* seed(
+          h,
+          [{ ...userAnswer(), ...(attempted ? { baselineTurnId: "turn-0" } : {}) }],
+          {},
+          "record" in end ? { record: end.record } : {},
+        );
+        const headline = `Your message to ${(yield* queue).title} ${
+          attempted ? "may not have arrived" : "was not delivered"
+        }`;
         if ("gone" in end) h.peer.threads.delete("remote-1");
         if ("stop" in end) yield* remote.stop(yield* queue, end.stop);
         h.control.failAppend = true;
@@ -391,9 +401,13 @@ describe("a message written by the user", () => {
           threadId: COORDINATOR,
           activity: {
             tone: "error",
-            summary: expect.stringContaining("Your message"),
+            summary: headline,
             payload: { detail: expect.stringContaining("Use the second design") },
           },
+        });
+        // Clients show the detail in place of the summary, so it has to say the same.
+        expect(shown(h)[0]!.activity.payload).toMatchObject({
+          detail: expect.stringMatching(new RegExp(`^${headline}\\. \\S`)),
         });
         expect((yield* queue).queuedSends).toEqual([]);
       }).pipe(Effect.provide(h.layer));

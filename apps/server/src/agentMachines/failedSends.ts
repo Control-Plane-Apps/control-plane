@@ -209,9 +209,13 @@ export const failedNotice = (record: RemoteAgentRecord, failed: readonly RemoteA
   );
 
 /** What the user reads in their chat when a message they wrote cannot be delivered. */
-export const userNotice = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) => ({
-  summary: send.failure?.uncertain
+export const userNotice = (record: RemoteAgentRecord, send: RemoteAgentQueuedSend) => {
+  const summary = send.failure?.uncertain
     ? `Your message to ${record.title} may not have arrived`
-    : `Your message to ${record.title} was not delivered`,
-  detail: `${send.failure?.reason ?? ""}\n\nYour message: ${writtenBody(send.text)}`,
-});
+    : `Your message to ${record.title} was not delivered`;
+  return {
+    summary,
+    // Web and mobile show only the detail of an activity that has one.
+    detail: `${summary}. ${send.failure?.reason ?? ""}\n\nYour message: ${writtenBody(send.text)}`,
+  };
+};
