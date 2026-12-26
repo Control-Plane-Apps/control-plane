@@ -421,7 +421,9 @@ export function holdCoordinatorActivity(
   if (!next) return settle(null, null, 0);
 
   const shown = held?.shown ?? null;
-  const fresh = next.running || (held !== null && startedAt > held.seen);
+  // Behind a phase line such as Reconnecting, a finished call may have ended long ago.
+  const afterPhase = shown !== null && shown.startedAt === null;
+  const fresh = next.running || (held !== null && !afterPhase && startedAt > held.seen);
   if (fresh && shown?.label !== next.label) {
     const readableAt = held && shown ? held.shownAt + MIN_LABEL_MS : now;
     if (held && now < readableAt && shown?.startedAt !== null)

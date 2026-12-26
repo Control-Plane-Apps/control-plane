@@ -20,12 +20,8 @@ import {
   type ThreadLinkedPullRequest,
   type TurnId,
 } from "@cp/contracts";
-import { parseScopedThreadKey } from "@cp/client-runtime/environment";
 import { resolveAssetUrl } from "@cp/client-runtime/state/assets";
-import {
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@cp/client-runtime/state/runtime";
+import { squashAtomCommandFailure, type AtomCommandResult } from "@cp/client-runtime/state/runtime";
 import { videoMimeType } from "@cp/shared/video";
 import {
   appendCodexArtifactTemplateUsePrompt,
@@ -365,15 +361,6 @@ export function resetHeldThreadTimeline(): void {
   lastReadyThreadKey = null;
 }
 
-export function threadKeysShareEnvironment(left: string | null, right: string | null): boolean {
-  if (left === null || right === null) {
-    return false;
-  }
-  const leftRef = parseScopedThreadKey(left);
-  const rightRef = parseScopedThreadKey(right);
-  return leftRef !== null && rightRef !== null && leftRef.environmentId === rightRef.environmentId;
-}
-
 /** True while we still paint another thread's last snapshot. */
 export function isPaintOnlyThreadTimeline(
   displayThreadKey: string | null,
@@ -384,12 +371,15 @@ export function isPaintOnlyThreadTimeline(
   );
 }
 
+/**
+ * What the chat paints for the open thread: its entries, or the ones it last
+ * showed while it loads. Never another thread's.
+ */
 export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input: {
   loading: boolean;
   activeThreadKey: string | null;
   nextEntries: T;
   rememberedForActive?: T | null;
-  lastReady?: HeldThreadTimeline<T> | null;
 }): { entries: T; displayThreadKey: string | null } {
   if (input.nextEntries.length > 0) {
     return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
@@ -401,17 +391,6 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
     return { entries: rememberedForActive, displayThreadKey: input.activeThreadKey };
   }
 
-  const lastReady = input.lastReady ?? peekHeldThreadTimeline<T>();
-  if (
-    input.loading &&
-    lastReady !== null &&
-    lastReady.threadKey !== null &&
-    lastReady.threadKey !== input.activeThreadKey &&
-    lastReady.entries.length > 0 &&
-    threadKeysShareEnvironment(lastReady.threadKey, input.activeThreadKey)
-  ) {
-    return { entries: lastReady.entries, displayThreadKey: lastReady.threadKey };
-  }
   return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
 }
 

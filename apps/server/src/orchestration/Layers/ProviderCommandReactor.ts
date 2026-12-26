@@ -135,6 +135,7 @@ import {
   type ProviderCommandReactorShape,
 } from "../Services/ProviderCommandReactor.ts";
 import { forkParked, ServerActivation } from "../../serverActivation.ts";
+import { markAccepted, markHandedOver, removeWaitingStart } from "../waitingStarts.ts";
 import {
   formatThreadTitleContext,
   type ThreadTitleMessage,
@@ -2594,8 +2595,15 @@ const make = Effect.gen(function* () {
       );
     }
 
+    /** From here on the provider may have the message, so a restart must not send it again. */
+    const handOver = markHandedOver(sql, thread.id, message.id, receivedEvent.sequence);
+    const noLongerWaiting = removeWaitingStart(sql, thread.id, message.id).pipe(
+      Effect.ignore({ log: true, message: "failed to clear a message that is no longer waiting" }),
+    );
+
     /** The user or a manager stopped this turn before it reached the agent. That is not an error. */
     const settleStoppedStart = Effect.gen(function* () {
+      yield* noLongerWaiting;
       const session = (yield* resolveThreadShell(thread.id))?.session;
       const live = (yield* providerService.listSessions()).some((s) => s.threadId === thread.id);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -2730,10 +2738,12 @@ const make = Effect.gen(function* () {
         text: message.text,
         ...(phaseAuthorized ? { phaseAuthorized } : {}),
         hasAttachments: (message.attachments?.length ?? 0) > 0,
+        beforeHandover: Effect.orDie(handOver),
       });
       if (!handled) {
         return false;
       }
+      yield* noLongerWaiting;
 
       const instanceInfo = yield* providerService.getInstanceInfo(instanceId);
       yield* setThreadSession({
@@ -2921,12 +2931,14 @@ const make = Effect.gen(function* () {
           if (event.payload.modelSelection !== undefined) {
             threadModelSelections.set(event.payload.threadId, event.payload.modelSelection);
           }
+          yield* handOver;
           yield* providerService.compactThread(
             event.payload.threadId,
             event.payload.modelSelection,
             event.payload.messageId,
             phaseAuthorized,
           );
+          yield* noLongerWaiting;
         }),
         "provider",
       ).pipe(
@@ -3148,6 +3160,7 @@ const make = Effect.gen(function* () {
                   }),
                 );
               }
+              yield* noLongerWaiting;
               // Skip success hooks and failure retries. Stop owns the transition.
               return yield* Effect.interrupt;
             }
@@ -3217,6 +3230,7 @@ const make = Effect.gen(function* () {
             return yield* Effect.interrupt;
           }
         }
+        yield* handOver;
         if (isStopped(thread.id, stoppable)) return yield* stoppedBeforeSend;
         markedSent = yield* markRotationSent(thread.id);
         dispatched = true;
@@ -3253,14 +3267,19 @@ const make = Effect.gen(function* () {
       Effect.tap((accepted) => {
         // A same-turn steer leaves projection_turns.pending_message_id on
         // the original prompt. Record only an acknowledged user message.
-        if (
-          !thread.session?.activeTurnId ||
-          accepted.turnId !== thread.session.activeTurnId ||
-          accepted.threadId !== thread.id ||
-          message.source?.kind === "agent"
-        )
-          return Effect.void;
+        const userSteer =
+          !!thread.session?.activeTurnId &&
+          accepted.turnId === thread.session.activeTurnId &&
+          accepted.threadId === thread.id &&
+          message.source?.kind !== "agent";
         return Effect.gen(function* () {
+          yield* markAccepted(
+            sql,
+            { threadId: thread.id, messageId: message.id, sequence: receivedEvent.sequence },
+            accepted.turnId,
+            userSteer,
+          ).pipe(Effect.ignore({ log: true, message: "failed to note an accepted message" }));
+          if (!userSteer) return;
           const createdAt = DateTime.formatIso(yield* DateTime.now);
           yield* orchestrationEngine.dispatch({
             type: "thread.activity.append",

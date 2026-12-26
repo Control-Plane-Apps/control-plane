@@ -4,10 +4,7 @@ import {
   pulseReply,
 } from "@cp/client-runtime/state/coordinatorPulse";
 import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
-import {
-  coordinatorThinkingSince,
-  sessionActivityLabel,
-} from "@cp/client-runtime/state/session-activity";
+import { sessionActivityLabel } from "@cp/client-runtime/state/session-activity";
 import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@cp/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
@@ -413,6 +410,9 @@ import {
   useQueuedMessages,
   useQueuedMessageStore,
 } from "../queuedMessageStore";
+import { usePendingSendStore, withPendingSend } from "../pendingSendStore";
+import { runningTurnId } from "@cp/client-runtime/state/turn-progress";
+import { useTurnProgress } from "../hooks/useTurnProgress";
 import { type ReviewCommentContext } from "../reviewCommentContext";
 import { environmentCatalog } from "../connection/catalog";
 import { isDesktopLocalConnectionTarget } from "../connection/desktopLocal";
@@ -2099,6 +2099,9 @@ export default function ChatView(props: ChatViewProps) {
     [activeThreadEnvironmentId, activeThreadId],
   );
   const activeThreadKey = activeThreadRef ? scopedThreadKey(activeThreadRef) : null;
+  const pendingSend = usePendingSendStore((state) =>
+    activeThreadKey ? state.byThreadKey[activeThreadKey] : undefined,
+  );
   const activeThreadShell = useThreadShell(isServerThread ? activeThreadRef : null);
   const [timelineAnchor, setTimelineAnchor] = useState<{
     readonly threadKey: string | null;
@@ -3618,8 +3621,13 @@ export default function ChatView(props: ChatViewProps) {
             });
           });
 
-    return mergeSentMessages(serverMessagesWithPreviewHandoff, optimisticUserMessages);
+    // After a thread switch only the store still has a send on its way.
+    return mergeSentMessages(
+      serverMessagesWithPreviewHandoff,
+      withPendingSend(optimisticUserMessages, pendingSend),
+    );
   }, [
+    pendingSend,
     attachmentPreviewHandoffByMessageId,
     displayServerMessages,
     optimisticUserMessages,
@@ -4870,13 +4878,26 @@ export default function ChatView(props: ChatViewProps) {
     isServerThread && assistantRole !== "coordinator" && globalAssistantChrome === null;
   const projectCoordinator = assistantRole === "coordinator" && !quietAssistant;
   // A lost connection leaves the last turn looking live, so claim nothing then.
-  const coordinatorSince = activeEnvironmentUnavailable
-    ? null
-    : coordinatorThinkingSince(activeLatestTurn);
-  const coordinatorLive = projectCoordinator && coordinatorSince !== null;
-  const liveCoordinatorActivity = useMemo(
+  const progress = useTurnProgress(
+    activeEnvironment ? activeEnvironmentConnectionPhase : "connected",
+    useMemo(
+      () =>
+        pendingSend
+          ? {
+              messageId: pendingSend.message.id,
+              sentAt: pendingSend.message.createdAt,
+              acceptedAt: pendingSend.acceptedAt,
+              behindTurnId: pendingSend.behindTurnId,
+            }
+          : null,
+      [pendingSend],
+    ),
+    activeThread,
+  );
+  const coordinatorStepLive = projectCoordinator && progress?.phase === "thinking";
+  const coordinatorStep = useMemo(
     () =>
-      coordinatorLive
+      coordinatorStepLive
         ? coordinatorActivity({
             activities: threadActivities,
             turn: activeLatestTurn,
@@ -4884,8 +4905,9 @@ export default function ChatView(props: ChatViewProps) {
             agentTitle: (id) => findAgentTitle(id, readThreadShells(), allProjects),
           })
         : null,
-    [coordinatorLive, threadActivities, activeLatestTurn, sessionActivity, allProjects],
+    [coordinatorStepLive, threadActivities, activeLatestTurn, sessionActivity, allProjects],
   );
+  const liveActivity = progress?.activity ?? coordinatorStep;
   const statusSurfaceAvailable =
     agentSummaryAvailable || assistantSummaryAvailable || statusBoardEnabled;
   // Seed the Assistant panel once. Subsequent tab and visibility choices persist.
@@ -6256,6 +6278,41 @@ export default function ChatView(props: ChatViewProps) {
     // activeThreadRef resets transitively with the active thread.
   }, [activeThread?.id, routeThreadKey]);
 
+  // The list is reused across threads and only opens at the end on its first
+  // mount, so a saved copy could paint wherever the previous thread left it.
+  // Row heights settle over a few frames, so hold the end until they have.
+  const openedTimelineKeyRef = useRef<string | null>(null);
+  const opensAtCitation = citationRequest !== null;
+  useLayoutEffect(() => {
+    if (
+      !hasDisplayedEntries ||
+      paintOnlyDisplayedTimeline ||
+      openedTimelineKeyRef.current === displayedTimelineKey
+    ) {
+      return;
+    }
+    openedTimelineKeyRef.current = displayedTimelineKey;
+    if (opensAtCitation) return;
+    const generation = anchorUserScrollGenerationRef.current;
+    let remainingFrames = 10;
+    let frame: number | null = null;
+    const pin = () => {
+      frame = null;
+      if (
+        timelineScrollModeRef.current !== "following-end" ||
+        anchorUserScrollGenerationRef.current !== generation
+      ) {
+        return;
+      }
+      void legendListRef.current?.scrollToEnd?.({ animated: false });
+      if (remainingFrames-- > 0) frame = requestAnimationFrame(pin);
+    };
+    pin();
+    return () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [displayedTimelineKey, hasDisplayedEntries, opensAtCitation, paintOnlyDisplayedTimeline]);
+
   useEffect(() => {
     if (!activeThread?.id || terminalUiState.terminalOpen) return;
     const frame = window.requestAnimationFrame(() => {
@@ -6299,6 +6356,9 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const serverIds = new Set(activeThread.messages.map((message) => message.id));
+    if (activeThreadKey && pendingSend && serverIds.has(pendingSend.message.id)) {
+      usePendingSendStore.getState().finish(activeThreadKey, pendingSend.message.id);
+    }
     const removedMessages = optimisticUserMessages.filter((message) => serverIds.has(message.id));
     if (removedMessages.length === 0) {
       return;
@@ -6319,7 +6379,14 @@ export default function ChatView(props: ChatViewProps) {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [activeThread?.id, activeThread?.messages, handoffAttachmentPreviews, optimisticUserMessages]);
+  }, [
+    activeThread?.id,
+    activeThread?.messages,
+    activeThreadKey,
+    handoffAttachmentPreviews,
+    optimisticUserMessages,
+    pendingSend,
+  ]);
 
   useEffect(() => {
     setOptimisticUserMessages((existing) => {
@@ -9225,20 +9292,24 @@ export default function ChatView(props: ChatViewProps) {
       scrollToEnd();
     }
     if (queuedMessage) setClaimedQueueRow(null);
-    setOptimisticUserMessages((existing) => [
-      ...existing,
-      {
-        id: messageIdForSend,
-        role: "user",
-        text: outgoingMessageText,
-        ...(optimisticAttachments.length > 0 ? { attachments: optimisticAttachments } : {}),
-        ...(outgoingMessageContext !== undefined ? { context: outgoingMessageContext } : {}),
-        turnId: null,
-        createdAt: messageCreatedAt,
-        updatedAt: messageCreatedAt,
-        streaming: false,
-      },
-    ]);
+    const optimisticMessage: ChatMessage = {
+      id: messageIdForSend,
+      role: "user",
+      text: outgoingMessageText,
+      ...(optimisticAttachments.length > 0 ? { attachments: optimisticAttachments } : {}),
+      ...(outgoingMessageContext !== undefined ? { context: outgoingMessageContext } : {}),
+      turnId: null,
+      createdAt: messageCreatedAt,
+      updatedAt: messageCreatedAt,
+      streaming: false,
+    };
+    setOptimisticUserMessages((existing) => [...existing, optimisticMessage]);
+    const pendingSendKey = scopedThreadKey(
+      scopeThreadRef(activeThread.environmentId, threadIdForSend),
+    );
+    usePendingSendStore
+      .getState()
+      .begin(pendingSendKey, optimisticMessage, runningTurnId(activeLatestTurn));
     setThreadError(threadIdForSend, null);
     if (expiredTerminalContextCount > 0) {
       const toastCopy = buildExpiredTerminalContextToastCopy(
@@ -9459,6 +9530,7 @@ export default function ChatView(props: ChatViewProps) {
         failure = startResult;
       } else {
         turnStartSucceeded = true;
+        usePendingSendStore.getState().accept(pendingSendKey, messageIdForSend);
         // The turn is under way and will spend quota, so that thread's limits
         // snapshot is stale. Uploads may have outlasted a navigation, so only
         // the sending thread's panel clears.
@@ -9496,6 +9568,7 @@ export default function ChatView(props: ChatViewProps) {
     }
 
     if (failure !== null) {
+      usePendingSendStore.getState().finish(pendingSendKey, messageIdForSend);
       if (resolvedSubmissionIntent === "background" && draftId && draftThread) {
         restoreFailedBackgroundDraftThread(
           draftId,
@@ -11077,20 +11150,21 @@ export default function ChatView(props: ChatViewProps) {
                   isWorking={
                     !paintOnlyDisplayedTimeline &&
                     (projectCoordinator
-                      ? coordinatorSince !== null
-                      : sessionActivity !== null || (!quietWorking && isWorking))
+                      ? progress !== null
+                      : sessionActivity !== null ||
+                        (!quietWorking && (isWorking || progress !== null)))
                   }
                   isPreparingWorktree={!paintOnlyDisplayedTimeline && isPreparingWorktree}
                   sessionActivity={
                     paintOnlyDisplayedTimeline || projectCoordinator ? null : sessionActivity
                   }
-                  coordinatorActivity={paintOnlyDisplayedTimeline ? null : liveCoordinatorActivity}
+                  coordinatorActivity={paintOnlyDisplayedTimeline ? null : liveActivity}
                   activeTurnStartedAt={
                     paintOnlyDisplayedTimeline
                       ? null
                       : projectCoordinator
-                        ? coordinatorSince
-                        : activeWorkStartedAt
+                        ? (progress?.since ?? null)
+                        : (activeWorkStartedAt ?? progress?.since ?? null)
                   }
                   worktreeSetup={paintOnlyDisplayedTimeline ? null : worktreeSetup}
                   onCancelWorktreeSetup={onCancelWorktreeSetup}
@@ -11228,12 +11302,16 @@ export default function ChatView(props: ChatViewProps) {
                 />,
               )}
 
-              {/* Loading lines fill the chat until a thread with nothing cached loads. */}
+              {/* Loading lines fill the chat until a thread with nothing cached loads.
+                  They wait a moment, so a copy read from disk paints without a flash. */}
               {threadSyncPhase !== null &&
               !activeEnvironmentUnavailable &&
               !hasQuietUpdates &&
               displayedTimeline.entries.length === 0 ? (
-                <div className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px]">
+                <div
+                  key={displayedTimelineKey}
+                  className="pointer-events-none absolute inset-x-0 top-0 z-20 px-8 pt-[18px] transition-opacity delay-150 duration-0 starting:opacity-0"
+                >
                   <ThreadLoadingLines phase={threadSyncPhase} />
                 </div>
               ) : null}

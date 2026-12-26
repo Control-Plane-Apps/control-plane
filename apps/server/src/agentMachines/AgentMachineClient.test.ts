@@ -28,6 +28,8 @@ import {
   PeerError,
   classifyPeerFailure,
   NOT_SENT,
+  postPeerReach,
+  REACH_REFUSED,
   CREATE_REFUSED,
   dispatchPeerCommand,
   exchangePairingCredential,
@@ -228,6 +230,50 @@ const bodyText = (request: HttpClientRequest.HttpClientRequest): string | null =
       return null;
   }
 };
+
+describe("postPeerReach", () => {
+  const answer = (status: number, body: string, type: string) =>
+    postPeerReach(BASE_URL, "token", {}).pipe(
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(body, { status, headers: { "content-type": type } }),
+            ),
+          ),
+        ),
+      ),
+      Effect.asVoid,
+      Effect.flip,
+      Effect.map(({ kind, code }) => ({ kind, code })),
+    );
+
+  it.effect("takes only Control Plane's own answer as a refusal", () =>
+    Effect.gen(function* () {
+      for (const [status, body] of [
+        [400, "Bad Request"],
+        [413, "Request too large"],
+      ] as const)
+        expect(yield* answer(status, body, "text/plain")).toEqual({
+          kind: "rejected",
+          code: REACH_REFUSED,
+        });
+      expect(yield* answer(401, "Unauthorized", "text/plain")).toMatchObject({
+        kind: "unauthorized",
+      });
+      const unknown = { kind: "rejected", code: undefined };
+      for (const status of [408, 429, 500, 502, 503, 504, 530])
+        expect(yield* answer(status, "error", "text/plain"), `${status}`).toEqual(unknown);
+      for (const status of [400, 401, 403, 404, 413, 502])
+        expect(
+          yield* answer(status, "<!DOCTYPE html>", "text/html; charset=UTF-8"),
+          `${status} page`,
+        ).toEqual(unknown);
+    }),
+  );
+});
 
 /** A fake peer: each request is recorded and answered by `respond`. */
 const fakePeer = (
@@ -640,6 +686,27 @@ describe("dispatchPeerCommand", () => {
         }
       }),
   );
+
+  it.effect("returns the sequence the peer answered a turn with", () => {
+    const peer = fakePeer(() => ({ status: 200, body: { sequence: 7 } }));
+    return Effect.gen(function* () {
+      const sent = yield* dispatchPeerCommand(BASE_URL, "token", {
+        type: "thread.turn.start",
+        commandId: CommandId.make("answer"),
+        threadId: ThreadId.make("agent"),
+        message: {
+          messageId: MessageId.make("answer"),
+          role: "user",
+          text: "Yes",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: "2026-09-29T12:00:00.000Z",
+      });
+      expect(sent).toEqual({ sequence: 7 });
+    }).pipe(Effect.provide(peer.layer));
+  });
 
   it.effect("never retries a manager create as an ordinary create on an older peer", () => {
     const peer = fakePeer(() => ({ status: 404, body: {} }));

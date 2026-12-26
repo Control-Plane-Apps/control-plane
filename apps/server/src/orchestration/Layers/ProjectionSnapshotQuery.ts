@@ -87,6 +87,13 @@ import {
   markActivitiesProjected,
   projectActivityPayload,
 } from "../ActivityPayloadProjection.ts";
+import {
+  searchedText,
+  shownMessages,
+  shownQuestion,
+  shownReply,
+  withoutMarkLines,
+} from "../answerMarks.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
 import {
@@ -242,6 +249,7 @@ const ProjectionThreadSearchRow = Schema.Struct({
   projectId: ProjectId,
   source: OrchestrationThreadSearchSource,
   matchText: Schema.String,
+  messageId: Schema.String,
   messageCreatedAt: Schema.NullOr(IsoDateTime),
 });
 const WorkspaceRootLookupInput = Schema.Struct({
@@ -673,7 +681,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       const clipped =
         source.length > NOTICE_SOURCE_LIMIT &&
         (!/[\uD800-\uDBFF]/.test(source) || Array.from(source).length > NOTICE_SOURCE_LIMIT);
-      text = noticeExcerpt(source, clipped);
+      text = noticeExcerpt(withoutMarkLines(source, clipped), clipped);
       // Validate the raw prefix even for the same turn/message ID: a projection
       // may replace the text of a request or a finalized reply.
       if (!cached && formattedNotices.size >= 128)
@@ -1283,6 +1291,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               ELSE 'assistant'
             END AS source,
             messages.text AS match_text,
+            messages.message_id AS message_id,
             messages.created_at AS message_created_at,
             CASE messages.role
               WHEN 'user' THEN 0
@@ -1324,12 +1333,15 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
               )
             )
             AND messages.text LIKE ${pattern} ESCAPE '!'
+            -- Before ranking, so a match only in hidden text takes no other match's place.
+            AND ${searchedText(sql)} LIKE ${pattern} ESCAPE '!'
         )
         SELECT
           thread_id AS "threadId",
           project_id AS "projectId",
           source,
           match_text AS "matchText",
+          message_id AS "messageId",
           message_created_at AS "messageCreatedAt"
         FROM ranked
         WHERE thread_match_rank = 1
@@ -1802,10 +1814,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   // Handoff markers live in the event log, which is the only record that
-  // survives a trimmed conversation. Reading them means decoding every activity
-  // event of the thread, which on a long coordinator thread froze the server
-  // for seconds on every call. The log is append-only, so the markers are kept
-  // per thread and only events after the last one read are scanned.
+  // survives a trimmed conversation. Finding them by payload decodes every
+  // activity event of the thread, which on a long coordinator thread froze the
+  // server for seconds. The first read of a thread, and the first after
+  // retention advances, looks them up by command ID instead
+  // (indexedHandoffMarkerRows). The log is append-only, so the markers are then
+  // kept per thread and only events after the last one read are scanned.
   const threadStreamHeadRow = SqlSchema.findOneOption({
     Request: ThreadId,
     Result: Schema.Struct({
@@ -1848,6 +1862,46 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
       ORDER BY sequence`,
   });
+  // Every marker is written by a `cp-handoff-*` command (AgentMachines.ts), so
+  // the command ID index leads to them without reading other payloads. Command
+  // IDs are only a naming convention, so a caller must compare the result with
+  // projectedHandoffMarkerIds before trusting it.
+  // The + on the last sequence keeps SQLite from using it as a range: with statistics
+  // from when the log was small, it walked every event up to it instead.
+  const indexedHandoffMarkerRows = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: ThreadId, throughSequence: Schema.Number }),
+    Result: Schema.Struct({
+      activity: Schema.NullOr(Schema.String),
+      activityId: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ threadId, throughSequence }) => sql`SELECT
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity') END AS activity,
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity.id') END AS "activityId"
+      FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+      AND sequence IN (
+        SELECT sequence FROM orchestration_events WHERE aggregate_kind = 'thread'
+          AND stream_id = ${threadId} AND event_type = 'thread.created'
+        UNION ALL
+        SELECT sequence FROM orchestration_events
+          WHERE command_id >= 'cp-handoff-' AND command_id < 'cp-handoff.')
+      AND +sequence <= ${throughSequence}
+      AND (event_type = 'thread.created' OR (event_type = 'thread.activity-appended'
+        AND json_extract(payload_json,'$.activity.kind')
+          IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
+      ORDER BY sequence`,
+  });
+  // Written in the same transaction as the marker's event and kept by reverts
+  // and retention, so an ID here that the lookup above missed means it missed a
+  // marker. Not enough by itself: a repeated marker is one row here.
+  const projectedHandoffMarkerIds = SqlSchema.findAll({
+    Request: ThreadId,
+    Result: Schema.Struct({ activityId: Schema.String }),
+    execute: (threadId) => sql`SELECT activity_id AS "activityId"
+      FROM projection_thread_activities WHERE thread_id = ${threadId}
+      AND kind IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')`,
+  });
   const decodeHandoffMarker = Schema.decodeUnknownEffect(
     Schema.fromJsonString(OrchestrationThreadActivity),
   );
@@ -1887,11 +1941,21 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ? cached
           : undefined;
       if (base?.sequence === head.value.sequence) return base.markers;
-      const rows = yield* handoffMarkerRows({
+      const throughSequence = head.value.sequence;
+      const scan = handoffMarkerRows({
         threadId: id,
         afterSequence: base?.sequence ?? 0,
-        throughSequence: head.value.sequence,
+        throughSequence,
       });
+      const lookup = Effect.gen(function* () {
+        const found = yield* indexedHandoffMarkerRows({ threadId: id, throughSequence });
+        // A marker from before the ID was created again does not count as found.
+        const created = found.findLastIndex((row) => row.activity === null);
+        const ids = new Set(found.slice(created + 1).map((row) => row.activityId));
+        const projected = yield* projectedHandoffMarkerIds(id);
+        return projected.every((row) => ids.has(row.activityId)) ? found : yield* scan;
+      });
+      const rows = yield* base ? scan : lookup;
       let markers = base ? [...base.markers] : [];
       let appended: Array<string> = [];
       for (const row of rows) {
@@ -3484,14 +3548,26 @@ pending_approval_requests AS (
         ),
       ),
     );
+    const matches = yield* Effect.forEach(rows, (row) =>
+      Effect.map(
+        row.source === "user"
+          ? Effect.succeed(shownQuestion(row.messageId, row.matchText))
+          : shownReply(sql, row.threadId, row.matchText),
+        (text) => ({ row, text }),
+      ),
+    );
+    const query = foldAsciiCase(input.query);
     return {
-      matches: rows.map((row) => ({
-        threadId: row.threadId,
-        projectId: row.projectId,
-        source: row.source,
-        snippet: buildSearchSnippet(row.matchText, input.query),
-        messageCreatedAt: row.messageCreatedAt,
-      })),
+      matches: matches
+        // A match in text the user never sees is no match.
+        .filter(({ row, text }) => text === row.matchText || foldAsciiCase(text).includes(query))
+        .map(({ row, text }) => ({
+          threadId: row.threadId,
+          projectId: row.projectId,
+          source: row.source,
+          snippet: buildSearchSnippet(text, input.query),
+          messageCreatedAt: row.messageCreatedAt,
+        })),
     };
   });
 
@@ -4496,6 +4572,12 @@ pending_approval_requests AS (
           }
           const { snapshotSequence, core, page } = result.value;
           return finalizeThreadDetail(core).pipe(
+            Effect.flatMap((thread) =>
+              Effect.map(shownMessages(sql, threadId, thread.messages), (messages) => ({
+                ...thread,
+                messages,
+              })),
+            ),
             Effect.map((thread) =>
               Option.some<OrchestrationThreadDetailSnapshot>({
                 snapshotSequence,

@@ -407,8 +407,12 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
       );
       yield* settings.updateSettings({ providers: { cursor: { binaryPath: wrapperPath } } });
 
+      const started = yield* Deferred.make<void>();
       const runtimeEventsFiber = yield* adapter.streamEvents.pipe(
         Stream.filter((event) => event.threadId === threadId),
+        Stream.tap((event) =>
+          event.type === "turn.started" ? Deferred.succeed(started, undefined) : Effect.void,
+        ),
         Stream.takeUntil((event) => event.type === "turn.completed"),
         Stream.runCollect,
         Effect.forkChild,
@@ -445,6 +449,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         }
         throw new Error("Timed out waiting for the first prompt to be in flight.");
       });
+
+      // The send answers only when the turn ends. The start is reported before that.
+      yield* Deferred.await(started);
+      assert.isUndefined(firstTurnFiber.pollUnsafe());
 
       // Steer: a second sendTurn while the first prompt is still in flight
       // continues the same turn.

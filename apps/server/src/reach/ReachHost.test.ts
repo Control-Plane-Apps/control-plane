@@ -1638,6 +1638,7 @@ describe("ReachHost", () => {
         expect(refused).toMatchObject({
           ok: false,
           unsent: true,
+          retry: true,
           error: expect.stringMatching(/Mac mini.*nothing was sent/),
         });
         // Nothing was spent, so the same request goes through once it answers.
@@ -1661,12 +1662,92 @@ describe("ReachHost", () => {
             receiver: SELF,
           },
         ]);
-        // The same id again, even with the same op and input, is refused without asking.
-        const again = yield* call("thread.send", input, ThreadSendResult, MINI, "replay123");
-        expect(again).toEqual({ ok: false, error: "This request was already used." });
         // The confirmation never reuses a recent "offline" verdict for the caller.
         expect(scripted.calls.findLast((entry) => entry.op === "confirm")?.fresh).toBe(true);
-        expect(confirmsAsked).toHaveLength(1);
+        // The same message again gets its outcome, and still only for the machine that sent it.
+        const messages = Effect.flatMap(ProjectionThreadMessageRepository, (repository) =>
+          repository.listByThreadId({ threadId: ACME_COORD }),
+        );
+        const sent = (yield* messages).length;
+        expect(yield* call("thread.send", input, ThreadSendResult, MINI, "replay123")).toEqual(
+          first,
+        );
+        expect(confirmsAsked).toHaveLength(2);
+        confirms = false;
+        expect(
+          yield* call("thread.send", input, ThreadSendResult, MINI, "replay123"),
+        ).toMatchObject({ ok: false });
+        confirms = true;
+        // Another message under the same id is refused.
+        const other = { ...input, message: "something else" };
+        expect(yield* call("thread.send", other, ThreadSendResult, MINI, "replay123")).toEqual({
+          ok: false,
+          error: "This request was already used for something else.",
+        });
+        expect(yield* messages).toHaveLength(sent);
+        // Every other write keeps accepting an id once, without asking again.
+        const asked = confirmsAsked.length;
+        const status = { projectId: ACME, input: {}, note: false };
+        yield* call("status.setNonDecision", status, Schema.Unknown, MINI, "replay456");
+        expect(
+          yield* call("status.setNonDecision", status, Schema.Unknown, MINI, "replay456"),
+        ).toEqual({ ok: false, error: "This request was already used." });
+        expect(confirmsAsked).toHaveLength(asked + 1);
+      }),
+    ),
+  );
+
+  it.effect("remembers a message across a restart, and never runs one that was withdrawn", () =>
+    run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const input = { threadId: ACME_COORD, message: "hi" };
+        const send = (requestId: string, message = input) =>
+          Effect.gen(function* () {
+            // A new host has no memory of the last one: only the database is left.
+            const host = yield* makeReachHost;
+            return yield* host.handle(
+              {
+                op: "thread.send",
+                requestId,
+                caller: { ...MINI, threadId: "mini-assistant", threadTitle: "Assistant" },
+                input: message,
+              },
+              { subject: "agent-machine:env-mini" },
+            );
+          });
+        const outcomeOf = (requestId: string, close = false) =>
+          call(
+            "outcome",
+            { requestId, op: "thread.send", inputHash: reachInputHash(input), close },
+            Schema.Unknown,
+          ).pipe(Effect.map((answer) => (answer.ok ? answer.value : answer)));
+        const messages = Effect.flatMap(ProjectionThreadMessageRepository, (repository) =>
+          repository.listByThreadId({ threadId: ACME_COORD }),
+        );
+        const before = (yield* messages).length;
+
+        const first = yield* send("restart1");
+        expect(first.ok).toBe(true);
+        expect(yield* send("restart1")).toEqual(first);
+        expect(yield* outcomeOf("restart1")).toEqual({ state: "done", response: first });
+        expect(yield* messages).toHaveLength(before + 1);
+
+        // It was delivered, but the server stopped before it noted the outcome.
+        yield* sql`UPDATE orchestration_command_receipts
+          SET status = 'running', error = json_remove(error, '$.response')
+          WHERE command_id = 'cp-reach:env-mini:restart1'`;
+        expect(yield* outcomeOf("restart1")).toEqual({ state: "interrupted" });
+        expect((yield* send("restart1")).ok).toBe(true);
+        expect(yield* messages).toHaveLength(before + 1);
+
+        // Asking changes nothing; closing keeps a late copy from ever running.
+        expect(yield* outcomeOf("late1234")).toEqual({ state: "unknown" });
+        expect(yield* outcomeOf("late1234", true)).toEqual({ state: "unknown" });
+        expect(yield* send("late1234")).toMatchObject({ ok: false, unsent: true });
+        expect(yield* messages).toHaveLength(before + 1);
+        confirms = false;
+        expect(yield* outcomeOf("restart1")).toMatchObject({ ok: false });
       }),
     ),
   );

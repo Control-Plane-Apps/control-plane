@@ -477,6 +477,7 @@ describe("the Assistant across servers", () => {
           threadId: "ht-coord",
           threadTitle: "Hometrace (on MacBook)",
           queued: true,
+          deliveredAs: "message",
         });
       }),
     ),
@@ -512,6 +513,7 @@ describe("the Assistant across servers", () => {
               threadId: "remote-assistant",
               threadTitle: "Assistant (on MacBook)",
               queued: false,
+              deliveredAs: "message",
             });
             const pinged = yield* assistantTool(
               "cp_assistant_ping",
@@ -559,12 +561,28 @@ describe("the Assistant across servers", () => {
     run(
       Effect.gen(function* () {
         macbook.online = false;
-        const sent = yield* send(ASSISTANT, { threadTitle: "Hometrace", message: "Status?" }).pipe(
+        const sent = yield* send(ASSISTANT, { threadTitle: "Acme", message: "Status?" }).pipe(
           Effect.flip,
         );
         expect(String((sent as { message?: string }).message)).toBe(
-          "No thread matched Hometrace here, and MacBook is offline, last seen 2026-11-21T08:00:00.000Z, so it may be there. Nothing was sent; try again when it is awake.",
+          "No thread matched Acme here, and MacBook is offline, last seen 2026-11-21T08:00:00.000Z, so it may be there. Nothing was sent; try again when it answers.",
         );
+      }),
+    ),
+  );
+
+  it.effect("a coordinator is told that a Project on another machine cannot be asked yet", () =>
+    run(
+      Effect.gen(function* () {
+        for (const target of [{ threadTitle: "office-worker" }, { threadId: "office-worker" }]) {
+          const sent = yield* send(LOCAL_COORD, { ...target, message: "Which port?" }).pipe(
+            Effect.flip,
+          );
+          expect(String((sent as { message?: string }).message)).toBe(
+            `No thread matched ${target.threadTitle ?? target.threadId} on this machine. The coordinator of a Project on another machine cannot be asked yet. Nothing was sent.`,
+          );
+        }
+        expect(scripted.calls.some((entry) => entry.op === "thread.send")).toBe(false);
       }),
     ),
   );

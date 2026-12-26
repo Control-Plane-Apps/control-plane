@@ -35,11 +35,22 @@ import {
 import {
   AGENT_PEER_FYI_KIND,
   decidePeerBudget,
+  formatPeerAnswer,
   formatPeerMessage,
+  peerAnswerId,
   peerFyiPreview,
   peerFyiSummary,
+  peerQuestionKind,
+  droppingAnswerDetail,
+  refusedAnswerDetail,
+  unconfirmedAnswerDetail,
   peerWindow,
 } from "../orchestration/agentPeers.ts";
+import {
+  gaveUpPeerAnswer,
+  heldPeerAnswer,
+  peerAnswerAttempt,
+} from "../orchestration/peerAnswerAttempt.ts";
 import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { capAgentReadTurns } from "../mcp/toolkits/agents/agentScope.ts";
 import { AgentReadInput } from "../mcp/toolkits/agents/tools.ts";
@@ -58,6 +69,25 @@ const Input = Schema.Union([
     action: Schema.Literal("message"),
     replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
     clarificationOf: Schema.optionalKey(MessageId),
+    thread: Schema.String,
+    message: Schema.String,
+    notify: Schema.Boolean,
+  }),
+  // The one answer to a message from another linked agent.
+  Schema.Struct({
+    ...Caller,
+    action: Schema.Literal("answer"),
+    replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+    answerTo: MessageId,
+    question: Schema.String,
+    // The latest attempt the sender recorded as sent.
+    recorded: Schema.optionalKey(Schema.Number),
+    // The sender does not know whether an earlier try arrived.
+    retry: Schema.optionalKey(Schema.Literal(true)),
+    // `message` is the same text the sender has on record as sent.
+    repeats: Schema.optionalKey(Schema.Literal(true)),
+    // Only asks what became of the answer. Sends nothing.
+    check: Schema.optionalKey(Schema.Literal(true)),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -129,16 +159,17 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             caller.placementOrigin?.machineId !== relay.origin ||
             caller.placementOrigin.projectId !== relay.project)) ||
         caller.machineId !== request.caller.environmentId ||
-        caller.peerProjectId !== input.projectId ||
-        (caller.state !== "open" && caller.state !== "pending")
+        caller.peerProjectId !== input.projectId
       )
         return yield* denied;
-      if (yield* projectMoveFenceOwner(sql, caller.homeProjectId))
-        return yield* opFailed("The coordinator is paused while its worker route is verified.");
+      // Refuses a settled manager and a moving Project itself, with the reason.
       if (input.action === "manage") {
         if (caller.manager !== true || Option.isNone(managers)) return yield* denied;
         return yield* managers.value(request, input, caller.homeProjectId);
       }
+      if (caller.state !== "open" && caller.state !== "pending") return yield* denied;
+      if (yield* projectMoveFenceOwner(sql, caller.homeProjectId))
+        return yield* opFailed("The coordinator is paused while its worker route is verified.");
       const snapshot = yield* query.getShellSnapshot();
       const project = snapshot.projects.find((p) => p.id === caller.homeProjectId);
       if (!project?.assistant || project.assistant.archivedAt != null) return yield* denied;
@@ -221,6 +252,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         ];
         return {
           peers,
+          answers: true,
           ...(phases.length ? { managerPhases: phases } : {}),
           ...(isActiveManager(caller, coordinator) ? { manager: true } : {}),
         };
@@ -229,7 +261,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       const thread = local.find((t) => t.id === id);
       const record = linked.find((t) => t.record.threadId === id)?.record;
       if ((!thread && !record) || id === caller.threadId)
-        return yield* opFailed("No active peer with this id in the Project.");
+        return yield* opFailed("No active peer with this id in the Project.", true);
       if (input.action === "read") {
         const limit = input.target.turns ?? 1;
         if (record) {
@@ -243,39 +275,110 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         }
         return yield* readLocalPeer(query, project.id, thread!.id, limit);
       }
-      const text = formatPeerMessage({
-        senderTitle: caller.title,
-        senderThreadId: caller.threadId,
-        senderIsCoordinator: false,
-        message: input.message,
-        resultReturns: false,
-      });
+      const answer = input.action === "answer" ? input : null;
+      // A message from an agent here to a linked one is answered by that turn's final message.
+      if (
+        answer &&
+        (!record ||
+          record.creatorThreadId === caller.threadId ||
+          caller.creatorThreadId === record.threadId ||
+          peerQuestionKind(answer.answerTo, caller.threadId, record.threadId) !== "question")
+      )
+        return yield* opFailed("This message cannot be answered. Nothing was sent.", true);
+      const text = answer
+        ? formatPeerAnswer({
+            senderTitle: caller.title,
+            senderThreadId: caller.threadId,
+            question: answer.question,
+            message: answer.message,
+          })
+        : formatPeerMessage({
+            senderTitle: caller.title,
+            senderThreadId: caller.threadId,
+            senderIsCoordinator: false,
+            message: input.message,
+            resultReturns: false,
+          });
       const route =
         input.replyPath?.at(-1) === caller.threadId ? { replyPath: input.replyPath } : {};
       const threadId = ThreadId.make(id);
       const title = thread?.title ?? record!.title;
       const machine = record?.machineLabel ?? null;
-      const messageId = agentPeerMessageId(
-        threadId,
-        ThreadId.make(caller.threadId),
-        request.requestId,
-      );
+      const attempt =
+        answer && record
+          ? yield* peerAnswerAttempt(sql, threadId, caller.threadId, answer.answerTo, record)
+          : 0;
+      const sent = answer ? { attempt } : {};
+      const messageId = answer
+        ? peerAnswerId(threadId, caller.threadId, answer.answerTo, attempt)
+        : agentPeerMessageId(threadId, ThreadId.make(caller.threadId), request.requestId);
+      let gaveUp = false;
+      if (answer && record) {
+        // It already arrived or waits, whatever happened to the recipient since.
+        const held = heldPeerAnswer(record, messageId);
+        if (held?.state === "dropping") return yield* opFailed(droppingAnswerDetail(title), true);
+        const recorded = answer.recorded !== undefined && answer.recorded >= attempt;
+        gaveUp = recorded && !held && (yield* gaveUpPeerAnswer(sql, threadId, messageId));
+        const known = held !== null || (recorded && !gaveUp);
+        if (known || answer.check || (gaveUp && !answer.repeats))
+          return {
+            threadId,
+            title,
+            queued: held?.state === "waiting",
+            duplicate: known,
+            coordinatorNotified: false,
+            machine,
+            ...(held ? { arrived: held.text } : {}),
+            ...(known ? {} : { unconfirmed: true }),
+            ...sent,
+          };
+      }
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       let queued = false;
       if (record) {
-        const receipt = yield* remote.send(record, {
-          ...route,
-          text,
-          sender: { id: caller.threadId, title: caller.title },
-          replyTo: null,
-          runtimeMode: record.runtimeMode,
-          peer: true,
-          peerMessageLimits: project.assistant?.peerMessageLimits,
-          receiptId: messageId,
-        });
+        const receipt = yield* remote
+          .send(record, {
+            ...route,
+            text,
+            sender: { id: caller.threadId, title: caller.title },
+            replyTo: null,
+            runtimeMode: record.runtimeMode,
+            peer: true,
+            peerMessageLimits: project.assistant?.peerMessageLimits,
+            receiptId: messageId,
+          })
+          .pipe(
+            Effect.catch((error) =>
+              Effect.gen(function* () {
+                if (!answer)
+                  return yield* opFailed(
+                    error.detail,
+                    error.turnRefused === true || error.capacityDeferred === true,
+                  );
+                const latest = Option.getOrUndefined(yield* remote.get(record.threadId));
+                if (!latest || heldPeerAnswer(latest, messageId)) return yield* error;
+                return yield* opFailed(
+                  answer.retry
+                    ? error.detail
+                    : gaveUp
+                      ? unconfirmedAnswerDetail(error.detail)
+                      : refusedAnswerDetail(error.detail),
+                  true,
+                );
+              }),
+            ),
+          );
         queued = receipt.queued;
         if (receipt.duplicate)
-          return { threadId, title, queued, duplicate: true, coordinatorNotified: false, machine };
+          return {
+            threadId,
+            title,
+            queued,
+            duplicate: true,
+            coordinatorNotified: false,
+            machine,
+            ...sent,
+          };
       } else {
         const history = yield* rows.listByThreadId({ threadId, users: "all" });
         const budget = decidePeerBudget({
@@ -302,6 +405,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         if (budget.kind !== "send")
           return yield* opFailed(
             `Peer message budget exhausted (${budget.limit} ${budget.kind === "pair-exhausted" ? "per sender" : "total"}). Wait for a user or manager instruction.`,
+            true,
           );
         yield* engine.dispatch({
           type: "thread.message.user.append",
@@ -314,7 +418,8 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             source: {
               kind: "agent",
               ...route,
-              ...(input.clarificationOf &&
+              ...(input.action === "message" &&
+              input.clarificationOf &&
               caller.inFlight?.messageId === input.clarificationOf &&
               caller.inFlight.replyTo === threadId &&
               !caller.inFlight.suppressed &&
@@ -357,6 +462,6 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             Effect.as(true),
             Effect.orElseSucceed(() => false),
           ));
-      return { threadId, title, queued, duplicate: false, coordinatorNotified, machine };
+      return { threadId, title, queued, duplicate: false, coordinatorNotified, machine, ...sent };
     });
 });

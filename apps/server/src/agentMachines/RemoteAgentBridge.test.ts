@@ -58,6 +58,7 @@ import {
   MemoryRemoteAgentStore,
   TEST_NOW,
   makeFakePeer,
+  makeMemoryRemoteAgentStore,
   makePeerThread,
   makeRecord,
 } from "./testFixtures.ts";
@@ -549,7 +550,11 @@ describe("RemoteAgentBridge delivery", () => {
               expect(restarted.peer.commands.map((c) => c.commandId)).toEqual(
                 refuseStep ? ids.slice(0, h.peer.commands.length) : ids,
               );
-              expect(restarted.pushes()).toEqual([]);
+              expect(restarted.pushes()).toHaveLength(refuseStep ? 0 : 1);
+              if (!refuseStep)
+                expect(restarted.pushes()[0]!.message.text).toMatch(
+                  /did not run[^]*was stopped[^]*Follow up/,
+                );
             }),
           );
         }
@@ -2508,12 +2513,12 @@ describe("RemoteAgentBridge routing", () => {
           yield* bridge.pollOnce;
           expect(h.peer.commands).toEqual([]);
           expect(Option.getOrThrow(yield* store.get("remote-1")).queuedSends).toEqual([]);
-          expect(h.appended).toContainEqual(
-            expect.objectContaining({
+          expect(h.pushes()).toMatchObject([
+            {
               threadId: COORDINATOR,
-              activity: expect.objectContaining({ kind: "agent-send.dropped" }),
-            }),
-          );
+              message: { text: expect.stringContaining("Use the first option") },
+            },
+          ]);
         }),
       );
     }),
@@ -2898,6 +2903,10 @@ describe("RemoteAgentBridge routing", () => {
                     ),
                     source: { threadId: "child", threadTitle: "Helper" },
                   },
+                },
+                {
+                  threadId: COORDINATOR,
+                  message: { text: expect.stringMatching(/did not run[^]*was stopped[^]*Next\./) },
                 },
               ]);
             }),
@@ -3424,13 +3433,9 @@ describe("RemoteAgentBridge routing", () => {
         }),
       );
       expect(h.peer.commands).toEqual([]);
-      expect(
-        h.appended.filter(
-          (command) =>
-            command.type === "thread.activity.append" &&
-            command.activity.kind === "agent-send.dropped",
-        ),
-      ).toHaveLength(1);
+      expect(h.pushes()).toMatchObject([
+        { threadId: COORDINATOR, message: { text: expect.stringContaining("another manager") } },
+      ]);
     }),
   );
 
@@ -3573,6 +3578,50 @@ describe("RemoteAgentBridge routing", () => {
 });
 
 describe("RemoteAgentBridge machine health", () => {
+  it.effect("other work runs between two agents when their machine drops and returns", () =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+      const h = harness({
+        storeLayer: Layer.effect(
+          RemoteAgentStore,
+          Effect.map(makeMemoryRemoteAgentStore, (store) => ({
+            ...store,
+            // Each save leaves other work waiting for the main thread.
+            update: (threadId, change) =>
+              Effect.sync(() => void order.push(threadId)).pipe(
+                Effect.andThen(Effect.forkDetach(Effect.sync(() => void order.push("other")))),
+                Effect.andThen(store.update(threadId, change)),
+              ),
+          })),
+        ),
+      });
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const agents = ["remote-1", "remote-2", "remote-3"];
+          const seen = { lastActivityAt: TEST_NOW, workspaceObservedFor: TEST_NOW };
+          for (const threadId of agents) {
+            yield* store.put(makeRecord({ threadId, ...seen }));
+            h.peer.threads.set(threadId, makePeerThread(threadId, { updatedAt: TEST_NOW }));
+          }
+          const between = agents.flatMap((agent) => [agent, "other"]).slice(0, -1);
+          h.peer.state.reachable = false;
+          yield* bridge.pollOnce;
+          expect(order.slice(0, 5)).toEqual(between);
+          expect((yield* store.list).every((record) => record.unreachableSince)).toBe(true);
+          yield* Effect.yieldNow;
+          order.length = 0;
+          h.peer.state.reachable = true;
+          yield* TestClock.adjust(Duration.minutes(2));
+          yield* bridge.pollOnce;
+          expect(order.slice(0, 5)).toEqual(between);
+          expect((yield* store.list).some((record) => record.unreachableSince)).toBe(false);
+        }),
+      );
+    }),
+  );
+
   it.effect("preserves the observed phase after one failed poll and delivers on reconnect", () =>
     Effect.gen(function* () {
       const h = harness();
@@ -3905,12 +3954,16 @@ describe("RemoteAgentBridge machine health", () => {
         expect(h.peer.commands).toEqual([]);
         const ids = h.appended.flatMap((command) =>
           command.type === "thread.activity.append" &&
-          command.activity.kind === "agent-send.waiting"
-            ? [command.commandId]
+          /^(agent-send|user-message)\.waiting$/.test(command.activity.kind)
+            ? [`${command.activity.kind} ${command.commandId}`]
             : [],
         );
         expect(new Set(ids)).toEqual(
-          new Set(["cp-queued-waiting:attempted", "cp-queued-waiting:decided"]),
+          new Set([
+            "agent-send.waiting cp-queued-waiting:attempted",
+            // The user wrote this one, so their chat shows it.
+            "user-message.waiting cp-queued-waiting:decided",
+          ]),
         );
       }),
   );

@@ -7,7 +7,7 @@ import { useEffect, useEffectEvent, useMemo, useRef } from "react";
 import { AppState } from "react-native";
 
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useThreadShells } from "../../state/entities";
+import { useProjects, useThreadShells } from "../../state/entities";
 import { getThreadVisitMap } from "../../state/thread-visits";
 import { environmentThreads } from "../../state/threads";
 import { useWorkspaceState } from "../../state/workspace";
@@ -72,6 +72,7 @@ function pushTarget(request: Notifications.NotificationRequest): PrefetchTarget 
 
 export function ThreadPrefetchWorker() {
   const threads = useThreadShells();
+  const projects = useProjects();
   const { environments } = useWorkspaceState();
   const loadedHosts = useMemo(() => {
     const hosts = new Set<EnvironmentId>();
@@ -91,6 +92,7 @@ export function ThreadPrefetchWorker() {
   const warm = useEffectEvent((connected: string, limit: number) => {
     queue.enqueue(
       selectPrefetchTargets({
+        projects,
         threads,
         lastVisitedAtByKey: getThreadVisitMap(),
         connectedEnvironmentIds: new Set(connected.split(",") as EnvironmentId[]),

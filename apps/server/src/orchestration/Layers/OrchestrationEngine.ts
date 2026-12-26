@@ -1,4 +1,5 @@
-import { instructionBlock } from "../coordinatorInstruction.ts";
+import { instructionBlock, managerTurnUndone } from "../coordinatorInstruction.ts";
+import { queuedManagerClaim } from "../undeliveredSends.ts";
 import { agentStartBlock } from "../sessionStop.ts";
 import { restartAllowedByStop } from "../restartStop.ts";
 import { isProgressQuestion } from "../progressClarification.ts";
@@ -25,6 +26,7 @@ import {
 import { isActiveManager } from "../../agentMachines/remoteAgentState.ts";
 import { remoteManagerCreation } from "../../agentMachines/remoteManager.ts";
 import {
+  confirmedPlacement,
   PlacedManagerAuthority,
   type ValidatedPlacedManager,
 } from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
@@ -102,6 +104,7 @@ import {
   REGISTRY_RETRY_PREFIX,
   agentDeliveryStartId,
   isAgentPushMessageId,
+  isDeliveryReport,
 } from "../agentProtocol.ts";
 import { currentHandoffs } from "../handoffRecovery.ts";
 import { makeStatusPlacements } from "../../agentMachines/statusPlacements.ts";
@@ -109,6 +112,7 @@ import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreato
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { recordWaitingStart } from "../waitingStarts.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -151,6 +155,7 @@ interface CommandEnvelope {
   additionalAgentResults: readonly MessageId[];
   handedOver: { readonly from: ThreadId; readonly claim: string } | undefined;
   canceledPushSequence: number | undefined;
+  resendsWaitingStart: boolean;
   restartPreparation: NonNullable<
     Parameters<OrchestrationEngineShape["dispatch"]>[1]
   >["restartPreparation"];
@@ -784,6 +789,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           managerSettlement,
           verifiedManager,
           command: envelope.command,
+          resendsWaitingStart: envelope.resendsWaitingStart,
           readModel: commandReadModelStore.getReadModel(),
           ...(verifiedPlacements ? { placements: verifiedPlacements } : {}),
           ...(handoffActivities ? { handoffActivities } : {}),
@@ -920,6 +926,11 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                       = ${command.session.status === "stopped" ? 0 : 1}
                     AND NOT EXISTS (SELECT 1 FROM projection_turns newer
                       WHERE newer.thread_id=s.thread_id AND newer.turn_id IS NULL AND newer.state='pending'
+                        -- Proven unsent, so it is sent once this turn runs again.
+                        AND NOT EXISTS (SELECT 1 FROM waiting_turn_starts unsent
+                          WHERE unsent.thread_id=newer.thread_id
+                            AND unsent.message_id=newer.pending_message_id
+                            AND unsent.handed_over_at IS NULL)
                         AND NOT EXISTS (
                           SELECT 1 FROM projection_turns active
                           JOIN projection_thread_messages m ON m.thread_id=active.thread_id
@@ -954,7 +965,8 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   } as const;
                 // Same-turn steering has an acceptance receipt instead of turn.started.
                 // Under this writer lock every remaining pending row passed the exact
-                // receipt check above. Never let a resumed turn adopt the steer as its root.
+                // receipt check above or waits to be sent. Never let a resumed turn adopt
+                // either as its root.
                 yield* sql`DELETE FROM projection_turns WHERE thread_id=${command.threadId}
                   AND turn_id IS NULL AND state='pending'`;
                 yield* restart.persist;
@@ -1039,6 +1051,25 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   }
                 }
 
+                const ownClaim =
+                  command.type === "thread.turn.start"
+                    ? queuedManagerClaim({ threadId: command.threadId, messageId: id })
+                    : null;
+                if (ownClaim !== null && command.message.source?.kind === "agent") {
+                  const undone = yield* managerTurnUndone(
+                    sql,
+                    ownClaim,
+                    command.message.source.threadId ?? "",
+                  );
+                  if (undone) {
+                    staleResultBatch = true;
+                    return yield* new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: undone.detail + " Nothing was sent.",
+                    });
+                  }
+                }
+
                 // The sender's own check can be stale by now, or predate this rule.
                 // A deferral leaves no receipt, so the same delivery can start later.
                 const sender = command.message.source;
@@ -1049,11 +1080,14 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   !recovery &&
                   !phaseTurn
                 ) {
+                  const report = isDeliveryReport(id, command.threadId);
                   const blocked = yield* agentStartBlock(
                     sql,
                     command.threadId,
-                    isAgentPushMessageId(id) ||
+                    report ||
+                      isAgentPushMessageId(id) ||
                       id.startsWith(`cp-remote-send:${command.threadId}:result:`),
+                    report,
                   );
                   if (blocked) return yield* new AgentCapacityDeferred({ detail: blocked.detail });
                 }
@@ -1131,6 +1165,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               }
               if (
                 command.type === "thread.turn.start" &&
+                !envelope.resendsWaitingStart &&
                 command.message.messageId.startsWith(
                   "cp-send:" + command.threadId + ":managed-v2:",
                 ) &&
@@ -1176,7 +1211,10 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 if (
                   !record ||
                   !manager.project.assistant ||
-                  !isActiveManager(record, manager.project.assistant.coordinatorThreadId) ||
+                  !isActiveManager(
+                    manager.claimed ? confirmedPlacement(record) : record,
+                    manager.project.assistant.coordinatorThreadId,
+                  ) ||
                   record.homeProjectId !== manager.project.id ||
                   record.machineId !== manager.machineId ||
                   record.peerProjectId !== manager.peerProjectId ||
@@ -1645,6 +1683,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 yield* commandReadModelStore.stageEvent(stagedReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
+                yield* recordWaitingStart(sql, savedEvent, envelope.resendsWaitingStart);
                 yield* recordPhaseEvent(
                   sql,
                   savedEvent,
@@ -1956,6 +1995,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           additionalAgentResults: options?.additionalAgentResults ?? [],
           handedOver: options?.handedOver,
           canceledPushSequence: options?.canceledPushSequence,
+          resendsWaitingStart: options?.resendsWaitingStart === true,
           restartPreparation: options?.restartPreparation,
           movePermit,
           result,

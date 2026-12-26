@@ -22,7 +22,7 @@ import { OrchestrationEventStoreLive } from "../persistence/Layers/Orchestration
 import { DatabaseRetention, DatabaseRetentionLive } from "../persistence/DatabaseRetention.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
-import { recoverUnadoptedAsks } from "./AgentCompletionReactor.ts";
+import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -43,6 +43,14 @@ const runtime = OrchestrationEngineLive.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-lost-user-turns-" })),
   Layer.provideMerge(NodeServices.layer),
 );
+
+/** Recovers starts from a release that kept no `waiting_turn_starts`, as after an upgrade. */
+const recoverUnadoptedAsks = (live: ReadonlySet<ThreadId>) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DELETE FROM waiting_turn_starts`;
+    yield* AgentCompletionReactor.recoverUnadoptedAsks(live);
+  });
 
 const createdAt = "2026-01-01T00:00:00.000Z";
 const providerInstanceId = ProviderInstanceId.make("codex");

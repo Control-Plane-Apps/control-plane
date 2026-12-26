@@ -29,6 +29,14 @@ import {
   AgentsUnavailableError,
 } from "./tools.ts";
 
+/**
+ * What a home without separate instructions says when a send is refused only for lack of them:
+ * its one refusal for everything, or a refusal about the report that started the turn.
+ * An update helps with these, not with an archived worker or a hold.
+ */
+const needsInstructions =
+  /Only a one-off agent you manage can receive this request|Sending it again in this turn will not help|another message is waiting for you/;
+
 export const callManagerHome = <A, I>(
   reach: ReachShape,
   thread: OrchestrationThreadShell,
@@ -66,7 +74,14 @@ export const callManagerHome = <A, I>(
         Effect.mapError(
           (cause) =>
             new AgentToolFailedError({
-              detail: cause.detail,
+              detail:
+                cause.unsent &&
+                operation.op === "send" &&
+                operation.input.instruction &&
+                reach.managerInstructionsFor?.(machine.id) === false &&
+                needsInstructions.test(cause.detail)
+                  ? `${cause.detail}${cause.detail.includes("Nothing was sent.") ? "" : " Nothing was sent."} ${machine.label} runs an older Control Plane, which takes only one answer to each report of a worker, and no new work in that turn. Update Control Plane on ${machine.label}. Until then, a first answer to a report can still go out with as set to answer.`
+                  : cause.detail,
               ...(cause.unsent ? { unsent: true } : {}),
             }),
         ),

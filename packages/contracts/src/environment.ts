@@ -171,6 +171,9 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   assistantStatusQuestions: Schema.optionalKey(Schema.Boolean),
   /** Supports verified manager placement on this peer. Absence means unsupported. */
   remoteManagerV1: Schema.optionalKey(Schema.Boolean),
+  /** Claims and counts the instructions of managers placed on linked machines. An older
+      home takes only one message to each worker within a conversation. */
+  managerInstructions: Schema.optionalKey(Schema.Boolean),
   /** Server stores personal Tasks (`tasks` on the shell snapshot). Absent on older
       and upstream servers, so clients hide Tasks. */
   tasks: Schema.optionalKey(Schema.Boolean),

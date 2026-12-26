@@ -14,6 +14,8 @@ export { REACH_ROUTE_PATH } from "../agentMachines/AgentMachineClient.ts";
 class ReachOpError extends Schema.TaggedError<ReachOpError>()("ReachOpError", {
   detail: Schema.String,
   unsent: Schema.optionalKey(Schema.Literal(true)),
+  retry: Schema.optionalKey(Schema.Literal(true)),
+  uncertain: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -23,6 +25,10 @@ class ReachOpError extends Schema.TaggedError<ReachOpError>()("ReachOpError", {
 /** `unsent`: the operation was refused before anything was delivered, so it may be repeated. */
 export const opFailed = (detail: string, unsent = false) =>
   new ReachOpError({ detail, ...(unsent ? { unsent: true } : {}) });
+
+/** The operation never began, for a reason that can pass: the same request may be tried again. */
+export const opNotStarted = (detail: string) =>
+  new ReachOpError({ detail, unsent: true, retry: true });
 
 /** Who on the calling server makes the call. A claim made by a holder of an operate token. */
 export const ReachCaller = Schema.Struct({
@@ -36,6 +42,7 @@ export type ReachCaller = typeof ReachCaller.Type;
 export const ReachOp = Schema.Literals([
   "describe",
   "confirm",
+  "outcome",
   "agent.peers",
   "agent.peerRelay",
   "agent.routeCheck",
@@ -107,7 +114,7 @@ export function reachBodyLimit(op: string): number {
 
 export const ReachRequest = Schema.Struct({
   op: ReachOp,
-  /** Unique per call; the callee builds its command ids from it, so a retry dedupes. */
+  /** One per logical send, kept across retries; the callee runs it once and builds its command ids from it. */
   requestId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{6,64}$/)),
   caller: ReachCaller,
   input: Schema.Unknown,
@@ -121,6 +128,12 @@ export const ReachResponse = Schema.Union([
     error: Schema.String,
     /** Nothing was delivered. Absent from servers before 0.0.142: treat as uncertain. */
     unsent: Schema.optionalKey(Schema.Literal(true)),
+    /** It never began and the id is not spent, so the same request may be tried again. */
+    retry: Schema.optionalKey(Schema.Literal(true)),
+    /** It may have been delivered all the same, so this is no refusal. */
+    uncertain: Schema.optionalKey(Schema.Literal(true)),
+    /** This machine passed it on and still finds out what became of it: ask `outcome` later. */
+    open: Schema.optionalKey(Schema.Literal(true)),
   }),
 ]);
 export type ReachResponse = typeof ReachResponse.Type;
@@ -309,11 +322,85 @@ export const ConfirmInput = Schema.Struct({
 });
 export const ConfirmResult = Schema.Struct({ sent: Schema.Boolean });
 
+/** What became of an earlier request. Servers up to 0.0.146 do not know this op and answer 400. */
+export const OutcomeInput = Schema.Struct({
+  requestId: Schema.String,
+  op: Schema.String,
+  inputHash: Schema.String,
+  /** If the request never arrived, refuse it from now on, so "not delivered" stays true. */
+  close: Schema.optionalKey(Schema.Boolean),
+});
+export type OutcomeInput = typeof OutcomeInput.Type;
+export const OutcomeResult = Schema.Union([
+  Schema.Struct({ state: Schema.Literal("done"), response: ReachResponse }),
+  Schema.Struct({
+    /**
+     * `open`: passed on, and its outcome is not known yet. `interrupted`: the server
+     * restarted while it ran. `mismatch`: the id belongs to another request.
+     */
+    state: Schema.Literals(["running", "open", "unknown", "interrupted", "mismatch"]),
+  }),
+]);
+export type OutcomeResult = typeof OutcomeResult.Type;
+
+const fieldOf = (value: unknown, key: string): unknown =>
+  typeof value === "object" && value !== null
+    ? (value as Readonly<Record<string, unknown>>)[key]
+    : undefined;
+
+/** What repeating a request means. */
+export type ReachRepeat =
+  /** Safe to ask again under a new id. */
+  | "read"
+  /** Its message ids come from the request id, so running it again delivers nothing twice. */
+  | "message"
+  /** Must run once. */
+  | "once"
+  /** Neither recorded nor repeated. */
+  | null;
+
+export function reachRepeat(op: ReachOp, input: unknown): ReachRepeat {
+  switch (op) {
+    case "thread.find":
+      return "read";
+    case "thread.send":
+    case "assistant.note":
+    case "task.deliver":
+    case "ask":
+      return "message";
+    case "agent.peerRelay":
+      return reachRepeat("agent.peers", fieldOf(fieldOf(input, "original"), "input"));
+    case "agent.peers":
+    case "agent.movedPeers":
+      switch (fieldOf(input, "action")) {
+        case "list":
+        case "read":
+        // Bound to its revision: the same receipt again answers the same.
+        case "receipt":
+          return "read";
+        case "message":
+          return "message";
+        // Its id comes from the question, so running it again delivers nothing twice.
+        case "answer":
+          return fieldOf(input, "check") === true ? "read" : "message";
+        case "manage": {
+          const operation = fieldOf(fieldOf(input, "operation"), "op");
+          return operation === "list" || operation === "read" ? "read" : "once";
+        }
+        default:
+          return null;
+      }
+    default:
+      return null;
+  }
+}
+
 /**
  * Ops that act for the caller. The callee runs them only after the caller,
  * reached over the callee's own pinned link, confirms it sent the request.
  */
 export const REACH_VERIFIED_OPS: ReadonlySet<string> = new Set([
+  "outcome",
   "agent.peers",
   "agent.peerRelay",
   "agent.routeCheck",

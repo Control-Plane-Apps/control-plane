@@ -11,6 +11,7 @@ import {
   LEGACY_PEER_CREATED_AT_WINDOW_MS,
   REMOTE_START_GRACE_MS,
   judgeRequest,
+  REPEATED_REQUEST_GRACE_MS,
   matchesLifecyclePeerCreatedAt,
   remotePhase,
   remoteReadTurns,
@@ -114,6 +115,24 @@ describe("judgeRequest", () => {
 
   it("waits while the new turn is running", () => {
     expect(judge(view({ latestTurn: turn("turn-1", "running") }))).toEqual({ kind: "waiting" });
+  });
+
+  it("ends a repeated request once a turn took the message, or when a reset hides that turn", () => {
+    const later = "2026-01-01T12:00:05.000Z";
+    const old = turn("turn-0", "completed");
+    const repeated = (latestTurn: PeerThreadView["latestTurn"], sentAgeMs = 0) =>
+      judgeRequest({
+        baselineTurnId: "turn-0",
+        thread: view({ latestTurn, latestUserMessageAt: later }),
+        sentAgeMs,
+        repeated: true,
+      }).kind;
+    expect(repeated(old)).toBe("waiting");
+    expect(repeated(turn("turn-0", "completed", later))).toBe("done");
+    // The message joined a turn that was already running.
+    expect(repeated({ ...old, completedAt: "2026-01-01T12:00:06.000Z" })).toBe("done");
+    expect(repeated(null, REPEATED_REQUEST_GRACE_MS)).toBe("waiting");
+    expect(repeated(null, REPEATED_REQUEST_GRACE_MS + 1)).toBe("done");
   });
 
   it("reads a session error with no new turn as a start failure at once", () => {

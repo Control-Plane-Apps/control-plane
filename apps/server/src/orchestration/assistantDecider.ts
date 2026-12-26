@@ -24,6 +24,7 @@ import type * as PlatformError from "effect/PlatformError";
 
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { withEventBase, type PlannedOrchestrationEvent } from "./eventBase.ts";
+import { isProjectQuestion } from "./projectQuestions.ts";
 import { mergeSchedules } from "./scheduleDecider.ts";
 import { withoutLapsedOptIns } from "./statusDecider.ts";
 
@@ -142,8 +143,9 @@ export function requireAgentCreator(
 
 /**
  * A request names the thread its result goes to: another live thread of the
- * target's Project. A coordinator never owes a result, so it takes no requests,
- * and a pushed result is never a request, so a pushed turn never pushes onward.
+ * target's Project. A coordinator takes requests only from the user's Assistant
+ * and from the coordinator of another Project. A pushed result is never a
+ * request, so a pushed turn never pushes onward.
  * Pass `null` when the command reuses a stored message: it was checked when it
  * was appended.
  */
@@ -202,6 +204,18 @@ export function requireReplyTo(
       : Effect.fail(
           invariant(commandType, "Only a coordinator takes requests from another server."),
         );
+  }
+  // The coordinator of another Project asks this one; the answer goes back to it.
+  if (
+    recipient !== undefined &&
+    recipientProject !== undefined &&
+    recipient.deletedAt === null &&
+    recipient.archivedAt === null &&
+    message.source?.kind === "agent" &&
+    message.source.threadId === replyTo &&
+    isProjectQuestion({ project: recipientProject, thread: recipient }, { project, thread: target })
+  ) {
+    return Effect.void;
   }
   if (assistantThreadRole(project, threadId) === "coordinator") {
     return Effect.fail(invariant(commandType, "The coordinator does not take requests."));
