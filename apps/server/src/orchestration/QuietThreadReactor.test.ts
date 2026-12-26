@@ -21,6 +21,7 @@ import { expect, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
+  MessageId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
@@ -34,6 +35,7 @@ import { TestClock } from "effect/testing";
 import { MemoryRemoteAgentStore } from "../agentMachines/testFixtures.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { AgentCompletionReactor } from "./AgentCompletionReactor.ts";
+import { answerRule, PROJECT_QUESTION_START, SHOWN_ANSWER_RULE } from "./answerMarks.ts";
 import * as recovery from "./interruptedRecoveryFixture.ts";
 import {
   cleanQuietStorage,
@@ -228,6 +230,51 @@ for (const scenario of ["provider", "human Stop"] as const) {
     ),
   );
 }
+it.effect("shows a question from another Project without the instructions about marks", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(NOW));
+    const engine = yield* setup;
+    yield* Effect.gen(function* () {
+      const launch = yield* QuietThreadReactor;
+      yield* launch;
+      yield* TestClock.adjust("1 second");
+      const messageId = MessageId.make("question-1a2b3c4d");
+      const text = (rule: string) =>
+        `${PROJECT_QUESTION_START}Pricing". It is not from the user. ${rule}\n\nWhich layout?`;
+      yield* engine.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make("question"),
+        threadId: COORDINATOR,
+        message: {
+          messageId,
+          text: text(answerRule(messageId)),
+          attachments: [],
+          source: { kind: "agent", threadTitle: "Pricing", quietOrigin: true },
+        },
+        createdAt: NOW,
+      });
+      yield* TestClock.adjust("1 minute");
+      const events = yield* Stream.runCollect(engine.readEvents(0, 100));
+      const shown = events.flatMap((event) =>
+        event.type === "thread.meta-updated" ? (event.payload.quietThread?.activity ?? []) : [],
+      );
+      expect(shown.at(-1)).toMatchObject({ messageId, result: text(SHOWN_ANSWER_RULE) });
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(AgentCompletionReactor, {
+        recoverWaitingStarts: () => Effect.void,
+        start: () => Effect.void,
+        drain: Effect.void,
+        enqueueProject: () => Effect.void,
+      }),
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(recovery.EngineLayer, ServerSettings.layerTest(), MemoryRemoteAgentStore),
+    ),
+  ),
+);
 it.effect("recovers retained history into a fresh sidecar without rewriting events", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
