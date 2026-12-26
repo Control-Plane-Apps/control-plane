@@ -550,7 +550,11 @@ describe("RemoteAgentBridge delivery", () => {
               expect(restarted.peer.commands.map((c) => c.commandId)).toEqual(
                 refuseStep ? ids.slice(0, h.peer.commands.length) : ids,
               );
-              expect(restarted.pushes()).toEqual([]);
+              expect(restarted.pushes()).toHaveLength(refuseStep ? 0 : 1);
+              if (!refuseStep)
+                expect(restarted.pushes()[0]!.message.text).toMatch(
+                  /did not run[^]*was stopped[^]*Follow up/,
+                );
             }),
           );
         }
@@ -2509,12 +2513,12 @@ describe("RemoteAgentBridge routing", () => {
           yield* bridge.pollOnce;
           expect(h.peer.commands).toEqual([]);
           expect(Option.getOrThrow(yield* store.get("remote-1")).queuedSends).toEqual([]);
-          expect(h.appended).toContainEqual(
-            expect.objectContaining({
+          expect(h.pushes()).toMatchObject([
+            {
               threadId: COORDINATOR,
-              activity: expect.objectContaining({ kind: "agent-send.dropped" }),
-            }),
-          );
+              message: { text: expect.stringContaining("Use the first option") },
+            },
+          ]);
         }),
       );
     }),
@@ -2899,6 +2903,10 @@ describe("RemoteAgentBridge routing", () => {
                     ),
                     source: { threadId: "child", threadTitle: "Helper" },
                   },
+                },
+                {
+                  threadId: COORDINATOR,
+                  message: { text: expect.stringMatching(/did not run[^]*was stopped[^]*Next\./) },
                 },
               ]);
             }),
@@ -3425,13 +3433,9 @@ describe("RemoteAgentBridge routing", () => {
         }),
       );
       expect(h.peer.commands).toEqual([]);
-      expect(
-        h.appended.filter(
-          (command) =>
-            command.type === "thread.activity.append" &&
-            command.activity.kind === "agent-send.dropped",
-        ),
-      ).toHaveLength(1);
+      expect(h.pushes()).toMatchObject([
+        { threadId: COORDINATOR, message: { text: expect.stringContaining("another manager") } },
+      ]);
     }),
   );
 
@@ -3950,12 +3954,16 @@ describe("RemoteAgentBridge machine health", () => {
         expect(h.peer.commands).toEqual([]);
         const ids = h.appended.flatMap((command) =>
           command.type === "thread.activity.append" &&
-          command.activity.kind === "agent-send.waiting"
-            ? [command.commandId]
+          /^(agent-send|user-message)\.waiting$/.test(command.activity.kind)
+            ? [`${command.activity.kind} ${command.commandId}`]
             : [],
         );
         expect(new Set(ids)).toEqual(
-          new Set(["cp-queued-waiting:attempted", "cp-queued-waiting:decided"]),
+          new Set([
+            "agent-send.waiting cp-queued-waiting:attempted",
+            // The user wrote this one, so their chat shows it.
+            "user-message.waiting cp-queued-waiting:decided",
+          ]),
         );
       }),
   );

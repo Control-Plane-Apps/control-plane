@@ -1371,6 +1371,7 @@ const make = Effect.gen(function* () {
       if (agent.waitId !== waitId || agent.handoff) return yield* stale();
       const status = yield* waitingStatus(agent, waitId);
       if (!status.canResume) return yield* new AgentMachinesError({ detail: status.detail });
+      const availableSince = DateTime.formatIso(yield* DateTime.now);
       const updated = Option.getOrNull(
         yield* store
           .update(threadId, (current) =>
@@ -1381,6 +1382,7 @@ const make = Effect.gen(function* () {
               ? {
                   ...current,
                   waitId: null,
+                  availableSince,
                   lastResumedWaitId: waitId,
                   resumeCheckpoint: agent.workspaceCheckpoint ?? null,
                 }
