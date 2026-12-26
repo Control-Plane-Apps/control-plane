@@ -58,6 +58,18 @@ export const RemoteAgentQueuedSend = Schema.Struct({
   capacityDeferred: Schema.optionalKey(Schema.Literal(true)),
   /** The owner's later message replaced this one. It never starts, and its sender is told. */
   superseded: Schema.optionalKey(Schema.Literal(true)),
+  /**
+   * Why this can never be delivered. Always set with `superseded`, which an older
+   * server also refuses to start. `notice` names the one report that lists it.
+   */
+  failure: Schema.optionalKey(
+    Schema.Struct({
+      reason: Schema.String,
+      notice: Schema.String,
+      /** An attempt may have arrived, so nobody may say that it did not run. */
+      uncertain: Schema.optionalKey(Schema.Literal(true)),
+    }),
+  ),
   /** The settle time this was sent after. Only such a message may wake the agent. */
   wakes: Schema.optionalKey(Schema.String),
   /** This result goes to the coordinator, because its manager was stopped or settled first. */
@@ -233,6 +245,8 @@ export const RemoteAgentRecord = Schema.Struct({
   notifiedCoordinatorId: Schema.optionalKey(Schema.String),
   notifiedWaitId: Schema.optionalKey(Schema.String),
   waitId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** When this agent could take work again after being busy, held or out of reach. */
+  availableSince: Schema.optionalKey(Schema.String),
   /** A transported outage hold requires explicit resolution, even after reconnect. */
   preservedMoveWaitId: Schema.optionalKey(Schema.String),
   resumeCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),

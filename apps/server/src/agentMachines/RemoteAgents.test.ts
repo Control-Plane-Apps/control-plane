@@ -11,6 +11,7 @@ import {
   MessageId,
   type OrchestrationThreadDetailPage,
 } from "@cp/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as TestClock from "effect/testing/TestClock";
 import * as Schema from "effect/Schema";
@@ -35,7 +36,8 @@ import {
 import { linkedCreationTime } from "../orchestration/linkedCreation.ts";
 import { canonicalizeClientCommandTimestamps } from "../orchestration/Normalizer.ts";
 import { linkTokenSubject } from "./linkToken.ts";
-import { PeerError } from "./AgentMachineClient.ts";
+import { PEER_REQUEST_TIMEOUT, PeerError, TURN_DISPATCH_TIMEOUT } from "./AgentMachineClient.ts";
+import { withSendDeadline } from "./patientShell.ts";
 import { AgentMachines } from "./AgentMachines.ts";
 import {
   RemoteAgentError,
@@ -111,7 +113,7 @@ const harness = (
     afterDispatch?: () => Effect.Effect<void>;
     afterWorkspace?: () => void;
     afterShell?: (machineId: string) => void;
-    duringShell?: () => Effect.Effect<unknown>;
+    duringShell?: () => Effect.Effect<unknown, PeerError>;
     coordinator?: () => ThreadId | undefined;
   },
   agentTurns?: OrchestrationThreadDetailPage["agentTurns"],
@@ -616,9 +618,14 @@ describe("remote revision delivery", () => {
         expect(queued.peerReceipts).toHaveLength(1);
         peer.threads.set(child.threadId, live);
         const settled = { ...live, settledAt: later };
-        yield* Effect.flip(remote.startQueued(queued, settled));
+        expect(yield* Effect.flip(remote.startQueued(queued, settled))).toMatchObject({
+          final: true,
+        });
         expect(peer.commands).toEqual([]);
-        expect(yield* store.list).toEqual([queued]);
+        expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toMatchObject([
+          { superseded: true, failure: { reason: expect.stringContaining("settled") } },
+        ]);
+        yield* store.put(queued);
         yield* remote.startQueued(queued, live);
         expect(peer.commands).toHaveLength(1);
         expect(Option.getOrThrow(yield* store.get(child.threadId)).queuedSends).toEqual([]);
@@ -730,10 +737,16 @@ describe("remote revision delivery", () => {
                     queuedSends: saved.queuedSends.map((q) => ({ ...q, baselineTurnId: null })),
                   }
                 : saved;
-              const refuse = Effect.fnUntraced(function* (current: RemoteAgentRecord) {
+              const refuse = Effect.fnUntraced(function* (
+                current: RemoteAgentRecord,
+                final = false,
+              ) {
                 yield* store.put(current);
-                yield* Effect.flip(remote.startQueued(current, original));
-                expect(yield* store.list).toEqual([current]);
+                const error = yield* Effect.flip(remote.startQueued(current, original));
+                expect(error.final ?? false).toBe(final);
+                if (final)
+                  expect((yield* store.list)[0]?.queuedSends).toMatchObject([{ superseded: true }]);
+                else expect(yield* store.list).toEqual([current]);
                 expect(peer.commands).toEqual([]);
               });
               peer.threads.set(record.threadId, original);
@@ -741,15 +754,21 @@ describe("remote revision delivery", () => {
               yield* refuse(queued);
               replaceAfterRead = false;
               yield* refuse(queued);
-              yield* refuse({
-                ...queued,
-                ...(legacy ? { createdAt: later } : { peerCreatedAt: TEST_NOW }),
-              });
+              yield* refuse(
+                {
+                  ...queued,
+                  ...(legacy ? { createdAt: later } : { peerCreatedAt: TEST_NOW }),
+                },
+                true,
+              );
               peer.threads.set(record.threadId, original);
-              yield* refuse({
-                ...queued,
-                queuedSends: queued.queuedSends.map(({ revisionPlacement: _old, ...q }) => q),
-              });
+              yield* refuse(
+                {
+                  ...queued,
+                  queuedSends: queued.queuedSends.map(({ revisionPlacement: _old, ...q }) => q),
+                },
+                true,
+              );
               yield* store.put(queued);
               yield* remote.startQueued(queued, original);
               expect(peer.commands).toMatchObject([
@@ -1270,6 +1289,51 @@ describe("RemoteAgents.find, list", () => {
     }),
   );
 
+  it.effect("a send to a silent machine answers its tool within half a minute", () =>
+    Effect.gen(function* () {
+      let shells = 0;
+      let started = 0;
+      // Each check takes as long as it may and gets no answer, until the machine is only slow.
+      const { peer, run } = harness({
+        bare: true,
+        duringShell: () =>
+          Effect.gen(function* () {
+            shells++;
+            const silent = (yield* Clock.currentTimeMillis) - started < 15_000;
+            yield* Effect.sleep(PEER_REQUEST_TIMEOUT);
+            if (silent) return yield* new PeerError({ kind: "timeout", detail: "No answer." });
+          }),
+        afterDispatch: () => Effect.sleep(TURN_DISPATCH_TIMEOUT),
+      });
+      const error = yield* run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const remote = yield* RemoteAgents;
+          const record = makeRecord({ lastPhase: "idle" });
+          yield* store.put(record);
+          peer.threads.set(record.threadId, makePeerThread(record.threadId));
+          const send = remote.send(record, {
+            text: "Check the total",
+            sender: { id: record.creatorThreadId, title: "Acme" },
+            replyTo: record.creatorThreadId,
+            runtimeMode: "full-access",
+          });
+          started = yield* Clock.currentTimeMillis;
+          const fiber = yield* Effect.forkChild(withSendDeadline(send).pipe(Effect.flip));
+          const clock = yield* Effect.forkChild(
+            TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+          );
+          const failed = yield* Fiber.join(fiber).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+          expect((yield* Clock.currentTimeMillis) - started).toBeLessThanOrEqual(30_000);
+          return failed;
+        }),
+      );
+      expect(shells).toBeGreaterThan(1);
+      expect(peer.commands).toEqual([]);
+      expect(error).toMatchObject({ turnRefused: true });
+    }),
+  );
+
   it.effect("keeps the observed phase during the first minute of a missed bridge poll", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
@@ -1437,7 +1501,14 @@ describe("RemoteAgents.stop", () => {
         "thread.session.stop",
       ]);
       expect(outcome.record.inFlight).toBeNull();
-      expect(outcome.record.queuedSends).toEqual([]);
+      // It never starts, and stays only until its sender was told.
+      expect(outcome.record.queuedSends).toMatchObject([
+        {
+          messageId: "q",
+          superseded: true,
+          failure: { reason: expect.stringContaining("stopped") },
+        },
+      ]);
     }),
   );
 
@@ -1539,7 +1610,13 @@ describe("RemoteAgents.stop", () => {
           state: "settled",
           stoppingAt: null,
           inFlight: null,
-          queuedSends: [],
+          queuedSends: [
+            {
+              messageId: "held",
+              superseded: true,
+              failure: { reason: expect.stringContaining("stopped") },
+            },
+          ],
         });
         expect(peer.commands.map((c) => c.type)).toEqual([
           "thread.turn.interrupt",
@@ -2093,8 +2170,8 @@ describe("placed manager follow-ups", () => {
           };
           yield* store.put(missing);
           yield* Effect.flip(remote.startQueued(missing, view));
-          yield* store.put(queued);
           yield* store.remove(owner.threadId);
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           for (const change of [
             { createdAt: "replacement", peerCreatedAt: TEST_NOW },
@@ -2103,16 +2180,20 @@ describe("placed manager follow-ups", () => {
             { peerProjectId: "replacement" },
           ]) {
             yield* store.put({ ...owner, ...change });
+            yield* store.put(queued);
             yield* Effect.flip(remote.startQueued(queued, view));
           }
           yield* store.put(owner);
           peer.threads.set(child.threadId, { ...view, pinnedAt: TEST_NOW });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(child.threadId, view);
           peer.threads.set(owner.threadId, { ...actor, pinnedAt: null });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           peer.threads.set(owner.threadId, actor);
           yield* store.put({ ...owner, stoppingAt: TEST_NOW });
+          yield* store.put(queued);
           yield* Effect.flip(remote.startQueued(queued, view));
           yield* store.put(owner);
           for (const change of [
@@ -2481,7 +2562,11 @@ describe("RemoteAgents.send and startQueued", () => {
             const failure = yield* Effect.flip(service.startQueued(queued, view));
             expect(failure.turnRefused).toBe(true);
             const saved = Option.getOrThrow(yield* store.get(queued.threadId));
-            expect(saved.queuedSends.map((item) => item.messageId)).toEqual([acceptedId]);
+            // The refused one waits last, only until the bridge has told its sender.
+            expect(saved.queuedSends).toMatchObject([
+              { messageId: acceptedId },
+              { messageId: refusedId, superseded: true, failure: { reason: failure.detail } },
+            ]);
             expect(saved.peerReceipts?.find((item) => item.messageId === refusedId)?.refusal).toBe(
               failure.detail,
             );
@@ -2502,7 +2587,12 @@ describe("RemoteAgents.send and startQueued", () => {
             );
             expect(peer.commands).toHaveLength(1);
             // A manager's follow-up releases the budget window. The same command ID is still refused.
-            yield* store.update(queued.threadId, (current) => ({ ...current, inFlight: null }));
+            yield* store.update(queued.threadId, (current) => ({
+              ...current,
+              inFlight: null,
+              // The bridge has told the sender.
+              queuedSends: current.queuedSends.filter((send) => !send.failure),
+            }));
             yield* service.send(saved, {
               text: "Next task",
               sender,
@@ -3714,8 +3804,12 @@ describe("user decision delivery", () => {
               expect(queued.queuedSends[0]?.decision?.answer).toBe(id);
               if (id !== "third")
                 yield* sql`UPDATE projection_projects SET assistant_json=json_set(assistant_json,'$.statuses[0].decision.answerMessageId','other')`;
-              yield* remote.startQueued(queued, view);
-              if (id !== "third") expect((yield* get).peerReceipts).toHaveLength(0);
+              const start = remote.startQueued(queued, view);
+              if (id === "third") yield* start;
+              else {
+                expect(yield* Effect.flip(start)).toMatchObject({ final: true });
+                expect((yield* get).peerReceipts).toHaveLength(0);
+              }
             }
             expect(peer.commands).toHaveLength(1);
             return;

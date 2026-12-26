@@ -11,9 +11,11 @@ import {
   type OrchestrationCommand,
 } from "@cp/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { TestClock } from "effect/testing";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
@@ -73,6 +75,16 @@ const request = (operation: PlacedManagerOperation): PlacedManagerRequest => ({
   operation,
 });
 
+/** Runs the clock until the effect is over. */
+const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const running = yield* Effect.forkChild(effect);
+    const clock = yield* Effect.forkChild(
+      TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+    );
+    return yield* Fiber.join(running).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+  });
+
 const fixture = Effect.gen(function* () {
   let record = makeRecord({ threadId: manager.id, manager: true });
   let live = manager;
@@ -91,6 +103,7 @@ const fixture = Effect.gen(function* () {
     AgentCreateLockLive,
     Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(EnvironmentId.make("home")) }),
     Layer.mock(AgentMachines)({
+      isReachable: () => Effect.succeed(true),
       shell: (id) =>
         Effect.gen(function* () {
           if (timeouts > 0) {
@@ -502,10 +515,10 @@ it.effect("rechecks a transient shell timeout without replaying a manager comman
     const { call, failReads, commands } = yield* fixture;
     const create = request({ op: "create", input: { title: "Agent", message: "Inspect" } });
     failReads(1);
-    yield* call(create);
+    yield* overTime(call(create));
     expect(commands.map((command) => command.type)).toEqual(["thread.create", "thread.turn.start"]);
-    failReads(2);
-    const result = yield* Effect.result(call(create));
+    failReads(100);
+    const result = yield* overTime(Effect.result(call(create)));
     expect(result).toMatchObject({ failure: { message: expect.stringContaining("timed out") } });
     expect(commands).toHaveLength(2);
   }),

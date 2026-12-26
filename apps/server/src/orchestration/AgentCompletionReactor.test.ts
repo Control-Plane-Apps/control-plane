@@ -27,6 +27,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -75,6 +76,7 @@ import {
   agentSendId,
   agentDeliveryStartId,
   agentStopId,
+  deliveryReportId,
   resumeAssignment,
 } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
@@ -468,6 +470,16 @@ const test = <A, E>(
 const T = (id: string) => TurnId.make(id);
 const M = (id: string) => MessageId.make(id);
 const A = (id: string) => ThreadId.make(id);
+
+/** Runs the clock until the effect is over. */
+const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const running = yield* Effect.forkChild(effect);
+    const clock = yield* Effect.forkChild(
+      TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+    );
+    return yield* Fiber.join(running).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+  });
 
 describe("AgentCompletionReactor", () => {
   it.effect(
@@ -3911,6 +3923,8 @@ describe("Causal agent replies", () => {
         const peer = makeFakePeer({
           refuseTurn: () => ++attempts === 1 && refused,
         });
+        // An unanswered reply is repeated under one command id, which the machine runs once.
+        const sentIds = () => new Set(peer.commands.map((command) => command.commandId));
         const linked = A("linked");
         const initial = mode === "initial" || mode === "manager-initial";
         const assignment = M(
@@ -4086,7 +4100,7 @@ describe("Causal agent replies", () => {
               peer.threads.set(linked, { ...peer.threads.get(linked)!, hasPendingApprovals: true });
             if (mode === "manager-owner")
               yield* store.update(linked, (r) => ({ ...r, creatorThreadId: f.other }));
-            const answer = f.send(COORDINATOR, linked, "Four GiB");
+            const answer = overTime(f.send(COORDINATOR, linked, "Four GiB"));
             if (mode === "manager-finished") {
               yield* answer;
               yield* store.update(linked, (r) => ({ ...r, inFlight: null }));
@@ -4118,7 +4132,7 @@ describe("Causal agent replies", () => {
               yield* answer.pipe(Effect.flip);
               yield* f.withReactor(() => Effect.void);
               yield* answer.pipe(Effect.flip);
-              assert.lengthOf(peer.commands, mode === "manager-uncertain" ? 1 : 0);
+              assert.equal(sentIds().size, mode === "manager-uncertain" ? 1 : 0);
             } else {
               yield* ask("question2", initial ? "What capacity remains?" : "Source location?");
               yield* answer;
@@ -4150,7 +4164,7 @@ describe("Causal agent replies", () => {
             return;
           }
           yield* f.send(COORDINATOR, linked, "Start another assignment").pipe(Effect.flip);
-          const answer = f.peer(COORDINATOR, linked, "The annual plan");
+          const answer = overTime(f.peer(COORDINATOR, linked, "The annual plan"));
           if (refused || mode === "cached") {
             const error = yield* f.peer(COORDINATOR, linked, "First answer").pipe(Effect.flip);
             assert.include(error.message, "Destination peer budget exhausted");
@@ -4182,9 +4196,10 @@ describe("Causal agent replies", () => {
           if (stored._tag === "None") return;
           assert.isEmpty(stored.value.queuedSends);
           assert.strictEqual(stored.value.inFlight?.messageId, assignment);
-          assert.lengthOf(peer.commands, allowed || mode === "uncertain" ? 1 : 0);
-          if (mode === "uncertain" || mode === "stopped" || mode === "held")
-            assert.equal(attempts, 1);
+          assert.equal(sentIds().size, allowed || mode === "uncertain" ? 1 : 0);
+          if (allowed) assert.lengthOf(peer.commands, 1);
+          if (mode === "uncertain") assert.isAbove(attempts, 1);
+          if (mode === "stopped" || mode === "held") assert.equal(attempts, 1);
           if (recover) assert.equal(attempts, mode === "cached" ? 1 : 2);
           if (mode === "held") assert.equal(stored.value.waitId, "manual");
           if (mode === "stopped") assert.equal(stored.value.stoppingAt, NOW);
@@ -4544,5 +4559,650 @@ describe("Causal agent replies", () => {
         yield* f.send(COORDINATOR, other, "Four");
         assert.lengthOf(yield* f.userMessages(other), 2);
       }).pipe(Effect.provide(RemoteAgentsLocalOnly.pipe(Layer.provideMerge(EngineLayer)))),
+  );
+});
+
+describe("queued instructions that can no longer run", () => {
+  const agent = A("instructed");
+  const prepare = Effect.gen(function* () {
+    const f = yield* makeFixture;
+    const sql = yield* SqlClient.SqlClient;
+    yield* f.createProject;
+    yield* f.createThread(agent, "Instructed", { createdBy: COORDINATOR });
+    yield* f.beginTurn(agent, T("agent-busy"));
+    const idOf = (claim: string) =>
+      M(`cp-send:${agent}:managed-v2:cp-managed-send:instruction-${claim}`);
+    /** Queues an instruction from the coordinator's running turn, as the toolkit does. */
+    const instruct = (claim: string, turn: TurnId, text = `Do ${claim}.`) =>
+      Effect.gen(function* () {
+        const createdAt = yield* f.now;
+        yield* f.dispatch({
+          type: "thread.activity.append",
+          commandId: CommandId.make(`cp-instruction:${claim}`),
+          threadId: COORDINATOR,
+          activity: {
+            id: EventId.make(claim),
+            kind: "agent-instruction.claim",
+            tone: "info",
+            summary: "Reserved a coordinator instruction",
+            payload: { target: agent },
+            turnId: turn,
+            createdAt,
+          },
+          createdAt,
+        });
+        yield* f.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(`cp-managed-send:instruction-${claim}`),
+          threadId: agent,
+          message: {
+            messageId: idOf(claim),
+            text,
+            attachments: [],
+            source: {
+              kind: "agent",
+              threadId: COORDINATOR,
+              threadTitle: "Personal",
+              replyTo: COORDINATOR,
+            },
+          },
+          createdAt,
+        });
+      });
+    const checkpoint = (turn: TurnId, status: "ready" | "error", count = 1) =>
+      Effect.gen(function* () {
+        const createdAt = yield* f.now;
+        yield* f.dispatch({
+          type: "thread.turn.diff.complete",
+          commandId: CommandId.make(f.nextId("diff")),
+          threadId: COORDINATOR,
+          turnId: turn,
+          completedAt: createdAt,
+          checkpointRef: CheckpointRef.make(`refs/test/${turn}`),
+          status,
+          files: [],
+          checkpointTurnCount: count,
+          createdAt,
+        });
+      });
+    /** Undoes every turn of this thread after its first `count`, as a rewind does. */
+    const rewind = (count: number, threadId = COORDINATOR) =>
+      f.dispatch({
+        type: "thread.revert.complete",
+        commandId: CommandId.make(f.nextId("rewind")),
+        threadId,
+        turnCount: count,
+        createdAt: NOW,
+      });
+    const dropped = sql<{ id: string }>`
+      SELECT json_extract(payload_json,'$.messageId') AS id FROM projection_thread_activities
+      WHERE thread_id=${agent} AND kind='agent-send.dropped' ORDER BY rowid
+    `.pipe(Effect.map((rows) => rows.map((row) => row.id)));
+    const notices = f
+      .userMessages(COORDINATOR)
+      .pipe(Effect.map((rows) => rows.filter((row) => row.id.includes(":undelivered"))));
+    const pass = f.withReactor(() => Effect.void);
+    return { ...f, sql, idOf, instruct, checkpoint, rewind, dropped, notices, pass };
+  });
+  /** On a database this version has run on before. */
+  const setup = prepare.pipe(Effect.tap((f) => f.pass));
+
+  test(
+    "a refused head is dropped once with one report, and the next one runs",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "", "error", "Overloaded");
+      yield* f.beginTurn(COORDINATOR, T("c2"));
+      yield* f.instruct("two", T("c2"));
+      yield* f.endTurn(COORDINATOR, T("c2"), "Sent.");
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      yield* f.pass;
+      yield* f.pass;
+      assert.deepStrictEqual(yield* f.dropped, [f.idOf("one")]);
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("one")), 0);
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("two")), 1);
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 1);
+      assert.match(
+        notices[0]!.text,
+        /This message did not run[^]*Do one\.[^]*in order[^]*Do two\./,
+      );
+    }),
+  );
+
+  test(
+    "a restart between the refusal and its report sends one report with the same list",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.instruct("two", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "", "interrupted");
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      // Every write after the recorded list fails, as if the server stopped there.
+      yield* f.sql.unsafe(`CREATE TEMP TRIGGER crash BEFORE INSERT ON main.orchestration_events
+        WHEN NEW.command_id GLOB '*:undelivered' BEGIN SELECT RAISE(ABORT,'stopped'); END`);
+      yield* f.pass;
+      assert.isEmpty(yield* f.notices);
+      assert.isEmpty(yield* f.dropped);
+      yield* f.sql.unsafe("DROP TRIGGER crash");
+      yield* f.pass;
+      yield* f.pass;
+      assert.lengthOf(yield* f.notices, 1);
+      assert.match((yield* f.notices)[0]!.text, /None of these 2 messages ran[^]*Do one[^]*Do two/);
+      assert.sameMembers(yield* f.dropped, [f.idOf("one"), f.idOf("two")]);
+    }),
+  );
+
+  for (const when of ["idle", "running", "restarted"] as const)
+    test(
+      `undoing the turn that sent instructions reports them once, and the rest run (${when})`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        yield* f.beginTurn(COORDINATOR, T("c1"));
+        yield* f.instruct("kept", T("c1"));
+        yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+        yield* f.checkpoint(T("c1"), "ready", 1);
+        yield* f.beginTurn(COORDINATOR, T("c2"));
+        yield* f.instruct("one", T("c2"));
+        yield* f.instruct("two", T("c2"));
+        if (when !== "running") {
+          yield* f.endTurn(COORDINATOR, T("c2"), "Sent.");
+          yield* f.checkpoint(T("c2"), "ready", 2);
+        }
+        yield* f.rewind(1);
+        yield* f.beginTurn(COORDINATOR, T("c3"));
+        yield* f.instruct("later", T("c3"));
+        yield* f.endTurn(COORDINATOR, T("c3"), "Sent.");
+        // The user's own message in the agent's thread is no one's instruction.
+        yield* f.startTurn(agent, M("user-own"));
+        yield* f.beginTurn(agent, T("own"));
+        yield* f.endTurn(agent, T("own"), "Hello.");
+        yield* f.pass;
+        assert.strictEqual(yield* f.turnStartsOf(f.idOf("kept")), 1);
+        yield* f.finishTurn(agent, T("kept"), "Done.");
+        if (when === "restarted") {
+          yield* f.sql.unsafe(`CREATE TEMP TRIGGER crash BEFORE INSERT ON main.orchestration_events
+            WHEN NEW.command_id GLOB '*:undelivered' BEGIN SELECT RAISE(ABORT,'stopped'); END`);
+          yield* f.pass;
+          assert.isEmpty(yield* f.notices);
+          yield* f.sql.unsafe("DROP TRIGGER crash");
+        }
+        yield* f.pass;
+        yield* f.pass;
+        const notices = yield* f.notices;
+        assert.lengthOf(notices, 1);
+        assert.match(
+          notices[0]!.text,
+          /None of these 2 messages ran[^]*was undone[^]*Do one\.[^]*was undone[^]*Do two\.[^]*in order[^]*Do later\./,
+        );
+        assert.sameMembers(yield* f.dropped, [f.idOf("one"), f.idOf("two")]);
+        for (const claim of ["one", "two"])
+          assert.strictEqual(yield* f.turnStartsOf(f.idOf(claim)), 0);
+        assert.strictEqual(yield* f.turnStartsOf(f.idOf("later")), 1);
+        assert.include(
+          (yield* f.userMessages(agent)).map((message) => message.id),
+          "user-own",
+        );
+      }),
+    );
+
+  test(
+    "undoing a manager's turn does not block what it queued or what waits behind it",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      const manager = A("undone-manager");
+      yield* f.createThread(manager, "Manager", { pinned: true, createdBy: COORDINATOR });
+      yield* f.beginTurn(manager, T("m1"));
+      const id = M(`cp-send:${agent}:managed-v2:cp-managed-send:from-manager`);
+      yield* f.dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make("cp-managed-send:from-manager"),
+        threadId: agent,
+        message: {
+          messageId: id,
+          text: "From the manager.",
+          attachments: [],
+          source: { kind: "agent", threadId: manager, threadTitle: "Manager" },
+        },
+        createdAt: yield* f.now,
+      });
+      yield* f.endTurn(manager, T("m1"), "Sent.");
+      yield* f.rewind(0, manager);
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(id), 1);
+      yield* f.finishTurn(agent, T("managed"), "Done.");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("one")), 1);
+      assert.isEmpty(yield* f.dropped);
+    }),
+  );
+
+  for (const status of ["ready", "error"] as const)
+    test(
+      `a failed turn stays eligible until its checkpoint says how it ended (${status})`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        yield* f.beginTurn(COORDINATOR, T("c1"));
+        yield* f.instruct("one", T("c1"));
+        // The provider reports an error while the turn goes on, then the turn ends.
+        yield* f.setSession(COORDINATOR, "error", T("c1"), "Overloaded");
+        yield* f.setSession(COORDINATOR, "ready", null);
+        yield* f.endTurn(agent, T("agent-busy"), "");
+        yield* f.pass;
+        assert.isEmpty(yield* f.dropped);
+        assert.strictEqual(yield* f.turnStartsOf(f.idOf("one")), 0);
+        yield* f.checkpoint(T("c1"), status);
+        yield* f.pass;
+        assert.strictEqual(yield* f.turnStartsOf(f.idOf("one")), status === "ready" ? 1 : 0);
+        assert.lengthOf(yield* f.dropped, status === "ready" ? 0 : 1);
+        assert.lengthOf(yield* f.notices, status === "ready" ? 0 : 1);
+      }),
+    );
+
+  test(
+    "a failed turn without a checkpoint becomes final after five minutes",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "", "error", "Overloaded");
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      yield* f.pass;
+      assert.isEmpty(yield* f.dropped);
+      yield* TestClock.adjust("6 minutes");
+      yield* f.pass;
+      assert.deepStrictEqual(yield* f.dropped, [f.idOf("one")]);
+    }),
+  );
+
+  test(
+    "a turn its session still holds after an error is not over, however long it takes",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      // A runtime error keeps the turn, which goes on.
+      yield* f.setSession(COORDINATOR, "error", T("c1"), "Overloaded");
+      yield* TestClock.adjust("6 minutes");
+      yield* f.pass;
+      assert.isEmpty(yield* f.dropped);
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      yield* f.checkpoint(T("c1"), "ready");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(f.idOf("one")), 1);
+      assert.isEmpty(yield* f.dropped);
+      assert.isEmpty(yield* f.notices);
+    }),
+  );
+
+  test(
+    "reports for one recipient share a turn",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      for (const claim of ["one", "two", "three", "four", "five"]) {
+        yield* f.startTurn(agent, M(`user-${claim}`));
+        yield* f.beginTurn(agent, T(`busy-${claim}`));
+        yield* f.beginTurn(COORDINATOR, T(`c-${claim}`));
+        yield* f.instruct(claim, T(`c-${claim}`));
+        yield* f.endTurn(COORDINATOR, T(`c-${claim}`), "Sent.");
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId: agent,
+          createdAt: yield* f.now,
+        });
+        yield* f.endTurn(agent, T(`busy-${claim}`), "", "stopped");
+      }
+      yield* f.pass;
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 5);
+      const started = yield* Effect.forEach(notices, ({ id }) => f.turnStartsOf(M(id)));
+      assert.deepStrictEqual(started, [1, 0, 0, 0, 0]);
+      const [shared] = yield* f.sql<{ count: number }>`
+        SELECT count(*) AS count FROM orchestration_command_receipts
+        WHERE status='accepted' AND ${f.sql.in(
+          "command_id",
+          notices.map(({ id }) => agentDeliveryStartId(M(id))),
+        )}`;
+      assert.strictEqual(shared?.count, 5);
+      yield* f.finishTurn(COORDINATOR, T("read"), "Noted.");
+      yield* f.pass;
+      assert.deepStrictEqual(
+        yield* Effect.forEach(notices, ({ id }) => f.turnStartsOf(M(id))),
+        [1, 0, 0, 0, 0],
+      );
+    }),
+  );
+
+  test(
+    "a report about undelivered messages never wakes a stopped coordinator",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      for (const [threadId, turn] of [
+        [agent, T("agent-busy")],
+        [COORDINATOR, T("c1")],
+      ] as const) {
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId,
+          createdAt: yield* f.now,
+        });
+        yield* f.endTurn(threadId, turn, "", "stopped");
+      }
+      yield* f.pass;
+      yield* f.pass;
+      const [notice, ...more] = yield* f.notices;
+      assert.isEmpty(more);
+      assert.strictEqual(yield* f.turnStartsOf(M(notice!.id)), 0);
+      // A pass that looked before the Stop is refused as it starts the turn.
+      const start = yield* Effect.result(
+        f.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cp-start:${notice!.id}`),
+          threadId: COORDINATOR,
+          message: {
+            messageId: M(notice!.id),
+            role: "user",
+            text: notice!.text,
+            attachments: [],
+            source: { kind: "agent", threadId: agent, threadTitle: "Agent", replyPath: [agent] },
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }),
+      );
+      assert.strictEqual(start._tag, "Failure");
+      // The user writes to it again, so it reads the report.
+      yield* f.startTurn(COORDINATOR, M("user-back"));
+      yield* f.finishTurn(COORDINATOR, T("c2"), "Hello.");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(M(notice!.id)), 1);
+    }),
+  );
+
+  test(
+    "an interrupted turn its session takes back keeps its instructions",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make(f.nextId("interrupt")),
+        threadId: COORDINATOR,
+        turnId: T("c1"),
+        createdAt: NOW,
+      });
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      yield* f.pass;
+      assert.isEmpty(yield* f.dropped);
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      const [turn] = yield* f.sql<{ state: string }>`
+        SELECT state FROM projection_turns WHERE thread_id=${COORDINATOR} AND turn_id='c1'`;
+      assert.strictEqual(turn?.state, "running");
+      yield* f.pass;
+      assert.isEmpty(yield* f.dropped);
+      assert.isEmpty(yield* f.notices);
+    }),
+  );
+
+  for (const stop of ["thread.session.stop", "thread.turn.interrupt"] as const)
+    test(
+      `${stop} ends queued instructions with one report, and they never run`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        yield* f.beginTurn(COORDINATOR, T("c1"));
+        yield* f.instruct("one", T("c1"));
+        yield* f.instruct("two", T("c1"));
+        yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+        yield* f.dispatch({
+          type: stop,
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId: agent,
+          createdAt: NOW,
+        });
+        yield* f.endTurn(agent, T("agent-busy"), "", "stopped");
+        yield* f.pass;
+        yield* f.pass;
+        const notices = yield* f.notices;
+        assert.lengthOf(notices, 1);
+        assert.match(
+          notices[0]!.text,
+          /None of these 2 messages ran[^]*was stopped[^]*Do one\.[^]*Do two\./,
+        );
+        assert.sameMembers(yield* f.dropped, [f.idOf("one"), f.idOf("two")]);
+        // The user writes again, and the old instructions stay ended.
+        yield* f.startTurn(agent, M("user-back"));
+        yield* f.finishTurn(agent, T("back"), "Hello.");
+        yield* f.pass;
+        for (const claim of ["one", "two"])
+          assert.strictEqual(yield* f.turnStartsOf(f.idOf(claim)), 0);
+        assert.lengthOf(yield* f.notices, 1);
+      }),
+    );
+
+  test(
+    "a delivery report shows but never wakes a stopped coordinator",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      const append = (id: string, text: string) =>
+        Effect.gen(function* () {
+          yield* f.dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(id),
+            threadId: COORDINATOR,
+            message: {
+              messageId: M(id),
+              text,
+              attachments: [],
+              source: { kind: "agent", threadId: COORDINATOR, threadTitle: "Control Plane" },
+            },
+            createdAt: yield* f.now,
+          });
+        });
+      // The Stop lands after the report was written as a message.
+      const report = deliveryReportId(COORDINATOR, "late");
+      yield* append(report, "Delivery report: it arrived.");
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(f.nextId("stop")),
+        threadId: COORDINATOR,
+        createdAt: NOW,
+      });
+      yield* f.endTurn(COORDINATOR, T("c1"), "", "stopped");
+      yield* f.pass;
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(report), 0);
+      assert.include(
+        (yield* f.userMessages(COORDINATOR)).map(({ id }) => id),
+        report,
+      );
+      // A pass that looked before the Stop is refused as it starts the turn.
+      const start = yield* Effect.result(
+        f.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cp-start:${report}`),
+          threadId: COORDINATOR,
+          message: {
+            messageId: M(report),
+            role: "user",
+            text: "Delivery report: it arrived.",
+            attachments: [],
+            source: { kind: "agent", threadId: COORDINATOR, threadTitle: "Control Plane" },
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }),
+      );
+      assert.strictEqual(start._tag, "Failure");
+      assert.strictEqual(yield* f.turnStartsOf(report), 0);
+      // What an agent sends still reaches its coordinator past the held report.
+      const question = `cp-send:${COORDINATOR}:peer:${agent}:q1`;
+      yield* append(question, "Which total is right?");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(question), 1);
+      // The coordinator runs again, so it reads the report.
+      yield* f.finishTurn(COORDINATOR, T("c2"), "The second one.");
+      yield* f.pass;
+      assert.strictEqual(yield* f.turnStartsOf(report), 1);
+    }),
+  );
+
+  test(
+    "Stops from before the update start no turn, and later ones are reported once",
+    Effect.gen(function* () {
+      const f = yield* prepare;
+      const stop = Effect.gen(function* () {
+        yield* f.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make(f.nextId("stop")),
+          threadId: agent,
+          createdAt: yield* f.now,
+        });
+        yield* f.endTurn(agent, T("agent-busy"), "", "stopped");
+      });
+      const old = Array.from({ length: 30 }, (_, index) => `old-${index}`);
+      for (const claim of old) {
+        yield* f.beginTurn(COORDINATOR, T(`c-${claim}`));
+        yield* f.instruct(claim, T(`c-${claim}`));
+        yield* f.endTurn(COORDINATOR, T(`c-${claim}`), "Sent.");
+        yield* stop;
+        yield* f.startTurn(agent, M(`user-${claim}`));
+        yield* f.beginTurn(agent, T("agent-busy"));
+      }
+      yield* stop;
+      const starts = f.sql<{ count: number }>`SELECT count(*) AS count FROM orchestration_events
+        WHERE event_type='thread.turn-start-requested' AND stream_id=${COORDINATOR}`;
+      const before = yield* starts;
+      // The first two starts of this version.
+      yield* f.pass;
+      yield* f.pass;
+      assert.isEmpty(yield* f.notices);
+      assert.sameMembers([...(yield* f.dropped)], old.map(f.idOf));
+      assert.deepStrictEqual(yield* starts, before);
+
+      yield* f.startTurn(agent, M("user-back"));
+      yield* f.beginTurn(agent, T("agent-busy"));
+      yield* f.beginTurn(COORDINATOR, T("c2"));
+      yield* f.instruct("new", T("c2"));
+      yield* f.endTurn(COORDINATOR, T("c2"), "Sent.");
+      yield* stop;
+      yield* f.pass;
+      yield* f.pass;
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 1);
+      assert.match(notices[0]!.text, /Do new\./);
+      assert.notMatch(notices[0]!.text, /Do old/);
+      assert.sameMembers([...(yield* f.dropped)], [...old, "new"].map(f.idOf));
+    }),
+  );
+
+  test(
+    "a message whose start was accepted is left to its own report",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.instruct("two", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      const createdAt = yield* f.now;
+      yield* f.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(`cp-start:${f.idOf("one")}`),
+        threadId: agent,
+        activity: {
+          id: EventId.make("start-failed"),
+          kind: "provider.turn.start.failed",
+          tone: "error",
+          summary: "Provider turn start failed",
+          payload: { requestId: f.idOf("one"), detail: "Overloaded" },
+          turnId: null,
+          createdAt,
+        },
+        createdAt,
+      });
+      yield* f.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(f.nextId("stop")),
+        threadId: agent,
+        createdAt,
+      });
+      yield* f.endTurn(agent, T("agent-busy"), "", "stopped");
+      yield* f.pass;
+      yield* f.pass;
+      const notices = yield* f.notices;
+      assert.lengthOf(notices, 1);
+      assert.match(notices[0]!.text, /Do two\./);
+      assert.notMatch(notices[0]!.text, /Do one\./);
+      assert.deepEqual(yield* f.dropped, [f.idOf("two")]);
+    }),
+  );
+
+  for (const hold of ["none", "server off", "approval"] as const)
+    test(
+      `instructions behind a refused one ${hold === "none" ? "are outdated after 15 minutes" : `keep their time while held (${hold})`}`,
+      Effect.gen(function* () {
+        const f = yield* setup;
+        yield* f.beginTurn(COORDINATOR, T("c1"));
+        yield* f.instruct("one", T("c1"));
+        yield* f.endTurn(COORDINATOR, T("c1"), "", "error", "Overloaded");
+        yield* f.beginTurn(COORDINATOR, T("c2"));
+        yield* f.instruct("two", T("c2"));
+        yield* f.endTurn(COORDINATOR, T("c2"), "Sent.");
+        yield* f.endTurn(agent, T("agent-busy"), "");
+        if (hold === "approval")
+          yield* f.appendActivity(COORDINATOR, "approval.requested", { requestId: "ask" });
+        yield* TestClock.adjust("40 minutes");
+        // Each pass is a server start. Only what came before it shows the server ran.
+        if (hold === "none") yield* f.appendActivity(agent, "noise", {});
+        if (hold === "approval")
+          yield* f.appendActivity(COORDINATOR, "approval.resolved", { requestId: "ask" });
+        yield* TestClock.adjust("1 minute");
+        yield* f.pass;
+        assert.strictEqual(yield* f.turnStartsOf(f.idOf("two")), hold === "none" ? 0 : 1);
+        assert.lengthOf(yield* f.dropped, hold === "none" ? 2 : 1);
+        assert.lengthOf(yield* f.notices, 1);
+      }),
+    );
+
+  test(
+    "archiving the Project stops its agents, so their queue is reported once it is back",
+    Effect.gen(function* () {
+      const f = yield* setup;
+      yield* f.beginTurn(COORDINATOR, T("c1"));
+      yield* f.instruct("one", T("c1"));
+      yield* f.endTurn(COORDINATOR, T("c1"), "Sent.");
+      yield* f.endTurn(agent, T("agent-busy"), "");
+      const archive = (archived: boolean) =>
+        f.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make(f.nextId("archive")),
+          projectId: PROJECT,
+          assistant: { archived },
+        });
+      yield* archive(true);
+      yield* f.pass;
+      assert.isEmpty(yield* f.notices);
+      yield* archive(false);
+      yield* f.pass;
+      yield* f.pass;
+      assert.lengthOf(yield* f.notices, 1);
+      assert.deepStrictEqual(yield* f.dropped, [f.idOf("one")]);
+    }),
   );
 });

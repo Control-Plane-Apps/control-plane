@@ -1,3 +1,4 @@
+import { patientShell } from "../agentMachines/patientShell.ts";
 import {
   CommandId,
   MessageId,
@@ -136,12 +137,7 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
       const denied = new AgentsUnavailableError();
       if (request.caller.threadId !== input.threadId) return yield* denied;
       // Only retry the read. A lost response to the operation itself can follow a commit.
-      const shell = yield* machines.shell(machineId, { fresh: true }).pipe(
-        Effect.retry({
-          times: 1,
-          while: (error) => error.kind === "timeout" || error.kind === "unreachable",
-        }),
-      );
+      const shell = yield* patientShell(machines, machineId);
       const workspace = shell.projects.find((p) => p.id === input.projectId);
       if (!workspace || workspace.assistant != null) return yield* denied;
       const thread = shell.threads.find((t) => t.id === input.threadId);
@@ -311,19 +307,17 @@ export const makePlacedManagerRpc = Effect.gen(function* () {
           (record.state !== "open" && record.state !== "settled")
         )
           return yield* denied;
-        const shell = yield* machines
-          .shell(record.machineId, { fresh: true })
-          .pipe(
-            Effect.mapError((error) =>
-              opFailed(
-                couldNotCheck(
-                  record.title,
-                  `Could not reach ${record.machineLabel}: ${error.detail}`,
-                ),
-                true,
+        const shell = yield* patientShell(machines, record.machineId).pipe(
+          Effect.mapError((error) =>
+            opFailed(
+              couldNotCheck(
+                record.title,
+                `Could not reach ${record.machineLabel}: ${error.detail}`,
               ),
+              true,
             ),
-          );
+          ),
+        );
         const worker = shell.threads.find(
           (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
         );

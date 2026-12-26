@@ -178,7 +178,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             }
             if (
               ((normalizedCommand.type === "thread.turn.start" &&
-                isPeerDelivery(normalizedCommand.message.messageId)) ||
+                // Any linked send: its home must know that a repeat cannot work.
+                (isPeerDelivery(normalizedCommand.message.messageId) ||
+                  normalizedCommand.message.messageId.startsWith("cp-remote-send:"))) ||
                 (endpoint === "agentLifecycle" &&
                   "agentLifecycle" in normalizedCommand &&
                   normalizedCommand.agentLifecycle)) &&
