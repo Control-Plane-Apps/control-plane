@@ -40,6 +40,9 @@ const RecordJson = Schema.fromJsonString(RemoteAgentRecord);
 const decodeRecord = Schema.decodeUnknownOption(RecordJson);
 const encodeRecord = Schema.encodeSync(RecordJson);
 
+/** What `persist` names the file it writes before moving it into place. */
+const TEMP_NAME = /^remote-agents\.json\.\d+\.\d+\.tmp$/;
+
 const FILE_START = Buffer.from('{"version":1,"agents":[');
 const COMMA = Buffer.from(",");
 const FILE_END = Buffer.from("]}");
@@ -231,6 +234,31 @@ const make = Effect.gen(function* () {
       });
       remember(kept, contents);
     });
+
+  // A server killed inside `persist` leaves its temp file behind. That file only ever exists
+  // while its writer holds the write lock, so one still there once this server has the lock is
+  // a leftover, whichever server made it. Nothing here may keep the server from starting.
+  const leftoverFailed = (path: string) => (cause: unknown) =>
+    Effect.logWarning("could not remove leftover linked-agent temp files", { path, cause });
+  const removeLeftovers = Effect.gen(function* () {
+    // List before locking, so a start with nothing to remove never waits for another server.
+    const names = yield* Effect.try(() =>
+      NodeFS.readdirSync(config.stateDir).filter((name) => TEMP_NAME.test(name)),
+    );
+    if (names.length === 0) return;
+    yield* registryWrite(
+      Effect.forEach(
+        names.map((name) => `${config.stateDir}/${name}`),
+        (path) =>
+          Effect.try(() => {
+            // lstat reports a link as a link. A finished save has already moved its file away.
+            if (NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile()) NodeFS.rmSync(path);
+          }).pipe(Effect.catch(leftoverFailed(path))),
+        { discard: true },
+      ),
+    );
+  }).pipe(Effect.catch(leftoverFailed(config.stateDir)));
+  yield* removeLeftovers;
 
   const list = lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));
 
