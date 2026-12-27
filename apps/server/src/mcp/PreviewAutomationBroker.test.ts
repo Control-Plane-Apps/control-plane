@@ -1637,3 +1637,121 @@ it.effect("focus updates alone do not keep a host whose request stream went sile
     }),
   ),
 );
+
+/**
+ * Which app hosts an agent's browser. The cases are the ones that once gave a thread two browsers:
+ * a second machine's app joining, taking focus, showing the tab, or outliving the first one.
+ */
+const makeTwoApps = (enabled: boolean) =>
+  Effect.gen(function* () {
+    const broker = yield* PreviewAutomationBroker.make.pipe(
+      Effect.provide([NodeServices.layer, SharedBrowser.layerTest({ enabled, machine: "Studio" })]),
+    );
+    const start = (name: "owner" | "guest", clientId: string = name) =>
+      Effect.gen(function* () {
+        const connected = yield* Deferred.make<string>();
+        const requests = requestsFrom(
+          yield* broker.connect(makeHost({ clientId }), name === "owner"),
+          (connectionId) => Deferred.doneUnsafe(connected, Effect.succeed(connectionId)),
+        );
+        const fiber = yield* Stream.runForEach(requests, (request) =>
+          broker.respond({
+            clientId,
+            connectionId: request.connectionId,
+            requestId: request.requestId,
+            ok: true,
+            result: name,
+          }),
+        ).pipe(Effect.forkScoped);
+        const connectionId = yield* Deferred.await(connected);
+        return {
+          stop: Fiber.interrupt(fiber),
+          isConnected: () => fiber.pollUnsafe() === undefined,
+          focus: (focused: boolean, visible: boolean) =>
+            broker.focusHost({
+              clientId,
+              environmentId: scope.environmentId,
+              connectionId,
+              focused,
+              liveTabs: [
+                { threadId: scope.threadId, tabId: PreviewTabId.make("tab-shared"), visible },
+              ],
+            }),
+        };
+      });
+    const ask = (providerSessionId: string) =>
+      broker.invoke<string>({
+        scope: { ...scope, providerSessionId },
+        operation: "status",
+        input: {},
+      });
+    return { start, ask };
+  });
+
+it.effect("keeps every session on the owner while another machine's app joins and focuses", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { start, ask } = yield* makeTwoApps(true);
+      const owner = yield* start("owner");
+      expect(yield* ask("s1")).toBe("owner");
+      const guest = yield* start("guest");
+      yield* owner.focus(false, false);
+      yield* guest.focus(true, true);
+      expect(yield* ask("s1")).toBe("owner");
+      expect(yield* ask("s2")).toBe("owner");
+      expect(guest.isConnected()).toBe(true);
+    }),
+  ),
+);
+
+it.effect("does not let another machine's app stand in for the owner, before or after", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { start, ask } = yield* makeTwoApps(true);
+      const guest = yield* start("guest");
+      yield* guest.focus(true, true);
+      const missing = yield* ask("s1").pipe(Effect.flip);
+      expect(missing).toBeInstanceOf(PreviewAutomationNoAvailableHostError);
+      expect(missing.message).toContain("The browser on Studio is not running.");
+
+      const owner = yield* start("owner");
+      expect(yield* ask("s1")).toBe("owner");
+      yield* owner.stop;
+      expect((yield* ask("s1").pipe(Effect.flip)).message).toContain("Studio is not running");
+      yield* start("owner");
+      expect(yield* ask("s1")).toBe("owner");
+    }),
+  ),
+);
+
+it.effect("does not let another machine's app replace the owner by using its client id", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { start, ask } = yield* makeTwoApps(true);
+      const owner = yield* start("owner", "same-client");
+      yield* start("guest", "same-client");
+      expect(owner.isConnected()).toBe(true);
+      expect(yield* ask("s1")).toBe("owner");
+    }),
+  ),
+);
+
+it.effect("keeps choosing by visible tab and focus on a server without an owner", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { start, ask } = yield* makeTwoApps(false);
+      const first = yield* start("owner");
+      expect(yield* ask("s1")).toBe("owner");
+      const second = yield* start("guest");
+      yield* first.focus(false, false);
+      yield* second.focus(true, true);
+      expect(yield* ask("s1")).toBe("owner");
+      expect(yield* ask("s2")).toBe("guest");
+      yield* second.stop;
+      expect(yield* ask("s2")).toBe("owner");
+      yield* first.stop;
+      const missing = yield* ask("s2").pipe(Effect.flip);
+      expect(missing.message).not.toContain("Studio");
+    }),
+  ),
+);
