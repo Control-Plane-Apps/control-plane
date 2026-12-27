@@ -51,8 +51,9 @@ export const withoutSecrets = (address: string): string | null => {
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
   url.username = "";
   url.password = "";
-  for (const [name, value] of [...url.searchParams]) {
-    if (SECRET_NAME.test(name) || (looksOpaque(value) && !UUID.test(value))) {
+  for (const name of new Set(url.searchParams.keys())) {
+    const values = url.searchParams.getAll(name);
+    if (SECRET_NAME.test(name) || values.some((v) => looksOpaque(v) && !UUID.test(v))) {
       url.searchParams.delete(name);
     }
   }
