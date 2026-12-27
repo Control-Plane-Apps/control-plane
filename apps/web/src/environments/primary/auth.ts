@@ -309,7 +309,11 @@ async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionS
 
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_RETRY_STEP_MS = 500;
+// Quick at first, for a restart. Slower after that, because the check behind
+// saved content keeps asking for as long as the server is away.
+const BOOTSTRAP_RETRY_QUICK_FOR_MS = 2_000;
+const BOOTSTRAP_RETRY_QUICK_STEP_MS = 500;
+const BOOTSTRAP_RETRY_STEP_MS = 2_000;
 
 export async function retryTransientBootstrap<T>(
   operation: () => Promise<T>,
@@ -324,11 +328,16 @@ export async function retryTransientBootstrap<T>(
         throw error;
       }
 
-      if (Date.now() - startedAt >= BOOTSTRAP_RETRY_TIMEOUT_MS) {
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= BOOTSTRAP_RETRY_TIMEOUT_MS) {
         throw error;
       }
 
-      await waitForBootstrapRetry(BOOTSTRAP_RETRY_STEP_MS);
+      await waitForBootstrapRetry(
+        elapsedMs < BOOTSTRAP_RETRY_QUICK_FOR_MS
+          ? BOOTSTRAP_RETRY_QUICK_STEP_MS
+          : BOOTSTRAP_RETRY_STEP_MS,
+      );
     }
   }
 }

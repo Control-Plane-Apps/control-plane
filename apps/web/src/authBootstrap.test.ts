@@ -317,6 +317,23 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(attempts).toBe(4);
   });
 
+  it("asks less often once the server has been away for two seconds", async () => {
+    vi.useFakeTimers();
+    let requests = 0;
+    __setPrimaryHttpRunnerForTests((() => {
+      requests += 1;
+      return Promise.reject(unreachable());
+    }) as PrimaryHttpEffectRunner);
+    const { fetchSessionState } = await import("./environments/primary/auth");
+
+    const failed = fetchSessionState().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(requests).toBe(5);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(requests).toBe(12);
+    await failed;
+  });
+
   it("does not call the desktop signed out when the server goes away during sign-in", async () => {
     vi.useFakeTimers();
     installDesktopBootstrap();
