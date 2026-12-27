@@ -17,6 +17,9 @@ import {
   DesktopPreviewScreenshotArtifactSchema,
   DesktopPreviewSetAudioMutedInputSchema,
   DesktopPreviewSetColorSchemeInputSchema,
+  DesktopPreviewSharedAnswerSchema,
+  DesktopPreviewSharedReportSchema,
+  DesktopPreviewSharedThreadsSchema,
   BrowserImportResult,
   BrowserImportSource,
   DesktopPreviewClearDataInputSchema,
@@ -37,6 +40,7 @@ import * as NodeURL from "node:url";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import * as BrowserImport from "../../preview/BrowserImport/BrowserImport.ts";
 import * as PreviewManager from "../../preview/Manager.ts";
+import * as SharedBrowserOwner from "../../preview/SharedBrowserOwner.ts";
 import { PREVIEW_WEBVIEW_PREFERENCES } from "../../preview/WebviewPreferences.ts";
 import * as IpcChannels from "../channels.ts";
 import * as DesktopIpc from "../DesktopIpc.ts";
@@ -125,6 +129,40 @@ export const getHostedTabs = makePreviewIpcMethod({
     return (yield* manager.sharedTabs).hosted();
   }),
 });
+
+// Untraced: page addresses pass through these, and they are frequent.
+export const getSharedThreads = {
+  ...makePreviewIpcMethod({
+    channel: IpcChannels.PREVIEW_GET_SHARED_THREADS_CHANNEL,
+    payload: Schema.Void,
+    result: DesktopPreviewSharedThreadsSchema,
+    handler: () =>
+      Effect.map(SharedBrowserOwner.SharedBrowserOwner, (sharing) => sharing.threads()),
+  }),
+  trace: false,
+};
+
+export const reportSharedTabs = {
+  ...makePreviewIpcMethod({
+    channel: IpcChannels.PREVIEW_SHARED_REPORT_CHANNEL,
+    payload: DesktopPreviewSharedReportSchema,
+    result: Schema.Void,
+    handler: (report) =>
+      Effect.map(SharedBrowserOwner.SharedBrowserOwner, (sharing) => sharing.report(report)),
+  }),
+  trace: false,
+};
+
+export const answerSharedRequest = {
+  ...makePreviewIpcMethod({
+    channel: IpcChannels.PREVIEW_SHARED_ANSWER_CHANNEL,
+    payload: DesktopPreviewSharedAnswerSchema,
+    result: Schema.Void,
+    handler: (answer) =>
+      Effect.map(SharedBrowserOwner.SharedBrowserOwner, (sharing) => sharing.answer(answer)),
+  }),
+  trace: false,
+};
 
 export const closeTab = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_CLOSE_TAB_CHANNEL,
@@ -543,6 +581,9 @@ export const saveRecording = makePreviewIpcMethod({
     return yield* manager.saveRecording(tabId, mimeType, data);
   }),
 });
+
+/** Not in `methods`, because they need another service. */
+export const sharingMethods = [getSharedThreads, reportSharedTabs, answerSharedRequest] as const;
 
 export const methods = [
   createTab,

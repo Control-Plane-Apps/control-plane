@@ -39,6 +39,8 @@ export interface PictureFeedOptions {
   readonly send: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
   readonly deliver: (picture: TabPicture) => void;
   readonly nextSeq: () => number;
+  /** Higher than any `view` of the tab before, so clicks for an old page never fit. */
+  readonly firstView?: number;
   readonly zoom: () => number;
   /** How far a picture may be enlarged beyond the page's own size, 1 or more. */
   readonly sharpScale: (view: { readonly width: number; readonly height: number }) => number;
@@ -82,7 +84,7 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
   let running = false;
   /** Rises on every start and stop, so late answers of an earlier run are dropped. */
   let run = 0;
-  let view = 0;
+  let view = options.firstView ?? 0;
   /** Frames painted before this moment show the previous page. */
   let pageChangedAt = 0;
   /** View size in device independent pixels, zoom included. */

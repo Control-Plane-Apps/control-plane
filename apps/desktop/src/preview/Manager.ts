@@ -88,6 +88,7 @@ import {
 import {
   FOCUSED_FIELD_EXPRESSION,
   type HumanHold,
+  humanHoldEndsAt,
   humanHoldPhase,
   isFocusedFieldReport,
   recordHumanInput,
@@ -523,6 +524,14 @@ interface BrowserDiagnostics {
   readonly requests: ReadonlyMap<string, { url: string; method: string }>;
 }
 
+export interface SharedTabState extends Pick<
+  PreviewTabState,
+  "navStatus" | "canGoBack" | "canGoForward"
+> {
+  readonly agent: "idle" | "acting" | "waiting";
+  readonly hold: { readonly reason: "person" | "password"; readonly endsInMs: number } | null;
+}
+
 type HostedTabsListener = (tabs: ReadonlyArray<HostedTab>) => Effect.Effect<void>;
 type PointerEventListener = (event: DesktopPreviewPointerEvent) => Effect.Effect<void>;
 
@@ -712,6 +721,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   >(new Map());
   // Synchronous so an agent action sees input the moment it is reported.
   const humanHolds = new Map<string, HumanHold>();
+  /** Agent actions waiting for their turn, for each tab. */
+  const waitingAgents = new Map<string, number>();
   const humanHoldWatchers = new Set<string>();
   const controlEpochRef = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
   const actionTimelineRef = yield* Ref.make<
@@ -1829,16 +1840,48 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     timeoutMs: number,
   ) {
     const deadline = (yield* currentMillis) + timeoutMs;
-    while (true) {
-      const reason = yield* agentHoldReason(tabId);
-      if (reason === null) return;
-      const remaining = deadline - (yield* currentMillis);
-      if (remaining <= 0) {
-        return yield* new PreviewAutomationHumanControlError({ operation, tabId, reason });
-      }
-      yield* Effect.sleep(Math.min(HUMAN_HOLD_POLL_MS, remaining));
-    }
+    const first = yield* agentHoldReason(tabId);
+    if (first === null) return;
+    const countWaiting = (change: 1 | -1) =>
+      Effect.sync(() => {
+        const count = (waitingAgents.get(tabId) ?? 0) + change;
+        if (count > 0) waitingAgents.set(tabId, count);
+        else waitingAgents.delete(tabId);
+        sharedTabs.agentTurnChanged(tabId);
+      });
+    yield* Effect.acquireUseRelease(
+      countWaiting(1),
+      Effect.fnUntraced(function* () {
+        for (
+          let reason: typeof first | null = first;
+          reason !== null;
+          reason = yield* agentHoldReason(tabId)
+        ) {
+          const remaining = deadline - (yield* currentMillis);
+          if (remaining <= 0) {
+            return yield* new PreviewAutomationHumanControlError({ operation, tabId, reason });
+          }
+          yield* Effect.sleep(Math.min(HUMAN_HOLD_POLL_MS, remaining));
+        }
+      }),
+      () => countWaiting(-1),
+    );
   });
+
+  /** What people elsewhere are told about a tab, null while it does not exist. */
+  const sharedTabState = (tabId: string): SharedTabState | null => {
+    const tab = SynchronizedRef.getUnsafe(tabsRef).get(tabId);
+    if (!tab) return null;
+    const hold = humanHolds.get(tabId);
+    const endsInMs = hold ? humanHoldEndsAt(hold) - Effect.runSyncWith(context)(currentMillis) : 0;
+    return {
+      navStatus: tab.navStatus,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+      agent: waitingAgents.has(tabId) ? "waiting" : tab.controller === "agent" ? "acting" : "idle",
+      hold: hold && endsInMs > 0 ? { reason: hold.secret ? "password" : "person", endsInMs } : null,
+    };
+  };
 
   const letAgentContinue = Effect.fn("PreviewManager.letAgentContinue")(function* (tabId: string) {
     humanHolds.delete(tabId);
@@ -5275,6 +5318,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const destroy = Effect.fn("PreviewManager.destroy")(function* () {
     const tabs = yield* SynchronizedRef.get(tabsRef);
     yield* Effect.forEach(tabs.keys(), closeTab, { discard: true });
+    yield* Effect.try(() => sharedTabs.removeFiles()).pipe(Effect.ignore);
     tabLifecycleGenerations.clear();
     committedNavigations.clear();
     humanHolds.clear();
@@ -5335,6 +5379,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     closePictureInPicture,
     stopRecording,
     sharedTabs,
+    sharedTabState,
     subscribeHostedTabs: (listener: HostedTabsListener) =>
       Effect.acquireRelease(
         Effect.sync(() => {
@@ -5783,6 +5828,7 @@ export class PreviewManager extends Context.Service<
     readonly letAgentContinue: (tabId: string) => Effect.Effect<void>;
     /** Lets people elsewhere see and use tabs. Not for agents. */
     readonly sharedTabs: Effect.Effect<SharedTabs>;
+    readonly sharedTabState: (tabId: string) => SharedTabState | null;
     /** Tabs the app window has to keep rendering for people elsewhere. */
     readonly subscribeHostedTabs: (
       listener: HostedTabsListener,
@@ -5920,6 +5966,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     awaitAgentTurn: operations.awaitAgentTurn,
     letAgentContinue: operations.letAgentContinue,
     sharedTabs: Effect.succeed(operations.sharedTabs),
+    sharedTabState: operations.sharedTabState,
     subscribeHostedTabs: operations.subscribeHostedTabs,
     subscribeStateChanges: operations.subscribeStateChanges,
     subscribePointerEvents: operations.subscribePointerEvents,

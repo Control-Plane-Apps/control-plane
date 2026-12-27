@@ -155,6 +155,9 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   for (const previewMethod of PreviewIpc.methods) {
     yield* ipc.handle(previewMethod);
   }
+  for (const sharingMethod of PreviewIpc.sharingMethods) {
+    yield* ipc.handle(sharingMethod);
+  }
   yield* ipc.handle(getBrowserSearchSuggestions);
   yield* ipc.handle(PreviewIpc.listBrowserImportSources);
   yield* ipc.handle(PreviewIpc.importBrowserCookies);

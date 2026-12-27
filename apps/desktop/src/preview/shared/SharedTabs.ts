@@ -67,7 +67,24 @@ export type SharedTabEvent =
   | { readonly type: "download-failed"; readonly reason: "too-large" | "failed" }
   /** The page opened another window. Watch `tabId` to see it. */
   | { readonly type: "popup"; readonly tabId: string }
+  /** Another document replaced the page. */
+  | { readonly type: "navigated" }
   | { readonly type: "closed" };
+
+/** About any tab, also ones nobody watches. */
+export type SharedTabNotice =
+  /** The person at this machine used the tab. */
+  | { readonly type: "local-input"; readonly tabId: string }
+  /** Pop-ups of the tab opened, closed or went to another page. */
+  | { readonly type: "popups"; readonly tabId: string }
+  /** Whether an agent waits for its turn on the tab changed. */
+  | { readonly type: "agent"; readonly tabId: string };
+
+/** What the buttons around a page do. Addresses are checked by the caller. */
+export type PageAction =
+  | { readonly kind: "back" | "forward" | "stop" }
+  | { readonly kind: "reload"; readonly ignoreCache: boolean }
+  | { readonly kind: "url"; readonly url: string };
 
 export interface WatchOptions {
   readonly mode: PictureMode;
@@ -161,6 +178,8 @@ interface Tab {
   localTimer: ReturnType<typeof setTimeout> | undefined;
   remoteInputAt: number;
   seq: number;
+  /** The last `view` of an earlier run of the pictures, so it never goes back. */
+  view: number;
   readonly downloads: Map<string, { path: string; timer: ReturnType<typeof setTimeout> }>;
 }
 
@@ -173,6 +192,10 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
   const tabs = new Map<string, Tab>();
   const focusReporters = new WeakMap<Live, () => void>();
   const downloadSessions = new WeakSet<Electron.Session>();
+  const noticeListeners = new Set<(notice: SharedTabNotice) => void>();
+  const notify = (notice: SharedTabNotice) => {
+    for (const listener of noticeListeners) listener(notice);
+  };
 
   const tabFor = (tabId: string, popup: Tab["popup"] = null): Tab => {
     let tab = tabs.get(tabId);
@@ -190,6 +213,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         localTimer: undefined,
         remoteInputAt: Number.NEGATIVE_INFINITY,
         seq: 0,
+        view: 0,
         downloads: new Map(),
       };
       tabs.set(tabId, tab);
@@ -306,6 +330,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         send,
         deliver: (picture) => emit(tab, { type: "picture", picture }),
         nextSeq: () => (tab.seq += 1),
+        firstView: tab.view + 1,
         zoom: () => (contents.isDestroyed() ? 1 : contents.getZoomFactor()),
         sharpScale: (view) => sharpScale(contents, view),
         onResize: () => reportFocus(),
@@ -364,6 +389,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         prompts.pageChanged();
         reportFocus();
         reportPage();
+        emit(tab, { type: "navigated" });
       });
       for (const event of [
         "did-navigate-in-page",
@@ -383,6 +409,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
 
       prompts.start();
       cleanups.push(async () => {
+        tab.view = feed.view;
         await input.release();
         prompts.stop("page-changed");
         await feed.stop();
@@ -534,6 +561,50 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
   return {
     /** Removes temporary files an earlier run of the app left behind. */
     removeLeftovers: () => options.files.clean(),
+    /** Removes every temporary file, when the app quits. */
+    removeFiles: () => options.files.removeAll(),
+    /** Hears about every tab until the returned call. */
+    subscribe: (listener: (notice: SharedTabNotice) => void) => {
+      noticeListeners.add(listener);
+      return () => void noticeListeners.delete(listener);
+    },
+    /** Windows the page of a tab opened, seen or not. */
+    popups: (tabId: string) =>
+      popupsOf(tabId).flatMap((tab) => {
+        const contents = contentsOf(tab);
+        return contents ? [{ tabId: tab.tabId, page: pageState(contents) }] : [];
+      }),
+    /** A person elsewhere takes over: stops the agent and holds its next actions. */
+    takeTurn: async (tabId: string) => {
+      const tab = tabFor(tabId);
+      root(tab).remoteInputAt = performance.now();
+      root(tab).localInputAt = Number.NEGATIVE_INFINITY;
+      await options.takeTurn(root(tab).tabId);
+    },
+    /** False when the tab has no page now. A page that fails to load says so itself. */
+    act: (tabId: string, action: PageAction): boolean => {
+      const tab = tabs.get(tabId);
+      const contents = tab ? contentsOf(tab) : options.contentsOf(tabId);
+      if (!contents || contents.isDestroyed()) return false;
+      switch (action.kind) {
+        case "back":
+          if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
+          return true;
+        case "forward":
+          if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
+          return true;
+        case "reload":
+          if (action.ignoreCache) contents.reloadIgnoringCache();
+          else contents.reload();
+          return true;
+        case "stop":
+          contents.stop();
+          return true;
+        case "url":
+          void contents.loadURL(action.url).catch(() => undefined);
+          return true;
+      }
+    },
     /** Whether questions, downloads and pop-ups of the tab go to people elsewhere. */
     usedRemotely: (tabId: string) => {
       const tab = tabs.get(tabId);
@@ -633,9 +704,13 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     /** Input of a page arrived. True when it came from a remote person. */
     noteInput: (tabId: string): boolean => {
       const tab = tabs.get(tabId);
-      if (!tab) return false;
+      if (!tab) {
+        notify({ type: "local-input", tabId });
+        return false;
+      }
       if (performance.now() - tab.remoteInputAt < REMOTE_ECHO_MS) return true;
       tab.localInputAt = performance.now();
+      notify({ type: "local-input", tabId });
       clearTimeout(tab.localTimer);
       const sync = () => {
         for (const each of [tab, ...popupsOf(tabId)]) syncFileChooser(each);
@@ -717,9 +792,24 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
       const opener = tabFor(openerTabId);
       const tabId = `popup-${NodeCrypto.randomUUID()}`;
       const popup = tabFor(tabId, { openerTabId, window });
-      window.once("closed", () => void close(popup));
+      const changed = () => notify({ type: "popups", tabId: openerTabId });
+      for (const event of [
+        "did-navigate",
+        "did-navigate-in-page",
+        "page-title-updated",
+        "did-start-loading",
+        "did-stop-loading",
+      ]) {
+        window.webContents.on(event as "did-navigate", changed);
+      }
+      window.once("closed", () => {
+        void close(popup);
+        changed();
+      });
       emit(opener, { type: "popup", tabId });
+      changed();
     },
+    agentTurnChanged: (tabId: string) => notify({ type: "agent", tabId }),
     popupContents: (tabId: string) =>
       popupsOf(tabId).flatMap((tab) => {
         const contents = contentsOf(tab);

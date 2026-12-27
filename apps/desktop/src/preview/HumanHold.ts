@@ -40,6 +40,10 @@ export const humanHoldPhase = (hold: HumanHold | undefined, now: number): HumanH
   return !hold.pageChanged && elapsed < SECRET_HOLD_MS ? "check" : "free";
 };
 
+/** When an agent may go on, unless the person acts again. */
+export const humanHoldEndsAt = (hold: HumanHold): number =>
+  hold.lastInputAt + (hold.secret && !hold.pageChanged ? SECRET_HOLD_MS : HUMAN_HOLD_MS);
+
 export interface FocusedFieldReport {
   /** Focus is inside a nested frame, whose own document knows the field. */
   readonly nested: boolean;

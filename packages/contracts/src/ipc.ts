@@ -61,8 +61,8 @@ import type {
   PreviewRefreshInput,
   PreviewReportStatusInput,
   PreviewResizeInput,
-  PreviewSessionSnapshot,
 } from "./preview.ts";
+import { PreviewSessionSnapshot } from "./preview.ts";
 import {
   PreviewAutomationClickInput,
   PreviewAutomationEvaluateInput,
@@ -90,8 +90,8 @@ import type {
   OrchestrationThreadStreamItem,
 } from "./orchestration.ts";
 import { SnapShotSource } from "./orchestration.ts";
-import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { BrowserProfileId } from "./browserProfile.ts";
+import { EnvironmentId, NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { BrowserProfile, BrowserProfileId } from "./browserProfile.ts";
 import type {
   BrowserBookmarkImportInput,
   BrowserBookmarkImportSource,
@@ -792,6 +792,47 @@ export interface DesktopPreviewHostedTab {
   tabId: string;
   size: { width: number; height: number } | null;
 }
+
+/** Threads of one server whose tabs people watch from elsewhere. */
+export const DesktopPreviewSharedThreadsSchema = Schema.Struct({
+  environmentId: Schema.NullOr(EnvironmentId),
+  threadIds: Schema.Array(ThreadId),
+});
+export type DesktopPreviewSharedThreads = typeof DesktopPreviewSharedThreadsSchema.Type;
+
+/** The tabs of those threads, and what a new tab can be opened with. */
+export const DesktopPreviewSharedReportSchema = Schema.Struct({
+  environmentId: EnvironmentId,
+  profiles: Schema.Array(BrowserProfile),
+  defaultProfileId: Schema.String,
+  /** A thread is missing until its list has arrived. */
+  threads: Schema.Array(
+    Schema.Struct({
+      threadId: ThreadId,
+      tabs: Schema.Array(
+        Schema.Struct({ runtimeTabId: Schema.String, snapshot: PreviewSessionSnapshot }),
+      ),
+    }),
+  ),
+});
+export type DesktopPreviewSharedReport = typeof DesktopPreviewSharedReportSchema.Type;
+
+/** Opens or closes a tab in the server's list for someone elsewhere. */
+export type DesktopPreviewSharedRequest = {
+  readonly requestId: string;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+} & (
+  | { readonly type: "open"; readonly url: string | null; readonly profileId: string | null }
+  | { readonly type: "close"; readonly tabId: string }
+);
+
+export const DesktopPreviewSharedAnswerSchema = Schema.Struct({
+  requestId: Schema.String,
+  /** The tab that was opened or closed. Null when that did not work. */
+  tabId: Schema.NullOr(Schema.String),
+});
+export type DesktopPreviewSharedAnswer = typeof DesktopPreviewSharedAnswerSchema.Type;
 
 /**
  * Static config a renderer needs to mount a preview `<webview>`. Returned
@@ -1506,6 +1547,14 @@ export interface DesktopPreviewBridge {
   onPointerEvent: (listener: (event: DesktopPreviewPointerEvent) => void) => () => void;
   /** Tabs people watch from elsewhere: the current list, then every change. */
   onHostedTabs: (listener: (tabs: ReadonlyArray<DesktopPreviewHostedTab>) => void) => () => void;
+  /** The app window's part in showing this machine's tabs to people elsewhere. */
+  sharing?: {
+    /** The current threads, then every change. */
+    onThreads: (listener: (threads: DesktopPreviewSharedThreads) => void) => () => void;
+    report: (report: DesktopPreviewSharedReport) => Promise<void>;
+    onRequest: (listener: (request: DesktopPreviewSharedRequest) => void) => () => void;
+    answer: (answer: DesktopPreviewSharedAnswer) => Promise<void>;
+  };
   /** A browser shortcut pressed while the page itself had focus. */
   onGuestShortcut: (listener: (shortcut: DesktopPreviewGuestShortcut) => void) => () => void;
 }

@@ -90,6 +90,11 @@ export const createTransferFiles = (root: string) => {
       };
     },
     remove: (path: string) => NodeFSP.rm(NodePath.dirname(path), { recursive: true, force: true }),
+    /** Everything, when the app quits. */
+    removeAll: () => {
+      folders.clear();
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    },
     removeTab: async (tabId: string): Promise<void> => {
       const folder = folders.get(tabId);
       folders.delete(tabId);

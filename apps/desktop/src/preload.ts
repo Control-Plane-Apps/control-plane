@@ -2,6 +2,8 @@ import type {
   DesktopBridge,
   DesktopPreviewGuestShortcut,
   DesktopPreviewHostedTab,
+  DesktopPreviewSharedRequest,
+  DesktopPreviewSharedThreads,
   DesktopPreviewPointerEvent,
   DesktopPreviewRecordingFrame,
   DesktopPreviewTabState,
@@ -455,6 +457,35 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         changed = true;
         ipcRenderer.removeListener(IpcChannels.PREVIEW_HOSTED_TABS_CHANNEL, wrappedListener);
       };
+    },
+    sharing: {
+      onThreads: (listener) => {
+        let changed = false;
+        const wrappedListener = (_event: Electron.IpcRendererEvent, threads: unknown) => {
+          changed = true;
+          listener(threads as DesktopPreviewSharedThreads);
+        };
+        ipcRenderer.on(IpcChannels.PREVIEW_SHARED_THREADS_CHANNEL, wrappedListener);
+        void ipcRenderer
+          .invoke(IpcChannels.PREVIEW_GET_SHARED_THREADS_CHANNEL)
+          .then((threads: unknown) => {
+            if (!changed) listener(threads as DesktopPreviewSharedThreads);
+          })
+          .catch(() => undefined);
+        return () => {
+          changed = true;
+          ipcRenderer.removeListener(IpcChannels.PREVIEW_SHARED_THREADS_CHANNEL, wrappedListener);
+        };
+      },
+      report: (report) => ipcRenderer.invoke(IpcChannels.PREVIEW_SHARED_REPORT_CHANNEL, report),
+      onRequest: (listener) => {
+        const wrappedListener = (_event: Electron.IpcRendererEvent, request: unknown) =>
+          listener(request as DesktopPreviewSharedRequest);
+        ipcRenderer.on(IpcChannels.PREVIEW_SHARED_REQUEST_CHANNEL, wrappedListener);
+        return () =>
+          ipcRenderer.removeListener(IpcChannels.PREVIEW_SHARED_REQUEST_CHANNEL, wrappedListener);
+      },
+      answer: (answer) => ipcRenderer.invoke(IpcChannels.PREVIEW_SHARED_ANSWER_CHANNEL, answer),
     },
     onPointerEvent: (listener) => {
       const wrappedListener = (_event: Electron.IpcRendererEvent, pointerEvent: unknown) => {

@@ -56,6 +56,7 @@ const setup = () => {
     reserve: vi.fn((_tabId: string, name: string) => `/tmp/made-up/${name}`),
     openUpload: vi.fn(async (path: string) => ({ path }) as never),
     remove: vi.fn(async () => undefined),
+    removeAll: vi.fn(),
     removeTab: vi.fn(async () => undefined),
   };
   const takeTurn = vi.fn(async (_tabId: string) => undefined);
@@ -234,7 +235,7 @@ describe("tabs people watch from elsewhere", () => {
         phase,
         x: 5,
         y: 5,
-        view: 0,
+        view: shared.view("tab") ?? 0,
         modifiers: 0,
         button: "left",
         buttons: phase === "down" ? 1 : 0,
