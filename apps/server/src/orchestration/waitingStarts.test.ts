@@ -2294,6 +2294,37 @@ describe("messages waiting when the server is killed", () => {
         );
       }
 
+  it.effect("does not call a turn finished that went on and was then cut off as well", () =>
+    killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "mcp-agent-message:ask", undefined, ask);
+          yield* began(WORKER, "mcp-agent-message:ask", "cut-off");
+          yield* say(WORKER, "cut-off", "Let me look.");
+          yield* canContinue(WORKER, "cut-off");
+        }),
+      killedAgain: (fake: FakeProvider) =>
+        Effect.gen(function* () {
+          yield* readyToContinue(fake, WORKER);
+          yield* setSession(WORKER, "running", "resumed");
+          yield* say(WORKER, "resumed", "And then this.");
+          yield* canContinue(WORKER, "resumed");
+        }).pipe(Effect.orDie),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* readyToContinue(fake, WORKER);
+          yield* TestClock.adjust("11 minutes");
+          yield* settle;
+          const told = toldAboutWorker(fake);
+          assert.lengthOf(told, 1);
+          assert.include(told[0], "And then this.");
+          assert.include(told[0], CUT_OFF_BY_RESTART);
+          assert.notInclude(told[0], "): finished");
+        }),
+    }),
+  );
+
   // What a home reads decides when it takes the worker's answer.
   for (const request of ["a request", "an answer sent again"] as const)
     for (const end of [
