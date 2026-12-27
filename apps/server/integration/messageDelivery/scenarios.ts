@@ -14,7 +14,7 @@ import {
   type Judged,
   type Message,
 } from "./message.ts";
-import { callTool } from "./provider.ts";
+import { callTool, type Turn } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import { grade, worst, type Grade, type Outcome } from "./verdict.ts";
@@ -27,6 +27,8 @@ export interface Report {
   readonly messages: ReadonlyArray<Judged>;
   /** Broken promises beyond each message's own outcome, such as order. */
   readonly problems: ReadonlyArray<string>;
+  /** Gaps the build under test documents that showed up. The scenario is then listed apart. */
+  readonly limits?: ReadonlyArray<string>;
 }
 export interface Context {
   readonly world: World;
@@ -289,31 +291,77 @@ async function refusedHead(context: Context, { behind, age }: RefusedHead): Prom
   return { messages, problems };
 }
 
+/** What started the turn in which the manager writes: the user, or a report from that worker. */
+type Started = "by-user" | "by-report";
+
+async function managerTurn(world: World, started: Started): Promise<Turn> {
+  const { peer, provider, manager, ownWorker } = world;
+  const turn = await world.userTurn("manage", peer, manager);
+  if (started === "by-user") return turn;
+  const task = world.marker("task");
+  const report = world.marker("report");
+  provider.hold.add(task).add(report);
+  const sent = await world.instruct(turn, `Made-up task ${task}`, ownWorker);
+  if (!sent.ok) throw new Error(`The manager could not give its worker a task: ${sent.error}`);
+  provider.finish(turn);
+  const working = await provider.turn("peer", task);
+  await world.recorded(peer, ownWorker);
+  provider.finish(working, `Made-up report ${report}`);
+  const reported = await provider.turn("peer", report);
+  await world.recorded(peer, manager);
+  return reported;
+}
+
 /**
  * A manager on the peer writes to its own idle worker, which existed before the
  * home server was updated: right after the home answers again, and a minute later.
  */
-async function managerAfterUpgrade(context: Context, upgrade: boolean): Promise<Report> {
+async function managerAfterUpgrade(
+  context: Context,
+  {
+    upgrade,
+    started,
+    oldManager,
+  }: {
+    readonly upgrade: boolean;
+    readonly started: Started;
+    /** The manager's machine runs an older release, which allows one message per report. */
+    readonly oldManager: boolean;
+  },
+): Promise<Report> {
   const { world, build, ...options } = context;
   const { home, peer, provider, manager } = world;
   await world.addOwnWorker();
-  const open = await world.userTurn("open", peer, manager);
+  const open = await managerTurn(world, started);
   if (upgrade) await home.upgrade(build);
   const answered = performance.now();
-  const send = async (turn: typeof open) => {
-    const message = await instruct(world, turn, "own-worker", world.ownWorker);
+  const send = async (turn: Turn) => {
+    const pair = [
+      await instruct(world, turn, "own-worker", world.ownWorker),
+      await instruct(world, turn, "own-worker", world.ownWorker),
+    ];
     provider.finish(turn);
     await until("the manager to rest", () => world.idle(peer, manager));
-    return message;
+    return pair;
   };
-  const sent = [await send(open), await send(await world.userTurn("again", peer, manager))];
+  const sent = await send(open);
   await sleep(Math.max(0, 60_000 - (performance.now() - answered)));
-  sent.push(await send(await world.userTurn("later", peer, manager)));
+  // The worker's reports on the first two start turns of their own.
+  await world.quiet();
+  sent.push(...(await send(await managerTurn(world, started))));
   const messages = await settle(world, sent, options);
-  const problems = messages
-    .filter(({ deliveries }) => deliveries !== 1)
-    .map(({ marker }) => `the manager could not reach its own worker with ${marker}`);
-  return { messages, problems: [...problems, ...inOrder(messages)] };
+  const problems = inOrder(messages);
+  const limits: Array<string> = [];
+  messages.forEach(({ marker, deliveries }, index) => {
+    if (deliveries === 1) return;
+    const tool = sent[index]!.tool;
+    const refusal = tool?.ok === false ? tool.error : "no refusal";
+    const documented = oldManager && started === "by-report" && index % 2 === 1;
+    (documented && tool?.ok === false ? limits : problems).push(
+      `the manager could not reach its own worker with ${marker}: ${refusal}`,
+    );
+  });
+  return { messages, problems, limits };
 }
 
 type Halt = "stop" | "approval" | "hold";
@@ -457,22 +505,30 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ),
   ),
-  ...OLD.flatMap((old) =>
-    [old, "build"].map((peer) =>
-      scenario(
-        `6-home-upgraded/from-${old}/manager-on-${peer}`,
-        (context) => managerAfterUpgrade(context, true),
-        { manager: true, home: old, peer },
+  ...(["by-user", "by-report"] as const).flatMap((started) => [
+    ...OLD.flatMap((old) =>
+      [old, "build"].map((peer) =>
+        scenario(
+          `6-home-upgraded/from-${old}/manager-on-${peer}/${started}`,
+          (context) =>
+            managerAfterUpgrade(context, { upgrade: true, started, oldManager: peer !== "build" }),
+          { manager: true, home: old, peer },
+        ),
       ),
     ),
-  ),
-  ...["build", ...OLD].map((version) =>
-    scenario(`6-home-not-restarted/${version}`, (context) => managerAfterUpgrade(context, false), {
-      manager: true,
-      home: version,
-      peer: version,
-    }),
-  ),
+    ...["build", ...OLD].map((version) =>
+      scenario(
+        `6-home-not-restarted/${version}/${started}`,
+        (context) =>
+          managerAfterUpgrade(context, {
+            upgrade: false,
+            started,
+            oldManager: version !== "build",
+          }),
+        { manager: true, home: version, peer: version },
+      ),
+    ),
+  ]),
   ...(["instructions", "user", "instructions-and-user", "withdrawn-user"] as const).flatMap(
     (behind) => [
       ...(["fresh", "queued-days-ago"] as const).map((age) =>
@@ -499,4 +555,7 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
 export const gradeReport = (report: Report, { knownLimits }: Scenario): Grade =>
   report.problems.length
     ? "FAIL"
-    : worst(report.messages.map(({ outcome }) => grade(outcome, knownLimits)));
+    : worst([
+        ...report.messages.map(({ outcome }) => grade(outcome, knownLimits)),
+        ...(report.limits?.length ? (["known limit"] as const) : []),
+      ]);

@@ -115,6 +115,7 @@ const describe = (row: Row) =>
         (blockedBy ? ` [blocked: ${blockedBy}]` : ""),
     ) ?? []),
     ...(row.report?.problems ?? []),
+    ...(row.report?.limits ?? []),
   ].join("; ");
 
 async function runScenario(
