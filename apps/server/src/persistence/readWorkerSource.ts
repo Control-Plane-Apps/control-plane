@@ -23,6 +23,7 @@ const onMessage = (m) => {
   const at = performance.now();
   try {
     if (m.crash) process.exit(9);
+    if (m.begin) db.exec("BEGIN");
     const statement = prepare(m.sql);
     statement.setReturnArrays(m.arrays === true);
     statement.setReadBigInts(m.bigints === true);

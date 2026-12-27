@@ -11,7 +11,7 @@ const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 NodeFS.rmSync(base, { recursive: true, force: true });
 NodeFS.mkdirSync(`${base}/home`, { recursive: true });
 NodeFS.mkdirSync(state, { recursive: true });
-ChildProcess.execFileSync("cp", ["--reflink=auto", `${dir}/lane.sqlite`, db]);
+ChildProcess.execFileSync("cp", ["--reflink=auto", process.env.SEED ?? `${dir}/lane.sqlite`, db]);
 NodeFS.copyFileSync(`${dir}/base/userdata/remote-agents.json`, `${state}/remote-agents.json`);
 const env = {
   PATH: `${process.execPath.replace(/\/node$/, "")}:/usr/bin:/bin`,
@@ -35,6 +35,7 @@ const log = NodeFS.openSync(`${base}/server.log`, "w");
 const server = ChildProcess.spawn(
   process.execPath,
   [
+    ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${dir}/prof-${mode}`] : []),
     "--import",
     `${import.meta.dirname}/delay.mjs`,
     "dist/bin.mjs",
@@ -80,12 +81,29 @@ const main = async () => {
     }
   }
   console.error(mode, "up");
-  await wait(4_000);
-  const heavy = {
-    shell: "/api/orchestration/shell",
-    "command read model": "/api/orchestration/snapshot",
-    "long thread": `/api/orchestration/threads/${longId}`,
+  const cpuNow = () => {
+    const f = NodeFS.readFileSync(`/proc/${server.pid}/stat`, "utf8").split(") ")[1]!.split(" ");
+    return (Number(f[11]) + Number(f[12])) * 10;
   };
+  // Work right after a start is its own case. SETTLE seconds: wait for quiet, at most this long.
+  const settle = Number(process.env.SETTLE ?? 0),
+    use: number[] = [];
+  await wait(4_000);
+  for (let i = 0, was = cpuNow(); i < settle / 5; i++) {
+    await wait(5_000);
+    const is = cpuNow();
+    use.push(Math.round((is - was) / 50));
+    was = is;
+    if (use.length > 1 && use.slice(-2).every((x) => x < 25)) break;
+  }
+  if (settle) console.log(mode, "CPU % per 5 s before measuring", use.join(" "));
+  const heavy: Record<string, string> = process.env.QUIET
+    ? {}
+    : {
+        shell: "/api/orchestration/shell",
+        "command read model": "/api/orchestration/snapshot",
+        "long thread": `/api/orchestration/threads/${longId}`,
+      };
   for (const [k, path] of Object.entries(heavy)) console.error(k, Math.round(await get(path)));
   const delay = async () => {
     NodeFS.rmSync(env.DELAY_FILE, { force: true });
@@ -95,8 +113,9 @@ const main = async () => {
     await wait(20);
     return JSON.parse(NodeFS.readFileSync(env.DELAY_FILE, "utf8"));
   };
-  for (const phase of ["warm", "cold"]) {
-    await delay();
+  for (const phase of (process.env.PHASES ?? "warm,cold").split(",")) {
+    const before = await delay(),
+      from = performance.now();
     const light: number[] = [],
       times: Record<string, number[]> = {};
     let stop = false;
@@ -134,6 +153,11 @@ const main = async () => {
         phase,
         light: pct(light),
         "main delay": { p50: d.p50, p95: d.p95, p99: d.p99, max: d.max },
+        "CPU % of one core": Math.round(
+          (d.cpu.user + d.cpu.system - before.cpu.user - before.cpu.system) /
+            10 /
+            (performance.now() - from),
+        ),
         rssMB: d.rss,
         ...Object.fromEntries(Object.entries(times).map(([k, v]) => [k, pct(v)])),
       }),
