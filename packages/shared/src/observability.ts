@@ -15,7 +15,7 @@ import { RotatingFileSink } from "./logging.ts";
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
 export type OtlpProtocol = typeof OtlpProtocol.Type;
 /**
- * Redacts WebSocket tickets from the traces it serializes. The server and desktop exporters use
+ * Redacts URL credentials from the traces it serializes. The server and desktop exporters use
  * it. Relay client tracing (`relayTracing.ts`) is bundled for browsers and serializes on its own.
  */
 export const otlpSerializationLayer = (protocol: OtlpProtocol) =>
@@ -31,28 +31,71 @@ export const otlpSerializationLayer = (protocol: OtlpProtocol) =>
     ),
   );
 
-// Matches `wsTicket=<value>` with any character of the name, or the `=`, percent-encoded.
-// The value ends at `&`, `#` or whitespace, and also at `"` or a backslash so that serialized
-// JSON stays valid. Text after a raw `"` or backslash in a ticket is therefore not redacted.
-const WEBSOCKET_TICKET_PATTERN = new RegExp(
-  `${Array.from("wsTicket=", (char) => `(?:${char}|%${char.charCodeAt(0).toString(16)})`).join("")}[^&#\\s"\\\\]*`,
-  "gi",
-);
+/** Pattern source for `text` with any of its characters percent-encoded. */
+const maybeEncoded = (text: string) =>
+  Array.from(
+    text,
+    (char) => `(?:${char.replace(/[?.]/, "\\$&")}|%${char.charCodeAt(0).toString(16)})`,
+  ).join("");
+
+// Every value also ends at `"` or a backslash, so that serialized JSON stays valid. Text after a
+// raw one of those in a value is therefore not redacted.
+const URL_CREDENTIAL_PATTERNS = [
+  // WebSocket ticket: `wsTicket=<value>`. No other text uses the name.
+  [new RegExp(`${maybeEncoded("wsTicket=")}[^&#\\s"\\\\]*`, "gi"), "wsTicket=REDACTED"],
+  // Pairing code: a URL parameter named exactly `token`. Clients read it on any path. The name is
+  // common, so it must follow `?`, `&` or `#`, or start a serialized `url.query` attribute.
+  [
+    new RegExp(
+      `((?:${["?", "&", "#"].map(maybeEncoded).join("|")}|"url\\.query":")${maybeEncoded("token=")})[^&#\\s"\\\\]*`,
+      "gi",
+    ),
+    "$1REDACTED",
+  ],
+  // Signed file link: the path segment after the route. Signed claims are base64url JSON, so they
+  // start with `eyJ`. Requiring that keeps source paths such as `src/api/assets/logo.png`.
+  [
+    new RegExp(
+      `(${maybeEncoded("/api/assets")}${maybeEncoded("/")}+)${maybeEncoded("eyJ")}(?:(?!%2f)[^/?#&\\s"\\\\])*`,
+      "gi",
+    ),
+    "$1REDACTED",
+  ],
+  // Signed upload URL: the rest of the path, because a signature is also accepted with `/` for `_`.
+  [
+    new RegExp(
+      `(${maybeEncoded("/api/attachments/upload")}${maybeEncoded("/")}+)${maybeEncoded("eyJ")}[^?#&\\s"\\\\]*`,
+      "gi",
+    ),
+    "$1REDACTED",
+  ],
+] as const;
 
 /**
- * Removes the WebSocket ticket from any text that holds a request URL. Clients that cannot set
- * headers send the ticket in the query, and Effect copies the URL into `url.full`, `url.query`
- * and the message of every request error, so redacting named attributes is not enough.
+ * Removes credentials from any text that holds a request URL. Clients that cannot set headers put
+ * them in the URL, and Effect copies the URL into `url.full`, `url.path`, `url.query`, the
+ * `referer` header and the message of every request error, so redacting named attributes is not
+ * enough.
  */
-export function redactWebSocketTicket(text: string): string {
-  return text.replace(WEBSOCKET_TICKET_PATTERN, "wsTicket=REDACTED");
+export function redactUrlCredentials(text: string): string {
+  return URL_CREDENTIAL_PATTERNS.reduce(
+    (result, [pattern, replacement]) => result.replace(pattern, replacement),
+    text,
+  );
 }
 
 function redactTraceData<T>(value: T): T;
 function redactTraceData(value: unknown): unknown {
-  if (typeof value === "string") return redactWebSocketTicket(value);
+  if (typeof value === "string") return redactUrlCredentials(value);
   if (Array.isArray(value)) return value.map((entry) => redactTraceData(entry));
   if (!isPlainObject(value) || ArrayBuffer.isView(value)) return value;
+  // An OTLP attribute. A query has no leading `?`, which the patterns need to recognize a parameter.
+  if (value.key === "url.query" && isPlainObject(value.value)) {
+    const query = value.value.stringValue;
+    if (typeof query === "string") {
+      return { ...value, value: { stringValue: redactUrlCredentials(`?${query}`).slice(1) } };
+    }
+  }
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [key, redactTraceData(entry)]),
   );
@@ -514,7 +557,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
     filePath: options.filePath,
     push(record) {
       try {
-        buffer.push(`${redactWebSocketTicket(JSON.stringify(record))}\n`);
+        buffer.push(`${redactUrlCredentials(JSON.stringify(record))}\n`);
         if (buffer.length >= FLUSH_BUFFER_THRESHOLD) {
           flushUnsafe();
         }

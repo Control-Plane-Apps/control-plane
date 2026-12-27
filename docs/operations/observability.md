@@ -49,8 +49,9 @@ records instead carry OTLP resource, scope, and optional status fields.
 The `TraceRecord`, `EffectTraceRecord`, and `OtlpTraceRecord` schemas live in
 `packages/shared/src/observability.ts`.
 
-The value of a `wsTicket` query parameter is replaced with `REDACTED` wherever it appears in a record
-or an OTLP trace export, including error text. A new query parameter that carries a credential needs
+Credentials in request URLs are replaced with `REDACTED` wherever they appear in a record or an OTLP
+trace export, including error text: the `wsTicket` parameter, the pairing `token` parameter, and the
+signed part of `/api/assets/` and `/api/attachments/upload/` paths. A new credential in a URL needs
 the same treatment in `packages/shared/src/observability.ts`: Effect records full request URLs.
 
 DPoP proof failures include the safe `environment.dpop.failure_code` span

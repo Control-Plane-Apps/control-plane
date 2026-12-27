@@ -19,7 +19,7 @@ import {
   errorTag,
   makeLocalFileTracer,
   makeTraceSink,
-  redactWebSocketTicket,
+  redactUrlCredentials,
   type TraceRecord,
   type TraceSinkFlushStats,
   OtlpHeadersFromString,
@@ -139,7 +139,7 @@ describe("truncateTraceAttributes", () => {
   });
 });
 
-describe("redactWebSocketTicket", () => {
+describe("redactUrlCredentials", () => {
   it.each([
     ["wsTicket=a.b-c_d", "wsTicket=REDACTED"],
     ["/ws?a=1&wsTicket=secret&b=2#c", "/ws?a=1&wsTicket=REDACTED&b=2#c"],
@@ -151,9 +151,39 @@ describe("redactWebSocketTicket", () => {
     ["next=%2Fws%3FwsTicket%3Dsecret", "next=%2Fws%3FwsTicket=REDACTED"],
     ["Error: GET /ws?wsTicket=secret\n  at x", "Error: GET /ws?wsTicket=REDACTED\n  at x"],
     ['{"url":"/ws?wsTicket=secret","ok":true}', '{"url":"/ws?wsTicket=REDACTED","ok":true}'],
-    ["/api/auth/websocket-ticket?a=1", "/api/auth/websocket-ticket?a=1"],
+    ["GET /pair?token=secret", "GET /pair?token=REDACTED"],
+    ["http://h/?host=x&token=secret&label=a", "http://h/?host=x&token=REDACTED&label=a"],
+    ["http://h/pair#token=secret", "http://h/pair#token=REDACTED"],
+    ["/pair?t%6Fken%3Dsecret", "/pair?t%6Fken%3DREDACTED"],
+    ["next=%2Fpair%3Ftoken%3Dsecret", "next=%2Fpair%3Ftoken%3DREDACTED"],
+    ['{"url.query":"token=secret&a=1"}', '{"url.query":"token=REDACTED&a=1"}'],
+    ["/api/assets/eyJh.s-_g/my%20file.png?a=1", "/api/assets/REDACTED/my%20file.png?a=1"],
+    ["GET /api/assets/eyJh.sig", "GET /api/assets/REDACTED"],
+    ["/%61pi/assets//%65yJh%2Esig/x", "/%61pi/assets//REDACTED/x"],
+    ["u=%2Fapi%2Fassets%2FeyJh.sig%2Fa.png", "u=%2Fapi%2Fassets%2FREDACTED%2Fa.png"],
+    ['"/api/assets/eyJh.sig","ok":1', '"/api/assets/REDACTED","ok":1'],
+    ["/api/attachments/upload/eyJh.a/b?c=1", "/api/attachments/upload/REDACTED?c=1"],
+    ["/api%2Fattachments/upload%2FeyJh.a", "/api%2Fattachments/upload%2FREDACTED"],
   ])("rewrites %s", (input, expected) => {
-    assert.equal(redactWebSocketTicket(input), expected);
+    assert.equal(redactUrlCredentials(input), expected);
+  });
+
+  it.each([
+    "/api/auth/websocket-ticket?a=1",
+    "token=5",
+    "max token=5, next token=6",
+    '{"reason":"token=expired"}',
+    '{"url.query":"access_token=5&tokens=6"}',
+    "/x?csrf_token=1&tokens=2&tokenCount=3&my-token=4",
+    "/api/auth/pairing-token",
+    "/api/assets/*",
+    "/api/attachments/upload/*",
+    "src/app/api/assets/logo.png",
+    "/repo/src/api/assets/[id]/route.ts",
+    "/api/attachments/upload/index.ts",
+    "eyJh.sig",
+  ])("leaves %s alone", (input) => {
+    assert.equal(redactUrlCredentials(input), input);
   });
 });
 

@@ -525,6 +525,32 @@ const makeBrowserOtlpPayload = (spanName: string) =>
     return JSON.parse(request.body) as OtlpTracer.TraceData;
   });
 
+/** An OTLP collector on loopback that keeps the raw bytes it receives. */
+const startOtlpCollector = Effect.gen(function* () {
+  const exported: Buffer[] = [];
+  const collector = yield* Effect.acquireRelease(
+    Effect.promise(async () => {
+      const NodeHttp = await import("node:http");
+      const server = NodeHttp.createServer((request, response) => {
+        request.on("data", (chunk: Buffer) => exported.push(chunk));
+        request.on("end", () => response.writeHead(204).end());
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return server;
+    }),
+    (server) =>
+      Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            server.closeAllConnections();
+            server.close(() => resolve());
+          }),
+      ),
+  );
+  const { port } = collector.address() as { readonly port: number };
+  return { exported, otlpTracesUrl: `http://127.0.0.1:${port}/v1/traces` };
+});
+
 const buildAppUnderTest = (options?: {
   /** Use the production tracer, writing to `config.serverTracePath` and `config.otlpTracesUrl`. */
   tracing?: boolean;
@@ -5087,27 +5113,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-trace-ticket-" });
-        const exported: Buffer[] = [];
-        const collector = yield* Effect.acquireRelease(
-          Effect.promise(async () => {
-            const NodeHttp = await import("node:http");
-            const server = NodeHttp.createServer((request, response) => {
-              request.on("data", (chunk: Buffer) => exported.push(chunk));
-              request.on("end", () => response.writeHead(204).end());
-            });
-            await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-            return server;
-          }),
-          (server) =>
-            Effect.promise(
-              () =>
-                new Promise<void>((resolve) => {
-                  server.closeAllConnections();
-                  server.close(() => resolve());
-                }),
-            ),
-        );
-        const { port } = collector.address() as { readonly port: number };
+        const { exported, otlpTracesUrl } = yield* startOtlpCollector;
         const rejectedTicket = "rejected-made-up.ticket-value";
 
         // Closing this scope stops the server, which flushes the file and the exporter.
@@ -5118,7 +5124,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               config: {
                 baseDir,
                 otlpProtocol,
-                otlpTracesUrl: `http://127.0.0.1:${port}/v1/traces`,
+                otlpTracesUrl,
               },
             });
             const bearerToken = yield* getAuthenticatedBearerSessionToken();
@@ -5206,6 +5212,179 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             text.includes("/api/devices?wsTicket=REDACTED"),
             `${output} lost the device request`,
           );
+        }
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect.each(["http/json", "http/protobuf"] as const)(
+    "keeps signed file links, upload URLs and pairing codes out of the trace file and %s exports",
+    (otlpProtocol) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-trace-url-" });
+        const { exported, otlpTracesUrl } = yield* startOtlpCollector;
+        const unloggedBody = "made-up-browser-body";
+
+        // Closing this scope stops the server, which flushes the file and the exporter.
+        const { config, secrets } = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const config = yield* buildAppUnderTest({
+              tracing: true,
+              config: { baseDir, otlpProtocol, otlpTracesUrl },
+            });
+            const cookie = yield* getAuthenticatedSessionCookieHeader();
+            const status = (path: string, init?: RequestInit) =>
+              Effect.flatMap(getHttpServerUrl(path), (url) => fetchEffect(url, init)).pipe(
+                Effect.map((response) => response.status),
+              );
+            const json = (body: unknown): RequestInit => ({
+              method: "POST",
+              headers: { cookie, "content-type": "application/json" },
+              // @effect-diagnostics-next-line preferSchemaOverJson:off
+              body: JSON.stringify(body),
+            });
+            // Same claims, wrong signature.
+            const forge = (url: string) =>
+              url.replace(/\.[\w-]{43}/, `.${"forged-made-up".padEnd(43, "x")}`);
+
+            const { upload, asset } = yield* Effect.scoped(
+              withWsRpcClient(yield* getWsServerUrl("/ws"), (client) =>
+                Effect.gen(function* () {
+                  const upload = yield* client[WS_METHODS.attachmentsCreateUploadUrl]({
+                    type: "file",
+                    name: "report.pdf",
+                    mimeType: "application/pdf",
+                    sizeBytes: 3,
+                  });
+                  const put = { method: "POST", body: "abc" };
+                  assert.equal(yield* status(forge(upload.relativeUrl), put), 404);
+                  assert.equal(
+                    yield* status(upload.relativeUrl, { method: "POST", body: "wrong size" }),
+                    400,
+                  );
+                  assert.equal(yield* status(upload.relativeUrl, put), 204);
+                  const asset = yield* client[WS_METHODS.assetsCreateUrl]({
+                    resource: {
+                      _tag: "attachment",
+                      attachmentId: upload.attachmentId,
+                      fileName: "report.pdf",
+                      mimeType: "application/pdf",
+                    },
+                  });
+                  return { upload: upload.relativeUrl, asset: asset.relativeUrl };
+                }),
+              ),
+            );
+            assert.equal(yield* status(asset), 200);
+            assert.equal(yield* status(forge(asset)), 404);
+            assert.equal(yield* status(asset.replace("/api/assets/ey", "/api/assets/%65y")), 404);
+            // No route takes these methods, so the requests fail with an error that names the URL.
+            assert.equal(yield* status(asset, { method: "DELETE" }), 404);
+            assert.equal(yield* status(upload, { method: "DELETE" }), 404);
+
+            const issued = yield* fetchEffect(
+              yield* getHttpServerUrl("/api/auth/pairing-token"),
+              json({}),
+            );
+            const { credential } = yield* responseJsonEffect<{ readonly credential: string }>(
+              issued,
+            );
+            // This server has no web build to serve, so the page itself is unavailable.
+            assert.equal(yield* status(`/pair?token=${credential}`), 503);
+            assert.equal(yield* status(`/pair?label=kept&t%6Fken=${credential}`), 503);
+            assert.equal(yield* status(`/pair?token=${credential}`, { method: "DELETE" }), 404);
+            const next = encodeURIComponent(`/pair?token=${credential}`);
+            assert.equal(yield* status(`/?next=${next}`), 503);
+            // A page opened from the link names it in the requests for its scripts and data.
+            assert.equal(
+              yield* status("/.well-known/t3/environment", {
+                headers: { referer: `http://made-up.test/?token=${credential}` },
+              }),
+              200,
+            );
+            // The code still pairs after all of that.
+            assert.isString(yield* getAuthenticatedBearerSessionToken(credential));
+
+            const browserTrace = {
+              resourceSpans: [
+                {
+                  resource: { attributes: [] },
+                  scopeSpans: [
+                    {
+                      scope: { name: "made-up" },
+                      spans: [
+                        {
+                          traceId: "0123456789abcdef0123456789abcdef",
+                          spanId: "0123456789abcdef",
+                          name: "browser",
+                          kind: 1,
+                          startTimeUnixNano: "1",
+                          endTimeUnixNano: "2",
+                          attributes: [
+                            {
+                              key: "url.query",
+                              value: { stringValue: `token=${credential}&browser=kept` },
+                            },
+                          ],
+                          droppedAttributesCount: 0,
+                          events: [],
+                          droppedEventsCount: 0,
+                          links: [],
+                          droppedLinksCount: 0,
+                          status: { code: 1 },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            };
+            assert.equal(yield* status("/api/observability/v1/traces", json(browserTrace)), 204);
+            // Cannot be decoded, which logs a warning. Logs inside a span reach the trace.
+            yield* status("/api/observability/v1/traces", json({ [unloggedBody]: unloggedBody }));
+
+            const token = (url: string) => /eyJ[^/]+/.exec(url)![0].split(".");
+            return {
+              config,
+              secrets: {
+                "file link": token(asset),
+                "upload URL": token(upload),
+                "forged signature": ["forged-made-up"],
+                "pairing code": [credential],
+              },
+            };
+          }),
+        ).pipe(TestClock.withLive);
+
+        const traceFile = yield* fileSystem.readFileString(config.serverTracePath);
+        // Booleans throughout, so a failure does not print the trace.
+        assert.isTrue(traceFile.includes("Failed to decode browser OTLP traces"));
+        assert.isFalse(traceFile.includes(unloggedBody), "file holds a browser trace body");
+        for (const [output, text] of [
+          ["file", traceFile],
+          ["export", Buffer.concat(exported).toString("latin1")],
+        ] as const) {
+          for (const [name, parts] of Object.entries(secrets)) {
+            for (const part of parts) {
+              assert.isFalse(text.includes(part), `${output} holds the ${name}`);
+              // An encoded first character must not hide the rest.
+              assert.isFalse(text.includes(part.slice(3)), `${output} holds part of the ${name}`);
+            }
+          }
+          for (const kept of [
+            "/api/assets/REDACTED/report.pdf",
+            "DELETE /api/assets/REDACTED/report.pdf",
+            "/api/attachments/upload/REDACTED",
+            "DELETE /api/attachments/upload/REDACTED",
+            "/pair?token=REDACTED",
+            "DELETE /pair?token=REDACTED",
+            "/pair?label=kept&t%6Fken=REDACTED",
+            "next=%2Fpair%3Ftoken%3DREDACTED",
+            "http://made-up.test/?token=REDACTED",
+            "token=REDACTED&browser=kept",
+          ]) {
+            assert.isTrue(text.includes(kept), `${output} lost ${kept}`);
+          }
         }
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
