@@ -198,6 +198,20 @@ export const resumingTurn = (
       AND s.status NOT IN ('stopped', 'interrupted', 'error')
   `;
 
+/** The last resume attempt so far. Read before a server resumes anything, it is the `since` above. */
+export const lastResumeAttempt = (sql: SqlClient.SqlClient) =>
+  sql<{ last: number }>`
+    SELECT coalesce(max(rowid), 0) AS last FROM provider_restart_attempts`.pipe(
+    Effect.map(([row]) => row?.last ?? 0),
+  );
+
+/** Every cut-off turn that `resumesAfterRestart` holds for. Reads only this server run's attempts. */
+export const resumingTurns = (sql: SqlClient.SqlClient, since: number) =>
+  sql<{ threadId: string; turnId: string }>`
+    SELECT own.thread_id AS "threadId", own.previous_turn AS "turnId"
+    FROM provider_restart_attempts own
+    WHERE own.rowid > ${since} AND EXISTS (${resumingTurn(sql, sql`own.thread_id`, sql`${since}`)})`;
+
 /**
  * Whether the asked thread's running turn still sends its marked answer back
  * for `question`. `continuation` is a turn no message started: it does so

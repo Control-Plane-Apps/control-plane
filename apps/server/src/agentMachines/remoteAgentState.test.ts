@@ -133,6 +133,8 @@ describe("judgeRequest", () => {
     expect(repeated({ ...old, completedAt: "2026-01-01T12:00:06.000Z" })).toBe("done");
     expect(repeated(null, REPEATED_REQUEST_GRACE_MS)).toBe("waiting");
     expect(repeated(null, REPEATED_REQUEST_GRACE_MS + 1)).toBe("done");
+    // A turn that goes on after a restart, with the message behind it.
+    expect(repeated(turn("turn-0", "running"), REPEATED_REQUEST_GRACE_MS + 1)).toBe("waiting");
   });
 
   it("reads a session error with no new turn as a start failure at once", () => {

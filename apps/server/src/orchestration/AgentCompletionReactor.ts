@@ -126,6 +126,7 @@ import {
   formatProjectAnswer,
   formatUnanswerable,
   questionClosed,
+  lastResumeAttempt,
   resumesAfterRestart,
 } from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
@@ -867,9 +868,7 @@ export const make = Effect.gen(function* () {
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
   // Startup resumes cut-off turns after this, so later attempts are this server run's own.
-  const [attempts] = yield* sql<{ last: number }>`
-    SELECT coalesce(max(rowid), 0) AS last FROM provider_restart_attempts`;
-  const earlierAttempts = attempts?.last ?? 0;
+  const earlierAttempts = yield* lastResumeAttempt(sql);
   /** Starts, by sequence, that a restart left waiting and this server has not decided on yet. */
   const putAside = new Set<number>();
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));

@@ -60,6 +60,7 @@ import {
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { lastResumeAttempt, resumingTurns } from "./projectQuestions.ts";
 import { markAnswered, mayBeReportedByHome } from "./waitingStarts.ts";
 
 function withHttpAgentMessageSource(command: OrchestrationCommand): OrchestrationCommand {
@@ -89,6 +90,8 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const admittedLaunches = yield* Semaphore.make(1);
     const reach = yield* Reach;
     const sql = yield* SqlClient.SqlClient;
+    // The routes are built before the server resumes the turns a restart cut off.
+    const earlierAttempts = yield* lastResumeAttempt(sql).pipe(Effect.orDie);
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
     const receipts = yield* OrchestrationCommandReceiptRepository;
@@ -474,10 +477,38 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          // A home ends a request on its turn's state. A turn that this server
+          // still resumes can look completed, so a home sees it as running.
+          const resuming =
+            principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes])
+              ? yield* resumingTurns(sql, earlierAttempts).pipe(
+                  Effect.catch((cause) =>
+                    failEnvironmentInternal("orchestration_snapshot_failed", cause),
+                  ),
+                )
+              : [];
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
             Effect.map((snapshot) => ({
               ...snapshot,
+              threads: resuming.length
+                ? snapshot.threads.map((thread) =>
+                    thread.latestTurn &&
+                    resuming.some(
+                      (turn) =>
+                        turn.threadId === thread.id && turn.turnId === thread.latestTurn?.turnId,
+                    )
+                      ? {
+                          ...thread,
+                          latestTurn: {
+                            ...thread.latestTurn,
+                            state: "running" as const,
+                            completedAt: null,
+                          },
+                        }
+                      : thread,
+                  )
+                : snapshot.threads,
               projectPeerMessageLimits: true,
               projectRequiredModel: true,
               projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,

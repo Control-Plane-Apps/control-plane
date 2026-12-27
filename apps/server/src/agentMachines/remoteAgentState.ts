@@ -161,6 +161,10 @@ export function judgeRequest(input: {
         return { kind: "done", outcome: { kind: "stopped" }, startFailure: false };
     }
   }
+  // The linked machine resumes this turn after a restart. The request waits behind it.
+  if (turn?.state === "running" && (status === "ready" || status === "idle")) {
+    return { kind: "waiting" };
+  }
   if (input.repeated && (latestMessageRan(thread) || input.sentAgeMs > REPEATED_REQUEST_GRACE_MS))
     return { kind: "done", outcome: { kind: "finished" }, startFailure: false };
   // No turn took the request: the start failed, or the agent was stopped first.

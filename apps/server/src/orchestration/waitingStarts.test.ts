@@ -1,7 +1,11 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
+  AuthSessionId,
   CommandId,
+  EnvironmentAuthenticatedAuth,
+  EnvironmentAuthenticatedPrincipal,
+  EnvironmentHttpApi,
   EventId,
   MessageId,
   ProjectId,
@@ -14,6 +18,7 @@ import {
   type ChatAttachment,
   type OrchestrationAgentMessageSource,
   type OrchestrationSessionStatus,
+  type OrchestrationShellSnapshot,
   type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@cp/contracts";
@@ -26,9 +31,13 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { Etag, HttpPlatform, HttpRouter } from "effect/unstable/http";
+import * as HttpApi from "effect/unstable/httpapi/HttpApi";
+import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { SqlError } from "effect/unstable/sql/SqlError";
 
+import { linkTokenSubject } from "../agentMachines/linkToken.ts";
 import type { RemoteAgentRecord } from "../agentMachines/RemoteAgentStore.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeMemoryRemoteAgentStore, makeRecord } from "../agentMachines/testFixtures.ts";
@@ -39,22 +48,28 @@ import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
+import { ProjectCloneTracker } from "../project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { ProviderSessionDirectoryLive } from "../provider/Layers/ProviderSessionDirectory.ts";
 import { ProviderAuthService } from "../provider/Services/ProviderAuthService.ts";
 import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ProviderSessionDirectory } from "../provider/Services/ProviderSessionDirectory.ts";
+import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
+import { Reach, unlinkedReach } from "../reach/Reach.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import { ServerShutdown } from "../serverShutdown.ts";
 import { reconcileProviderSessions } from "../serverRuntimeStartup.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
+import { GitVcsDriver } from "../vcs/GitVcsDriver.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { NUDGE_MESSAGE_PREFIX } from "../quietThreads/coordinatorNudge.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { markAnswered } from "./waitingStarts.ts";
 import { agentDeliveryStartId, agentPeerMessageId, agentPushId } from "./agentProtocol.ts";
+import { orchestrationHttpApiLayer } from "./http.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -231,6 +246,61 @@ const boot = Effect.fnUntraced(function* (live: ReadonlySet<ThreadId> = new Set(
   yield* completion.recoverWaitingStarts(live);
 });
 
+class PeerApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.orchestration) {}
+
+/** Reads threads over the real route, as a home that polls this machine, or as another client. */
+const makeShellRoute = Effect.gen(function* () {
+  let link = true;
+  const web = HttpRouter.toWebHandler(
+    HttpApiBuilder.layer(PeerApi).pipe(
+      Layer.provide(orchestrationHttpApiLayer),
+      Layer.provide(
+        Layer.succeed(EnvironmentAuthenticatedAuth, (request) =>
+          Effect.suspend(() =>
+            request.pipe(
+              Effect.provideService(EnvironmentAuthenticatedPrincipal, {
+                sessionId: AuthSessionId.make("reader"),
+                subject: link ? linkTokenSubject("home") : "cli",
+                method: "bearer-access-token",
+                scopes: new Set(
+                  link
+                    ? (["orchestration:read", "orchestration:operate"] as const)
+                    : (["orchestration:read"] as const),
+                ),
+              }),
+            ),
+          ),
+        ),
+      ),
+      Layer.provide(Layer.succeed(Reach, unlinkedReach)),
+      Layer.provide(Layer.mock(ProjectCloneTracker)({})),
+      Layer.provide(Layer.mock(ProviderRegistry)({})),
+      Layer.provide(Layer.mock(GitVcsDriver)({})),
+      Layer.provide(Layer.succeed(OrchestrationEngineService, yield* OrchestrationEngineService)),
+      Layer.provide(Layer.succeed(ProjectionSnapshotQuery, yield* ProjectionSnapshotQuery)),
+      Layer.provide(Layer.succeed(SqlClient.SqlClient, yield* SqlClient.SqlClient)),
+      Layer.provideMerge(Layer.succeed(ServerConfig, yield* ServerConfig)),
+      Layer.provideMerge(WorkspacePaths.layer),
+      Layer.provide(HttpPlatform.layer),
+      Layer.provide(Etag.layerWeak),
+      Layer.provideMerge(NodeServices.layer),
+    ),
+    { disableLogger: true },
+  );
+  yield* Effect.addFinalizer(() => Effect.promise(() => web.dispose()));
+  const read = (threadId: ThreadId, reader: "home" | "client" = "home") =>
+    Effect.promise(async () => {
+      link = reader === "home";
+      const response = await web.handler(new Request("http://localhost/api/orchestration/shell"));
+      assert.strictEqual(response.status, 200);
+      const shell = (await response.json()) as OrchestrationShellSnapshot;
+      return shell.threads.find((thread) => thread.id === threadId);
+    });
+  yield* read(WORKER);
+  return read;
+});
+type ShellRoute = Effect.Success<typeof makeShellRoute>;
+
 const settle = Effect.gen(function* () {
   const commands = yield* ProviderCommandReactor;
   const completion = yield* AgentCompletionReactor.AgentCompletionReactor;
@@ -261,6 +331,8 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   readonly hangAfter?: (step: Step, threadId: string) => boolean;
   /** Agents of this Project on other machines. */
   readonly remoteAgents?: ReadonlyArray<RemoteAgentRecord>;
+  /** Gets the HTTP route of each server that starts again, built before it resumes anything. */
+  readonly route?: (read: ShellRoute) => void;
   readonly after: (fake: FakeProvider, first: FakeProvider) => Effect.Effect<B, E2, R2>;
 }) =>
   Effect.gen(function* () {
@@ -291,6 +363,7 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
         const activation = Deferred.makeUnsafe<void>();
         return Effect.gen(function* () {
           if (whileDown) yield* whileDown;
+          if (options.route) options.route(yield* makeShellRoute);
           yield* boot(options.live);
           yield* Deferred.succeed(activation, undefined);
           return yield* use;
@@ -2110,6 +2183,15 @@ describe("messages waiting when the server is killed", () => {
       });
     });
 
+  const putAway = (threadId: ThreadId, how: "settle" | "archive") =>
+    Effect.gen(function* () {
+      yield* (yield* OrchestrationEngineService).dispatch({
+        type: `thread.${how}`,
+        commandId: commandId(how),
+        threadId,
+      });
+    });
+
   for (const asker of ["its coordinator", "another server"] as const)
     for (const wrote of [true, false])
       for (const end of [
@@ -2117,10 +2199,13 @@ describe("messages waiting when the server is killed", () => {
         "fails",
         "fails after it was ready",
         "is stopped",
+        "is settled",
         "never starts",
         "is cut off again",
         "is cut off again once ready",
-      ] as const)
+      ] as const) {
+        // A coordinator does not settle.
+        if (asker === "another server" && end === "is settled") continue;
         it.effect(
           `gives ${asker} one result of a turn cut off ${wrote ? "after" : "before"} it wrote something, when its continuation ${end}`,
           () => {
@@ -2170,6 +2255,7 @@ describe("messages waiting when the server is killed", () => {
                   }
                   if (end.startsWith("fails")) yield* setSession(agent, "error");
                   if (end === "is stopped") yield* stopThread(agent);
+                  if (end === "is settled") yield* putAway(agent, "settle");
                   if (end === "never starts") yield* TestClock.adjust("11 minutes");
                   if (end === "runs") {
                     yield* setSession(agent, "running", "resumed");
@@ -2188,6 +2274,91 @@ describe("messages waiting when the server is killed", () => {
             });
           },
         );
+      }
+
+  // What a home reads decides when it takes the worker's answer.
+  for (const request of ["a request", "an answer sent again"] as const)
+    for (const end of [
+      "runs",
+      "fails",
+      "is stopped",
+      "is settled",
+      "is archived",
+      "never starts",
+      "is cut off again",
+    ] as const)
+      it.effect(`keeps a linked home waiting on ${request} until the continued turn ${end}`, () => {
+        const again = request === "an answer sent again";
+        const id = `cp-remote-send:${WORKER}:one`;
+        const answer = `cp-remote-send:${WORKER}:reply:two`;
+        let read: ShellRoute;
+        const verdict = Effect.gen(function* () {
+          const thread = yield* read(WORKER);
+          return thread
+            ? judgeRequest({
+                baselineTurnId: again ? "cut-off" : null,
+                thread,
+                sentAgeMs: 5 * 60_000,
+                repeated: again,
+              }).kind
+            : "gone";
+        });
+        return killAndRestart({
+          reactors: false,
+          route: (route) => void (read = route),
+          before: () =>
+            Effect.gen(function* () {
+              yield* send(WORKER, id, undefined, linkedAsk);
+              yield* began(WORKER, id, "cut-off");
+              yield* say(WORKER, "cut-off", "Let me look.");
+              yield* canContinue(WORKER, "cut-off");
+              if (again) yield* send(WORKER, answer, undefined, linkedAsk);
+            }),
+          ...(end === "is cut off again"
+            ? {
+                killedAgain: (fake: FakeProvider) =>
+                  readyToContinue(fake, WORKER).pipe(Effect.orDie),
+              }
+            : {}),
+          after: (fake) =>
+            Effect.gen(function* () {
+              if (end === "is cut off again") {
+                yield* settle;
+                // Nothing resumes it any more. An answer behind it runs now.
+                assert.strictEqual(yield* verdict, again ? "waiting" : "done");
+                return;
+              }
+              yield* readyToContinue(fake, WORKER);
+              yield* settle;
+              assert.strictEqual(yield* verdict, "waiting");
+              assert.deepInclude((yield* read(WORKER))?.latestTurn, {
+                state: "running",
+                completedAt: null,
+              });
+              // Everything else sees the thread as it is.
+              assert.strictEqual((yield* read(WORKER, "client"))?.latestTurn?.state, "completed");
+              if (end === "fails") yield* setSession(WORKER, "error");
+              if (end === "is stopped") yield* stopThread(WORKER);
+              if (end === "is settled") yield* putAway(WORKER, "settle");
+              if (end === "is archived") yield* putAway(WORKER, "archive");
+              if (end === "never starts") yield* TestClock.adjust("11 minutes");
+              if (end === "runs") {
+                yield* setSession(WORKER, "running", "resumed");
+                assert.strictEqual(yield* verdict, "waiting");
+                yield* setSession(WORKER, "ready");
+              }
+              yield* settle;
+              // Past this the thread's own state counts again.
+              if (again) {
+                if (end === "runs")
+                  assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE, `text of ${answer}`]);
+                return;
+              }
+              assert.notStrictEqual((yield* read(WORKER))?.latestTurn?.state, "running");
+              assert.strictEqual(yield* verdict, end === "is archived" ? "gone" : "done");
+            }),
+        });
+      });
 
   for (const form of ["direct", "queued"] as const)
     for (const agent of ["idle", "continued first", "continued last"] as const)
