@@ -3,6 +3,14 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./browserStream": {
+      "types": "./src/browserStream/index.ts",
+      "import": "./src/browserStream/index.ts"
+    },
+    "./testing/browserStream": {
+      "types": "./src/testing/browserStream.ts",
+      "import": "./src/testing/browserStream.ts"
+    },
     "./desktopServiceHealth": {
       "types": "./src/desktopServiceHealth.ts",
       "import": "./src/desktopServiceHealth.ts"
