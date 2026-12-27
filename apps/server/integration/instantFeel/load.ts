@@ -197,12 +197,23 @@ export async function prepareLoad(
     });
   }
   const deadline = performance.now() + 120_000;
-  while (server.mcpSessions().length < working.length) {
+  // The server may also resume a worker, whose session cannot read what a coordinator's can.
+  const readers: Array<Awaited<ReturnType<typeof openMcp>>> = [];
+  let seen = 0;
+  while (readers.length < working.length) {
     if (performance.now() > deadline) throw new Error("The stand-in agents did not start");
+    const sessions = server.mcpSessions();
+    for (const session of sessions.slice(seen)) {
+      const reader = await openMcp(session);
+      const isCoordinator = await reader("cp_agent_list").then(
+        () => true,
+        () => false,
+      );
+      if (isCoordinator) readers.push(reader);
+    }
+    seen = sessions.length;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  const readers: Array<Awaited<ReturnType<typeof openMcp>>> = [];
-  for (const session of server.mcpSessions()) readers.push(await openMcp(session));
 
   const socket = new RpcSocket(await socketUrl(server));
   await socket.opened;
@@ -213,7 +224,7 @@ export async function prepareLoad(
   const { openThreadIds } = manifest;
   const threadAt = (index: number) =>
     index % 4 === 3
-      ? manifest.projects[(index >> 2) % 8]!.coordinatorThreadId
+      ? manifest.projects[(index >> 2) % Math.min(8, manifest.projects.length)]!.coordinatorThreadId
       : openThreadIds[Math.floor((((index * 7) % 60) / 60) * openThreadIds.length)]!;
 
   const run = async (durationMs: number): Promise<Load> => {

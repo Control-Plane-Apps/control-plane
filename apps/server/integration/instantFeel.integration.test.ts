@@ -22,6 +22,7 @@ import { instantFeelFixture } from "./InstantFeelFixture.integration.ts";
 import { readProfile } from "./instantFeel/profile.ts";
 import {
   cpuWork,
+  describeLoad,
   describeStalls,
   judge,
   latency,
@@ -94,6 +95,37 @@ it("lists stalls of the measured time with the work that ran wholly inside them"
     pass: false,
     count: 1,
     longestMs: 400,
+  });
+});
+
+it("measures the load of the measured time only, and the receipt lookup of old and new servers", () => {
+  const usage = [0, 1_000, 2_000, 3_000].map((atMs, second) => ({
+    atMs,
+    activeMs: [0, 900, 1_500, 2_100][second]!,
+    idleMs: [0, 100, 500, 900][second]!,
+    cpuMs: second * 800,
+    peakRssMb: 100 + second,
+  }));
+  const lookup = (startMs: number, ms: number) => ({
+    name: "sql.execute",
+    startMs,
+    endMs: startMs + ms,
+    sql: "SELECT q.key AS lookup,json_extract(a.payload_json,'$.scopeVersion') AS version, …[truncated]",
+  });
+  expect(
+    describeLoad({
+      usage,
+      registrySaves: [500, 1_500, 2_500],
+      spans: [lookup(100, 900), lookup(1_200, 70), lookup(1_400, 90)],
+      startMs: 1_000,
+      endMs: 3_000,
+    }),
+  ).toEqual({
+    mainThreadBusyPercent: 60,
+    corePercent: 80,
+    peakRssMb: 103,
+    registrySavesPerMinute: 60,
+    receiptLookup: { count: 2, meanMs: 80 },
   });
 });
 

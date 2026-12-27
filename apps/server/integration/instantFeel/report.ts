@@ -23,6 +23,15 @@ export interface LateTick {
   readonly endMs: number;
 }
 
+/** Totals since the server started, from serverPreload.ts. */
+export interface ProcessUsage {
+  readonly atMs: number;
+  readonly activeMs: number;
+  readonly idleMs: number;
+  readonly cpuMs: number;
+  readonly peakRssMb: number;
+}
+
 export interface Latency {
   readonly count: number;
   readonly failed: number;
@@ -72,7 +81,7 @@ export function readSpans(lines: Iterable<string>): ReadonlyArray<TraceSpan> {
       name: record.name,
       startMs,
       endMs: startMs + record.durationMs,
-      sql: typeof sql === "string" ? sql.replace(/\s+/g, " ").trim().slice(0, 160) : null,
+      sql: typeof sql === "string" ? sql.replace(/\s+/g, " ").trim() : null,
     });
   }
   return spans;
@@ -143,7 +152,7 @@ export function describeStalls(input: {
       // A span that began before or ended after the stall was mostly waiting for it to pass.
       const inside = Map.groupBy(
         input.spans.filter((span) => span.startMs >= startMs && span.endMs <= tick.endMs),
-        (span) => (span.sql === null ? span.name : `${span.name}: ${span.sql}`),
+        (span) => (span.sql === null ? span.name : `${span.name}: ${span.sql.slice(0, 160)}`),
       );
       return {
         ms: rounded(tick.lateMs),
@@ -163,6 +172,46 @@ export function describeStalls(input: {
             : cpuWork(input.profile, tick.endUs - tick.lateMs * 1_000, tick.endUs),
       };
     });
+}
+
+/**
+ * What says whether a run's load was like a real machine's. `receiptLookup` is the statement that
+ * finds the receipts of a Project's assignments, which every full Project read runs.
+ */
+export function describeLoad(input: {
+  readonly usage: ReadonlyArray<ProcessUsage>;
+  readonly registrySaves: ReadonlyArray<number>;
+  readonly spans: ReadonlyArray<TraceSpan>;
+  readonly startMs: number;
+  readonly endMs: number;
+}) {
+  const { startMs, endMs } = input;
+  const isMeasured = (atMs: number) => atMs >= startMs && atMs <= endMs;
+  const usage = input.usage.filter(({ atMs }) => isMeasured(atMs));
+  const [first, last] = [usage[0], usage.at(-1)];
+  const share = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
+  const active = first && last ? last.activeMs - first.activeMs : 0;
+  const idle = first && last ? last.idleMs - first.idleMs : 0;
+  const lookups = input.spans.filter(
+    ({ sql, startMs }) =>
+      isMeasured(startMs) &&
+      // The trace cuts long statements, so this matches how the lookup starts in every version.
+      sql?.slice(0, 160).includes("json_extract(a.payload_json,'$.scopeVersion') AS version") ===
+        true,
+  );
+  const lookupMs = lookups.reduce((total, span) => total + span.endMs - span.startMs, 0);
+  return {
+    mainThreadBusyPercent: share(active, active + idle),
+    corePercent: first && last ? share(last.cpuMs - first.cpuMs, last.atMs - first.atMs) : 0,
+    peakRssMb: input.usage.at(-1)?.peakRssMb ?? 0,
+    registrySavesPerMinute: Math.round(
+      input.registrySaves.filter(isMeasured).length / ((endMs - startMs) / 60_000),
+    ),
+    receiptLookup: {
+      count: lookups.length,
+      meanMs: lookups.length === 0 ? null : rounded(lookupMs / lookups.length),
+    },
+  };
 }
 
 export interface Verdicts {

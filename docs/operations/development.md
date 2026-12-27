@@ -152,9 +152,10 @@ app feels instant: 95% of every kind of client request under 100 ms, and no main
 node apps/server/scripts/instant-feel-bench.ts --dir ~/cp-instant-feel --runs 3 --output result.json
 ```
 
-The first run writes 1.6 GB of data into `--dir` and keeps it. To compare commits, point `--server` at the
-`dist/bin.mjs` of another built checkout and compare the two result files. Generate the data from the older
-commit, because an older server cannot open a database with newer migrations. Add `--cache cold` to start with
+The first run writes 1.6 GB of data into `--dir` and keeps it. To compare commits, name the `dist/bin.mjs` of
+each built checkout: `--server main=PATH --server change=PATH`. They take turns on the same data and end in one
+table. Generate the data from the oldest commit, because an older server cannot open a database with newer
+migrations. Add `--cache cold` to start with
 the database out of memory, as after a restart (Linux only).
 
 To find what caused a stall, add `--profile`. It lists the source lines that had the CPU during each stall and

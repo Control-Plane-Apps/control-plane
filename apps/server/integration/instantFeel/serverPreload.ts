@@ -3,7 +3,8 @@
  * Loaded with `--import` before the server under test, so the server itself stays unchanged.
  *
  * It starts the clock at the fixture's present, because retention would delete rows that look a
- * week old. It also reports every late tick of the main thread on file descriptor 3. The server's
+ * week old. It also reports every late tick of the main thread on file descriptor 3, and once a
+ * second how busy the process was. The server's
  * own gauge names the work around a stall, but logs short stalls at most every ten seconds.
  */
 import * as NodeFS from "node:fs";
@@ -42,4 +43,11 @@ if (process.env.INSTANT_FEEL_PROBE === "1") {
       `${JSON.stringify({ lateMs, cpuMs: (used.user + used.system) / 1_000, endUs: at, endMs: now() })}\n`,
     );
   }, TICK_MS).unref();
+  setInterval(() => {
+    const { active, idle } = performance.eventLoopUtilization();
+    const { user, system } = process.cpuUsage();
+    const usage = { atMs: now(), activeMs: active, idleMs: idle, cpuMs: (user + system) / 1_000 };
+    const peakRssMb = Math.round(process.resourceUsage().maxRSS / 1_024);
+    NodeFS.writeSync(REPORT_FD, `${JSON.stringify({ usage: { ...usage, peakRssMb } })}\n`);
+  }, 1_000).unref();
 }

@@ -32,16 +32,16 @@ import {
   type Random,
 } from "./LargeDatabaseFixture.integration.ts";
 
-const INSTANT_FEEL_VERSION = 3;
+const INSTANT_FEEL_VERSION = 5;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
 /** Pull requests read from the host every minute, and those that no longer change. */
 const OPEN_PULL_REQUESTS = 40;
 const MERGED_PULL_REQUESTS = 160;
-/** About 10 MB of linked agents. The running ones are what each poll reads and saves. */
+/** About 10 MB of linked agents. Each poll saves every running one twice, about 75 a minute. */
 const LINKED_AGENTS = 290;
-const RUNNING_LINKED_AGENTS = 12;
+const RUNNING_LINKED_AGENTS = 6;
 const LINKED_AGENT_BYTES = 34_000;
 /** Rows on each Status board. A server rebuilds the assignments of every board that names agents. */
 const OPEN_STATUS_ROWS = 12;
@@ -238,6 +238,10 @@ function writeStatusBoards(
         ...(kind === "waiting" ? { waitingOn: "A synthetic review" } : {}),
         ...(kind === "your-move" ? { action: "Try the synthetic change" } : {}),
         ...(kind === "done" ? { doneAt: iso(updatedMs) } : {}),
+        // The server clears finished rows after a day. A machine that was running has done that.
+        ...(kind === "done" && FIXTURE_NOW_MS - updatedMs >= DAY - HOUR
+          ? { dismissedAt: iso(Math.min(updatedMs + DAY, FIXTURE_NOW_MS)) }
+          : {}),
       };
     });
     save.run(JSON.stringify(rows), id);

@@ -12,7 +12,7 @@ import * as NodeURL from "node:url";
 import { agentMachineSecretName } from "../../src/agentMachines/machineToken.ts";
 import type { InstantFeelFixture } from "../InstantFeelFixture.integration.ts";
 import { dropFileCache } from "../LargeDatabaseColdFile.integration.ts";
-import type { LateTick } from "./report.ts";
+import type { LateTick, ProcessUsage } from "./report.ts";
 
 const beside = (file: string) => NodeURL.fileURLToPath(new URL(file, import.meta.url));
 const READY_TIMEOUT_MS = 120_000;
@@ -51,6 +51,10 @@ export interface RunningServer {
   /** The time on the server's clock. */
   readonly now: () => number;
   readonly lateTicks: ReadonlyArray<LateTick>;
+  /** One reading a second, oldest first. */
+  readonly usage: ReadonlyArray<ProcessUsage>;
+  /** When the server replaced `remote-agents.json`, on its own clock. */
+  readonly registrySaves: ReadonlyArray<number>;
   /** MCP endpoints of the agents that are at work, by Project folder. */
   readonly mcpSessions: () => ReadonlyArray<McpSession>;
   readonly stop: () => Promise<void>;
@@ -224,6 +228,9 @@ export async function startServer(input: {
           muse: off,
           cursor: { enabled: true, binaryPath: agent },
         },
+        // A machine that was running has settled what was due, so none of that falls in a run.
+        sidebarAutoSettleAfterDays: null,
+        sidebarAutoSettleOnMerge: false,
         agentPlacement: {
           machines: Object.fromEntries(
             machines.map((machine) => [
@@ -269,15 +276,27 @@ export async function startServer(input: {
     );
     NodeFS.closeSync(log);
     const lateTicks: Array<LateTick> = [];
+    const usage: Array<ProcessUsage> = [];
+    const registrySaves: Array<number> = [];
     let offsetMs = 0;
     NodeReadline.createInterface({ input: server.stdio[3] as NodeJS.ReadableStream }).on(
       "line",
       (text) => {
-        const report = JSON.parse(text) as LateTick | { readonly offsetMs: number };
+        const report = JSON.parse(text) as
+          | LateTick
+          | { readonly offsetMs: number }
+          | { readonly usage: ProcessUsage };
         if ("offsetMs" in report) offsetMs = report.offsetMs;
+        else if ("usage" in report) usage.push(report.usage);
         else lateTicks.push(report);
       },
     );
+    // The server writes a new file and renames it over the old one, once per save.
+    const watcher = NodeFS.watch(state, (type, file) => {
+      if (type === "rename" && file === "remote-agents.json") {
+        registrySaves.push(Date.now() + offsetMs);
+      }
+    });
     let inspectorUrl: string | null = null;
     let errors = "";
     NodeReadline.createInterface({ input: server.stderr! }).on("line", (text) => {
@@ -286,6 +305,7 @@ export async function startServer(input: {
     });
 
     const stop = async () => {
+      watcher.close();
       await stopProcess(server);
       await stopProcess(stubs);
     };
@@ -316,6 +336,8 @@ export async function startServer(input: {
       },
       now: () => Date.now() + offsetMs,
       lateTicks,
+      usage,
+      registrySaves,
       mcpSessions: () => {
         const file = env.INSTANT_FEEL_MCP_LOG!;
         if (!NodeFS.existsSync(file)) return [];
