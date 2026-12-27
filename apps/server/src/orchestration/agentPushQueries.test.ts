@@ -155,6 +155,85 @@ it.layer(NodeSqliteClient.layerMemory())("agent push query plans", (it) => {
   );
 });
 
+/** Enough finished results that reading each message would look tempting to SQLite. */
+const finishedResults = (from: number, count: number) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`WITH RECURSIVE n(i) AS (SELECT ${from} UNION ALL SELECT i + 1 FROM n WHERE i < ${from + count - 1})
+      INSERT INTO projection_thread_messages
+        (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+      SELECT ${agentPushId("worker", "done")} || i, ${thread}, 'user', 'result', 0, ${at}, ${at},
+        ${encodeJson({ kind: "agent", threadId: "worker" })} FROM n`;
+    yield* sql`INSERT INTO orchestration_command_receipts
+      (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status)
+      SELECT prefix.value || m.message_id, 'thread', m.thread_id, ${at}, m.rowid, 'accepted'
+      FROM projection_thread_messages m, json_each(${encodeJson(["", AGENT_DELIVERY_START_PREFIX])}) prefix
+      WHERE true ON CONFLICT DO NOTHING`;
+  });
+
+for (const statistics of ["no", "current", "old"] as const) {
+  it.effect(
+    `finds held deliveries without reading finished ones, with ${statistics} statistics`,
+    () =>
+      Effect.gen(function* () {
+        yield* prepare;
+        const sql = yield* SqlClient.SqlClient;
+        yield* finishedResults(0, statistics === "old" ? 3 : 1000);
+        if (statistics !== "no") yield* sql`ANALYZE`;
+        if (statistics === "old") yield* finishedResults(3, 1000);
+        const queries = makeAgentPushQueries(sql);
+        const lookups = {
+          listDeliveries: yield* planOf(queries.listDeliveries(project)),
+          hasHeldDelivery: yield* planOf(queries.hasHeldDelivery(thread)),
+          listProjectsWithHeldDeliveries: yield* planOf(queries.listProjectsWithHeldDeliveries()),
+          listWaitingResults: yield* planOf(queries.listWaitingResults(thread, 5000)),
+          listSettledRequests: yield* planOf(queries.listSettledRequests(project)),
+        };
+        for (const [caller, plan] of Object.entries(lookups)) {
+          // Message rows hold the text. Only rows already picked out by id may be opened.
+          assert.deepStrictEqual(
+            plan.filter((line) => /^(SEARCH|SCAN) m\b/.test(line)),
+            ["SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"],
+            caller,
+          );
+          const byThread = plan.filter((line) => /^(SEARCH|SCAN) d\b.*thread_id=/.test(line));
+          assert.deepStrictEqual(
+            byThread,
+            [
+              "SEARCH d USING COVERING INDEX idx_projection_thread_messages_user_requests (thread_id=?)",
+            ],
+            caller,
+          );
+          assert.isEmpty(
+            plan.filter((line) => /^SCAN (d|f|t|e|stop|boundary)\b/.test(line)),
+            caller,
+          );
+        }
+      }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+  );
+}
+
+it.effect("only a completed turn in the receiving thread marks a held result handled", () =>
+  Effect.gen(function* () {
+    yield* prepare;
+    yield* append;
+    const sql = yield* SqlClient.SqlClient;
+    const handled = Effect.map(makeAgentPushQueries(sql).listDeliveries(project), (rows) =>
+      rows.map((row) => [row.messageId, row.handled]),
+    );
+    const turn = (threadId: string, turnId: string | null, state: string) =>
+      sql`INSERT INTO projection_turns
+        (thread_id, turn_id, pending_message_id, state, requested_at, checkpoint_files_json)
+        VALUES (${threadId}, ${turnId}, ${push}, ${state}, ${at}, '[]')`;
+    yield* turn("elsewhere", "turn", "completed");
+    yield* turn(thread, null, "completed");
+    yield* turn(thread, "failed", "error");
+    assert.deepStrictEqual(yield* handled, [[push, false]]);
+    yield* turn(thread, "done", "completed");
+    assert.deepStrictEqual(yield* handled, [[push, true]]);
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
+
 const settled = "thread.settled";
 const sessionStop = "thread.session-stop-requested";
 const interrupt = "thread.turn-interrupt-requested";
@@ -312,10 +391,11 @@ for (const [name, [seed, expected]] of Object.entries(cases)) {
   );
 }
 
-/** Swaps text that must occur exactly once. */
-const swapOnce = (text: string, from: string | RegExp, to: string) => {
-  assert.lengthOf(text.split(from), 2, `once: ${from}`);
-  return text.replace(from, to);
+/** Swaps text that must occur exactly `times` times. */
+const swap = (text: string, from: RegExp, to: string, times: number) => {
+  const parts = text.split(from);
+  assert.lengthOf(parts, times + 1, `${times} times: ${from}`);
+  return parts.join(to);
 };
 
 it.layer(NodeSqliteClient.layerMemory())("startup lookup of held deliveries", (it) => {
@@ -324,7 +404,7 @@ it.layer(NodeSqliteClient.layerMemory())("startup lookup of held deliveries", (i
       yield* prepare;
       const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
       const plan = yield* planOf(queries.listProjectsWithHeldDeliveries());
-      // The other lookups of these activities are for one message, so only this one could scan.
+      // Two lists of failures, and the check for one message's uncertain failure.
       assert.deepStrictEqual(
         plan.filter((line) => /^SCAN f\b/.test(line)),
         [],
@@ -335,7 +415,7 @@ it.layer(NodeSqliteClient.layerMemory())("startup lookup of held deliveries", (i
             "SEARCH f USING INDEX idx_projection_thread_activities_thread_kind (thread_id=? AND kind=?)",
           ),
         ),
-        2,
+        3,
       );
     }),
   );
@@ -386,15 +466,17 @@ it.effect("the startup lookup finds what a scan of every activity finds", () =>
       projectIds: ReadonlyArray<string>,
     ) {
       const { text, params } = yield* statementOf(queries.listProjectsWithHeldDeliveries());
-      const byMessage = swapOnce(
+      const byMessage = swap(
         text,
         /SELECT DISTINCT r\.project_id AS "projectId"/,
         'SELECT m.thread_id AS "threadId", m.message_id AS "messageId"',
+        1,
       );
-      const unscoped = swapOnce(
+      const unscoped = swap(
         byMessage,
         /f\.thread_id IN \(\s*SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL\s*\)/,
         "1",
+        2,
       );
       const inOrder = `ORDER BY m.rowid`;
       const found = yield* sql.unsafe<{ readonly threadId: string }>(
