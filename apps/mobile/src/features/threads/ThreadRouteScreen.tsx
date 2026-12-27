@@ -1428,6 +1428,9 @@ function ThreadRouteContent(
             threadSyncStatus={selectedThreadDetailState.status}
             loadEarlier={loadEarlierTurns}
             assistantTimeline={assistantTimeline}
+            savedAssistantChat={
+              assistantScreen !== null && (selectedThreadDetail?.messages.length ?? 0) > 0
+            }
             feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
             renderBeforeMessage={renderBeforeMessage}
             renderFeedEntryAccessory={

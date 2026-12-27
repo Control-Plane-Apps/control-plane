@@ -6,6 +6,7 @@ import {
   type ClientOrchestrationCommand,
 } from "@cp/contracts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
@@ -14,7 +15,7 @@ import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import type { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   type EnvironmentRpcFailure,
   type EnvironmentRpcSuccess,
@@ -498,16 +499,55 @@ export const setThreadInteractionMode: (input: SetThreadInteractionModeInput) =>
     });
   });
 
+const TURN_RESEND_DELAY_MS = 500;
+/** A reconnect over a slow link takes several round trips, so well past one request's own wait. */
+const TURN_RESEND_WINDOW_MS = 30_000;
+
+/**
+ * Sends a message. When the connection drops before the server answers, the
+ * same command goes out again on the next one: the server handles a command id
+ * once and answers a repeat with the first result, so it cannot arrive twice.
+ * A send that creates its thread is not repeated, since that is a separate step
+ * which would run again. A caller that names its own command id, like the
+ * phone's outbox, does its own retries.
+ */
 export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.startThreadTurn",
 )(function* (input) {
   const metadata = yield* timestampedCommandMetadata(input);
-  return yield* dispatch({
+  const send = dispatch({
     ...input,
     type: "thread.turn.start",
     commandId: metadata.commandId,
     createdAt: metadata.createdAt,
   });
+  if (input.commandId !== undefined) return yield* send;
+  let giveUpAt: number | null = null;
+  const attempt: CommandEffect = send.pipe(
+    Effect.catchCause((cause) =>
+      Effect.gen(function* () {
+        const error = Cause.squash(cause);
+        // A session that closes mid-request fails it or interrupts it.
+        const unconfirmed = isRpcClientError(error) || Cause.hasInterruptsOnly(cause);
+        // Never sent at all, or refused at once: it was certainly not accepted.
+        if (!unconfirmed && giveUpAt === null) return yield* Effect.failCause(cause);
+        const now = yield* Clock.currentTimeMillis;
+        giveUpAt ??= input.bootstrap ? now : now + TURN_RESEND_WINDOW_MS;
+        // A refused repeat says nothing about the copy that was lost before it.
+        const refused = !unconfirmed && !isUnavailableError(error);
+        if (refused || now >= giveUpAt) {
+          const { target } = yield* EnvironmentSupervisor;
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId: target.environmentId,
+            message: `The connection to ${target.label} dropped, so this message may have been sent. Check the conversation before sending it again.`,
+          });
+        }
+        yield* Effect.sleep(TURN_RESEND_DELAY_MS);
+        return yield* attempt;
+      }),
+    ),
+  );
+  return yield* attempt;
 });
 
 export const interruptThreadTurn: (input: InterruptThreadTurnInput) => CommandEffect = Effect.fn(

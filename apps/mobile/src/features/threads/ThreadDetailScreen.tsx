@@ -118,6 +118,7 @@ import { ClaudeAccountOutCard } from "../claude-plans/ClaudeAccountOutCard";
 import { isIPhone } from "../../lib/isIPhone";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
+import { awaitsEmptyFeedSync } from "./thread-feed-header-reveal";
 import { hasNewMessagesBelow, latestFeedMessageId } from "./thread-feed-new-below";
 import {
   FLOATING_WORKING_CONTROL_COVERAGE,
@@ -185,6 +186,8 @@ export interface ThreadDetailScreenProps {
   /** Non-null when older turns exist beyond the loaded window. */
   readonly loadEarlier?: { readonly loading: boolean; readonly onLoadEarlier: () => void } | null;
   readonly assistantTimeline?: ThreadFeedProps["assistantTimeline"];
+  /** This is the Assistant and its thread has messages, even if the feed shows none. */
+  readonly savedAssistantChat?: boolean;
   /** The Assistant's overview above the conversation. */
   readonly feedListHeader?: ThreadFeedProps["listHeader"];
   /** The Assistant's ask cards under their replies. */
@@ -1165,12 +1168,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             loadEarlier={props.loadEarlier ?? null}
             assistantTimeline={props.assistantTimeline ?? null}
             listHeader={props.feedListHeader}
-            awaitingEmptyFeedSync={
-              props.threadSyncStatus === "synchronizing" &&
-              (props.connectionStateLabel === "connected" ||
-                props.connectionStateLabel === "connecting" ||
-                props.connectionStateLabel === "reconnecting")
-            }
+            awaitingEmptyFeedSync={awaitsEmptyFeedSync({
+              syncStatus: props.threadSyncStatus,
+              connection: props.connectionStateLabel,
+              savedAssistantChat: props.savedAssistantChat === true,
+            })}
             renderBeforeMessage={props.renderBeforeMessage}
             renderEntryAccessory={props.renderFeedEntryAccessory}
             footer={props.feedFooter?.(showScrollToEndButton)}

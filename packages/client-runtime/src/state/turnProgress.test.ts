@@ -182,6 +182,14 @@ describe("turnProgress", () => {
     expect(at2(ahead + 61)).toBeNull();
   });
 
+  it("gives a message that waited offline its full minute once the server has it", () => {
+    const thread = { ...idle, messages: [...idle.messages, user("sent", 600)] };
+    const at2 = (seconds: number) => read({ thread, send, now: now(seconds) });
+    expect(at2(601)?.label).toBe("Thinking");
+    expect(at2(659)?.label).toBe("Thinking");
+    expect(at2(661)).toBeNull();
+  });
+
   it("does not queue behind an agent's report or the message that began the turn", () => {
     const report = {
       ...user("report", 0),

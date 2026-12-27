@@ -26,7 +26,12 @@ implement a general-purpose OAuth authorization server.
 
 Bearer and DPoP clients obtain short-lived WebSocket tickets through authenticated
 HTTP so long-lived tokens stay out of socket URLs. Browser sessions can
-authenticate the upgrade with their cookie. A successful handshake grants no
+authenticate the upgrade with their cookie. The mobile app saves the ticket
+request by sending its bearer token in the upgrade's `Authorization` header, only
+after the environment check and only to the address that check covered. A refused
+upgrade hides the server's reason, so the app then asks for a ticket once, which
+reports it. An upgrade that is never answered fails the attempt instead, because
+a ticket would only add to the wait. A successful handshake grants no
 extra authority: [every RPC declares a required
 scope](../../apps/server/src/auth/RpcAuthorization.ts).
 
@@ -66,6 +71,19 @@ in too. Every other credential must satisfy both. Checking a paired device's
 signed `exp` anywhere signs it out 30 days after pairing.
 [Device sessions](../../apps/server/src/auth/deviceSession.ts) defines which
 sessions qualify.
+
+A browser still has to be paired again after 30 days: its cookie keeps the date
+set at pairing. A session check must not set a current cookie again. Its answer
+can arrive after the browser was paired again and put back the older sign-in.
+
+For five days after its stored expiry, an unrevoked device's next request
+renews it, so a phone that just missed its expiry does not need pairing again.
+Browsers are left out: their cookie is gone by then, so only a copied one could
+return. The renewing write checks the revoke and the five days itself,
+and the request is refused unless it succeeds. Until then the device stays in
+the session list, so it can still be revoked. Cleanup must keep the row at
+least that long: without the row a revoke cannot be checked, and the token is
+refused.
 
 ## The environment is the filesystem boundary
 

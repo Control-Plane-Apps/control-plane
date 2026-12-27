@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@cp/contracts";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 const ConnectionTargetBase = {
@@ -127,6 +128,17 @@ export type PreparedHttpAuthorization =
       readonly expiresAtEpochMs: number;
     };
 
+/**
+ * Opens the socket with the bearer credential in the upgrade's Authorization
+ * header, so the connection does not wait for a ticket. `ticketSocketUrl`
+ * issues a ticket instead. Use it once when the upgrade fails: a failed upgrade
+ * hides the server's reason, and the ticket request reports it.
+ */
+export interface BearerSocketUpgrade {
+  readonly bearerToken: string;
+  readonly ticketSocketUrl: Effect.Effect<string, ConnectionAttemptError>;
+}
+
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -134,6 +146,7 @@ export interface PreparedConnection {
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
   readonly target: ConnectionTarget;
+  readonly socketUpgrade?: BearerSocketUpgrade;
 }
 
 export type SupervisorConnectionPhase =
