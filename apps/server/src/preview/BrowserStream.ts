@@ -13,12 +13,7 @@
  */
 import type * as NodeHttp from "node:http";
 
-import {
-  AuthOrchestrationReadScope,
-  AuthTerminalOperateScope,
-  ThreadId,
-  type AuthSessionId,
-} from "@cp/contracts";
+import { ThreadId, type AuthSessionId } from "@cp/contracts";
 import {
   BROWSER_STREAM_CLOSE,
   BROWSER_STREAM_LIMITS as LIMITS,
@@ -47,7 +42,6 @@ import { UNTAGGED_LINK_SUBJECT, linkSubjectHolder } from "../agentMachines/linkT
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerConfig from "../config.ts";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../http.ts";
 import * as OrchestrationEngine from "../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -59,9 +53,8 @@ import {
   type StreamSocket,
   type ViewerHello,
 } from "./BrowserStreamHub.ts";
+import * as SharedBrowser from "./SharedBrowser.ts";
 
-/** Subject of the session only this machine's own app gets, over private IPC. */
-const OWN_APP_SUBJECT = "desktop-bootstrap";
 /** Finds a revoke made by another process, such as the command line. */
 const SESSION_CHECK_INTERVAL = Duration.seconds(30);
 const SESSION_READ_ATTEMPTS = 3;
@@ -142,8 +135,8 @@ const make = Effect.gen(function* () {
   const authSessions = yield* AuthSessions.AuthSessionRepository;
   const threads = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
-  const { label } = yield* (yield* ServerEnvironment.ServerEnvironment).getDescriptor;
-  const machine = label
+  const sharedBrowser = yield* SharedBrowser.SharedBrowser;
+  const machine = sharedBrowser.machine
     .replace(/\p{Cc}/gu, " ")
     .trim()
     .slice(0, 64);
@@ -180,13 +173,11 @@ const make = Effect.gen(function* () {
     request: HttpServerRequest.HttpServerRequest,
     session: EnvironmentAuth.AuthenticatedSession,
   ) {
-    const isOwnApp = config.mode === "desktop" && session.subject === OWN_APP_SUBJECT;
+    const isOwnApp = sharedBrowser.isOwner(session);
     const isLinkedMachine =
       session.subject === UNTAGGED_LINK_SUBJECT || linkSubjectHolder(session.subject) !== null;
-    const canView =
-      !isLinkedMachine &&
-      session.scopes.includes(AuthTerminalOperateScope) &&
-      session.scopes.includes(AuthOrchestrationReadScope);
+    // Refused by name too, so a scope added to those tokens later does not let them in.
+    const canView = !isLinkedMachine && sharedBrowser.mayWatch(session);
 
     const source = request.source as NodeHttp.IncomingMessage;
     const tcp = source.socket;

@@ -5040,6 +5040,12 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       yield* buildAppUnderTest({
         layers: {
+          serverEnvironment: {
+            getDescriptor: Effect.succeed({
+              ...testEnvironmentDescriptor,
+              capabilities: { ...testEnvironmentDescriptor.capabilities, sharedBrowser: true },
+            }),
+          },
           // Only whether the thread exists is used.
           projectionSnapshotQuery: {
             getThreadShellById: () => Effect.succeed(Option.some({} as never)),

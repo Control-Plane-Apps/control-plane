@@ -53,6 +53,7 @@ import { PersistenceSqlError } from "../persistence/Errors.ts";
 import { makeSqlitePersistenceLive } from "../persistence/Layers/Sqlite.ts";
 import * as ResourceAttribution from "../resourceTelemetry/ResourceAttribution.ts";
 import { browserStreamRouteLayer, browserStreamUntracedLayer } from "./BrowserStream.ts";
+import * as SharedBrowser from "./SharedBrowser.ts";
 
 const OTHER_THREAD_ID = "thread-other";
 const NodeWebSocket = NodeSocket.NodeWS.WebSocket;
@@ -89,7 +90,7 @@ const startServer = Effect.fnUntraced(function* (
       Effect.logWarning("logging is on").pipe(Effect.as(HttpServerResponse.text("ok"))),
     ),
   );
-  const layer = HttpRouter.serve(routesLayer, {
+  const layer = HttpRouter.serve(routesLayer.pipe(Layer.provide(SharedBrowser.layer)), {
     disableListenLog: true,
     disableLogger: true,
   }).pipe(
@@ -110,7 +111,10 @@ const startServer = Effect.fnUntraced(function* (
             label: "Sample desktop",
             platform: { os: "darwin", arch: "arm64" },
             serverVersion: "0.0.0-test",
-            capabilities: { repositoryIdentity: true },
+            capabilities: {
+              repositoryIdentity: true,
+              ...((options.mode ?? "desktop") === "desktop" ? { sharedBrowser: true } : {}),
+            },
           }),
         }),
         Layer.effect(
@@ -297,18 +301,23 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
         }),
     );
 
-    it.effect("only this machine's own app, on a desktop server, may be the owner", () =>
-      Effect.gen(function* () {
-        const desktop = yield* startServer();
-        const phone = yield* desktop.issue();
-        const impostor = new FakeOwner(desktop.connect(desktop.bearer(phone.token)).end);
-        yield* desktop.until("impostor closed", () => impostor.closed !== null);
-        expect(impostor.closed).toBe("not-allowed");
+    it.effect(
+      "only this machine's own app may be the owner, and only a desktop server has a stream",
+      () =>
+        Effect.gen(function* () {
+          const desktop = yield* startServer();
+          const phone = yield* desktop.issue();
+          const impostor = new FakeOwner(desktop.connect(desktop.bearer(phone.token)).end);
+          yield* desktop.until("impostor closed", () => impostor.closed !== null);
+          expect(impostor.closed).toBe("not-allowed");
 
-        const web = yield* startServer({ mode: "web" });
-        const { owner } = yield* web.startOwner();
-        expect(owner.closed).toBe("not-allowed");
-      }),
+          const web = yield* startServer({ mode: "web" });
+          const { owner } = yield* web.startOwner();
+          expect(owner.closed).toBe("not-allowed");
+          const viewer = new FakeViewer(web.connect(web.bearer((yield* web.issue()).token)).end);
+          yield* web.until("viewer closed", () => viewer.closed !== null);
+          expect(viewer.closed).toBe("not-allowed");
+        }),
     );
 
     it.effect("a ticket works, and a cookie only from the server's own page", () =>
