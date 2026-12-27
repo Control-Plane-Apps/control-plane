@@ -472,7 +472,7 @@ const TerminalLayerLive = TerminalManager.layer.pipe(
 );
 
 const PreviewLayerLive = Layer.empty.pipe(
-  Layer.provideMerge(PreviewManager.layer),
+  Layer.provideMerge(PreviewManager.layerLive),
   Layer.provideMerge(PortScannerLayerLive),
 );
 
