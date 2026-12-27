@@ -167,6 +167,26 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(testApi.calls.browserSession).toEqual([{ credential: "desktop-bootstrap-token" }]);
   });
 
+  it("treats the sign-in as ended only when the server says so", async () => {
+    const { hasPrimarySession } = await import("./environments/primary/auth");
+    const nextSession = sequence(
+      authenticatedSession(LOOPBACK_AUTH),
+      unauthenticatedSession(LOOPBACK_AUTH),
+    );
+    await installAuthApi({ session: nextSession });
+    await expect(hasPrimarySession()).resolves.toBe(true);
+    await expect(hasPrimarySession()).resolves.toBe(false);
+
+    await disposeHttpTest?.();
+    const failing = await installEnvironmentHttpTest({ session: () => Effect.die("starting") });
+    disposeHttpTest = failing.dispose;
+    await expect(hasPrimarySession()).resolves.toBe(true);
+    expect(failing.calls.session).toBe(1);
+
+    __setPrimaryHttpRunnerForTests(() => Promise.reject(new Error("connection refused")));
+    await expect(hasPrimarySession()).resolves.toBe(true);
+  });
+
   it("uses https urls when the primary environment uses wss", async () => {
     await installAuthApi({ session: () => unauthenticatedSession(LOOPBACK_AUTH) });
     vi.stubEnv("VITE_HTTP_URL", "https://remote.example.com");
