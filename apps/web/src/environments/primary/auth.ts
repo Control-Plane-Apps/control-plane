@@ -312,9 +312,15 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
   });
 }
 
-function isTransientBootstrapError(error: unknown): boolean {
+/** Whether the server was unreachable or restarting, rather than answering with a refusal. */
+export function isTransientBootstrapError(error: unknown): boolean {
   if (isPrimaryEnvironmentRequestError(error)) {
-    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status);
+    return (
+      TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) ||
+      // No response at all. `status` reads 500 here because there was none.
+      (HttpClientError.isHttpClientError(error.cause) &&
+        error.cause.reason._tag === "TransportError")
+    );
   }
 
   if (error instanceof TypeError) {
