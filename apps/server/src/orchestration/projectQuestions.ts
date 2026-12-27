@@ -9,6 +9,7 @@
 import {
   assistantThreadRole,
   type MessageId,
+  type OrchestrationEvent,
   type OrchestrationProjectShell,
   type ProjectId,
   type ThreadId,
@@ -178,14 +179,12 @@ export const questionClosed = (sql: SqlClient.SqlClient, asked: ThreadId, questi
 export const resumesAfterRestart = (sql: SqlClient.SqlClient, asked: ThreadId, since: number) =>
   resumingTurn(sql, sql`${asked}`, sql`${since}`).pipe(Effect.map((rows) => rows.length > 0));
 
-/** The same as part of a query. */
-export const resumingTurn = (
-  sql: SqlClient.SqlClient,
-  asked: Statement.Fragment,
-  since: Statement.Fragment,
-) =>
-  sql`
-    SELECT 1 FROM projection_threads t
+/** A second attempt under this name says that the first one ended without a turn. */
+const endedResume = (sql: SqlClient.SqlClient) => sql`'ended:' || a.previous_turn`;
+
+/** The resume attempts for the last turn of a thread, which nothing has gone on with. */
+const lastTurnAttempts = (sql: SqlClient.SqlClient, asked: Statement.Fragment) => sql`
+    projection_threads t
     JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
     JOIN provider_restart_attempts a
       ON a.thread_id = t.thread_id AND a.thread_created_at = t.created_at
@@ -194,8 +193,33 @@ export const resumingTurn = (
           WHERE last.thread_id = t.thread_id AND last.turn_id IS NOT NULL
           ORDER BY last.row_id DESC LIMIT 1
         )
-    WHERE t.thread_id = ${asked} AND a.rowid > ${since}
+    WHERE t.thread_id = ${asked}`;
+
+/**
+ * Remembers that a resume failed, was stopped or was given up, inside the transaction that
+ * commits it. Its session can get ready again without a turn, as after `/compact`, and
+ * nothing may wait for the cut-off turn then.
+ */
+export const endResume = (sql: SqlClient.SqlClient, event: OrchestrationEvent) =>
+  event.type === "thread.session-set" &&
+  ["stopped", "interrupted", "error"].includes(event.payload.session.status)
+    ? sql`INSERT OR IGNORE INTO provider_restart_attempts
+        SELECT a.thread_id, a.thread_created_at, ${endedResume(sql)}
+        FROM ${lastTurnAttempts(sql, sql`${event.payload.threadId}`)}`.pipe(Effect.asVoid)
+    : Effect.void;
+
+/** The same as part of a query. */
+export const resumingTurn = (
+  sql: SqlClient.SqlClient,
+  asked: Statement.Fragment,
+  since: Statement.Fragment,
+) =>
+  sql`
+    SELECT 1 FROM ${lastTurnAttempts(sql, asked)} AND a.rowid > ${since}
       AND s.status NOT IN ('stopped', 'interrupted', 'error')
+      AND NOT EXISTS (SELECT 1 FROM provider_restart_attempts ended
+        WHERE ended.thread_id = a.thread_id AND ended.thread_created_at = a.thread_created_at
+          AND ended.previous_turn = ${endedResume(sql)})
   `;
 
 /** The last resume attempt so far. Read before a server resumes anything, it is the `since` above. */

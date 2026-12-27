@@ -2443,6 +2443,96 @@ describe("messages waiting when the server is killed", () => {
         });
       });
 
+  // A resume that ended stays ended, also when its session gets ready again without a turn.
+  for (const end of ["fails", "is stopped", "never starts"] as const) {
+    const readyAgain = (fake: FakeProvider, threadId: ThreadId) =>
+      Effect.gen(function* () {
+        yield* readyToContinue(fake, threadId);
+        yield* settle;
+        if (end === "fails") yield* setSession(threadId, "error");
+        if (end === "is stopped") yield* stopThread(threadId);
+        if (end === "never starts") yield* TestClock.adjust("11 minutes");
+        yield* settle;
+        yield* send(threadId, `compact-${threadId}`, "/compact");
+        yield* fake.reached("compact", threadId);
+        // The provider reports no turn for it.
+        yield* setSession(threadId, "ready");
+        yield* settle;
+      });
+
+    it.effect(`holds nothing for a continued turn that ${end}, once its session is ready`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(COORDINATOR, "plan");
+            yield* began(COORDINATOR, "plan", "cut-off");
+            yield* canContinue(COORDINATOR, "cut-off");
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* readyAgain(fake, COORDINATOR);
+            yield* send(WORKER, "mcp-agent-message:late", undefined, ask);
+            yield* began(WORKER, "mcp-agent-message:late", "late");
+            yield* say(WORKER, "late", "The late result.");
+            yield* setSession(WORKER, "ready");
+            yield* settle;
+            assert.lengthOf(
+              sentTo(fake, COORDINATOR).filter((text) => text.includes("The late result.")),
+              1,
+            );
+          }),
+      }),
+    );
+
+    it.effect(`gives the half result of a continued turn that ${end}, once it is ready`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(WORKER, "mcp-agent-message:one", undefined, ask);
+            yield* began(WORKER, "mcp-agent-message:one", "cut-off");
+            yield* say(WORKER, "cut-off", "Let me look.");
+            yield* canContinue(WORKER, "cut-off");
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* readyAgain(fake, WORKER);
+            const told = sentTo(fake, COORDINATOR);
+            assert.lengthOf(told, 1);
+            assert.include(told[0], "Let me look.");
+            assert.notInclude(told[0], "): finished");
+          }),
+      }),
+    );
+
+    it.effect(`shows a linked home a continued turn that ${end} as over, once it is ready`, () => {
+      const id = `cp-remote-send:${WORKER}:one`;
+      let read: ShellRoute;
+      return killAndRestart({
+        reactors: false,
+        route: (route) => void (read = route),
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(WORKER, id, undefined, linkedAsk);
+            yield* began(WORKER, id, "cut-off");
+            yield* say(WORKER, "cut-off", "Let me look.");
+            yield* canContinue(WORKER, "cut-off");
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* readyAgain(fake, WORKER);
+            const thread = yield* read(WORKER);
+            assert.strictEqual(thread?.session?.status, "ready");
+            assert.strictEqual(thread?.latestTurn?.state, "error");
+            assert.strictEqual(thread?.session?.lastError, CUT_OFF_BY_RESTART);
+            const { page } = yield* read.detail(WORKER);
+            assert.strictEqual(page?.agentTurns?.[0]?.state, "error");
+          }),
+      });
+    });
+  }
+
   for (const form of ["direct", "queued"] as const)
     for (const agent of ["idle", "continued first", "continued last"] as const)
       for (const [end, sent] of [
