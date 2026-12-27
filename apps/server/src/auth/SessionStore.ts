@@ -592,10 +592,14 @@ export const make = Effect.gen(function* () {
       sessionId,
     }).pipe(Effect.asVoid);
 
-  /** Unexpired, or a paired device that can still come back. Such a device stays listed. */
+  /**
+   * Unexpired, or a paired device that can still come back. Such a device stays listed.
+   * A browser drops its cookie when the session expires, so an expired one is a copy.
+   */
   const canConnect = (row: AuthSessions.AuthSessionRecord, now: DateTime.Utc) =>
     row.expiresAt.epochMilliseconds > now.epochMilliseconds ||
     (isDeviceSession(row) &&
+      row.method === "bearer-access-token" &&
       row.expiresAt.epochMilliseconds >
         DateTime.subtractDuration(now, DEVICE_SESSION_GRACE).epochMilliseconds);
 

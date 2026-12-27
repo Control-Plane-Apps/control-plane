@@ -27,8 +27,9 @@ export const DEVICE_SESSION_RENEW_INTERVAL = Duration.days(1);
 
 /**
  * How long after its stored expiry an unrevoked device can still come back, by using
- * its token. That use renews it like any other. Counted from the stored expiry, so
- * failed attempts do not stretch it, and no longer than cleanup keeps the row.
+ * its token (a browser's cookie does not count). That use renews it like any other.
+ * Counted from the stored expiry, so failed attempts do not stretch it, and no longer
+ * than cleanup keeps the row.
  */
 export const DEVICE_SESSION_GRACE = Duration.days(DEVICE_SESSION_GRACE_DAYS);
 

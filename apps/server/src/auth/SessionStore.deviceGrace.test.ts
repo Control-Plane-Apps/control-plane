@@ -219,6 +219,7 @@ it.layer(NodeServices.layer)("SessionStore device grace", (it) => {
     ["a bot", { client: { deviceType: "bot" } }],
     ["the desktop app's local token", { subject: "desktop-bootstrap" }],
     ["a narrow token", { scopes: ["orchestration:read", "orchestration:operate"] }],
+    ["a browser's cookie", { method: "browser-session-cookie" }],
     ["a proof-bound token", { method: "dpop-access-token", proofKeyThumbprint: "key" }],
   ];
   it.effect.each(excluded)("%s gets no grace", ([, input]) =>
