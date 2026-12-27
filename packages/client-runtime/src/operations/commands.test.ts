@@ -41,6 +41,7 @@ import {
   reorderActiveThread,
   settleThread,
   startThreadTurn,
+  type StartThreadTurnInput,
   stopThreadSession,
   unsettleThread,
 } from "./commands.ts";
@@ -513,7 +514,7 @@ describe("sending a message over a connection that drops", () => {
   /** Each send gets the next outcome; the last one repeats. */
   const send = Effect.fn("TestSend")(function* (
     outcomes: Outcome[],
-    options: { readonly reconnects?: boolean; readonly bootstrap?: boolean } = {},
+    options: { readonly reconnects?: boolean; readonly own?: Partial<StartThreadTurnInput> } = {},
   ) {
     const received: ClientOrchestrationCommand[] = [];
     const supervisor = yield* makeSupervisor([]);
@@ -536,13 +537,13 @@ describe("sending a message over a connection that drops", () => {
       message: { messageId: MessageId.make("message"), role: "user", text: "hi", attachments: [] },
       runtimeMode: "full-access",
       interactionMode: "default",
-      ...(options.bootstrap ? { bootstrap: { runSetupScript: true } } : {}),
+      ...options.own,
     }).pipe(
       Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
       Effect.exit,
       Effect.forkChild,
     );
-    for (let second = 0; second < 20; second += 1) yield* advance("1 second");
+    for (let second = 0; second < 40; second += 1) yield* advance("1 second");
     return { exit: yield* Fiber.join(fiber), received };
   });
 
@@ -574,18 +575,22 @@ describe("sending a message over a connection that drops", () => {
       for (const reconnects of [true, false]) {
         const { exit } = yield* send(["fail"], { reconnects });
         const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
-        // The phone keeps a message in its outbox on this error.
         expect(error).toMatchObject({ _tag: "EnvironmentRpcUnavailableError" });
         expect((error as Error).message).toMatch(/may have been sent/);
       }
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 
-  it.effect("does not repeat a send that also creates its thread", () =>
+  it.effect("does not repeat a send that creates its thread or that its caller retries", () =>
     Effect.gen(function* () {
-      const { exit, received } = yield* send(["fail", "deliver"], { bootstrap: true });
-      expect(exit._tag).toBe("Failure");
-      expect(received).toHaveLength(1);
+      for (const own of [
+        { bootstrap: { runSetupScript: true } },
+        { commandId: CommandId.make("outbox") },
+      ]) {
+        const { exit, received } = yield* send(["fail", "deliver"], { own });
+        expect(exit._tag).toBe("Failure");
+        expect(received).toHaveLength(1);
+      }
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 });

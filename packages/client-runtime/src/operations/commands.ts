@@ -500,11 +500,15 @@ export const setThreadInteractionMode: (input: SetThreadInteractionModeInput) =>
   });
 
 const TURN_RESEND_DELAY_MS = 500;
+/** A reconnect over a slow link takes several round trips, so well past one request's own wait. */
+const TURN_RESEND_WINDOW_MS = 30_000;
 
 /**
  * Sends a message. When the connection drops before the server answers, the
  * same command goes out again on the next one: the server handles a command id
  * once and answers a repeat with the first result, so it cannot arrive twice.
+ * A caller that names its own command id, like the phone's outbox, does its own
+ * retries.
  */
 export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.startThreadTurn",
@@ -517,7 +521,7 @@ export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = E
     createdAt: metadata.createdAt,
   });
   // Creating the thread is a separate step that a repeat would run again.
-  if (input.bootstrap) return yield* send;
+  if (input.bootstrap || input.commandId !== undefined) return yield* send;
   let giveUpAt: number | null = null;
   const attempt: CommandEffect = send.pipe(
     Effect.catchCause((cause) =>
@@ -529,8 +533,8 @@ export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = E
         if (!unconfirmed && !(giveUpAt !== null && isUnavailableError(error)))
           return yield* Effect.failCause(cause);
         const now = yield* Clock.currentTimeMillis;
-        giveUpAt ??= now + RECONNECT_REQUEST_GRACE_MS;
-        if (!unconfirmed || now >= giveUpAt) {
+        giveUpAt ??= now + TURN_RESEND_WINDOW_MS;
+        if (now >= giveUpAt) {
           const { target } = yield* EnvironmentSupervisor;
           return yield* new EnvironmentRpcUnavailableError({
             environmentId: target.environmentId,
