@@ -1,14 +1,11 @@
-import * as Schema from "effect/Schema";
 import { Atom } from "effect/unstable/reactivity";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { PrimaryEnvironmentRequestError, resolveInitialServerAuthGateState } from "./auth";
+import { isRefusedRequest, onLateStartupRefusal, resolveInitialServerAuthGateState } from "./auth";
 import { resolveInitialPrimaryEnvironmentDescriptor } from "./context";
 import { signInMark } from "./signInMark";
 import { createStartupCheck, type StartupState } from "./startupCheck";
 import { readPrimaryEnvironmentTarget, type PrimaryEnvironmentTarget } from "./target";
-
-const isRequestError = Schema.is(PrimaryEnvironmentRequestError);
 
 export const primaryStartupAtom = Atom.make<StartupState>({
   phase: "off",
@@ -20,9 +17,11 @@ export const primaryStartup = createStartupCheck({
   signIn: signInMark.page,
   checkSignIn: resolveInitialServerAuthGateState,
   checkIdentity: resolveInitialPrimaryEnvironmentDescriptor,
-  isRefusal: (error) => isRequestError(error) && (error.status === 401 || error.status === 403),
+  isRefusal: isRefusedRequest,
   publish: (state) => appAtomRegistry.set(primaryStartupAtom, state),
 });
+
+onLateStartupRefusal(primaryStartup.signInEnded);
 
 /** The desktop app picks its own server's port at each launch, so the address is no key there. */
 export function primaryServerKey(target: PrimaryEnvironmentTarget): string {

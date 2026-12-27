@@ -318,6 +318,26 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(attempts).toBe(4);
   });
 
+  it("gives up on one session check only when it was sent with a limit", async () => {
+    await installAuthApi({ session: () => authenticatedSession(LOOPBACK_AUTH) });
+    const { requestSessionState } = await import("./environments/primary/auth");
+    await expect(requestSessionState(10_000)).resolves.toMatchObject({ authenticated: true });
+
+    await disposeHttpTest?.();
+    const silent = await installEnvironmentHttpTest({ session: () => Effect.never });
+    disposeHttpTest = silent.dispose;
+    vi.useFakeTimers();
+    const limited = vi.fn();
+    const unlimited = vi.fn();
+    void requestSessionState(10_000).catch(limited);
+    void requestSessionState().catch(unlimited);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(limited).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(limited).toHaveBeenCalledTimes(1);
+    expect(unlimited).not.toHaveBeenCalled();
+  });
+
   it("asks less often once the server has been away for two seconds", async () => {
     vi.useFakeTimers();
     let requests = 0;

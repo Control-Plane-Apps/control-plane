@@ -18,6 +18,7 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "../../pairingUrl";
 
+import { askAgainWhenSilent } from "./askAgain";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { signInMark } from "./signInMark";
@@ -178,17 +179,50 @@ function getDesktopBootstrapCredential(): string | null {
 }
 
 export function fetchSessionState(): Promise<AuthSessionState> {
-  return retryTransientBootstrap(requestSessionState);
+  return askSessionState();
 }
 
-/** Asks the server once, without retrying. */
-export async function requestSessionState(): Promise<AuthSessionState> {
+function askSessionState(onLateRefusal?: () => void): Promise<AuthSessionState> {
+  return retryTransientBootstrap(() =>
+    askAgainWhenSilent({
+      ask: requestSessionState,
+      isRefusal: (outcome) =>
+        outcome.status === "fulfilled"
+          ? !outcome.value.authenticated
+          : isRefusedRequest(outcome.reason),
+      ...(onLateRefusal ? { onLateRefusal } : {}),
+    }),
+  );
+}
+
+let lateRefusalHandler = () => {};
+
+/**
+ * Sets what happens when a startup request is refused after another one like it
+ * was already accepted. Startup has moved on by then, so its result cannot say so.
+ */
+export function onLateStartupRefusal(handler: () => void): void {
+  lateRefusalHandler = handler;
+}
+
+export function reportLateStartupRefusal(): void {
+  lateRefusalHandler();
+}
+
+/** Whether the server answered that this browser may not ask. */
+export function isRefusedRequest(error: unknown): boolean {
+  return isPrimaryEnvironmentRequestError(error) && (error.status === 401 || error.status === 403);
+}
+
+/** Asks the server once, without retrying. Waits for as long as it takes unless `limitMs` is set. */
+export async function requestSessionState(limitMs?: number): Promise<AuthSessionState> {
   try {
-    return await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) => client.auth.session({ headers: {} })),
-      ),
+    const request = PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.auth.session({ headers: {} })),
     );
+    return await (limitMs === undefined
+      ? runPrimaryHttp(request)
+      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs))));
   } catch (error) {
     throw PrimaryEnvironmentRequestError.fromCause({
       operation: "fetch-session-state",
@@ -372,7 +406,7 @@ export function isTransientBootstrapError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  const currentSession = await fetchSessionState();
+  const currentSession = await askSessionState(reportLateStartupRefusal);
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
   }

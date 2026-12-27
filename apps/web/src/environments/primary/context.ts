@@ -6,7 +6,13 @@ import {
 import type { ExecutionEnvironmentDescriptor } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
-import { PrimaryEnvironmentRequestError, retryTransientBootstrap } from "./auth";
+import { askAgainWhenSilent } from "./askAgain";
+import {
+  isRefusedRequest,
+  PrimaryEnvironmentRequestError,
+  reportLateStartupRefusal,
+  retryTransientBootstrap,
+} from "./auth";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 
 import { runPrimaryHttp } from "../../lib/runtime";
@@ -35,23 +41,34 @@ function createPrimaryKnownEnvironment(input: {
   );
 }
 
-async function fetchPrimaryEnvironmentDescriptor(): Promise<ExecutionEnvironmentDescriptor> {
-  return retryTransientBootstrap(async () => {
-    let descriptor: ExecutionEnvironmentDescriptor;
-    try {
-      descriptor = await runPrimaryHttp(
-        PrimaryEnvironmentHttpClient.pipe(Effect.flatMap((client) => client.metadata.descriptor())),
-      );
-    } catch (error) {
-      throw PrimaryEnvironmentRequestError.fromCause({
-        operation: "fetch-environment-descriptor",
-        cause: error,
-      });
-    }
+async function requestPrimaryEnvironmentDescriptor(
+  limitMs?: number,
+): Promise<ExecutionEnvironmentDescriptor> {
+  try {
+    const request = PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.metadata.descriptor()),
+    );
+    return await (limitMs === undefined
+      ? runPrimaryHttp(request)
+      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs))));
+  } catch (error) {
+    throw PrimaryEnvironmentRequestError.fromCause({
+      operation: "fetch-environment-descriptor",
+      cause: error,
+    });
+  }
+}
 
-    writePrimaryEnvironmentDescriptor(descriptor);
-    return descriptor;
-  });
+async function fetchPrimaryEnvironmentDescriptor(): Promise<ExecutionEnvironmentDescriptor> {
+  const descriptor = await retryTransientBootstrap(() =>
+    askAgainWhenSilent({
+      ask: requestPrimaryEnvironmentDescriptor,
+      isRefusal: (outcome) => outcome.status === "rejected" && isRefusedRequest(outcome.reason),
+      onLateRefusal: reportLateStartupRefusal,
+    }),
+  );
+  writePrimaryEnvironmentDescriptor(descriptor);
+  return descriptor;
 }
 
 function readPrimaryEnvironmentDescriptor(): ExecutionEnvironmentDescriptor | null {
