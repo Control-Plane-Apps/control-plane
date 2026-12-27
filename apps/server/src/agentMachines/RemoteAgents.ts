@@ -106,10 +106,12 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
 
 /** What one start did, so a failed one leaves only true marks on the record. */
 interface StartAttempt {
+  /** The input matches the record, so a failure may change it. */
+  matched: boolean;
   marked: boolean;
   /** Set immediately before the first command leaves for the other machine. */
   sent: boolean;
-  /** A check here or the other machine definitely refused, and the caller hears that. */
+  /** The other machine definitely refused, or the backlog will continue it. */
   refused: boolean;
 }
 
@@ -1639,43 +1641,65 @@ const make = Effect.gen(function* () {
     beforeFirstTurn?: Effect.Effect<void, RemoteAgentError>,
   ) =>
     Effect.suspend(() => {
-      const attempt: StartAttempt = { marked: false, sent: false, refused: false };
+      const attempt: StartAttempt = { matched: false, marked: false, sent: false, refused: false };
+      // Approved work keeps its record and route, and its next drain continues it.
+      const backlog = beforeFirstTurn !== undefined;
       const noted = (check: Effect.Effect<void, RemoteAgentError> | undefined) =>
-        check?.pipe(
-          Effect.tapError(() =>
-            Effect.sync(() => {
-              attempt.refused = true;
-            }),
-          ),
-        );
+        backlog
+          ? check?.pipe(
+              Effect.tapError(() =>
+                Effect.sync(() => {
+                  attempt.refused = true;
+                }),
+              ),
+            )
+          : check;
       return runStart(attempt, input, record, noted(recheckCaller), noted(beforeFirstTurn)).pipe(
-        Effect.onError(() => unmark(record, attempt)),
+        Effect.onError(() => undoStart(record, attempt, backlog)),
       );
     });
 
   /**
-   * Takes back the marks a failed start set without cause: both if nothing was
-   * sent, only the unconfirmed time if it was refused. A send without an
-   * answer keeps them. Starts hold the agent's lock, so `record` still has the
-   * marks of earlier attempts, and those stay.
+   * Leaves only what a failed start proved. If no start ever sent anything, the
+   * reservation goes, so the same request can start again. A Stop, hold or
+   * handoff that arrived meanwhile keeps it. Otherwise the marks this start set
+   * without cause go: both if it sent nothing, only the unconfirmed time if it
+   * was refused. A send without an answer keeps them. Starts hold the agent's
+   * lock, so `record` still has the marks of earlier attempts, and those stay.
    */
-  const unmark = (record: RemoteAgentRecord, { marked, sent, refused }: StartAttempt) =>
-    marked && (!sent || refused)
-      ? store
-          .update(record.threadId, (current) => {
-            if (!samePlacement(current, record) || current.state !== "pending") return current;
-            const { createAttempted, startUnconfirmedAt } = record;
-            return {
-              ...Struct.omit(current, [
-                "startUnconfirmedAt",
-                ...(sent ? [] : (["createAttempted"] as const)),
-              ]),
-              ...(sent || createAttempted === undefined ? {} : { createAttempted }),
-              ...(startUnconfirmedAt === undefined ? {} : { startUnconfirmedAt }),
-            };
-          })
-          .pipe(Effect.ignore)
-      : Effect.void;
+  const undoStart = (
+    record: RemoteAgentRecord,
+    { matched, marked, sent, refused }: StartAttempt,
+    backlog: boolean,
+  ) =>
+    Effect.gen(function* () {
+      if (!matched || (sent && !refused)) return;
+      const current = Option.getOrNull(yield* store.get(record.threadId));
+      if (!current || !samePlacement(current, record) || current.state !== "pending") return;
+      if (
+        !sent &&
+        !backlog &&
+        record.createAttempted === false &&
+        !current.stoppingAt &&
+        !current.waitId &&
+        !current.handoff &&
+        !current.preservedMoveWaitId
+      )
+        return yield* store.remove(record.threadId);
+      if (!marked) return;
+      yield* store.update(record.threadId, (latest) => {
+        if (!samePlacement(latest, record) || latest.state !== "pending") return latest;
+        const { createAttempted, startUnconfirmedAt } = record;
+        return {
+          ...Struct.omit(latest, [
+            "startUnconfirmedAt",
+            ...(sent ? [] : (["createAttempted"] as const)),
+          ]),
+          ...(sent || createAttempted === undefined ? {} : { createAttempted }),
+          ...(startUnconfirmedAt === undefined ? {} : { startUnconfirmedAt }),
+        };
+      });
+    }).pipe(Effect.ignore);
 
   const runStart = (
     attempt: StartAttempt,
@@ -1711,6 +1735,7 @@ const make = Effect.gen(function* () {
         input.runtimeMode !== record.runtimeMode
       )
         return yield* new RemoteAgentError({ detail: "Retry with the original agent identity." });
+      attempt.matched = true;
       if (recheckCaller) yield* recheckCaller;
       // A retry after a start that landed finds the request already in flight.
       if (

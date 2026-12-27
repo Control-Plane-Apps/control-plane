@@ -7,6 +7,7 @@ import * as ServerConfig from "../config.ts";
 import { SqlitePersistenceMemory, layerConfig } from "../persistence/Layers/Sqlite.ts";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   ProjectId,
   MessageId,
@@ -34,6 +35,8 @@ import {
 } from "../orchestration/AgentCompletionReactor.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { AgentsUnavailableError } from "../mcp/toolkits/agents/tools.ts";
 import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -4515,12 +4518,7 @@ describe("launches nobody confirmed", () => {
     );
   });
 
-  for (const refusal of [
-    "before sending",
-    "after the create",
-    "capacity on create",
-    "capacity on first message",
-  ]) {
+  for (const refusal of ["before sending", "capacity on create", "capacity on first message"]) {
     it.effect(`adds nothing to a refusal its launcher already got: ${refusal}`, () => {
       const type = refusal === "capacity on create" ? "thread.create" : "thread.turn.start";
       const h = harness({
@@ -4538,11 +4536,11 @@ describe("launches nobody confirmed", () => {
           const recheck = Effect.gen(function* () {
             if (refusal === "before sending" && (yield* saved.pipe(Effect.orDie)).createAttempted)
               return yield* new RemoteAgentError({ detail: "Nothing was sent." });
-            if (refusal === "after the create" && h.peer.commands.length > 0)
-              return yield* new RemoteAgentError({ detail: "Nothing was sent." });
           }).pipe(Effect.provideService(RemoteAgentStore, yield* RemoteAgentStore));
           yield* Effect.flip(remote.start(launchInput(), record, recheck));
-          expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+          const left = yield* remote.get("remote-1");
+          if (refusal === "before sending") expect(left).toEqual(Option.none());
+          else expect(Option.getOrThrow(left)).not.toHaveProperty("startUnconfirmedAt");
           if (type === "thread.turn.start" && refusal !== "before sending")
             h.peer.threads.set(
               "remote-1",
@@ -4552,10 +4550,6 @@ describe("launches nobody confirmed", () => {
           yield* poll;
           yield* poll;
           expect(h.pushes()).toEqual([]);
-          if (refusal === "before sending")
-            expect((yield* Effect.flip(remote.read(yield* saved, 1))).detail).toBe(
-              "Pricing never started on Mac Mini: nothing was sent.",
-            );
         }),
       );
     });
@@ -4679,6 +4673,171 @@ describe("launches nobody confirmed", () => {
       );
     });
   }
+
+  describe("a placed manager whose check times out", () => {
+    const manager = makeRecord({ threadId: "linked-manager", manager: true });
+    const detail =
+      "Could not verify the linked manager on Mac Mini. No answer. Nothing was sent. Try again once that machine answers.";
+    const input = (automatic: boolean) =>
+      launchInput({
+        creator: { id: manager.threadId, title: "Manager" },
+        ids: agentCreateIds(ThreadId.make(manager.threadId), "launch"),
+        automatic,
+      });
+    const actor = makePeerThread(manager.threadId, {
+      pinnedAt: TEST_NOW,
+      // Busy, so a report waits in its queue.
+      session: { status: "running", activeTurnId: "turn-1" } as never,
+    });
+    /** Starts as that manager. Check number `failAt` of this start times out. */
+    const startAs = (
+      request: CreateRemoteInput,
+      failAt?: number,
+      meanwhile: Effect.Effect<unknown> = Effect.void,
+    ) =>
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        let checks = 0;
+        let counting = false;
+        const authority = {
+          validate: Effect.gen(function* () {
+            if (counting && ++checks === failAt) {
+              yield* meanwhile;
+              return yield* new AgentsUnavailableError({ detail });
+            }
+            return {
+              machineId: manager.machineId,
+              peerProjectId: manager.peerProjectId,
+              project: homeProject(),
+              environmentId: EnvironmentId.make("home"),
+              invocation: null,
+              role: "standing" as const,
+              caller: { ...actor, projectId: HOME_PROJECT },
+              revalidate: Effect.void,
+            };
+          }),
+        };
+        return yield* Effect.gen(function* () {
+          const reserved = yield* remote.reserve(request);
+          counting = true;
+          return yield* remote.start(request, reserved.record);
+        }).pipe(Effect.provideService(PlacedManagerAuthority, authority));
+      });
+    const seedManager = (h: ReturnType<typeof harness>) =>
+      Effect.gen(function* () {
+        yield* (yield* RemoteAgentStore).put(manager);
+        h.peer.threads.set(manager.threadId, actor);
+      });
+    const told = Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      return Option.getOrThrow(yield* store.get(manager.threadId)).queuedSends.map((s) => s.text);
+    });
+
+    for (const [name, automatic, failAt] of [
+      ["before the mark", false, 2],
+      ["after the mark", false, 3],
+      ["after the mark of a bundled create", true, 3],
+      ["just before a bundled create is sent", true, 5],
+    ] as const) {
+      it.effect(`frees a first try: ${name}`, () => {
+        const h = harness();
+        return h.run(
+          Effect.gen(function* () {
+            yield* seedManager(h);
+            const error = yield* Effect.flip(startAs(input(automatic), failAt));
+            expect(error).toMatchObject({ detail });
+            expect(h.peer.commands).toEqual([]);
+            expect(yield* (yield* RemoteAgents).get("remote-1")).toEqual(Option.none());
+            yield* TestClock.adjust(Duration.minutes(10));
+            yield* poll;
+            expect(yield* told).toEqual([]);
+            // The same request, even much later.
+            expect((yield* startAs(input(automatic))).state).toBe("open");
+            expect(h.peer.commands.map((command) => command.type)).toEqual([
+              "thread.create",
+              "thread.turn.start",
+            ]);
+          }),
+        );
+      });
+
+      for (const [change, fields] of [
+        ["Stop", { stoppingAt: TEST_NOW }],
+        ["hold", { waitId: "wait-1" }],
+        ["handoff", { handoff: { id: "handoff-1" } as never }],
+      ] as const)
+        it.effect(`keeps a ${change} that lands meanwhile: ${name}`, () => {
+          const h = harness();
+          return h.run(
+            Effect.gen(function* () {
+              yield* seedManager(h);
+              const store = yield* RemoteAgentStore;
+              const land = store.update("remote-1", (current) => ({ ...current, ...fields }));
+              yield* Effect.flip(startAs(input(automatic), failAt, land.pipe(Effect.orDie)));
+              expect(h.peer.commands).toEqual([]);
+              const left = yield* saved;
+              expect(left).toMatchObject({ state: "pending", createAttempted: false, ...fields });
+              expect(left).not.toHaveProperty("startUnconfirmedAt");
+            }),
+          );
+        });
+    }
+
+    for (const [name, landed, failAt] of [
+      ["after the mark", false, 3],
+      ["just before the first message", true, 4],
+    ] as const)
+      it.effect(`keeps an earlier attempt when its retry fails ${name}`, () => {
+        let answering = false;
+        const h = harness({ beforeDispatch: () => (answering ? Effect.void : noAnswer) });
+        return h.run(
+          Effect.gen(function* () {
+            yield* seedManager(h);
+            yield* Effect.flip(startAs(input(false)));
+            if (landed)
+              h.peer.threads.set(
+                "remote-1",
+                makePeerThread("remote-1", { latestUserMessageAt: null }),
+              );
+            answering = true;
+            const first = yield* saved;
+            expect(first.createAttempted).toBe(true);
+            yield* TestClock.adjust(Duration.seconds(30));
+            const error = yield* Effect.flip(startAs(input(false), failAt));
+            expect(error).toMatchObject({ detail });
+            expect(h.peer.commands).toEqual([]);
+            expect(yield* saved).toMatchObject(first);
+            // Two minutes after the attempt that may have arrived.
+            yield* TestClock.adjust(Duration.seconds(91));
+            yield* poll;
+            yield* poll;
+            expect(yield* told).toEqual([UNCONFIRMED]);
+          }),
+        );
+      });
+
+    it.effect("still reports a start whose create was sent before the check failed", () => {
+      const h = harness();
+      return h.run(
+        Effect.gen(function* () {
+          yield* seedManager(h);
+          yield* Effect.flip(startAs(input(false), 4));
+          expect(h.peer.commands.map((command) => command.type)).toEqual(["thread.create"]);
+          h.peer.threads.set("remote-1", makePeerThread("remote-1", { latestUserMessageAt: null }));
+          expect((yield* saved).createAttempted).toBe(true);
+          yield* TestClock.adjust(Duration.seconds(121));
+          yield* poll;
+          yield* poll;
+          expect(yield* told).toEqual([UNCONFIRMED]);
+          expect((yield* startAs(input(false))).state).toBe("open");
+          expect(h.peer.commands.map((command) => command.type)).toEqual([
+            "thread.create",
+            "thread.turn.start",
+          ]);
+        }),
+      );
+    });
+  });
 
   it.effect("does not lose a retry that starts while an unsent launch expires", () =>
     Effect.gen(function* () {

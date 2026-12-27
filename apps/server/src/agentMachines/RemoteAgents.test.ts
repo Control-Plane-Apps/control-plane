@@ -839,7 +839,7 @@ describe("RemoteAgents.reserve and start", () => {
     );
   }
 
-  it.effect("pins the pending placement when authority is revoked after marking dispatch", () =>
+  it.effect("frees the placement when authority is revoked before anything is sent", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
       const input = createInput();
@@ -855,11 +855,10 @@ describe("RemoteAgents.reserve and start", () => {
           });
           expect(yield* Effect.flip(remote.start(input, record, recheck))).toBe(revoked);
           expect(peer.commands).toEqual([]);
-          // Nothing was sent, so the placement is kept without a mark of an attempt.
-          expect(yield* store.list).toEqual([record]);
+          expect(yield* store.list).toEqual([]);
 
           const retry = yield* remote.reserve(input);
-          expect(retry).toEqual({ existed: true, record });
+          expect(retry).toEqual({ existed: false, record });
           const started = yield* remote.start(input, retry.record, Effect.void);
           expect(started.state).toBe("open");
           expect(peer.commands.map((command) => command.type)).toEqual([
@@ -871,7 +870,7 @@ describe("RemoteAgents.reserve and start", () => {
     }),
   );
 
-  it.effect("leaves no attempted record when the last check refuses and nothing was sent", () => {
+  it.effect("leaves no record when the last check refuses and nothing was sent", () => {
     const { peer, run } = harness();
     const input = createInput();
     return run(
@@ -885,12 +884,10 @@ describe("RemoteAgents.reserve and start", () => {
         });
         expect(yield* Effect.flip(remote.start(input, record, recheck))).toBe(refusal);
         expect(peer.commands).toEqual([]);
-        const left = Option.getOrThrow(yield* remote.get(record.threadId));
-        const read = (yield* Effect.flip(remote.read(left, 1))).detail;
-        expect({ attempted: left.createAttempted, read }).toEqual({
-          attempted: false,
-          read: "Pricing never started on Mac Mini: nothing was sent.",
-        });
+        expect(yield* remote.get(record.threadId)).toEqual(Option.none());
+        expect((yield* Effect.flip(remote.read(record, 1))).detail).toBe(
+          "Pricing never started on Mac Mini: nothing was sent.",
+        );
       }),
     );
   });
@@ -921,7 +918,7 @@ describe("RemoteAgents.reserve and start", () => {
     );
   });
 
-  it.effect("runs a retry only after the start before it has settled its marks", () =>
+  it.effect("lets a waiting retry see only what the start before it left", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
       const input = createInput();
@@ -954,13 +951,16 @@ describe("RemoteAgents.reserve and start", () => {
                 seen ??= Option.getOrThrow(yield* remote.get(record.threadId));
               }),
             )
-            .pipe(Effect.forkChild);
+            .pipe(Effect.flip, Effect.forkChild);
           for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
-          expect(seen).toBeUndefined();
           yield* Deferred.succeed(release, undefined);
           yield* Fiber.join(first);
-          expect((yield* Fiber.join(retry)).state).toBe("open");
-          expect(seen).toEqual(record);
+          // The reservation it waited for is gone, so it sends nothing. The next retry starts.
+          expect((yield* Fiber.join(retry)).detail).toContain("no longer available");
+          expect(seen).toBeUndefined();
+          expect(peer.commands).toEqual([]);
+          const again = yield* remote.reserve(input);
+          expect((yield* remote.start(input, again.record)).state).toBe("open");
           expect(peer.commands).toHaveLength(2);
           expect(Option.getOrThrow(yield* remote.get(record.threadId))).not.toHaveProperty(
             "startUnconfirmedAt",
