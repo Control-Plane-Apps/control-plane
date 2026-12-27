@@ -410,7 +410,12 @@ import {
   useQueuedMessages,
   useQueuedMessageStore,
 } from "../queuedMessageStore";
-import { usePendingSendStore, withPendingSend } from "../pendingSendStore";
+import {
+  hasLanded,
+  usePendingSendStore,
+  withPendingSend,
+  type OptimisticMessage,
+} from "../pendingSendStore";
 import { runningTurnId } from "@cp/client-runtime/state/turn-progress";
 import { useTurnProgress } from "../hooks/useTurnProgress";
 import { type ReviewCommentContext } from "../reviewCommentContext";
@@ -1795,7 +1800,7 @@ export default function ChatView(props: ChatViewProps) {
     const src = item.src;
     return () => revokeBlobPreviewUrl(src);
   }, [expandedImage]);
-  const [optimisticUserMessages, setOptimisticUserMessages] = useState<ChatMessage[]>([]);
+  const [optimisticUserMessages, setOptimisticUserMessages] = useState<OptimisticMessage[]>([]);
   // Last live snapshot from the setup stream. The server drops a finished
   // snapshot after a grace period and emits null; holding it here bridges the
   // gap until the settled activity arrives on the thread projection.
@@ -3624,9 +3629,10 @@ export default function ChatView(props: ChatViewProps) {
     // After a thread switch only the store still has a send on its way.
     return mergeSentMessages(
       serverMessagesWithPreviewHandoff,
-      withPendingSend(optimisticUserMessages, pendingSend),
+      withPendingSend(optimisticUserMessages, pendingSend, activeThreadKey),
     );
   }, [
+    activeThreadKey,
     pendingSend,
     attachmentPreviewHandoffByMessageId,
     displayServerMessages,
@@ -6356,7 +6362,7 @@ export default function ChatView(props: ChatViewProps) {
       return;
     }
     const serverIds = new Set(activeThread.messages.map((message) => message.id));
-    if (activeThreadKey && pendingSend && serverIds.has(pendingSend.message.id)) {
+    if (activeThreadKey && pendingSend && hasLanded(pendingSend, activeThread.messages)) {
       usePendingSendStore.getState().finish(activeThreadKey, pendingSend.message.id);
     }
     const removedMessages = optimisticUserMessages.filter((message) => serverIds.has(message.id));
@@ -7910,6 +7916,7 @@ export default function ChatView(props: ChatViewProps) {
       ...messages,
       {
         id: messageId,
+        threadKey: activeThreadKey,
         role: "user",
         text: "/compact",
         turnId: null,
@@ -9303,7 +9310,10 @@ export default function ChatView(props: ChatViewProps) {
       updatedAt: messageCreatedAt,
       streaming: false,
     };
-    setOptimisticUserMessages((existing) => [...existing, optimisticMessage]);
+    setOptimisticUserMessages((existing) => [
+      ...existing,
+      { ...optimisticMessage, threadKey: activeThreadKey },
+    ]);
     const pendingSendKey = scopedThreadKey(
       scopeThreadRef(activeThread.environmentId, threadIdForSend),
     );
@@ -9569,6 +9579,9 @@ export default function ChatView(props: ChatViewProps) {
 
     if (failure !== null) {
       usePendingSendStore.getState().finish(pendingSendKey, messageIdForSend);
+      // After a thread switch the composer on screen holds another thread's text.
+      const composerMovedOn =
+        !backgroundDraftOpened && currentRouteThreadKeyRef.current !== routeThreadKey;
       if (resolvedSubmissionIntent === "background" && draftId && draftThread) {
         restoreFailedBackgroundDraftThread(
           draftId,
@@ -9579,12 +9592,27 @@ export default function ChatView(props: ChatViewProps) {
         );
         clearBackgroundDraftSubmissionByRef(scopeThreadRef(environmentId, threadIdForSend));
       }
+      const composerFree =
+        backgroundDraftOpened || composerMovedOn
+          ? !composerDraftHasUserContent(
+              useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+            )
+          : promptRef.current.length === 0 &&
+            composerImagesRef.current.length === 0 &&
+            composerFilesRef.current.length === 0 &&
+            composerTerminalContextsRef.current.length === 0 &&
+            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
+              ?.previewAnnotations.length ?? 0) === 0 &&
+            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.reviewComments
+              .length ?? 0) === 0;
       if (
         holdFailedFollowUp(
           activeThreadKey,
           queuedMessage,
           (phase === "running" && !directAnnotation) ||
             replacedStatusDraft ||
+            // Left in the timeline, the bubble would look sent.
+            (isServerThread && !composerFree) ||
             // Never restore old prose under a replacement reply tag or over a new draft.
             (!!statusReplyTagForSend?.openedAt &&
               !!activeThreadKey &&
@@ -9613,20 +9641,7 @@ export default function ChatView(props: ChatViewProps) {
           const next = existing.filter((message) => message.id !== messageIdForSend);
           return next.length === existing.length ? existing : next;
         });
-      } else if (
-        backgroundDraftOpened
-          ? !composerDraftHasUserContent(
-              useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
-            )
-          : promptRef.current.length === 0 &&
-            composerImagesRef.current.length === 0 &&
-            composerFilesRef.current.length === 0 &&
-            composerTerminalContextsRef.current.length === 0 &&
-            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
-              ?.previewAnnotations.length ?? 0) === 0 &&
-            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.reviewComments
-              .length ?? 0) === 0
-      ) {
+      } else if (composerFree) {
         setOptimisticUserMessages((existing) => {
           const removed = existing.filter((message) => message.id === messageIdForSend);
           for (const message of removed) {
@@ -9635,25 +9650,29 @@ export default function ChatView(props: ChatViewProps) {
           const next = existing.filter((message) => message.id !== messageIdForSend);
           return next.length === existing.length ? existing : next;
         });
-        promptRef.current = messageTextForSend;
+        if (!composerMovedOn) promptRef.current = messageTextForSend;
         if (activeThreadKey && revisionForSend !== undefined)
           restoreQuietDraft(activeThreadKey, revisionForSend);
         restoreReplyHeaders();
         const retryComposerImages = composerImagesSnapshot.map(cloneComposerImageForRetry);
-        composerImagesRef.current = retryComposerImages;
-        composerFilesRef.current = composerFilesSnapshot;
-        composerTerminalContextsRef.current = composerTerminalContextsSnapshot;
+        if (!composerMovedOn) {
+          composerImagesRef.current = retryComposerImages;
+          composerFilesRef.current = composerFilesSnapshot;
+          composerTerminalContextsRef.current = composerTerminalContextsSnapshot;
+        }
         setComposerDraftPrompt(composerDraftTarget, messageTextForSend);
         addComposerDraftImages(composerDraftTarget, retryComposerImages);
         addComposerDraftFiles(composerDraftTarget, composerFilesSnapshot);
         setComposerDraftTerminalContexts(composerDraftTarget, composerTerminalContextsSnapshot);
         setComposerDraftPreviewAnnotations(composerDraftTarget, composerPreviewAnnotationsSnapshot);
         setComposerDraftReviewComments(composerDraftTarget, composerReviewCommentsSnapshot);
-        composerRef.current?.resetCursorState({
-          cursor: collapseExpandedComposerCursor(messageTextForSend, messageTextForSend.length),
-          prompt: messageTextForSend,
-          detectTrigger: true,
-        });
+        if (!composerMovedOn) {
+          composerRef.current?.resetCursorState({
+            cursor: collapseExpandedComposerCursor(messageTextForSend, messageTextForSend.length),
+            prompt: messageTextForSend,
+            detectTrigger: true,
+          });
+        }
       }
       if (!isAtomCommandInterrupted(failure)) {
         const error = squashAtomCommandFailure(failure);
@@ -10090,6 +10109,7 @@ export default function ChatView(props: ChatViewProps) {
         ...existing,
         {
           id: messageIdForSend,
+          threadKey: activeThreadKey,
           role: "user",
           text: outgoingMessageText,
           ...(context ? { context } : {}),
