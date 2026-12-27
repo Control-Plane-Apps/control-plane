@@ -138,6 +138,9 @@ describe("resolveInitialServerAuthGateState", () => {
     disposeHttpTest = undefined;
     const { __resetServerAuthBootstrapForTests } = await import("./environments/primary");
     __resetServerAuthBootstrapForTests();
+    const { __resetStartupRecoveryForTests } =
+      await import("./environments/primary/startupRecovery");
+    __resetStartupRecoveryForTests();
     __setPrimaryHttpRunnerForTests();
     vi.unstubAllEnvs();
     vi.useRealTimers();
@@ -340,7 +343,7 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(onAnswer).not.toHaveBeenCalled();
 
     reachable = true;
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(onAnswer).toHaveBeenCalledTimes(1);
     expect(onCancelled).not.toHaveBeenCalled();
   });
@@ -357,7 +360,8 @@ describe("resolveInitialServerAuthGateState", () => {
     const error = await requestSessionState().catch((failure: unknown) => failure);
 
     const cancel = recoverWhenServerAnswers(error, vi.fn());
-    await vi.advanceTimersByTimeAsync(10_000);
+    // After 1, 3, 7, 12 and 17 seconds, on top of the request above.
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(requests).toBe(6);
     cancel();
     await vi.advanceTimersByTimeAsync(60_000);
@@ -382,6 +386,50 @@ describe("resolveInitialServerAuthGateState", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(onAnswer).not.toHaveBeenCalled();
     expect(requests).toBe(0);
+  });
+
+  it("stops restarting when the app keeps failing against a server that answers", async () => {
+    vi.useFakeTimers();
+    let requests = 0;
+    __setPrimaryHttpRunnerForTests(async <A>() => {
+      requests += 1;
+      return authenticatedSession(LOOPBACK_AUTH) as A;
+    });
+    const { PrimaryEnvironmentRequestError } = await import("./environments/primary/auth");
+    const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+
+    // Like the error page: every restart fails again with a lost connection.
+    let restarts = 0;
+    const showErrorPage = () => {
+      const error = PrimaryEnvironmentRequestError.fromCause({
+        operation: "fetch-session-state",
+        cause: unreachable(),
+      });
+      recoverWhenServerAnswers(error, () => {
+        restarts += 1;
+        showErrorPage();
+      });
+    };
+    showErrorPage();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(restarts).toBe(3);
+    expect(requests).toBe(3);
+  });
+
+  it("sends a pairing code only once when no response comes back", async () => {
+    vi.useFakeTimers();
+    installTestBrowser("http://localhost/pair");
+    let sent = 0;
+    __setPrimaryHttpRunnerForTests(async () => {
+      sent += 1;
+      throw unreachable();
+    });
+    const { submitServerAuthCredential } = await import("./environments/primary");
+
+    const failure = submitServerAuthCredential("one-time-code").catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await failure).toMatchObject({ operation: "exchange-bootstrap-credential" });
+    expect(sent).toBe(1);
   });
 
   it("does not retry a startup error the server decided", async () => {
