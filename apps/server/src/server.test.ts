@@ -112,6 +112,8 @@ const encodeTestJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unk
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
+import { BROWSER_STREAM_PATH } from "@cp/shared/browserStream";
+import { FakeViewer, fakeSocketFromWebSocket } from "@cp/shared/testing/browserStream";
 import * as DeviceService from "./device/DeviceService.ts";
 import { HTTP_ROUTER_CONFIG, makeRoutesLayer } from "./server.ts";
 import {
@@ -5029,6 +5031,28 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         });
         assert.equal(reopened, 401);
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("serves the shared browser stream to a signed-in device", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({
+        layers: {
+          // Only whether the thread exists is used.
+          projectionSnapshotQuery: {
+            getThreadShellById: () => Effect.succeed(Option.some({} as never)),
+          },
+        },
+      });
+      const url = yield* getWsServerUrl(BROWSER_STREAM_PATH, { authenticated: false });
+      const authorization = `Bearer ${yield* getAuthenticatedBearerSessionToken()}`;
+      const viewer = yield* Effect.callback<FakeViewer>((resume) => {
+        const socket = new NodeSocket.NodeWS.WebSocket(url, { headers: { authorization } });
+        const joined = new FakeViewer(fakeSocketFromWebSocket(socket as unknown as WebSocket));
+        socket.addEventListener("close", () => resume(Effect.succeed(joined)));
+        socket.on("error", () => {});
+      });
+      assert.equal(viewer.closed, "owner-gone");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   // A late answer to an older check would put a browser that was just paired again back

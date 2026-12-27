@@ -26,14 +26,15 @@ import {
   type FakeViewerOptions,
 } from "@cp/shared/testing/browserStream";
 import { describe, expect, it } from "@effect/vitest";
-import * as Console from "effect/Console";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient, HttpRouter, HttpServer, HttpServerResponse } from "effect/unstable/http";
@@ -76,11 +77,17 @@ const startServer = Effect.fnUntraced(function* (
     Effect.map(ServerConfig.ServerConfig, (config) => ({
       ...config,
       mode: options.mode ?? ("desktop" as const),
+      logLevel: "Trace" as const,
+      traceMinLevel: "Trace" as const,
     })),
   ).pipe(Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)));
   const routesLayer = Layer.mergeAll(
     browserStreamRouteLayer,
-    HttpRouter.add("GET", "/ordinary", HttpServerResponse.text("ok")),
+    HttpRouter.add(
+      "GET",
+      "/ordinary",
+      Effect.logWarning("logging is on").pipe(Effect.as(HttpServerResponse.text("ok"))),
+    ),
   );
   const layer = HttpRouter.serve(routesLayer, {
     disableListenLog: true,
@@ -130,6 +137,8 @@ const startServer = Effect.fnUntraced(function* (
       NodeHttpServer.layer(() => NodeHttp.createServer(), {
         port: 0,
         host: "127.0.0.1",
+        // Counted on the test clock, which nobody moves while the server stops.
+        gracefulShutdownTimeout: 0,
         websocket: { perMessageDeflate: true },
       }),
     ),
@@ -137,7 +146,16 @@ const startServer = Effect.fnUntraced(function* (
     Layer.provide(FetchHttpClient.layer),
     Layer.provideMerge(configLayer),
   );
-  const context = yield* Layer.build(layer);
+  const serverScope = yield* Scope.make();
+  // Without a grace period the HTTP server reports its own stop as an interruption.
+  const stop = Effect.exit(Scope.close(serverScope, Exit.void));
+  const sockets: InstanceType<typeof NodeWebSocket>[] = [];
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      for (const socket of sockets) socket.terminate();
+    }).pipe(Effect.andThen(stop)),
+  );
+  const context = yield* Layer.buildWithScope(layer, serverScope);
   const run = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.provide(effect, context);
   const sessions = yield* run(SessionStore.SessionStore);
   const { address } = yield* run(HttpServer.HttpServer);
@@ -167,12 +185,6 @@ const startServer = Effect.fnUntraced(function* (
       TestClock.withLive,
     );
 
-  const sockets: InstanceType<typeof NodeWebSocket>[] = [];
-  yield* Effect.addFinalizer(() =>
-    Effect.sync(() => {
-      for (const socket of sockets) socket.terminate();
-    }),
-  );
   const connect = (headers: Record<string, string>, query = "") => {
     const socket = new NodeWebSocket(`ws://${host}/api/browser-stream${query}`, { headers });
     sockets.push(socket);
@@ -231,6 +243,7 @@ const startServer = Effect.fnUntraced(function* (
     events,
     state,
     sessions,
+    stop,
     run,
     until,
     connect,
@@ -409,6 +422,17 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
       }),
     );
 
+    it.effect("tells everyone when the server stops, so they reconnect", () =>
+      Effect.gen(function* () {
+        const server = yield* startServer();
+        const { owner } = yield* server.startOwner();
+        const { viewer } = yield* server.startViewer();
+        yield* server.stop;
+        yield* server.until("both", () => owner.closed !== null && viewer.closed !== null);
+        expect([owner.closed, viewer.closed]).toContain("server-stopping");
+      }),
+    );
+
     it.effect("nobody stays connected when sessions cannot be checked", () =>
       Effect.gen(function* () {
         const server = yield* startServer();
@@ -454,7 +478,12 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
         const second = yield* server.startViewer({ label: "Phone" });
         const other = yield* server.startViewer({ threadId: OTHER_THREAD_ID });
         viewer.click(SAMPLE_TARGETS.email);
-        yield* server.until("focus", () => second.viewer.latest("focus")?.field === "email");
+        yield* server.until(
+          "focus and control",
+          () =>
+            second.viewer.latest("focus")?.field === "email" &&
+            viewer.latest("control")?.controller.kind === "viewer",
+        );
         expect(viewer.latest("control")?.controller).toMatchObject({
           viewerId: viewer.viewerId,
           label: "Laptop",
@@ -493,8 +522,12 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
           owner.show();
           yield* server.until("next acknowledged", () => acknowledged() > before);
         }
-        const newest = fast.viewer.pictures.at(-1)!.seq;
-        expect(newest).toBeGreaterThanOrEqual(30);
+        // One picture for each viewer that joined, then the 30.
+        const newest = 32;
+        yield* server.until(
+          "newest shown",
+          () => fast.viewer.pictures.at(-1)?.seq === newest && slow.viewer.pictures.length === 2,
+        );
         expect(slow.viewer.pictures).toHaveLength(BROWSER_STREAM_LIMITS.picturesInFlight);
         slow.viewer.acknowledge(slow.viewer.pictures[0]!.seq);
         yield* server.until("caught up", () => slow.viewer.pictures.length === 3);
@@ -724,14 +757,9 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
       const print = (...parts: ReadonlyArray<unknown>) => {
         printed.push(parts.map(String).join(" "));
       };
-      const quietConsole: Console.Console = Object.assign(Object.create(console), {
-        log: print,
-        info: print,
-        debug: print,
-        warn: print,
-        error: print,
-      });
-      // Also what goes around the logger, such as a stray console.log.
+      // The logger, and what goes around it, such as a stray console.log.
+      const consoleMethods = ["log", "info", "debug", "warn", "error", "trace", "dir"] as const;
+      const originalConsole = { ...globalThis.console };
       const originals = [process.stdout.write, process.stderr.write] as const;
       const capture = (chunk: unknown) => {
         printed.push(String(chunk));
@@ -742,11 +770,13 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
         Effect.gen(function* () {
           yield* Effect.acquireRelease(
             Effect.sync(() => {
+              for (const method of consoleMethods) globalThis.console[method] = print;
               process.stdout.write = capture as typeof process.stdout.write;
               process.stderr.write = capture as typeof process.stderr.write;
             }),
             () =>
               Effect.sync(() => {
+                Object.assign(globalThis.console, originalConsole);
                 [process.stdout.write, process.stderr.write] = originals;
               }),
           );
@@ -795,10 +825,9 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
             Effect.promise(() => fetch(`http://${server.host}${address}`));
           expect((yield* get(`/api/browser-stream${query}`)).status).toBe(426);
           expect((yield* get("/ordinary?kept=1")).status).toBe(200);
-          yield* Effect.logWarning("logging is on");
           return issued.token;
         }),
-      ).pipe(Effect.provideService(Console.Console, quietConsole));
+      );
 
       const files = (yield* fileSystem.readDirectory(baseDir, { recursive: true })).map((name) =>
         path.join(baseDir, name),
@@ -818,6 +847,7 @@ it.layer(NodeServices.layer)("browser stream route", (it) => {
         expect(text.includes(marker), `${name} holds the marker`).toBe(false);
         expect(text.includes(ticket), `${name} holds the ticket`).toBe(false);
         expect(text.includes("browser-stream"), `${name} names the route`).toBe(false);
+        expect(text.includes("WebSocketUpgrade"), `${name} traces its sign-in`).toBe(false);
       }
     }),
   );

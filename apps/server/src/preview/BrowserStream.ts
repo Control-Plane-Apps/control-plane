@@ -296,6 +296,8 @@ const make = Effect.gen(function* () {
       if (ended !== null) return;
       threadId = hello.message.threadId;
       side = hub.joinViewer(socket, hello.message);
+      // Cut while it was joining, before `end` knew what to leave.
+      if (!isOpen()) side?.leave();
     });
 
     const receive = Effect.fnUntraced(function* (data: string | Uint8Array) {
