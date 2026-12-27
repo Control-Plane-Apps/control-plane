@@ -129,7 +129,7 @@ import {
   resumesAfterRestart,
 } from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
-import { cutSendProjects, reportCutSends } from "./cutSends.ts";
+import { cutSendProjects, pruneCutSends, reportCutSends } from "./cutSends.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import { readServerStart } from "./instructionAge.ts";
@@ -1882,6 +1882,7 @@ export const make = Effect.gen(function* () {
             ),
           ),
           warnOnFailure("manager capacity refresh skipped", {}),
+          Effect.andThen(pruneCutSends(sql, Option.getOrUndefined(remoteStore))),
           // Such as one that waited for a repeat to end. Normally there is none.
           Effect.andThen(cutSendProjects(sql)),
           Effect.flatMap(Effect.forEach((row) => enqueueOther(row.projectId), { discard: true })),

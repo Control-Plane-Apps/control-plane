@@ -6125,3 +6125,80 @@ it.effect("a failure is still reported when the repeat that held it back ends wi
     }, Effect.orDie),
   ),
 );
+
+it.effect(
+  "the text of a cut off send that arrived is dropped at once, and its record in time",
+  () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        const { dispatch } = home.link.peerEngine;
+        const engine = home.link.peerEngine as { dispatch: typeof dispatch };
+        engine.dispatch = (...args) => dispatch(...args).pipe(Effect.andThen(dead));
+        yield* cutSend(home, worker, "send");
+        engine.dispatch = dispatch;
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        expect(yield* openRows(home)).toMatchObject([{ text: null, queue_entry: null }]);
+        yield* goOn(home, "continued");
+        yield* home.session(worker, "peer", "fix");
+        yield* home.session(worker, "peer", null);
+        yield* home.poll;
+        yield* TestClock.adjust("50 minutes");
+        yield* home.poll;
+        expect(yield* openRows(home)).toHaveLength(1);
+        yield* TestClock.adjust("11 minutes");
+        yield* home.poll;
+        expect(yield* openRows(home)).toEqual([]);
+      }, Effect.orDie),
+    ),
+);
+
+it.effect("a repeat hours later still finds a cut off send that waits in its queue", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      home.link.race.next = dead;
+      yield* cutSend(home, worker, "send");
+    }, Effect.orDie),
+    ...[1, 2].map((start) =>
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* goOn(home, "continued");
+        yield* TestClock.adjust("2 hours");
+        expect(yield* openRows(home)).toMatchObject([{ text: null }]);
+        if (start === 1) return;
+        expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+        yield* home.poll;
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+      }, Effect.orDie),
+    ),
+  ),
+);
+
+for (const cut of ["before it left", "arrived"] as const)
+  it.effect(`a deleted sender leaves nothing of a cut off send (${cut})`, () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        const { dispatch } = home.link.peerEngine;
+        const engine = home.link.peerEngine as { dispatch: typeof dispatch };
+        if (cut === "arrived")
+          engine.dispatch = (...args) => dispatch(...args).pipe(Effect.andThen(dead));
+        else home.link.silent.hang = dead;
+        yield* cutSend(home, worker, "send");
+        engine.dispatch = dispatch;
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home) {
+        // It goes on, so nothing can be reported before it is deleted.
+        yield* goOn(home, "continued");
+        yield* home.poll;
+        expect(yield* openRows(home)).toHaveLength(1);
+        // The coordinator itself cannot be deleted, only its Project as a whole.
+        yield* home.sql`UPDATE projection_threads SET deleted_at=${yield* home.tick}
+          WHERE thread_id=${coordinator}`;
+        yield* TestClock.adjust("6 seconds");
+        yield* home.reported;
+        expect(yield* openRows(home)).toEqual([]);
+      }, Effect.orDie),
+    ),
+  );

@@ -5,11 +5,17 @@
  * attempt. A failure is therefore only reported once the sender's turn is over.
  */
 import type { ProjectId, ThreadId, TurnId } from "@cp/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type * as Statement from "effect/unstable/sql/Statement";
 
 import { isRemoteAgentLocked, withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
+import type {
+  RemoteAgentRecord,
+  RemoteAgentStoreShape,
+} from "../agentMachines/RemoteAgentStore.ts";
 import { appendDeliveryReport } from "./deliveryReport.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 import { sessionStopReason } from "./sessionStop.ts";
@@ -21,7 +27,10 @@ export interface SendRow {
   readonly turnId: TurnId | null;
   readonly targetId: ThreadId;
   readonly label: string;
-  readonly text: string;
+  /** Null once no report from here can need it. A repeat is known by `digest`. */
+  readonly text: string | null;
+  /** `instructionDigest` of sender, agent, turn and text, as in the claim of the send. */
+  readonly digest: string;
   readonly createdAt: string;
   /** The newest event while only releases that know this table ran. */
   readonly lastSequence: number;
@@ -34,7 +43,7 @@ export interface SendRow {
 
 export const sendRows = (sql: SqlClient.SqlClient) => sql<SendRow>`
   SELECT send_id AS "sendId", sender_id AS "senderId", turn_id AS "turnId",
-    target_id AS "targetId", target_label AS label, text, created_at AS "createdAt",
+    target_id AS "targetId", target_label AS label, text, digest, created_at AS "createdAt",
     last_sequence AS "lastSequence", message_id AS "messageId", queue_entry AS entry, cut_at AS "cutAt"
   FROM open_sends`;
 
@@ -52,6 +61,40 @@ export const followOpenSends = (sql: SqlClient.SqlClient, sequence: number) =>
     SELECT COALESCE(MAX(sequence),0) FROM orchestration_events WHERE sequence<${sequence})`.pipe(
     Effect.asVoid,
   );
+
+/** How long the words of a message that did arrive are refused once after a restart. */
+export const REPEAT_WINDOW_MS = 60 * 60_000;
+
+/** Whether the registry still keeps this message, so its queue or its request settles it. */
+export const keepsMessage = (record: RemoteAgentRecord, id: string) =>
+  record.queuedSends.some(({ messageId }) => messageId === id) ||
+  record.inFlight?.messageId === id ||
+  record.inFlight?.answers?.some(({ messageId }) => messageId === id) === true ||
+  record.peerReceipts?.some(({ messageId }) => messageId === id) === true;
+
+/**
+ * Forgets the cut sends nobody needs any more: those of a deleted sender, and those that
+ * owe no report once the time to refuse a repeat is over. While its queue keeps a message,
+ * a repeat has to find it.
+ */
+export const pruneCutSends = Effect.fn("pruneCutSends")(function* (
+  sql: SqlClient.SqlClient,
+  store: Pick<RemoteAgentStoreShape, "get"> | undefined,
+) {
+  const now = DateTime.toEpochMillis(yield* DateTime.now);
+  for (const row of yield* sendRows(sql)) {
+    if (row.cutAt === null || isRemoteAgentLocked(lockOf(row.sendId))) continue;
+    const [sender] = yield* sql`SELECT 1 FROM projection_threads t
+      JOIN projection_projects p ON p.project_id=t.project_id AND p.deleted_at IS NULL
+      WHERE t.thread_id=${row.senderId} AND t.deleted_at IS NULL`;
+    if (sender) {
+      if (owesReport(row) || now - Date.parse(row.cutAt) <= REPEAT_WINDOW_MS) continue;
+      const record = store && Option.getOrUndefined(yield* store.get(row.targetId));
+      if (record && row.messageId !== null && keepsMessage(record, row.messageId)) continue;
+    }
+    yield* removeSend(sql, row.sendId);
+  }
+});
 
 /** Whether the outcome of a cut send still has to be reported from here. */
 export const owesReport = (row: SendRow) =>
@@ -128,7 +171,7 @@ export const reportCutSends = Effect.fn("reportCutSends")(function* (
               row.messageId === null
                 ? "it did not arrive, because Control Plane restarted before it was sent. Send it again only if it still applies."
                 : "it may have arrived. Control Plane restarted while it was sent. Check with cp_agent_read before you send it again."
-            }\n\nMessage: ${quoteMessage(row.text)}`,
+            }\n\nMessage: ${quoteMessage(row.text ?? "")}`,
           });
         yield* removeSend(sql, sendId);
       }),

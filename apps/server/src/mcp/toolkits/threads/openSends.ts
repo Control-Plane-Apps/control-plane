@@ -33,8 +33,10 @@ import type {
 import type { CutSend } from "../../../agentMachines/RemoteAgents.ts";
 import { AGENT_DELIVERY_START_PREFIX, agentPushId } from "../../../orchestration/agentProtocol.ts";
 import {
-  owesReport,
+  keepsMessage,
+  pruneCutSends,
   removeSend,
+  REPEAT_WINDOW_MS,
   type SendRow,
   sendRows,
   withCutSendLock,
@@ -46,9 +48,6 @@ import { instructionDigest, releaseInstruction } from "./instructionClaim.ts";
 const QueueEntry = Schema.fromJsonString(RemoteAgentQueuedSend);
 const encodeEntry = Schema.encodeSync(QueueEntry);
 const decodeEntry = Schema.decodeUnknownOption(QueueEntry);
-
-/** How long the words of a message that did arrive are refused once after a restart. */
-const REPEAT_WINDOW_MS = 60 * 60_000;
 
 /** After this long a start no longer sends a message: what it asked for may not apply. */
 const MAX_WAIT_MS = 24 * 60 * 60_000;
@@ -95,7 +94,6 @@ const releaseClaims = Effect.fnUntraced(function* (
 ) {
   const now = yield* DateTime.now;
   if (!row.turnId) return;
-  const key = yield* instructionDigest([row.senderId, row.targetId, row.turnId, row.text]);
   const claims = yield* sql<{
     id: EventId;
     kind: string;
@@ -112,7 +110,7 @@ const releaseClaims = Effect.fnUntraced(function* (
         'agent-reply.resume','agent-reply.clarification')
       AND json_extract(a.payload_json,'$.target')=${row.targetId}
       AND coalesce(json_extract(a.payload_json,'$.key'),json_extract(a.payload_json,'$.step'),
-        ${key})=${key}`;
+        ${row.digest})=${row.digest}`;
   for (const claim of claims) {
     if (claim.kind === "agent-instruction.claim") {
       yield* releaseInstruction(engine, row.senderId, claim.id, row.turnId);
@@ -219,17 +217,21 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
       Effect.logWarning("finished send not closed", { cause: String(cause) }),
     ),
   );
-  const cut = sendRows(sql).pipe(
-    Effect.map((rows) =>
-      rows.filter(
-        (row) =>
-          row.cutAt !== null &&
-          row.senderId === send.sender &&
-          row.targetId === send.target &&
-          row.text === text,
-      ),
-    ),
-  );
+  const digestIn = (turnId: TurnId | null) =>
+    instructionDigest([send.sender, send.target, turnId, text]);
+  const digest = yield* digestIn(send.turnId);
+  const cut = Effect.gen(function* () {
+    const same: SendRow[] = [];
+    for (const row of yield* sendRows(sql))
+      if (
+        row.cutAt !== null &&
+        row.senderId === send.sender &&
+        row.targetId === send.target &&
+        row.digest === (yield* digestIn(row.turnId))
+      )
+        same.push(row);
+    return same;
+  });
   const waits = yield* (yield* cut).reduceRight(
     (settling, row) => withCutSendLock(row.sendId, settling),
     Effect.gen(function* () {
@@ -248,9 +250,9 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
       }
       yield* Effect.acquireRelease(
         sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,
-            created_at,last_sequence)
+            digest,created_at,last_sequence)
           VALUES (${sendId},${send.sender},${send.turnId},${send.target},${send.label},${text},
-            ${DateTime.formatIso(now)},
+            ${digest},${DateTime.formatIso(now)},
             (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events))`,
         (_, exit) =>
           Effect.suspend(() => {
@@ -286,13 +288,6 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
   } satisfies OpenSend as OpenSend;
 });
 
-/** Whether the registry already keeps this message, so its queue or its request settles it. */
-const keeps = (record: RemoteAgentRecord, id: string) =>
-  record.queuedSends.some(({ messageId }) => messageId === id) ||
-  record.inFlight?.messageId === id ||
-  record.inFlight?.answers?.some(({ messageId }) => messageId === id) === true ||
-  record.peerReceipts?.some(({ messageId }) => messageId === id) === true;
-
 /**
  * Settles what the last exit cut off. Runs before anything polls, starts or sends, and
  * asks no other machine itself. It writes no report: the first pass of the completion
@@ -314,18 +309,14 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
       if (outlived && row.messageId === null)
         yield* sql`UPDATE open_sends SET message_id=${row.sendId}, queue_entry=''
           WHERE send_id=${row.sendId}`;
-      if (
-        !owesReport(row) &&
-        DateTime.toEpochMillis(now) - Date.parse(row.cutAt) > REPEAT_WINDOW_MS
-      )
-        yield* removeSend(sql, row.sendId);
       return;
     }
     const { messageId } = row;
     const cut = (what: "kept" | "unsent" | "unknown") =>
       sql`UPDATE open_sends SET cut_at=${DateTime.formatIso(now)},
           message_id=${what === "unsent" ? null : (messageId ?? row.sendId)},
-          queue_entry=${what === "unknown" ? (row.entry ?? "") : null}
+          queue_entry=${what === "unknown" ? "" : null},
+          text=${what === "kept" ? null : row.text}
         WHERE send_id=${row.sendId}`.pipe(Effect.asVoid);
     const unsent = releaseClaims(sql, engine, row).pipe(Effect.andThen(cut("unsent")));
     if (messageId === null) return yield* outlived ? cut("unknown") : unsent;
@@ -338,7 +329,7 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
       const [here] = yield* sql`SELECT 1 FROM projection_threads WHERE thread_id=${row.targetId}`;
       return yield* here && !outlived ? unsent : cut("unknown");
     }
-    if (keeps(record, messageId)) return yield* cut("kept");
+    if (keepsMessage(record, messageId)) return yield* cut("kept");
     if (outlived || DateTime.toEpochMillis(now) - Date.parse(row.createdAt) > MAX_WAIT_MS)
       return yield* cut("unknown");
     const entry = Option.getOrUndefined(decodeEntry(row.entry));
@@ -360,7 +351,7 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
               },
         ),
       );
-    return yield* cut(saved && keeps(saved, messageId) ? "kept" : "unknown");
+    return yield* cut(saved && keepsMessage(saved, messageId) ? "kept" : "unknown");
   });
 
   for (const row of yield* sendRows(sql))
@@ -369,4 +360,5 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
         Effect.logWarning("cut off send not settled", { cause: String(cause) }),
       ),
     );
+  yield* pruneCutSends(sql, store);
 });
