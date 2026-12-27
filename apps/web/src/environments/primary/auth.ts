@@ -200,9 +200,10 @@ export async function requestSessionState(): Promise<AuthSessionState> {
 const SESSION_CHECK_TIMEOUT_MS = 5_000;
 
 /**
- * Asks the server once whether this browser is still signed in, which also
- * renews its cookie. Answers true when the server cannot be reached or fails:
- * only a definite "no" means the sign-in ended.
+ * Asks the server once whether this browser is still signed in. The answer sets
+ * a cookie only for a browser still on the old cookie name, to move it to the
+ * new one. A current cookie is left alone. Answers true when the server cannot
+ * be reached or fails: only a definite "no" means the sign-in ended.
  */
 export function hasPrimarySession(): Promise<boolean> {
   return runPrimaryHttp(
