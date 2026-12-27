@@ -36,6 +36,9 @@ const problemOf = (run: () => unknown): string => {
   }
   return "accepted";
 };
+/** Element by element comparison in the test runner is slow for whole files. */
+const sameBytes = (left: Uint8Array | undefined, right: Uint8Array) =>
+  left !== undefined && Buffer.compare(left, right) === 0;
 const allForms = (value: unknown): string =>
   [
     String(value),
@@ -197,6 +200,7 @@ describe("secrets", () => {
 
   it("never shows input in an error", () => {
     const broken = [
+      MARKER,
       `{"type":"input","text":"${MARKER}"`,
       JSON.stringify({ type: MARKER }),
       JSON.stringify({ type: "watch", tabId: null, [MARKER]: 1 }),
@@ -344,7 +348,7 @@ describe("fake owner, server and viewer", () => {
     for (let count = 0; count < 10; count += 1) owner.show();
     const settled = owner.received.filter((message) => message.type === "picture-ack").length;
     expect(settled).toBeLessThan(BROWSER_STREAM_LIMITS.picturesInFlight + 1);
-    for (const { seq } of [...slow.pictures]) slow.acknowledge(seq);
+    for (const { seq } of slow.pictures) slow.acknowledge(seq);
     expect(slow.pictures.at(-1)?.seq).toBeGreaterThan(BROWSER_STREAM_LIMITS.picturesInFlight);
   });
 
@@ -373,12 +377,12 @@ describe("fake owner, server and viewer", () => {
       promptId,
       answer: { kind: "files", transferIds: [uploadId] },
     });
-    expect(owner.uploads.get(uploadId)?.reveal()).toEqual(file);
+    expect(sameBytes(owner.uploads.get(uploadId)?.reveal(), file)).toBe(true);
     expect(viewer.latest("prompt-closed")?.promptId).toBe(promptId);
 
     const downloadId = owner.offerDownload("plan.bin", file);
     viewer.send({ type: "download-accept", transferId: downloadId });
-    expect(viewer.downloads.get(downloadId)?.reveal()).toEqual(file);
+    expect(sameBytes(viewer.downloads.get(downloadId)?.reveal(), file)).toBe(true);
     expect(other.downloads.size).toBe(0);
 
     const emptyId = owner.offerDownload("empty.bin", new Uint8Array());

@@ -654,9 +654,10 @@ export class FakeStreamServer {
   #flush(viewer: ServerViewer): void {
     if (!viewer.waiting) return;
     if (viewer.unacknowledged.size >= BROWSER_STREAM_LIMITS.picturesInFlight) return;
-    viewer.unacknowledged.add(viewer.waiting.details.seq);
-    viewer.socket.send(encodeBinary(viewer.waiting));
+    const picture = viewer.waiting;
     viewer.waiting = null;
+    viewer.unacknowledged.add(picture.details.seq);
+    viewer.socket.send(encodeBinary(picture));
   }
 
   /** The owner may go on once any of its viewers has room, or none is left. */
@@ -685,7 +686,7 @@ export class FakeStreamServer {
   }
 
   #closeViewers(reason: BrowserStreamCloseReason): void {
-    for (const viewer of [...this.#viewers.values()]) closeWith(viewer.socket, reason);
+    for (const viewer of this.#viewers.values()) closeWith(viewer.socket, reason);
   }
 }
 
