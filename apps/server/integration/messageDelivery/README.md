@@ -69,6 +69,10 @@ the outcome, do so in other words (`reworded`), `repeat` after a `second-crash`,
 repeat belongs to the first message: together they may arrive once. A deliberate `again` counts as
 a message of its own. All of them restart the server once more at the end, and nothing new may happen.
 
+The `10-stopped-before-answer` scenarios stop the linked machine once it has stored a message and before
+it answers. The false notice of an older home is not accepted there: the machine under test must not
+run a message that its home reports as not arrived.
+
 The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
 after 15.
 

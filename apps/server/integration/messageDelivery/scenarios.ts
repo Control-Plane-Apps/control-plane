@@ -18,6 +18,7 @@ import { afterAnotherRestart, CUT_OFF, cutOffId, cutOffSend } from "./cutOff.ts"
 import { callTool, type Turn } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
+import { stopBeforeAnswer, UNANSWERED } from "./unanswered.ts";
 import { grade, isOldHomeNotice, worst, type Grade, type Outcome } from "./verdict.ts";
 import { asUser, type World } from "./world.ts";
 
@@ -545,6 +546,19 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
         { manager: behind !== "instructions", home: "0.0.146" },
       ),
     ],
+  ),
+  // A message that ran although its older home reported a failure is what these look for, so
+  // `oldHomeInstruction` stays off and that is a FAIL here.
+  ...(["build", "0.0.146", "0.0.148"] as const).flatMap((home) =>
+    (["SIGKILL", "SIGTERM"] as const).flatMap((signal) =>
+      UNANSWERED.map((send) =>
+        scenario(
+          `10-stopped-before-answer/home-${home}/${signal === "SIGKILL" ? "killed" : "shut-down"}/${send}`,
+          (context) => stopBeforeAnswer(context, send, signal),
+          { home, manager: send.startsWith("manager") },
+        ),
+      ),
+    ),
   ),
   scenario("8-halted-retry/stop", (context) => haltDuringRetry(context, "stop")),
   scenario("8-halted-retry/approval", (context) => haltDuringRetry(context, "approval")),
