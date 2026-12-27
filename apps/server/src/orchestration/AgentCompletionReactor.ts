@@ -1481,6 +1481,8 @@ export const make = Effect.gen(function* () {
   // A controller recovery does not necessarily produce a domain event.
   // Remember only Projects, never stale delivery payloads or a prior permission.
   const parkedDeliveries = new Set<ProjectId>();
+  // Threads that ran a turn in this process, so none is about to continue there.
+  const ran = new Set<ThreadId>();
   // Projects with a thread that closed while it had a question to answer.
   const closing = new Set<ProjectId>();
   /** Starts at most one delivery, and only into an idle thread. */
@@ -1496,6 +1498,12 @@ export const make = Effect.gen(function* () {
       turns.getPendingTurnStartByThreadId({ threadId: recipientId }),
     ]);
     if (!isDeliveryIdle(Option.getOrNull(session), Option.getOrNull(pendingStart), createdAt)) {
+      return;
+    }
+    // A resumed turn reports ready before it runs. Its end starts a pass, and the
+    // refresh looks again in case it never runs.
+    if (!ran.has(recipientId) && (yield* resumesAfterRestart(sql, recipientId, earlierAttempts))) {
+      parkedDeliveries.add(projectId);
       return;
     }
     // Reconcile the whole recipient before selecting the FIFO prefix. A
@@ -1816,8 +1824,12 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  // Waiting messages of threads whose interrupted turn continues first.
-  let deferredStarts: DeferredStarts = new Map();
+  // Waiting messages to and from threads whose interrupted turn continues first.
+  const deferredStarts: DeferredStarts = new Map();
+  const keepDeferred = (later: DeferredStarts) => {
+    for (const [threadId, starts] of later)
+      deferredStarts.set(threadId, new Set([...(deferredStarts.get(threadId) ?? []), ...starts]));
+  };
   const recoverStarts = (
     scope: Pick<Parameters<typeof recoverWaitingStarts>[0], "live" | "deferred">,
   ) =>
@@ -1842,7 +1854,7 @@ export const make = Effect.gen(function* () {
     });
   const recoverWaiting = (live: ReadonlySet<string>) =>
     recoverStarts({ live }).pipe(
-      Effect.map((later) => void (deferredStarts = later)),
+      Effect.map(keepDeferred),
       warnOnFailure("waiting messages not recovered", {}),
     );
   /** The interrupted turn runs again, or will not: its waiting messages follow now. */
@@ -1857,8 +1869,12 @@ export const make = Effect.gen(function* () {
     )
       return Effect.void;
     deferredStarts.delete(threadId);
-    return recoverStarts({ live: new Set(), deferred: { threadId, starts } }).pipe(
-      Effect.asVoid,
+    return recoverStarts({
+      live: new Set(),
+      deferred: { threadId, starts, earlierAttempts },
+    }).pipe(
+      // Some wait for the other end's interrupted turn as well.
+      Effect.map(keepDeferred),
       warnOnFailure("waiting messages not recovered", { threadId }),
     );
   };
@@ -1967,6 +1983,7 @@ export const make = Effect.gen(function* () {
       // Turn ends are frequent, so a plain workspace checks for a held delivery
       // first; the rest are rare.
       case "thread.session-set":
+        if (event.payload.session.activeTurnId !== null) ran.add(event.payload.threadId);
         return sendDeferred(event.payload.threadId, event.payload.session).pipe(
           Effect.andThen(
             event.payload.session.status === "starting" ||

@@ -41,6 +41,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import type * as Statement from "effect/unstable/sql/Statement";
 
 import type { ProjectionThreadMessageRepositoryShape } from "../persistence/Services/ProjectionThreadMessages.ts";
 import {
@@ -50,6 +51,7 @@ import {
   MANAGER_PHASE_PREFIX,
 } from "./agentProtocol.ts";
 import { instructionBlock, managerTurnUndone } from "./coordinatorInstruction.ts";
+import { resumingTurn } from "./projectQuestions.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
 /** A message that takes the server down on every start is given up after this many resends. */
@@ -172,8 +174,6 @@ interface WaitingRow {
   readonly attempts: number;
   /** Another release wrote events since, so nothing here proves what became of the message. */
   readonly foreign: number;
-  /** Startup prepared this thread to continue its interrupted turn, and has not yet asked to. */
-  readonly continuing: number;
   /** The start as it was requested. */
   readonly start: string | null;
   /** The command that first asked for the start. */
@@ -194,6 +194,19 @@ interface WaitingRow {
   readonly retried: number;
 }
 
+/** Set once startup has prepared the thread's interrupted turn, until it asks to continue it. */
+const preparedTurn = (sql: SqlClient.SqlClient, threadId: Statement.Fragment) => sql`
+  SELECT 1 FROM provider_session_runtime r
+  JOIN projection_threads owner ON owner.thread_id = r.thread_id
+  WHERE r.thread_id = ${threadId} AND r.status = 'starting'
+    AND json_extract(r.runtime_payload_json, '$.continueAfterServerUpdatePrepared') = 1
+    AND NOT EXISTS (
+      SELECT 1 FROM provider_restart_attempts tried
+      WHERE tried.thread_id = r.thread_id AND tried.thread_created_at = owner.created_at
+        AND tried.previous_turn
+          = json_extract(r.runtime_payload_json, '$.continueAfterServerUpdate')
+    )`;
+
 /** Only messages without an outcome have a row, so this reads a handful of threads by key. */
 const listWaitingStarts = (sql: SqlClient.SqlClient) =>
   sql<WaitingRow>`
@@ -202,17 +215,6 @@ const listWaitingStarts = (sql: SqlClient.SqlClient) =>
       w.handed_over_at AS "handedOverAt", w.accepted_at AS "acceptedAt",
       w.accepted_turn AS "acceptedTurn", w.attempts,
       w.last_sequence < (SELECT MAX(sequence) FROM orchestration_events) AS "foreign",
-      EXISTS (
-        SELECT 1 FROM provider_session_runtime r
-        WHERE r.thread_id = w.thread_id AND r.status = 'starting'
-          AND json_extract(r.runtime_payload_json, '$.continueAfterServerUpdatePrepared') = 1
-          AND NOT EXISTS (
-            SELECT 1 FROM provider_restart_attempts tried
-            WHERE tried.thread_id = r.thread_id AND tried.thread_created_at = t.created_at
-              AND tried.previous_turn
-                = json_extract(r.runtime_payload_json, '$.continueAfterServerUpdate')
-          )
-      ) AS continuing,
       e.payload_json AS start, first.command_id AS "requestedBy",
       COALESCE(t.title, '') AS title, t.deleted_at AS "deletedAt",
       t.archived_at AS "archivedAt", t.settled_at AS "settledAt",
@@ -381,7 +383,7 @@ export interface LostRequest {
   readonly detail: string;
 }
 
-/** Starts by the thread they wait in, as `sequence`. A start requested again gets a new one. */
+/** Starts by the thread they wait for, as `sequence`. A start requested again gets a new one. */
 export type DeferredStarts = Map<ThreadId, ReadonlySet<number>>;
 
 const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
@@ -572,7 +574,9 @@ export const reportUnconfirmedStarts = Effect.fn("reportUnconfirmedStarts")(func
  * server accepts commands or its reactors run, so nothing can pass a waiting
  * message. Messages to a thread that is about to continue its interrupted turn
  * are returned instead: sent now, they would cancel that turn or be taken for its
- * prompt. The caller passes them in as `deferred` once the turn runs or has failed.
+ * prompt. So is an instruction whose sender is about to continue the turn that sent
+ * it: whether it still counts shows only then. The caller passes them in as `deferred`
+ * once the turn runs or has failed, and keeps what comes back for the other thread.
  *
  * The engine refuses both a send and a report while a Project is being moved, so
  * such a row stays for the next start.
@@ -581,7 +585,12 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
   deps: Deps & {
     /** Threads with a provider session in this process keep their messages. */
     readonly live: ReadonlySet<string>;
-    readonly deferred?: { readonly threadId: ThreadId; readonly starts: ReadonlySet<number> };
+    readonly deferred?: {
+      readonly threadId: ThreadId;
+      readonly starts: ReadonlySet<number>;
+      /** The last resume attempt of earlier server runs. */
+      readonly earlierAttempts: number;
+    };
     /** Whether the sender may no longer give this agent work. */
     readonly obsolete: (message: WaitingMessage) => Effect.Effect<boolean, E>;
   },
@@ -711,18 +720,41 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       );
   });
 
+  const isResuming = (threadId: ThreadId) =>
+    sql`SELECT 1 WHERE EXISTS (${preparedTurn(sql, sql`${threadId}`)})
+      ${deferred ? sql`OR EXISTS (${resumingTurn(sql, sql`${threadId}`, sql`${deferred.earlierAttempts}`)})` : sql``}`.pipe(
+      Effect.map((found) => found.length > 0),
+    );
+
+  /** The thread whose own turn has to continue or fail before this message can be judged. */
+  const waitsFor = Effect.fnUntraced(function* (row: WaitingRow) {
+    // The thread that just got there is never waited for again.
+    if (row.threadId !== deferred?.threadId && (yield* isResuming(row.threadId)))
+      return row.threadId;
+    const source = (yield* getMessage(row))?.source;
+    if (source?.kind !== "agent") return null;
+    // What agents sent to one thread stays in order.
+    const before = heldFor.get(row.threadId);
+    if (before) return before;
+    const sender = sendingClaim(row, "instruction") === null ? undefined : source.threadId;
+    return sender && sender !== deferred?.threadId && (yield* isResuming(sender)) ? sender : null;
+  });
+
   const later: DeferredStarts = new Map();
+  /** By the thread an agent's message is for: the sender it waits for. */
+  const heldFor = new Map<ThreadId, ThreadId>();
   for (const row of yield* listWaitingStarts(sql)) {
     if (deps.live.has(row.threadId)) continue;
-    if (deferred) {
-      // Anything else in the thread was accepted since and is on its way.
-      if (row.threadId !== deferred.threadId || !deferred.starts.has(row.sequence)) continue;
-      if (mayHaveBeenSent(row)) continue;
-    } else if (mayHaveBeenSent(row)) {
-      yield* reportUnconfirmed(row).pipe(isolated(row));
+    // Anything else was accepted since and is on its way.
+    if (deferred && !deferred.starts.has(row.sequence)) continue;
+    if (mayHaveBeenSent(row)) {
+      if (!deferred) yield* reportUnconfirmed(row).pipe(isolated(row));
       continue;
-    } else if (row.continuing) {
-      later.set(row.threadId, new Set([...(later.get(row.threadId) ?? []), row.sequence]));
+    }
+    const awaited = yield* waitsFor(row).pipe(Effect.orElseSucceed(() => null));
+    if (awaited !== null) {
+      later.set(awaited, new Set([...(later.get(awaited) ?? []), row.sequence]));
+      if (awaited !== row.threadId) heldFor.set(row.threadId, awaited);
       continue;
     }
     yield* recover(row).pipe(isolated(row));
