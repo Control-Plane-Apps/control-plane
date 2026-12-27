@@ -67,10 +67,14 @@ signed `exp` anywhere signs it out 30 days after pairing.
 [Device sessions](../../apps/server/src/auth/deviceSession.ts) defines which
 sessions qualify.
 
+A browser still has to be paired again after 30 days: its cookie keeps the date
+set at pairing. A session check must not set a current cookie again. Its answer
+can arrive after the browser was paired again and put back the older sign-in.
+
 For five days after its stored expiry, an unrevoked device's next request
 renews it, so a phone that just missed its expiry does not need pairing again.
-Browsers are left out: they drop their cookie at expiry, so only a copied one
-could return. The renewing write checks the revoke and the five days itself,
+Browsers are left out: their cookie is gone by then, so only a copied one could
+return. The renewing write checks the revoke and the five days itself,
 and the request is refused unless it succeeds. Until then the device stays in
 the session list, so it can still be revoked. Cleanup must keep the row at
 least that long: without the row a revoke cannot be checked, and the token is
