@@ -1,6 +1,7 @@
 import {
   CommandId,
   EnvironmentId,
+  MessageId,
   ORCHESTRATION_WS_METHODS,
   OrchestrationDispatchCommandError,
   ProjectId,
@@ -10,9 +11,11 @@ import {
   type Task,
 } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -27,6 +30,7 @@ import {
   type PreparedConnection,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { sanitizeThreadErrorMessage } from "../errors/transport.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
@@ -37,6 +41,8 @@ import {
   revertThreadCheckpoint,
   reorderActiveThread,
   settleThread,
+  startThreadTurn,
+  type StartThreadTurnInput,
   stopThreadSession,
   unsettleThread,
 } from "./commands.ts";
@@ -495,6 +501,130 @@ describe("answering a proposed task", () => {
       const error = yield* server.tap(true).pipe(Effect.flip);
       expect(error._tag).toBe("EnvironmentRpcUnavailableError");
       expect(server.snapshots()).toBe(0);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+});
+
+describe("sending a message over a connection that drops", () => {
+  const lost = new RpcClientError.RpcClientError({
+    reason: new RpcClientError.RpcClientDefect({ message: "socket closed", cause: null }),
+  });
+  const refused = new OrchestrationDispatchCommandError({ message: "The thread is archived." });
+  type Outcome = "deliver" | "fail" | "interrupt" | "refuse";
+  /** Never the same bytes twice, so an id made again for a repeat would differ. */
+  const distinctCrypto = Layer.sync(Crypto.Crypto, () => {
+    let calls = 0;
+    return Crypto.make({
+      randomBytes: (size) => new Uint8Array(size).fill(++calls),
+      digest: (_algorithm, data) => Effect.succeed(data),
+    });
+  });
+
+  /** Each send gets the next outcome; the last one repeats. */
+  const send = Effect.fn("TestSend")(function* (
+    outcomes: Outcome[],
+    options: { readonly reconnects?: boolean; readonly own?: Partial<StartThreadTurnInput> } = {},
+  ) {
+    const received: ClientOrchestrationCommand[] = [];
+    const supervisor = yield* makeSupervisor([]);
+    const session = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
+    const client = {
+      [ORCHESTRATION_WS_METHODS.dispatchCommand]: (command: ClientOrchestrationCommand) =>
+        Effect.gen(function* () {
+          received.push(command);
+          const outcome = outcomes[Math.min(received.length, outcomes.length) - 1]!;
+          if (outcome === "deliver") return { sequence: 1 };
+          if (outcome === "refuse") return yield* refused;
+          if (options.reconnects === false)
+            yield* SubscriptionRef.set(supervisor.session, Option.none());
+          return yield* outcome === "fail" ? Effect.fail(lost) : Effect.interrupt;
+        }),
+    } as unknown as WsRpcProtocolClient;
+    yield* SubscriptionRef.set(supervisor.session, Option.some({ ...session, client }));
+    const fiber = yield* startThreadTurn({
+      threadId: ThreadId.make("thread"),
+      message: { messageId: MessageId.make("message"), role: "user", text: "hi", attachments: [] },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      ...options.own,
+    }).pipe(
+      Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+      Effect.exit,
+      Effect.forkChild,
+    );
+    for (let second = 0; second < 40; second += 1) yield* advance("1 second");
+    return { exit: yield* Fiber.join(fiber), received };
+  });
+
+  it.effect("sends the same command again, so the server can tell it is a repeat", () =>
+    Effect.gen(function* () {
+      const ids = new Set<string | undefined>();
+      for (const loss of ["fail", "interrupt"] as const) {
+        const { exit, received } = yield* send([loss, loss, "deliver"]);
+        ids.add(received[0]?.commandId);
+        expect(exit._tag).toBe("Success");
+        expect(received).toHaveLength(3);
+        expect(received[1]).toEqual(received[0]);
+        expect(received[2]).toEqual(received[0]);
+      }
+      // Two messages do get two ids.
+      expect(ids.size).toBe(2);
+    }).pipe(Effect.provide(distinctCrypto)),
+  );
+
+  it.effect("reports a refusal of the first copy as it is", () =>
+    Effect.gen(function* () {
+      const { exit, received } = yield* send(["refuse"]);
+      expect(received).toHaveLength(1);
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(refused);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("says it may have been sent when only the repeat is refused", () =>
+    Effect.gen(function* () {
+      for (const loss of ["fail", "interrupt"] as const) {
+        const { exit, received } = yield* send([loss, "refuse"]);
+        expect(received).toHaveLength(2);
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        expect(error).toMatchObject({ _tag: "EnvironmentRpcUnavailableError" });
+        expect((error as Error).message).toMatch(/may have been sent/);
+      }
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("gives up on a connection that stays away, saying it may have been sent", () =>
+    Effect.gen(function* () {
+      for (const reconnects of [true, false]) {
+        const { exit } = yield* send(["fail"], { reconnects });
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        expect(error).toMatchObject({ _tag: "EnvironmentRpcUnavailableError" });
+        expect((error as Error).message).toMatch(/may have been sent/);
+      }
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("does not repeat a send that creates its thread, but says it may have been sent", () =>
+    Effect.gen(function* () {
+      const own = { bootstrap: { runSetupScript: true } };
+      for (const loss of ["fail", "interrupt"] as const) {
+        const { exit, received } = yield* send([loss, "deliver"], { own });
+        expect(received).toHaveLength(1);
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        expect((error as Error).message).toMatch(/may have been sent/);
+        // The chat hides plain connection errors; this one has to show.
+        expect(sanitizeThreadErrorMessage((error as Error).message)).not.toBeNull();
+      }
+      const { exit } = yield* send(["refuse"], { own });
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(refused);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("leaves a send whose caller retries as it is", () =>
+    Effect.gen(function* () {
+      const own = { commandId: CommandId.make("outbox") };
+      const { exit, received } = yield* send(["fail", "deliver"], { own });
+      expect(received).toHaveLength(1);
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(lost);
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 });
