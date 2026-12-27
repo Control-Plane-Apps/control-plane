@@ -72,6 +72,13 @@ signed `exp` anywhere signs it out 30 days after pairing.
 [Device sessions](../../apps/server/src/auth/deviceSession.ts) defines which
 sessions qualify.
 
+For five days after its stored expiry, an unrevoked device's next request renews
+it, so a phone that just missed its expiry does not need pairing again. The
+renewing write checks the revoke and the five days itself, and the request is
+refused unless it succeeds. Until then the device stays in the session list, so
+it can still be revoked. Cleanup must keep the row at least that long: without
+the row a revoke cannot be checked, and the token is refused.
+
 ## The environment is the filesystem boundary
 
 Projects are organizational boundaries, not filesystem sandboxes.

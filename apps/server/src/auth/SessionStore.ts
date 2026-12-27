@@ -37,6 +37,7 @@ import {
   tokenLifetimeMs,
 } from "../agentMachines/linkToken.ts";
 import {
+  DEVICE_SESSION_GRACE,
   DEVICE_SESSION_IDLE_LIMIT,
   DEVICE_SESSION_RENEW_INTERVAL,
   isDeviceSession,
@@ -591,6 +592,13 @@ export const make = Effect.gen(function* () {
       sessionId,
     }).pipe(Effect.asVoid);
 
+  /** Unexpired, or a paired device that can still come back. Such a device stays listed. */
+  const canConnect = (row: AuthSessions.AuthSessionRecord, now: DateTime.Utc) =>
+    row.expiresAt.epochMilliseconds > now.epochMilliseconds ||
+    (isDeviceSession(row) &&
+      row.expiresAt.epochMilliseconds >
+        DateTime.subtractDuration(now, DEVICE_SESSION_GRACE).epochMilliseconds);
+
   const loadActiveSession = (sessionId: AuthSessionId) =>
     Effect.gen(function* () {
       const row = yield* authSessions.getById({ sessionId });
@@ -601,7 +609,7 @@ export const make = Effect.gen(function* () {
       const connectedSessions = yield* Ref.get(connectedSessionsRef);
       const connected = connectedSessions.has(row.value.sessionId);
       const now = yield* DateTime.now;
-      if (!connected && row.value.expiresAt.epochMilliseconds <= now.epochMilliseconds) {
+      if (!connected && !canConnect(row.value, now)) {
         return Option.none<AuthClientSession>();
       }
       return Option.some(
@@ -819,8 +827,8 @@ export const make = Effect.gen(function* () {
       }
       const renewed = yield* authSessions.extendExpiry({
         sessionId: row.sessionId,
-        now,
         expiresAt,
+        ifExpiresAfter: now,
         ifExpiresBefore,
       });
       if (renewed) return expiresAt;
@@ -835,6 +843,40 @@ export const make = Effect.gen(function* () {
         ),
       ),
     );
+
+  /**
+   * Renews a paired device whose stored expiry passed within the grace, and returns the
+   * row as it is afterwards for the caller to check. The write alone decides, on the
+   * grace and on the revoke together: if it does not apply, the row is still expired or
+   * revoked and gets refused, and if it fails, so does the request.
+   */
+  const reviveDeviceSession = (
+    stored: Option.Option<AuthSessions.AuthSessionRecord>,
+    now: DateTime.Utc,
+  ) =>
+    Effect.gen(function* () {
+      if (
+        Option.isNone(stored) ||
+        stored.value.revokedAt !== null ||
+        stored.value.expiresAt.epochMilliseconds > now.epochMilliseconds ||
+        !canConnect(stored.value, now)
+      ) {
+        return stored;
+      }
+      const { sessionId } = stored.value;
+      const revived = yield* authSessions.extendExpiry({
+        sessionId,
+        expiresAt: DateTime.addDuration(now, DEVICE_SESSION_IDLE_LIMIT),
+        ifExpiresAfter: DateTime.subtractDuration(now, DEVICE_SESSION_GRACE),
+        ifExpiresBefore: DateTime.addDuration(now, DEVICE_SESSION_RENEW_INTERVAL),
+      });
+      if (revived) {
+        yield* Effect.logInfo("A paired device came back shortly after its sign-in expired.").pipe(
+          Effect.annotateLogs({ sessionId }),
+        );
+      }
+      return yield* authSessions.getById({ sessionId });
+    });
 
   const holdDeviceSession: SessionStore["Service"]["holdDeviceSession"] = (sessionId) => {
     // A failed read says nothing about the session, so it is `None` and tried again later.
@@ -945,13 +987,12 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const row = yield* authSessions
-        .getById({ sessionId: claims.sid })
-        .pipe(
-          Effect.mapError(
-            (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
-          ),
-        );
+      const row = yield* authSessions.getById({ sessionId: claims.sid }).pipe(
+        Effect.flatMap((stored) => reviveDeviceSession(stored, observedAt)),
+        Effect.mapError(
+          (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
+        ),
+      );
       const device = Option.isSome(row) && isDeviceSession(row.value);
       // A paired device outlives its signed expiry: its stored one, checked below, decides.
       if (!device && claims.exp <= observedAt.epochMilliseconds) {
@@ -1104,11 +1145,14 @@ export const make = Effect.gen(function* () {
       const now = yield* DateTime.now;
       const connectedSessions = yield* Ref.get(connectedSessionsRef);
       const rows = yield* authSessions.listActive({
-        now,
+        expiresAfter: DateTime.subtractDuration(now, DEVICE_SESSION_GRACE),
         connectedSessionIds: Array.from(connectedSessions.keys()),
       });
+      const listed = rows.filter(
+        (row) => connectedSessions.has(row.sessionId) || canConnect(row, now),
+      );
 
-      return rows.map((row) =>
+      return listed.map((row) =>
         toAuthClientSession({
           sessionId: row.sessionId,
           subject: row.subject,
