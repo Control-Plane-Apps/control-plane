@@ -83,6 +83,7 @@ import {
   peerAnswerAttempt,
 } from "../../../orchestration/peerAnswerAttempt.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
+import { sendRows } from "../../../orchestration/cutSends.ts";
 import {
   AGENT_PEER_FYI_KIND,
   decidePeerBudget,
@@ -1964,7 +1965,22 @@ const make = Effect.gen(function* () {
         : null;
     }).pipe(Effect.mapError((cause) => new ThreadSendFailedError({ cause })));
 
-  const requirePeerScope = Effect.fn("ThreadsToolkit.requirePeerScope")(function* () {
+  /** What to add when a message cannot go out, but a restart cut off an earlier one like it. */
+  const earlierCopy = (sender: ThreadId, message: string) =>
+    Effect.gen(function* () {
+      for (const row of sql ? yield* sendRows(sql).pipe(Effect.orElseSucceed(() => [])) : []) {
+        if (row.cutAt === null || row.messageId === null || row.senderId !== sender) continue;
+        const { senderId, targetId, turnId, digest } = row;
+        if (digest === (yield* instructionDigest([senderId, targetId, turnId, message.trim()])))
+          return " An earlier message with the same words may have arrived before a restart. You are told once that is known.";
+      }
+      return "";
+    });
+
+  /** `message` is what the caller is about to send, if anything. */
+  const requirePeerScope = Effect.fn("ThreadsToolkit.requirePeerScope")(function* (
+    message?: string,
+  ) {
     const invocation = yield* McpInvocationContext.McpInvocationContext;
     const sender = Option.getOrUndefined(
       yield* snapshots
@@ -2004,7 +2020,7 @@ const make = Effect.gen(function* () {
       const coordinator = homes.find((item) => item.peer.role === "coordinator");
       if (!coordinator && unchecked)
         return yield* new PeerMessagingUnavailableError({
-          detail: `Control Plane could not check this agent's Project with ${unchecked.machineLabel}, so nothing was sent. ${unchecked.detail} Try again once that machine answers.`,
+          detail: `Control Plane could not check this agent's Project with ${unchecked.machineLabel}, so nothing was sent. ${unchecked.detail} Try again once that machine answers.${message === undefined ? "" : yield* earlierCopy(sender.id, message)}`,
         });
       if (!coordinator || homes.some((item) => item.machine.id !== coordinator.machine.id))
         return yield* new PeerMessagingUnavailableError({});
@@ -3341,7 +3357,10 @@ const make = Effect.gen(function* () {
           }
           if (input.followUp) return yield* followUpDenied();
           return yield* Effect.gen(function* () {
-            const { scope, homes } = yield* withSendDeadline(requirePeerScope(), FIND_BUDGET_MS);
+            const { scope, homes } = yield* withSendDeadline(
+              requirePeerScope(input.message),
+              FIND_BUDGET_MS,
+            );
             const target = yield* resolvePeer(scope, ref, homes);
             const result = yield* sendPeer(scope, target, input.message, true);
             return sentPeer(result);
@@ -3752,7 +3771,10 @@ const make = Effect.gen(function* () {
 
     cp_agent_message: (input) =>
       Effect.gen(function* () {
-        const { scope, homes } = yield* withSendDeadline(requirePeerScope(), FIND_BUDGET_MS);
+        const { scope, homes } = yield* withSendDeadline(
+          requirePeerScope(input.message),
+          FIND_BUDGET_MS,
+        );
         // Agents used to cp_thread_send pass threadId; take it as `to`.
         const to = input.to ?? input.threadId;
         if (to === undefined) return yield* new ThreadSendTargetMissingError({});

@@ -421,6 +421,8 @@ const connect = Effect.fn("connect")(function* (
     /** With a real `Reach`: a message waits for this before or after the home runs it. */
     before?: Effect.Effect<void>;
     after?: Effect.Effect<void>;
+    /** With a real `Reach`: the home cannot be reached. */
+    down?: boolean;
     /** With a real `Reach`: the home cannot say what became of a message. */
     noOutcome?: boolean;
     /** What the manager's machine says about the turn that sends. */
@@ -530,6 +532,7 @@ const connect = Effect.fn("connect")(function* (
       reach: (_machine, body) =>
         Effect.gen(function* () {
           const request = body as ReachRequest;
+          if (wire.down) return yield* new PeerError({ kind: "unreachable", detail: "No answer." });
           if (request.op === "outcome") {
             if (wire.noOutcome)
               return yield* new PeerError({
@@ -6519,9 +6522,28 @@ for (const to of ["worker at home", "worker on its machine", "coordinator"] as c
               const sent = !done && repeated;
               if (repeated) {
                 const tools = yield* link.destination(toolsFor("peer", ids.manager));
-                const again = yield* to === "coordinator"
-                  ? outcome(link.destination(tools.message({ to: coordinator, message: WORDS })))
-                  : outcome(link.destination(tools.send({ threadId: ids.worker, message: WORDS })));
+                const repeat = (message: string) =>
+                  to === "coordinator"
+                    ? outcome(link.destination(tools.message({ to: coordinator, message })))
+                    : outcome(link.destination(tools.send({ threadId: ids.worker, message })));
+                if (to === "coordinator") {
+                  // The link may still be down, and the answer to that must not deny the first copy.
+                  const whileDown = (message: string) =>
+                    Effect.gen(function* () {
+                      const call = yield* Effect.forkChild(repeat(message));
+                      yield* TestClock.adjust("1 minute");
+                      return yield* Fiber.join(call);
+                    });
+                  link.wire.down = true;
+                  const offline = yield* whileDown(WORDS);
+                  expect(offline).toContain("so nothing was sent");
+                  expect(offline.includes("may have arrived before a restart")).toBe(
+                    cut !== "not on record yet",
+                  );
+                  expect(yield* whileDown("Something else")).not.toContain("may have arrived");
+                  link.wire.down = false;
+                }
+                const again = yield* repeat(WORDS);
                 if (sent) expect(again).toBe("sent");
                 else
                   expect(again).toContain(
