@@ -789,6 +789,8 @@ for (const variant of [
   "follow-up stale",
   "follow-up implicit",
   "follow-up relinked",
+  "follow-up saved twice",
+  "follow-up unlinked",
   "child",
   "ABA",
   "recreated",
@@ -812,6 +814,8 @@ for (const variant of [
       variant !== "follow-up" &&
       variant !== "follow-up implicit" &&
       variant !== "follow-up relinked" &&
+      variant !== "follow-up saved twice" &&
+      variant !== "follow-up unlinked" &&
       !child &&
       variant !== "single retry";
     const peer = makeFakePeer({ agentTurns: true });
@@ -1086,7 +1090,11 @@ for (const variant of [
         assert.deepStrictEqual(yield* core.list(PROJECT), before);
         return;
       }
-      if (variant === "follow-up relinked") {
+      if (
+        variant === "follow-up relinked" ||
+        variant === "follow-up saved twice" ||
+        variant === "follow-up unlinked"
+      ) {
         // The report answers the accepted follow-up, not a later or unrelated request.
         const reported = Option.getOrThrow(yield* store.get(manager));
         assert.deepStrictEqual(reported.statusFollowUp, {
@@ -1128,7 +1136,7 @@ for (const variant of [
               },
             }),
           );
-        const link = (id: string, summary: string) =>
+        const link = (id: string, summary: string, linked = [manager, ...workers]) =>
           core.set(
             { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
             {
@@ -1136,11 +1144,18 @@ for (const variant of [
               title: "Review",
               summary,
               kind: "in-progress" as const,
-              agents: [manager, ...workers],
+              agents: linked,
             },
             id,
           );
         yield* link("relinked", "Workers verify the review.");
+        // Routine saves later in the turn keep the assignment only while the
+        // manager stays linked. Linking it again does not bring it back.
+        if (variant === "follow-up saved twice") yield* link("saved-again", "Two workers verify.");
+        if (variant === "follow-up unlinked") {
+          yield* link("unlinked", "Two workers verify.", workers);
+          yield* link("linked-again", "Workers verify the review.");
+        }
         assert.deepStrictEqual((yield* core.list(PROJECT)).statuses[0]?.agents, [
           manager,
           ...workers,
@@ -1223,6 +1238,26 @@ for (const variant of [
         peer.threads.set(manager, { ...shell, hasPendingApprovals: true });
         yield* Effect.flip(ask(f.nextId("approval")));
         peer.threads.set(manager, shell);
+
+        if (variant === "follow-up unlinked") {
+          assert.include(String(yield* Effect.flip(ask("question"))), "Cannot verify this result");
+          return;
+        }
+        if (variant === "follow-up saved twice") {
+          yield* ask("question");
+          const asked = yield* core.list(PROJECT);
+          assert.strictEqual(asked.statuses[0]?.decision?.question, "Ship?");
+          // The report is spent, so it cannot carry a second verified write.
+          yield* Effect.flip(
+            core.set(
+              { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+              { id: "work", kind: "your-move", action: "Sign in" },
+              "second-verified",
+            ),
+          );
+          assert.deepStrictEqual(yield* core.list(PROJECT), asked);
+          return;
+        }
 
         yield* core.set(
           { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },

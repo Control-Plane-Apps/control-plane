@@ -2,6 +2,7 @@ import * as NodeUtil from "node:util";
 import {
   MessageId,
   ThreadId,
+  OrchestrationEventMetadata,
   ProjectId,
   type ProjectStatus,
   type RemoteAgentRecord,
@@ -76,6 +77,9 @@ function matchesReportingChild(child: RemoteAgentRecord, manager: RemoteAgentRec
 const AGENT_RESULT = { agentResult: true } as const;
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeStatusAssignment = Schema.decodeUnknownSync(
+  OrchestrationEventMetadata.fields.statusAssignment.schema,
+);
 const decodeStoredJson = (json: string) => decodeJson(json).pipe(Effect.orDie);
 
 /**
@@ -565,15 +569,33 @@ export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
   // Even a verified result can be older than what the user did to the row.
   const refused = yield* refusesRoutineWrite(sql, model, command);
   if (refused) return refused;
-  // A verified result also renews its assignment on the new revision. Without
-  // one the line is still saved.
-  if (typeof verified !== "object" || "agentResult" in verified) return true;
-  return routine
-    ? verified.pipe(
-        Effect.orElseSucceed(() => undefined),
-        Effect.map((assignment) => assignment || undefined),
-      )
-    : verified;
+  // A verified result also renews its assignment on the new revision.
+  const renews = typeof verified === "object" && !("agentResult" in verified) ? verified : null;
+  if (!routine) return renews ?? true;
+  // Any other routine save keeps the assignment the row already holds. That
+  // spends no result and earns none: the manager must report after this revision.
+  const held = yield* heldStatusAssignment(sql, model, command);
+  if (!renews) return held ? Effect.succeed(held) : true;
+  return renews.pipe(
+    Effect.orElseSucceed(() => false as const),
+    Effect.map((assignment) => assignment || held),
+  );
+});
+
+/** The assignment on the row's newest revision, if this write keeps its manager linked. */
+const heldStatusAssignment = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { projectId, change }: StatusSetCommand,
+) {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  const row = board?.statuses?.find((s) => s.id === change.id);
+  if (!row?.agents?.length || change.kind !== "upsert") return undefined;
+  const from = yield* statusWindowStart(sql, projectId);
+  const newest = yield* newestRevision(sql, model, projectId, row.id, from);
+  if (!newest?.assignment) return undefined;
+  const held = decodeStatusAssignment(yield* decodeStoredJson(newest.assignment));
+  return carriedStatusAssignment(held, { ...row, agents: change.agents ?? row.agents });
 });
 
 // Run inside serialized command processing. Appended results may still be
