@@ -3,6 +3,8 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 // @effect-diagnostics-next-line nodeBuiltinImport:off
 import * as NodePath from "node:path";
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
@@ -739,6 +741,93 @@ describe("DatabaseRetention", () => {
       }).pipe(
         Effect.provide(makeTestLayer(tmpDir, undefined, true)),
         Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+      );
+    },
+  );
+
+  // Creating a file can block the server for a second when the disk is busy. Only Linux lists the
+  // files a process has open, SQLite's unnamed temporary ones included.
+  it.effect.skipIf(!NodeFS.existsSync("/proc/self/fd"))(
+    "deletes old events without a temporary file and keeps the watermark with them",
+    () => {
+      const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-tempfile-"));
+      const temporaryFiles = () =>
+        NodeFS.readdirSync("/proc/self/fd").flatMap((descriptor) => {
+          try {
+            const target = NodeFS.readlinkSync(`/proc/self/fd/${descriptor}`);
+            return /etilqs_|#\d+ \(deleted\)$/.test(target) ? [target] : [];
+          } catch {
+            return [];
+          }
+        });
+      const prototype = NodeSqlite.StatementSync.prototype;
+      const run = prototype.run;
+      const atCommit: Array<string> = [];
+      let commits = 0;
+
+      return Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const retention = yield* DatabaseRetention;
+        yield* seedProject(sql, "proj-1", oldIso);
+        yield* seedThread(sql, {
+          threadId: "thread-large",
+          projectId: "proj-1",
+          createdAt: oldIso,
+          updatedAt: oldIso,
+          deletedAt: oldIso,
+        });
+        yield* seedThread(sql, {
+          threadId: "thread-kept",
+          projectId: "proj-1",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        // Two events fill a page. Each page keeps one, so it is changed and not just freed, and a
+        // step of 20 rows changes more than 64 KB.
+        const payloadJson = encodeJson({ blob: "x".repeat(1_500) });
+        for (let i = 1; i <= 120; i += 1) {
+          for (const [streamId, occurredAt] of [
+            ["thread-large", oldIso],
+            ["thread-kept", nowIso],
+          ] as const) {
+            yield* seedEvent(sql, {
+              eventId: `ev-${streamId}-${i}`,
+              streamId,
+              streamVersion: i,
+              eventType: "thread.activity-appended",
+              occurredAt,
+              payloadJson,
+            });
+          }
+        }
+        yield* seedProjectorStates(sql, 1000, nowIso);
+
+        prototype.run = function (this: NodeSqlite.StatementSync, ...args: Array<never>) {
+          if (this.sourceSQL === "COMMIT") {
+            commits += 1;
+            atCommit.push(...temporaryFiles());
+          }
+          return run.apply(this, args);
+        } as typeof run;
+        const result = yield* retention.runSweep({ now, drainAll: true, skipReclamation: true });
+
+        expect(result.deletedRows.orchestrationEvents).toBe(120);
+        const kept = yield* sql<{ readonly stream: string; readonly events: number }>`
+          SELECT stream_id AS stream, COUNT(*) AS events FROM orchestration_events GROUP BY stream_id
+        `;
+        expect(kept).toEqual([{ stream: "thread-kept", events: 120 }]);
+        // The last deleted event is the one before the last kept event.
+        expect(yield* readPrunedThroughSequence(sql)).toBe(239);
+        expect(commits).toBeGreaterThan(0);
+        expect(atCommit).toEqual([]);
+      }).pipe(
+        Effect.provide(makeTestLayer(tmpDir, NodePath.join(tmpDir, "state.sqlite"), true)),
+        Effect.ensuring(
+          Effect.sync(() => {
+            prototype.run = run;
+            NodeFS.rmSync(tmpDir, { recursive: true, force: true });
+          }),
+        ),
       );
     },
   );
