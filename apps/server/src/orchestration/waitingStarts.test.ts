@@ -758,31 +758,28 @@ describe("messages waiting when the server is killed", () => {
         }),
       );
 
-    it.live(`never drops a ${form} message of a linked home behind a turn that goes on`, () =>
-      killAndRestart({
-        reactors: false,
-        before: () =>
-          Effect.gen(function* () {
-            yield* send(WORKER, "earlier");
-            yield* began(WORKER, "earlier", "earlier-turn");
-            yield* canContinue(WORKER, "earlier-turn");
-            yield* send(WORKER, id, undefined, linkedAsk, { unanswered: true });
-          }),
-        after: (fake) =>
-          Effect.gen(function* () {
-            yield* fake.reached("send", WORKER);
-            yield* setSession(WORKER, "ready");
-            yield* setSession(WORKER, "running", "on again");
-            yield* settle;
-            // A home reports a direct one itself, whatever happens here.
-            const runs = form === "queued";
-            assert.deepStrictEqual(
-              sentTo(fake, WORKER),
-              runs ? [CONTINUE, `text of ${id}`] : [CONTINUE],
-            );
-            assert.deepStrictEqual((yield* outcome(WORKER)).failed, runs ? [] : [id]);
-          }),
-      }),
+    it.live(
+      `does not send an unanswered ${form} message of a linked home behind a turn that goes on`,
+      () =>
+        killAndRestart({
+          reactors: false,
+          before: () =>
+            Effect.gen(function* () {
+              yield* send(WORKER, "earlier");
+              yield* began(WORKER, "earlier", "earlier-turn");
+              yield* canContinue(WORKER, "earlier-turn");
+              yield* send(WORKER, id, undefined, linkedAsk, { unanswered: true });
+            }),
+          after: (fake) =>
+            Effect.gen(function* () {
+              yield* fake.reached("send", WORKER);
+              yield* setSession(WORKER, "ready");
+              yield* setSession(WORKER, "running", "on again");
+              yield* settle;
+              assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+              assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id]);
+            }),
+        }),
     );
 
     it.live(`shows the home of a ${form} message no failure while it is still to be sent`, () =>

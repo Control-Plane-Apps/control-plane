@@ -137,8 +137,8 @@ export const markAnswered = (sql: SqlClient.SqlClient, threadId: string, message
 
 /**
  * Whether a home that never looks a start up may have sent this one directly. It then
- * reports a missing answer at once. What it queues first it sends again under the same id:
- * a result, a peer message and a user's decision, whose id is a bare digest.
+ * reports a missing answer at once. It keeps what it queues first, and sends that again or
+ * waits for its turn: a result, a peer message and a user's decision, whose id is a bare digest.
  */
 export const mayBeReportedByHome = (threadId: string, messageId: string) => {
   const prefix = `cp-remote-send:${threadId}:`;
@@ -642,10 +642,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
     if (row.messageId.startsWith(MANAGER_PHASE_PREFIX))
       return "An approved phase is only ever sent once. Its manager has to assign it again.";
     if (row.deletedAt !== null) return "The agent was deleted while this message waited.";
-    // While another turn went on here, an older home that had this in its queue could take
-    // that turn for the answer. It never misses one that runs.
-    if (row.unanswered && !(deferred && row.messageId.includes(":instruction-")))
-      return "The machine that sent it was not told yet that it had arrived.";
+    if (row.unanswered) return "The machine that sent it was not told yet that it had arrived.";
     if (stopped !== null)
       return source?.kind !== "agent" && stopped === "agent"
         ? "The agent was stopped, but not by you, while this message waited."
