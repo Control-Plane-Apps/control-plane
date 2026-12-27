@@ -55,6 +55,7 @@ import {
   resetPreviewStateForTests,
 } from "~/previewStateStore";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
+import { setHostedTabs } from "./hostedTabs";
 import { previewRuntimeTabId } from "./previewRuntimeTabId";
 
 let renderer: ReactTestRenderer | undefined;
@@ -286,5 +287,46 @@ describe("HostedBrowserWebview settings hydration", () => {
     });
     expect(mocks.closeTab).toHaveBeenCalledWith(runtimeTabId);
     resetPreviewStateForTests();
+  });
+});
+
+describe("HostedBrowserWebview watched from another device", () => {
+  it("keeps rendering a hidden tab at the size of the person in control", async () => {
+    mocks.getClientSettings.mockResolvedValueOnce(DEFAULT_CLIENT_SETTINGS);
+    await ensureClientSettingsHydrated();
+    vi.stubGlobal("innerWidth", 1000);
+    vi.stubGlobal("innerHeight", 800);
+    await act(() => {
+      renderer = create(
+        <HostedBrowserWebview
+          threadRef={{
+            environmentId: EnvironmentId.make("environment-watched"),
+            threadId: ThreadId.make("thread-watched"),
+          }}
+          tabId="server-tab"
+          runtimeTabId="watched-tab"
+          initialUrl="https://example.com"
+          viewport={FILL_PREVIEW_VIEWPORT}
+          pictureInPicture={false}
+          profileId={undefined}
+          zoomFactor={1}
+        />,
+        {
+          createNodeMock: (element) =>
+            element.type === "webview"
+              ? Object.assign(new EventTarget(), { getWebContentsId: () => 41 })
+              : { scrollLeft: 0, scrollTop: 0, scrollTo: () => undefined },
+        },
+      );
+    });
+    const host = () => renderer!.root.findByProps({ "data-preview-viewport": "watched-tab" }).props;
+    expect(host()["data-preview-rendering"]).toBe("suspended");
+
+    await act(() => setHostedTabs([{ tabId: "watched-tab", size: { width: 1100, height: 500 } }]));
+    expect(host()["data-preview-rendering"]).toBe("active");
+    expect(host().style).toMatchObject({ width: 1100, height: 500 });
+
+    await act(() => setHostedTabs([]));
+    expect(host()["data-preview-rendering"]).toBe("suspended");
   });
 });

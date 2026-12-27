@@ -20,7 +20,7 @@ const { fromId } = vi.hoisted(() => ({
 }));
 
 vi.mock("electron", () => ({
-  BrowserWindow: vi.fn(),
+  BrowserWindow: Object.assign(vi.fn(), { fromWebContents: () => null }),
   ClipboardItem: vi.fn(),
   clipboard: {},
   nativeImage: {},
@@ -79,7 +79,9 @@ const makeGuest = () => {
           ? { result: { value: { width: 800, height: 600 } } }
           : undefined,
     ),
+    insertText: vi.fn(async (_text: string) => undefined),
     fire: (event: string, ...args: ReadonlyArray<unknown>) => listeners.get(event)?.({}, ...args),
+    windowOptions: (): unknown => undefined,
     openPopup: (window: unknown) => listeners.get("did-create-window")?.(window),
     human: (signal: unknown = { kind: "pointer", x: 5, y: 5, button: 0 }) =>
       listeners.get("preview:human-input")?.({}, signal),
@@ -111,7 +113,18 @@ const makeGuest = () => {
     send: vi.fn(),
     navigationHistory: { canGoBack: () => false, canGoForward: () => false },
     setIgnoreMenuShortcuts: vi.fn(),
-    setWindowOpenHandler: vi.fn(),
+    setWindowOpenHandler: (handler: (details: object) => unknown) => {
+      guest.windowOptions = () =>
+        handler({ disposition: "new-window", url: "https://example.com/sign-in" });
+    },
+    insertCSS: async () => "css",
+    removeInsertedCSS: async () => undefined,
+    insertText: guest.insertText,
+    session: { on: vi.fn() },
+    listeners: () => [],
+    getBackgroundThrottling: () => true,
+    setBackgroundThrottling: vi.fn(),
+    invalidate: vi.fn(),
     debugger: {
       isAttached: () => false,
       attach: vi.fn(),
@@ -444,4 +457,69 @@ describe("FOCUSED_FIELD_EXPRESSION", () => {
   ])("leaves %o alone", (attributes) => {
     expect(secret(attributes)).toBe(false);
   });
+});
+
+describe("someone using the browser from elsewhere", () => {
+  const typed = { kind: "text", text: "made up", replaceBefore: 0 } as const;
+
+  effectIt.effect("makes the agent wait for them, like for a person at this machine", () =>
+    withTab((manager, guest) =>
+      Effect.gen(function* () {
+        const shared = yield* manager.sharedTabs;
+        yield* Effect.promise(() => shared.watch("tab_1", { mode: "normal", onEvent: () => {} }));
+        yield* manager.automationEvaluate("tab_1", { expression: "document.title" });
+        yield* Effect.promise(() => shared.input("tab_1", typed));
+        expect(guest.insertText).toHaveBeenCalledExactlyOnceWith("made up");
+        expect(yield* evaluate(manager)).toMatchObject({ reason: "input" });
+        yield* TestClock.adjust(10_500);
+        yield* manager.automationEvaluate("tab_1", { expression: "document.title" });
+      }),
+    ),
+  );
+
+  effectIt.effect("cannot type into a tab nobody shares", () =>
+    withTab((manager, guest) =>
+      Effect.gen(function* () {
+        const shared = yield* manager.sharedTabs;
+        yield* Effect.promise(() => shared.input("tab_1", typed));
+        expect(guest.insertText).not.toHaveBeenCalled();
+        yield* manager.automationEvaluate("tab_1", { expression: "document.title" });
+      }),
+    ),
+  );
+
+  effectIt.effect("opens their sign-in windows out of sight, and local ones as before", () =>
+    withTab((manager, guest) =>
+      Effect.gen(function* () {
+        const shared = yield* manager.sharedTabs;
+        const local = guest.windowOptions();
+        expect(local).toMatchObject({ action: "allow" });
+        expect(local).not.toMatchObject({ overrideBrowserWindowOptions: { show: false } });
+        yield* Effect.promise(() => shared.watch("tab_1", { mode: "normal", onEvent: () => {} }));
+        expect(guest.windowOptions()).toMatchObject({
+          action: "allow",
+          overrideBrowserWindowOptions: { show: false },
+        });
+        guest.human();
+        yield* Effect.yieldNow;
+        expect(guest.windowOptions()).toEqual(local);
+      }),
+    ),
+  );
+
+  effectIt.effect("tells the app window which tabs to keep rendering", () =>
+    withTab((manager) =>
+      Effect.gen(function* () {
+        const shared = yield* manager.sharedTabs;
+        const seen: Array<ReadonlyArray<string>> = [];
+        yield* manager.subscribeHostedTabs((tabs) =>
+          Effect.sync(() => void seen.push(tabs.map((tab) => tab.tabId))),
+        );
+        yield* Effect.promise(() => shared.watch("tab_1", { mode: "low", onEvent: () => {} }));
+        yield* Effect.promise(() => shared.unwatch("tab_1"));
+        yield* Effect.yieldNow;
+        expect(seen).toEqual([["tab_1"], []]);
+      }),
+    ),
+  );
 });

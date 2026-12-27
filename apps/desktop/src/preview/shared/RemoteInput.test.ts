@@ -1,0 +1,208 @@
+import { describe, expect, it, vi } from "vite-plus/test";
+
+import { FOREIGN_FRAME_EXPRESSION } from "./PageScripts.ts";
+import { createRemoteInput, type RemoteInputEvent } from "./RemoteInput.ts";
+
+type Pointer = Extract<RemoteInputEvent, { kind: "pointer" }>;
+type Key = Extract<RemoteInputEvent, { kind: "key" }>;
+
+const pointer = (phase: Pointer["phase"], overrides: Partial<Pointer> = {}): Pointer => ({
+  kind: "pointer",
+  phase,
+  x: 10,
+  y: 20,
+  view: 1,
+  modifiers: 0,
+  button: "left",
+  buttons: phase === "up" ? 0 : 1,
+  clickCount: 1,
+  ...overrides,
+});
+const key = (phase: Key["phase"], name: string, modifiers = 0): Key => ({
+  kind: "key",
+  phase,
+  key: name,
+  code: `Key${name.toUpperCase()}`,
+  location: 0,
+  repeat: false,
+  modifiers,
+});
+
+const setup = () => {
+  const log: Array<string> = [];
+  const state = { view: 1, foreignFrame: false };
+  let block: Promise<void> | null = null;
+  const send = vi.fn(
+    async (
+      method: string,
+      params: Record<string, unknown> = {},
+      sessionId?: string,
+    ): Promise<unknown> => {
+      if (method === "Runtime.evaluate" && params["expression"] === FOREIGN_FRAME_EXPRESSION) {
+        return state.foreignFrame && sessionId === undefined
+          ? { result: { objectId: "frame" } }
+          : {};
+      }
+      if (method === "DOM.describeNode") return { node: { frameId: "frame-1" } };
+      if (method.startsWith("Input.")) {
+        log.push(
+          [method.slice("Input.".length), params["type"] ?? params["enabled"], sessionId]
+            .filter((part) => part !== undefined)
+            .join(" "),
+        );
+        if (params["type"] === "mousePressed" && block) await block;
+      }
+      return {};
+    },
+  );
+  const contents = {
+    insertText: vi.fn(async (_text: string) => undefined),
+    sendInputEvent: vi.fn((event: { type: string }) => log.push(`native ${event.type}`)),
+  };
+  const beforeAct = vi.fn(async () => void log.push("turn"));
+  const onPress = vi.fn(async () => undefined);
+  const input = createRemoteInput({
+    send,
+    contents: contents as never,
+    isMac: true,
+    view: () => state.view,
+    beforeAct,
+    onPress,
+    frameSession: (frameId) => (frameId === "frame-1" ? "frame-session" : undefined),
+  });
+  return {
+    input,
+    log,
+    state,
+    send,
+    contents,
+    beforeAct,
+    onPress,
+    blockPress: () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      block = promise;
+      return resolve;
+    },
+    calls: (method: string) =>
+      send.mock.calls.filter((call) => call[0] === method).map((call) => call[1] ?? {}),
+  };
+};
+
+describe("input from a person elsewhere", () => {
+  it("takes the turn before it presses, and not for pointing", async () => {
+    const { input, log, beforeAct } = setup();
+    await input.handle(pointer("move", { button: "none", buttons: 0 }));
+    expect(beforeAct).not.toHaveBeenCalled();
+    await input.handle(pointer("down"));
+    await input.handle(pointer("up"));
+    expect(log).toEqual([
+      "dispatchMouseEvent mouseMoved",
+      "turn",
+      "setInterceptDrags true",
+      "dispatchMouseEvent mousePressed",
+      "dispatchMouseEvent mouseReleased",
+      "setInterceptDrags false",
+    ]);
+  });
+
+  it("drops presses aimed at an older page, but never keeps a button held", async () => {
+    const { input, log, state } = setup();
+    await input.handle(pointer("down", { view: 0 }));
+    await input.handle(pointer("up", { view: 0 }));
+    expect(log.filter((entry) => entry.includes("mouse"))).toEqual([]);
+    await input.handle(pointer("down"));
+    state.view = 2;
+    await input.handle(pointer("up"));
+    expect(log).toContain("dispatchMouseEvent mouseReleased");
+  });
+
+  it("merges moves and scrolling while the page is slow, in order", async () => {
+    const { input, blockPress, calls } = setup();
+    const unblock = blockPress();
+    const pressed = input.handle(pointer("down"));
+    for (const x of [11, 12, 13]) void input.handle(pointer("move", { x }));
+    const wheel = { kind: "wheel", x: 1, y: 1, view: 1, modifiers: 0, dx: 0 } as const;
+    void input.handle({ ...wheel, dy: 10 });
+    void input.handle({ ...wheel, dy: 15 });
+    const released = input.handle(pointer("up", { x: 13 }));
+    unblock();
+    await Promise.all([pressed, released]);
+    expect(
+      calls("Input.dispatchMouseEvent").map(({ type, x, deltaY }) => [type, x, deltaY]),
+    ).toEqual([
+      ["mousePressed", 10, undefined],
+      ["mouseMoved", 13, undefined],
+      ["mouseWheel", 1, 25],
+      ["mouseReleased", 13, undefined],
+    ]);
+  });
+
+  it("lets go of buttons and keys when the person leaves, and drops what waits", async () => {
+    const { input, log, contents, blockPress } = setup();
+    await input.handle(key("down", "a"));
+    const unblock = blockPress();
+    void input.handle(pointer("down"));
+    const dropped = input.handle(key("down", "b"));
+    const released = input.release();
+    unblock();
+    await Promise.all([dropped, released]);
+    expect(log.at(-2)).toBe("dispatchMouseEvent mouseReleased");
+    expect(log).toContain("native keyUp");
+    expect(
+      contents.sendInputEvent.mock.calls.filter(([event]) => event.type === "keyDown"),
+    ).toHaveLength(1);
+  });
+
+  it("types other scripts as text and keeps the machine's clipboard out of it", async () => {
+    const { input, contents, log } = setup();
+    await input.handle(key("down", "é"));
+    await input.handle({ kind: "text", text: "日本", replaceBefore: 0 });
+    expect(contents.insertText.mock.calls).toEqual([["é"], ["日本"]]);
+    log.length = 0;
+    for (const letter of ["c", "x", "v"]) await input.handle(key("down", letter, 4));
+    expect(log.filter((entry) => entry !== "turn")).toEqual([]);
+  });
+
+  it("types into a frame of another site through that frame", async () => {
+    const { input, state, contents, send, log } = setup();
+    state.foreignFrame = true;
+    await input.handle({ kind: "text", text: "made up", replaceBefore: 0 });
+    await input.handle(key("down", "a"));
+    expect(contents.insertText).not.toHaveBeenCalled();
+    expect(contents.sendInputEvent).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith("Input.insertText", { text: "made up" }, "frame-session");
+    expect(log).toContain("dispatchKeyEvent keyDown frame-session");
+  });
+
+  it("plays a drag inside the page and cancels it when the person leaves", async () => {
+    const { input, calls } = setup();
+    const data = { items: [] };
+    await input.handle(pointer("down"));
+    input.dragIntercepted(data);
+    await input.handle(pointer("move", { x: 50 }));
+    await input.handle(pointer("move", { x: 60 }));
+    await input.handle(pointer("up", { x: 60 }));
+    await input.handle(pointer("down"));
+    input.dragIntercepted(data);
+    await input.handle(pointer("move", { x: 50 }));
+    await input.release();
+    expect(calls("Input.dispatchDragEvent").map(({ type }) => type)).toEqual([
+      "dragEnter",
+      "dragOver",
+      "drop",
+      "dragEnter",
+      "dragCancel",
+    ]);
+  });
+
+  it("says nothing about what was typed when the page fails", async () => {
+    const { input, send, contents } = setup();
+    contents.insertText.mockRejectedValue(new Error("could not insert made-up-secret"));
+    send.mockRejectedValue(new Error("could not paste made-up-secret"));
+    await expect(
+      input.handle({ kind: "text", text: "made-up-secret", replaceBefore: 0 }),
+    ).resolves.toBeUndefined();
+    await expect(input.handle({ kind: "paste", text: "made-up-secret" })).resolves.toBeUndefined();
+    await expect(input.copy(false)).resolves.toBeNull();
+  });
+});

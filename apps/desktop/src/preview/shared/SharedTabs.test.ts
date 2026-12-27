@@ -1,0 +1,318 @@
+import * as NodeEvents from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+import { createSharedTabs, type SharedTabEvent } from "./SharedTabs.ts";
+import { MAX_TRANSFER_BYTES } from "./TransferFiles.ts";
+
+const makeContents = (id: number, session = new NodeEvents.EventEmitter()) => {
+  const contents = Object.assign(new NodeEvents.EventEmitter(), {
+    id,
+    session,
+    destroyed: false,
+    isDestroyed: () => contents.destroyed,
+    getType: () => "webview",
+    getURL: () => "https://example.test/",
+    getTitle: () => "Made up",
+    isLoading: () => false,
+    getZoomFactor: () => 1,
+    navigationHistory: { canGoBack: () => true, canGoForward: () => false },
+    mainFrame: { framesInSubtree: [] },
+    insertCSS: vi.fn(async () => "css"),
+    removeInsertedCSS: vi.fn(async () => undefined),
+    insertText: vi.fn(async () => undefined),
+    sendInputEvent: vi.fn(),
+  });
+  return contents;
+};
+
+const makePopup = (id: number) => {
+  const window = Object.assign(new NodeEvents.EventEmitter(), {
+    webContents: makeContents(id),
+    isDestroyed: () => false,
+    isVisible: () => false,
+    show: vi.fn(),
+    close: vi.fn(),
+    destroy: vi.fn(),
+    setContentSize: vi.fn(),
+  });
+  return window;
+};
+
+const frame = {
+  data: Buffer.from("made up picture").toString("base64"),
+  sessionId: 1,
+  metadata: { deviceWidth: 900, deviceHeight: 600, timestamp: 0 },
+};
+
+const setup = () => {
+  const contents = makeContents(1);
+  const page = { current: contents as ReturnType<typeof makeContents> | null, connects: true };
+  const send = vi.fn(async (method: string, _params?: object, _sessionId?: string) =>
+    method === "Runtime.evaluate" ? { result: { value: [900, 600] } } : {},
+  );
+  const stopPainting = vi.fn(async () => undefined);
+  const files = {
+    clean: vi.fn(),
+    reserve: vi.fn((_tabId: string, name: string) => `/tmp/made-up/${name}`),
+    openUpload: vi.fn(async (path: string) => ({ path }) as never),
+    remove: vi.fn(async () => undefined),
+    removeTab: vi.fn(async () => undefined),
+  };
+  const takeTurn = vi.fn(async (_tabId: string) => undefined);
+  const onHostedChange = vi.fn();
+  const connect = vi.fn(async () => {
+    if (!page.connects) throw new Error("developer tools are open");
+    return send;
+  });
+  const shared = createSharedTabs({
+    isMac: true,
+    files,
+    contentsOf: () => page.current as never,
+    connect,
+    keepPainting: async () => stopPainting,
+    takeTurn,
+    onPress: async () => undefined,
+    display: () => ({ width: 1000, height: 800, scaleFactor: 2 }),
+    onHostedChange,
+  });
+  const events: Array<SharedTabEvent> = [];
+  const watcher = {
+    mode: "normal",
+    onEvent: (event: SharedTabEvent) => events.push(event),
+  } as const;
+  const act = () => shared.input("tab", { kind: "text", text: "a", replaceBefore: 0 });
+  const chooserEnabled = () =>
+    send.mock.calls
+      .filter(([method]) => method === "Page.setInterceptFileChooserDialog")
+      .map(([, params]) => (params as { enabled: boolean }).enabled)
+      .at(-1);
+  const download = (bytes = 5) => {
+    const item = Object.assign(new NodeEvents.EventEmitter(), {
+      getFilename: () => "../made up.bin",
+      getTotalBytes: () => bytes,
+      getReceivedBytes: () => bytes,
+      getMimeType: () => "application/octet-stream",
+      setSavePath: vi.fn(),
+      cancel: vi.fn(),
+    });
+    contents.session.emit("will-download", {}, item, contents);
+    return item;
+  };
+  return {
+    shared,
+    contents,
+    page,
+    send,
+    stopPainting,
+    files,
+    takeTurn,
+    onHostedChange,
+    connect,
+    events,
+    watcher,
+    act,
+    chooserEnabled,
+    download,
+    types: () => events.map((event) => event.type),
+  };
+};
+
+beforeEach(() => void vi.useFakeTimers());
+afterEach(() => void vi.useRealTimers());
+
+describe("tabs people watch from elsewhere", () => {
+  it("does not touch a tab nobody watches", async () => {
+    const { shared, contents, connect, send, act } = setup();
+    await act();
+    await shared.pageAttached("tab");
+    expect(shared.message(1, "Page.screencastFrame", frame, undefined)).toBe(false);
+    expect(shared.usedRemotely("tab")).toBe(false);
+    expect(connect).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(contents.eventNames()).toEqual([]);
+  });
+
+  it("starts pictures once a watched tab has a page, and leaves nothing behind", async () => {
+    const { shared, contents, page, stopPainting, send, events, watcher, onHostedChange, types } =
+      setup();
+    page.current = null;
+    await shared.watch("tab", watcher);
+    expect(onHostedChange).toHaveBeenLastCalledWith([{ tabId: "tab", size: null }]);
+    expect(send).not.toHaveBeenCalled();
+
+    page.current = contents;
+    await shared.pageAttached("tab");
+    expect(shared.message(1, "Page.screencastFrame", frame, undefined)).toBe(true);
+    expect(types()).toContain("picture");
+    expect(events.find((event) => event.type === "page")).toMatchObject({
+      page: { title: "Made up", canGoBack: true },
+    });
+
+    await shared.unwatch("tab");
+    expect(onHostedChange).toHaveBeenLastCalledWith([]);
+    expect(stopPainting).toHaveBeenCalledOnce();
+    expect(contents.eventNames()).toEqual([]);
+    expect(contents.removeInsertedCSS).toHaveBeenCalledWith("css");
+    const before = events.length;
+    shared.message(1, "Page.screencastFrame", frame, undefined);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(events).toHaveLength(before);
+  });
+
+  it("tries again while developer tools keep Chromium busy", async () => {
+    const { shared, page, watcher, send, types } = setup();
+    page.connects = false;
+    await shared.watch("tab", watcher);
+    expect(send).not.toHaveBeenCalled();
+    page.connects = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    shared.message(1, "Page.screencastFrame", frame, undefined);
+    expect(types()).toContain("picture");
+  });
+
+  it("stops for good when the watcher leaves while it connects", async () => {
+    const { shared, connect, stopPainting, watcher, contents, send } = setup();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    connect.mockImplementationOnce(async () => {
+      await promise;
+      return send;
+    });
+    const watching = shared.watch("tab", watcher);
+    await shared.unwatch("tab");
+    resolve();
+    await watching;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(connect).toHaveBeenCalledOnce();
+    expect(stopPainting).not.toHaveBeenCalled();
+    expect(contents.eventNames()).toEqual([]);
+  });
+
+  it("takes the turn for remote input, and does not take its echo for a local person", async () => {
+    const { shared, watcher, act, takeTurn } = setup();
+    await shared.watch("tab", watcher);
+    await act();
+    expect(takeTurn).toHaveBeenCalledExactlyOnceWith("tab");
+    expect(shared.noteInput("tab")).toBe(true);
+    expect(shared.usedRemotely("tab")).toBe(true);
+  });
+
+  it("gives questions to the person at this machine for 10 seconds after they act", async () => {
+    const { shared, watcher, act, chooserEnabled } = setup();
+    await shared.watch("tab", watcher);
+    expect(chooserEnabled()).toBe(true);
+    expect(shared.noteInput("tab")).toBe(false);
+    expect(shared.usedRemotely("tab")).toBe(false);
+    expect(chooserEnabled()).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(shared.usedRemotely("tab")).toBe(true);
+    expect(chooserEnabled()).toBe(true);
+
+    shared.noteInput("tab");
+    await act();
+    expect(shared.usedRemotely("tab")).toBe(true);
+  });
+
+  it("limits a requested size to what this window can paint", async () => {
+    const { shared, watcher } = setup();
+    await shared.watch("tab", watcher);
+    shared.resize("tab", { width: 1100, height: 500 });
+    expect(shared.hosted()).toEqual([{ tabId: "tab", size: { width: 1100, height: 500 } }]);
+    shared.resize("tab", { width: 5000, height: 50 });
+    expect(shared.hosted()).toEqual([{ tabId: "tab", size: { width: 1250, height: 200 } }]);
+    shared.resize("tab", null);
+    expect(shared.hosted()).toEqual([{ tabId: "tab", size: null }]);
+  });
+
+  it("offers a finished download and removes its file afterwards", async () => {
+    const { shared, watcher, events, files, download } = setup();
+    await shared.watch("tab", watcher);
+    const item = download();
+    expect(item.setSavePath).toHaveBeenCalledWith("/tmp/made-up/made up.bin");
+    item.emit("done", {}, "completed");
+    const offered = events.find((event) => event.type === "download");
+    expect(offered).toMatchObject({ name: "made up.bin", size: 5 });
+    shared.finishDownload("tab", offered!.transferId);
+    expect(files.remove).toHaveBeenCalledExactlyOnceWith("/tmp/made-up/made up.bin");
+
+    download().emit("done", {}, "completed");
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(files.remove).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a download that is too large and leaves local ones alone", async () => {
+    const { shared, watcher, events, download } = setup();
+    await shared.watch("tab", watcher);
+    const large = download(MAX_TRANSFER_BYTES + 1);
+    expect(large.cancel).toHaveBeenCalled();
+    large.emit("done", {}, "cancelled");
+    expect(events.at(-1)).toEqual({ type: "download-failed", reason: "too-large" });
+    shared.noteInput("tab");
+    expect(download().setSavePath).not.toHaveBeenCalled();
+  });
+
+  it("takes files only for an open question, and only as many as it wants", async () => {
+    const { shared, watcher, events } = setup();
+    await shared.watch("tab", watcher);
+    const file = { name: "a.txt", size: 4 };
+    expect(await shared.startUpload("tab", "unknown", file, 0)).toBeNull();
+    shared.message(
+      1,
+      "Page.fileChooserOpened",
+      { backendNodeId: 7, mode: "selectSingle" },
+      undefined,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const asked = events.find((event) => event.type === "prompt")!;
+    expect(await shared.startUpload("tab", asked.promptId, file, 0)).not.toBeNull();
+    expect(await shared.startUpload("tab", asked.promptId, file, 1)).toBeNull();
+    expect(
+      await shared.startUpload("tab", asked.promptId, { ...file, size: MAX_TRANSFER_BYTES + 1 }, 0),
+    ).toBeNull();
+  });
+
+  it("shows pop-ups as tabs, and on this machine once its own person acts", async () => {
+    const { shared, watcher, events } = setup();
+    await shared.watch("tab", watcher);
+    const popup = makePopup(2);
+    shared.popupOpened("tab", popup as never);
+    const opened = events.find((event) => event.type === "popup")!;
+    const popupEvents: Array<string> = [];
+    await shared.watch(opened.tabId, {
+      mode: "low",
+      onEvent: (event) => popupEvents.push(event.type),
+    });
+    shared.message(2, "Page.screencastFrame", frame, undefined);
+    expect(popupEvents).toContain("picture");
+    // The app window does not host pop-ups, so it is not told about them.
+    expect(shared.hosted()).toEqual([{ tabId: "tab", size: null }]);
+    expect(popup.show).not.toHaveBeenCalled();
+    shared.noteInput("tab");
+    expect(popup.show).toHaveBeenCalledOnce();
+    popup.emit("closed");
+    expect(popupEvents.at(-1)).toBe("closed");
+  });
+
+  it("closes everything with the tab, also windows nobody saw", async () => {
+    const { shared, watcher, types, files, onHostedChange, contents } = setup();
+    await shared.watch("tab", watcher);
+    const popup = makePopup(2);
+    shared.popupOpened("tab", popup as never);
+    await shared.tabClosed("tab");
+    expect(types().at(-1)).toBe("closed");
+    expect(popup.destroy).toHaveBeenCalledOnce();
+    expect(files.removeTab).toHaveBeenCalledWith("tab");
+    expect(onHostedChange).toHaveBeenLastCalledWith([]);
+    expect(contents.eventNames()).toEqual([]);
+  });
+
+  it("comes back after the connection to Chromium was lost", async () => {
+    const { shared, watcher, events } = setup();
+    await shared.watch("tab", watcher);
+    await shared.connectionLost(1);
+    expect(shared.message(1, "Page.screencastFrame", frame, undefined)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    events.length = 0;
+    shared.message(1, "Page.screencastFrame", frame, undefined);
+    expect(events.map((event) => event.type)).toContain("picture");
+  });
+});

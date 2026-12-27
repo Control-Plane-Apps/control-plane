@@ -237,6 +237,12 @@ describe("hostedBrowserSessions", () => {
     const before = hostedBrowserSessions(previewByThreadKey);
     expect(before.map((s) => s.snapshot.tabId)).toEqual(["tab-03", "tab-04", "tab-05", "tab-06"]);
 
+    // Someone watches tab-01 from another device.
+    const watched = hostedBrowserSessions(previewByThreadKey, {
+      watchedTabIds: new Set([runtimeIds[1]!]),
+    });
+    expect(watched.map((s) => s.snapshot.tabId)).toEqual(["tab-01", "tab-04", "tab-05", "tab-06"]);
+
     // During agent preview_* call on tab-01: activeAutomationTabIds pins tab-01.
     const during = hostedBrowserSessions(previewByThreadKey, {
       activeAutomationTabIds: new Set([runtimeIds[1]!]),
