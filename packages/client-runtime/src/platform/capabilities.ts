@@ -59,6 +59,11 @@ export class PrimaryEnvironmentAuth extends Context.Service<
      * Must answer true whenever the server gives no definite answer.
      */
     readonly hasSession?: Effect.Effect<boolean>;
+    /**
+     * Fails when another sign-in replaced this one while the connection was
+     * being prepared. Runs last, right before the socket opens, so it must not wait.
+     */
+    readonly confirmSignIn?: Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@cp/client-runtime/platform/capabilities/PrimaryEnvironmentAuth") {}
 

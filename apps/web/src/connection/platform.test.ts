@@ -5,8 +5,11 @@ import {
   type DesktopBridge,
   type DesktopSshEnvironmentTarget,
 } from "@cp/contracts";
+import { PrimaryEnvironmentAuth } from "@cp/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { afterEach, vi } from "vite-plus/test";
 
 import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
@@ -234,4 +237,36 @@ describe("requireCurrentSignIn", () => {
       expect(error._tag).toBe("ConnectionTransientError");
     }),
   );
+
+  it.effect("is what the primary connection asks last, against this browser's own mark", () =>
+    Effect.gen(function* () {
+      const values = new Map<string, string>();
+      vi.stubGlobal("window", {
+        location: new URL("http://127.0.0.1:3777/"),
+        localStorage: {
+          getItem: (key: string) => values.get(key) ?? null,
+          setItem: (key: string, value: string) => void values.set(key, value),
+        },
+      });
+      vi.resetModules();
+      vi.doMock("./storage", () => ({ connectionStorageLayer: Layer.empty }));
+      const { connectionPlatformLayer } = yield* Effect.promise(() => import("./platform.ts"));
+      const { signInMark } = yield* Effect.promise(
+        () => import("../environments/primary/signInMark"),
+      );
+      const { confirmSignIn } = yield* PrimaryEnvironmentAuth.pipe(
+        Effect.provide(connectionPlatformLayer),
+      );
+
+      yield* confirmSignIn!;
+      signInMark.begin();
+      const error = yield* Effect.flip(confirmSignIn!);
+      expect(error.message).toBe("This browser is signing in again.");
+    }),
+  );
+});
+
+afterEach(() => {
+  vi.doUnmock("./storage");
+  vi.unstubAllGlobals();
 });

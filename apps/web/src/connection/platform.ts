@@ -275,6 +275,7 @@ const capabilitiesLayer = Layer.effectContext(
         if (!signedIn) primaryStartup.signInEnded();
         return signedIn;
       }),
+      confirmSignIn: requireCurrentSignIn(signInMark),
     });
     const ssh = SshEnvironmentGateway.of({
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(function* (target) {
