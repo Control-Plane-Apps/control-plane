@@ -50,6 +50,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { useClientSettings } from "~/hooks/useSettings";
 import { dispatchSnapShotComposerFocus } from "~/lib/desktopSnapShot";
+import { cn } from "~/lib/utils";
 import { ensureLocalApi } from "~/localApi";
 import {
   browserMiniPlayerSource,
@@ -324,6 +325,7 @@ export function SharedBrowserView({
   }, [visible]);
 
   const errorShown = addressError?.pageUrl === url ? addressError.message : null;
+  const addressLine = errorShown ?? (refusal ? refusedText(refusal.code, other) : null);
   const prompts = connected
     ? (state?.prompts ?? []).filter((prompt) => prompt.tabId === tabId)
     : [];
@@ -381,7 +383,7 @@ export function SharedBrowserView({
             className="size-4"
           />
         )}
-        error={errorShown ?? (refusal ? refusedText(refusal.code, other) : null)}
+        error={addressLine}
         onEdit={() => {
           setAddressError(null);
           if (refusal) setHiddenRefusal(refusal.sequence);
@@ -517,7 +519,13 @@ export function SharedBrowserView({
           </div>
         ) : null}
         {note || (state?.connection.kind === "reconnecting" && !status) ? (
-          <div className="pointer-events-none absolute left-3 top-3 z-40 flex items-center gap-2 rounded-full border border-border/70 bg-background/90 px-2.5 py-1 text-[0.6875rem] font-medium shadow-sm backdrop-blur">
+          <div
+            className={cn(
+              "pointer-events-none absolute left-3 z-40 flex items-center gap-2 rounded-full border border-border/70 bg-background/90 px-2.5 py-1 text-[0.6875rem] font-medium shadow-sm backdrop-blur",
+              // Below the line that says to use its button.
+              addressLine ? "top-12" : "top-3",
+            )}
+          >
             <span role="status">{note ? note.text : `Reconnecting to ${machine}`}</span>
             {note?.action && client && tabId ? (
               <Button
