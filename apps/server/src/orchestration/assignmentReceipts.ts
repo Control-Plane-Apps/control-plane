@@ -9,6 +9,7 @@ import {
 } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
@@ -49,6 +50,45 @@ interface Assignment {
   stopped: string | null;
 }
 
+/** Messages per statement. Each one can need several pages that are not in memory. */
+const MESSAGES_PER_READ = 150;
+
+const inTransaction = (sql: SqlClient.SqlClient) =>
+  Effect.map(Effect.serviceOption(sql.transactionService), Option.isSome);
+
+/** Reads each item in turn, letting other requests in between them outside a transaction. */
+export const readEach = <T, A, E, R>(
+  sql: SqlClient.SqlClient,
+  items: readonly T[],
+  read: (item: T) => Effect.Effect<A, E, R>,
+) =>
+  Effect.flatMap(inTransaction(sql), (held) =>
+    Effect.forEach(items, (item, index) =>
+      index && !held ? Effect.andThen(Effect.yieldNow, read(item)) : read(item),
+    ),
+  );
+
+/**
+ * Runs a long read in pieces, with `pause` letting other requests in between them. A write
+ * during a pause could mix two states, so the read then runs again without pausing, from
+ * pages that are now in memory. Inside a transaction it never pauses.
+ */
+export const readInPieces = <A, E, R>(
+  sql: SqlClient.SqlClient,
+  read: (pause: Effect.Effect<void> | null) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    if (yield* inTransaction(sql)) return yield* read(null);
+    // Counts writes on this connection and commits on any other.
+    const writes = sql<{
+      n: number;
+    }>`SELECT total_changes()+data_version AS n FROM pragma_data_version`;
+    const [before] = yield* writes;
+    const result = yield* read(Effect.yieldNow);
+    const [after] = yield* writes;
+    return before!.n === after!.n ? result : yield* read(null);
+  });
+
 // Ordinary managed requests already have durable delivery IDs. Recording them
 // as grants would make them eligible for dispatch and prevent Project moves.
 export const assignmentEvidence = (
@@ -57,6 +97,20 @@ export const assignmentEvidence = (
   viewer: ThreadId,
   records: readonly RemoteAgentRecord[],
   recovery = false,
+) =>
+  readInPieces(sql, (pause) =>
+    readAssignments(sql, project, viewer, records, recovery, pause, () => true),
+  );
+
+/** `wanted` leaves out requests by target and manager before their history is read. */
+export const readAssignments = (
+  sql: SqlClient.SqlClient,
+  project: ProjectId,
+  viewer: ThreadId,
+  records: readonly RemoteAgentRecord[],
+  recovery: boolean,
+  pause: Effect.Effect<void> | null,
+  wanted: (target: string, manager: string) => boolean,
 ) =>
   Effect.gen(function* () {
     const [home] = records.length
@@ -72,55 +126,117 @@ export const assignmentEvidence = (
           .filter((r) => r.homeProjectId === project && isActiveManager(r, home.coordinator))
           .map((r) => r.threadId)
       : [];
-    const local = yield* sql<Assignment>`
-    SELECT m.created_at AS since, first.text AS originalAction,
-      (SELECT COUNT(*) FROM projection_thread_messages v WHERE v.thread_id=w.thread_id AND v.role='user'
-        AND json_extract(v.source_json,'$.threadId')=w.created_by_thread_id AND json_extract(v.source_json,'$.replyTo')=w.created_by_thread_id
-        AND (v.message_id=first.message_id OR json_extract(v.source_json,'$.assignmentFollowUp')=1)) AS version,
-      (SELECT CASE WHEN v.message_id=m.message_id THEN json_extract(v.source_json,'$.assignmentContext')
-        ELSE json_set(json_extract(v.source_json,'$.assignmentContext'),'$.nextAction',m.text) END FROM projection_thread_messages v
-        WHERE v.thread_id=w.thread_id AND v.role='user' AND json_extract(v.source_json,'$.threadId')=w.created_by_thread_id
-        AND json_extract(v.source_json,'$.replyTo')=w.created_by_thread_id AND json_extract(v.source_json,'$.assignmentContext') IS NOT NULL
-        AND (v.message_id=first.message_id OR json_extract(v.source_json,'$.assignmentFollowUp')=1)
-        ORDER BY v.rowid DESC LIMIT 1) AS context,
-      CASE WHEN w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL THEN 'Owner unavailable'
-        WHEN w.settled_at IS NOT NULL OR w.settled_override='settled' OR s.settled_at IS NOT NULL OR s.settled_override='settled' THEN 'Owner settled before verification'
-        WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=w.thread_id AND a.kind='provider.turn.start.failed'
+    const read = new Set<string>();
+    const managers = new Set<string>();
+    const batches: string[][] = [];
+    const limit = pause ? MESSAGES_PER_READ : Infinity;
+    let size = 0;
+    for (const w of yield* sql<{ id: string; manager: string; messages: number }>`
+      SELECT w.thread_id AS id,w.created_by_thread_id AS manager,
+        (SELECT count(*) FROM projection_thread_messages v WHERE v.thread_id=w.thread_id AND v.role='user') AS messages
+      FROM projection_threads w WHERE w.project_id=${project} AND w.created_by_thread_id IS NOT NULL
+      ORDER BY w.deleted_at,w.created_at,w.rowid`) {
+      if (!w.messages || !wanted(w.id, w.manager)) continue;
+      if (!batches.length || size + w.messages > limit) {
+        batches.push([]);
+        size = 0;
+      }
+      batches.at(-1)!.push(w.id);
+      read.add(w.id);
+      managers.add(w.manager);
+      size += w.messages;
+    }
+    // A manager's stops apply to all of its workers, so read them once instead of per batch.
+    const stops = managers.size
+      ? new Map(
+          (yield* sql<{ id: string; at: string }>`
+      SELECT e.stream_id AS id,max(e.occurred_at) AS at
+      FROM json_each(${encodeId([...managers])}) k CROSS JOIN orchestration_events e ON e.stream_id=k.value
+        AND e.aggregate_kind='thread' AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')
+      GROUP BY e.stream_id`).map((row) => [row.id, row.at]),
+        )
+      : new Map<string, string>();
+    const local: Assignment[] = [];
+    for (const batch of batches) {
+      if (pause && batch !== batches[0]) yield* pause;
+      const ids = encodeId(batch);
+      // source_json is stored after the message text, so every look at it can cost several
+      // pages. "asks" is the only pass over a worker's messages. CROSS JOIN keeps SQLite on this order.
+      local.push(
+        ...(yield* sql<Assignment>`
+    WITH work AS MATERIALIZED (
+      SELECT k.key AS place,w.thread_id AS worker,w.created_by_thread_id AS manager,
+        CASE WHEN w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL THEN 'Owner unavailable'
+          WHEN w.settled_at IS NOT NULL OR w.settled_override='settled' OR s.settled_at IS NOT NULL OR s.settled_override='settled' THEN 'Owner settled before verification' END AS reason,
+        CASE WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 OR s.pending_approval_count>0 OR s.pending_user_input_count>0 THEN 'Waiting for input' END AS hold
+      FROM json_each(${ids}) k CROSS JOIN projection_threads w ON w.thread_id=k.value
+      CROSS JOIN projection_projects p ON p.project_id=w.project_id
+      LEFT JOIN projection_threads s ON s.thread_id=w.created_by_thread_id AND s.project_id=w.project_id
+      WHERE w.project_id=${project} AND (${recovery ? 1 : 0}=1
+        OR w.deleted_at IS NULL AND w.archived_at IS NULL AND (${viewer}=w.created_by_thread_id OR (w.settled_at IS NULL AND w.settled_override IS NOT 'settled'))
+        AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.settled_at IS NULL AND s.settled_override IS NOT 'settled')
+        AND ((s.thread_id IS NULL AND w.created_by_thread_id IN (SELECT value FROM json_each(${encodeId(placed)}))) OR s.pinned_at IS NOT NULL OR w.created_by_thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
+        AND ${viewer} IN (w.thread_id,w.created_by_thread_id,json_extract(p.assistant_json,'$.coordinatorThreadId'))
+    ), asks AS (
+      SELECT work.*,v.rowid AS id,v.message_id GLOB 'cp-agent-message:*' AS opens,
+        (json_extract(v.source_json,'$.replyTo')=manager) IS TRUE AS asked,
+        (json_extract(v.source_json,'$.assignmentFollowUp')=1) IS TRUE AS follows,
+        json_extract(v.source_json,'$.assignmentContext') IS NOT NULL AS scoped
+      FROM work CROSS JOIN projection_thread_messages v ON v.thread_id=worker AND v.role='user'
+      WHERE json_extract(v.source_json,'$.threadId')=manager
+    ), totals AS (
+      SELECT *,sum(asked AND follows) OVER thread AS followUps,
+        max(CASE WHEN asked AND follows THEN id END) OVER thread AS lastFollowUp,
+        max(CASE WHEN asked AND follows AND scoped THEN id END) OVER thread AS lastScope
+      FROM asks WINDOW thread AS (PARTITION BY place)
+    ), picked AS MATERIALIZED (
+      SELECT place,worker,manager,reason,hold,id AS firstId,followUps+(asked AND NOT follows) AS version,
+        max(ifnull(lastFollowUp,0),iif(asked,id,0)) AS latestId,
+        max(ifnull(lastScope,0),iif(asked AND scoped,id,0)) AS scopeId
+      FROM totals WHERE opens
+    ), turns AS MATERIALIZED (
+      SELECT w.firstId AS turnsOf,max(v.state='completed' AND v.turn_id IS NOT NULL) AS completed,
+        max(v.state='running' AND v.turn_id IS NOT NULL) AS running,max(v.state IN ('error','failed','interrupted')) AS failed
+      FROM picked w CROSS JOIN projection_thread_messages m ON m.rowid=w.latestId
+      CROSS JOIN projection_turns v ON v.thread_id=w.worker AND v.pending_message_id=m.message_id
+      GROUP BY w.firstId
+    )
+    SELECT m.created_at AS since,first.text AS originalAction,w.version AS version,
+      CASE WHEN w.scopeId=w.latestId THEN json_extract(scope.source_json,'$.assignmentContext')
+        ELSE json_set(json_extract(scope.source_json,'$.assignmentContext'),'$.nextAction',m.text) END AS context,
+      CASE WHEN w.reason IS NOT NULL THEN w.reason
+        WHEN EXISTS(SELECT 1 FROM projection_thread_activities a WHERE a.thread_id=w.worker AND a.kind='provider.turn.start.failed'
           AND json_extract(a.payload_json,'$.requestId')=m.message_id) THEN 'Provider failed to start'
-        WHEN EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id AND v.state IN ('error','failed','interrupted')) THEN 'Owner turn failed'
+        WHEN t.failed THEN 'Owner turn failed'
         END AS reason,
-      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id AND v.state='completed' AND v.turn_id IS NOT NULL) AS completed,
-      m.message_id AS requestId,first.message_id AS assignmentId,w.created_by_thread_id AS managerId,
-      w.thread_id AS targetId,m.text AS action,json_extract(first.source_json,'$.requiredModel') AS model,
-      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id
-        AND v.turn_id IS NOT NULL AND v.state='running') AS running,
-      EXISTS(SELECT 1 FROM projection_turns v WHERE v.thread_id=w.thread_id AND v.pending_message_id=m.message_id
-        AND v.turn_id IS NOT NULL AND v.state IN ('running','completed')) AS delivered,
-      CASE WHEN w.pending_approval_count>0 OR w.pending_user_input_count>0 OR s.pending_approval_count>0 OR s.pending_user_input_count>0 THEN 'Waiting for input' END AS hold,
-      CASE WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.stream_id IN (w.thread_id,w.created_by_thread_id) AND e.aggregate_kind='thread'
+      ifnull(t.completed,0) AS completed,
+      m.message_id AS requestId,first.message_id AS assignmentId,w.manager AS managerId,
+      w.worker AS targetId,m.text AS action,json_extract(first.source_json,'$.requiredModel') AS model,
+      ifnull(t.running,0) AS running,
+      ifnull(t.running OR t.completed,0) AS delivered,
+      w.hold AS hold,
+      CASE WHEN EXISTS(SELECT 1 FROM orchestration_events e WHERE e.stream_id=w.worker AND e.aggregate_kind='thread'
         AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested') AND e.occurred_at>=m.created_at)
         THEN 'Stopped' END AS stopped
-    FROM projection_threads w JOIN projection_projects p ON p.project_id=w.project_id
-    LEFT JOIN projection_threads s ON s.thread_id=w.created_by_thread_id AND s.project_id=w.project_id
-    JOIN projection_thread_messages first ON first.thread_id=w.thread_id AND first.role='user'
-      AND first.message_id GLOB 'cp-agent-message:*' AND json_extract(first.source_json,'$.threadId')=w.created_by_thread_id
-    JOIN projection_thread_messages m ON m.thread_id=w.thread_id AND m.role='user'
-      AND json_extract(m.source_json,'$.kind')='agent' AND json_extract(m.source_json,'$.threadId')=w.created_by_thread_id
-      AND json_extract(m.source_json,'$.replyTo')=w.created_by_thread_id
-      AND (m.message_id=first.message_id OR json_extract(m.source_json,'$.assignmentFollowUp')=1)
-    WHERE w.project_id=${project} AND (${recovery ? 1 : 0}=1 AND (json_extract(first.source_json,'$.assignmentVersion')=1 OR m.message_id<>first.message_id)
-      OR ${recovery ? 1 : 0}=0 AND w.deleted_at IS NULL AND w.archived_at IS NULL AND (${viewer}=w.created_by_thread_id OR (w.settled_at IS NULL AND w.settled_override IS NOT 'settled'))
-      AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.settled_at IS NULL AND s.settled_override IS NOT 'settled')
-      AND NOT EXISTS(SELECT 1 FROM manager_phases q WHERE q.project_id=w.project_id AND q.request_id=m.message_id)
-      AND ((s.thread_id IS NULL AND w.created_by_thread_id IN (SELECT value FROM json_each(${encodeId(placed)}))) OR s.pinned_at IS NOT NULL OR w.created_by_thread_id=json_extract(p.assistant_json,'$.coordinatorThreadId'))
-      AND ${viewer} IN (w.thread_id,w.created_by_thread_id,json_extract(p.assistant_json,'$.coordinatorThreadId'))
-      AND m.rowid=(SELECT max(next.rowid) FROM projection_thread_messages next WHERE next.thread_id=w.thread_id AND next.role='user'
-        AND json_extract(next.source_json,'$.threadId')=w.created_by_thread_id AND json_extract(next.source_json,'$.replyTo')=w.created_by_thread_id
-        AND (next.message_id=first.message_id OR json_extract(next.source_json,'$.assignmentFollowUp')=1))`;
+    FROM picked w CROSS JOIN projection_thread_messages first ON first.rowid=w.firstId
+    CROSS JOIN projection_thread_messages m ON m.rowid=w.latestId AND json_extract(m.source_json,'$.kind')='agent'
+    LEFT JOIN projection_thread_messages scope ON scope.rowid=w.scopeId
+    LEFT JOIN turns t ON t.turnsOf=w.firstId
+    WHERE (${recovery ? 1 : 0}=0 OR json_extract(first.source_json,'$.assignmentVersion')=1 OR m.message_id<>first.message_id)
+      AND NOT EXISTS(SELECT 1 FROM manager_phases q WHERE q.project_id=${project} AND q.request_id=m.message_id)
+    ORDER BY w.place,first.message_id`),
+      );
+    }
+    for (const row of local)
+      if ((stops.get(row.managerId) ?? "") >= row.since) row.stopped = "Stopped";
+    if (pause && batches.length > 1) yield* pause;
+    const linked = records.filter(
+      (r) => wanted(r.threadId, r.creatorThreadId) || read.has(r.threadId),
+    );
     const requests = [...local];
     for (const row of local)
       if (home && placed.includes(row.managerId)) journal.set(row.targetId, home.coordinator);
-    for (const r of records) {
+    for (const r of linked) {
       const first = r.firstMessageId;
       if (
         r.homeProjectId !== project ||
