@@ -59,8 +59,11 @@ export class FakeProvider {
 
   private connect(socket: NodeNet.Socket) {
     let session: Session | undefined;
+    // Killing a server resets its provider's connection, which both of these report.
     socket.on("error", () => socket.destroy());
-    NodeReadline.createInterface({ input: socket }).on("line", (line) => {
+    const lines = NodeReadline.createInterface({ input: socket });
+    lines.on("error", () => socket.destroy());
+    lines.on("line", (line) => {
       const report = JSON.parse(line) as Report;
       if (report.type === "hello")
         session = {

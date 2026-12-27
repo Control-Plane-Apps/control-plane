@@ -20,6 +20,7 @@ const { values } = NodeUtil.parseArgs({
   options: {
     build: { type: "string" },
     only: { type: "string", default: "" },
+    repeat: { type: "string", default: "1" },
     concurrency: { type: "string", default: "8" },
     deadline: { type: "string", default: "120" },
     out: { type: "string" },
@@ -186,7 +187,14 @@ const wanted = SCENARIOS.filter(
     // Two copies of the build under test are not a mixed pair.
     !(id.startsWith("6-") && sameBuild(home) && sameBuild(peer)),
 );
-const queue = [...wanted];
+const repeat = Number(values.repeat);
+const queue = Array.from({ length: repeat }, (_, round) =>
+  wanted.map((scenario) => ({
+    ...scenario,
+    id: repeat > 1 ? `${scenario.id}#${round + 1}` : scenario.id,
+  })),
+).flat();
+const total = queue.length;
 const rows: Array<Row> = [];
 await Promise.all(
   Array.from({ length: Math.min(Number(values.concurrency), queue.length) }, async () => {
@@ -194,7 +202,7 @@ await Promise.all(
       const row = await runScenario(next, root, builds);
       rows.push(row);
       console.log(
-        `${String(rows.length).padStart(3)}/${wanted.length} ${row.result.padEnd(5)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : describe(row)}`,
+        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(5)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : describe(row)}`,
       );
       if (row.result === "pass" && !values.keep)
         NodeFS.rmSync(NodePath.join(root, row.id.replaceAll("/", "_")), { recursive: true });

@@ -45,6 +45,8 @@ function summarize(file: string, phase: string, from: number, to: number) {
     .filter((sample) => sample.at > from && sample.at - sample.span < to);
   const sum = (pick: (sample: Sample) => number) =>
     samples.reduce((total, sample) => total + pick(sample), 0);
+  // The first sample also covers loading the program, which the delay monitor cannot see.
+  const stall = (sample: Sample) => Math.max(sample.max, sample.span - 1000);
   const max = (pick: (sample: Sample) => number) => Math.max(0, ...samples.map(pick));
   const span = sum((sample) => sample.span) || 1;
   const p99s = samples.map((sample) => sample.p99).sort((a, b) => a - b);
@@ -56,8 +58,8 @@ function summarize(file: string, phase: string, from: number, to: number) {
     "cpu seconds": round(sum((sample) => sample.cpuMs) / 1000),
     "loop busy %": round((sum((sample) => sample.busyMs) / span) * 100),
     "delay p99 ms (median second)": round(p99s[Math.floor(p99s.length / 2)] ?? 0),
-    "delay max ms": round(max((sample) => sample.max)),
-    "seconds with delay > 100 ms": samples.filter((sample) => sample.max > 100).length,
+    "delay max ms": round(max(stall)),
+    "seconds with delay > 100 ms": samples.filter((sample) => stall(sample) > 100).length,
     "memory MB": Math.round(max((sample) => sample.rssMb)),
   };
 }
@@ -79,6 +81,14 @@ async function addLinkedAgents(world: World): Promise<ReadonlyArray<string>> {
       worktreePath: null,
       createdAt,
     });
+  // The peer stamps its own creation time, and the home server recognizes an agent by it.
+  const created = new Map(
+    world.peer
+      .query<{ thread_id: string; created_at: string }>(
+        "SELECT thread_id, created_at FROM projection_threads",
+      )
+      .map((row) => [row.thread_id, row.created_at]),
+  );
   await world.home.kill("SIGTERM");
   const file = world.home.userdata("remote-agents.json");
   const registry = JSON.parse(NodeFS.readFileSync(file, "utf8")) as {
@@ -90,8 +100,8 @@ async function addLinkedAgents(world: World): Promise<ReadonlyArray<string>> {
       ...model,
       threadId,
       title: `Linked agent ${index}`,
-      createdAt,
-      peerCreatedAt: createdAt,
+      createdAt: created.get(threadId),
+      peerCreatedAt: created.get(threadId),
     })),
   );
   NodeFS.writeFileSync(file, JSON.stringify(registry));

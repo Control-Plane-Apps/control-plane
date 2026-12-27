@@ -22,6 +22,7 @@ export type Outcome =
   | "unconfirmed (old peer)"
   | "duplicate delivery"
   | "delivered and reported as failed"
+  | "delivered and reported as unconfirmed"
   | "reported more than once"
   | "silent, still queued"
   | "silent, lost";
@@ -35,7 +36,7 @@ export const passes = (outcome: Outcome) => PASSING.has(outcome);
 
 const WAITING = /keeps (checking|trying|retrying)|will (keep|retry)|\bwaits for it\b/i;
 const UNCONFIRMED =
-  /unverified|unconfirmed|not (be )?confirm|may (or may not )?have (arrived|been|reached)|cannot tell whether/i;
+  /unverified|unconfirmed|not (be )?confirm|may (or may not )?have (arrived|been|reached)|(cannot tell|unknown) whether/i;
 
 export function readNotice(via: string, text: string): Notice {
   const meaning = WAITING.test(text)
@@ -54,7 +55,10 @@ export function judge({ deliveries, notices, pending, oldPeer }: Evidence): Outc
   if (final.length > 1) return "reported more than once";
   const [notice] = final;
   if (notice?.meaning === "unconfirmed" && oldPeer) return "unconfirmed (old peer)";
-  if (deliveries === 1) return notice ? "delivered and reported as failed" : "delivered once";
+  if (deliveries === 1)
+    return notice
+      ? `delivered and reported as ${notice.meaning === "unconfirmed" ? "unconfirmed" : "failed"}`
+      : "delivered once";
   if (notice) return "reported once";
   return pending ? "silent, still queued" : "silent, lost";
 }

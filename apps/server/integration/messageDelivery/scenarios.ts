@@ -15,7 +15,7 @@ import {
 import type { Phase } from "./proxy.ts";
 import { until, type SandboxServer } from "./sandbox.ts";
 import { passes } from "./verdict.ts";
-import type { World } from "./world.ts";
+import { asUser, type World } from "./world.ts";
 
 type Version = "build" | "0.0.143" | "0.0.146";
 
@@ -85,6 +85,16 @@ async function killWhileWaiting({ world, ...options }: Context, name: "home" | "
   return { messages: await settle(world, [message], options), problems: [] };
 }
 
+/** The home server dies in the middle of the turn that queued a message. */
+async function killDuringQueuingTurn({ world, ...options }: Context) {
+  const busy = await occupyWorker(world);
+  const message = await instruct(world, await world.userTurn("queue"));
+  await world.home.kill();
+  await world.home.start();
+  world.provider.finish(busy);
+  return { messages: await settle(world, [message], options), problems: [] };
+}
+
 const inOrder = (messages: ReadonlyArray<Judged>) => {
   const times = messages.flatMap((message) => message.deliveredAt ?? []);
   return times.every((time, index) => index === 0 || time > times[index - 1]!)
@@ -145,7 +155,7 @@ async function haltDuringRetry({ world, ...options }: Context, halt: Halt): Prom
   const createdAt = new Date().toISOString();
   let release: () => Promise<void>;
   if (halt === "stop") {
-    await peer.dispatch({ type: "thread.session.stop", threadId: worker, createdAt });
+    await asUser(peer, { type: "thread.session.stop", threadId: worker, createdAt });
     // The user starts a stopped agent again by writing to it.
     release = async () => provider.finish(await world.userTurn("restart", peer, worker));
   } else if (halt === "approval") {
@@ -159,7 +169,7 @@ async function haltDuringRetry({ world, ...options }: Context, halt: Halt): Prom
       return rows.length ? rows : undefined;
     });
     release = async () => {
-      await peer.dispatch({
+      await asUser(peer, {
         type: "thread.approval.respond",
         threadId: worker,
         requestId: approval!.request_id,
@@ -228,6 +238,7 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
     faulted("4-sender-killed", { type: "kill", side: "sender", phase }, phase),
   ),
   scenario("4-sender-killed/while-waiting/queued", (context) => killWhileWaiting(context, "home")),
+  scenario("4-sender-killed/while-waiting-turn-open/queued", killDuringQueuingTurn),
   ...PHASES.flatMap((phase) =>
     faulted("5-receiver-killed", { type: "kill", side: "receiver", phase }, phase),
   ),

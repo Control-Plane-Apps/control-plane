@@ -11,6 +11,8 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
 ```
 
 - `--only <regex>` runs matching scenarios. `--list` prints them all.
+- `--repeat <n>` runs each scenario n times. Killing a server races against its own work, so some
+  failures only show in some runs. Use at least 3 for groups 4 and 5 before calling a fix good.
 - `--concurrency <n>` sets how many server pairs run at once (default 8, about 1 GB each).
 - `--deadline <seconds>` is how long a message may stay without an outcome (default 120).
 - `--load` measures the home server's main thread instead. Compare builds only with runs made on
@@ -30,6 +32,7 @@ same for tags `0.0.143` and `0.0.146`. An existing clean, detached worktree is r
 | unconfirmed (old peer): one notice, at most 1 delivery | pass   |
 | duplicate delivery                                     | FAIL   |
 | delivered and reported as failed                       | FAIL   |
+| delivered and reported as unconfirmed, no old peer     | FAIL   |
 | reported more than once                                | FAIL   |
 | silent, still queued: no outcome before the deadline   | FAIL   |
 | silent, lost: no outcome and no record of it           | FAIL   |

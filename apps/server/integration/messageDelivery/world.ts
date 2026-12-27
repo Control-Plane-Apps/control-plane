@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalFetch:off preferSchemaOverJson:off anyUnknownInErrorContext:off - Sets up two real servers over their public APIs.
+// @effect-diagnostics nodeBuiltinImport:off cryptoRandomUUID:off globalDate:off globalFetch:off preferSchemaOverJson:off anyUnknownInErrorContext:off - Sets up two real servers over their public APIs.
 /**
  * Two linked servers: `home` runs the coordinator, `peer` runs a worker and a
  * manager it placed there. Each reaches the other only through a LinkProxy.
@@ -8,9 +8,10 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
-import { WsRpcGroup } from "@cp/contracts";
+import { ClientOrchestrationCommand, WsRpcGroup } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
 import * as Socket from "effect/unstable/socket/Socket";
 
@@ -53,6 +54,16 @@ export async function rpc<A, E>(
     makeClient.pipe(Effect.flatMap(call), Effect.provide(protocol), Effect.scoped),
   );
 }
+
+const decodeCommand = Schema.decodeUnknownSync(ClientOrchestrationCommand);
+
+/** Does something as the user, the way the app does. Over plain HTTP it would count as an agent. */
+export const asUser = (server: SandboxServer, command: Record<string, unknown>) =>
+  rpc(server, (client) =>
+    client["orchestration.dispatchCommand"](
+      decodeCommand({ commandId: `harness-user:${crypto.randomUUID()}`, ...command }),
+    ),
+  );
 
 const now = () => new Date().toISOString();
 const MODEL = { instanceId: "codex", model: "harness-model" };
@@ -238,7 +249,7 @@ export class World {
   async userTurn(label: string, server = this.home, threadId = this.coordinator): Promise<Turn> {
     const marker = this.marker(label);
     this.provider.hold.add(marker);
-    await server.dispatch({
+    await asUser(server, {
       type: "thread.turn.start",
       threadId,
       message: {

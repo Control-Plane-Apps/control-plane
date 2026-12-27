@@ -74,7 +74,9 @@ describe("verdicts", () => {
     expect(verdict({ deliveries: 1, notices: [unsure], oldPeer: true })).toBe(
       "unconfirmed (old peer)",
     );
-    expect(verdict({ deliveries: 1, notices: [unsure] })).toBe("delivered and reported as failed");
+    expect(verdict({ deliveries: 1, notices: [unsure] })).toBe(
+      "delivered and reported as unconfirmed",
+    );
     expect(verdict({ deliveries: 2, notices: [unsure], oldPeer: true })).toBe("duplicate delivery");
   });
 });
