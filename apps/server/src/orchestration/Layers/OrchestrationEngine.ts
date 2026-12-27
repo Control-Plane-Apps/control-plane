@@ -112,6 +112,7 @@ import { currentManagerCreator } from "../../agentMachines/verifiedManagerCreato
 import { makeStatusOwnership } from "../statusOwnership.ts";
 import { makeAgentPushQueries } from "../agentPushes.ts";
 import { decideOrchestrationCommand } from "../decider.ts";
+import { followOpenSends } from "../cutSends.ts";
 import { recordWaitingStart } from "../waitingStarts.ts";
 import { createCommandReadModelStore, createEmptyReadModel } from "../projector.ts";
 import { OrchestrationProjectionPipeline } from "../Services/ProjectionPipeline.ts";
@@ -1684,6 +1685,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
                 yield* recordWaitingStart(sql, savedEvent, envelope.resendsWaitingStart);
+                yield* followOpenSends(sql, savedEvent.sequence);
                 yield* recordPhaseEvent(
                   sql,
                   savedEvent,

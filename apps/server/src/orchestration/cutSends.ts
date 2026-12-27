@@ -22,6 +22,8 @@ export interface SendRow {
   readonly label: string;
   readonly text: string;
   readonly createdAt: string;
+  /** The newest event while only releases that know this table ran. */
+  readonly lastSequence: number;
   /** Null when nothing can have left. */
   readonly messageId: string | null;
   /** On a cut row only set while no queue has the message and its sender is owed a report. */
@@ -32,11 +34,23 @@ export interface SendRow {
 export const sendRows = (sql: SqlClient.SqlClient) => sql<SendRow>`
   SELECT send_id AS "sendId", sender_id AS "senderId", turn_id AS "turnId",
     target_id AS "targetId", target_label AS label, text, created_at AS "createdAt",
-    message_id AS "messageId", queue_entry AS entry, cut_at AS "cutAt"
+    last_sequence AS "lastSequence", message_id AS "messageId", queue_entry AS entry, cut_at AS "cutAt"
   FROM open_sends`;
 
 export const removeSend = (sql: SqlClient.SqlClient, sendId: string) =>
   sql`DELETE FROM open_sends WHERE send_id=${sendId}`.pipe(Effect.asVoid);
+
+/**
+ * Keeps the open sends in step with an event, inside the transaction that commits it. An
+ * event another release wrote breaks the chain for good: its agents may have said the same
+ * again there, so such a send is only ever reported as uncertain.
+ */
+export const followOpenSends = (sql: SqlClient.SqlClient, sequence: number) =>
+  // Retention may drop an event in between, hence no strict equality.
+  sql`UPDATE open_sends SET last_sequence=${sequence} WHERE last_sequence>=(
+    SELECT COALESCE(MAX(sequence),0) FROM orchestration_events WHERE sequence<${sequence})`.pipe(
+    Effect.asVoid,
+  );
 
 /** Whether the outcome of a cut send still has to be reported from here. */
 export const owesReport = (row: SendRow) =>

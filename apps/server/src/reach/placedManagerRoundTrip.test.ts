@@ -5961,3 +5961,83 @@ for (const [end, told] of [
       ),
     ),
   );
+
+/** An older release runs on the same data in between: it neither reads nor keeps these rows. */
+const olderRelease = {
+  starts: (home: Home) =>
+    home.sql`CREATE TABLE kept_open_sends AS SELECT * FROM open_sends`.pipe(
+      Effect.andThen(home.sql`DELETE FROM open_sends`),
+    ),
+  ends: (home: Home) =>
+    home.sql`INSERT INTO open_sends SELECT * FROM kept_open_sends`.pipe(
+      Effect.andThen(home.sql`DROP TABLE kept_open_sends`),
+    ),
+};
+
+for (const cut of ["before it left", "before it left, known", "on its way", "arrived"] as const)
+  for (const repeated of [true, false])
+    it.effect(
+      `a send cut off before an older release ran is never sent (${cut}, repeated there: ${repeated})`,
+      () => {
+        const known = cut === "before it left, known";
+        return acrossKill(
+          "peer",
+          Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+            const { dispatch } = home.link.peerEngine;
+            const engine = home.link.peerEngine as { dispatch: typeof dispatch };
+            if (cut === "on its way") home.link.race.next = dead;
+            else if (cut !== "arrived") home.link.silent.hang = dead;
+            else engine.dispatch = (...args) => dispatch(...args).pipe(Effect.andThen(dead));
+            yield* cutSend(home, worker, "send");
+            engine.dispatch = dispatch;
+            if (!known) yield* olderRelease.starts(home);
+          }, Effect.orDie),
+          // This release started once more and knows what it owes, but could not report it yet.
+          ...(known ? [(home: Home) => olderRelease.starts(home).pipe(Effect.orDie)] : []),
+          Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+            yield* goOn(home, "older");
+            if (repeated) expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+            yield* home.poll;
+            yield* home.session(worker, "peer", "fix");
+            yield* home.session(worker, "peer", null);
+            yield* home.session(coordinator, "home", null);
+            yield* home.poll;
+            yield* olderRelease.ends(home);
+          }, Effect.orDie),
+          Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+            const before = (cut === "arrived" ? 1 : 0) + (repeated ? 1 : 0);
+            expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(before);
+            yield* goOn(home, null);
+            for (let i = 0; i < 4; i++) {
+              yield* home.poll;
+              yield* TestClock.adjust("3 minutes");
+            }
+            yield* home.poll;
+            expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(before);
+            const told = yield* reports(home);
+            expect(told).toHaveLength(1);
+            expect(told[0]!.text).toContain("it may have arrived");
+            expect(yield* openRows(home)).toEqual([]);
+          }, Effect.orDie),
+        );
+      },
+    );
+
+it.effect("a send that was cut off more than a day ago is reported and not sent", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      home.link.race.next = dead;
+      yield* cutSend(home, worker, "send");
+      yield* TestClock.adjust("25 hours");
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* goOn(home, null);
+      yield* home.poll;
+      const told = yield* reports(home);
+      expect(told).toHaveLength(1);
+      expect(told[0]!.text).toContain("it may have arrived");
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
+    }, Effect.orDie),
+  ),
+);

@@ -7,6 +7,7 @@
  * is therefore exactly what the last exit cut off, and is settled once: a message that may
  * have left goes back to the queue, which looks it up on its machine before anything else,
  * and one that never left is reported to its sender, unless the sender says it again first.
+ * One that another release ran after is never sent, only reported as uncertain.
  */
 import {
   CommandId,
@@ -48,6 +49,9 @@ const decodeEntry = Schema.decodeUnknownOption(QueueEntry);
 
 /** How long the words of a message that did arrive are refused once after a restart. */
 const REPEAT_WINDOW_MS = 60 * 60_000;
+
+/** After this long a start no longer sends a message: what it asked for may not apply. */
+const MAX_WAIT_MS = 24 * 60 * 60_000;
 
 /** How long after a cancel a shutdown may still turn out to be its cause. */
 const CANCEL_GRACE = "2 seconds";
@@ -153,7 +157,10 @@ const settleRepeat = Effect.fnUntraced(function* <E, F>(
   if (messageId === null) return "free" as const;
   const found = Option.isSome(yield* remote.get(row.targetId))
     ? yield* remote.settleCut(row.targetId, messageId, row.entry !== null)
-    : "gone";
+    : // Only a send to an agent here that is not stored is both owed a report and local.
+      row.entry !== null
+      ? "absent"
+      : "gone";
   if (found === "waits") return "waits" as const;
   if (found === "unknown")
     return yield* Effect.fail(
@@ -231,9 +238,11 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         replaced.push(row.sendId);
       }
       yield* Effect.acquireRelease(
-        sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,created_at)
+        sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,
+            created_at,last_sequence)
           VALUES (${sendId},${send.sender},${send.turnId},${send.target},${send.label},${text},
-            ${DateTime.formatIso(now)})`,
+            ${DateTime.formatIso(now)},
+            (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events))`,
         (_, exit) =>
           Effect.suspend(() => {
             if (detached) return Effect.void;
@@ -286,9 +295,16 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
   store: Pick<RemoteAgentStoreShape, "get" | "update">,
 ) {
   const now = yield* DateTime.now;
+  const [log] = yield* sql<{ head: number }>`
+    SELECT COALESCE(MAX(sequence),0) AS head FROM orchestration_events`;
 
   const settle = Effect.fnUntraced(function* (row: SendRow) {
+    // Another release ran since. It knows nothing of this row, so a repeat went out unseen.
+    const outlived = row.lastSequence < (log?.head ?? 0);
     if (row.cutAt !== null) {
+      if (outlived && row.messageId === null)
+        yield* sql`UPDATE open_sends SET message_id=${row.sendId}, queue_entry=''
+          WHERE send_id=${row.sendId}`;
       if (
         !owesReport(row) &&
         DateTime.toEpochMillis(now) - Date.parse(row.cutAt) > REPEAT_WINDOW_MS
@@ -299,11 +315,11 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
     const { messageId } = row;
     const cut = (what: "kept" | "unsent" | "unknown") =>
       sql`UPDATE open_sends SET cut_at=${DateTime.formatIso(now)},
-          message_id=${what === "unsent" ? null : messageId},
+          message_id=${what === "unsent" ? null : (messageId ?? row.sendId)},
           queue_entry=${what === "unknown" ? (row.entry ?? "") : null}
         WHERE send_id=${row.sendId}`.pipe(Effect.asVoid);
     const unsent = releaseClaims(sql, engine, row).pipe(Effect.andThen(cut("unsent")));
-    if (messageId === null) return yield* unsent;
+    if (messageId === null) return yield* outlived ? cut("unknown") : unsent;
     const record = Option.getOrUndefined(yield* store.get(row.targetId));
     if (record === undefined) {
       const [stored] = yield* sql`SELECT 1 FROM projection_thread_messages
@@ -311,9 +327,11 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
       if (stored) return yield* cut("kept");
       // One transaction stores a message on this server, so nothing of it exists.
       const [here] = yield* sql`SELECT 1 FROM projection_threads WHERE thread_id=${row.targetId}`;
-      return yield* here ? unsent : cut("unknown");
+      return yield* here && !outlived ? unsent : cut("unknown");
     }
     if (keeps(record, messageId)) return yield* cut("kept");
+    if (outlived || DateTime.toEpochMillis(now) - Date.parse(row.createdAt) > MAX_WAIT_MS)
+      return yield* cut("unknown");
     const entry = Option.getOrUndefined(decodeEntry(row.entry));
     const saved =
       entry &&

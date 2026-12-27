@@ -4,7 +4,8 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 /**
  * Agent sends whose tool call has not ended; see `mcp/toolkits/threads/openSends.ts`.
  * Starts empty, so sends from before this version are never reported. An older
- * release ignores the table.
+ * release ignores the table, and `last_sequence` stops following the event log when it runs,
+ * which marks the rows it left behind.
  */
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -16,6 +17,7 @@ export default Effect.gen(function* () {
     target_label TEXT NOT NULL,
     text TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    last_sequence INTEGER NOT NULL,
     message_id TEXT,
     queue_entry TEXT,
     cut_at TEXT
