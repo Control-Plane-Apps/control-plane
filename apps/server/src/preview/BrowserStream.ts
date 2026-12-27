@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - only types, for the socket under the WebSocket.
 /**
  * WebSocket route of the shared browser: one browser per thread, on the machine
  * where it runs, watched and controlled from other devices.
@@ -205,6 +206,7 @@ const make = Effect.gen(function* () {
     let countedSince = lastMessageAt;
     let counted = 0;
     let unreadBytes = 0;
+    const isOpen = () => ended === null;
 
     // The writer only suspends before the socket is open, which it is.
     const write = (data: string | Uint8Array | Socket.CloseEvent) => {
@@ -259,7 +261,7 @@ const make = Effect.gen(function* () {
     });
 
     const watchSession = Effect.gen(function* () {
-      while (ended === null) {
+      while (isOpen()) {
         const untilExpiry = expiresAt - (yield* Clock.currentTimeMillis);
         yield* Effect.sleep(
           Duration.min(SESSION_CHECK_INTERVAL, Duration.millis(Math.max(untilExpiry, 0))),
@@ -273,7 +275,7 @@ const make = Effect.gen(function* () {
     const heartbeat = Effect.gen(function* () {
       yield* Effect.sleep(Duration.millis(LIMITS.helloWithinMs));
       if (side === null) end("silent");
-      for (let n = 1; ended === null; n += 1) {
+      for (let n = 1; isOpen(); n += 1) {
         if ((yield* Clock.currentTimeMillis) - lastMessageAt >= LIMITS.silentForMs) end("silent");
         side?.ping(n);
         yield* Effect.sleep(Duration.millis(LIMITS.pingEveryMs));
@@ -312,7 +314,7 @@ const make = Effect.gen(function* () {
       side.receive(data);
     });
     const read = Effect.gen(function* () {
-      while (ended === null) {
+      while (isOpen()) {
         const batch = yield* pull;
         unreadBytes = 0;
         for (const data of batch) {
@@ -342,7 +344,7 @@ const make = Effect.gen(function* () {
       if (problem !== null) return end(problem);
       yield* Effect.raceAllFirst([read, watchSession, heartbeat, Deferred.await(finished)]);
     }).pipe(
-      Effect.catchCause(() => Effect.void),
+      Effect.ignoreCause,
       Effect.ensuring(
         Effect.gen(function* () {
           open.delete(connection);
@@ -359,6 +361,7 @@ const make = Effect.gen(function* () {
     );
   });
 
+  // @effect-diagnostics-next-line returnEffectInGen:off
   return Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     if (request.headers.upgrade?.toLowerCase() !== "websocket") {
