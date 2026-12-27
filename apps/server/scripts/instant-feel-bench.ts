@@ -98,6 +98,16 @@ function readTrace(home: string) {
     );
 }
 
+/** CPU time of all processors so far. */
+const processorTime = () => {
+  const times = NodeOS.cpus().map((processor) => processor.times);
+  const idle = times.reduce((total, time) => total + time.idle, 0);
+  return {
+    idle,
+    all: times.reduce((total, t) => total + t.user + t.nice + t.sys + t.irq + t.idle, 0),
+  };
+};
+
 const platform = await Effect.runPromise(HostProcessPlatform);
 
 /**
@@ -118,7 +128,6 @@ async function measure() {
   const home = NodeFS.mkdtempSync(NodePath.join(directory, "run-"));
   const removeHome = () => NodeFS.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
   process.once("exit", removeHome);
-  const machineLoad = NodeOS.loadavg()[0]!;
   const server = await startServer({
     fixture,
     home,
@@ -139,8 +148,11 @@ async function measure() {
         : null;
     // The server's clock is the fixture's, so its own answers say when the run was.
     const startMs = server.now();
+    const before = processorTime();
     const { samples, clientDelayMs } = await load.run(seconds * 1_000);
     const endMs = server.now();
+    const after = processorTime();
+    const idleShare = (after.idle - before.idle) / (after.all - before.all);
     const profile = (await stopProfile?.()) ?? null;
     load.close();
     await server.stop();
@@ -160,7 +172,7 @@ async function measure() {
     return {
       startupMs: Math.round(server.startupMs),
       settledMs: Math.round(settledMs),
-      machineLoad,
+      machineBusyPercent: Math.round((1 - idleShare) * 100),
       clientDelayMs: Math.round(clientDelayMs),
       client,
       background: latencyByType(samples.filter((sample) => !sample.isClient)),
@@ -197,7 +209,7 @@ for (let run = 1; run <= runs; run += 1) {
   const result = await measure();
   results.push(result);
   console.log(
-    `\nRun ${run} of ${runs}: first answer after ${result.startupMs} ms, polling after ${result.settledMs} ms, machine load ${result.machineLoad.toFixed(1)}, this client at most ${result.clientDelayMs} ms late`,
+    `\nRun ${run} of ${runs}: first answer after ${result.startupMs} ms, polling after ${result.settledMs} ms, machine ${result.machineBusyPercent}% busy, this client at most ${result.clientDelayMs} ms late`,
   );
   console.table({ ...result.client, ...result.background, ...result.serverWork });
   for (const error of result.errors) console.log("  failed:", error);

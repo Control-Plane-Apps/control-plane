@@ -159,8 +159,8 @@ the database out of memory, as after a restart (Linux only).
 
 To find what caused a stall, add `--profile`. It lists the source lines that had the CPU during each stall and
 saves the CPU profile beside the result. Profiling slows the server, so take the timings from runs without it.
-A stall whose CPU time is far below its length means that the machine was busy, not the server. Measure on a
-quiet machine.
+Measure on a quiet machine: each run prints how busy the machine was, and other work inflates every number. A
+stall whose CPU time is far below its length was mostly the machine's doing.
 
 Agents, linked machines and `gh` are local stand-ins and the server's clock starts at the time of the data, so
 nothing outside the machine is contacted.
