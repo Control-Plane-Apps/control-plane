@@ -176,6 +176,12 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
     if (!isBearerCredential(credential)) {
       return yield* credentialMissingError(target.connectionId);
     }
+    // Shared by the first ticket request and the one after a failed header upgrade.
+    const reportEndedSignIn = (error: ConnectionAttemptError) =>
+      error.reason === "authentication" &&
+      target.connectionId === pairedConnectionId(target.environmentId)
+        ? signInEndedError(error.traceId)
+        : error;
     const authorized = yield* remote
       .authorizeBearer({
         expectedEnvironmentId: target.environmentId,
@@ -183,21 +189,25 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         wsBaseUrl: profile.wsBaseUrl,
         bearerToken: credential.token,
         connectionMethod: "direct",
+        allowSocketUpgrade: true,
       })
-      .pipe(
-        Effect.mapError((error) =>
-          error.reason === "authentication" &&
-          target.connectionId === pairedConnectionId(target.environmentId)
-            ? signInEndedError(error.traceId)
-            : error,
-        ),
-      );
+      .pipe(Effect.mapError(reportEndedSignIn));
     return {
       prepared: {
         environmentId: authorized.environmentId,
         label: authorized.label,
         httpBaseUrl: authorized.httpBaseUrl,
         socketUrl: authorized.socketUrl,
+        ...(authorized.socketUpgrade === undefined
+          ? {}
+          : {
+              socketUpgrade: {
+                ...authorized.socketUpgrade,
+                ticketSocketUrl: authorized.socketUpgrade.ticketSocketUrl.pipe(
+                  Effect.mapError(reportEndedSignIn),
+                ),
+              },
+            }),
         httpAuthorization: authorized.httpAuthorization,
         target,
       },
@@ -388,7 +398,20 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    return { ...prepared, socketUrl: appendOrchestrationProtocol(prepared.socketUrl) };
+    return {
+      ...prepared,
+      socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+      ...(prepared.socketUpgrade === undefined
+        ? {}
+        : {
+            socketUpgrade: {
+              ...prepared.socketUpgrade,
+              ticketSocketUrl: prepared.socketUpgrade.ticketSocketUrl.pipe(
+                Effect.map(appendOrchestrationProtocol),
+              ),
+            },
+          }),
+    };
   });
 
   return ConnectionResolver.of({ prepare });
