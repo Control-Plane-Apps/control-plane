@@ -1,5 +1,6 @@
 import { expandedPayloadBytes, hasQuietState } from "../../quietThreads/codec.ts";
-import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
+import { handoffAgents, handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
+import { readEach } from "../assignmentReceipts.ts";
 import { readQuietPage } from "../../quietThreads/store.ts";
 import { ServerConfig } from "../../config.ts";
 import { QuietThreadState } from "@cp/contracts";
@@ -647,12 +648,13 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       const records = rows.some((row) => row.assistant)
         ? yield* placements(rows).pipe(Effect.orElseSucceed(() => [] as StatusRecord[]))
         : [];
-      const boards = rows.filter((row) =>
-        row.assistant?.statuses?.some((status) => status.agents?.length),
-      );
+      const boards = rows.flatMap((row) => {
+        const agents = handoffAgents(row.assistant?.statuses ?? []);
+        return agents.size ? [{ projectId: row.projectId, agents }] : [];
+      });
       const phases = boards.length
-        ? (yield* Effect.forEach(boards, (board) =>
-            currentHandoffs(sql, records, board.projectId, true).pipe(
+        ? (yield* readEach(sql, boards, (board) =>
+            currentHandoffs(sql, records, board.projectId, true, board.agents).pipe(
               Effect.orElseSucceed(() => [] as Handoff[]),
             ),
           )).flat()

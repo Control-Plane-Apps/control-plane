@@ -35,15 +35,32 @@ let pending = 0;
 let activating = false;
 export function createSendGuard() {
   let sending = false;
+  const listeners = new Set<() => void>();
   return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
     get current() {
       return sending || activating;
     },
     set current(value: boolean) {
-      if (value !== sending) pending += value ? 1 : -1;
+      if (value === sending) return;
+      pending += value ? 1 : -1;
       sending = value;
+      for (const listener of listeners) listener();
     },
   };
+}
+
+/**
+ * Whether a chat cannot send yet. Enter and the send button both ask this. The
+ * guard outlives the view, whose own busy state is gone after a switch.
+ */
+export function isSendBlocked(isSendBusy: boolean, guard: { readonly current: boolean }) {
+  return isSendBusy || guard.current;
 }
 
 export function refreshIdle(recovering = false) {

@@ -323,6 +323,8 @@ const settle = Effect.gen(function* () {
   for (let pass = 0; pass < 3; pass++) {
     yield* commands.drain;
     yield* completion.drain;
+    // It pauses between its lookups.
+    yield* Effect.yieldNow;
   }
 });
 

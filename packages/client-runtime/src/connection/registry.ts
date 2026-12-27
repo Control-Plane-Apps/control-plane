@@ -369,8 +369,11 @@ export const make = Effect.gen(function* () {
       Stream.fromEffect(SubscriptionRef.get(entries)),
       SubscriptionRef.changes(entries),
     ).pipe(
-      Stream.map((current) => Option.fromUndefinedOr(current.get(environmentId))),
-      Stream.changes,
+      // By reference: pairing the same machine again replaces its connection with
+      // an equal entry, and followers must move to the new one.
+      Stream.map((current) => current.get(environmentId)),
+      Stream.changesWith((previous, next) => previous === next),
+      Stream.map(Option.fromUndefinedOr),
       Stream.switchMap(
         Option.match({
           onNone: () => Stream.empty,

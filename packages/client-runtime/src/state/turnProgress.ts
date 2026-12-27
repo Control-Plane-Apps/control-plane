@@ -127,9 +127,10 @@ function serverProgress(
     return { phase: "thinking", since: session.updatedAt, recheckAt: null };
   // The message landed just ahead of its session's first update. The wait for
   // this client's own message runs on its own clock, which can be far off the server's.
+  // Before that clock hears back, a send that waited offline is only as old as its arrival.
+  const own = send && send.messageId === message?.id ? send : null;
   const waitUntil =
-    START_WAIT_MS +
-    (send && send.messageId === message?.id ? time(send.acceptedAt ?? send.sentAt) : sentAt);
+    START_WAIT_MS + (own ? time(own.acceptedAt) || Math.max(time(own.sentAt), sentAt) : sentAt);
   if (
     message === undefined ||
     sentAt <= time(session?.updatedAt) ||

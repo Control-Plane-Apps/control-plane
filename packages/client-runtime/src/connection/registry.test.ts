@@ -13,6 +13,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Scheduler from "effect/Scheduler";
@@ -1228,6 +1229,52 @@ describe("EnvironmentRegistry", () => {
         yield* Fiber.interrupt(subscription);
 
         expect(yield* Ref.get(labels)).toEqual([RELAY_TARGET.label, replacement.label]);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
+  it.effect("moves streams to the new connection when the same machine is paired again", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness([]);
+      const connectionId = `bearer:${RELAY_TARGET.environmentId}`;
+      const pairing = (token: string) =>
+        new BearerConnectionRegistration({
+          target: new BearerConnectionTarget({
+            environmentId: RELAY_TARGET.environmentId,
+            label: "Mini",
+            connectionId,
+          }),
+          profile: new BearerConnectionProfile({
+            connectionId,
+            environmentId: RELAY_TARGET.environmentId,
+            label: "Mini",
+            httpBaseUrl: "https://mini.example.test",
+            wsBaseUrl: "wss://mini.example.test",
+          }),
+          credential: new BearerConnectionCredential({ token }),
+        });
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const followed = yield* Queue.unbounded<object>();
+        yield* registry.register(pairing("ended"));
+        yield* registry
+          .followStream(
+            RELAY_TARGET.environmentId,
+            Stream.unwrap(
+              EnvironmentSupervisor.EnvironmentSupervisor.pipe(
+                Effect.map((supervisor) => Stream.concat(Stream.succeed(supervisor), Stream.never)),
+              ),
+            ),
+          )
+          .pipe(
+            Stream.runForEach((supervisor) => Queue.offer(followed, supervisor)),
+            Effect.forkScoped,
+          );
+        const first = yield* Queue.take(followed);
+        yield* registry.register(pairing("fresh"));
+        const second = yield* Queue.take(followed).pipe(Effect.timeout("1 second"));
+        expect(second).not.toBe(first);
       }).pipe(Effect.provide(harness.layer), Effect.scoped);
     }),
   );

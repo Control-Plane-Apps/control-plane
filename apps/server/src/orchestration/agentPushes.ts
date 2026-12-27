@@ -30,6 +30,7 @@ import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type * as Statement from "effect/unstable/sql/Statement";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
+import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   toPersistenceDecodeError,
@@ -152,6 +153,9 @@ const sendPattern = `${AGENT_SEND_MESSAGE_PREFIX}*`;
 const schedulePattern = `${SCHEDULE_MESSAGE_PREFIX}*`;
 /** A Status deadline reminder, appended by `StatusDeadlineReactor`; delivered like a schedule run. */
 const statusPattern = `${STATUS_MESSAGE_PREFIX}*`;
+
+const deliveryKey = (row: { readonly threadId: string; readonly messageId: string }) =>
+  `${row.threadId}\n${row.messageId}`;
 
 function toRepositoryError(operation: string) {
   return (cause: unknown): ProjectionRepositoryError =>
@@ -638,10 +642,6 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           )`
           }
       )
-      AND NOT EXISTS (
-        SELECT 1 FROM projection_turns t
-        WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
-      )
       AND EXISTS (
         SELECT 1 FROM orchestration_command_receipts c
         WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || m.message_id
@@ -660,6 +660,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_events stop
         WHERE stop.aggregate_kind = 'thread' AND stop.stream_id = m.thread_id
+          AND stop.event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
           AND (stop.event_type = 'thread.session-stop-requested' OR
             (stop.event_type = 'thread.turn-interrupt-requested' AND json_extract(stop.payload_json, '$.turnId') IS NULL))
           AND stop.sequence > (SELECT MIN(f.sequence) FROM orchestration_events f
@@ -690,8 +691,50 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           )
         ORDER BY e.sequence LIMIT 1
       ) = 'thread.activity-appended'
+      -- Last: no index covers pending_message_id, so this reads the thread's turns.
+      AND NOT EXISTS (
+        SELECT 1 FROM projection_turns t
+        WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
+      )
     )
   ) AND ${resultMayWake(sql)}`;
+
+  const liveThreads = (projectId: string) => sql`
+    SELECT thread_id FROM projection_threads
+    WHERE project_id = ${projectId} AND deleted_at IS NULL AND archived_at IS NULL
+  `;
+
+  // Deliveries with no start yet, found from ids alone. A long thread holds
+  // thousands of finished ones, and reading each one's text froze the server. The
+  // unary plus keeps SQLite on one pass over each thread's ids.
+  const unstarted = (threadIds: Fragment) => sql`
+    SELECT d.rowid AS id, d.thread_id FROM projection_thread_messages d
+    WHERE d.thread_id IN (${threadIds}) AND d.role = 'user'
+      AND (
+        +d.message_id GLOB ${pushPattern} OR +d.message_id GLOB ${sendPattern}
+        OR +d.message_id GLOB ${schedulePattern} OR +d.message_id GLOB ${statusPattern}
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_command_receipts c
+        WHERE c.command_id = ${AGENT_DELIVERY_START_PREFIX} || d.message_id
+      )
+  `;
+
+  // Every row pendingDelivery can accept: no start yet, or a push whose start
+  // failed. This only narrows the search, so each query still applies
+  // isDelivery and pendingDelivery. Join these ids, the messages, then the
+  // threads, in that order with CROSS JOIN, or SQLite may repeat the search for
+  // every thread. NOT INDEXED still finds a message by rowid, and stops SQLite
+  // from reading every message when its statistics are old.
+  const heldCandidates = (threadIds: Fragment) => sql`(
+    ${unstarted(threadIds)}
+    UNION
+    SELECT d.rowid, d.thread_id FROM projection_thread_activities f
+    CROSS JOIN projection_thread_messages d
+      ON d.message_id = json_extract(f.payload_json, '$.requestId') AND d.thread_id = f.thread_id
+    WHERE f.thread_id IN (${threadIds}) AND f.kind = 'provider.turn.start.failed'
+      AND d.message_id GLOB ${pushPattern}
+  )`;
 
   const findDeliveries = SqlSchema.findAll({
     Request: Schema.Struct({ projectId: Schema.String }),
@@ -701,22 +744,34 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              m.source_json AS "source",
              NOT ${notStarted} AS "started",
              ${deferredSequence} AS "deferredSequence",
-             -- A completed recipient turn for this exact message is proof,
-             -- even when an old start used a different command id. A newer
-             -- human reply, elapsed time or settlement proves nothing.
-             (m.message_id GLOB ${pushPattern} AND (m.thread_id, m.message_id) IN (
-               SELECT t.thread_id, t.pending_message_id FROM projection_turns t
-               JOIN projection_threads tr ON tr.thread_id = t.thread_id
-               WHERE tr.project_id = ${projectId} AND t.turn_id IS NOT NULL
-                 AND t.state = 'completed' AND t.pending_message_id GLOB ${pushPattern}
-             )) AS "handled",
+             0 AS "handled",
              r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
-      FROM projection_thread_messages m
-      JOIN projection_threads r ON r.thread_id = m.thread_id
+      FROM ${heldCandidates(liveThreads(projectId))} held
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
         AND ${isDelivery}
         AND ${pendingDelivery({ projectId })}
       ORDER BY m.rowid
+    `,
+  });
+
+  // A completed recipient turn for this exact message is proof, even when an
+  // old start used a different command id. A newer human reply, elapsed time or
+  // settlement proves nothing. No index covers pending_message_id, so this
+  // reads every turn of the threads once, apart from the lookup above.
+  const findHandled = SqlSchema.findAll({
+    Request: Schema.Struct({
+      threadIds: Schema.fromJsonString(Schema.Array(Schema.String)),
+      messageIds: Schema.fromJsonString(Schema.Array(Schema.String)),
+    }),
+    Result: Schema.Struct({ threadId: ThreadId, messageId: MessageId }),
+    execute: ({ threadIds, messageIds }) => sql`
+      SELECT t.thread_id AS "threadId", t.pending_message_id AS "messageId"
+      FROM projection_turns t
+      WHERE t.thread_id IN (SELECT value FROM json_each(${threadIds})) AND t.turn_id IS NOT NULL
+        AND t.state = 'completed'
+        AND t.pending_message_id IN (SELECT value FROM json_each(${messageIds}))
     `,
   });
 
@@ -733,8 +788,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              ${deferredSequence} AS "deferredSequence",
              0 AS "handled",
              r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
-      FROM projection_thread_messages m
-      JOIN projection_threads r ON r.thread_id = m.thread_id
+      FROM ${heldCandidates(sql`SELECT ${threadId}`)} held
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE m.thread_id = ${threadId} AND m.message_id GLOB ${pushPattern} AND ${isDelivery}
         AND (${pendingDelivery({ threadId })} OR (${notStarted} AND (
           SELECT result_sequence FROM orchestration_command_receipts
@@ -776,8 +832,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
                   WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
                     substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1)))
               ORDER BY +ended.sequence LIMIT 1) AS "endedBy"
-      FROM projection_threads r
-      JOIN projection_thread_messages m ON m.thread_id = r.thread_id
+      FROM (${unstarted(liveThreads(projectId))}) u
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = u.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
         AND m.created_at > ${since} AND m.role = 'user' AND m.message_id GLOB ${sendPattern}
         AND json_extract(m.source_json, '$.kind') = 'agent'
@@ -797,8 +854,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     Result: Schema.Struct({ held: Schema.BooleanFromBit }),
     execute: ({ threadId }) => sql`
       SELECT EXISTS (
-        SELECT 1 FROM projection_thread_messages m
-        WHERE m.thread_id = ${threadId} AND ${isDelivery} AND ${pendingDelivery({ threadId })}
+        SELECT 1 FROM ${heldCandidates(sql`SELECT ${threadId}`)} held
+        CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+        WHERE ${isDelivery} AND ${pendingDelivery({ threadId })}
       ) AS "held"
     `,
   });
@@ -807,8 +865,11 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     Result: Schema.Struct({ projectId: ProjectId }),
     execute: () => sql`
       SELECT DISTINCT r.project_id AS "projectId"
-      FROM projection_thread_messages m
-      JOIN projection_threads r ON r.thread_id = m.thread_id
+      FROM ${heldCandidates(sql`
+        SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL
+      `)} held
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${isDelivery} AND ${pendingDelivery({})}
     `,
   });
@@ -899,7 +960,24 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   const listDeliveries = (
     projectId: ProjectId,
   ): Effect.Effect<ReadonlyArray<AgentDelivery>, ProjectionRepositoryError> =>
-    findDeliveries({ projectId }).pipe(Effect.mapError(toRepositoryError("listDeliveries")));
+    Effect.gen(function* () {
+      const deliveries = yield* findDeliveries({ projectId });
+      // A started push is only listed while no turn has taken it.
+      const pushes = deliveries.filter(
+        (row) => !row.started && row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX),
+      );
+      if (pushes.length === 0) return deliveries;
+      yield* Effect.yieldNow;
+      const handled = new Set(
+        (yield* findHandled({
+          threadIds: [...new Set(pushes.map((row) => row.threadId))],
+          messageIds: pushes.map((row) => row.messageId),
+        })).map(deliveryKey),
+      );
+      return deliveries.map((row) =>
+        !row.started && handled.has(deliveryKey(row)) ? { ...row, handled: true } : row,
+      );
+    }).pipe(Effect.mapError(toRepositoryError("listDeliveries")));
 
   // Call inside the start transaction before appending events. A stale
   // follower invalidates the batch so the caller can reselect the FIFO.

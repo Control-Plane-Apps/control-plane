@@ -86,35 +86,59 @@ describe("iPhone fleet rows", () => {
   });
 });
 
-it("announces measured Linux capacity and missing per-agent counters", () => {
-  const row = machineRow(
-    {
-      ...local,
-      resources: {
-        ...resources,
-        platform: "linux",
-        sampledAt: 1000,
-        limitingFactor: "CPU",
-        cpuHeadroomMillicores: 0,
-      },
-    },
-    false,
-    1000,
-  );
-  expect(row.accessibilityLabel).toContain("Headroom · 0 cores · unknown");
-  expect(row.accessibilityLabel).toContain("Agent usage and peaks unknown");
-});
+describe("compact rows", () => {
+  const sampled = { ...resources, platform: "linux", sampledAt: 10_000 };
+  const native = {
+    ...sampled,
+    limitingFactor: "Service memory",
+    cpuHeadroomMillicores: 1500,
+    memoryHeadroomBytes: 2 * 2 ** 30,
+  };
 
-it("does not announce cached capacity as current after a failed poll", () => {
-  const row = machineRow(
-    { ...local, resources: { ...resources, sampledAt: 1000, limitingFactor: "CPU" } },
-    true,
-    1000,
-  );
-  expect(row).toMatchObject({ cpu: 100, memory: 94, disk: "25 GB" });
-  expect(row.accessibilityLabel).toContain("Out of date");
-  expect(row.accessibilityLabel).toContain("Stale sample");
-  expect(row.accessibilityLabel).not.toContain("Limit · CPU");
+  it("shows no headroom, limit, timestamp or per-agent lines on a busy machine", () => {
+    const agentUsage = Array.from({ length: 12 }, (_, index) => ({
+      threadId: `agent-${index}`,
+      title: `Agent ${index}`,
+      cpuMillicores: null,
+      peakCpuMillicores: null,
+      memoryBytes: null,
+      peakMemoryBytes: null,
+    }));
+    const row = machineRow(
+      { ...local, runningAgents: 12, resources: { ...native, agentUsage } },
+      false,
+      11_000,
+    );
+    expect(row).not.toHaveProperty("capacity");
+    expect(row.detail).toBe("12 agents");
+    expect(row.accessibilityLabel).toBe("Studio, CPU 100%, memory 94%, 25 GB free, 12 agents");
+  });
+
+  it("marks stale readings beside the agent count", () => {
+    const machine = { ...local, resources: native };
+    expect(machineRow({ ...machine, resourcesStale: true }, false, 11_000).detail).toBe(
+      "1 agent · Stale",
+    );
+    expect(machineRow(machine, false, 15_001).detail).toBe("1 agent · Stale");
+    expect(machineRow({ ...machine, waitingAgents: 2 }, false, 15_001).detail).toBe(
+      "2 waiting · Stale",
+    );
+    expect(machineRow(machine, false, 11_000).detail).toBe("1 agent");
+  });
+
+  it("keeps the last numbers but marks them stale after a failed poll", () => {
+    const row = machineRow({ ...local, resources: native }, true, 11_000);
+    expect(row).toMatchObject({ cpu: 100, memory: 94, disk: "25 GB", detail: "1 agent · Stale" });
+    expect(row.accessibilityLabel).toBe(
+      "Studio, Out of date, CPU 100%, memory 94%, 25 GB free, 1 agent",
+    );
+  });
+
+  it("never marks offline or still loading machines stale", () => {
+    const offline = { ...local, status: "offline" as const, resourcesStale: true };
+    expect(machineRow(offline, true, 1).detail).toBe("Offline");
+    expect(machineRow(fleetMachineRows(null, "Studio", {})[0]!, true, 1).detail).toBe("-");
+  });
 });
 
 it("expires native resource warnings without expiring the waiting count", () => {

@@ -3,6 +3,7 @@ import {
   activateUi,
   createUiReceipts,
   createSendGuard,
+  isSendBlocked,
   refreshIdle,
   takeCheckpoint,
 } from "./desktopUiRefresh";
@@ -38,6 +39,28 @@ function setup() {
 }
 const snapshot = () => ({ drafts: "unsent", positions: "[]" });
 afterEach(() => vi.unstubAllGlobals());
+describe("a chat with a send on its way", () => {
+  it("stays blocked after a switch away and back, until the send ends", () => {
+    const sending = createSendGuard();
+    const other = createSendGuard();
+    const button = vi.fn();
+    const leave = sending.subscribe(button);
+    sending.current = true;
+    expect(button).toHaveBeenCalledTimes(1);
+    leave();
+    // The view resets its own busy state on every switch.
+    const viewBusy = false;
+    expect(isSendBlocked(viewBusy, other)).toBe(false);
+    const back = sending.subscribe(button);
+    expect(isSendBlocked(viewBusy, sending)).toBe(true);
+    sending.current = false;
+    expect(button).toHaveBeenCalledTimes(2);
+    expect(isSendBlocked(viewBusy, sending)).toBe(false);
+    // Sent, but the view still waits for the server's copy.
+    expect(isSendBlocked(true, sending)).toBe(true);
+    back();
+  });
+});
 describe("desktop refresh", () => {
   it("keeps sends in other threads and pending queues out of activation", async () => {
     const { activate } = setup();

@@ -1295,7 +1295,7 @@ describe("OrchestrationEngine", () => {
       }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 
-  it("deduplicates an acknowledged decision command after reopening the destination", async () => {
+  it("deduplicates a repeated send, also after reopening the destination", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "decision-receipt-"));
     const db = NodePath.join(dir, "state.sqlite");
     let system = await createOrchestrationSystem(db);
@@ -1352,6 +1352,25 @@ describe("OrchestrationEngine", () => {
       system = await createOrchestrationSystem(db);
       expect(await system.run(system.engine.dispatch(turn))).toEqual(accepted);
       expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(1);
+
+      // A client whose connection drops mid-send repeats the user's own message,
+      // possibly while the first copy is still being handled.
+      const typed: OrchestrationCommand = {
+        ...turn,
+        commandId: CommandId.make("typed"),
+        message: { messageId: asMessageId("typed"), role: "user", text: "typed", attachments: [] },
+      };
+      const [first, repeat] = await Promise.all([
+        system.run(system.engine.dispatch(typed)),
+        system.run(system.engine.dispatch(typed)),
+      ]);
+      expect(repeat).toEqual(first);
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      expect(await system.run(system.engine.dispatch(typed))).toEqual(first);
+      expect(
+        Option.getOrThrow(await system.readThread(threadId)).messages.map(({ id }) => id),
+      ).toEqual([turn.message.messageId, "typed"]);
     } finally {
       await system.dispose();
       await NodeFSP.rm(dir, { recursive: true, force: true });

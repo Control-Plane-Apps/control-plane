@@ -1757,6 +1757,8 @@ export const make = Effect.gen(function* () {
       }
       // After the requests: a continuation is owed only once its request's own
       // (empty) result is appended.
+      // Each lookup can be slow when the disk cache is cold. Let other work run between them.
+      yield* Effect.yieldNow;
       for (const owed of yield* queries.listOwedContinuations(projectId)) {
         yield* deliverResult(project, owed, []).pipe(
           warnOnFailure("agent continuation result not delivered", {
@@ -1765,6 +1767,7 @@ export const make = Effect.gen(function* () {
           }),
         );
       }
+      yield* Effect.yieldNow;
     }
     yield* reportSettledRequests(
       { id: projectId, title: row.title },
