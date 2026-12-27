@@ -116,7 +116,7 @@ import * as ServerConfig from "./config.ts";
 import { BROWSER_STREAM_PATH } from "@cp/shared/browserStream";
 import { FakeViewer, fakeSocketFromWebSocket } from "@cp/shared/testing/browserStream";
 import * as DeviceService from "./device/DeviceService.ts";
-import { HTTP_ROUTER_CONFIG, makeRoutesLayer } from "./server.ts";
+import { makeRoutesLayer, serveRoutes } from "./server.ts";
 import {
   isThreadDetailEvent,
   resolveAvailableEditorsForConfig,
@@ -803,7 +803,7 @@ const buildAppUnderTest = (options?: {
       Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
     );
 
-    const servedRoutesLayer = HttpRouter.serve(
+    const servedRoutesLayer = serveRoutes(
       // Viewed-file marks for a host that keeps none of its own are rows, so the routes want a
       // database. Its own, in memory: nothing here shares a table with the auth store.
       makeRoutesLayer.pipe(
@@ -812,7 +812,6 @@ const buildAppUnderTest = (options?: {
       {
         disableListenLog: true,
         disableLogger: true,
-        routerConfig: HTTP_ROUTER_CONFIG,
       },
     ).pipe(
       Layer.provide(
@@ -5521,6 +5520,45 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           }
         }
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("leaves no trace of the shared browser stream", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-trace-stream-" });
+      const { exported, otlpTracesUrl } = yield* startOtlpCollector;
+      // Closing this scope stops the server, which flushes the file and the exporter.
+      const { config, ticket } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const config = yield* buildAppUnderTest({
+            tracing: true,
+            config: { baseDir, otlpTracesUrl },
+          });
+          const issued = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { cookie: yield* getAuthenticatedSessionCookieHeader() },
+          });
+          const { ticket } = (yield* issued.json) as { readonly ticket: string };
+          const url = yield* getHttpServerUrl(BROWSER_STREAM_PATH);
+          yield* fetchEffect(`${url}?wsTicket=${ticket}`);
+          // A neighbor with the same start is traced, so the search below can find something.
+          yield* fetchEffect(`${url}-made-up`);
+          return { config, ticket };
+        }),
+      ).pipe(TestClock.withLive);
+
+      for (const [output, text] of [
+        ["file", yield* fileSystem.readFileString(config.serverTracePath)],
+        ["export", Buffer.concat(exported).toString("latin1")],
+      ] as const) {
+        // Booleans throughout, so a failure does not print the trace.
+        assert.isTrue(text.includes(`${BROWSER_STREAM_PATH}-made-up`), `${output} is empty`);
+        assert.isFalse(
+          text.replaceAll(`${BROWSER_STREAM_PATH}-made-up`, "").includes(BROWSER_STREAM_PATH),
+          `${output} holds a stream request`,
+        );
+        assert.isFalse(text.includes(ticket), `${output} holds the ticket`);
+      }
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("proxies browser OTLP trace exports through the server", () =>
