@@ -91,7 +91,7 @@ export const spread = (values: ReadonlyArray<number>) => {
 const rounded = (value: number) => Math.round(value * 10) / 10;
 
 /** The nearest-rank percentile of sorted values. */
-export const percentile = (sorted: ReadonlyArray<number>, share: number): number =>
+const percentile = (sorted: ReadonlyArray<number>, share: number): number =>
   sorted[Math.max(0, Math.ceil(sorted.length * share) - 1)] ?? 0;
 
 /** A failed request counts with the time it took to fail, and is counted on its own as well. */
