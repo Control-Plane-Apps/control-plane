@@ -11,6 +11,7 @@ import type * as Electron from "electron";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { SSH_PASSWORD_PROMPT_CHANNEL } from "../ipc/channels.ts";
 import * as DesktopSshPasswordPrompts from "./DesktopSshPasswordPrompts.ts";
+import { markBackgroundHostWindow } from "../window/backgroundHostWindow.ts";
 
 interface SentMessage {
   readonly channel: string;
@@ -115,6 +116,20 @@ function makeLayer(window: ReturnType<typeof makeTestWindow>["window"]) {
 }
 
 describe("DesktopSshPasswordPrompts", () => {
+  it.effect("does not ask in a window that nobody has opened", () => {
+    const testWindow = makeTestWindow();
+    markBackgroundHostWindow(testWindow.window as Electron.BrowserWindow, () => undefined);
+
+    return Effect.gen(function* () {
+      const prompts = yield* DesktopSshPasswordPrompts.DesktopSshPasswordPrompts;
+      const error = yield* prompts
+        .request({ destination: "devbox", username: "julius", prompt: "Password", attempt: 1 })
+        .pipe(Effect.flip);
+      assert.equal(error._tag, "DesktopSshPromptWindowUnavailableError");
+      assert.isFalse(testWindow.isFocused());
+    }).pipe(Effect.scoped, Effect.provide(makeLayer(testWindow.window)));
+  });
+
   it.effect("sends renderer prompts and resolves them by request id", () => {
     const testWindow = makeTestWindow();
 

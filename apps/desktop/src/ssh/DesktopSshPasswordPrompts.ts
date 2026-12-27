@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { SSH_PASSWORD_PROMPT_CHANNEL } from "../ipc/channels.ts";
+import { isBackgroundHostWindow } from "../window/backgroundHostWindow.ts";
 
 const DEFAULT_SSH_PASSWORD_PROMPT_TIMEOUT_MS = 3 * 60 * 1000;
 
@@ -285,7 +286,9 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
     "desktop.sshPasswordPrompts.request",
   )(function* (input) {
     const window = yield* electronWindow.main;
-    if (Option.isNone(window)) {
+    // Nobody can answer in a window that only hosts browser tabs, and asking
+    // there would bring it to the front.
+    if (Option.isNone(window) || isBackgroundHostWindow(window.value)) {
       return yield* new DesktopSshPromptWindowUnavailableError({
         destination: input.destination,
         requestId: null,

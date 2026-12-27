@@ -5,6 +5,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 
 import * as Electron from "electron";
 
@@ -13,6 +14,7 @@ import { type DesktopSnapShotEvent, DEFAULT_CLIENT_SETTINGS } from "@cp/contract
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
+import * as DesktopState from "../app/DesktopState.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import { attachDesktopUi, getDesktopUrl } from "../electron/ElectronProtocol.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
@@ -28,6 +30,7 @@ import * as PreviewManager from "../preview/Manager.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import { markBackgroundHostWindow } from "./backgroundHostWindow.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
 
 const TITLEBAR_HEIGHT = 40;
@@ -76,6 +79,7 @@ type WindowTitleBarOptions = Pick<
 type DesktopWindowRuntimeServices =
   | DesktopEnvironment.DesktopEnvironment
   | DesktopAssets.DesktopAssets
+  | DesktopState.DesktopState
   | DesktopAppSettings.DesktopAppSettings
   | DesktopClientSettings.DesktopClientSettings
   | ElectronApp.ElectronApp
@@ -99,6 +103,11 @@ export class DesktopWindow extends Context.Service<
     readonly revealOrCreateMain: Effect.Effect<Electron.BrowserWindow, DesktopWindowError>;
     readonly activate: Effect.Effect<void, DesktopWindowError>;
     readonly createMainIfBackendReady: Effect.Effect<void, DesktopWindowError>;
+    /**
+     * Opens the main window without showing it or taking focus, so browser tabs
+     * keep running after the person closed the last window. `activate` shows it.
+     */
+    readonly recreateHidden: Effect.Effect<void, DesktopWindowError>;
     // Show a lightweight "Connecting to WSL" splash window immediately (wsl-only
     // mode), before the WSL backend that acts as the primary is ready. It is
     // dismissed automatically once the real main window reveals.
@@ -321,6 +330,7 @@ export const make = Effect.gen(function* () {
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
   const electronApp = yield* ElectronApp.ElectronApp;
+  const state = yield* DesktopState.DesktopState;
   // Window-side latch for the primary backend's readiness. Set by
   // handleBackendReady (driven by the pool's onReady callback), cleared
   // by handleBackendNotReady (driven by onShutdown). Only consumed by
@@ -361,7 +371,9 @@ export const make = Effect.gen(function* () {
   const currentMainWindow = electronWindow.currentMainOrFirst.pipe(Effect.flatMap(withoutSplash));
   const focusedMainWindow = electronWindow.focusedMainOrFirst.pipe(Effect.flatMap(withoutSplash));
 
-  const createWindow = Effect.fn("desktop.window.createWindow")(function* (): Effect.fn.Return<
+  const createWindow = Effect.fn("desktop.window.createWindow")(function* ({
+    hidden = false,
+  }: { readonly hidden?: boolean } = {}): Effect.fn.Return<
     Electron.BrowserWindow,
     DesktopWindowError
   > {
@@ -816,6 +828,11 @@ export const make = Effect.gen(function* () {
       );
     });
 
+    if (hidden) {
+      markBackgroundHostWindow(window, () => {
+        if (persistedSettings.mainWindowMaximized) window.maximize();
+      });
+    }
     const revealSubscribers: RevealSubscription[] = [(fire) => window.once("ready-to-show", fire)];
     if (environment.platform === "linux") {
       revealSubscribers.push((fire) => window.webContents.once("did-finish-load", fire));
@@ -828,6 +845,7 @@ export const make = Effect.gen(function* () {
       if (!window.isDestroyed() && !environment.isDevelopment) {
         window.webContents.setBackgroundThrottling(true);
       }
+      if (hidden) return;
       // Reveal the real window, then close the connecting splash (if any) so the
       // two don't overlap and there's no blank gap between them.
       if (persistedSettings.mainWindowMaximized) {
@@ -849,20 +867,29 @@ export const make = Effect.gen(function* () {
     return window;
   });
 
-  const createMain = Effect.gen(function* () {
-    const window = yield* createWindow();
+  const openMain = Effect.fnUntraced(function* (hidden: boolean) {
+    const window = yield* createWindow({ hidden });
     yield* electronWindow.setMain(window);
-    yield* logWindowInfo("main window created");
+    yield* logWindowInfo("main window created", { hidden });
     return window;
-  }).pipe(Effect.withSpan("desktop.window.createMain"));
+  });
+  const createMain = openMain(false).pipe(Effect.withSpan("desktop.window.createMain"));
 
-  const ensureMain = Effect.gen(function* () {
-    const existingWindow = yield* currentMainWindow;
-    if (Option.isSome(existingWindow)) {
-      return existingWindow.value;
-    }
-    return yield* createMain;
-  }).pipe(Effect.withSpan("desktop.window.ensureMain"));
+  // Reopening from the Dock can overlap the hidden recreation. Without this,
+  // both would see no window and the app would end up with two.
+  const openMutex = yield* Semaphore.make(1);
+
+  const ensureMain = openMutex
+    .withPermit(
+      Effect.gen(function* () {
+        const existingWindow = yield* currentMainWindow;
+        if (Option.isSome(existingWindow)) {
+          return existingWindow.value;
+        }
+        return yield* createMain;
+      }),
+    )
+    .pipe(Effect.withSpan("desktop.window.ensureMain"));
 
   const revealOrCreateMain = Effect.gen(function* () {
     const window = yield* ensureMain;
@@ -881,8 +908,21 @@ export const make = Effect.gen(function* () {
     if (yield* waitingForBackend) return;
     const existingWindow = yield* currentMainWindow;
     if (Option.isSome(existingWindow)) return;
-    yield* createMain;
+    yield* ensureMain;
   }).pipe(Effect.withSpan("desktop.window.createMainIfBackendReady"));
+
+  const recreateHidden = openMutex
+    .withPermit(
+      Effect.gen(function* () {
+        if (!(yield* desktopSettings.get).localEnvironmentEnabled) return;
+        if (!(yield* Ref.get(backendReadyRef)) || (yield* Ref.get(state.quitting))) return;
+        if (Option.isSome(yield* electronWindow.currentMainOrFirst)) return;
+        const window = yield* openMain(true);
+        // A quit that began meanwhile has already destroyed the other windows.
+        if ((yield* Ref.get(state.quitting)) && !window.isDestroyed()) window.destroy();
+      }),
+    )
+    .pipe(Effect.withSpan("desktop.window.recreateHidden"));
 
   const showConnectingSplash = Effect.gen(function* () {
     // Only when nothing is shown yet: no real window, no existing splash.
@@ -986,6 +1026,7 @@ export const make = Effect.gen(function* () {
       yield* createMainIfBackendReady;
     }).pipe(Effect.withSpan("desktop.window.activate")),
     createMainIfBackendReady,
+    recreateHidden,
     showConnectingSplash,
     handleBackendReady: Effect.fn("desktop.window.handleBackendReady")(function* (httpBaseUrl) {
       yield* Ref.set(backendReadyRef, true);
