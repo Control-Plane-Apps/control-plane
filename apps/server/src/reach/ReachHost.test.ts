@@ -547,9 +547,8 @@ describe("ReachHost", () => {
         });
         // A line the retired model wrote before the update stays in the history.
         const sql = yield* SqlClient.SqlClient;
-        yield* sql`UPDATE orchestration_events
-          SET payload_json=json_set(payload_json,'$.update.actor','status-model')
-          WHERE event_type='project.status-updated'`;
+        yield* sql`UPDATE projection_status_latest SET actor='status-model'`;
+        yield* sql`UPDATE projection_status_updates SET actor='status-model'`;
         const input = Release149.decodeWrite({
           id: "work",
           kind: "in-progress",
