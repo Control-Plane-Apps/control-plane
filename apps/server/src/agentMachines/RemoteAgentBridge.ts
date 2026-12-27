@@ -73,6 +73,7 @@ import {
 import { writtenBody } from "../orchestration/undeliveredSends.ts";
 import { findAttempt } from "./attemptedResult.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
+import { mayBeRepeated } from "../orchestration/cutSends.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { isRemotePeerRequestId, RemoteAgents } from "./RemoteAgents.ts";
 import {
@@ -1008,6 +1009,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     for (const failed of groups.values()) {
       const { replyTo, failure, queuedAt } = failed[0]!;
       const local = Option.isSome(yield* snapshots.getThreadShellById(ThreadId.make(replyTo)));
+      const cut = failed.map((send) => send.messageId);
+      if (local && sql && (yield* mayBeRepeated(sql, replyTo, cut))) continue;
       // A local sender hears it itself, even after it stopped managing the agent.
       const route = yield* resolveRecipient(record, replyTo, local, true);
       if (!route) continue;

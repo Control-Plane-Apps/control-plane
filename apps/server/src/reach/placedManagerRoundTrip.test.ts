@@ -5344,7 +5344,7 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
   const query = yield* ProjectionSnapshotQuery;
   const link = yield* connect(dir);
   // As at a real start: before anything polls or sends.
-  yield* recoverOpenSends(sql, engine, query, store);
+  yield* recoverOpenSends(sql, engine, store);
   let step = 0;
   const tick = TestClock.adjust("1 second").pipe(
     Effect.andThen(DateTime.now),
@@ -5355,7 +5355,9 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
     thread: ThreadId,
     side: Side,
     turn: string | null,
-    status: "running" | "ready" | "starting" | "stopped" | "error" = turn ? "running" : "ready",
+    status: "running" | "ready" | "starting" | "stopped" | "interrupted" | "error" = turn
+      ? "running"
+      : "ready",
   ) =>
     Effect.gen(function* () {
       const createdAt = yield* tick;
@@ -5511,8 +5513,13 @@ for (const tool of ["send", "message"] as const)
       Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
         yield* goOn(home, "continued");
         yield* home.poll;
+        // It may still say the same again in this turn.
+        expect(yield* reports(home)).toHaveLength(0);
+        yield* home.session(coordinator, "home", null);
+        yield* home.poll;
         const told = yield* reports(home);
         expect(told).toHaveLength(1);
+        yield* home.session(coordinator, "home", "next");
         expect(told[0]!.text).toContain("it did not arrive");
         expect(told[0]!.text).toContain("Send it again only if it still applies");
         expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
@@ -5543,7 +5550,7 @@ for (const turn of ["continued", null])
           yield* goOn(home, turn);
           if (turn)
             for (let i = 0; i < 2; i++)
-              expect(yield* tellWorker(home, worker, "send")).toContain("still delivers");
+              expect(yield* tellWorker(home, worker, "send")).toBe("sent");
           yield* home.poll;
           // A failed turn may still turn out to have completed for a while.
           yield* TestClock.adjust("6 minutes");
@@ -5638,15 +5645,96 @@ it.effect("an instruction that arrived before the kill runs once and its result 
       yield* home.poll;
       yield* home.session(worker, "peer", "fix");
       yield* home.poll;
-      expect(yield* tellWorker(home, worker, "send")).toContain("still delivers");
       yield* home.session(worker, "peer", null);
       yield* home.poll;
-      expect(yield* tellWorker(home, worker, "send")).toContain("already reached");
+      // The result waits for this turn to end, so its sender does not know yet.
+      expect(yield* tellWorker(home, worker, "send")).toContain("already delivered");
       expect(yield* reports(home)).toHaveLength(0);
       expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
       expect(yield* home.messages(coordinator, "home", `(threadId ${worker})`)).toHaveLength(2);
       // Refused once, so the sender is never stuck.
       expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+    }, Effect.orDie),
+  ),
+);
+
+for (const order of ["before", "during", "after"] as const)
+  for (const fate of ["arrived", "absent", "absent, turn over", "unknown", "unsent"] as const)
+    it.effect(`a repeat ${order} the startup lookup leaves one outcome, killed (${fate})`, () =>
+      acrossKill(
+        "peer",
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+          const { dispatch } = home.link.peerEngine;
+          const engine = home.link.peerEngine as { dispatch: typeof dispatch };
+          if (fate === "arrived")
+            engine.dispatch = (...args) => dispatch(...args).pipe(Effect.andThen(dead));
+          else if (fate === "unsent") home.link.silent.hang = dead;
+          else home.link.race.next = dead;
+          yield* cutSend(home, worker, "send");
+          engine.dispatch = dispatch;
+        }, Effect.orDie),
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          if (fate === "absent, turn over") yield* goOn(home, null);
+          yield* goOn(home, "continued");
+          if (fate === "unknown") home.link.silent.read = "no evidence";
+          if (order === "after") yield* home.poll;
+          const [answer] = yield* Effect.all(
+            [tellWorker(home, worker, "send"), order === "during" ? home.poll : Effect.void],
+            { concurrency: 2 },
+          );
+          // By then the lookup had sent what never arrived.
+          if (fate === "arrived" || (fate === "absent" && order === "after"))
+            expect(answer).toContain("already delivered");
+          else if (fate === "unknown") expect(answer).toContain("may have arrived");
+          else if (fate !== "absent" || order === "before") expect(answer).toBe("sent");
+          delete home.link.silent.read;
+          yield* home.poll;
+          yield* home.session(worker, "peer", "fix");
+          yield* home.session(worker, "peer", null);
+          yield* home.poll;
+          // Different words were never in question.
+          expect(
+            yield* outcome(
+              home.link.home(home.tools.send({ threadId: worker, message: "Check part three" })),
+            ),
+          ).toBe("sent");
+          yield* home.session(coordinator, "home", null);
+          yield* home.poll;
+          yield* TestClock.adjust("6 minutes");
+          yield* home.poll;
+          expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+          expect(yield* reports(home)).toHaveLength(0);
+        }, Effect.orDie),
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          yield* home.poll;
+          expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+          expect(yield* reports(home)).toHaveLength(0);
+        }, Effect.orDie),
+      ),
+    );
+
+it.effect("the same words go out again once their sender has read the result, killed before", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      const { dispatch } = home.link.peerEngine;
+      const engine = home.link.peerEngine as { dispatch: typeof dispatch };
+      engine.dispatch = (...args) => dispatch(...args).pipe(Effect.andThen(dead));
+      yield* cutSend(home, worker, "send");
+      engine.dispatch = dispatch;
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* goOn(home, "continued");
+      yield* home.session(worker, "peer", "fix");
+      yield* home.session(worker, "peer", null);
+      yield* home.session(coordinator, "home", null);
+      for (let turn = 0; turn < 3; turn++) {
+        yield* home.poll;
+        yield* home.session(coordinator, "home", `read-${turn}`);
+        if (turn < 2) yield* home.session(coordinator, "home", null);
+      }
+      expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(2);
     }, Effect.orDie),
   ),
 );
@@ -5666,6 +5754,11 @@ it.effect("an unreachable machine gives one notice that the message may have arr
         yield* TestClock.adjust("1 minute");
       }
       yield* home.poll;
+      for (let i = 0; i < 2; i++)
+        expect(yield* tellWorker(home, worker, "send")).toContain("may have arrived");
+      expect(yield* reports(home)).toHaveLength(0);
+      yield* home.session(coordinator, "home", null);
+      yield* home.poll;
       const told = yield* reports(home);
       expect(told).toHaveLength(1);
       expect(told[0]!.text).toContain("may have arrived");
@@ -5679,13 +5772,19 @@ const cutLocal = (home: Home, worker: ThreadId) =>
   Effect.gen(function* () {
     yield* home.tick;
     yield* Scope.provide(
-      openSend(home.sql, home.store.get, (detail) => new PeerError({ kind: "rejected", detail }), {
-        sender: coordinator,
-        turnId: TurnId.make("plan"),
-        target: worker,
-        label: "Writer",
-        text: WORDS,
-      }),
+      openSend(
+        home.sql,
+        home.engine,
+        { get: home.store.get, settleCut: () => Effect.succeed("gone") },
+        (detail) => new PeerError({ kind: "rejected", detail }),
+        {
+          sender: coordinator,
+          turnId: TurnId.make("plan"),
+          target: worker,
+          label: "Writer",
+          text: WORDS,
+        },
+      ),
       yield* Scope.make(),
     );
     return yield* claimInstruction(home.sql, home.engine, {
@@ -5712,6 +5811,12 @@ for (const state of ["working", "stopped"] as const)
           });
       }, Effect.orDie),
       Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* home.session(
+          coordinator,
+          "home",
+          null,
+          state === "stopped" ? "stopped" : "interrupted",
+        );
         yield* home.poll;
         const told = yield* reports(home);
         const detail = Option.getOrThrow(yield* home.query.getThreadDetailSnapshot(coordinator));
@@ -5721,6 +5826,7 @@ for (const state of ["working", "stopped"] as const)
         expect(yield* home.messages(worker, "home", WORDS)).toHaveLength(0);
         if (state === "stopped") return;
         // Even in the same turn, which a session can take back.
+        yield* home.session(coordinator, "home", "plan");
         expect(yield* tellWorker(home, worker, "send")).toBe("sent");
         expect(yield* home.messages(worker, "home", WORDS)).toHaveLength(1);
       }, Effect.orDie),

@@ -129,6 +129,7 @@ import {
   resumesAfterRestart,
 } from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
+import { cutSendProjects, reportCutSends } from "./cutSends.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
 import { readServerStart } from "./instructionAge.ts";
@@ -1759,6 +1760,9 @@ export const make = Effect.gen(function* () {
       { id: projectId, title: row.title },
       assistant?.coordinatorThreadId,
     ).pipe(warnOnFailure("dropped messages not reported", { projectId }));
+    yield* reportCutSends(sql, engine, projectId).pipe(
+      warnOnFailure("cut off sends not reported", { projectId }),
+    );
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
     const deliveries = yield* queries.listDeliveries(projectId);
@@ -1913,7 +1917,12 @@ export const make = Effect.gen(function* () {
       if (thread === null) return;
       const project = Option.getOrNull(yield* projects.getById({ projectId: thread.projectId }));
       if (project === null || project.deletedAt !== null) return;
-      if (project.assistant != null || always || (yield* queries.hasHeldDelivery(threadId))) {
+      if (
+        project.assistant != null ||
+        always ||
+        (yield* queries.hasHeldDelivery(threadId)) ||
+        (yield* cutSendProjects(sql, threadId)).length > 0
+      ) {
         yield* enqueue(thread.projectId, terminal);
       }
     });
@@ -2026,10 +2035,16 @@ export const make = Effect.gen(function* () {
           const rows = yield* projects.listAll();
           const withMarker = rows.filter((row) => row.deletedAt === null && row.assistant != null);
           const withHeld = yield* queries.listProjectsWithHeldDeliveries();
+          const withCut = yield* cutSendProjects(sql);
           for (const { projectId } of yield* closedQuestions(sql, "everywhere"))
             closing.add(projectId);
           yield* Effect.forEach(
-            [...withMarker.map((row) => row.projectId), ...withHeld, ...closing],
+            [
+              ...withMarker.map((row) => row.projectId),
+              ...withHeld,
+              ...withCut.map((row) => row.projectId),
+              ...closing,
+            ],
             (id) => enqueue(id),
             {
               discard: true,

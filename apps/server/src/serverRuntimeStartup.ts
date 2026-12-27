@@ -1314,7 +1314,6 @@ export const make = (options?: StartupOptions) =>
           yield* recoverOpenSends(
             sql.value,
             yield* OrchestrationEngine.OrchestrationEngineService,
-            yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery,
             agents.value,
           );
         }).pipe(

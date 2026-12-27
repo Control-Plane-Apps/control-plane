@@ -6,7 +6,7 @@
  * Each send has a row from before its claim until its call ends. What a start finds here
  * is therefore exactly what the last exit cut off, and is settled once: a message that may
  * have left goes back to the queue, which looks it up on its machine before anything else,
- * and one that never left is reported to its sender.
+ * and one that never left is reported to its sender, unless the sender says it again first.
  */
 import {
   CommandId,
@@ -27,11 +27,17 @@ import type {
   RemoteAgentRecord,
   RemoteAgentStoreShape,
 } from "../../../agentMachines/RemoteAgentStore.ts";
-import { writeDeliveryReport } from "../../../orchestration/deliveryReport.ts";
-import { failedSendId } from "../../../orchestration/resultHandover.ts";
+import type { CutSend } from "../../../agentMachines/RemoteAgents.ts";
+import { AGENT_DELIVERY_START_PREFIX, agentPushId } from "../../../orchestration/agentProtocol.ts";
+import {
+  owesReport,
+  removeSend,
+  type SendRow,
+  sendRows,
+  withSenderLock,
+} from "../../../orchestration/cutSends.ts";
+import { failedSendId, supersededId } from "../../../orchestration/resultHandover.ts";
 import type { OrchestrationEngineShape } from "../../../orchestration/Services/OrchestrationEngine.ts";
-import type { ProjectionSnapshotQueryShape } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { quoteMessage } from "../../../orchestration/undeliveredSends.ts";
 import { instructionDigest, releaseInstruction } from "./instructionClaim.ts";
 
 const QueueEntry = Schema.fromJsonString(RemoteAgentQueuedSend);
@@ -50,6 +56,17 @@ export interface OpenSend {
   /** Marks a send that goes on after its call, which then has to run `close` itself. */
   readonly detach: () => void;
   readonly close: Effect.Effect<void>;
+  /** The same words of a send that a crash cut off still go out, so this one must not. */
+  readonly waits?: boolean;
+}
+
+export interface CutSendLookup<E> {
+  readonly get: (target: ThreadId) => Effect.Effect<Option.Option<RemoteAgentRecord>, E>;
+  readonly settleCut: (
+    target: ThreadId,
+    messageId: string,
+    unqueued: boolean,
+  ) => Effect.Effect<CutSend, E>;
 }
 
 export const untrackedSend: OpenSend = {
@@ -58,36 +75,115 @@ export const untrackedSend: OpenSend = {
   close: Effect.void,
 };
 
-interface SendRow {
-  readonly sendId: string;
-  readonly senderId: ThreadId;
-  readonly turnId: TurnId | null;
-  readonly targetId: ThreadId;
-  readonly label: string;
-  readonly text: string;
-  readonly createdAt: string;
-  readonly messageId: string | null;
-  readonly entry: string | null;
-  readonly cutAt: string | null;
-}
+/** Frees what the send claimed, so its sender may say or answer the same again. */
+const releaseClaims = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  engine: OrchestrationEngineShape,
+  row: SendRow,
+) {
+  const now = yield* DateTime.now;
+  if (!row.turnId) return;
+  const key = yield* instructionDigest([row.senderId, row.targetId, row.turnId, row.text]);
+  const claims = yield* sql<{
+    id: EventId;
+    kind: string;
+    question: string | null;
+    assignment: string | null;
+  }>`SELECT a.activity_id AS id, a.kind, m.message_id AS question,
+      json_extract(m.source_json,'$.clarificationOf') AS assignment
+    FROM projection_thread_activities a
+    LEFT JOIN projection_thread_messages m
+      ON m.message_id=json_extract(a.payload_json,'$.question')
+    WHERE a.thread_id=${row.senderId} AND a.turn_id=${row.turnId}
+      AND a.created_at>=${row.createdAt}
+      AND a.kind IN ('agent-instruction.claim','agent-instruction.sent','agent-reply.revision',
+        'agent-reply.resume','agent-reply.clarification')
+      AND json_extract(a.payload_json,'$.target')=${row.targetId}
+      AND coalesce(json_extract(a.payload_json,'$.key'),json_extract(a.payload_json,'$.step'),
+        ${key})=${key}`;
+  for (const claim of claims) {
+    if (claim.kind === "agent-instruction.claim") {
+      yield* releaseInstruction(engine, row.senderId, claim.id, row.turnId);
+      continue;
+    }
+    const clarification = claim.kind === "agent-reply.clarification";
+    const id = `${clarification ? "cp-clarification-refused:" : "cp-reply-refused:"}${claim.id}`;
+    const createdAt = DateTime.formatIso(now);
+    yield* engine.dispatch({
+      type: "thread.activity.append",
+      threadId: row.senderId,
+      commandId: CommandId.make(id),
+      createdAt,
+      activity: {
+        id: EventId.make(id),
+        kind: clarification ? "agent-reply.clarification-refused" : "agent-reply.refused",
+        tone: "info",
+        summary: "Answer not sent before a restart",
+        payload: clarification
+          ? { target: row.targetId, question: claim.question, assignment: claim.assignment }
+          : { claim: claim.id },
+        turnId: row.turnId,
+        createdAt,
+      },
+    });
+  }
+});
 
-const rows = (sql: SqlClient.SqlClient) => sql<SendRow>`
-  SELECT send_id AS "sendId", sender_id AS "senderId", turn_id AS "turnId",
-    target_id AS "targetId", target_label AS label, text, created_at AS "createdAt",
-    message_id AS "messageId", queue_entry AS entry, cut_at AS "cutAt"
-  FROM open_sends`;
-
-const remove = (sql: SqlClient.SqlClient, sendId: string) =>
-  sql`DELETE FROM open_sends WHERE send_id=${sendId}`.pipe(Effect.asVoid);
+/** What became of a cut send, for a sender that says the same again. */
+const settleRepeat = Effect.fnUntraced(function* <E, F>(
+  sql: SqlClient.SqlClient,
+  engine: OrchestrationEngineShape,
+  remote: CutSendLookup<E>,
+  refuse: (detail: string) => F,
+  row: SendRow,
+  now: number,
+) {
+  const arrived = refuse(
+    `These words were already delivered to "${row.label}" before Control Plane restarted. Nothing was sent now. Send them again only if you want it done twice.`,
+  );
+  const { messageId } = row;
+  if (messageId === null) return "free" as const;
+  const found = Option.isSome(yield* remote.get(row.targetId))
+    ? yield* remote.settleCut(row.targetId, messageId, row.entry !== null)
+    : "gone";
+  if (found === "waits") return "waits" as const;
+  if (found === "unknown")
+    return yield* Effect.fail(
+      refuse(
+        `Control Plane restarted while it sent these words to "${row.label}". They may have arrived, and its machine cannot confirm it now. Nothing was sent now. Check with cp_agent_read. You get the result, or one report.`,
+      ),
+    );
+  if (found === "absent") {
+    yield* releaseClaims(sql, engine, row);
+    return "free" as const;
+  }
+  yield* removeSend(sql, row.sendId);
+  if (found === "arrived") return yield* Effect.fail(arrived);
+  if (row.cutAt === null || now - Date.parse(row.cutAt) > REPEAT_WINDOW_MS) return "free" as const;
+  // Its sender knows the outcome once it was told of a failure or began to read the result.
+  const [known] = yield* sql`SELECT 1 WHERE EXISTS (SELECT 1 FROM orchestration_command_receipts
+      WHERE command_id IN (${failedSendId(messageId)},${supersededId(messageId)}) AND status='accepted')
+    OR EXISTS (SELECT 1 FROM projection_thread_activities WHERE thread_id=${row.targetId}
+      AND kind IN ('agent-send.dropped','provider.turn.start.failed')
+      AND ${messageId} IN (json_extract(payload_json,'$.messageId'),
+        json_extract(payload_json,'$.requestId')))
+    OR EXISTS (SELECT 1 FROM projection_thread_messages m
+      JOIN orchestration_command_receipts started
+        ON started.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id AND started.status='accepted'
+      WHERE m.thread_id=${row.senderId} AND m.created_at>=${row.createdAt}
+        AND instr(m.message_id,${agentPushId(row.targetId, messageId)})=1)`;
+  return known ? ("free" as const) : yield* Effect.fail(arrived);
+});
 
 /**
- * Opens the row of one send for as long as the scope lives. The words of a send that a
- * restart cut off are refused while it is unsettled, and once more if it did arrive: its
- * sender never got an answer and would send them a second time.
+ * Opens the row of one send for as long as the scope lives. If a crash cut off the same
+ * words to the same agent, that send is settled first: it still goes out itself (`waits`),
+ * it is refused because it arrived or may have, or this one takes its place.
  */
 export const openSend = Effect.fn("openSend")(function* <E, F>(
   sql: SqlClient.SqlClient,
-  find: (target: ThreadId) => Effect.Effect<Option.Option<RemoteAgentRecord>, E>,
+  engine: OrchestrationEngineShape,
+  remote: CutSendLookup<E>,
   refuse: (detail: string) => F,
   send: {
     readonly sender: ThreadId;
@@ -99,46 +195,43 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
 ) {
   const text = send.text.trim();
   const now = yield* DateTime.now;
-  for (const row of yield* rows(sql)) {
-    if (row.cutAt === null || row.senderId !== send.sender) continue;
-    if (row.targetId !== send.target || row.text !== text) continue;
-    const waiting = Option.getOrUndefined(yield* find(send.target))?.queuedSends.some(
-      ({ messageId }) => messageId === row.messageId,
-    );
-    if (waiting)
-      return yield* Effect.fail(
-        refuse(
-          `Control Plane restarted while it sent these words to "${send.label}", and still delivers that message. You get its result, or one report if it did not arrive. Nothing was sent now.`,
-        ),
-      );
-    yield* remove(sql, row.sendId);
-    if (DateTime.toEpochMillis(now) - Date.parse(row.cutAt) > REPEAT_WINDOW_MS) continue;
-    const [ended] = yield* sql`SELECT 1 WHERE EXISTS (SELECT 1 FROM orchestration_command_receipts
-        WHERE command_id=${failedSendId(row.messageId ?? "")} AND status='accepted')
-      OR EXISTS (SELECT 1 FROM projection_thread_activities WHERE thread_id=${send.target}
-        AND kind IN ('agent-send.dropped','provider.turn.start.failed')
-        AND ${row.messageId} IN (json_extract(payload_json,'$.messageId'),
-          json_extract(payload_json,'$.requestId')))`;
-    if (!ended)
-      return yield* Effect.fail(
-        refuse(
-          `These words already reached "${send.label}" before Control Plane restarted. Nothing was sent now. Send them again only if you want it done twice.`,
-        ),
-      );
-  }
   const sendId = yield* (yield* Crypto.Crypto).randomUUIDv4.pipe(Effect.orDie);
   let detached = false;
-  const close = remove(sql, sendId).pipe(
+  const close = removeSend(sql, sendId).pipe(
     Effect.catchCause((cause) =>
       Effect.logWarning("finished send not closed", { cause: String(cause) }),
     ),
   );
-  yield* Effect.acquireRelease(
-    sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,created_at)
-      VALUES (${sendId},${send.sender},${send.turnId},${send.target},${send.label},${text},
-        ${DateTime.formatIso(now)})`,
-    () => Effect.suspend(() => (detached ? Effect.void : close)),
+  const waits = yield* withSenderLock(
+    send.sender,
+    Effect.gen(function* () {
+      const replaced: string[] = [];
+      for (const row of yield* sendRows(sql)) {
+        if (row.cutAt === null || row.senderId !== send.sender) continue;
+        if (row.targetId !== send.target || row.text !== text) continue;
+        const settled = yield* settleRepeat(
+          sql,
+          engine,
+          remote,
+          refuse,
+          row,
+          DateTime.toEpochMillis(now),
+        );
+        if (settled === "waits") return true;
+        replaced.push(row.sendId);
+      }
+      yield* Effect.acquireRelease(
+        sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,created_at)
+          VALUES (${sendId},${send.sender},${send.turnId},${send.target},${send.label},${text},
+            ${DateTime.formatIso(now)})`,
+        () => Effect.suspend(() => (detached ? Effect.void : close)),
+      );
+      // Only now: until here a crash still leaves the first attempt to report.
+      for (const id of replaced) yield* removeSend(sql, id);
+      return false;
+    }),
   );
+  if (waits) return { ...untrackedSend, waits } satisfies OpenSend as OpenSend;
   return {
     leaving: (messageId, entry) =>
       sql`UPDATE open_sends SET message_id=${messageId},
@@ -149,7 +242,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
       detached = true;
     },
     close,
-  } satisfies OpenSend;
+  } satisfies OpenSend as OpenSend;
 });
 
 /** Whether the registry already keeps this message, so its queue or its request settles it. */
@@ -161,101 +254,43 @@ const keeps = (record: RemoteAgentRecord, id: string) =>
 
 /**
  * Settles what the last exit cut off. Runs before anything polls, starts or sends, and
- * asks no other machine itself. The row goes last and every notice has a fixed id, so a
- * crash in here repeats nothing.
+ * asks no other machine itself. It writes no report: the first pass of the completion
+ * reactor does, once the sender is no longer in a turn.
  */
 export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,
-  snapshots: Pick<ProjectionSnapshotQueryShape, "getThreadShellById">,
   store: Pick<RemoteAgentStoreShape, "get" | "update">,
 ) {
   const now = yield* DateTime.now;
 
-  /** Frees what the send claimed, so its sender may say or answer the same again. */
-  const release = Effect.fnUntraced(function* (row: SendRow) {
-    if (!row.turnId) return;
-    const key = yield* instructionDigest([row.senderId, row.targetId, row.turnId, row.text]);
-    const claims = yield* sql<{
-      id: EventId;
-      kind: string;
-      question: string | null;
-      assignment: string | null;
-    }>`SELECT a.activity_id AS id, a.kind, m.message_id AS question,
-        json_extract(m.source_json,'$.clarificationOf') AS assignment
-      FROM projection_thread_activities a
-      LEFT JOIN projection_thread_messages m
-        ON m.message_id=json_extract(a.payload_json,'$.question')
-      WHERE a.thread_id=${row.senderId} AND a.turn_id=${row.turnId}
-        AND a.created_at>=${row.createdAt}
-        AND a.kind IN ('agent-instruction.claim','agent-instruction.sent','agent-reply.revision',
-          'agent-reply.resume','agent-reply.clarification')
-        AND json_extract(a.payload_json,'$.target')=${row.targetId}
-        AND coalesce(json_extract(a.payload_json,'$.key'),json_extract(a.payload_json,'$.step'),
-          ${key})=${key}`;
-    for (const claim of claims) {
-      if (claim.kind === "agent-instruction.claim") {
-        yield* releaseInstruction(engine, row.senderId, claim.id, row.turnId);
-        continue;
-      }
-      const clarification = claim.kind === "agent-reply.clarification";
-      const id = `${clarification ? "cp-clarification-refused:" : "cp-reply-refused:"}${claim.id}`;
-      const createdAt = DateTime.formatIso(now);
-      yield* engine.dispatch({
-        type: "thread.activity.append",
-        threadId: row.senderId,
-        commandId: CommandId.make(id),
-        createdAt,
-        activity: {
-          id: EventId.make(id),
-          kind: clarification ? "agent-reply.clarification-refused" : "agent-reply.refused",
-          tone: "info",
-          summary: "Answer not sent before a restart",
-          payload: clarification
-            ? { target: row.targetId, question: claim.question, assignment: claim.assignment }
-            : { claim: claim.id },
-          turnId: row.turnId,
-          createdAt,
-        },
-      });
-    }
-  });
-
-  const report = (row: SendRow, arrived: "no" | "unknown") =>
-    writeDeliveryReport(engine, snapshots, {
-      threadId: row.senderId,
-      sendId: row.sendId,
-      text: `Delivery report for your earlier message to "${row.label}" (threadId ${row.targetId}), sent ${row.createdAt}: ${
-        arrived === "no"
-          ? "it did not arrive, because Control Plane restarted before it was sent. Send it again only if it still applies."
-          : "it may have arrived. Control Plane restarted while it was sent. Check with cp_agent_read before you send it again."
-      }\n\nMessage: ${quoteMessage(row.text)}`,
-    }).pipe(Effect.andThen(remove(sql, row.sendId)));
-
   const settle = Effect.fnUntraced(function* (row: SendRow) {
     if (row.cutAt !== null) {
-      if (DateTime.toEpochMillis(now) - Date.parse(row.cutAt) > REPEAT_WINDOW_MS)
-        yield* remove(sql, row.sendId);
+      if (
+        !owesReport(row) &&
+        DateTime.toEpochMillis(now) - Date.parse(row.cutAt) > REPEAT_WINDOW_MS
+      )
+        yield* removeSend(sql, row.sendId);
       return;
     }
     const { messageId } = row;
-    if (messageId === null) {
-      yield* release(row);
-      return yield* report(row, "no");
-    }
-    const keep = sql`UPDATE open_sends SET cut_at=${DateTime.formatIso(now)}
-      WHERE send_id=${row.sendId}`.pipe(Effect.asVoid);
+    const cut = (what: "kept" | "unsent" | "unknown") =>
+      sql`UPDATE open_sends SET cut_at=${DateTime.formatIso(now)},
+          message_id=${what === "unsent" ? null : messageId},
+          queue_entry=${what === "unknown" ? (row.entry ?? "") : null}
+        WHERE send_id=${row.sendId}`.pipe(Effect.asVoid);
+    const unsent = releaseClaims(sql, engine, row).pipe(Effect.andThen(cut("unsent")));
+    if (messageId === null) return yield* unsent;
     const record = Option.getOrUndefined(yield* store.get(row.targetId));
     if (record === undefined) {
       const [stored] = yield* sql`SELECT 1 FROM projection_thread_messages
         WHERE message_id=${messageId}`;
-      if (stored) return yield* keep;
+      if (stored) return yield* cut("kept");
       // One transaction stores a message on this server, so nothing of it exists.
       const [here] = yield* sql`SELECT 1 FROM projection_threads WHERE thread_id=${row.targetId}`;
-      if (here) yield* release(row);
-      return yield* report(row, here ? "no" : "unknown");
+      return yield* here ? unsent : cut("unknown");
     }
-    if (keeps(record, messageId)) return yield* keep;
+    if (keeps(record, messageId)) return yield* cut("kept");
     const entry = Option.getOrUndefined(decodeEntry(row.entry));
     const saved =
       entry &&
@@ -275,10 +310,10 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
               },
         ),
       );
-    return yield* saved && keeps(saved, messageId) ? keep : report(row, "unknown");
+    return yield* cut(saved && keeps(saved, messageId) ? "kept" : "unknown");
   });
 
-  for (const row of yield* rows(sql))
+  for (const row of yield* sendRows(sql))
     yield* settle(row).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("cut off send not settled", { cause: String(cause) }),

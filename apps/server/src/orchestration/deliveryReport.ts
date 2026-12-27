@@ -26,10 +26,25 @@ export const writeDeliveryReport = (
       yield* snapshots.getThreadShellById(ThreadId.make(report.threadId)),
     );
     if (recipient === undefined || recipient.archivedAt != null) return null;
-    const threadId = recipient.id;
+    const quiet = recipient.sessionStop === "requested" || recipient.settledAt != null;
+    yield* appendDeliveryReport(engine, { threadId: recipient.id, sendId, text, quiet });
+    return quiet ? null : recipient.projectId;
+  });
+
+/** Stores a report under its fixed id. A quiet one only shows and starts no turn. */
+export const appendDeliveryReport = (
+  engine: Pick<OrchestrationEngineShape, "dispatch">,
+  report: {
+    readonly threadId: ThreadId;
+    readonly sendId: string;
+    readonly text: string;
+    readonly quiet: boolean;
+  },
+) =>
+  Effect.gen(function* () {
+    const { threadId, sendId, text, quiet } = report;
     const id = deliveryReportId(threadId, sendId);
     const createdAt = DateTime.formatIso(yield* DateTime.now);
-    const quiet = recipient.sessionStop === "requested" || recipient.settledAt != null;
     const command = { commandId: CommandId.make(id), threadId, createdAt };
     yield* engine
       .dispatch(
@@ -63,5 +78,4 @@ export const writeDeliveryReport = (
           Effect.logWarning("delivery report rejected", { id, detail: error.message }),
         ),
       );
-    return quiet ? null : recipient.projectId;
   });

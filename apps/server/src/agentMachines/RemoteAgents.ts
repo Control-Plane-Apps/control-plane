@@ -66,6 +66,7 @@ import {
   type PeerCommand,
   TURN_DISPATCH_TIMEOUT,
 } from "./AgentMachineClient.ts";
+import { findAttempt } from "./attemptedResult.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { holdKind, observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import {
@@ -657,7 +658,22 @@ export interface RemoteAgentsShape {
     view: PeerThreadView,
     reason: string,
   ) => Effect.Effect<void, RemoteAgentError>;
+  /**
+   * Looks up a send that a crash cut off, for a sender that repeats it. `unqueued` says
+   * that no queue has it, so only its machine can tell.
+   */
+  readonly settleCut: (
+    threadId: ThreadId,
+    messageId: string,
+    unqueued: boolean,
+  ) => Effect.Effect<CutSend, RemoteAgentError>;
 }
+
+/**
+ * `waits`: it did not arrive, and the queue sends it under its own id. `absent`: it did
+ * not arrive, and is out of the queue for good. `gone`: it left the queue before this.
+ */
+export type CutSend = "arrived" | "waits" | "absent" | "unknown" | "gone";
 
 export class RemoteAgents extends Context.Service<RemoteAgents, RemoteAgentsShape>()(
   "t3/agentMachines/RemoteAgents",
@@ -3598,6 +3614,71 @@ const make = Effect.gen(function* () {
       });
     });
 
+  const settleCut = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    messageId: string,
+    unqueued: boolean,
+  ): Effect.fn.Return<CutSend, RemoteAgentError> {
+    const record = Option.getOrUndefined(
+      yield* store.get(threadId).pipe(Effect.mapError(storeFailed)),
+    );
+    if (!record) return "unknown";
+    if (record.inFlight?.messageId === messageId) return "arrived";
+    const entry = record.queuedSends.find((send) => send.messageId === messageId);
+    if (!entry && !unqueued) return "gone";
+    const detail = Option.getOrUndefined(
+      yield* readView(record, 16, messageId).pipe(Effect.orElseSucceed(() => Option.none())),
+    );
+    if (
+      !detail ||
+      detail.thread.projectId !== record.peerProjectId ||
+      detail.thread.createdAt !== (record.peerCreatedAt ?? record.createdAt)
+    )
+      return "unknown";
+    if (
+      detail.thread.messages.some((message) => message.id === messageId) ||
+      detail.page?.agentTurns?.some((turn) => turn.requestId === messageId)
+    )
+      return "arrived";
+    if (detail.page?.uncommittedDecision !== messageId) {
+      // It may be older than the turns above, or its machine cannot prove absence.
+      const found = entry
+        ? yield* findAttempt(machines, record, entry).pipe(Effect.orElseSucceed(() => null))
+        : null;
+      return found === "arrived" ? "arrived" : "unknown";
+    }
+    if (!entry) return "absent";
+    // The queue keeps the id, so even a request that is still on its way arrives once.
+    const { settledAt } = detail.thread;
+    const claim = instructionClaim(record, entry);
+    const own = managerClaim(record, entry);
+    const refusal = yield* (
+      claim !== null
+        ? instructionRefusal(sql, claim, entry.replyTo, threadId, true, record.homeProjectId)
+        : own !== null
+          ? managerTurnUndone(sql, own, entry.replyTo)
+          : Effect.succeed(null)
+    ).pipe(Effect.mapError(storeFailed));
+    if (
+      !entry.failure &&
+      !entry.superseded &&
+      !entry.handover &&
+      !refusal?.final &&
+      (settledAt === null || record.queuedSends.some((send) => send.wakes === settledAt))
+    )
+      return "waits";
+    const saved = yield* store
+      .update(threadId, (latest) => ({
+        ...latest,
+        queuedSends: latest.queuedSends.filter((send) => send.messageId !== messageId),
+        ...(latest.peerReceipts
+          ? { peerReceipts: latest.peerReceipts.filter((item) => item.messageId !== messageId) }
+          : {}),
+      }))
+      .pipe(Effect.mapError(storeFailed));
+    return Option.isSome(saved) ? "absent" : "unknown";
+  });
+
   return {
     plan,
     launching,
@@ -3895,6 +3976,8 @@ const make = Effect.gen(function* () {
         record.homeProjectId,
         withRemoteAgentLock(record.threadId, failHead(record, view, { reason })),
       ),
+    settleCut: (threadId, messageId, unqueued) =>
+      withRemoteAgentLock(threadId, settleCut(threadId, messageId, unqueued)),
   } satisfies RemoteAgentsShape;
 });
 

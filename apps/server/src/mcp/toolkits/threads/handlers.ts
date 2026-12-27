@@ -430,7 +430,8 @@ const make = Effect.gen(function* () {
         return untrackedSend;
       return yield* openSend(
         sql,
-        remote.get,
+        engine,
+        remote,
         (detail) => new ThreadSendFailedError({ detail, cause: new Error(detail) }),
         {
           sender: sender.id,
@@ -1731,6 +1732,12 @@ const make = Effect.gen(function* () {
       { id: ThreadId.make(record.threadId), title: record.title },
       input.message,
     );
+    if (open.waits)
+      return {
+        threadId: ThreadId.make(record.threadId),
+        threadTitle: record.title,
+        queued: true,
+      };
     const reply = yield* resolveReply(sender, ThreadId.make(record.threadId), record.title, {
       instruction:
         sql &&
@@ -2834,6 +2841,15 @@ const make = Effect.gen(function* () {
     // The home of a placed agent has its own record of what is sent through it.
     const open =
       prepared?.open ?? (agent ? yield* trackSend(sender, agent, message) : untrackedSend);
+    if (open.waits && target.kind === "remote")
+      return {
+        threadId: ThreadId.make(target.record.threadId),
+        title: target.record.title,
+        queued: true,
+        duplicate: true,
+        coordinatorNotified: false,
+        machine: target.record.machineLabel,
+      };
     const placed =
       target.kind === "home" && sql ? yield* verifiedRemoteManager(sql, sender.id) : undefined;
     const spoken = claimed
