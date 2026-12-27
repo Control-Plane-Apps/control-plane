@@ -157,6 +157,7 @@ interface CommandEnvelope {
   additionalAgentResults: readonly MessageId[];
   handedOver: { readonly from: ThreadId; readonly claim: string } | undefined;
   canceledPushSequence: number | undefined;
+  onlyIf: NonNullable<Parameters<OrchestrationEngineShape["dispatch"]>[1]>["onlyIf"];
   resendsWaitingStart: boolean;
   unansweredStart: boolean;
   restartPreparation: NonNullable<
@@ -1298,6 +1299,13 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                   projectId: envelope.command.projectId,
                 });
               }
+              if (envelope.onlyIf && !(yield* envelope.onlyIf))
+                return {
+                  committedEvents: [],
+                  attachmentCleanups: [],
+                  lastSequence: dispatchStartSequence,
+                  stagedReadModel: null,
+                } as const;
               // A forked send can observe Stop just before another turn starts.
               // Recheck ownership in the transaction that would publish ready.
               if (
@@ -2000,6 +2008,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           additionalAgentResults: options?.additionalAgentResults ?? [],
           handedOver: options?.handedOver,
           canceledPushSequence: options?.canceledPushSequence,
+          onlyIf: options?.onlyIf,
           resendsWaitingStart: options?.resendsWaitingStart === true,
           unansweredStart: options?.unansweredStart === true,
           restartPreparation: options?.restartPreparation,

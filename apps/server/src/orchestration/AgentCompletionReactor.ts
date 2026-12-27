@@ -60,6 +60,7 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
@@ -68,6 +69,7 @@ import {
   type RemoteAgentRecord,
 } from "../agentMachines/RemoteAgentStore.ts";
 import { withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
+import type { ProjectionRepositoryError } from "../persistence/Errors.ts";
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadActivityRepositoryLive } from "../persistence/Layers/ProjectionThreadActivities.ts";
 import { ProjectionThreadRepositoryLive } from "../persistence/Layers/ProjectionThreads.ts";
@@ -103,6 +105,7 @@ import {
   agentPushId,
   isDeliveryReport,
   isUndeliveredReport,
+  AGENT_QUEUED_START_GRACE_MS,
 } from "./agentProtocol.ts";
 import {
   followsDeliveryStart,
@@ -136,6 +139,7 @@ import { agentStartBlock } from "./sessionStop.ts";
 import { readServerStart } from "./instructionAge.ts";
 import { makeUndeliveredSends, stopsReportedAfter } from "./undeliveredSends.ts";
 import {
+  isAbandonedStart,
   recoverWaitingStarts,
   reportUnconfirmedStarts,
   type DeferredStarts,
@@ -1322,6 +1326,7 @@ export const make = Effect.gen(function* () {
     commandId: string,
     createdAt: string,
     additionalAgentResults: readonly MessageId[],
+    onlyIf: Effect.Effect<boolean, ProjectionRepositoryError | SqlError>,
   ) =>
     engine.dispatch(
       {
@@ -1340,7 +1345,7 @@ export const make = Effect.gen(function* () {
         interactionMode: delivery.interactionMode,
         createdAt,
       },
-      { additionalAgentResults },
+      { additionalAgentResults, onlyIf },
     );
 
   // A held request may outlive a manager assignment or a coordinator change.
@@ -1487,6 +1492,8 @@ export const make = Effect.gen(function* () {
   const ran = new Set<ThreadId>();
   // Projects with a thread that closed while it had a question to answer.
   const closing = new Set<ProjectId>();
+  // When this server first saw a delivery wait behind another start.
+  const heldBehindStart = new Map<MessageId, number>();
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
     projectId: ProjectId,
@@ -1495,11 +1502,40 @@ export const make = Effect.gen(function* () {
     deliveries: ReadonlyArray<AgentDelivery>,
   ) {
     const createdAt = yield* nowIso;
-    const [session, pendingStart] = yield* Effect.all([
-      sessions.getByThreadId({ threadId: recipientId }),
-      turns.getPendingTurnStartByThreadId({ threadId: recipientId }),
-    ]);
-    if (!isDeliveryIdle(Option.getOrNull(session), Option.getOrNull(pendingStart), createdAt)) {
+    /** Null once a delivery may start, else whether only a start that waits is in its way. */
+    const inTheWay = Effect.gen(function* () {
+      const session = Option.getOrNull(yield* sessions.getByThreadId({ threadId: recipientId }));
+      const start = Option.getOrNull(
+        yield* turns.getPendingTurnStartByThreadId({ threadId: recipientId }),
+      );
+      if (isDeliveryIdle(session, start, createdAt)) return null;
+      if (start === null || !isDeliveryIdle(session, null, createdAt)) return "turn" as const;
+      // Counted from here on: after a restart its own turn may still resume.
+      const now = Date.parse(createdAt);
+      const waitedLong =
+        now - Date.parse(start.requestedAt) > AGENT_QUEUED_START_GRACE_MS &&
+        deliveries.some(
+          ({ messageId }) =>
+            now - (heldBehindStart.get(messageId) ?? now) > AGENT_QUEUED_START_GRACE_MS,
+        );
+      return waitedLong && (yield* isAbandonedStart(sql, recipientId, start.messageId))
+        ? null
+        : ("start" as const);
+    });
+    const blocked = yield* inTheWay;
+    if (blocked) {
+      // The end of a turn starts a pass. Nothing may follow a start that no turn takes.
+      if (blocked === "start") {
+        parkedDeliveries.add(projectId);
+        for (const { messageId, handled } of deliveries) {
+          if (handled || heldBehindStart.has(messageId)) continue;
+          heldBehindStart.set(messageId, Date.parse(createdAt));
+          yield* Effect.logInfo("agent delivery waits behind another start", {
+            threadId: recipientId,
+            messageId,
+          });
+        }
+      }
       return;
     }
     // A resumed turn reports ready before it runs. Its end starts a pass, and the
@@ -1582,7 +1618,15 @@ export const make = Effect.gen(function* () {
         const deferred = head.deferredSequence;
         if (deferred !== null && cooling.has(head.messageId)) return;
         const id = deferred !== null ? REGISTRY_RETRY_PREFIX + deferred : commandId(head.messageId);
-        const refused = yield* startDelivery(head, id, createdAt, followers).pipe(
+        // The user can write while this pass still reads. Their message goes first.
+        let overtaken = false;
+        const stillFree = inTheWay.pipe(
+          Effect.map((reason) => {
+            overtaken = reason !== null;
+            return !overtaken;
+          }),
+        );
+        const refused = yield* startDelivery(head, id, createdAt, followers, stillFree).pipe(
           Effect.as(undefined),
           Effect.tapError((error) =>
             error._tag === "AgentCapacityDeferred" &&
@@ -1621,6 +1665,11 @@ export const make = Effect.gen(function* () {
           if (!ended.length) waiting = refused;
           continue;
         }
+        if (overtaken) {
+          parkedDeliveries.add(projectId);
+          return;
+        }
+        for (const messageId of [head.messageId, ...followers]) heldBehindStart.delete(messageId);
         if (head.started) {
           cooling.add(head.messageId);
           yield* Effect.sleep("5 seconds").pipe(

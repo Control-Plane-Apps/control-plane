@@ -182,10 +182,30 @@ export const markAccepted = (
     const own = sql`thread_id = ${start.threadId} AND message_id = ${start.messageId}
       AND sequence = ${start.sequence}`;
     yield* sql`UPDATE waiting_turn_starts SET accepted_turn = ${turnId} WHERE ${own}`;
-    if (!receiptFollows)
-      yield* sql`DELETE FROM waiting_turn_starts WHERE ${own} AND EXISTS (
-        SELECT 1 FROM projection_turns WHERE thread_id = ${start.threadId} AND turn_id = ${turnId})`;
+    if (receiptFollows) return;
+    // A turn takes its message when it starts to run. One that still waits then joined
+    // a turn that was running, so none will ever take it. It must not hold up others.
+    yield* sql`DELETE FROM projection_turns WHERE thread_id = ${start.threadId}
+      AND turn_id IS NULL AND state = 'pending' AND checkpoint_turn_count IS NULL
+      AND pending_message_id = ${start.messageId}
+      AND EXISTS (SELECT 1 FROM projection_turns ran
+        WHERE ran.thread_id = ${start.threadId} AND ran.turn_id = ${turnId}
+          AND (ran.state <> 'running' OR EXISTS (SELECT 1 FROM projection_thread_sessions s
+            WHERE s.thread_id = ran.thread_id AND s.status = 'running'
+              AND s.active_turn_id = ran.turn_id)))`;
+    yield* sql`DELETE FROM waiting_turn_starts WHERE ${own} AND EXISTS (
+      SELECT 1 FROM projection_turns WHERE thread_id = ${start.threadId} AND turn_id = ${turnId})`;
   });
+
+/**
+ * Whether nothing will start this message any more: its outcome is known, or the provider
+ * took it and no turn followed. Only for one that has waited long in an idle thread.
+ */
+export const isAbandonedStart = (sql: SqlClient.SqlClient, threadId: string, messageId: string) =>
+  sql`SELECT 1 FROM waiting_turn_starts WHERE thread_id = ${threadId}
+    AND message_id = ${messageId} AND accepted_turn IS NULL`.pipe(
+    Effect.map((rows) => rows.length === 0),
+  );
 
 interface WaitingRow {
   readonly threadId: ThreadId;

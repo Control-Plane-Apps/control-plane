@@ -621,6 +621,8 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** Skip the write if the thread got a newer start or Stop after this event. */
     readonly unlessNewerThan?: number | undefined;
+    /** Skip the write while the thread runs a turn, whatever the caller read before. */
+    readonly unlessRunning?: true;
   }) =>
     serverCommandId("provider-session-set").pipe(
       Effect.flatMap((commandId) =>
@@ -632,9 +634,15 @@ const make = Effect.gen(function* () {
             session: input.session,
             createdAt: input.createdAt,
           },
-          input.unlessNewerThan === undefined
-            ? undefined
-            : { canceledPushSequence: input.unlessNewerThan },
+          input.unlessRunning
+            ? {
+                onlyIf: sql`SELECT 1 FROM projection_thread_sessions
+                  WHERE thread_id = ${input.threadId} AND status = 'running'
+                    AND active_turn_id IS NOT NULL`.pipe(Effect.map((rows) => !rows.length)),
+              }
+            : input.unlessNewerThan === undefined
+              ? undefined
+              : { canceledPushSequence: input.unlessNewerThan },
         ),
       ),
     );
@@ -1326,6 +1334,8 @@ const make = Effect.gen(function* () {
           updatedAt: createdAt,
         },
         createdAt,
+        // An earlier message can start its turn while this one is prepared.
+        unlessRunning: true,
       });
     }
     // A handoff starts a fresh session, so in-session model rules don't apply to it.

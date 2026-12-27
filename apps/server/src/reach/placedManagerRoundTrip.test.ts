@@ -3563,8 +3563,6 @@ for (const on of TEAMS) {
           expect(yield* limitNotices(team)).toBe(1);
 
           yield* team.finish(team.manager, "told", "Waiting");
-          // A result that still waits for the manager starts here, not in the middle of the send.
-          yield* team.react;
           yield* team.human(team.manager, "The work is fine, go on");
           yield* team.begin(team.manager, "user");
           expect(yield* tell(team, "Going on")).toBe("sent");
