@@ -65,6 +65,7 @@ import {
   primaryStartup,
   primaryStartupAtom,
 } from "../environments/primary/primaryStartup";
+import { signInMark } from "../environments/primary/signInMark";
 import { recoverWhenServerAnswers } from "../environments/primary/startupRecovery";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -124,6 +125,12 @@ export const Route = createRootRoute({
     }
 
     const authGateState = await desktopUiReceipts.loadAuth(resolveInitialServerAuthGateState);
+    if (authGateState.status === "authenticated" && signInMark.hasNewSignIn()) {
+      // This page may still hold the earlier sign-in's content and queued messages.
+      if (location.pathname === "/pair") window.history.replaceState({}, "", "/");
+      window.location.reload();
+      return new Promise<never>(() => {});
+    }
     primaryStartup.signInChecked(authGateState);
     if (
       authGateState.status === "authenticated" &&
@@ -175,7 +182,16 @@ function RootRouteView() {
     if (startupPhase === "passed" || startupPhase === "refused") void router.invalidate();
     // Loading again drops everything held for the server that used to be here.
     if (startupPhase === "changed") window.location.replace(router.history.createHref("/"));
+    if (startupPhase === "ended") window.location.replace(router.history.createHref("/pair"));
   }, [router, startupPhase]);
+  useEffect(() => {
+    // Another tab signed in anew, so what this tab holds is no longer its own.
+    const onStorage = () => {
+      if (signInMark.hasNewSignIn()) window.location.reload();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
   useEffect(
     () => watchDesktopUi(primaryEnvironmentAuthenticated),
     [primaryEnvironmentAuthenticated],
@@ -190,7 +206,11 @@ function RootRouteView() {
   }, [pathname]);
 
   // The saved content goes at once, without waiting for the route to change.
-  if (startupPhase === "changed" || (startupPhase === "refused" && startsFromSavedContent)) {
+  if (
+    startupPhase === "changed" ||
+    startupPhase === "ended" ||
+    (startupPhase === "refused" && startsFromSavedContent)
+  ) {
     return null;
   }
 

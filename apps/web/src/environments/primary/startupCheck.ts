@@ -14,8 +14,9 @@ import {
  * - `passed`: the server confirmed the sign-in and its identity.
  * - `refused`: the server said this browser is not signed in.
  * - `changed`: another server answers at this address.
+ * - `ended`: the server ended this sign-in while the app was open.
  */
-export type StartupPhase = "off" | "checking" | "passed" | "refused" | "changed";
+export type StartupPhase = "off" | "checking" | "passed" | "refused" | "changed" | "ended";
 
 export interface StartupState {
   readonly phase: StartupPhase;
@@ -35,6 +36,8 @@ const RETRY_MS = 2_000;
  */
 export function createStartupCheck<G extends SignIn>(deps: {
   readonly storage: () => RememberedPrimaryStorage;
+  /** The sign-in this page loaded under. */
+  readonly signIn: string | null;
   readonly checkSignIn: () => Promise<G>;
   readonly checkIdentity: () => Promise<Identity>;
   /** An error that is itself a refusal, such as a 401. */
@@ -54,8 +57,9 @@ export function createStartupCheck<G extends SignIn>(deps: {
   };
 
   const settle = () => {
-    if (!signedIn || identity === null || state.phase === "changed") return;
-    rememberPrimary(deps.storage(), identity);
+    if (!signedIn || identity === null) return;
+    if (state.phase === "changed" || state.phase === "ended") return;
+    rememberPrimary(deps.storage(), { ...identity, signIn: deps.signIn });
     if (state.phase !== "checking" && state.phase !== "refused") return;
     move("passed");
     for (const resume of waiting.splice(0)) resume();
@@ -104,7 +108,7 @@ export function createStartupCheck<G extends SignIn>(deps: {
       // The sign-in already settled the ordinary way in this page.
       if (signedIn) return false;
       const saved = readRememberedPrimary(deps.storage());
-      if (saved === null || saved.server !== server) return false;
+      if (saved === null || saved.server !== server || saved.signIn !== deps.signIn) return false;
       remembered = saved;
       state = { phase: "checking", environmentId: saved.environmentId };
       deps.publish(state);
@@ -122,6 +126,15 @@ export function createStartupCheck<G extends SignIn>(deps: {
     },
     /** Reports a sign-in result that startup or pairing got the ordinary way. */
     signInChecked: signedInResult,
+    /** The server ended this sign-in after startup, so nothing of it may show. */
+    signInEnded() {
+      forgetPrimary(deps.storage());
+      // The pairing screen also tries to connect. It has nothing to hide, and
+      // loading it again would lose a half-typed code.
+      if (!signedIn) return;
+      signedIn = false;
+      move("ended");
+    },
     /** Reports the identity a server gave the ordinary way. */
     identified,
     /** The remembered server, while its saved content may show. */

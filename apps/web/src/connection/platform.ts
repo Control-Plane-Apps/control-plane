@@ -254,7 +254,11 @@ const capabilitiesLayer = Layer.effectContext(
         ),
         Effect.map(Option.fromNullishOr),
       ),
-      hasSession: Effect.promise(hasPrimarySession),
+      hasSession: Effect.promise(async () => {
+        const signedIn = await hasPrimarySession();
+        if (!signedIn) primaryStartup.signInEnded();
+        return signedIn;
+      }),
     });
     const ssh = SshEnvironmentGateway.of({
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(function* (target) {

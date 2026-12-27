@@ -824,6 +824,38 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(testApi.calls.browserSession).toEqual([]);
   });
 
+  it("changes the sign-in mark for a new pairing, but not when the code is refused", async () => {
+    let outcome: "accept" | "refuse" = "refuse";
+    await installAuthApi({
+      session: () => authenticatedSession(LOOPBACK_AUTH),
+      browserSession: () =>
+        outcome === "accept"
+          ? Effect.succeed(browserSession(["orchestration:read", "access:write"]))
+          : Effect.fail(
+              new EnvironmentAuthInvalidError({
+                code: "auth_invalid",
+                reason: "invalid_credential",
+                traceId: "trace-mark",
+              }),
+            ),
+    });
+    installTestBrowser("http://localhost/pair");
+    const { submitServerAuthCredential } = await import("./environments/primary");
+    const { signInMark } = await import("./environments/primary/signInMark");
+
+    const accepted = vi.fn();
+    const refused = vi.fn();
+    const begin = vi.spyOn(signInMark, "begin").mockReturnValue({ accepted, refused });
+
+    await expect(submitServerAuthCredential("wrong")).rejects.toThrow("Invalid pairing token");
+    expect([begin, refused, accepted].map((call) => call.mock.calls.length)).toEqual([1, 1, 0]);
+
+    outcome = "accept";
+    await submitServerAuthCredential("right");
+    expect([begin, refused, accepted].map((call) => call.mock.calls.length)).toEqual([2, 1, 1]);
+    begin.mockRestore();
+  });
+
   it("reports a rejected URL token without caching false success", async () => {
     const cause = new EnvironmentAuthInvalidError({
       code: "auth_invalid",

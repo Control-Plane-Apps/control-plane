@@ -20,6 +20,7 @@ import {
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
+import { signInMark } from "./signInMark";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -273,6 +274,18 @@ function canResendCredential(error: unknown): boolean {
   return isTransientBootstrapError(error) && !gotNoResponse(error);
 }
 
+/** Pairs this browser anew, so content saved under an earlier sign-in stops showing. */
+async function exchangePairingCredential(credential: string): Promise<void> {
+  const change = signInMark.begin();
+  try {
+    await exchangeBootstrapCredential(credential);
+  } catch (error) {
+    if (isPrimaryEnvironmentPairingCredentialRejectedError(error)) change.refused();
+    throw error;
+  }
+  change.accepted();
+}
+
 async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionState> {
   const startedAt = Date.now();
 
@@ -363,7 +376,10 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
   }
 
   try {
-    await exchangeBootstrapCredential(bootstrapCredential);
+    // The desktop app's own credential is the same person starting it again.
+    await (urlCredential
+      ? exchangePairingCredential(urlCredential)
+      : exchangeBootstrapCredential(bootstrapCredential));
     await waitForAuthenticatedSessionAfterBootstrap();
     return { status: "authenticated" };
   } catch (error) {
@@ -387,7 +403,7 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   }
 
   resolvedAuthenticatedGateState = null;
-  await exchangeBootstrapCredential(trimmedCredential);
+  await exchangePairingCredential(trimmedCredential);
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
   bootstrapPromise = null;

@@ -14,6 +14,8 @@ const RememberedPrimary = Schema.Struct({
   server: Schema.String,
   environmentId: EnvironmentId,
   label: Schema.String,
+  /** See `signInMark`. */
+  signIn: Schema.NullOr(Schema.String),
 });
 export type RememberedPrimary = typeof RememberedPrimary.Type;
 
@@ -36,9 +38,11 @@ export function readRememberedPrimary(storage: RememberedPrimaryStorage): Rememb
 
 export function rememberPrimary(
   storage: RememberedPrimaryStorage,
-  { server, environmentId, label }: RememberedPrimary,
+  { server, environmentId, label, signIn }: RememberedPrimary,
 ): void {
-  attempt(() => storage.setItem(STORAGE_KEY, JSON.stringify({ server, environmentId, label })));
+  attempt(() =>
+    storage.setItem(STORAGE_KEY, JSON.stringify({ server, environmentId, label, signIn })),
+  );
 }
 
 export function forgetPrimary(storage: RememberedPrimaryStorage): void {
