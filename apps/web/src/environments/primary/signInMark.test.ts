@@ -30,12 +30,17 @@ describe("signInMark", () => {
     expect(openSaved(bob.page, sealSaved(alice.page, "late"))).toBeNull();
   });
 
-  it("hides content saved before marks existed after the next pairing", () => {
+  it("never opens content that does not say which sign-in saved it", () => {
     const load = browser();
-    const old = load();
-    expect(openSaved(old.page, sealSaved(old.page, "old"))).toBe("old");
-    old.begin().accepted();
-    expect(openSaved(load().page, "old")).toBeNull();
+    const page = load();
+    expect(openSaved(page.page, "saved before marks existed")).toBeNull();
+    // The new mark lasts, so content saved from now on opens again.
+    expect(openSaved(load().page, sealSaved(page.page, "saved since"))).toBe("saved since");
+  });
+
+  it("does not take a cleared browser for the sign-in it had before", () => {
+    const saved = sealSaved(browser()().page, "old");
+    expect(openSaved(browser()().page, saved)).toBeNull();
   });
 
   it("keeps the content when the server refuses the code", () => {

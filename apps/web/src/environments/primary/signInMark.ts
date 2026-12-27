@@ -1,7 +1,7 @@
 const STORAGE_KEY = "control-plane:sign-in:v1";
 const PENDING = "pending:";
 
-type MarkStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+type MarkStorage = Pick<Storage, "getItem" | "setItem">;
 
 // `crypto.randomUUID` is missing on plain http addresses.
 function newMark(): string {
@@ -33,13 +33,22 @@ export function createSignInMark(storage: () => MarkStorage) {
       return current;
     }
   };
-  const write = (mark: string | null) => {
+  const write = (mark: string) => {
     if (blocked) current = mark;
-    else if (mark === null) storage().removeItem(STORAGE_KEY);
     else storage().setItem(STORAGE_KEY, mark);
   };
-  /** The sign-in this page loaded under. Null before the first change. */
-  const page = read();
+  // Nothing says whose sign-in unmarked content belongs to, so a browser without
+  // a mark gets a new one and everything saved before it stays hidden.
+  if (read() === null) {
+    try {
+      storage().setItem(STORAGE_KEY, newMark());
+    } catch {
+      blocked = true;
+      current = newMark();
+    }
+  }
+  /** The sign-in this page loaded under. */
+  const page = read() ?? newMark();
 
   return {
     page,
@@ -50,7 +59,7 @@ export function createSignInMark(storage: () => MarkStorage) {
     },
     /** Call before sending a pairing code. Throws when the change cannot be kept. */
     begin() {
-      const before = read();
+      const before = read() ?? page;
       const next = newMark();
       write(`${PENDING}${next}`);
       return {
@@ -65,13 +74,12 @@ export function createSignInMark(storage: () => MarkStorage) {
 export const signInMark = createSignInMark(() => window.localStorage);
 
 /** Labels a saved value with the sign-in it belongs to. */
-export function sealSaved(mark: string | null, value: string): unknown {
-  return mark === null ? value : { signIn: mark, value };
+export function sealSaved(mark: string, value: string): unknown {
+  return { signIn: mark, value };
 }
 
-/** The saved value, or null when it belongs to another sign-in. */
-export function openSaved(mark: string | null, saved: unknown): string | null {
-  if (typeof saved === "string") return mark === null ? saved : null;
+/** The saved value, or null unless it is known to belong to this sign-in. */
+export function openSaved(mark: string, saved: unknown): string | null {
   if (typeof saved !== "object" || saved === null) return null;
   if (!("signIn" in saved) || !("value" in saved)) return null;
   return saved.signIn === mark && typeof saved.value === "string" ? saved.value : null;

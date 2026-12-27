@@ -37,7 +37,7 @@ const RETRY_MS = 2_000;
 export function createStartupCheck<G extends SignIn>(deps: {
   readonly storage: () => RememberedPrimaryStorage;
   /** The sign-in this page loaded under. */
-  readonly signIn: string | null;
+  readonly signIn: string;
   readonly checkSignIn: () => Promise<G>;
   readonly checkIdentity: () => Promise<Identity>;
   /** An error that is itself a refusal, such as a 401. */

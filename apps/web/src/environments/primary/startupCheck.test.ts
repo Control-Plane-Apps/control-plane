@@ -5,6 +5,7 @@ import { readRememberedPrimary, rememberPrimary } from "./rememberedPrimary";
 import { createStartupCheck, type StartupState } from "./startupCheck";
 
 const SERVER = "http://server/";
+const MARK = "mark";
 const HOME = { environmentId: EnvironmentId.make("env-home"), label: "Home" };
 const OTHER = { environmentId: EnvironmentId.make("env-other"), label: "Other" };
 const SIGNED_IN = { status: "authenticated" };
@@ -32,11 +33,11 @@ function start(input: {
 }) {
   const storage = memoryStorage();
   if (input.remembered !== false)
-    rememberPrimary(storage, { server: SERVER, ...HOME, signIn: input.savedUnder ?? null });
+    rememberPrimary(storage, { server: SERVER, ...HOME, signIn: input.savedUnder ?? MARK });
   const states: Array<StartupState> = [];
   const check = createStartupCheck({
     storage: () => storage,
-    signIn: input.mark ?? null,
+    signIn: input.mark ?? MARK,
     checkSignIn: input.signIn ?? (() => Promise.resolve(SIGNED_IN)),
     checkIdentity: input.identity ?? (() => Promise.resolve(HOME)),
     isRefusal: (error) => error === "401",
@@ -97,7 +98,7 @@ describe("createStartupCheck", () => {
     expect(run.phase()).toBe("passed");
     expect(run.check.refusal()).toBeNull();
     expect(run.allowed).toHaveBeenCalledTimes(1);
-    expect(readRememberedPrimary(run.storage)).toEqual({ server: SERVER, ...HOME, signIn: null });
+    expect(readRememberedPrimary(run.storage)).toEqual({ server: SERVER, ...HOME, signIn: MARK });
   });
 
   it("keeps saved content while the server is unreachable, then recovers", async () => {
@@ -153,7 +154,7 @@ describe("createStartupCheck", () => {
     run.check.identified(SERVER, HOME);
     expect(readRememberedPrimary(run.storage)).toBeNull();
     run.check.signInChecked(SIGNED_IN);
-    expect(readRememberedPrimary(run.storage)).toEqual({ server: SERVER, ...HOME, signIn: null });
+    expect(readRememberedPrimary(run.storage)).toEqual({ server: SERVER, ...HOME, signIn: MARK });
     run.check.signInChecked(SIGNED_OUT);
     expect(readRememberedPrimary(run.storage)).toBeNull();
     // Nothing was showing, so there is no refusal to carry to the pairing screen.
@@ -165,7 +166,7 @@ describe("createStartupCheck", () => {
     run.check.signInChecked({ ...SIGNED_IN, token: "secret" } as typeof SIGNED_IN);
     run.check.identified(SERVER, { ...HOME, ticket: "secret" } as typeof HOME);
     const [stored] = [...run.storage.values.values()];
-    expect(JSON.parse(stored!)).toEqual({ server: SERVER, ...HOME, signIn: null });
+    expect(JSON.parse(stored!)).toEqual({ server: SERVER, ...HOME, signIn: MARK });
   });
 
   it("waits for the server when storage is blocked or damaged", () => {

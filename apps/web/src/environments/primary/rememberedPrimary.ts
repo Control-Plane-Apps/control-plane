@@ -15,7 +15,7 @@ const RememberedPrimary = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
   /** See `signInMark`. */
-  signIn: Schema.NullOr(Schema.String),
+  signIn: Schema.String,
 });
 export type RememberedPrimary = typeof RememberedPrimary.Type;
 
