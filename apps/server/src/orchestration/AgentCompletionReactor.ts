@@ -1403,6 +1403,8 @@ export const make = Effect.gen(function* () {
       }
       // After the requests: a continuation is owed only once its request's own
       // (empty) result is appended.
+      // Each lookup can be slow when the disk cache is cold. Let other work run between them.
+      yield* Effect.yieldNow;
       for (const owed of yield* queries.listOwedContinuations(projectId)) {
         yield* deliverResult(project, owed, []).pipe(
           warnOnFailure("agent continuation result not delivered", {
@@ -1411,12 +1413,14 @@ export const make = Effect.gen(function* () {
           }),
         );
       }
+      yield* Effect.yieldNow;
     }
     yield* reportSettledRequests(projectId, assistant?.coordinatorThreadId).pipe(
       warnOnFailure("dropped messages not reported", { projectId }),
     );
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
+    yield* Effect.yieldNow;
     const deliveries = yield* queries.listDeliveries(projectId);
     parkedDeliveries.delete(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
