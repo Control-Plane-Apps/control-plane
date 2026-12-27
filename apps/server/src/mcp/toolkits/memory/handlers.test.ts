@@ -357,14 +357,26 @@ describe("memory toolkit", () => {
   );
 });
 
-it.effect("an explicit scope cannot widen Project recall", () =>
+it.effect("an explicit scope can name another Project", () =>
   withRoot((root) =>
     Effect.gen(function* () {
-      const harness = yield* makeHarness(root, []);
-      const error = yield* harness
-        .call("memory_recall", { query: "release", scope: "projects/other" })
-        .pipe(Effect.flip);
-      expect(error).toMatchObject({ _tag: "MemoryInvalidInputError" });
+      const quote = "Remember the release day";
+      const harness = yield* makeHarness(root, [quote]);
+      const saved = yield* harness.call("memory_record", {
+        type: "decision",
+        title: "Release day",
+        body: "Friday",
+        scope: "projects/other",
+        origin: "user",
+        quote,
+      });
+      const named = yield* harness.call("memory_recall", {
+        query: "release",
+        scope: "projects/other",
+      });
+      expect(named.hits.map((hit) => hit.id)).toEqual([saved.id]);
+      const usual = yield* harness.call("memory_recall", { query: "release" });
+      expect(usual.hits).toEqual([]);
     }),
   ).pipe(Effect.scoped),
 );

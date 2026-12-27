@@ -19,6 +19,18 @@ export class LedgerLockedError extends Error {
   }
 }
 
+/** The guard can't be locked. Never repaired here: replacing it under a running writer lets two in. */
+export class LedgerGuardError extends Error {
+  constructor(path: string, cause: unknown) {
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    super(
+      `The Memory Ledger can't lock its guard file ${path} (${reason}). If the file is damaged or read-only, close every Control Plane on this machine and then delete it. Never delete it while one is running.`,
+      { cause },
+    );
+    this.name = "LedgerGuardError";
+  }
+}
+
 const TORN_WRITE_MS = 10_000;
 /** How far a process start and a file time may disagree before the order is trusted. */
 const CLOCK_SLACK_MS = 60_000;
@@ -67,7 +79,8 @@ async function abandoned(text: string, writtenAtMs: number) {
   try {
     process.kill(pid, 0);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH";
+    // Anything else, such as another user's process, is judged by its start time.
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
   }
   // In use, but by a later process when that one started after the marker was written.
   const started = await startedAt(pid);
@@ -86,14 +99,23 @@ export async function acquireWriterLock(root: string) {
   const path = NodePath.join(dir, "ledger-writer.lock");
   const token = NodeCrypto.randomUUID();
   const marker = JSON.stringify({ pid: process.pid, host: NodeOS.hostname(), token });
-  const guard = new NodeSqlite.DatabaseSync(NodePath.join(dir, "ledger-writer.guard"));
+  const guardPath = NodePath.join(dir, "ledger-writer.guard");
+  let guard: NodeSqlite.DatabaseSync;
+  try {
+    guard = new NodeSqlite.DatabaseSync(guardPath);
+  } catch (error) {
+    throw new LedgerGuardError(guardPath, error);
+  }
   try {
     for (let attempt = 0; ; attempt++) {
       try {
-        guard.exec("BEGIN EXCLUSIVE");
+        // On a read-only file BEGIN EXCLUSIVE succeeds without locking, and only a write
+        // fails. The write stays in memory and is dropped when the guard closes.
+        guard.exec("PRAGMA journal_mode = MEMORY; BEGIN EXCLUSIVE; PRAGMA user_version = 1");
         break;
       } catch (error) {
-        if ((error as { errcode?: number }).errcode !== 5) throw error;
+        if ((error as { errcode?: number }).errcode !== 5)
+          throw new LedgerGuardError(guardPath, error);
         if (attempt >= 12) throw new LedgerLockedError("busy");
         await NodeTimersPromises.setTimeout(Math.min(20 * 2 ** attempt, 200));
       }
@@ -117,24 +139,27 @@ export async function acquireWriterLock(root: string) {
       );
     };
     const prior = await inspect();
-    if (prior) {
-      if (!(await abandoned(prior.text, Number(prior.stat.mtimeMs))) || !(await same(prior)))
-        throw new LedgerLockedError(prior.text);
-      await NodeFSP.unlink(path);
-    }
+    if (prior && !(await abandoned(prior.text, Number(prior.stat.mtimeMs))))
+      throw new LedgerLockedError(prior.text);
     const temp = path + "." + token;
     try {
       await NodeFSP.writeFile(temp, marker, { flag: "wx" });
-      await NodeFSP.link(temp, path)
-        .catch((error) => {
-          if (error.code === "EEXIST") throw error;
-          // No hard links on this file system.
-          return NodeFSP.writeFile(path, marker, { flag: "wx" });
-        })
-        .catch((error) => {
-          if (error.code === "EEXIST") throw new LedgerLockedError("owner changed");
-          throw error;
-        });
+      if (prior) {
+        // Replaced in one step, so a failure here still leaves the sign of a crash.
+        if (!(await same(prior))) throw new LedgerLockedError(prior.text);
+        await NodeFSP.rename(temp, path);
+      } else {
+        await NodeFSP.link(temp, path)
+          .catch((error) => {
+            if (error.code === "EEXIST") throw error;
+            // No hard links on this file system.
+            return NodeFSP.writeFile(path, marker, { flag: "wx" });
+          })
+          .catch((error) => {
+            if (error.code === "EEXIST") throw new LedgerLockedError("owner changed");
+            throw error;
+          });
+      }
     } finally {
       await NodeFSP.unlink(temp).catch(() => undefined);
     }
@@ -148,9 +173,10 @@ export async function acquireWriterLock(root: string) {
       async check() {
         if (!(await same(owned))) throw new LedgerLockedError("owner changed");
       },
-      async release() {
+      /** `unrecovered` leaves the marker, so the next writer rolls back before it writes. */
+      async release(unrecovered: boolean) {
         try {
-          if (await same(owned)) await NodeFSP.unlink(path);
+          if (!unrecovered && (await same(owned))) await NodeFSP.unlink(path);
         } catch {
           // The change stands, and the next writer clears a marker left behind.
         } finally {

@@ -541,6 +541,8 @@ describe("writer leases", () => {
       [JSON.stringify({ pid: deadPid(), host: "previous.local" })],
       [JSON.stringify({ pid: process.pid, host: NodeOS.hostname() })],
       [JSON.stringify({ pid: process.ppid, host: "previous.local" }), reused],
+      // The same, and the process there now belongs to another user.
+      [JSON.stringify({ pid: 1, host: "previous.local" }), Date.now() - 1e12],
       ["{"],
     ] as const) {
       await leave(holder, ageMs);
@@ -563,6 +565,7 @@ describe("writer leases", () => {
       [JSON.stringify({ pid: process.ppid, host: NodeOS.hostname() })],
       [JSON.stringify({ pid: process.ppid, host: "previous.local" })],
       [JSON.stringify({ pid: 0, host: NodeOS.hostname() })],
+      [JSON.stringify({ pid: 1, host: NodeOS.hostname() })],
       // An older version may be writing it right now.
       ["{", 0],
     ] as const) {
@@ -586,6 +589,100 @@ describe("writer leases", () => {
     expect(await NodeFSP.readFile(file, "utf8")).not.toContain("Half a change");
     await next.close();
     expect(gitStatus(root)).toBe("");
+  });
+
+  it("refuses a guard it can't lock, and says which file", async () => {
+    await writer.close();
+    const guard = NodePath.join(root, ".git", "ledger-writer.guard");
+    await NodeFSP.chmod(guard, 0o444);
+    await expect(writer.open()).rejects.toThrow(guard);
+    await NodeFSP.chmod(guard, 0o644);
+    await writer.open();
+    await writer.close();
+    await NodeFSP.writeFile(guard, "damaged");
+    await expect(writer.open()).rejects.toThrow(/close every Control Plane .* then delete it/);
+    expect(await NodeFSP.readFile(guard, "utf8")).toBe("damaged");
+  });
+
+  it("never commits half a change after a rollback that failed", async () => {
+    await writer.close();
+    const blocker = NodePath.join(root, ".git", "index.lock");
+    const next = new LedgerWriter({ root });
+    const { memory } = await next.record({ ...input, id: "whole" });
+    const file = NodePath.join(root, memory.path);
+    // A crashed owner, then a save and its own rollback failing in this process.
+    for (const crashed of [true, false]) {
+      if (crashed) {
+        await NodeFSP.appendFile(file, "\nHalf a change\n");
+        await leave(JSON.stringify({ pid: deadPid(), host: NodeOS.hostname() }));
+      }
+      await NodeFSP.writeFile(blocker, "");
+      const failed = { ...input, id: "failed", supersedes: ["whole"] };
+      await expect(next.record(failed)).rejects.toThrow();
+      expect(await NodeFSP.readFile(marker(), "utf8")).toContain("token");
+      await NodeFSP.unlink(blocker);
+      // Another process has to notice too.
+      const id = crashed ? "other-process" : "same-process";
+      if (crashed) await child(`await writer.record({...input,id:"${id}"});`);
+      else await next.record({ ...input, id });
+      expect(await NodeFSP.readFile(file, "utf8")).not.toContain("Half a change");
+      expect(gitStatus(root)).toBe("");
+      await expect(NodeFSP.stat(marker())).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect((await listCurrent(root)).map((m) => m.id).toSorted()).toEqual([
+      "other-process",
+      "same-process",
+      "whole",
+    ]);
+    // The same inside one long session.
+    await next.open();
+    await NodeFSP.writeFile(blocker, "");
+    await expect(next.record({ ...input, id: "failed" })).rejects.toThrow();
+    await NodeFSP.unlink(blocker);
+    await next.record({ ...input, id: "session" });
+    await next.close();
+    expect((await listCurrent(root)).map((m) => m.id)).not.toContain("failed");
+  }, 15000);
+
+  it("never reports a save that an older version's reset removed", async () => {
+    await writer.record({ ...input, id: "before" });
+    const git = (writer as any).git.bind(writer);
+    for (const step of ["add", "commit"]) {
+      const commits = commitCount(root);
+      let reset = false;
+      (writer as any).git = async (args: string[]) => {
+        if (args[0] === step && !reset) {
+          reset = true;
+          await git(["reset", "-q", "--hard"]);
+          await git(["clean", "-qfd"]);
+        }
+        return git(args);
+      };
+      await expect(
+        writer.supersede({ ...input, id: "lost", supersedes: ["before"] }),
+      ).rejects.toThrow();
+      expect(reset).toBe(true);
+      expect(commitCount(root)).toBe(commits);
+    }
+    expect((await listCurrent(root)).map((m) => m.id)).toEqual(["before"]);
+    expect(await writer.reindex()).toEqual({ commit: null });
+    await writer.supersede({ ...input, id: "kept", supersedes: ["before"] });
+    expect((await listCurrent(root)).map((m) => m.id)).toEqual(["kept"]);
+  });
+
+  it("refuses a damaged main branch instead of starting a new ledger over it", async () => {
+    await writer.record({ ...input, id: "listed" });
+    await writer.close();
+    const main = NodePath.join(root, ".git", "refs", "heads", "main");
+    const commit = await NodeFSP.readFile(main);
+    for (const damage of ["", "damaged"]) {
+      await NodeFSP.writeFile(main, damage);
+      await expect(new LedgerWriter({ root }).record({ ...input, id: "new" })).rejects.toThrow();
+      expect(await readIndex(root, "global")).toContain("listed");
+    }
+    await NodeFSP.writeFile(main, commit);
+    await new LedgerWriter({ root }).record({ ...input, id: "new" });
+    expect(commitCount(root)).toBe(3);
   });
 
   it("drains queued writes and never replays a conflicting supersede", async () => {
@@ -627,9 +724,11 @@ it("groups visible copies before limiting, retaining dated competing sources", a
   const scopes = ["global", "projects/demo"];
   const hits = await recall(root, { query: "nightly", scopes });
   expect(hits.map((h) => h.id)).toEqual(["updated", "second"]);
-  expect(hits[1]?.notes.join(" ")).toContain("Same text: first");
+  expect(hits[1]?.notes.join(" ")).toMatch(/Same text: second, .*first, 2026-12-10/);
   const one = await recall(root, { query: "CSV", scopes, limit: 1 });
-  expect(one[0]?.notes.join(" ")).toMatch(/Possible conflict.*updated.*2026-12-10.*new source/);
+  expect(one[0]?.notes.join(" ")).toMatch(
+    /Possible conflict: second, 2026-12-10 \| updated, 2026-12-10, Nightly/,
+  );
   expect(JSON.stringify(hits)).not.toMatch(/private|pending/);
   expect(await listCurrent(root)).toHaveLength(4);
 });
@@ -647,18 +746,18 @@ it("names a few conflicts per result and counts the rest", async () => {
   }
   const [hit] = await recall(root, { query: "nightly", limit: 1 });
   expect(hit!.notes.filter((note) => note.startsWith("Possible conflict"))).toHaveLength(3);
-  expect(hit!.notes.at(-1)).toMatch(/^2 more with a similar title/);
+  expect(hit!.notes.at(-1)).toBe("2 more with a similar title");
+  const notes = (await recall(root, { query: "nightly" })).flatMap((h) => h.notes);
+  expect(notes.at(-1)).toBe("More possible conflicts not listed");
+  expect(Buffer.byteLength(notes.join(""))).toBeLessThanOrEqual(1_024);
 });
 
-it("releases on failed initialization so the same instance can recover", async () => {
+it("recovers with the same instance after a failed start", async () => {
   await writer.close();
   const head = NodePath.join(root, ".git", "HEAD");
   const original = await NodeFSP.readFile(head);
   await NodeFSP.writeFile(head, "corrupt");
   await expect(writer.open()).rejects.toThrow();
-  await expect(
-    NodeFSP.stat(NodePath.join(root, ".git", "ledger-writer.lock")),
-  ).rejects.toMatchObject({ code: "ENOENT" });
   await NodeFSP.writeFile(head, original);
   await writer.open();
   expect(commitCount(root)).toBe(1);

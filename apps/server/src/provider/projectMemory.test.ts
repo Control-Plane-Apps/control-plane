@@ -212,7 +212,7 @@ describe("loadMemoryScope and renderMemory", () => {
   );
 });
 
-effectIt.effect("shows overlap sources in both prompts and only one copy of a rule", () =>
+effectIt.effect("names conflicts with both dates in the prompt only, and one copy of a rule", () =>
   Effect.gen(function* () {
     const fields = { title: "Release report format", valid_from: "2026-12-01", type: "decision" };
     const scope = yield* loadMemoryScope(
@@ -233,17 +233,13 @@ effectIt.effect("shows overlap sources in both prompts and only one copy of a ru
     const result = renderMemory({ scopes: [scope], task: "Release report" });
     expect(result.inline.match(/Choose CSV/g)).toHaveLength(1);
     expect(result.inline).toContain("Choose JSON");
-    for (const text of [result.inline, result.pointer]) {
-      expect(text).toContain("Possible conflict");
-      expect(text).toContain("original");
-      expect(text).toContain("2026-12-02");
-      expect(text).not.toContain("Choose XML");
-      expect(text.match(/Possible conflict/g)).toHaveLength(1);
-    }
+    expect(result.inline).not.toContain("Choose XML");
+    expect(result.inline.match(/Possible conflict/g)).toHaveLength(1);
+    expect(result.inline).toMatch(/Possible conflict: .*2026-12-02 \| .*2026-12-01/);
+    // The pointer is sent again with later prompts.
+    expect(result.pointer).not.toMatch(/Possible conflict|Same text/);
     const other = renderMemory({ scopes: [scope], task: "Sidebar colors" });
-    for (const text of [other.inline, other.pointer]) {
-      expect(text).not.toContain("Possible conflict");
-    }
+    expect(other.inline).not.toContain("Possible conflict");
   }),
 );
 
@@ -265,13 +261,12 @@ effectIt.effect("keeps overlap notes small however many memories share a topic",
         text
           .split("\n")
           .filter((line) =>
-            /^(Source|Possible conflict|Same text|\d+ more with|\[More overlaps)/.test(line),
+            /^(Possible conflict|Same text|\d+ more with|\[More overlaps)/.test(line),
           )
           .join("\n"),
       );
     expect(size(result.inline)).toBeGreaterThan(0);
     expect(size(result.inline)).toBeLessThanOrEqual(2_048);
-    expect(size(result.pointer)).toBeGreaterThan(0);
-    expect(size(result.pointer)).toBeLessThanOrEqual(1_024);
+    expect(size(result.pointer)).toBe(0);
   }),
 );

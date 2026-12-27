@@ -121,17 +121,6 @@ const make = Effect.gen(function* () {
         const scopes = input.scope
           ? [input.scope.trim().toLowerCase()]
           : scopesForProject(projectSlug);
-        if (
-          !scopes.every((scope) =>
-            scopesForProject(projectSlug).some(
-              (base) => scope === base || scope.startsWith(base + "/"),
-            ),
-          )
-        ) {
-          return yield* new MemoryInvalidInputError({
-            detail: "Recall is limited to global and this thread's Project.",
-          });
-        }
         const hits = yield* ledger
           .recall({
             query: input.query,

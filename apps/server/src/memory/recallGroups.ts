@@ -9,8 +9,6 @@ interface Entry {
   readonly type: string | null;
   readonly validFrom: string | null;
   readonly supersedes: readonly string[];
-  readonly source?: string | undefined;
-  readonly recordedBy?: string | undefined;
   readonly design?: string | undefined;
 }
 
@@ -38,22 +36,8 @@ export function displayOrder(a: Omit<Entry, "supersedes">, b: Omit<Entry, "super
   );
 }
 
-function reference(entry: Entry) {
-  return [
-    entry.id,
-    entry.scope,
-    entry.type,
-    entry.validFrom ?? "undated",
-    entry.title,
-    entry.path,
-    entry.source,
-    entry.recordedBy,
-    entry.design,
-  ]
-    .filter(Boolean)
-    .join(" | ")
-    .replace(/\s+/g, " ");
-}
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const dated = (entry: Entry) => `${entry.id}, ${entry.validFrom ?? "undated"}`;
 
 /** Visible memories with exact copies folded together, in display order. */
 export function recallGroups<T extends Entry>(visible: readonly T[]) {
@@ -83,38 +67,32 @@ type RecallGroup<T extends Entry> = ReturnType<typeof recallGroups<T>>[number];
 const MAX_CONFLICTS = 3;
 
 /**
- * What to know before applying `group`: its copies and possible conflicts. It compares
- * against every group, so ask only for memories being shown. `named` holds the
- * conflicts already listed, so a shared list names each pair once.
+ * One line per copy of `group` and per possible conflict, with both dates. It compares
+ * against every group, so ask only for memories being shown. `named` holds the pairs
+ * already listed, so one answer or prompt names each pair once.
  */
 export function overlapNotes<T extends Entry>(
   group: RecallGroup<T>,
   groups: readonly RecallGroup<T>[],
-  options: { readonly excerpt?: boolean; readonly named?: Set<string> } = {},
+  named: Set<string>,
 ) {
+  const { primary } = group;
   const related = groups.filter((other) => {
-    if (group === other) return false;
-    if (options.named?.has(other.primary.path + "\n" + group.primary.path)) return false;
+    if (group === other || named.has(other.primary.path + "\n" + primary.path)) return false;
     if (group.title === other.title) return true;
     if ([...group.parents].some((id) => other.parents.has(id))) return true;
     const shared = [...group.words].filter((word) => other.words.has(word)).length;
     return shared >= 2 && shared * 2 >= Math.max(group.words.size, other.words.size);
   });
-  if (group.members.length === 1 && related.length === 0) return [];
   const shown = related.slice(0, MAX_CONFLICTS);
-  for (const other of shown) {
-    options.named?.add(group.primary.path + "\n" + other.primary.path);
-  }
+  for (const other of shown) named.add(primary.path + "\n" + other.primary.path);
   const more = related.length - shown.length;
   return [
-    "Source: " + reference(group.primary),
-    ...group.members.slice(1).map((copy) => "Same text: " + reference(copy)),
-    ...shown.flatMap(({ primary, members }) => [
-      "Possible conflict, compare before applying: " +
-        reference(primary) +
-        (options.excerpt ? " | " + primary.body.replace(/\s+/g, " ").slice(0, 160) : ""),
-      ...members.slice(1).map((copy) => "Same text as " + primary.id + ": " + reference(copy)),
-    ]),
-    ...(more > 0 ? [`${more} more with a similar title. Recall this title to compare.`] : []),
+    ...group.members.slice(1).map((copy) => `Same text: ${dated(primary)} | ${dated(copy)}`),
+    ...shown.map(
+      (other) =>
+        `Possible conflict: ${dated(primary)} | ${dated(other.primary)}, ${oneLine(other.primary.title)}`,
+    ),
+    ...(more > 0 ? [`${more} more with a similar title`] : []),
   ];
 }

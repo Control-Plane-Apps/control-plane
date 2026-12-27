@@ -39,8 +39,6 @@ export const MEMORY_GLOBAL_INDEX_BUDGET_BYTES = 6_144;
 export const MEMORY_MATCHED_BUDGET_BYTES = 16_384;
 /** Possible conflicts between task-matched memories, out of the index budget. */
 const MEMORY_OVERLAP_BUDGET_BYTES = 2_048;
-/** The same list in the pointer, which some adapters resend with every prompt. */
-const MEMORY_POINTER_OVERLAP_BUDGET_BYTES = 1_024;
 /** One memory or section never takes more than this. */
 export const MEMORY_ENTRY_CAP_BYTES = 6_144;
 /** A single MEMORY.md with no topic files: whole sections, matched first, up to this. */
@@ -111,8 +109,6 @@ export function projectMemoryDir(workspaceRoot: string): MemoryScopeDir {
 }
 
 export interface MemoryEntry {
-  readonly source?: string | undefined;
-  readonly recordedBy?: string | undefined;
   readonly design?: string | undefined;
   readonly id: string;
   readonly title: string;
@@ -273,8 +269,6 @@ export function parseMemoryFile(input: {
       : {};
   const fileName = NodePath.posix.basename(input.relativePath, ".md");
   return {
-    source: asString(data.source) ?? undefined,
-    recordedBy: asString(data.recorded_by) ?? undefined,
     design: asString(data.design) ?? undefined,
     id: asString(data.id) ?? asString(data.name) ?? fileName,
     title: asString(data.title) ?? asString(data.name) ?? firstHeading(body) ?? fileName,
@@ -874,12 +868,11 @@ export function renderMemory(input: {
   for (const { group } of matchedGroups) {
     // Each group is compared with every other, so stop once the budget is spent.
     if (bytes(notes) > MEMORY_OVERLAP_BUDGET_BYTES) break;
-    notes = [...(notes ? [notes] : []), ...overlapNotes(group, groups, { named })].join("\n");
+    notes = [...(notes ? [notes] : []), ...overlapNotes(group, groups, named)].join("\n");
   }
-  const overlaps = (budget: number) =>
-    notes && capLines(notes, budget, "[More overlaps. Use memory_recall for details.]");
-  const guidance = overlaps(MEMORY_OVERLAP_BUDGET_BYTES);
-  const pointerGuidance = overlaps(MEMORY_POINTER_OVERLAP_BUDGET_BYTES);
+  const guidance =
+    notes &&
+    capLines(notes, MEMORY_OVERLAP_BUDGET_BYTES, "[More overlaps. Use memory_recall for details.]");
   if (guidance) {
     parts.push(guidance);
     indexPool -= bytes(guidance);
@@ -904,7 +897,6 @@ export function renderMemory(input: {
   const indexPaths = input.scopes.map((scope) => `\`${scope.indexPath}\``).join(", ");
   const pointer = [
     `Project memory (the user's standing rules and decisions; they override your defaults): read ${indexPaths} before acting.`,
-    ...(pointerGuidance ? [pointerGuidance] : []),
     ...(matchedPaths.length
       ? [
           `Read these too, they match your task: ${matchedPaths

@@ -197,6 +197,10 @@ function tokenize(text: string): string[] {
  * more than body matches. Ties prefer corrections, Project scope, then date. Superseded memories
  * live only in archive/, which this never reads.
  */
+/** All the notes in one recall answer together. The best hits get theirs first. */
+const RECALL_NOTES_BUDGET_BYTES = 1_024;
+const NOTES_CUT = "More possible conflicts not listed";
+
 export async function recall(root: string, options: RecallOptions): Promise<RecallHit[]> {
   const terms = [...new Set(tokenize(options.query))];
   const current = (
@@ -221,6 +225,18 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
     return score;
   };
   const groups = recallGroups(visible);
+  const named = new Set<string>();
+  let notesLeft = RECALL_NOTES_BUDGET_BYTES - NOTES_CUT.length;
+  const notesFor = (group: (typeof groups)[number]) => {
+    const notes: string[] = [];
+    if (notesLeft < 0) return notes;
+    for (const note of overlapNotes(group, groups, named)) {
+      notesLeft -= Buffer.byteLength(note);
+      if (notesLeft < 0) return [...notes, NOTES_CUT];
+      notes.push(note);
+    }
+    return notes;
+  };
   return groups
     .map((group) => ({ group, score: Math.max(...group.members.map(relevance)) }))
     .filter(({ score }) => terms.length === 0 || score > 0)
@@ -229,7 +245,7 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
     .map(({ group, score }) => {
       const memory = group.primary;
       return {
-        notes: overlapNotes(group, groups, { excerpt: true }),
+        notes: notesFor(group),
         id: memory.id,
         title: memory.title,
         type: memory.type,
