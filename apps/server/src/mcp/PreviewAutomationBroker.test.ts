@@ -23,9 +23,12 @@ import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SharedBrowser from "../preview/SharedBrowser.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 
-const makeBroker = PreviewAutomationBroker.make.pipe(Effect.provide(NodeServices.layer));
+const makeBroker = PreviewAutomationBroker.make.pipe(
+  Effect.provide([NodeServices.layer, SharedBrowser.layerTest()]),
+);
 
 const scope = {
   environmentId: EnvironmentId.make("environment-1"),
