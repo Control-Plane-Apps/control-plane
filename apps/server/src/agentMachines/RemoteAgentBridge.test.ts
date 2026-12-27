@@ -4319,8 +4319,10 @@ describe("launches nobody confirmed", () => {
     it.effect(
       `reports a launch once when ${lost} got no answer, then takes its late result`,
       () => {
+        let answering = false;
         const h = harness({
-          beforeDispatch: (command) => (command.type === lost ? noAnswer : Effect.void),
+          beforeDispatch: (command) =>
+            command.type === lost && !answering ? noAnswer : Effect.void,
         });
         return h.run(
           Effect.gen(function* () {
@@ -4342,20 +4344,19 @@ describe("launches nobody confirmed", () => {
             expect(h.enqueued).toContain(HOME_PROJECT);
             expect((yield* saved).state).toBe("pending");
             yield* TestClock.adjust(Duration.hours(1));
+            answering = true;
             arrive(h);
             yield* poll;
             yield* poll;
             expect(texts(h)).toEqual([UNCONFIRMED, expect.stringContaining("Plan B wins.")]);
             expect(yield* saved).toMatchObject({ state: "open", inFlight: null });
             const remote = yield* RemoteAgents;
-            yield* remote
-              .send(yield* saved, {
-                text: "Now draft it.",
-                sender: { id: COORDINATOR, title: "Acme" },
-                replyTo: COORDINATOR,
-                runtimeMode: "approval-required",
-              })
-              .pipe(lost === "thread.create" ? (send) => send : Effect.flip);
+            yield* remote.send(yield* saved, {
+              text: "Now draft it.",
+              sender: { id: COORDINATOR, title: "Acme" },
+              replyTo: COORDINATOR,
+              runtimeMode: "approval-required",
+            });
           }),
         );
       },
