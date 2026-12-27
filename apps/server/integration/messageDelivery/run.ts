@@ -36,31 +36,36 @@ const REPO = NodePath.resolve(import.meta.dirname, "../../../..");
 const git = (cwd: string, ...args: Array<string>) =>
   NodeChildProcess.execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 
-/** A path is used as it is. A commit or tag gets its own installed worktree. */
+/**
+ * A path is used as it is. A commit or tag gets a worktree of its own. A worktree made by
+ * anyone else is never taken, since it can change or disappear during the run.
+ */
 function checkout(ref: string): string {
   if (NodeFS.existsSync(NodePath.join(ref, "apps/server/src/bin.ts")))
     return NodeFS.realpathSync(ref);
   const sha = git(REPO, "rev-parse", "--verify", `${ref}^{commit}`);
-  const existing = git(REPO, "worktree", "list", "--porcelain")
-    .split("\n\n")
-    .filter((entry) => entry.includes(`HEAD ${sha}`) && entry.includes("\ndetached"))
-    .map((entry) => /^worktree (.+)$/m.exec(entry)![1]!)
-    .find(
-      (path) =>
-        NodeFS.existsSync(NodePath.join(path, "node_modules")) &&
-        git(path, "status", "--porcelain") === "",
-    );
-  if (existing) return existing;
   const main = NodePath.dirname(
     git(REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"),
   );
   const path = NodePath.join(main, ".worktrees", `delivery-build-${sha.slice(0, 12)}`);
   if (!NodeFS.existsSync(path)) git(REPO, "worktree", "add", "--detach", path, sha);
-  if (!NodeFS.existsSync(NodePath.join(path, "node_modules")))
+  if (git(path, "rev-parse", "HEAD") !== sha || git(path, "status", "--porcelain") !== "")
+    throw new Error(`${path} is not a clean checkout of ${sha}.`);
+  // Written last, so an install that was cut off is done again.
+  const installed = git(
+    path,
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "delivery-installed",
+  );
+  if (!NodeFS.existsSync(installed)) {
     NodeChildProcess.execFileSync("pnpm", ["install", "--frozen-lockfile", "--prefer-offline"], {
       cwd: path,
       stdio: "inherit",
     });
+    NodeFS.writeFileSync(installed, "");
+  }
   return path;
 }
 

@@ -22,8 +22,10 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
 - `--out <new folder>` receives `results.md`, `results.json` and the homes of failed scenarios.
 - `--keep` also keeps the homes of scenarios that passed.
 
-A commit or tag is checked out and installed under `.worktrees/`. The scenarios with an older server
-do the same for the released tags they need. An existing clean, detached worktree is reused.
+A commit or tag is checked out and installed as `.worktrees/delivery-build-<commit>`, and that
+folder is used again later. The scenarios with an older server do the same for the released tags
+they need. Other worktrees are never used unless `--build` names their path. Let the first run on a
+commit finish installing before starting a second one.
 
 Each run folder also has `servers.log` (process ID, start time, home and build of every server) and,
 per scenario, `turns.jsonl` with the text of every turn a fake agent was given.
