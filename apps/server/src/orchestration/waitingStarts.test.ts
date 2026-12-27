@@ -822,25 +822,41 @@ describe("messages waiting when the server is killed", () => {
     );
   }
 
-  it.live("runs a compaction that a linked home asked for", () =>
-    killAndRestart({
-      reactors: false,
-      before: () =>
-        Effect.gen(function* () {
-          yield* send(WORKER, "earlier");
-          yield* began(WORKER, "earlier", "earlier-turn");
-          yield* setSession(WORKER, "ready");
-          yield* send(WORKER, `cp-remote-send:${WORKER}:one`, "/compact", linkedAsk);
-        }),
-      after: (fake) =>
-        Effect.gen(function* () {
-          yield* fake.reached("compact", WORKER);
-          yield* settle;
-          assert.deepStrictEqual(fake.compacted, [WORKER]);
-          assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
-        }),
-    }),
-  );
+  for (const session of ["ready", "stopped", "running"] as const)
+    it.live(`runs a compaction that a linked home asked for (session ${session})`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(WORKER, "earlier");
+            yield* began(WORKER, "earlier", "earlier-turn");
+            if (session !== "running") yield* setSession(WORKER, session);
+            yield* send(WORKER, `cp-remote-send:${WORKER}:one`, "/compact", linkedAsk);
+          }),
+        hangAfter: (step) => step === "compact",
+        after: (fake) =>
+          Effect.gen(function* () {
+            const query = yield* ProjectionSnapshotQuery;
+            const judged = query.getThreadShellById(WORKER).pipe(
+              Effect.map(Option.getOrThrow),
+              Effect.map((thread) =>
+                judgeRequest({ baselineTurnId: "earlier-turn", thread, sentAgeMs: 60_000 }),
+              ),
+            );
+            const first = yield* judged;
+            yield* fake.reached("compact", WORKER);
+            // Its home sees no failure, before and while it runs.
+            assert.deepStrictEqual(
+              [first, yield* judged],
+              [{ kind: "waiting" }, { kind: "waiting" }],
+            );
+            yield* fake.release;
+            yield* settle;
+            assert.deepStrictEqual(fake.compacted, [WORKER]);
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+          }),
+      }),
+    );
 
   it.live("delivers a result whose manager was starting", () =>
     killAndRestart({

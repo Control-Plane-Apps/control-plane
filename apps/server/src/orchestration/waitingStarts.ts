@@ -672,7 +672,11 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
   });
 
   /** Without an error, the session waits for the message that was just sent again. */
-  const setSession = Effect.fnUntraced(function* (row: WaitingRow, lastError: string | null) {
+  const setSession = Effect.fnUntraced(function* (
+    row: WaitingRow,
+    lastError: string | null,
+    waiting: "starting" | "ready" = "starting",
+  ) {
     const { threadId } = row;
     const createdAt = yield* nowIso;
     yield* engine.dispatch({
@@ -683,7 +687,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       threadId,
       session: {
         threadId,
-        status: lastError === null ? "starting" : "error",
+        status: lastError === null ? waiting : "error",
         providerName: row.providerName,
         ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
         runtimeMode: row.runtimeMode ?? "full-access",
@@ -759,11 +763,12 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
         // A linked home that still read the restart's error here would report a failure.
         // A compaction is refused while its session starts.
         Effect.tap(() =>
-          !deferred &&
-          row.sessionStatus !== null &&
-          messageId.startsWith("cp-remote-send:") &&
-          message.text.trim().toLowerCase() !== "/compact"
-            ? setSession(row, null)
+          !deferred && row.sessionStatus !== null && messageId.startsWith("cp-remote-send:")
+            ? setSession(
+                row,
+                null,
+                message.text.trim().toLowerCase() === "/compact" ? "ready" : "starting",
+              )
             : Effect.void,
         ),
         Effect.catch((error) =>
