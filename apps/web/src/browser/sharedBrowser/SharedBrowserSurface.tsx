@@ -32,6 +32,7 @@ import {
   buttonName,
   createClickCounter,
   createMoveMerger,
+  createPressKeeper,
   keyEvent,
   modifierBits,
   pagePoint,
@@ -96,8 +97,9 @@ export function SharedBrowserSurface({
         fillsPanel: false,
       }
     : pageBox(size, page, inControl && !fitted);
-  const [{ pointers, countClick }] = useState(() => ({
+  const [{ pointers, countClick, keepPress }] = useState(() => ({
     countClick: createClickCounter(),
+    keepPress: createPressKeeper(),
     pointers: createMoveMerger((event) => void client.sendInput(tabId, event)),
   }));
 
@@ -200,7 +202,18 @@ export function SharedBrowserSurface({
     if (phase === "down") {
       clickCountRef.current = countClick(event.timeStamp, event.clientX, event.clientY, button);
     }
-    const point = pagePoint(event, canvas.getBoundingClientRect(), current);
+    if (event.type === "pointercancel") {
+      keepPress("up", event, { x: 0, y: 0 }, "");
+      return letGo();
+    }
+    const rect = canvas.getBoundingClientRect();
+    const point = keepPress(
+      phase,
+      event,
+      pagePoint(event, rect, current),
+      [rect.left, rect.top, rect.width, current.view].join(),
+    );
+    if (!point) return;
     const pointer = {
       kind: "pointer",
       phase,
@@ -211,7 +224,6 @@ export function SharedBrowserSurface({
       buttons: event.buttons & 31,
       clickCount: phase === "move" ? 0 : clickCountRef.current,
     } as const;
-    if (event.type === "pointercancel") return letGo();
     if (phase === "move") return pointers.move(pointer);
     if (phase === "down") {
       canvas.setPointerCapture(event.pointerId);

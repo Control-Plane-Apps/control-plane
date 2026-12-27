@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   createClickCounter,
   createMoveMerger,
+  createPressKeeper,
   pagePoint,
   planKeyDown,
   wheelPixels,
@@ -151,5 +152,25 @@ describe("merging moves", () => {
       { dy: 5, view: 1 },
       { dy: 7, view: 2 },
     ]);
+  });
+});
+
+describe("a click that takes control", () => {
+  const at = (clientX: number, clientY: number) => ({ clientX, clientY });
+
+  it("releases where it pressed when the page moved underneath", () => {
+    const keep = createPressKeeper();
+    keep("down", at(100, 200), { x: 100, y: 110 }, "centered");
+    expect(keep("move", at(101, 200), { x: 101, y: 185 }, "top")).toBeNull();
+    expect(keep("up", at(101, 200), { x: 101, y: 185 }, "top")).toEqual({ x: 100, y: 110 });
+    // The next move is an ordinary one again.
+    expect(keep("move", at(101, 200), { x: 101, y: 185 }, "top")).toEqual({ x: 101, y: 185 });
+  });
+
+  it("leaves drags and still pages alone", () => {
+    const keep = createPressKeeper();
+    keep("down", at(100, 200), { x: 100, y: 110 }, "same");
+    expect(keep("move", at(102, 200), { x: 102, y: 110 }, "same")).toEqual({ x: 102, y: 110 });
+    expect(keep("up", at(160, 200), { x: 160, y: 185 }, "moved")).toEqual({ x: 160, y: 185 });
   });
 });

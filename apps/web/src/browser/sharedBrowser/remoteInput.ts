@@ -54,6 +54,41 @@ export const createClickCounter = () => {
   };
 };
 
+const CLICK_DISTANCE = 5;
+
+/**
+ * Keeps a click in one place. Taking control moves and resizes the page while
+ * the button is still down, and the release has to land where the press did.
+ * Returns null for a move that only looks like one because of that.
+ */
+export const createPressKeeper = () => {
+  let press: { shown: string; clientX: number; clientY: number; x: number; y: number } | null =
+    null;
+  return (
+    phase: PointerInput["phase"],
+    client: { readonly clientX: number; readonly clientY: number },
+    point: { readonly x: number; readonly y: number },
+    /** Anything that changes when the page moves or resizes on screen. */
+    shown: string,
+  ): { readonly x: number; readonly y: number } | null => {
+    if (phase === "down") {
+      press = { shown, clientX: client.clientX, clientY: client.clientY, ...point };
+      return point;
+    }
+    const held = press;
+    if (phase === "up") press = null;
+    if (
+      !held ||
+      held.shown === shown ||
+      Math.abs(client.clientX - held.clientX) > CLICK_DISTANCE ||
+      Math.abs(client.clientY - held.clientY) > CLICK_DISTANCE
+    ) {
+      return point;
+    }
+    return phase === "up" ? { x: held.x, y: held.y } : null;
+  };
+};
+
 const LINE_PIXELS = 40;
 
 /** Wheel steps in page pixels, whatever unit the mouse reports. */
