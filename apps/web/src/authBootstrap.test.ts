@@ -1,5 +1,6 @@
 import {
   EnvironmentAuthInvalidError,
+  EnvironmentId,
   type AuthBrowserSessionResult,
   type AuthCreatePairingCredentialInput,
   type AuthSessionState,
@@ -383,6 +384,77 @@ describe("resolveInitialServerAuthGateState", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(onAnswer).toHaveBeenCalledTimes(1);
     expect(onCancelled).not.toHaveBeenCalled();
+  });
+
+  it("keeps content from an earlier sign-in hidden after startup recovers", async () => {
+    vi.useFakeTimers();
+    let reachable = false;
+    __setPrimaryHttpRunnerForTests(async <A>() => {
+      if (!reachable) throw unreachable();
+      return authenticatedSession(LOOPBACK_AUTH) as A;
+    });
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+    const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+    const { createSignInMark, openSaved, sealSaved } =
+      await import("./environments/primary/signInMark");
+    const { createStartupCheck } = await import("./environments/primary/startupCheck");
+    const { rememberPrimary } = await import("./environments/primary/rememberedPrimary");
+
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => void values.set(key, value),
+      removeItem: (key: string) => void values.delete(key),
+    };
+    const server = "http://localhost/";
+    const home = { environmentId: EnvironmentId.make("env-home"), label: "Home" };
+    const load = () => {
+      const mark = createSignInMark(() => storage);
+      const phases: string[] = [];
+      const check = createStartupCheck({
+        storage: () => storage,
+        signIn: mark.page,
+        checkSignIn: resolveInitialServerAuthGateState,
+        checkIdentity: () => Promise.resolve(home),
+        isRefusal: () => false,
+        publish: (state) => phases.push(state.phase),
+      });
+      return { mark, check, phases };
+    };
+
+    // The earlier sign-in saved content, then this browser paired anew.
+    const earlier = load();
+    const saved = sealSaved(earlier.mark.page, "earlier chat");
+    rememberPrimary(storage, { server, ...home, signIn: earlier.mark.page });
+    earlier.mark.begin().accepted();
+
+    const page = load();
+    expect(page.check.begin(server)).toBe(false);
+    const failed = resolveInitialServerAuthGateState().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    // Startup runs again after recovery, the same way the root route does it.
+    let restarted: Promise<void> | undefined;
+    recoverWhenServerAnswers(await failed, () => {
+      expect(page.check.begin(server)).toBe(false);
+      restarted = resolveInitialServerAuthGateState().then((state) => {
+        page.check.signInChecked(state);
+        page.check.identified(server, home);
+      });
+    });
+    reachable = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(restarted).toBeDefined();
+    await restarted;
+
+    expect(page.phases).toEqual([]);
+    expect(openSaved(page.mark.page, saved)).toBeNull();
+    // The next load starts from what the new sign-in saves, and still not from the old.
+    const next = load();
+    expect(next.check.begin(server)).toBe(true);
+    expect(openSaved(next.mark.page, sealSaved(page.mark.page, "new chat"))).toBe("new chat");
+    expect(openSaved(next.mark.page, saved)).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
   });
 
   it("stops asking the server as soon as recovery is cancelled", async () => {
