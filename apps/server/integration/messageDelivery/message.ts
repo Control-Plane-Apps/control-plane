@@ -199,6 +199,9 @@ export const arrivals = ({ provider }: World, { marker, receiver, from, sentAt }
 const isFailureReport =
   /^Result from agent .*: (failed|stopped before finishing|result unverified)/m;
 
+/** Only the line that says it. The turn around it has words of its own about other things. */
+const lineOf = (text: string, start: string) => text.slice(text.indexOf(start)).split("\n")[0]!;
+
 export function gather(
   world: World,
   message: Message,
@@ -248,7 +251,7 @@ export function gather(
     const aboutDelivery =
       notStarted || (flow === "result" ? report.includes("unverified") : deliveries === 0);
     if (aboutDelivery && all.length === 1)
-      notices.push(readNotice("agent result", notStarted ? turn.text : report));
+      notices.push(readNotice("agent result", notStarted ? lineOf(turn.text, report) : report));
   }
 
   const record = world.record(flow === "manager" ? world.manager : message.target);
