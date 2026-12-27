@@ -528,7 +528,7 @@ const ReadWorkersFromEnvLive = Layer.unwrap(
     const { dbPath } = yield* ServerConfig.ServerConfig;
     const transport = process.env.CP_READ_WORKERS;
     return transport === "thread" || transport === "process"
-      ? readWorkersLayer({ filename: dbPath, transport, size: 2, maxQueue: 64, timeoutMs: 10_000 })
+      ? readWorkersLayer({ filename: dbPath, transport, size: 2, maxQueue: 64, timeoutMs: 60_000 })
       : Layer.empty;
   }),
 );

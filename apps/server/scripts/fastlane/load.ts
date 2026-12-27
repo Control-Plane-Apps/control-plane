@@ -74,7 +74,7 @@ const main = Effect.gen(function* () {
             yield* Effect.sleep(i * 40);
             while (!stop) {
               const at = performance.now();
-              yield* e;
+              yield* Effect.catch(e, () => Effect.sync(() => void failed++));
               took.push(performance.now() - at);
               yield* Effect.sleep(150);
               if (performance.now() - startedAt > 5_000) stop = true;
@@ -92,6 +92,7 @@ const main = Effect.gen(function* () {
         "main late p50/p95/max": pct(late),
         "read ms p50/p95/max": pct(took),
         n: took.length,
+        failed,
         "main CPU ms per read": +((used.user + used.system) / 1000 / took.length).toFixed(1),
         seconds: +((performance.now() - at) / 1000).toFixed(1),
       });
@@ -100,6 +101,7 @@ const main = Effect.gen(function* () {
   if (workers) console.log(mode, { ...workers.stats, startMs: undefined });
 });
 const rows: unknown[] = [];
+let failed = 0;
 let startedAt = performance.now();
 await Effect.runPromise(
   main.pipe(
