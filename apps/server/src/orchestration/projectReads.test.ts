@@ -1,10 +1,17 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProjectId, ThreadId, type ProjectStatus } from "@cp/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
-import { readInPieces } from "./assignmentReceipts.ts";
+import {
+  makeSqlitePersistenceLive,
+  SqlitePersistenceMemory,
+} from "../persistence/Layers/Sqlite.ts";
+import { assignmentEvidence, readEach, readInPieces } from "./assignmentReceipts.ts";
 import { currentHandoffs, handoffAgents, handoffStatus, type Handoff } from "./handoffRecovery.ts";
 
 const NOW = "2026-12-01T12:00:00.000Z";
@@ -119,6 +126,98 @@ it.effect("lets others in between workers without mixing two states", () =>
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 
+it.effect("does not mix two states when Effect switches fibers inside a single batch", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup;
+    // One message each, so both workers fit in one statement and the read never pauses.
+    yield* sql`DELETE FROM projection_thread_messages WHERE message_id GLOB 'cp-send:*'`;
+    yield* storeEvent(sql, "thread", HOME, "thread.session-stop-requested");
+    yield* sql`UPDATE projection_threads SET settled_at=${NOW} WHERE thread_id<>${HOME}`;
+    // Whether the coordinator's Stop applies and the workers' settled state always change together.
+    const flip = (closed: boolean) =>
+      sql.withTransaction(
+        Effect.gen(function* () {
+          yield* sql`UPDATE orchestration_events SET occurred_at=${closed ? NOW : "2026-11-30T12:00:00.000Z"}
+            WHERE event_type='thread.session-stop-requested'`;
+          yield* sql`UPDATE projection_threads SET settled_at=${closed ? NOW : null} WHERE thread_id<>${HOME}`;
+          yield* storeEvent(sql, "thread", "first", "thread.settled");
+        }),
+      );
+    let during = 0;
+    let closed = true;
+    // Each round makes one change, a little later in the read than the round before.
+    for (let turns = 0; turns < 120; turns++) {
+      closed = !closed;
+      let reading = true;
+      const writer = yield* Effect.forkChild(
+        Effect.gen(function* () {
+          for (let turn = 0; turn < turns; turn++) yield* Effect.yieldNow;
+          yield* flip(closed);
+          if (reading) during++;
+        }),
+      );
+      const rows = yield* assignmentEvidence(sql, PROJECT, HOME, [], true).pipe(
+        Effect.provideService(Scheduler.MaxOpsBeforeYield, 8),
+      );
+      reading = false;
+      assert.lengthOf(rows, 2);
+      for (const row of rows)
+        assert.strictEqual(row.reason !== null, row.stopped !== null, `after ${turns} turns`);
+      yield* Fiber.join(writer);
+    }
+    assert.isAbove(during, 0);
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("never pauses inside a transaction", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup;
+    let turns = 0;
+    const other = yield* Effect.forkChild(
+      Effect.forever(Effect.andThen(Effect.sync(() => turns++), Effect.yieldNow)),
+    );
+    const seen = readEach(sql, [1, 2, 3], () => Effect.sync(() => turns)).pipe(
+      Effect.map((values) => new Set(values).size),
+    );
+    assert.strictEqual(yield* seen, 3);
+    assert.strictEqual(yield* sql.withTransaction(seen), 1);
+    const paused: boolean[] = [];
+    yield* sql.withTransaction(
+      readInPieces(sql, PROJECT, (pause) => {
+        paused.push(pause !== null);
+        return storeEvent(sql, "thread", "first", "thread.settled");
+      }),
+    );
+    assert.deepStrictEqual(paused, [false]);
+    yield* Fiber.interrupt(other);
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("starts over for a write from another connection", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const file = `${yield* fs.makeTempDirectoryScoped()}/state.sqlite`;
+    const mine = yield* Layer.build(makeSqlitePersistenceLive(file));
+    const theirs = yield* Layer.build(makeSqlitePersistenceLive(file));
+    const sql = yield* setup.pipe(Effect.provide(mine));
+    const other = yield* SqlClient.SqlClient.pipe(Effect.provide(theirs));
+    const attempts = (write: Effect.Effect<unknown, unknown>) =>
+      Effect.gen(function* () {
+        const paused: boolean[] = [];
+        yield* readInPieces(sql, PROJECT, (pause) => {
+          paused.push(pause !== null);
+          return write;
+        });
+        return paused;
+      });
+    // No event and no changed count: only the connection tells.
+    const rename = (on: SqlClient.SqlClient) =>
+      on`UPDATE projection_threads SET title=title||'.' WHERE thread_id='first'`;
+    assert.deepStrictEqual(yield* attempts(rename(sql)), [true]);
+    assert.deepStrictEqual(yield* attempts(rename(other)), [true, true, false]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("starts over only for a change that can alter the assignments", () =>
   Effect.gen(function* () {
     const sql = yield* setup;
@@ -143,10 +242,19 @@ it.effect("starts over only for a change that can alter the assignments", () =>
       ["an unknown event", thread("something-new"), true],
       ["an unknown thread", thread("settled", "{}", "missing"), true],
       ["a Stop elsewhere", thread("session-stop-requested", "{}", "elsewhere"), true],
+      ["an interrupt elsewhere", thread("turn-interrupt-requested", "{}", "elsewhere"), true],
+      ["a new thread elsewhere", thread("created", "{}", "elsewhere"), true],
+      ["restored history elsewhere", thread("history-restored", "{}", "elsewhere"), true],
       ["this Project", storeEvent(sql, "project", PROJECT, "project.meta-updated"), true],
       [
         "retention",
         sql`DELETE FROM projection_thread_messages WHERE rowid=(SELECT max(rowid) FROM projection_thread_messages)`,
+        true,
+      ],
+      [
+        "a manager phase",
+        sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence)
+          SELECT 'phase:'||count(*),${PROJECT},'first',${HOME},'assignment','phase:'||count(*),'decision','second','Continue','[]',0 FROM manager_phases`,
         true,
       ],
     ];

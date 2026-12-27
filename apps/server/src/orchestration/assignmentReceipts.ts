@@ -110,8 +110,9 @@ const changedSince = (sql: SqlClient.SqlClient, project: ProjectId, sequence: nu
 
 /**
  * Runs a long read of a Project's assignments in pieces, with `pause` letting other requests
- * in between them. A change during a pause could mix two states, so the read then starts over,
- * the second time without pausing. Inside a transaction it never pauses.
+ * in between them. Effect can also switch fibers between two statements of a read that never
+ * pauses. A change in between could mix two states, so the read then starts over, the second
+ * time without pausing. Inside a transaction it never pauses and needs no check.
  */
 export const readInPieces = <A, E, R>(
   sql: SqlClient.SqlClient,
@@ -121,15 +122,8 @@ export const readInPieces = <A, E, R>(
   Effect.gen(function* () {
     if (yield* inTransaction(sql)) return yield* read(null);
     for (let attempt = 0; attempt < 2; attempt++) {
-      let paused = false;
       const before = yield* assignmentState(sql, project);
-      const result = yield* read(
-        Effect.suspend(() => {
-          paused = true;
-          return Effect.yieldNow;
-        }),
-      );
-      if (!paused) return result;
+      const result = yield* read(Effect.yieldNow);
       const after = yield* assignmentState(sql, project);
       if (
         before.others === after.others &&
