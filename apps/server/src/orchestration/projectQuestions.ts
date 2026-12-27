@@ -205,12 +205,28 @@ export const lastResumeAttempt = (sql: SqlClient.SqlClient) =>
     Effect.map(([row]) => row?.last ?? 0),
   );
 
-/** Every cut-off turn that `resumesAfterRestart` holds for. Reads only this server run's attempts. */
-export const resumingTurns = (sql: SqlClient.SqlClient, since: number) =>
-  sql<{ threadId: string; turnId: string }>`
-    SELECT own.thread_id AS "threadId", own.previous_turn AS "turnId"
-    FROM provider_restart_attempts own
-    WHERE own.rowid > ${since} AND EXISTS (${resumingTurn(sql, sql`own.thread_id`, sql`${since}`)})`;
+/**
+ * The turns a restart cut off that read as completed: `resumes` while `resumesAfterRestart`
+ * holds, else only a request's own turn that nothing went on with. Without `asked` the
+ * latest turn of every thread, else all turns of that one.
+ */
+export const cutOffTurns = (sql: SqlClient.SqlClient, since: number, asked?: ThreadId) =>
+  sql<{ threadId: string; turnId: string; resumes: number }>`
+    SELECT * FROM (
+      SELECT own.thread_id AS "threadId", own.previous_turn AS "turnId",
+        turn.pending_message_id AS request,
+        own.rowid > ${since} AND EXISTS (${resumingTurn(sql, sql`own.thread_id`, sql`${since}`)})
+          AND t.latest_turn_id = own.previous_turn AS resumes,
+        (SELECT next.pending_message_id IS NULL FROM projection_turns next
+          WHERE next.thread_id = own.thread_id AND next.turn_id IS NOT NULL
+            AND next.row_id > turn.row_id ORDER BY next.row_id LIMIT 1) AS "wentOn"
+      FROM provider_restart_attempts own
+      JOIN projection_threads t
+        ON t.thread_id = own.thread_id AND t.created_at = own.thread_created_at
+      JOIN projection_turns turn ON turn.thread_id = own.thread_id
+        AND turn.turn_id = own.previous_turn AND turn.state = 'completed'
+      WHERE ${asked ? sql`own.thread_id = ${asked}` : sql`t.latest_turn_id = own.previous_turn AND t.archived_at IS NULL`}
+    ) WHERE resumes OR (request IS NOT NULL AND "wentOn" IS NOT 1)`;
 
 /**
  * Whether the asked thread's running turn still sends its marked answer back

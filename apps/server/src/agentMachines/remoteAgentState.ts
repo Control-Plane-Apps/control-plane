@@ -13,7 +13,7 @@ import {
   type RemoteAgentRecord,
 } from "@cp/contracts";
 
-import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { agentPushId, CUT_OFF_BY_RESTART } from "../orchestration/agentProtocol.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
 
@@ -131,6 +131,10 @@ export function latestMessageRan(
   return [requestedAt, completedAt].some((at) => at !== null && Date.parse(at) >= sentAt);
 }
 
+/** Why a request did not start. That a restart cut off the turn before it is not the reason. */
+export const startError = ({ session }: PeerThreadView) =>
+  session?.lastError === CUT_OFF_BY_RESTART ? null : (session?.lastError ?? null);
+
 /**
  * Whether the request in flight has finished. A request is matched to its
  * turn by `baselineTurnId`, the peer thread's latest turn before the request
@@ -185,7 +189,7 @@ export function judgeRequest(input: {
   ) {
     return {
       kind: "done",
-      outcome: { kind: "failed-to-start", detail: thread.session?.lastError ?? null },
+      outcome: { kind: "failed-to-start", detail: startError(thread) },
       startFailure: true,
     };
   }

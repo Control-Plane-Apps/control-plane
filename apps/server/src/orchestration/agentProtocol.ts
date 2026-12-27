@@ -203,3 +203,7 @@ export function capUtf8(text: string, maxBytes: number, marker: string): string 
   while (cut > 0 && ((bytes[cut] ?? 0) & 0xc0) === 0x80) cut -= 1;
   return `${bytes.subarray(0, cut).toString("utf8")}${marker}`;
 }
+
+/** What a result says about a turn that a restart cut off and nothing went on with. */
+export const CUT_OFF_BY_RESTART =
+  "a restart of Control Plane cut it off. Any text below is only what it had written so far.";

@@ -37,6 +37,7 @@ import {
   type ProjectionRepositoryError,
 } from "../persistence/Errors.ts";
 import {
+  CUT_OFF_BY_RESTART,
   AGENT_CONTINUATION_PREFIX,
   AGENT_DELIVERY_RETRY_PREFIX,
   REGISTRY_RETRY_PREFIX,
@@ -976,8 +977,7 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
         return row.cutOff
           ? {
               kind: "failed",
-              lastError:
-                "a restart of Control Plane cut it off. Any text below is only what it had written so far.",
+              lastError: CUT_OFF_BY_RESTART,
             }
           : { kind: "finished" };
     }

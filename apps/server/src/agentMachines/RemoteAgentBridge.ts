@@ -85,6 +85,7 @@ import {
   remoteResultText,
   resumedResult,
   remoteStartFailureDetail,
+  startError,
 } from "./remoteAgentState.ts";
 import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
 
@@ -716,7 +717,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           activities: thread?.activities ?? [],
           requestMessageId: request.messageId,
         });
-        outcome = { kind: "failed-to-start", detail: failure ?? view.session?.lastError ?? null };
+        outcome = { kind: "failed-to-start", detail: failure ?? startError(view) };
         text = null;
       } else if (
         thread &&

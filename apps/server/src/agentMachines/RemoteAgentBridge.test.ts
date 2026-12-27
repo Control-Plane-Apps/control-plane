@@ -42,7 +42,11 @@ import { projectRemoteAgent } from "./statusPlacements.ts";
 import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@cp/contracts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { UNRECORDED_START_FAILURE_MS } from "./remoteAgentState.ts";
-import { agentDeliveryStartId, assignmentAnswer } from "../orchestration/agentProtocol.ts";
+import {
+  agentDeliveryStartId,
+  assignmentAnswer,
+  CUT_OFF_BY_RESTART,
+} from "../orchestration/agentProtocol.ts";
 import {
   RemoteAgentError,
   RemoteAgents,
@@ -2280,6 +2284,73 @@ describe("RemoteAgentBridge delivery", () => {
       }),
     );
   }
+
+  const cutOffSession = (status: "ready" | "error") => ({
+    session: {
+      threadId: "remote-1" as never,
+      status,
+      providerName: "codex",
+      runtimeMode: "approval-required" as const,
+      activeTurnId: null,
+      lastError: CUT_OFF_BY_RESTART as never,
+      updatedAt: TEST_NOW,
+    },
+  });
+  const cutOffTurn = { ...completedTurn(), state: "error" as const };
+
+  it.effect(
+    "reports a turn that a restart cut off on its machine once, with what it had written",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        h.detail.agentTurns = [
+          {
+            requestId: MessageId.make(request().messageId),
+            turnId: cutOffTurn.turnId,
+            state: "error",
+          },
+        ];
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            yield* seed(
+              h,
+              {},
+              { latestTurn: cutOffTurn, ...cutOffSession("ready") },
+              finishedMessages,
+            );
+            yield* bridge.pollOnce;
+            yield* bridge.pollOnce;
+          }),
+        );
+        expect(h.pushes().map((push) => push.message.text)).toEqual([
+          `Result from agent "Pricing (on Mac Mini)" (threadId remote-1): failed: ${CUT_OFF_BY_RESTART}\n\nPlan B wins.`,
+        ]);
+      }),
+  );
+
+  it.effect("does not give a request that never started the reason of the turn before it", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          yield* seed(
+            h,
+            { inFlight: { ...request(), baselineTurnId: cutOffTurn.turnId } },
+            { latestTurn: cutOffTurn, ...cutOffSession("error") },
+            finishedMessages.slice(0, 1),
+          );
+          yield* bridge.pollOnce;
+          yield* TestClock.adjust(UNRECORDED_START_FAILURE_MS);
+          yield* bridge.pollOnce;
+        }),
+      );
+      expect(h.pushes()).toHaveLength(1);
+      expect(h.pushes()[0]?.message.text).toContain("failed to start");
+      expect(h.pushes()[0]?.message.text).not.toContain(CUT_OFF_BY_RESTART);
+    }),
+  );
 
   it.effect("keeps a queued send going: the agent is not settled and the next request starts", () =>
     Effect.gen(function* () {

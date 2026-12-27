@@ -19,6 +19,7 @@ import {
   type OrchestrationAgentMessageSource,
   type OrchestrationSessionStatus,
   type OrchestrationShellSnapshot,
+  type OrchestrationThreadDetailSnapshot,
   type ProviderRuntimeEvent,
   type ProviderSession,
 } from "@cp/contracts";
@@ -68,13 +69,18 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { NUDGE_MESSAGE_PREFIX } from "../quietThreads/coordinatorNudge.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { markAnswered } from "./waitingStarts.ts";
-import { agentDeliveryStartId, agentPeerMessageId, agentPushId } from "./agentProtocol.ts";
+import {
+  agentDeliveryStartId,
+  agentPeerMessageId,
+  agentPushId,
+  CUT_OFF_BY_RESTART,
+} from "./agentProtocol.ts";
 import { orchestrationHttpApiLayer } from "./http.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
-import { judgeRequest } from "../agentMachines/remoteAgentState.ts";
+import { judgeRequest, remoteResultText } from "../agentMachines/remoteAgentState.ts";
 import { ProviderCommandReactorLive } from "./Layers/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionLive } from "./Layers/ProviderRuntimeIngestion.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
@@ -288,16 +294,25 @@ const makeShellRoute = Effect.gen(function* () {
     { disableLogger: true },
   );
   yield* Effect.addFinalizer(() => Effect.promise(() => web.dispose()));
-  const read = (threadId: ThreadId, reader: "home" | "client" = "home") =>
+  const get = (path: string, reader: "home" | "client") =>
     Effect.promise(async () => {
       link = reader === "home";
-      const response = await web.handler(new Request("http://localhost/api/orchestration/shell"));
+      const response = await web.handler(new Request(`http://localhost/api/orchestration/${path}`));
       assert.strictEqual(response.status, 200);
-      const shell = (await response.json()) as OrchestrationShellSnapshot;
-      return shell.threads.find((thread) => thread.id === threadId);
+      return response.json();
     });
+  const read = (threadId: ThreadId, reader: "home" | "client" = "home") =>
+    get("shell", reader).pipe(
+      Effect.map((shell) =>
+        (shell as OrchestrationShellSnapshot).threads.find((thread) => thread.id === threadId),
+      ),
+    );
+  const detail = (threadId: ThreadId, reader: "home" | "client" = "home") =>
+    get(`threads/${threadId}?turnLimit=2&agentTurns=true`, reader).pipe(
+      Effect.map((body) => body as OrchestrationThreadDetailSnapshot),
+    );
   yield* read(WORKER);
-  return read;
+  return Object.assign(read, { detail });
 });
 type ShellRoute = Effect.Success<typeof makeShellRoute>;
 
@@ -2288,7 +2303,9 @@ describe("messages waiting when the server is killed", () => {
       "is settled",
       "is archived",
       "never starts",
+      "is overtaken by the user",
       "is cut off again",
+      "is cut off after it went on",
     ] as const)
       it.effect(`keeps a linked home waiting on ${request} until the continued turn ${end}`, () => {
         const again = request === "an answer sent again";
@@ -2303,8 +2320,8 @@ describe("messages waiting when the server is killed", () => {
                 thread,
                 sentAgeMs: 5 * 60_000,
                 repeated: again,
-              }).kind
-            : "gone";
+              })
+            : null;
         });
         return killAndRestart({
           reactors: false,
@@ -2317,23 +2334,71 @@ describe("messages waiting when the server is killed", () => {
               yield* canContinue(WORKER, "cut-off");
               if (again) yield* send(WORKER, answer, undefined, linkedAsk);
             }),
-          ...(end === "is cut off again"
+          ...(end.startsWith("is cut off")
             ? {
                 killedAgain: (fake: FakeProvider) =>
-                  readyToContinue(fake, WORKER).pipe(Effect.orDie),
+                  readyToContinue(fake, WORKER).pipe(
+                    Effect.andThen(
+                      end === "is cut off again"
+                        ? Effect.void
+                        : setSession(WORKER, "running", "resumed").pipe(
+                            Effect.andThen(say(WORKER, "resumed", "And then this.")),
+                          ),
+                    ),
+                    Effect.orDie,
+                  ),
               }
             : {}),
           after: (fake) =>
             Effect.gen(function* () {
+              /** What the home puts together from both reads once the shell says that it is over. */
+              const told = Effect.gen(function* () {
+                const thread = yield* read(WORKER);
+                const { thread: full, page } = yield* read.detail(WORKER);
+                const own = page?.agentTurns?.find((turn) => turn.requestId === id);
+                // The home believes neither of the two if they differ.
+                assert.strictEqual(full.latestTurn?.state, thread?.latestTurn?.state);
+                if (own?.turnId === thread?.latestTurn?.turnId)
+                  assert.strictEqual(own?.state, thread?.latestTurn?.state);
+                return {
+                  state: own?.state,
+                  text: remoteResultText({
+                    messages: full.messages,
+                    requestMessageId: id,
+                    latestTurn: thread?.latestTurn ?? null,
+                    requestTurnId: own?.turnId,
+                  }),
+                };
+              });
+              const halfAnswer = Effect.gen(function* () {
+                assert.deepStrictEqual((yield* verdict)?.kind === "done" && (yield* verdict), {
+                  kind: "done",
+                  outcome: { kind: "failed", lastError: CUT_OFF_BY_RESTART },
+                  startFailure: false,
+                });
+                assert.deepStrictEqual(yield* told, { state: "error", text: "Let me look." });
+                // Everything else still reads what is stored.
+                const plain = yield* read.detail(WORKER, "client");
+                assert.strictEqual(plain.thread.latestTurn?.state, "completed");
+                assert.strictEqual(plain.page?.agentTurns?.[0]?.state, "completed");
+              });
+              if (end === "is cut off after it went on") {
+                yield* settle;
+                const { page } = yield* read.detail(WORKER);
+                const own = page?.agentTurns?.find((turn) => turn.requestId === id);
+                assert.strictEqual(own?.state, "completed");
+                return;
+              }
               if (end === "is cut off again") {
                 yield* settle;
                 // Nothing resumes it any more. An answer behind it runs now.
-                assert.strictEqual(yield* verdict, again ? "waiting" : "done");
+                if (again) assert.strictEqual((yield* verdict)?.kind, "waiting");
+                else yield* halfAnswer;
                 return;
               }
               yield* readyToContinue(fake, WORKER);
               yield* settle;
-              assert.strictEqual(yield* verdict, "waiting");
+              assert.strictEqual((yield* verdict)?.kind, "waiting");
               assert.deepInclude((yield* read(WORKER))?.latestTurn, {
                 state: "running",
                 completedAt: null,
@@ -2345,9 +2410,15 @@ describe("messages waiting when the server is killed", () => {
               if (end === "is settled") yield* putAway(WORKER, "settle");
               if (end === "is archived") yield* putAway(WORKER, "archive");
               if (end === "never starts") yield* TestClock.adjust("11 minutes");
+              if (end === "is overtaken by the user") {
+                yield* send(WORKER, "user-again");
+                yield* settle;
+                yield* began(WORKER, "user-again", "other");
+                yield* setSession(WORKER, "ready");
+              }
               if (end === "runs") {
                 yield* setSession(WORKER, "running", "resumed");
-                assert.strictEqual(yield* verdict, "waiting");
+                assert.strictEqual((yield* verdict)?.kind, "waiting");
                 yield* setSession(WORKER, "ready");
               }
               yield* settle;
@@ -2358,7 +2429,16 @@ describe("messages waiting when the server is killed", () => {
                 return;
               }
               assert.notStrictEqual((yield* read(WORKER))?.latestTurn?.state, "running");
-              assert.strictEqual(yield* verdict, end === "is archived" ? "gone" : "done");
+              if (end === "is archived") return assert.isNull(yield* verdict);
+              if (end === "runs" || end === "is overtaken by the user")
+                assert.nestedPropertyVal(yield* verdict, "outcome.kind", "finished");
+              else if (end === "fails")
+                assert.nestedPropertyVal(yield* verdict, "outcome.kind", "failed");
+              else yield* halfAnswer;
+              // The turn that went on keeps its first half as it was, so the home can join them.
+              if (end === "runs") assert.strictEqual((yield* told).state, "completed");
+              if (end === "is overtaken by the user")
+                assert.deepStrictEqual(yield* told, { state: "error", text: "Let me look." });
             }),
         });
       });
