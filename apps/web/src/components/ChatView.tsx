@@ -5,7 +5,7 @@ import {
 } from "@cp/client-runtime/state/coordinatorPulse";
 import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
 import { sessionActivityLabel } from "@cp/client-runtime/state/session-activity";
-import { createSendGuard, uncertainSubmissions } from "../desktopUiRefresh";
+import { createSendGuard, isSendBlocked, uncertainSubmissions } from "../desktopUiRefresh";
 import { sidebarThreadReadAt } from "@cp/client-runtime/state/thread-status";
 import { prepareImageForAttachment } from "../lib/imageCompression";
 import { useAssistantChatChrome } from "./assistant/useAssistantChatChrome";
@@ -117,6 +117,7 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
   useState,
 } from "react";
 import { flushSync } from "react-dom";
@@ -3376,6 +3377,9 @@ export default function ChatView(props: ChatViewProps) {
     activeServerThread.id === routeThreadRef.threadId &&
     activeServerThread.latestTurn === null &&
     recordedWorktreeSetup?.phase === "running";
+  const sendBlocked = useSyncExternalStore(sendInFlightRef.subscribe, () =>
+    isSendBlocked(isSendBusy, sendInFlightRef),
+  );
   const isWorking =
     phase === "running" ||
     isSendBusy ||
@@ -8255,12 +8259,11 @@ export default function ChatView(props: ChatViewProps) {
     };
     if (
       !activeThread ||
-      isSendBusy ||
+      isSendBlocked(isSendBusy, sendInFlightRef) ||
       isConnecting ||
       isRevertingCheckpoint ||
       !clientSettingsHydrated ||
       threadDetailLoading ||
-      sendInFlightRef.current ||
       feedbackUploadsInFlightRef.current.has(routeThreadKey)
     ) {
       notifyDirectAnnotationAttached();
@@ -11027,7 +11030,7 @@ export default function ChatView(props: ChatViewProps) {
           disabled:
             !interactionModeEnabled ||
             isConnecting ||
-            isSendBusy ||
+            sendBlocked ||
             isRevertingCheckpoint ||
             activeEnvironmentUnavailable ||
             feedbackUploading ||
@@ -11330,7 +11333,7 @@ export default function ChatView(props: ChatViewProps) {
                     paintOnlyDisplayedTimeline ? EMPTY_QUEUED_MESSAGES : visibleQueuedMessages
                   }
                   queuedSendDisabled={
-                    isSendBusy ||
+                    sendBlocked ||
                     queueBlockedByPendingRequest ||
                     queueSendGate ||
                     claimedQueueRow !== null
@@ -11530,7 +11533,7 @@ export default function ChatView(props: ChatViewProps) {
                             projectSelectionRequired={isLocalDraftThread && activeProject === null}
                             phase={phase}
                             isConnecting={isConnecting}
-                            isSendBusy={isSendBusy}
+                            isSendBusy={sendBlocked}
                             isRevertingCheckpoint={isRevertingCheckpoint}
                             sendDisabledReason={
                               isRevertingCheckpoint

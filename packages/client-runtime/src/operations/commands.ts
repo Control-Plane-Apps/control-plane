@@ -507,8 +507,9 @@ const TURN_RESEND_WINDOW_MS = 30_000;
  * Sends a message. When the connection drops before the server answers, the
  * same command goes out again on the next one: the server handles a command id
  * once and answers a repeat with the first result, so it cannot arrive twice.
- * A caller that names its own command id, like the phone's outbox, does its own
- * retries.
+ * A send that creates its thread is not repeated, since that is a separate step
+ * which would run again. A caller that names its own command id, like the
+ * phone's outbox, does its own retries.
  */
 export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.startThreadTurn",
@@ -520,8 +521,7 @@ export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = E
     commandId: metadata.commandId,
     createdAt: metadata.createdAt,
   });
-  // Creating the thread is a separate step that a repeat would run again.
-  if (input.bootstrap || input.commandId !== undefined) return yield* send;
+  if (input.commandId !== undefined) return yield* send;
   let giveUpAt: number | null = null;
   const attempt: CommandEffect = send.pipe(
     Effect.catchCause((cause) =>
@@ -532,7 +532,7 @@ export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = E
         // Never sent at all, or refused at once: it was certainly not accepted.
         if (!unconfirmed && giveUpAt === null) return yield* Effect.failCause(cause);
         const now = yield* Clock.currentTimeMillis;
-        giveUpAt ??= now + TURN_RESEND_WINDOW_MS;
+        giveUpAt ??= input.bootstrap ? now : now + TURN_RESEND_WINDOW_MS;
         // A refused repeat says nothing about the copy that was lost before it.
         const refused = !unconfirmed && !isUnavailableError(error);
         if (refused || now >= giveUpAt) {

@@ -30,6 +30,7 @@ import {
   type PreparedConnection,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { sanitizeThreadErrorMessage } from "../errors/transport.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
@@ -602,16 +603,28 @@ describe("sending a message over a connection that drops", () => {
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 
-  it.effect("does not repeat a send that creates its thread or that its caller retries", () =>
+  it.effect("does not repeat a send that creates its thread, but says it may have been sent", () =>
     Effect.gen(function* () {
-      for (const own of [
-        { bootstrap: { runSetupScript: true } },
-        { commandId: CommandId.make("outbox") },
-      ]) {
-        const { exit, received } = yield* send(["fail", "deliver"], { own });
-        expect(exit._tag).toBe("Failure");
+      const own = { bootstrap: { runSetupScript: true } };
+      for (const loss of ["fail", "interrupt"] as const) {
+        const { exit, received } = yield* send([loss, "deliver"], { own });
         expect(received).toHaveLength(1);
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        expect((error as Error).message).toMatch(/may have been sent/);
+        // The chat hides plain connection errors; this one has to show.
+        expect(sanitizeThreadErrorMessage((error as Error).message)).not.toBeNull();
       }
+      const { exit } = yield* send(["refuse"], { own });
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(refused);
+    }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
+  );
+
+  it.effect("leaves a send whose caller retries as it is", () =>
+    Effect.gen(function* () {
+      const own = { commandId: CommandId.make("outbox") };
+      const { exit, received } = yield* send(["fail", "deliver"], { own });
+      expect(received).toHaveLength(1);
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(lost);
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 });
