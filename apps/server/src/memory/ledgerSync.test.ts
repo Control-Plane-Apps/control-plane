@@ -234,6 +234,82 @@ describe("ledger sync", () => {
     expect(gitStatus(mac.rootDir)).toBe("");
   });
 
+  const head = async (root: string) =>
+    NodeChildProcess.execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
+  const save = (writer: LedgerWriter, id: string) =>
+    writer.record({ ...base, scope: "global", title: `Rule ${id}`, body: `Text ${id}`, id });
+
+  it("three machines reach one history, and idle rounds add no commit", async () => {
+    const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "ledger-mini-"));
+    dirs.push(root);
+    const mini = new LedgerWriter({ root, machine: "mini" });
+    const all = [mac, pc, mini];
+    for (const [index, writer] of all.entries()) await save(writer, `rule-${index}`);
+    const round = async (from: LedgerWriter, to: LedgerWriter) => {
+      await exchange(from, to, "from");
+      await exchange(to, from, "to");
+    };
+    await round(mac, pc);
+    await round(mac, mini);
+    await round(pc, mac);
+    const settled = await head(mac.rootDir);
+    for (const [from, to] of [
+      [mini, pc],
+      [pc, mini],
+      [mac, mini],
+      [mini, mac],
+    ] as const) {
+      await round(from, to);
+    }
+    for (const writer of all) {
+      expect(await head(writer.rootDir)).toBe(settled);
+      expect(await ids(writer.rootDir)).toEqual(["rule-0", "rule-1", "rule-2"]);
+    }
+  });
+
+  it("two machines merging each other at the same moment end on one history", async () => {
+    await save(mac, "from-mac");
+    await save(pc, "from-pc");
+    // Each merges what the other had before, then again.
+    for (let i = 0; i < 2; i++) {
+      const [macBundle, pcBundle] = [await mac.createBundle(), await pc.createBundle()];
+      await Promise.all([
+        mac.mergeBundle(pcBundle, "NickPC"),
+        pc.mergeBundle(macBundle, "MacBook"),
+      ]);
+    }
+    expect(await head(mac.rootDir)).toBe(await head(pc.rootDir));
+    expect(await ids(mac.rootDir)).toEqual(["from-mac", "from-pc"]);
+  });
+
+  it("settles after a round that stopped halfway, keeping saves made since", async () => {
+    await save(mac, "first");
+    await exchange(mac, pc, "MacBook");
+    // The answer never arrived.
+    await save(mac, "second");
+    await save(pc, "third");
+    await syncRound();
+    const settled = await head(mac.rootDir);
+    await syncRound();
+    expect(await head(mac.rootDir)).toBe(settled);
+    expect(await head(pc.rootDir)).toBe(settled);
+    expect(await ids(pc.rootDir)).toEqual(["first", "second", "third"]);
+  });
+
+  it("does not take the other side's history when it lost a live memory", async () => {
+    await save(mac, "kept");
+    await syncRound();
+    await pc.withExclusiveGit(async (git) => {
+      await git(["rm", "-q", "--", "global/kept.md"]);
+      await git(["commit", "-qm", "lossy merge"]);
+    });
+    await exchange(pc, mac, "NickPC");
+    await syncRound();
+    expect(await ids(mac.rootDir)).toEqual(["kept"]);
+    expect(await ids(pc.rootDir)).toEqual(["kept"]);
+    expect(await head(mac.rootDir)).toBe(await head(pc.rootDir));
+  });
+
   it("does nothing when the other side has nothing new", async () => {
     await mac.record({ ...base, scope: "global", title: "Rule", body: "x" });
     await syncRound();

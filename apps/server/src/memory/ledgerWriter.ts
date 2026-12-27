@@ -581,8 +581,12 @@ export class LedgerWriter {
    * machine's writer makes the commit, so each folder keeps a single writer.
    * Memory files have unique ids, so real conflicts are rare: indexes are
    * rebuilt, superseded wins over live (a memory archived on either machine
-   * stays archived), and otherwise this machine's copy wins. Returns null
-   * when there was nothing new.
+   * stays archived), and otherwise this machine's copy wins.
+   *
+   * Only files that differ make a merge commit of our own. Otherwise machines would
+   * answer each other's merge with another merge in every round, for ever: `settle`
+   * moves to a history both sides share. `commit` is where this ledger moved to, or
+   * null when there was nothing new.
    */
   mergeBundle(
     bundle: Uint8Array,
@@ -629,6 +633,8 @@ export class LedgerWriter {
         await this.regenerateIndexes(
           new Set<string>(["global", ...current.map((m) => indexScopeOf(m.scope))]),
         );
+        const settled = await this.settle(ref);
+        if (settled) return { commit: settled, resolved };
         const label = peerLabel.replace(/[\r\n]/g, " ").slice(0, 80);
         const commit = await this.commit(`memory: sync from ${label}`, [
           `Machine: ${this.machine}`,
@@ -644,6 +650,50 @@ export class LedgerWriter {
         await this.git(["update-ref", "-d", ref]).catch(() => undefined);
       }
     });
+  }
+
+  /**
+   * Ends a merge whose files are exactly the other side's without a commit of our own.
+   * If they already have our history, theirs is taken. If both sides had the same files
+   * all along, the histories are joined in a commit that depends on nothing local, so
+   * two machines doing this at the same moment make the same one.
+   */
+  private async settle(theirs: string): Promise<string | null> {
+    await this.git(["add", "-A"]);
+    const files = (await this.git(["write-tree"])).trim();
+    const read = async (rev: string) => {
+      const [commit = "", tree = "", date = ""] = (
+        await this.git(["show", "-s", "--format=%H %T %ct", rev])
+      )
+        .trim()
+        .split(" ");
+      return { commit, tree, date: Number(date) };
+    };
+    const [own, other] = [await read("HEAD"), await read(theirs)];
+    if (files !== other.tree) return null;
+    const contained = await this.git([
+      "merge-base",
+      "--is-ancestor",
+      own.commit,
+      other.commit,
+    ]).then(
+      () => true,
+      () => false,
+    );
+    let target = other.commit;
+    if (!contained) {
+      if (files !== own.tree) return null;
+      const parents = [own.commit, other.commit].toSorted().flatMap((commit) => ["-p", commit]);
+      const date = `${Math.max(own.date, other.date)} +0000`;
+      target = (
+        await this.git(
+          ["commit-tree", files, ...parents, "-m", "memory: join histories with the same files"],
+          { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+        )
+      ).trim();
+    }
+    await this.git(["reset", "-q", "--hard", target]);
+    return target;
   }
 
   /** Runs a git command in the ledger, for sync. Holds the writer queue. */
@@ -868,7 +918,7 @@ export class LedgerWriter {
     this.needsRecovery = false;
   }
 
-  private async git(args: string[]): Promise<string> {
+  private async git(args: string[], env: Record<string, string> = {}): Promise<string> {
     const { stdout } = await execFile(
       "git",
       [
@@ -886,7 +936,7 @@ export class LedgerWriter {
       ],
       {
         cwd: this.root,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
         maxBuffer: 16 * 1024 * 1024,
       },
     ).catch((error) => {
