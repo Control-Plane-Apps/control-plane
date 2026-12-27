@@ -1,7 +1,6 @@
 import * as StatusModelReactor from "./orchestration/StatusModelReactor.ts";
 // @effect-diagnostics nodeBuiltinImport:off
 
-import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { EnvironmentHttpApi, ProviderDriverKind, type RepositoryIdentity } from "@cp/contracts";
 import * as Cause from "effect/Cause";
@@ -26,7 +25,7 @@ import {
   browserApiCorsLayer,
   httpCompressionLayer,
 } from "./http.ts";
-import { createEnvironmentHttpServer } from "./environmentHttpServer.ts";
+import * as EnvironmentHttpServer from "./environmentHttpServer.ts";
 import { fixPath } from "./os-jank.ts";
 import { websocketRpcRouteLayer } from "./ws.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -251,7 +250,7 @@ const RelayClientLive = Layer.unwrap(
 const HttpServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    return NodeHttpServer.layer(() => createEnvironmentHttpServer(), {
+    return EnvironmentHttpServer.layer({
       host: config.host ?? "127.0.0.1",
       port: config.port,
       gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
