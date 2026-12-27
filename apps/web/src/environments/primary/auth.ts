@@ -179,23 +179,25 @@ function getDesktopBootstrapCredential(): string | null {
 }
 
 export function fetchSessionState(): Promise<AuthSessionState> {
-  return askSessionState();
+  return retryTransientBootstrap(() => askSessionState());
 }
 
-function askSessionState(onLateRefusal?: () => void): Promise<AuthSessionState> {
-  return retryTransientBootstrap(() =>
-    askAgainWhenSilent({
-      ask: requestSessionState,
-      isRefusal: (outcome) =>
-        outcome.status === "fulfilled"
-          ? !outcome.value.authenticated
-          : isRefusedRequest(outcome.reason),
-      ...(onLateRefusal ? { onLateRefusal } : {}),
-    }),
-  );
+/** Asks for the session once, and again only while the server stays silent. */
+export function askSessionState(
+  options: { readonly onLateRefusal?: () => void; readonly signal?: AbortSignal } = {},
+): Promise<AuthSessionState> {
+  return askAgainWhenSilent({
+    ask: requestSessionState,
+    isRefusal: (outcome) =>
+      outcome.status === "fulfilled"
+        ? !outcome.value.authenticated
+        : isRefusedRequest(outcome.reason),
+    ...options,
+  });
 }
 
 let lateRefusalHandler = () => {};
+let signInsHere = 0;
 
 /**
  * Sets what happens when a startup request is refused after another one like it
@@ -205,8 +207,15 @@ export function onLateStartupRefusal(handler: () => void): void {
   lateRefusalHandler = handler;
 }
 
-export function reportLateStartupRefusal(): void {
-  lateRefusalHandler();
+/**
+ * Call when a startup question is asked, for its `onLateRefusal`. A refusal of
+ * a request from before this page signed in says nothing about that sign-in.
+ */
+export function lateStartupRefusalReporter(): () => void {
+  const askedAt = signInsHere;
+  return () => {
+    if (askedAt === signInsHere) lateRefusalHandler();
+  };
 }
 
 /** Whether the server answered that this browser may not ask. */
@@ -277,11 +286,13 @@ function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): 
 async function exchangeBootstrapCredential(credential: string): Promise<AuthBrowserSessionResult> {
   return retryTransientBootstrap(async () => {
     try {
-      return await runPrimaryHttp(
+      const session = await runPrimaryHttp(
         PrimaryEnvironmentHttpClient.pipe(
           Effect.flatMap((client) => client.auth.browserSession({ payload: { credential } })),
         ),
       );
+      signInsHere += 1;
+      return session;
     } catch (error) {
       if (
         isEnvironmentHttpCommonError(error) &&
@@ -406,7 +417,9 @@ export function isTransientBootstrapError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  const currentSession = await askSessionState(reportLateStartupRefusal);
+  const currentSession = await retryTransientBootstrap(() =>
+    askSessionState({ onLateRefusal: lateStartupRefusalReporter() }),
+  );
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
   }

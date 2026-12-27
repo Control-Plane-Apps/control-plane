@@ -18,11 +18,14 @@ export function askAgainWhenSilent<T>(question: {
   readonly ask: (limitMs?: number) => Promise<T>;
   /** Whether the server said no, as an answer or as an error. */
   readonly isRefusal: (outcome: PromiseSettledResult<T>) => boolean;
-  /** The other open request was refused after this one was already accepted. */
+  /** A request still open after the question was accepted or cancelled was refused. */
   readonly onLateRefusal?: () => void;
+  /** Cancels the question, so nothing more is sent. */
+  readonly signal?: AbortSignal;
 }): Promise<T> {
   return new Promise((resolve, reject) => {
-    let state: "asking" | "accepted" | "over" = "asking";
+    // `settled` still listens for a late refusal. After `refused` there is nothing to add.
+    let state: "asking" | "settled" | "refused" = "asking";
     let open = 0;
     let limitMs = NO_ANSWER_MS;
     let firstError: unknown;
@@ -32,18 +35,18 @@ export function askAgainWhenSilent<T>(question: {
       open -= 1;
       const refused = question.isRefusal(outcome);
       if (state !== "asking") {
-        if (state === "accepted" && refused) question.onLateRefusal?.();
+        if (state === "settled" && refused) question.onLateRefusal?.();
         return;
       }
       if (outcome.status === "fulfilled") {
-        state = refused ? "over" : "accepted";
+        state = refused ? "refused" : "settled";
         clearTimeout(timer);
         resolve(outcome.value);
         return;
       }
       if (isFirst) firstError = outcome.reason;
       if (refused || open === 0) {
-        state = "over";
+        state = refused ? "refused" : "settled";
         clearTimeout(timer);
         reject(refused ? outcome.reason : firstError);
         return;
@@ -62,6 +65,12 @@ export function askAgainWhenSilent<T>(question: {
       limitMs = Math.min(limitMs * 2, LONGEST_REPEAT_MS);
     };
 
+    question.signal?.addEventListener("abort", () => {
+      if (state !== "asking") return;
+      state = "settled";
+      clearTimeout(timer);
+      reject(question.signal?.reason);
+    });
     send();
     timer = setTimeout(repeat, NO_ANSWER_MS);
   });

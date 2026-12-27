@@ -9,8 +9,8 @@ import * as Effect from "effect/Effect";
 import { askAgainWhenSilent } from "./askAgain";
 import {
   isRefusedRequest,
+  lateStartupRefusalReporter,
   PrimaryEnvironmentRequestError,
-  reportLateStartupRefusal,
   retryTransientBootstrap,
 } from "./auth";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
@@ -64,7 +64,7 @@ async function fetchPrimaryEnvironmentDescriptor(): Promise<ExecutionEnvironment
     askAgainWhenSilent({
       ask: requestPrimaryEnvironmentDescriptor,
       isRefusal: (outcome) => outcome.status === "rejected" && isRefusedRequest(outcome.reason),
-      onLateRefusal: reportLateStartupRefusal,
+      onLateRefusal: lateStartupRefusalReporter(),
     }),
   );
   writePrimaryEnvironmentDescriptor(descriptor);

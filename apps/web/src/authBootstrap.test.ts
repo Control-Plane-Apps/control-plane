@@ -477,6 +477,98 @@ describe("resolveInitialServerAuthGateState", () => {
     await vi.advanceTimersByTimeAsync(0);
   });
 
+  describe("recovery from a server that takes requests without answering", () => {
+    type Request = { readonly answer: (value: unknown) => void };
+
+    async function startRecovery() {
+      vi.useFakeTimers();
+      const requests: Request[] = [];
+      __setPrimaryHttpRunnerForTests(
+        <A>() =>
+          new Promise<A>((resolve) => {
+            requests.push({ answer: (value) => resolve(value as A) });
+          }),
+      );
+      const { onLateStartupRefusal, PrimaryEnvironmentRequestError } =
+        await import("./environments/primary/auth");
+      const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+      const onLateRefusal = vi.fn();
+      onLateStartupRefusal(onLateRefusal);
+      const onAnswer = vi.fn();
+      const error = PrimaryEnvironmentRequestError.fromCause({
+        operation: "fetch-session-state",
+        cause: unreachable(),
+      });
+      const cancel = recoverWhenServerAnswers(error, onAnswer);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(requests).toHaveLength(1);
+      return { requests, onAnswer, onLateRefusal, cancel };
+    }
+
+    afterEach(async () => {
+      const { onLateStartupRefusal } = await import("./environments/primary/auth");
+      onLateStartupRefusal(() => {});
+    });
+
+    it("asks again, and starts again once the repeat is answered", async () => {
+      const { requests, onAnswer } = await startRecovery();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(requests).toHaveLength(2);
+      requests[1]!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts again on a late answer to the first request", async () => {
+      const { requests, onAnswer } = await startRecovery();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(requests).toHaveLength(2);
+      requests[0]!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports a late refusal after the repeat was accepted", async () => {
+      const { requests, onAnswer, onLateRefusal } = await startRecovery();
+      await vi.advanceTimersByTimeAsync(10_000);
+      requests[1]!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      requests[0]!.answer(unauthenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onLateRefusal).toHaveBeenCalledTimes(1);
+      expect(onAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends no repeat once cancelled", async () => {
+      const { requests, onAnswer, cancel } = await startRecovery();
+      cancel();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(requests).toHaveLength(1);
+      expect(onAnswer).not.toHaveBeenCalled();
+    });
+
+    it("does not count a refusal from before the desktop signed in again", async () => {
+      const { requests, onLateRefusal, cancel } = await startRecovery();
+      cancel();
+      installDesktopBootstrap();
+      const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+      const started = resolveInitialServerAuthGateState();
+      for (const answer of [
+        unauthenticatedSession(DESKTOP_AUTH),
+        browserSession([]),
+        authenticatedSession(DESKTOP_AUTH),
+      ]) {
+        requests.at(-1)!.answer(answer);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      await expect(started).resolves.toEqual({ status: "authenticated" });
+
+      requests[0]!.answer(unauthenticatedSession(DESKTOP_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onLateRefusal).not.toHaveBeenCalled();
+    });
+  });
+
   it("stops asking the server as soon as recovery is cancelled", async () => {
     vi.useFakeTimers();
     let requests = 0;

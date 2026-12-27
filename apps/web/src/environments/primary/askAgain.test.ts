@@ -12,6 +12,7 @@ function start() {
     readonly fail: (error: unknown) => void;
   }> = [];
   const onLateRefusal = vi.fn();
+  const cancel = new AbortController();
   const settled = vi.fn();
   void askAgainWhenSilent<Answer>({
     ask: (limitMs) =>
@@ -21,8 +22,9 @@ function start() {
     isRefusal: (outcome) =>
       outcome.status === "fulfilled" ? outcome.value === "no" : outcome.reason === "401",
     onLateRefusal,
+    signal: cancel.signal,
   }).then(settled, (error: unknown) => settled({ error }));
-  return { requests, onLateRefusal, settled };
+  return { requests, onLateRefusal, settled, cancel: () => cancel.abort("cancelled") };
 }
 
 const flush = () => vi.advanceTimersByTimeAsync(0);
@@ -108,6 +110,18 @@ describe("askAgainWhenSilent", () => {
     run.requests[1]!.fail("timeout");
     await flush();
     expect(run.settled.mock.calls).toEqual([[{ error: "connection lost" }]]);
+  });
+
+  it("sends nothing more once cancelled, and still reports a refusal", async () => {
+    const run = start();
+    await vi.advanceTimersByTimeAsync(5_000);
+    run.cancel();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(run.requests).toHaveLength(1);
+    expect(run.settled.mock.calls).toEqual([[{ error: "cancelled" }]]);
+    run.requests[0]!.answer("no");
+    await flush();
+    expect(run.onLateRefusal).toHaveBeenCalledTimes(1);
   });
 
   it("keeps two requests open at most and gives each repeat longer", async () => {
