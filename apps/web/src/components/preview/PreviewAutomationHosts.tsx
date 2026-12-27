@@ -709,6 +709,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
               ready.runtimeTabId,
               threadRef,
               ready.tabId,
+              { startedByAgent: true },
             );
             return {
               tabId: ready.tabId,

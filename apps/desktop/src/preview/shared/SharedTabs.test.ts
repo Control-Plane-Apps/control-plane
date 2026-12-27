@@ -215,12 +215,43 @@ describe("tabs people watch from elsewhere", () => {
   it("limits a requested size to what this window can paint", async () => {
     const { shared, watcher } = setup();
     await shared.watch("tab", watcher);
+    const resized = async (size: { width: number; height: number } | null) => {
+      shared.resize("tab", size);
+      await vi.advanceTimersByTimeAsync(300);
+      return shared.hosted()[0]?.size;
+    };
+    expect(await resized({ width: 1100, height: 500 })).toEqual({ width: 1100, height: 500 });
+    expect(await resized({ width: 5000, height: 50 })).toEqual({ width: 1250, height: 200 });
+    expect(await resized(null)).toBeNull();
+  });
+
+  it("does not move the page under a button that is still down", async () => {
+    const { shared, watcher } = setup();
+    await shared.watch("tab", watcher);
+    const press = (phase: "down" | "up") =>
+      shared.input("tab", {
+        kind: "pointer",
+        phase,
+        x: 5,
+        y: 5,
+        view: 0,
+        modifiers: 0,
+        button: "left",
+        buttons: phase === "down" ? 1 : 0,
+        clickCount: 1,
+      });
     shared.resize("tab", { width: 1100, height: 500 });
-    expect(shared.hosted()).toEqual([{ tabId: "tab", size: { width: 1100, height: 500 } }]);
-    shared.resize("tab", { width: 5000, height: 50 });
-    expect(shared.hosted()).toEqual([{ tabId: "tab", size: { width: 1250, height: 200 } }]);
-    shared.resize("tab", null);
-    expect(shared.hosted()).toEqual([{ tabId: "tab", size: null }]);
+    await press("down");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(shared.hosted()[0]?.size).toBeNull();
+    await press("up");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shared.hosted()[0]?.size).toEqual({ width: 1100, height: 500 });
+
+    shared.resize("tab", { width: 700, height: 500 });
+    await shared.unwatch("tab");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(shared.hosted()).toEqual([]);
   });
 
   it("offers a finished download and removes its file afterwards", async () => {

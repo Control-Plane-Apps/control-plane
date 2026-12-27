@@ -593,8 +593,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: hostWebContents,
         } as never);
         yield* manager.createTab("tab_keys");
@@ -2547,8 +2545,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: { setBackgroundThrottling },
         } as never);
 
@@ -2587,8 +2583,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: { setBackgroundThrottling },
         } as never);
 
@@ -2639,8 +2633,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: { setBackgroundThrottling: setWindowBackgroundThrottling },
         } as never);
 
@@ -2687,8 +2679,6 @@ describe("PreviewManager", () => {
           manager.setMainWindow({
             isDestroyed: () => false,
             once: vi.fn(),
-            isDestroyed: () => false,
-            isVisible: () => true,
             webContents: { setBackgroundThrottling },
           } as never),
         );
@@ -2724,8 +2714,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: { setBackgroundThrottling: replacementWindowThrottling },
         } as never);
 
@@ -2791,8 +2779,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: { setBackgroundThrottling: replacementWindowThrottling },
         } as never);
         expect(replacementWindowThrottling).not.toHaveBeenCalled();
@@ -3273,8 +3259,6 @@ describe("PreviewManager", () => {
           yield* manager.setMainWindow({
             isDestroyed: () => false,
             once: vi.fn(),
-            isDestroyed: () => false,
-            isVisible: () => true,
             webContents: { setBackgroundThrottling: windowThrottling },
           } as never);
 
@@ -3316,8 +3300,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: {
             setBackgroundThrottling: windowThrottling,
             getBackgroundThrottling: () => windowThrottled,
@@ -3497,8 +3479,6 @@ describe("PreviewManager", () => {
         yield* manager.setMainWindow({
           isDestroyed: () => false,
           once: vi.fn(),
-          isDestroyed: () => false,
-          isVisible: () => true,
           webContents: mainWindowWebContents,
         } as never);
 

@@ -110,6 +110,11 @@ const LOCAL_TURN_MS = 10_000;
 const REMOTE_ECHO_MS = 1_000;
 const RECONNECT_MS = 1_000;
 const FOCUS_REPORT_MS = 120;
+/**
+ * The click that takes control also brings a new page size. Applied at once, the
+ * page would move under the button before it is released.
+ */
+const RESIZE_AFTER_MS = 300;
 const DOWNLOAD_KEPT_MS = 600_000;
 /**
  * Chromium paints a page inside the window only this far beyond the visible
@@ -147,6 +152,7 @@ interface Tab {
   readonly popup: { readonly openerTabId: string; readonly window: Electron.BrowserWindow } | null;
   watch: WatchOptions | null;
   size: PageSize | null;
+  resizeTimer: ReturnType<typeof setTimeout> | undefined;
   live: Live | null;
   /** Rises whenever the current page or its watcher changes. */
   generation: number;
@@ -176,6 +182,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         popup,
         watch: null,
         size: null,
+        resizeTimer: undefined,
         live: null,
         generation: 0,
         retry: undefined,
@@ -484,9 +491,38 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     });
   };
 
+  const applySize = (tab: Tab, size: PageSize | null) => {
+    const contents = contentsOf(tab);
+    const display = contents && options.display(contents);
+    const zoom = contents?.getZoomFactor() ?? 1;
+    const fit = (wanted: number, available: number | undefined) =>
+      Math.max(
+        200,
+        Math.round(
+          available === undefined || tab.popup
+            ? wanted
+            : Math.min(wanted, (available * PAINTED_BEYOND_WINDOW) / zoom),
+        ),
+      );
+    const next = size && {
+      width: fit(size.width, display?.width),
+      height: fit(size.height, display?.height),
+    };
+    if (next?.width === tab.size?.width && next?.height === tab.size?.height) return;
+    tab.size = next;
+    if (!tab.popup) publishHosted();
+    else if (next && !tab.popup.window.isDestroyed()) {
+      tab.popup.window.setContentSize(
+        Math.round(next.width * zoom),
+        Math.round(next.height * zoom),
+      );
+    }
+  };
+
   const close = async (tab: Tab) => {
     if (!tabs.delete(tab.tabId)) return;
     clearTimeout(tab.localTimer);
+    clearTimeout(tab.resizeTimer);
     const { watch } = tab;
     tab.watch = null;
     const pending = disconnect(tab);
@@ -523,6 +559,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
       const tab = tabs.get(tabId);
       if (!tab?.watch) return;
       tab.watch = null;
+      clearTimeout(tab.resizeTimer);
       tab.size = null;
       publishHosted();
       await disconnect(tab);
@@ -537,35 +574,22 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     refresh: (tabId: string) => tabs.get(tabId)?.live?.feed.refresh(),
     view: (tabId: string) => tabs.get(tabId)?.live?.feed.view ?? null,
 
-    /** Sizes the page for the person in control. Null goes back to its own size. */
+    /**
+     * Sizes the page for the person in control. Null goes back to its own size.
+     * Applied after a short pause, and never while a mouse button is down.
+     */
     resize: (tabId: string, size: PageSize | null) => {
       const tab = tabs.get(tabId);
       if (!tab?.watch) return;
-      const contents = contentsOf(tab);
-      const display = contents && options.display(contents);
-      const zoom = contents?.getZoomFactor() ?? 1;
-      const fit = (wanted: number, available: number | undefined) =>
-        Math.max(
-          200,
-          Math.round(
-            available === undefined || tab.popup
-              ? wanted
-              : Math.min(wanted, (available * PAINTED_BEYOND_WINDOW) / zoom),
-          ),
-        );
-      const next = size && {
-        width: fit(size.width, display?.width),
-        height: fit(size.height, display?.height),
+      const apply = () => {
+        if (tab.live?.input.pressing()) {
+          tab.resizeTimer = setTimeout(apply, RESIZE_AFTER_MS);
+          return;
+        }
+        applySize(tab, size);
       };
-      if (next?.width === tab.size?.width && next?.height === tab.size?.height) return;
-      tab.size = next;
-      if (!tab.popup) publishHosted();
-      else if (next && !tab.popup.window.isDestroyed()) {
-        tab.popup.window.setContentSize(
-          Math.round(next.width * zoom),
-          Math.round(next.height * zoom),
-        );
-      }
+      clearTimeout(tab.resizeTimer);
+      tab.resizeTimer = setTimeout(apply, RESIZE_AFTER_MS);
     },
 
     /** Resolves once the page has the event. Dropped when the tab is not live. */

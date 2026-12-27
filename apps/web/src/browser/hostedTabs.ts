@@ -22,6 +22,15 @@ export const resolveHostedViewport = (
     ? { _tag: "freeform", width: hosted.size.width, height: hosted.size.height }
     : viewport;
 
+export const useHostedViewport = (
+  runtimeTabId: string,
+  savedViewport: PreviewViewportSetting,
+  viewport: PreviewViewportSetting,
+): PreviewViewportSetting => {
+  const hosted = useHostedTabs((state) => state.byTabId[runtimeTabId]);
+  return resolveHostedViewport(hosted, savedViewport, viewport);
+};
+
 /** Chromium paints an embedded page 30% beyond the part inside the window. */
 const PAINTED_BEYOND_WINDOW = 1.25;
 

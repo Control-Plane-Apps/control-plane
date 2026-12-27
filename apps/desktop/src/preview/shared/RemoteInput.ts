@@ -418,6 +418,10 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     dragIntercepted: (data: unknown) => {
       if (heldButtons.has("left")) drag = { data, entered: false };
     },
+    /** A mouse button is down, or about to be. */
+    pressing: (): boolean =>
+      heldButtons.size > 0 ||
+      queue.some(({ event }) => event.kind === "pointer" && event.phase === "down"),
     /** Drops what waits and lets go of everything. */
     release: (): Promise<void> => {
       for (const entry of queue.splice(0)) entry.done();

@@ -29,7 +29,7 @@ import {
   resolveHostedBrowserHiddenSize,
   resolveHostedBrowserWebviewWrapperStyle,
 } from "./hostedBrowserWebviewStyle";
-import { hostedPaintScale, resolveHostedViewport, useHostedTabs } from "./hostedTabs";
+import { hostedPaintScale, useHostedTabs, useHostedViewport } from "./hostedTabs";
 import { usePreviewWebviewConfig } from "./previewWebviewConfigState";
 import { useBrowserViewportResize } from "./useBrowserViewportResize";
 import {
@@ -189,8 +189,8 @@ export function HostedBrowserWebview(props: {
   const lastRect = presentation.rect;
   const shownInPanel = active && !presentation.fitSourceContent;
   const hosted = useHostedTabs((state) => state.byTabId[runtimeTabId]);
-  const viewport = resolveHostedViewport(
-    hosted,
+  const viewport = useHostedViewport(
+    runtimeTabId,
     savedViewport,
     useAgentBrowserViewport(runtimeTabId, savedViewport, shownInPanel),
   );
@@ -298,7 +298,10 @@ export function HostedBrowserWebview(props: {
   });
   const paintScale =
     hosted && !active
-      ? hostedPaintScale(hiddenSize, { width: window.innerWidth, height: window.innerHeight })
+      ? hostedPaintScale(
+          { width: hiddenSize.width, height: hiddenSize.height },
+          { width: window.innerWidth, height: window.innerHeight },
+        )
       : 1;
 
   return (

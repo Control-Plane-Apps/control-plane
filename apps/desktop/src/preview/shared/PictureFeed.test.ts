@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off globalDate:off -- Plays Chromium's frames, whose times are wall clock times.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { createPictureFeed, jpegWidth, type TabPicture } from "./PictureFeed.ts";
@@ -24,7 +25,7 @@ const setup = (page = { width: 900, height: 600 }) => {
     if (method !== "Page.captureScreenshot") return {};
     onCapture();
     if (holdCapture) await new Promise<void>((resolve) => (finishCapture = resolve));
-    const { width, scale } = params?.["clip"] as { width: number; scale: number };
+    const { width, scale } = params!["clip"] as { width: number; scale: number };
     return { data: jpeg(width * scale, sharpContent).toString("base64") };
   };
   const feed = createPictureFeed({
