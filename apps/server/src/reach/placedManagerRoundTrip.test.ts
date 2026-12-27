@@ -5463,7 +5463,7 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
         createdAt,
       });
     });
-  const { poll, reported } = yield* link.home(
+  const { poll, reported, recoverStarts } = yield* link.home(
     Effect.gen(function* () {
       const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
       const bridge = yield* makeRemoteAgentBridge;
@@ -5475,7 +5475,11 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
         }
         yield* reactor.drain;
       });
-      return { poll, reported: reactor.drain };
+      return {
+        poll,
+        reported: reactor.drain,
+        recoverStarts: reactor.recoverWaitingStarts(new Set()),
+      };
     }).pipe(Effect.provide(yield* link.home(Layer.build(AgentCompletionReactor.layer)))),
   );
   const tools = yield* link.home(toolsFor("home", coordinator));
@@ -5500,6 +5504,8 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
     human,
     poll,
     reported,
+    /** What the server does at a start with the messages no provider got. */
+    recoverStarts,
     tools,
     messages,
   };
@@ -6036,6 +6042,59 @@ for (const end of ["answered", "refused"] as const)
         );
       }, Effect.orDie),
     ),
+  );
+
+for (const tool of ["send", "message"] as const)
+  it.effect(
+    `a message to a worker that was starting at a kill runs once and is not called failed (${tool})`,
+    () =>
+      acrossKill(
+        "home",
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          // What ran before is over. No provider here records that.
+          yield* home.sql`DELETE FROM waiting_turn_starts`;
+          expect(yield* tellWorker(home, worker, tool)).toBe("sent");
+          yield* home.session(worker, "home", null, "starting");
+          // The start will continue the sender's turn.
+          yield* home.sql`INSERT INTO provider_session_runtime (thread_id, provider_name,
+              adapter_key, runtime_mode, status, last_seen_at, runtime_payload_json)
+            VALUES (${coordinator}, 'codex', 'codex', 'full-access', 'starting', 'now',
+              '{"continueAfterServerUpdate":"plan","continueAfterServerUpdatePrepared":true}')`;
+        }, Effect.orDie),
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          const results = home
+            .messages(coordinator, "home", `(threadId ${worker})`)
+            .pipe(Effect.map((all) => all.slice(1).map(({ text }) => text)));
+          const starts = home.sql`SELECT 1 FROM orchestration_events
+            WHERE stream_id = ${worker} AND command_id LIKE 'cp-resend:%'`;
+          yield* home.session(coordinator, "home", null, "starting");
+          yield* home.session(worker, "home", null, "error");
+          yield* home.recoverStarts;
+          yield* home.sql`INSERT INTO provider_restart_attempts
+              (thread_id, thread_created_at, previous_turn)
+            SELECT thread_id, created_at, 'plan' FROM projection_threads
+            WHERE thread_id = ${coordinator}`;
+          yield* home.session(coordinator, "home", null);
+          yield* home.poll;
+          // It can still run, so nothing is said about it.
+          // Only an instruction waits for its sender's turn.
+          expect(yield* starts).toHaveLength(tool === "send" ? 0 : 1);
+          expect(yield* results).toEqual([]);
+          yield* home.session(coordinator, "home", "continued");
+          yield* home.poll;
+          expect(yield* starts).toHaveLength(1);
+          yield* home.session(worker, "home", "fix");
+          yield* home.session(worker, "home", null);
+          yield* home.session(coordinator, "home", null);
+          yield* home.poll;
+          const told = yield* results;
+          // Nothing goes back by itself for `cp_agent_message`.
+          expect(told.map((text) => text.includes("finished"))).toEqual(
+            tool === "send" ? [true] : [],
+          );
+          expect(yield* reports(home)).toHaveLength(0);
+        }, Effect.orDie),
+      ),
   );
 
 for (const [failure, tool] of [
