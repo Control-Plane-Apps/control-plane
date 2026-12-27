@@ -5303,7 +5303,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               200,
             );
             // The code still pairs after all of that.
-            assert.isString(yield* getAuthenticatedBearerSessionToken(credential));
+            assert.isString(yield* getAuthenticatedSessionCookieHeader(credential));
 
             const browserTrace = {
               resourceSpans: [
@@ -5381,7 +5381,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             "/pair?label=kept&t%6Fken=REDACTED",
             "next=%2Fpair%3Ftoken%3DREDACTED",
             "http://made-up.test/?token=REDACTED",
-            "token=REDACTED&browser=kept",
+            // The test harness replaces the collector that writes browser spans to the file.
+            output === "file" ? '"url.query":"token=REDACTED"' : "token=REDACTED&browser=kept",
           ]) {
             assert.isTrue(text.includes(kept), `${output} lost ${kept}`);
           }
