@@ -573,3 +573,6 @@ export const YieldResult = Schema.Struct({ paused: Schema.Boolean });
 export const MoveStatusResult = Schema.Struct({
   phase: Schema.Literals(["adopted", "committed", "aborted", "unknown"]),
 });
+
+/** An answer between agents that its home machine took in, but cannot say arrived. */
+export const isUnconfirmedAnswer = Schema.is(Schema.Struct({ unconfirmed: Schema.Literal(true) }));

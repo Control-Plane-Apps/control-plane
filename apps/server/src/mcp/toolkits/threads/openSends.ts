@@ -42,6 +42,9 @@ import {
   sendRows,
   withCutSendLock,
 } from "../../../orchestration/cutSends.ts";
+import { isUnconfirmedAnswer } from "../../../reach/reachProtocol.ts";
+import type { ReachShape } from "../../../reach/Reach.ts";
+import { isReachSentId, keepsReachSend, reachSentId } from "../../../reach/reachOutbox.ts";
 import { failedSendId, supersededId } from "../../../orchestration/resultHandover.ts";
 import type { OrchestrationEngineShape } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { instructionDigest, releaseInstruction } from "./instructionClaim.ts";
@@ -79,6 +82,9 @@ export interface CutSendLookup<E> {
     unqueued: boolean,
   ) => Effect.Effect<CutSend, E>;
 }
+
+/** Knows the messages that went to a linked machine, such as the home of a placed agent. */
+export type CutReachLookup = Pick<ReachShape, "unsettledSends" | "resolveSend" | "forgetSend">;
 
 export const untrackedSend: OpenSend = {
   leaving: () => Effect.void,
@@ -145,6 +151,7 @@ const settleRepeat = Effect.fnUntraced(function* <E, F>(
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,
   remote: CutSendLookup<E>,
+  reach: CutReachLookup,
   refuse: (detail: string) => F,
   row: SendRow,
   now: number,
@@ -152,8 +159,34 @@ const settleRepeat = Effect.fnUntraced(function* <E, F>(
   const arrived = refuse(
     `These words were already delivered to "${row.label}" before Control Plane restarted. Nothing was sent now. Send them again only if you want it done twice.`,
   );
+  const uncertain = refuse(
+    `Control Plane restarted while it sent these words to "${row.label}". They may have arrived, and its machine cannot confirm it now. Nothing was sent now. Check with cp_agent_read. You get the result, or one report.`,
+  );
   const { messageId } = row;
   if (messageId === null) return "free" as const;
+  if (isReachSentId(messageId)) {
+    if (row.entry !== null) return yield* Effect.fail(uncertain);
+    const { unsettledSends, resolveSend, forgetSend } = reach;
+    const sent = (yield* unsettledSends ?? Effect.succeed([])).find(
+      ({ requestId }) => reachSentId(requestId) === messageId,
+    );
+    // Its outcome was reported, or a repeat took its place.
+    if (!sent || !resolveSend || !forgetSend)
+      return (yield* keepsReachSend(sql, messageId))
+        ? yield* Effect.fail(uncertain)
+        : ("free" as const);
+    const outcome = yield* resolveSend(sent);
+    if (outcome === null || outcome === "silent") return yield* Effect.fail(uncertain);
+    if (outcome.kind === "not-delivered") {
+      yield* releaseClaims(sql, engine, row);
+      return { forget: forgetSend(sent.requestId) };
+    }
+    if (outcome.kind !== "delivered" || isUnconfirmedAnswer(outcome.result))
+      return yield* Effect.fail(uncertain);
+    yield* removeSend(sql, row.sendId);
+    yield* forgetSend(sent.requestId);
+    return yield* Effect.fail(arrived);
+  }
   const found = Option.isSome(yield* remote.get(row.targetId))
     ? yield* remote.settleCut(row.targetId, messageId, row.entry !== null)
     : // Only a send to an agent here that is not stored is both owed a report and local.
@@ -161,12 +194,7 @@ const settleRepeat = Effect.fnUntraced(function* <E, F>(
       ? "absent"
       : "gone";
   if (found === "waits") return "waits" as const;
-  if (found === "unknown")
-    return yield* Effect.fail(
-      refuse(
-        `Control Plane restarted while it sent these words to "${row.label}". They may have arrived, and its machine cannot confirm it now. Nothing was sent now. Check with cp_agent_read. You get the result, or one report.`,
-      ),
-    );
+  if (found === "unknown") return yield* Effect.fail(uncertain);
   if (found === "absent") {
     yield* releaseClaims(sql, engine, row);
     return "free" as const;
@@ -198,6 +226,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
   sql: SqlClient.SqlClient,
   engine: OrchestrationEngineShape,
   remote: CutSendLookup<E>,
+  reach: CutReachLookup,
   refuse: (detail: string) => F,
   /** The server's own, from `ServerShutdown`. */
   shutdown: { readonly begun: boolean },
@@ -236,18 +265,20 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
   const waits = yield* (yield* cut).reduceRight(
     (settling, row) => withCutSendLock(row.sendId, settling),
     Effect.gen(function* () {
-      const replaced: string[] = [];
+      const replaced: Array<Effect.Effect<void, SqlError>> = [];
       for (const row of yield* cut) {
         const settled = yield* settleRepeat(
           sql,
           engine,
           remote,
+          reach,
           refuse,
           row,
           DateTime.toEpochMillis(now),
         );
         if (settled === "waits") return true;
-        replaced.push(row.sendId);
+        if (settled !== "free") replaced.push(settled.forget);
+        replaced.push(removeSend(sql, row.sendId));
       }
       yield* Effect.acquireRelease(
         sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,
@@ -270,7 +301,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
           }),
       );
       // Only now: until here a crash still leaves the first attempt to report.
-      for (const id of replaced) yield* removeSend(sql, id);
+      for (const forget of replaced) yield* forget;
       return false;
     }),
   );
@@ -322,6 +353,15 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
         WHERE send_id=${row.sendId}`.pipe(Effect.asVoid);
     const unsent = releaseClaims(sql, engine, row).pipe(Effect.andThen(cut("unsent")));
     if (messageId === null) return yield* outlived ? cut("unknown") : unsent;
+    if (isReachSentId(messageId)) {
+      // The bridge looks it up on the other machine and reports it, or a repeat does before.
+      if (!outlived)
+        return yield* cut((yield* keepsReachSend(sql, messageId)) ? "kept" : "unknown");
+      yield* cut("unknown");
+      // One report is enough, and nothing has read these yet.
+      yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id=${messageId}`;
+      return;
+    }
     const record = Option.getOrUndefined(yield* store.get(row.targetId));
     if (record === undefined) {
       const [stored] = yield* sql`SELECT 1 FROM projection_thread_messages

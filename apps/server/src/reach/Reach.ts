@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -219,6 +220,11 @@ interface CallOptions<A = unknown> extends AttemptOptions {
    * cancelled call cannot lose it. The bridge does the same for a late outcome.
    */
   readonly onDelivered?: (result: A) => Effect.Effect<void>;
+  /**
+   * Runs before a message is recorded and so before it can leave. Its caller keeps the id,
+   * and finds the message by it after a restart. If it fails, nothing is sent.
+   */
+  readonly onRecording?: (requestId: string) => Effect.Effect<void, SqlError>;
 }
 
 type Attempt =
@@ -483,12 +489,12 @@ export const make = Effect.gen(function* () {
     op: ReachOp,
     input: unknown,
     caller: { readonly threadId: string; readonly threadTitle: string },
-    options: AttemptOptions & Pick<CallOptions, "relay">,
+    options: AttemptOptions & Pick<CallOptions, "relay" | "onRecording">,
     accept: (response: ReachResponse) => Effect.Effect<void>,
   ): Effect.Effect<ReachResponse, ReachError> =>
     Effect.gen(function* () {
       const requestId = yield* newRequestId;
-      const { relay, ...attemptOptions } = options;
+      const { relay, onRecording, ...attemptOptions } = options;
       const send = { requestId, op, inputHash: reachInputHash(input) };
       const deadline = yield* sendDeadline(REACH_SEND_BUDGET_MS);
       const wait = yield* maybeUp(machine.id);
@@ -591,6 +597,7 @@ export const make = Effect.gen(function* () {
           ...(relay ? { open: true } : {}),
         });
       });
+      if (onRecording) yield* onRecording(requestId).pipe(Effect.mapError(notRecorded));
       return yield* outbox
         .add(
           requestId,

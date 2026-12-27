@@ -39,6 +39,16 @@ export interface OpenSend extends Schema.Schema.Type<typeof Detail> {
 }
 
 const PREFIX = "cp-reach-sent:";
+/** The id under which a message is kept here, also as the `message_id` of its open send. */
+export const reachSentId = (requestId: string) => PREFIX + requestId;
+export const isReachSentId = (id: string) => id.startsWith(PREFIX);
+
+/** Whether the outcome of this message is still looked up and reported. */
+export const keepsReachSend = (sql: SqlClient.SqlClient, id: string) =>
+  sql`SELECT 1 FROM orchestration_command_receipts
+    WHERE command_id = ${id} AND aggregate_kind = 'reach-sent'`.pipe(
+    Effect.map((rows) => rows.length > 0),
+  );
 
 export const makeReachOutbox = (sql: SqlClient.SqlClient) => {
   // Sends a call is still working on, with its turn. Everything else open is left to the bridge.

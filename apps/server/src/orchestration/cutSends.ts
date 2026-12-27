@@ -15,6 +15,7 @@ import type {
   RemoteAgentRecord,
   RemoteAgentStoreShape,
 } from "../agentMachines/RemoteAgentStore.ts";
+import { isReachSentId, keepsReachSend, reachSentId } from "../reach/reachOutbox.ts";
 import { appendDeliveryReport } from "./deliveryReport.ts";
 import { resumingTurn } from "./projectQuestions.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
@@ -89,6 +90,9 @@ export const pruneCutSends = Effect.fn("pruneCutSends")(function* (
       WHERE t.thread_id=${row.senderId} AND t.deleted_at IS NULL`;
     if (sender) {
       if (owesReport(row) || now - Date.parse(row.cutAt) <= REPEAT_WINDOW_MS) continue;
+      if (row.messageId !== null && isReachSentId(row.messageId)) {
+        if (yield* keepsReachSend(sql, row.messageId)) continue;
+      }
       const record = store && Option.getOrUndefined(yield* store.get(row.targetId));
       if (record && row.messageId !== null && keepsMessage(record, row.messageId)) continue;
     }
@@ -146,6 +150,35 @@ export const mayBeRepeated = Effect.fn("mayBeRepeated")(function* (
     (row) => row.cutAt !== null && row.messageId !== null && messageIds.includes(row.messageId),
   );
   return cut !== undefined && (yield* working(sql, cut.sendId));
+});
+
+/**
+ * Reports a message sent through a linked machine, whose outcome that machine gave. If a
+ * restart cut it off, only once its sender's turn is over and no repeat is settling it.
+ * Returns whether it was reported. The row goes after the report, which has a fixed id.
+ */
+export const reportReachSend = Effect.fn("reportReachSend")(function* <E, R>(
+  sql: SqlClient.SqlClient,
+  requestId: string,
+  report: Effect.Effect<void, E, R>,
+) {
+  const find = sendRows(sql).pipe(
+    Effect.map((rows) =>
+      rows.find((row) => row.cutAt !== null && row.messageId === reachSentId(requestId)),
+    ),
+  );
+  const row = yield* find;
+  if (!row) return yield* report.pipe(Effect.as(true));
+  if (isRemoteAgentLocked(lockOf(row.sendId))) return false;
+  return yield* withCutSendLock(
+    row.sendId,
+    Effect.gen(function* () {
+      if (!(yield* find) || (yield* working(sql, row.sendId))) return false;
+      yield* report;
+      yield* removeSend(sql, row.sendId);
+      return true;
+    }),
+  );
 });
 
 /**

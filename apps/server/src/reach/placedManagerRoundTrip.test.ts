@@ -35,7 +35,7 @@ import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { admissionLayer } from "../agentMachines/admission.ts";
-import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { PeerError, REACH_REFUSED } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -110,7 +110,15 @@ import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { makePlacedAgentPeerHost } from "./placedAgentPeers.ts";
 import { AgentCreateLockLive, makePlacedManagerRpc } from "./placedManagerHost.ts";
 import { PlacedManagerRpc } from "./placedManagerProtocol.ts";
-import { Reach, ReachError, type ReachShape, unlinkedReach } from "./Reach.ts";
+import { make as makeReach, Reach, ReachError, type ReachShape, unlinkedReach } from "./Reach.ts";
+import { makeReachBridge } from "./ReachBridge.ts";
+import {
+  type OutcomeInput,
+  reachRepeat,
+  type ReachRequest,
+  type ReachResponse,
+} from "./reachProtocol.ts";
+import { makeReachReceipts } from "./reachReceipts.ts";
 
 const decodeCommand = Schema.decodeUnknownEffect(OrchestrationCommand);
 
@@ -156,7 +164,7 @@ const server = (dir: string, machine: string) =>
     Layer.provideMerge(
       Layer.mock(ServerEnvironment)({
         getEnvironmentId: Effect.succeed(EnvironmentId.make(machine)),
-        getDescriptor: Effect.succeed({ label: machine } as never),
+        getDescriptor: Effect.succeed({ environmentId: machine, label: machine } as never),
       }),
     ),
     Layer.provideMerge(RemoteAgentStoreLive),
@@ -222,6 +230,8 @@ const connect = Effect.fn("connect")(function* (
     readonly requestPrefix: string;
     readonly beforeReceive?: Effect.Effect<void>;
   },
+  /** The manager's machine keeps and looks up its messages as a real one does. */
+  real = false,
 ) {
   const peer = options?.peer ?? (yield* Layer.build(Layer.fresh(server(dir, "peer"))));
   const peerEngine = Context.get(peer, OrchestrationEngineService);
@@ -407,6 +417,11 @@ const connect = Effect.fn("connect")(function* (
     loseSend?: boolean;
     /** The home refuses the next send with this text, as an older version words it. */
     refusal?: string;
+    /** With a real `Reach`: a message waits for this before or after the home runs it. */
+    before?: Effect.Effect<void>;
+    after?: Effect.Effect<void>;
+    /** With a real `Reach`: the home cannot say what became of a message. */
+    noOutcome?: boolean;
     /** What the manager's machine says about the turn that sends. */
     origin?: { readonly turnId?: string; readonly userMessageId?: string | null };
   } = {};
@@ -489,8 +504,57 @@ const connect = Effect.fn("connect")(function* (
         ).pipe(Effect.orDie);
       }),
   };
+  const receipts = makeReachReceipts(yield* SqlClient.SqlClient);
+  const answer = (request: ReachRequest): Effect.Effect<ReachResponse> =>
+    host(request).pipe(
+      Effect.match({
+        onSuccess: (result) => ({ ok: true as const, result }),
+        onFailure: (error) => ({
+          ok: false as const,
+          error: error.message,
+          ...("unsent" in error && error.unsent === true ? { unsent: true as const } : {}),
+        }),
+      }),
+    );
+  const realReach = makeReach.pipe(
+    Effect.provide(
+      Layer.merge(Layer.succeedContext(peer), ServerConfig.layerTest(dir, `${dir}/peer`)).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+    ),
+    Effect.provideService(AgentMachines, {
+      ...makeFakePeer({ machineId: "home" }).service,
+      linked: Effect.succeed([{ id: "home", label: "Home" }]),
+      healthOf: () => Effect.succeed({ status: "connected", detail: null, lastSeenAt: null }),
+      reach: (_machine, body) =>
+        Effect.gen(function* () {
+          const request = body as ReachRequest;
+          if (request.op === "outcome") {
+            if (wire.noOutcome)
+              return yield* new PeerError({
+                kind: "rejected",
+                code: REACH_REFUSED,
+                detail: "Unknown operation.",
+              });
+            const result = yield* receipts
+              .outcome("peer", request.input as OutcomeInput)
+              .pipe(Effect.orDie);
+            return { ok: true, result };
+          }
+          if (reachRepeat(request.op, request.input) === "read") return yield* answer(request);
+          if (wire.before) yield* wire.before;
+          const response = yield* receipts.once(request, answer(request));
+          if (wire.after) yield* wire.after;
+          return response;
+        }),
+    }),
+  );
   const destination = yield* Layer.build(
-    Layer.mergeAll(Layer.succeedContext(peer), RemoteAgentsLocalOnly, Layer.succeed(Reach, reach)),
+    Layer.mergeAll(
+      Layer.succeedContext(peer),
+      RemoteAgentsLocalOnly,
+      Layer.succeed(Reach, real ? yield* realReach : reach),
+    ),
   );
   return {
     peer,
@@ -5795,6 +5859,7 @@ const claimLocal = (home: Home, worker: ThreadId, shutdown = { begun: false }) =
     home.sql,
     home.engine,
     { get: home.store.get, settleCut: () => Effect.succeed("gone") },
+    unlinkedReach,
     (detail) => new PeerError({ kind: "rejected", detail }),
     shutdown,
     {
@@ -6262,3 +6327,161 @@ for (const cut of ["before it left", "refused later"] as const)
           : []),
       ),
     );
+
+type Placed = Effect.Success<ReturnType<typeof connect>>;
+
+/** What the exited server left of a manager's message that went through its home. */
+const PLACED_CUTS = {
+  "not on record yet": "did not arrive",
+  "on its way": "did not arrive",
+  "finished there": "it arrived",
+  "finished there, old home": "unknown whether it arrived",
+  "answered, not handed on": "may have arrived",
+  "finished there, an older release ran since": "may have arrived",
+} as const;
+
+for (const to of ["worker at home", "worker on its machine", "coordinator"] as const)
+  for (const [cut, told] of Object.entries(PLACED_CUTS))
+    for (const repeated of [true, false])
+      it.effect(
+        `a placed manager's cut off message has one outcome (${to}, ${cut}, ${repeated ? "repeated" : "not repeated"})`,
+        () =>
+          Effect.gen(function* () {
+            const side = to === "worker on its machine" ? "peer" : "home";
+            const done = cut.startsWith("finished") || cut.startsWith("answered");
+            const fs = yield* FileSystem.FileSystem;
+            const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-cut-" });
+            const dead = yield* Deferred.make<never>();
+            const ids = yield* Effect.gen(function* () {
+              const link = yield* connect(dir, undefined, true);
+              const team = yield* makeTeam(link, yield* initializeHome(dir), {
+                manager: "peer",
+                worker: side,
+              });
+              yield* team.human(team.manager, "Plan the parts");
+              yield* team.begin(team.manager, "parts");
+              link.wire[done ? "after" : "before"] = Deferred.await(dead);
+              yield* Effect.forkDetach(
+                to === "coordinator"
+                  ? outcome(
+                      team.asManager(
+                        team.managerTools.message({ to: coordinator, message: WORDS }),
+                      ),
+                    )
+                  : tell(team, WORDS),
+              );
+              for (let i = 0; i < 400; i++) yield* Effect.yieldNow;
+              yield* TestClock.adjust("1 second");
+              const sql = Context.get(link.peer, SqlClient.SqlClient);
+              expect(yield* sql`SELECT text FROM open_sends`).toEqual([{ text: WORDS }]);
+              if (cut === "not on record yet") yield* sql`UPDATE open_sends SET message_id=NULL`;
+              if (cut === "not on record yet" || cut.startsWith("answered"))
+                yield* sql`DELETE FROM orchestration_command_receipts
+                  WHERE aggregate_kind='reach-sent'`;
+              if (cut.endsWith("ran since")) yield* sql`UPDATE open_sends SET last_sequence=0`;
+              return { manager: team.manager, worker: team.worker };
+            }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+            yield* Deferred.die(dead, "killed");
+            yield* TestClock.adjust("1 second");
+
+            yield* Effect.gen(function* () {
+              const link: Placed = yield* connect(dir, undefined, true);
+              link.wire.noOutcome = cut.endsWith("old home");
+              const sql = Context.get(link.peer, SqlClient.SqlClient);
+              yield* recoverOpenSends(
+                sql,
+                link.peerEngine,
+                Context.get(link.peer, RemoteAgentStore),
+              );
+              const session = Effect.fnUntraced(function* (turn: string | null) {
+                yield* TestClock.adjust("1 second");
+                const createdAt = DateTime.formatIso(yield* DateTime.now);
+                yield* link.peerEngine.dispatch({
+                  type: "thread.session.set",
+                  threadId: ids.manager,
+                  commandId: CommandId.make(`placed-cut:${createdAt}`),
+                  createdAt,
+                  session: {
+                    threadId: ids.manager,
+                    status: turn ? "running" : "ready",
+                    providerName: "codex",
+                    providerInstanceId: codex,
+                    runtimeMode: "approval-required",
+                    activeTurnId: turn ? TurnId.make(turn) : null,
+                    lastError: null,
+                    updatedAt: createdAt,
+                  },
+                });
+              });
+              yield* session("continued");
+              const { reactor, bridge } = yield* link.destination(
+                Effect.gen(function* () {
+                  const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+                  yield* reactor.start();
+                  return { reactor, bridge: yield* makeReachBridge };
+                }).pipe(
+                  Effect.provide(
+                    Layer.mergeAll(
+                      yield* link
+                        .destination(Layer.build(AgentCompletionReactor.layer))
+                        .pipe(Effect.map(Layer.succeedContext)),
+                      ServerConfig.layerTest(dir, `${dir}/peer`).pipe(
+                        Layer.provide(NodeServices.layer),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+              const settle = Effect.gen(function* () {
+                for (let pass = 0; pass < 3; pass++) {
+                  yield* TestClock.adjust("20 seconds");
+                  yield* bridge.pollOnce;
+                  yield* reactor.drain;
+                }
+              });
+              const reported = link.peerQuery
+                .getThreadDetailSnapshot(ids.manager)
+                .pipe(
+                  Effect.map((detail) =>
+                    Option.getOrThrow(detail).thread.messages.filter(
+                      (m) => m.role === "user" && m.text.includes(WORDS),
+                    ),
+                  ),
+                );
+              yield* settle;
+              // It may still say the same again in this turn.
+              expect(yield* reported).toHaveLength(0);
+              const sent = !done && repeated;
+              if (repeated) {
+                const tools = yield* link.destination(toolsFor("peer", ids.manager));
+                const again = yield* to === "coordinator"
+                  ? outcome(link.destination(tools.message({ to: coordinator, message: WORDS })))
+                  : outcome(link.destination(tools.send({ threadId: ids.worker, message: WORDS })));
+                if (sent) expect(again).toBe("sent");
+                else
+                  expect(again).toContain(
+                    cut === "finished there" ? "already delivered" : "may have arrived",
+                  );
+              }
+              const target = to === "coordinator" ? coordinator : ids.worker;
+              const query = side === "peer" ? link.peerQuery : yield* ProjectionSnapshotQuery;
+              const detail = Option.getOrThrow(yield* query.getThreadDetailSnapshot(target));
+              const record = Option.getOrUndefined(yield* (yield* RemoteAgentStore).get(target));
+              expect(
+                detail.thread.messages.filter((m) => m.role === "user" && m.text.includes(WORDS))
+                  .length + (record?.queuedSends.filter((q) => q.text.includes(WORDS)).length ?? 0),
+              ).toBe(done || sent ? 1 : 0);
+              yield* session(null);
+              yield* settle;
+              const reports = yield* reported;
+              const known = repeated && (sent || cut === "finished there");
+              expect(reports).toHaveLength(known ? 0 : 1);
+              if (!known) expect(reports[0]!.text).toContain(told);
+              expect(
+                yield* sql`SELECT 1 FROM orchestration_command_receipts
+                  WHERE aggregate_kind='reach-sent'`,
+              ).toEqual([]);
+              expect(yield* sql`SELECT 1 FROM open_sends`).toEqual([]);
+            }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+          }).pipe(Effect.provide(NodeServices.layer)),
+      );

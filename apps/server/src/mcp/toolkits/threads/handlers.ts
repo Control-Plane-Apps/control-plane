@@ -25,6 +25,7 @@ import {
   encodePhaseValue,
 } from "../../../orchestration/managerPhases.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 import {
   assistantThreadRole,
   CommandId,
@@ -71,6 +72,7 @@ import type { AgentPhase } from "../../../agentMachines/agentPhase.ts";
 import type { RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
 import { isRemotePeerRequestId, RemoteAgents } from "../../../agentMachines/RemoteAgents.ts";
 import { Reach, type ReachError, type ReachMachine } from "../../../reach/Reach.ts";
+import { reachSentId } from "../../../reach/reachOutbox.ts";
 import {
   ThreadFindResult as ReachFindResult,
   ThreadSendResult as ReachSendResult,
@@ -419,8 +421,8 @@ const make = Effect.gen(function* () {
       : Effect.fail(instructionDenied("Cannot verify the coordinator request."));
 
   /**
-   * Keeps this send on record until the caller's scope closes. The machine of a placed
-   * manager has its own record and report for what the manager sends through its home.
+   * Keeps this send on record until the caller's scope closes. What a placed manager sends
+   * through this server is on record on the manager's own machine, which asks here for it.
    */
   const trackSend = (
     sender: OrchestrationThreadShell,
@@ -434,6 +436,7 @@ const make = Effect.gen(function* () {
         sql,
         engine,
         remote,
+        reach,
         (detail) => new ThreadSendFailedError({ detail, cause: new Error(detail) }),
         shutdown,
         {
@@ -451,6 +454,10 @@ const make = Effect.gen(function* () {
         ),
       );
     });
+
+  /** A message that goes through a linked machine is found there by its request. */
+  const leavingThrough = (open: OpenSend) => (requestId: string) =>
+    open.leaving(reachSentId(requestId));
 
   const releaseRefused = (sender: ThreadId, reservation: { key: EventId; turnId: TurnId }) =>
     toSendFailure(releaseInstruction(engine, sender, reservation.key, reservation.turnId));
@@ -1883,6 +1890,7 @@ const make = Effect.gen(function* () {
     input: Record<string, unknown>,
     schema: Schema.Codec<A, I>,
     direct?: DirectHome,
+    onRecording?: (requestId: string) => Effect.Effect<void, SqlError>,
   ) =>
     reach.call(
       machine,
@@ -1890,6 +1898,7 @@ const make = Effect.gen(function* () {
       { ...direct, ...input, threadId: sender.id, projectId: sender.projectId },
       { threadId: sender.id, threadTitle: "" },
       schema,
+      onRecording && { onRecording },
     );
 
   const homePeers = (
@@ -2381,6 +2390,7 @@ const make = Effect.gen(function* () {
             },
           },
           ThreadSendResult,
+          leavingThrough(open),
         ).pipe(
           leaving,
           Effect.tapError((error) => releaseUnsent(sender.id, reply, error)),
@@ -2435,6 +2445,7 @@ const make = Effect.gen(function* () {
           unconfirmed: Schema.optionalKey(Schema.Boolean),
         }),
         target.direct,
+        leavingThrough(open),
       ).pipe(
         leaving,
         Effect.tapError((error) =>
@@ -2847,9 +2858,11 @@ const make = Effect.gen(function* () {
             }
           : undefined;
     const mine = agent && ownWords(scope, agent, agent.creator, message);
-    // The home of a placed agent has its own record of what is sent through it.
+    const recipient =
+      agent ??
+      (target.kind === "home" ? { id: target.peer.threadId, title: target.peer.title } : undefined);
     const open =
-      prepared?.open ?? (agent ? yield* trackSend(sender, agent, message) : untrackedSend);
+      prepared?.open ?? (recipient ? yield* trackSend(sender, recipient, message) : untrackedSend);
     if (open.waits && target.kind === "remote")
       return {
         threadId: ThreadId.make(target.record.threadId),
@@ -3280,6 +3293,11 @@ const make = Effect.gen(function* () {
               threadId = matches[0]!.threadId;
             }
             const continues = !!input.followUp || input.message === resumeAssignment;
+            const open = yield* trackSend(
+              sender.value,
+              { id: threadId, title: ref },
+              input.message,
+            );
             const reply = yield* resolveReply(sender.value, threadId, ref, {
               placedCoordinator: manager.creatorThreadId,
               instruction: continues ? undefined : { by: "placed", text: input.message },
@@ -3311,6 +3329,7 @@ const make = Effect.gen(function* () {
                 },
               },
               ThreadSendResult,
+              leavingThrough(open),
             ).pipe(
               Effect.tapError((error) => releaseUnsent(sender.value.id, reply, error)),
               Effect.mapError(failed),

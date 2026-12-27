@@ -22,19 +22,21 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import * as ServerConfig from "../config.ts";
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
 import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { mayBeRepeated, reportReachSend } from "../orchestration/cutSends.ts";
 import { writeDeliveryReport } from "../orchestration/deliveryReport.ts";
 import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { forkParked } from "../serverActivation.ts";
 import { Reach, type SendOutcome } from "./Reach.ts";
-import type { OpenSend } from "./reachOutbox.ts";
-import { AskResult, ResultsResult } from "./reachProtocol.ts";
+import { type OpenSend, reachSentId } from "./reachOutbox.ts";
+import { AskResult, isUnconfirmedAnswer, ResultsResult } from "./reachProtocol.ts";
 
 export const REACH_BRIDGE_INTERVAL = Duration.seconds(5);
 const BACKOFF_MAX_MS = 60_000;
@@ -82,8 +84,6 @@ export const ReachBridge = Context.Reference<ReachBridgeShape>("cp/reach/ReachBr
 });
 
 const decodeAsk = Schema.decodeUnknownOption(AskResult);
-/** An answer between agents that its home machine took in, but cannot say arrived. */
-const isUnconfirmedAnswer = Schema.is(Schema.Struct({ unconfirmed: Schema.Literal(true) }));
 
 /** An ask that arrived, as the bridge waits for its answer. */
 export const askRecord = (
@@ -112,6 +112,7 @@ const keyOf = (record: Pick<ReachAskRecord, "coordinatorThreadId" | "messageId">
   agentPushId(record.coordinatorThreadId, record.messageId);
 
 export const makeReachBridge = Effect.gen(function* () {
+  const sql = Option.getOrUndefined(yield* Effect.serviceOption(SqlClient.SqlClient));
   const reach = yield* Reach;
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
@@ -364,6 +365,8 @@ export const makeReachBridge = Effect.gen(function* () {
     Effect.gen(function* () {
       const { resolveSend, forgetSend } = reach;
       const known = sendChecks.get(send.requestId)?.outcome;
+      // Its sender may still say it again after a restart, which settles it.
+      if (sql && (yield* mayBeRepeated(sql, [reachSentId(send.requestId)]))) return silent;
       if (!resolveSend || !forgetSend || (silent && !known && !send.unsent)) return silent;
       const outcome = known ?? (yield* resolveSend(send));
       if (outcome === "silent") {
@@ -375,8 +378,10 @@ export const makeReachBridge = Effect.gen(function* () {
         yield* checkLater(send.requestId);
         return silent;
       }
-      const reported = yield* reportSend(send, outcome).pipe(
-        Effect.as(true),
+      const report = reportSend(send, outcome);
+      const reported = yield* (
+        sql ? reportReachSend(sql, send.requestId, report) : report.pipe(Effect.as(true))
+      ).pipe(
         // Such as a Project that is being moved: it delays only its own reports.
         Effect.catchCause((cause) =>
           (known

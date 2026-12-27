@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { Reach, type ReachShape } from "../../../reach/Reach.ts";
@@ -43,6 +44,7 @@ export const callManagerHome = <A, I>(
   home: RemoteManagerIdentity,
   operation: PlacedManagerOperation,
   result: Schema.Codec<A, I>,
+  onRecording?: (requestId: string) => Effect.Effect<void, SqlError>,
 ) =>
   Effect.gen(function* () {
     if (thread.archivedAt || thread.settledAt || !thread.pinnedAt)
@@ -68,7 +70,7 @@ export const callManagerHome = <A, I>(
         request,
         { threadId: thread.id, threadTitle: thread.title },
         result,
-        { fresh: true, timeout: Duration.minutes(2) },
+        { fresh: true, timeout: Duration.minutes(2), ...(onRecording ? { onRecording } : {}) },
       )
       .pipe(
         Effect.mapError(
