@@ -26,7 +26,12 @@ implement a general-purpose OAuth authorization server.
 
 Bearer and DPoP clients obtain short-lived WebSocket tickets through authenticated
 HTTP so long-lived tokens stay out of socket URLs. Browser sessions can
-authenticate the upgrade with their cookie. A successful handshake grants no
+authenticate the upgrade with their cookie. The mobile app saves the ticket
+request by sending its bearer token in the upgrade's `Authorization` header, only
+after the environment check and only to the address that check covered. A refused
+upgrade hides the server's reason, so the app then asks for a ticket once, which
+reports it. An upgrade that is never answered fails the attempt instead, because
+a ticket would only add to the wait. A successful handshake grants no
 extra authority: [every RPC declares a required
 scope](../../apps/server/src/auth/RpcAuthorization.ts).
 
@@ -55,6 +60,17 @@ Normal credentials keep precedence. A rejected normal credential never falls
 back to the reusable credential. OAuth exchanges create ordinary local bearer
 or DPoP children with normal expiry and revocation. The reusable cookie expires
 after 30 days.
+
+### Paired devices stay signed in
+
+For a paired phone, desktop app, or browser, the stored session expiry decides
+whether the session is valid, not the `exp` signed into its token. Use extends
+the stored expiry and the token never changes, so a device cannot lose its
+sign-in to a replacement it failed to save, and older app versions stay signed
+in too. Every other credential must satisfy both. Checking a paired device's
+signed `exp` anywhere signs it out 30 days after pairing.
+[Device sessions](../../apps/server/src/auth/deviceSession.ts) defines which
+sessions qualify.
 
 ## The environment is the filesystem boundary
 

@@ -18,7 +18,8 @@ export type ChatLoadingLinesVariant =
 /**
  * The connection line that replaces the composer placeholder (or sits under
  * the title). `shimmer` marks states that resolve on their own; `retry`
- * marks the line as a button that reconnects now.
+ * marks the line as a button that reconnects now, or opens pairing when the
+ * sign-in ended.
  */
 export interface ChatConnectionLine {
   readonly label: string;
@@ -42,11 +43,12 @@ export function chatLoadingPresentation(input: {
   /** From useConnectionStatusVisible: false during the 5 second grace window. */
   readonly connectionVisible: boolean;
   readonly environmentLabel: string | null;
+  readonly signInEnded?: boolean;
 }): ChatLoadingPresentation {
   return {
     lines: chatLoadingLines(input),
     connection: input.connectionVisible
-      ? chatConnectionLine(input.connectionPhase, input.environmentLabel)
+      ? chatConnectionLine(input.connectionPhase, input.environmentLabel, input.signInEnded)
       : null,
   };
 }
@@ -68,6 +70,7 @@ function chatLoadingLines(input: {
 export function chatConnectionLine(
   phase: EnvironmentConnectionPhase,
   environmentLabel: string | null,
+  signInEnded = false,
 ): ChatConnectionLine | null {
   const machine = environmentLabel ?? "your computer";
   switch (phase) {
@@ -90,6 +93,14 @@ export function chatConnectionLine(
       };
     case "error":
     case "available":
+      if (signInEnded) {
+        return {
+          label: "Sign-in ended. Pair again",
+          accessibilityLabel: `Your sign-in to ${machine} has ended. Pair again`,
+          shimmer: false,
+          retry: true,
+        };
+      }
       return {
         label: `Can’t reach ${machine}`,
         accessibilityLabel: `Can’t reach ${machine}. Retry now`,

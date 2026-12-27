@@ -429,6 +429,7 @@ export type ChatConnectionNotice =
  */
 export function resolveChatConnectionNotice(input: {
   readonly phase: EnvironmentConnectionPhase;
+  readonly signInEnded?: boolean;
   readonly machineLabel: string | null;
   readonly reconnectGraceElapsed: boolean;
 }): ChatConnectionNotice | null {
@@ -442,6 +443,7 @@ export function resolveChatConnectionNotice(input: {
         ? { kind: "reconnecting", text: "Reconnecting", machine }
         : null;
     case "error":
+      if (input.signInEnded) return { kind: "offline", text: "Your sign-in has ended" };
       return { kind: "unreachable", text: `Can’t reach ${machine}` };
     case "unsupported":
       return { kind: "offline", text: "Update Control Plane to connect" };

@@ -99,6 +99,7 @@ export function useRemoteConnectionStatus() {
         connectionState: environment.connectionState,
         connectionError: environment.connectionError,
         connectionErrorTraceId: environment.connectionErrorTraceId,
+        ...(environment.signInEnded ? { signInEnded: true as const } : {}),
       })),
     [workspace.environments],
   );

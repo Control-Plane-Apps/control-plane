@@ -17,11 +17,13 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as Socket from "effect/unstable/socket/Socket";
 
@@ -116,6 +118,15 @@ const PREPARED: PreparedConnection = {
   socketUrl: "wss://environment.example.test/ws?wsTicket=test",
   httpAuthorization: null,
   target: TARGET,
+};
+
+const BEARER_PREPARED: PreparedConnection = {
+  ...PREPARED,
+  socketUrl: "wss://environment.example.test/ws",
+  socketUpgrade: {
+    bearerToken: "bearer-token",
+    ticketSocketUrl: Effect.die("The session must not ask for a ticket."),
+  },
 };
 
 const SERVER_CONFIG: ServerConfigType = {
@@ -214,14 +225,16 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
   options: RpcSession.RpcSessionOptions = {},
 ) {
   const sockets: TestWebSocket[] = [];
-  const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url) => {
+  const socketOptions: Array<Socket.WebSocketConstructorOptions | undefined> = [];
+  const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
     const socket = new TestWebSocket(url);
+    socketOptions.push(options);
     sockets.push(socket);
     return socket as unknown as globalThis.WebSocket;
   });
   const layer = RpcSession.layerWithOptions(options).pipe(Layer.provide(constructorLayer));
   const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
-  return { factory, sockets };
+  return { factory, sockets, socketOptions };
 });
 
 const awaitSocket = Effect.fn("TestRpcSessionFactory.awaitSocket")(function* (
@@ -286,7 +299,101 @@ const publishConfigEvents = Effect.fn("TestRpcSessionFactory.publishConfigEvents
   );
 });
 
+/** Every key and string reachable from a value, however deeply it is nested. */
+function textOf(value: unknown, seen = new Set<unknown>()): string {
+  if (typeof value !== "object" || value === null) return String(value);
+  if (seen.has(value)) return "";
+  seen.add(value);
+  const entries = value instanceof Map || value instanceof Set ? [...value] : [];
+  return [...Object.getOwnPropertyNames(value), ...entries]
+    .concat(Object.getOwnPropertyNames(value).map((key) => Reflect.get(value, key)))
+    .map((item) => textOf(item, seen))
+    .join("\n");
+}
+
 describe("RpcSessionFactory", () => {
+  it.effect("sends the bearer credential only in the upgrade header", () =>
+    Effect.gen(function* () {
+      const { factory, sockets, socketOptions } = yield* makeFactory();
+      const session = yield* factory.connect(BEARER_PREPARED);
+      const socket = yield* awaitSocket(sockets);
+      expect(socket.url).toBe("wss://environment.example.test/ws");
+      expect(socketOptions).toEqual([{ headers: { authorization: "Bearer bearer-token" } }]);
+      socket.open();
+      yield* session.opened!;
+    }),
+  );
+
+  it.effect("waits as long for a slow bearer upgrade as for a ticket", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect(BEARER_PREPARED);
+      const opened = yield* Effect.forkChild(session.opened!);
+      const socket = yield* awaitSocket(sockets);
+      yield* TestClock.adjust("14 seconds");
+      expect(socket.readyState).toBe(TestWebSocket.CONNECTING);
+      socket.open();
+      yield* Fiber.join(opened);
+    }),
+  );
+
+  for (const [outcome, reason] of [
+    ["refused", "transport"],
+    ["silent", "timeout"],
+  ] as const) {
+    it.effect(
+      `closes a ${outcome} bearer upgrade before reporting it, without the credential`,
+      () => {
+        const recorded: unknown[] = [];
+        const tracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            recorded.push(span);
+            return span;
+          },
+        });
+        const logger = Logger.make((entry) => void recorded.push(entry.message, entry.cause));
+        // The test factory keeps the headers it was given, so it stays untraced.
+        return Effect.flatMap(makeFactory(), ({ factory, sockets }) =>
+          Effect.gen(function* () {
+            const session = yield* factory.connect(BEARER_PREPARED);
+            const failure = yield* Effect.forkChild(
+              Effect.flip(session.opened!).pipe(
+                Effect.map((error) => ({ error, readyState: sockets[0]?.readyState })),
+              ),
+            );
+            const config = yield* Effect.forkChild(Effect.exit(session.initialConfig));
+            const socket = yield* awaitSocket(sockets);
+            if (outcome === "refused") {
+              socket.close(1006);
+            } else {
+              yield* TestClock.adjust("15 seconds");
+            }
+            const { error, readyState } = yield* Fiber.join(failure);
+            expect(error.reason).toBe(reason);
+            expect(readyState).toBe(TestWebSocket.CLOSED);
+            yield* Effect.logError("Connection failed.", Cause.fail(error));
+            recorded.push(error, yield* Fiber.join(config));
+            expect(sockets).toHaveLength(1);
+          }).pipe(
+            Effect.scoped,
+            Effect.withSpan("test.connect"),
+            Effect.provideService(Tracer.Tracer, tracer),
+            Effect.provide(Logger.layer([logger])),
+            Effect.andThen(
+              Effect.sync(() => {
+                const output = textOf(recorded);
+                expect(output).toContain("environment.websocket.connect");
+                expect(output).toContain("Connection failed.");
+                expect(output).not.toContain("bearer-token");
+              }),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   it.effect("owns one scoped websocket attempt and exposes readiness and closure", () =>
     Effect.gen(function* () {
       const { factory, sockets } = yield* makeFactory();

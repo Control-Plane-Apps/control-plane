@@ -65,7 +65,7 @@ export class PrimaryEnvironmentRequestError extends Schema.TaggedError<PrimaryEn
   }
 }
 
-const isPrimaryEnvironmentRequestError = Schema.is(PrimaryEnvironmentRequestError);
+export const isPrimaryEnvironmentRequestError = Schema.is(PrimaryEnvironmentRequestError);
 
 export class PrimaryEnvironmentPairingCredentialRejectedError extends Schema.TaggedError<PrimaryEnvironmentPairingCredentialRejectedError>()(
   "PrimaryEnvironmentPairingCredentialRejectedError",
@@ -176,21 +176,41 @@ function getDesktopBootstrapCredential(): string | null {
     : null;
 }
 
-export async function fetchSessionState(): Promise<AuthSessionState> {
-  return retryTransientBootstrap(async () => {
-    try {
-      return await runPrimaryHttp(
-        PrimaryEnvironmentHttpClient.pipe(
-          Effect.flatMap((client) => client.auth.session({ headers: {} })),
-        ),
-      );
-    } catch (error) {
-      throw PrimaryEnvironmentRequestError.fromCause({
-        operation: "fetch-session-state",
-        cause: error,
-      });
-    }
-  });
+export function fetchSessionState(): Promise<AuthSessionState> {
+  return retryTransientBootstrap(requestSessionState);
+}
+
+/** Asks the server once, without retrying. */
+export async function requestSessionState(): Promise<AuthSessionState> {
+  try {
+    return await runPrimaryHttp(
+      PrimaryEnvironmentHttpClient.pipe(
+        Effect.flatMap((client) => client.auth.session({ headers: {} })),
+      ),
+    );
+  } catch (error) {
+    throw PrimaryEnvironmentRequestError.fromCause({
+      operation: "fetch-session-state",
+      cause: error,
+    });
+  }
+}
+
+const SESSION_CHECK_TIMEOUT_MS = 5_000;
+
+/**
+ * Asks the server once whether this browser is still signed in, which also
+ * renews its cookie. Answers true when the server cannot be reached or fails:
+ * only a definite "no" means the sign-in ended.
+ */
+export function hasPrimarySession(): Promise<boolean> {
+  return runPrimaryHttp(
+    PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.auth.session({ headers: {} })),
+      Effect.map((session) => session.authenticated),
+      Effect.timeout(SESSION_CHECK_TIMEOUT_MS),
+    ),
+  ).catch(() => true);
 }
 
 function readHttpApiStatus(error: unknown): number | null {
@@ -295,9 +315,15 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
   });
 }
 
-function isTransientBootstrapError(error: unknown): boolean {
+/** Whether the server was unreachable or restarting, rather than answering with a refusal. */
+export function isTransientBootstrapError(error: unknown): boolean {
   if (isPrimaryEnvironmentRequestError(error)) {
-    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status);
+    return (
+      TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) ||
+      // No response at all. `status` reads 500 here because there was none.
+      (HttpClientError.isHttpClientError(error.cause) &&
+        error.cause.reason._tag === "TransportError")
+    );
   }
 
   if (error instanceof TypeError) {

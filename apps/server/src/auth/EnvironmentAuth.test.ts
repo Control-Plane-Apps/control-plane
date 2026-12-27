@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
@@ -286,6 +287,30 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
         }),
       ),
     ),
+  );
+
+  it.effect("a failed database read is a server error, never a rejected sign-in", () =>
+    Effect.gen(function* () {
+      const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const { token } = yield* sessions.issue({ subject: "one-time-token" });
+      const bearer = makeBearerRequest(token);
+      const cookie = makeCookieRequest(sessions.cookieName, token);
+      yield* sql`ALTER TABLE auth_sessions RENAME TO auth_sessions_away`;
+      for (const failed of [
+        yield* Effect.flip(serverAuth.authenticateHttpRequest(bearer)),
+        yield* Effect.flip(serverAuth.getSessionState(cookie)),
+      ]) {
+        expect(EnvironmentAuth.isServerAuthInternalError(failed)).toBe(true);
+      }
+      // Once it can read again, the same sign-in works. The SQL client remembers a
+      // statement it could not prepare for a while, so let that lapse.
+      yield* sql`ALTER TABLE auth_sessions_away RENAME TO auth_sessions`;
+      yield* TestClock.adjust("11 minutes");
+      yield* serverAuth.authenticateHttpRequest(bearer);
+      expect((yield* serverAuth.getSessionState(cookie)).authenticated).toBe(true);
+    }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
   );
 
   it.effect("classifies invalid bootstrap credential failures for the HTTP boundary", () =>

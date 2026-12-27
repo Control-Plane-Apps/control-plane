@@ -90,6 +90,7 @@ const dependencies = Layer.mergeAll(
     cookieName: "peer-session",
     legacyCookieName: undefined,
     recordClientConnection: () => Effect.void,
+    holdDeviceSession: () => Effect.never,
     markConnected: () => Effect.void,
     markDisconnected: () => Effect.void,
   }),

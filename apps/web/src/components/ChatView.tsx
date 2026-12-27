@@ -2501,9 +2501,21 @@ export default function ChatView(props: ChatViewProps) {
       ? null
       : resolveChatConnectionNotice({
           phase: activeEnvironmentConnectionPhase,
+          signInEnded: activeEnvironment.connection.signInEnded === true,
           machineLabel: activeEnvironmentUnavailableLabel,
           reconnectGraceElapsed: reconnectWarningGraceElapsed,
         });
+  const pairAgain = useCallback(
+    (environmentId: EnvironmentId) => {
+      if (environmentId === primaryEnvironmentId) {
+        // A full load, so the sign-in gate runs again and asks for a pairing code.
+        window.location.assign("/pair");
+        return;
+      }
+      void navigate({ to: "/settings/connections" });
+    },
+    [navigate, primaryEnvironmentId],
+  );
   const handleReconnectActiveEnvironment = useCallback(
     async (environmentId: EnvironmentId) => {
       const result = await retryEnvironment(environmentId);
@@ -2864,10 +2876,20 @@ export default function ChatView(props: ChatViewProps) {
           id: `environment-unavailable:${activeEnvironmentUnavailableState.environmentId}`,
           variant: unavailableConnection.phase === "error" ? "error" : "warning",
           icon: <WifiOffIcon />,
-          title: `${activeEnvironmentUnavailableState.label} is ${environmentReconnecting ? "reconnecting" : "offline"}`,
+          title: unavailableConnection.signInEnded
+            ? `Your sign-in to ${activeEnvironmentUnavailableState.label} has ended`
+            : `${activeEnvironmentUnavailableState.label} is ${environmentReconnecting ? "reconnecting" : "offline"}`,
           actions: (
             <>
-              {!environmentReconnecting ? (
+              {unavailableConnection.signInEnded ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => pairAgain(activeEnvironmentUnavailableState.environmentId)}
+                >
+                  Pair again
+                </Button>
+              ) : !environmentReconnecting ? (
                 <Button
                   size="xs"
                   variant="ghost"
@@ -2974,6 +2996,7 @@ export default function ChatView(props: ChatViewProps) {
     activeEnvironmentUnavailableState,
     reconnectWarningGraceElapsed,
     handleReconnectActiveEnvironment,
+    pairAgain,
     canDisconnectActiveEnvironment,
     disconnectingEnvironment,
     handleDisconnectActiveEnvironment,

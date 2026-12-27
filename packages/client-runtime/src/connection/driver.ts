@@ -1,8 +1,10 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import type * as Scope from "effect/Scope";
+import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import type {
@@ -52,11 +54,57 @@ export class ConnectionDriverOverride extends Context.Reference<{
   defaultValue: () => ({ connect: () => Option.none() }),
 }) {}
 
+/**
+ * After this many failed header upgrades in a row where a ticket then worked,
+ * something between the app and the server drops the header. Tickets are used
+ * for that address until the app restarts, so it does not pay for the failed
+ * upgrade on every connect. One upgrade that is never answered counts as all of
+ * them, because it costs the whole open timeout.
+ */
+const MAX_FAILED_BEARER_UPGRADES = 2;
+
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
   const resolver = yield* ConnectionResolver.ConnectionResolver;
   const sessions = yield* RpcSession.RpcSessionFactory;
   const override = yield* ConnectionDriverOverride;
+  const failedUpgrades = new Map<string, number>();
+
+  const openSession = Effect.fnUntraced(function* (prepared: PreparedConnection) {
+    const { socketUpgrade, ...ticketed } = prepared;
+    if (socketUpgrade === undefined) {
+      return { prepared, session: yield* sessions.connect(prepared) };
+    }
+    const address = prepared.httpBaseUrl;
+    const failures = failedUpgrades.get(address) ?? 0;
+    const upgradeFirst = failures < MAX_FAILED_BEARER_UPGRADES;
+    if (upgradeFirst) {
+      const connectionScope = yield* Effect.scope;
+      const attemptScope = yield* Scope.fork(connectionScope);
+      const session = yield* sessions.connect(prepared).pipe(Scope.provide(attemptScope));
+      const opened = yield* (session.opened ?? Effect.void).pipe(Effect.result);
+      if (Result.isSuccess(opened)) {
+        failedUpgrades.delete(address);
+        return { prepared, session };
+      }
+      if (opened.failure.reason === "timeout") {
+        // A ticket would only add more waiting on a server this slow. Fail like
+        // any other silent socket and let the next attempt use a ticket.
+        failedUpgrades.set(address, MAX_FAILED_BEARER_UPGRADES);
+        return yield* opened.failure;
+      }
+      // The socket is already closed. Ending its RPC client waits up to a second
+      // to cancel requests on it, so the fallback does not wait for that.
+      yield* Scope.close(attemptScope, Exit.void).pipe(Effect.forkIn(connectionScope));
+    }
+    const withTicket = { ...ticketed, socketUrl: yield* socketUpgrade.ticketSocketUrl };
+    const session = yield* sessions.connect(withTicket);
+    if (upgradeFirst) {
+      yield* session.opened ?? Effect.void;
+      failedUpgrades.set(address, failures + 1);
+    }
+    return { prepared: withTicket, session };
+  });
 
   const connect = Effect.fn("ConnectionDriver.connect")(function* (
     entry: ConnectionCatalogEntry,
@@ -72,9 +120,9 @@ export const make = Effect.gen(function* () {
       return yield* overridden.value;
     }
     yield* reportProgress({ stage: "preparing" });
-    const prepared = yield* resolver.prepare(entry);
-    yield* reportProgress({ stage: "opening", prepared });
-    const session = yield* sessions.connect(prepared);
+    const resolved = yield* resolver.prepare(entry);
+    yield* reportProgress({ stage: "opening", prepared: resolved });
+    const { prepared, session } = yield* openSession(resolved);
     yield* reportProgress({ stage: "synchronizing", prepared });
     yield* session.ready;
     return { prepared, session } satisfies EnvironmentConnectionLease;

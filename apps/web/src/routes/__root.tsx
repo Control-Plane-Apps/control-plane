@@ -59,6 +59,7 @@ import {
   PrimaryEnvironmentRequestError,
   resolveInitialServerAuthGateState,
 } from "../environments/primary";
+import { recoverWhenServerAnswers } from "../environments/primary/startupRecovery";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { shellEnvironment } from "../state/shell";
@@ -322,6 +323,7 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
     }
   }, [error]);
   const router = useRouter();
+  useEffect(() => recoverWhenServerAnswers(error, () => void router.invalidate()), [error, router]);
   const message = errorMessage(error);
   // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".
   const pathname = useLocation({ select: (location) => location.pathname });
