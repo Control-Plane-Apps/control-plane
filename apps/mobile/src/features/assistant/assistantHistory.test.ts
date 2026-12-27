@@ -21,6 +21,7 @@ import {
 import { assistantHistoryLoader } from "./assistantHistory";
 
 const at = "2026-12-26T19:00:00.000Z";
+const HOUR = 3_600_000;
 const TEXT = "x".repeat(1_000);
 
 function turn(id: number, from: "agent" | "person"): OrchestrationMessage[] {
@@ -228,5 +229,142 @@ describe("assistantHistoryLoader", () => {
     });
     expect(start).not.toHaveBeenCalled();
     first.stop();
+  });
+
+  /** A server where no page request ever succeeds, with the time of each request. */
+  function failingServer() {
+    const start = Date.now();
+    const asked: number[] = [];
+    let inFlight = 0;
+    let mostInFlight = 0;
+    const live = windowed(TURNS - 10, "live");
+    const history = assistantHistoryLoader(() => {
+      asked.push((Date.now() - start) / 1_000);
+      inFlight += 1;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      setTimeout(() => history.next(windowed(TURNS - 10, "live", { loadingOlder: true })), 0);
+      setTimeout(() => {
+        inFlight -= 1;
+        history.next(live);
+      }, 1_000);
+    });
+    return {
+      asked,
+      history,
+      live,
+      mostInFlight: () => mostInFlight,
+      reconnect: () => {
+        history.next(windowed(TURNS - 10, "synchronizing"));
+        history.next(live);
+      },
+    };
+  }
+
+  it("waits longer after each failure of a page and gives up after five tries", () => {
+    const server = failingServer();
+    server.history.next(server.live);
+    vi.advanceTimersByTime(HOUR);
+    expect(server.asked).toEqual([0, 10, 40, 100, 160]);
+    expect(server.mostInFlight()).toBe(1);
+    // Later updates to the thread are not a reason to ask again.
+    for (let i = 0; i < 50; i++) server.history.next(server.live);
+    expect(server.asked).toHaveLength(5);
+    expect(vi.getTimerCount()).toBe(0);
+    server.history.stop();
+  });
+
+  it("does not repeat a request that outlasts its wait until it has failed", () => {
+    const loadOlder = vi.fn();
+    const history = assistantHistoryLoader(loadOlder);
+    const loading = windowed(TURNS - 10, "live", { loadingOlder: true });
+    for (let tries = 1; tries <= 5; tries++) {
+      history.next(windowed(TURNS - 10, "live"));
+      history.next(loading);
+      vi.advanceTimersByTime(5 * 60_000);
+      expect(loadOlder).toHaveBeenCalledTimes(tries);
+    }
+    history.next(windowed(TURNS - 10, "live"));
+    vi.advanceTimersByTime(HOUR);
+    expect(loadOlder).toHaveBeenCalledTimes(5);
+    history.stop();
+  });
+
+  it("starts the tries over once a page arrives", () => {
+    const start = Date.now();
+    const asked: number[] = [];
+    const history = assistantHistoryLoader(() => asked.push((Date.now() - start) / 1_000));
+    const hidden = windowed(TURNS - 10, "live");
+    history.next(hidden);
+    vi.advanceTimersByTime(110_000);
+    expect(asked).toEqual([0, 10, 40, 100]);
+    // Still only agent reports, so the next page is needed at once.
+    history.next({
+      ...hidden,
+      page: Option.some({ beforeCursor: "next", hasMore: true, loadingOlder: false }),
+    });
+    vi.advanceTimersByTime(HOUR);
+    expect(asked.slice(4)).toEqual([110, 120, 150, 210, 270]);
+    history.stop();
+  });
+
+  it("tries again after a reconnect once it has given up", () => {
+    const server = failingServer();
+    server.history.next(server.live);
+    vi.advanceTimersByTime(600_000);
+    expect(server.asked).toHaveLength(5);
+    server.reconnect();
+    vi.advanceTimersByTime(600_000);
+    expect(server.asked.slice(5)).toEqual([600, 610, 640, 700, 760]);
+    server.history.stop();
+  });
+
+  it.each([1, 7, 60, 240])(
+    "asks at most twenty times an hour when the connection drops every %i s",
+    (seconds) => {
+      const server = failingServer();
+      server.history.next(server.live);
+      for (let at = 0; at < 6 * 3_600; at += seconds) {
+        vi.advanceTimersByTime(seconds * 1_000);
+        server.reconnect();
+      }
+      for (const from of server.asked) {
+        const hour = server.asked.filter((at) => at >= from && at < from + 3_600);
+        expect(hour.length).toBeLessThanOrEqual(20);
+      }
+      // It keeps recovering rather than giving up for good.
+      expect(server.asked.at(-1)).toBeGreaterThan(5 * 3_600);
+      server.history.stop();
+    },
+  );
+
+  it("waits for a resumed thread to be confirmed, then asks at once", () => {
+    const loadOlder = vi.fn();
+    const history = assistantHistoryLoader(loadOlder);
+    const live = windowed(TURNS - 10, "live");
+    history.next({ ...live, resumePending: true });
+    vi.advanceTimersByTime(60_000);
+    expect(loadOlder).not.toHaveBeenCalled();
+    history.next({ ...live, resumePending: false });
+    expect(loadOlder).toHaveBeenCalledTimes(1);
+    history.stop();
+  });
+
+  it("leaves no timer behind when stopped, also while over the hourly limit", () => {
+    const loadOlder = vi.fn();
+    const history = assistantHistoryLoader(loadOlder);
+    const hidden = windowed(TURNS - 10, "live");
+    history.next(hidden);
+    expect(vi.getTimerCount()).toBe(1);
+    // Every drop swaps the window between visible and hidden messages.
+    for (let i = 0; i < 30; i++) {
+      history.next(windowed(TURNS - 60, "live"));
+      history.next(hidden);
+    }
+    expect(loadOlder).toHaveBeenCalledTimes(20);
+    expect(vi.getTimerCount()).toBe(1);
+    history.stop();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(2 * HOUR);
+    expect(loadOlder).toHaveBeenCalledTimes(20);
   });
 });
