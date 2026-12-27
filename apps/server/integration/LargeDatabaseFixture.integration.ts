@@ -29,7 +29,7 @@ import { ORCHESTRATION_PROJECTOR_NAMES } from "../src/orchestration/Layers/Proje
 import { ATTACHMENT_CLEANUP_PROJECTOR_NAME } from "../src/persistence/DatabaseRetentionState.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
 
-const FIXTURE_VERSION = 2;
+const FIXTURE_VERSION = 3;
 
 /** The fixture's present. Every row is older, and the check runs its clock from here. */
 export const FIXTURE_NOW_MS = Date.parse("2026-12-20T12:00:00.000Z");
@@ -583,6 +583,20 @@ const turnStart = (messageId: string, at: number) => ({
   createdAt: iso(at),
 });
 
+const sessionState = (
+  threadId: string,
+  status: "running" | "ready",
+  activeTurnId: string | null,
+  at: number,
+) => ({
+  threadId,
+  status,
+  providerName: "synthetic",
+  activeTurnId,
+  lastError: null,
+  updatedAt: iso(at),
+});
+
 /** Everything one thread writes, in time order. */
 function* threadSteps(
   thread: PlannedThread,
@@ -595,6 +609,9 @@ function* threadSteps(
       w.event(id, thread.start, "thread.created", {
         projectId: thread.projectId,
         title: "Synthetic thread",
+        modelSelection: { instanceId: "synthetic", model: "synthetic" },
+        branch: null,
+        worktreePath: null,
         createdAt: iso(thread.start),
         updatedAt: iso(thread.start),
       }),
@@ -651,7 +668,7 @@ function* completedTurn(
         isDelivery ? agentDeliveryStartId(turn.messageId) : `server:${random.uuid()}`,
       );
       w.event(id, turn.at, "thread.session-set", {
-        session: { threadId: id, status: "running", activeTurnId: turnId, updatedAt: iso(turn.at) },
+        session: sessionState(id, "running", turnId, turn.at),
       });
     },
   };
@@ -701,7 +718,7 @@ function* completedTurn(
         source: null,
       });
       w.event(id, end, "thread.session-set", {
-        session: { threadId: id, status: "ready", activeTurnId: null, updatedAt: iso(end) },
+        session: sessionState(id, "ready", null, end),
       });
       w.turn(id, turnId, turn.messageId, turn.at, end);
     },
@@ -714,7 +731,15 @@ function writeSpecialTurn(w: Writer, thread: PlannedThread, turn: PlannedTurn) {
   let at = turn.at;
   const tick = () => (at += random.int(1, 20) * 100);
   const boundary = (type: string, commandId = `client:${random.uuid()}`) =>
-    w.event(id, tick(), type, { createdAt: iso(at) }, commandId);
+    w.event(
+      id,
+      tick(),
+      type,
+      type === "thread.settled"
+        ? { settledAt: iso(at), updatedAt: iso(at) }
+        : { createdAt: iso(at) },
+      commandId,
+    );
   if (fate.kind === "boundary") {
     if (fate.type === "receipt-only") w.receipt(fate.commandId, id, at, 0);
     else boundary(fate.type, `client:${fate.commandId}`);

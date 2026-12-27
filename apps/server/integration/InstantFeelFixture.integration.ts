@@ -26,7 +26,7 @@ import {
   type Random,
 } from "./LargeDatabaseFixture.integration.ts";
 
-const INSTANT_FEEL_VERSION = 1;
+const INSTANT_FEEL_VERSION = 2;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
