@@ -33,6 +33,7 @@ import type {
 import type { CutSend } from "../../../agentMachines/RemoteAgents.ts";
 import { AGENT_DELIVERY_START_PREFIX, agentPushId } from "../../../orchestration/agentProtocol.ts";
 import {
+  beginResumes,
   keepsMessage,
   pruneCutSends,
   removeSend,
@@ -298,6 +299,7 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
   engine: OrchestrationEngineShape,
   store: Pick<RemoteAgentStoreShape, "get" | "update">,
 ) {
+  yield* beginResumes(sql);
   const now = yield* DateTime.now;
   const [log] = yield* sql<{ head: number }>`
     SELECT COALESCE(MAX(sequence),0) AS head FROM orchestration_events`;

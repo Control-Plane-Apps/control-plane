@@ -6202,3 +6202,63 @@ for (const cut of ["before it left", "arrived"] as const)
       }, Effect.orDie),
     ),
   );
+
+/** What a start leaves of a turn it resumes: the session is ready before the turn goes on. */
+const resuming = Effect.fnUntraced(function* (home: Home) {
+  yield* home.session(coordinator, "home", null, "starting");
+  yield* home.sql`INSERT INTO provider_restart_attempts (thread_id,thread_created_at,previous_turn)
+    SELECT t.thread_id, t.created_at, (SELECT turn_id FROM projection_turns
+      WHERE thread_id=t.thread_id AND turn_id IS NOT NULL ORDER BY row_id DESC LIMIT 1)
+    FROM projection_threads t WHERE t.thread_id=${coordinator}`;
+  yield* home.session(coordinator, "home", null);
+  yield* TestClock.adjust("6 seconds");
+  yield* home.poll;
+  expect(yield* reports(home)).toHaveLength(0);
+  expect(yield* openRows(home)).toHaveLength(1);
+});
+
+for (const cut of ["before it left", "refused later"] as const)
+  for (const end of ["repeated", "finished", "error", "stopped", "another restart"] as const)
+    it.effect(`a report waits while the turn of its sender is being resumed (${cut}, ${end})`, () =>
+      acrossKill(
+        "peer",
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+          if (cut === "before it left") home.link.silent.hang = dead;
+          else home.link.race.next = dead;
+          yield* cutSend(home, worker, "send");
+        }, Effect.orDie),
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          if (cut === "refused later")
+            home.link.refusals.push(
+              new PeerError({ kind: "turn-refused", detail: "Not accepted." }),
+            );
+          yield* resuming(home);
+          if (end === "another restart") return;
+          if (end === "error" || end === "stopped")
+            yield* home.session(coordinator, "home", null, end);
+          else {
+            yield* home.session(coordinator, "home", "continued");
+            yield* home.poll;
+            expect(yield* reports(home)).toHaveLength(0);
+            if (end === "repeated") expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+            yield* home.session(coordinator, "home", null);
+          }
+          yield* TestClock.adjust("6 seconds");
+          yield* home.poll;
+          const again = end === "repeated" ? 1 : 0;
+          expect(yield* reports(home)).toHaveLength(1 - again);
+          expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(again);
+        }, Effect.orDie),
+        ...(end === "another restart"
+          ? [
+              // The session still says ready, and nothing resumes the turn a second time.
+              Effect.fnUntraced(function* (home: Home) {
+                yield* TestClock.adjust("6 seconds");
+                yield* home.poll;
+                yield* home.poll;
+                expect(yield* reports(home)).toHaveLength(1);
+              }, Effect.orDie),
+            ]
+          : []),
+      ),
+    );

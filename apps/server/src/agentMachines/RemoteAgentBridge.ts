@@ -1010,7 +1010,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       const { replyTo, failure, queuedAt } = failed[0]!;
       const local = Option.isSome(yield* snapshots.getThreadShellById(ThreadId.make(replyTo)));
       const cut = failed.map((send) => send.messageId);
-      if (local && sql && (yield* mayBeRepeated(sql, replyTo, cut))) continue;
+      if (local && sql && (yield* mayBeRepeated(sql, cut))) continue;
       // A local sender hears it itself, even after it stopped managing the agent.
       const route = yield* resolveRecipient(record, replyTo, local, true);
       if (!route) continue;

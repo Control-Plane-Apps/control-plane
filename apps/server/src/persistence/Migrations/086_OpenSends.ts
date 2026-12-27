@@ -21,6 +21,7 @@ export default Effect.gen(function* () {
     last_sequence INTEGER NOT NULL,
     message_id TEXT,
     queue_entry TEXT,
-    cut_at TEXT
+    cut_at TEXT,
+    resumes_after INTEGER
   ) STRICT`;
 });

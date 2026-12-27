@@ -15,6 +15,7 @@ import {
 } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import type * as Statement from "effect/unstable/sql/Statement";
 
 import {
   AGENT_CONTINUATION_PREFIX,
@@ -175,6 +176,14 @@ export const questionClosed = (sql: SqlClient.SqlClient, asked: ThreadId, questi
  * earlier server runs: those never start a turn any more. Reads by key.
  */
 export const resumesAfterRestart = (sql: SqlClient.SqlClient, asked: ThreadId, since: number) =>
+  resumingTurn(sql, sql`${asked}`, sql`${since}`).pipe(Effect.map((rows) => rows.length > 0));
+
+/** The same as part of a query. */
+export const resumingTurn = (
+  sql: SqlClient.SqlClient,
+  asked: Statement.Fragment,
+  since: Statement.Fragment,
+) =>
   sql`
     SELECT 1 FROM projection_threads t
     JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
@@ -187,7 +196,7 @@ export const resumesAfterRestart = (sql: SqlClient.SqlClient, asked: ThreadId, s
         )
     WHERE t.thread_id = ${asked} AND a.rowid > ${since}
       AND s.status NOT IN ('stopped', 'interrupted', 'error')
-  `.pipe(Effect.map((rows) => rows.length > 0));
+  `;
 
 /**
  * Whether the asked thread's running turn still sends its marked answer back

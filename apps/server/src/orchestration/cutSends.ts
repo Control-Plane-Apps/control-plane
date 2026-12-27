@@ -9,7 +9,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
-import type * as Statement from "effect/unstable/sql/Statement";
 
 import { isRemoteAgentLocked, withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
 import type {
@@ -17,6 +16,7 @@ import type {
   RemoteAgentStoreShape,
 } from "../agentMachines/RemoteAgentStore.ts";
 import { appendDeliveryReport } from "./deliveryReport.ts";
+import { resumingTurn } from "./projectQuestions.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 import { sessionStopReason } from "./sessionStop.ts";
 import { quoteMessage } from "./undeliveredSends.ts";
@@ -109,9 +109,20 @@ const lockOf = (sendId: string) => `open-send:${sendId}`;
 export const withCutSendLock = <A, E, R>(sendId: string, effect: Effect.Effect<A, E, R>) =>
   withRemoteAgentLock(lockOf(sendId), effect);
 
-const isWorking = (sql: SqlClient.SqlClient, sender: Statement.Fragment) =>
-  sql`EXISTS (SELECT 1 FROM projection_thread_sessions busy WHERE busy.thread_id=${sender}
-    AND (busy.status IN ('starting','running') OR busy.active_turn_id IS NOT NULL))`;
+/**
+ * Whether the sender of the row `o` is in a turn. Its session also reports ready for a
+ * moment before a cut off turn goes on. Only this server's own attempts count for that,
+ * so a turn that never goes on holds no report back for longer.
+ */
+const isWorking = (sql: SqlClient.SqlClient) =>
+  sql`(EXISTS (SELECT 1 FROM projection_thread_sessions busy WHERE busy.thread_id=o.sender_id
+    AND (busy.status IN ('starting','running') OR busy.active_turn_id IS NOT NULL))
+    OR EXISTS (${resumingTurn(sql, sql`o.sender_id`, sql`o.resumes_after`)}))`;
+
+/** Call at a start, before any cut off turn goes on: what was tried until here has ended. */
+export const beginResumes = (sql: SqlClient.SqlClient) =>
+  sql`UPDATE open_sends SET resumes_after=(
+    SELECT COALESCE(MAX(rowid),0) FROM provider_restart_attempts)`.pipe(Effect.asVoid);
 
 /** Projects with a report about a cut send that can be written now. */
 export const cutSendProjects = (sql: SqlClient.SqlClient, sender?: ThreadId) =>
@@ -119,23 +130,22 @@ export const cutSendProjects = (sql: SqlClient.SqlClient, sender?: ThreadId) =>
     JOIN projection_threads t ON t.thread_id=o.sender_id
     WHERE o.cut_at IS NOT NULL AND (o.message_id IS NULL OR o.queue_entry IS NOT NULL)
       AND (${sender ?? null} IS NULL OR o.sender_id=${sender ?? null})
-      AND NOT ${isWorking(sql, sql`o.sender_id`)}`;
+      AND NOT ${isWorking(sql)}`;
 
-const working = (sql: SqlClient.SqlClient, sender: string) =>
-  sql`SELECT 1 WHERE ${isWorking(sql, sql`${sender}`)}`.pipe(
+const working = (sql: SqlClient.SqlClient, sendId: string) =>
+  sql`SELECT 1 FROM open_sends o WHERE o.send_id=${sendId} AND ${isWorking(sql)}`.pipe(
     Effect.map((found) => found.length > 0),
   );
 
 /** Whether a report about these queued messages waits, because their sender may repeat one. */
 export const mayBeRepeated = Effect.fn("mayBeRepeated")(function* (
   sql: SqlClient.SqlClient,
-  sender: string,
   messageIds: ReadonlyArray<string>,
 ) {
-  const cut = (yield* sendRows(sql)).some(
+  const cut = (yield* sendRows(sql)).find(
     (row) => row.cutAt !== null && row.messageId !== null && messageIds.includes(row.messageId),
   );
-  return cut && (yield* working(sql, sender));
+  return cut !== undefined && (yield* working(sql, cut.sendId));
 });
 
 /**
@@ -159,7 +169,7 @@ export const reportCutSends = Effect.fn("reportCutSends")(function* (
           FROM projection_threads t
           LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
           WHERE t.thread_id=${senderId} AND t.project_id=${projectId} AND t.deleted_at IS NULL`;
-        if (!sender || (yield* working(sql, senderId))) return;
+        if (!sender || (yield* working(sql, sendId))) return;
         const row = (yield* sendRows(sql)).find((latest) => latest.sendId === sendId);
         if (!row || !owesReport(row)) return;
         if (!sender.archived)
