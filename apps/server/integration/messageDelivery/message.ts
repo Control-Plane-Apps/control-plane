@@ -243,11 +243,12 @@ export function gather(
       continue;
     const report = isFailureReport.exec(turn.text)?.[0];
     if (!report || flow === "manager" || flow === "own-worker") continue;
+    // This one says itself whether the message was not sent or may have arrived.
+    const notStarted = flow !== "result" && turn.text.includes(`${report} to start`);
     const aboutDelivery =
-      flow === "result"
-        ? report.includes("unverified")
-        : deliveries === 0 || turn.text.includes(`${report} to start`);
-    if (aboutDelivery && all.length === 1) notices.push(readNotice("agent result", report));
+      notStarted || (flow === "result" ? report.includes("unverified") : deliveries === 0);
+    if (aboutDelivery && all.length === 1)
+      notices.push(readNotice("agent result", notStarted ? turn.text : report));
   }
 
   const record = world.record(flow === "manager" ? world.manager : message.target);
