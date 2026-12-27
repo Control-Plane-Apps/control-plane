@@ -1806,10 +1806,12 @@ describe("Status writes in turns the server starts", () => {
         yield* f.begin;
         yield* f.sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,
             event_type,occurred_at,command_id,actor_kind,payload_json,metadata_json)
-          SELECT 'model-edit','project',stream_id,max(stream_version)+1,event_type,occurred_at,
-            'status-model:progress',actor_kind,payload_json,'{}'
+          SELECT 'model-edit','project',stream_id,(SELECT max(stream_version)+1
+              FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=${PROJECT}),
+            event_type,occurred_at,'status-model:progress',actor_kind,payload_json,'{}'
           FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=${PROJECT}
-            AND event_type='project.status-updated' AND json_extract(payload_json,'$.statusId')='plan'`;
+            AND event_type='project.status-updated' AND json_extract(payload_json,'$.statusId')='plan'
+          ORDER BY sequence DESC LIMIT 1`;
         if (edited) return yield* f.refusedRow("plan");
         yield* f.set("plan", { agents: [REPORTER] }, true);
       }),
