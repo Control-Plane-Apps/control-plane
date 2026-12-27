@@ -1054,6 +1054,8 @@ export const make = Effect.gen(function* () {
       queries.readAgentResult({ agentThreadId, requestId }),
     ]);
     if (agent === null || result === null) return;
+    // The resumed turn still answers. Its end, or the end of its session, starts a pass.
+    if (yield* resumesAfterRestart(sql, agentThreadId, earlierAttempts)) return;
     // Whoever gets the whole reply gets it as the user sees it.
     const reply = result.text && (yield* shownReply(sql, agentThreadId, result.text));
     const pushId = agentPushId(agentThreadId, requestId);
@@ -1095,8 +1097,6 @@ export const make = Effect.gen(function* () {
     }
     const asking =
       project.assistant.scope === "global" ? null : yield* askingCoordinator(agent, owed.replyTo);
-    // The resumed turn still answers. Its end, or the end of its session, starts a pass.
-    if (asking && (yield* resumesAfterRestart(sql, agentThreadId, earlierAttempts))) return;
     // Its Project's pass starts the delivery; nothing in this one would.
     if (asking) yield* enqueueOther(asking.projectId);
     const answered = asking ? yield* answerTo(owed, result) : null;

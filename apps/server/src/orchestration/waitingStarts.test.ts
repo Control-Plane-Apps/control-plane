@@ -7,6 +7,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  REACH_RESULT_ACTIVITY_KIND,
   SCHEDULE_MESSAGE_PREFIX,
   ThreadId,
   TurnId,
@@ -2070,6 +2071,107 @@ describe("messages waiting when the server is killed", () => {
   /** The provider reports ready before it runs the continued turn. */
   const readyToContinue = (fake: FakeProvider, threadId: ThreadId) =>
     fake.reached("send", threadId).pipe(Effect.andThen(setSession(threadId, "ready")));
+
+  const say = (threadId: ThreadId, turnId: string, text: string) =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const reply = {
+        threadId,
+        messageId: MessageId.make(`said-${turnId}`),
+        turnId: TurnId.make(turnId),
+        createdAt,
+      };
+      yield* engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: commandId("delta"),
+        ...reply,
+        delta: text,
+      });
+      yield* engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: commandId("complete"),
+        ...reply,
+      });
+    });
+
+  for (const asker of ["its coordinator", "another server"] as const)
+    for (const wrote of [true, false])
+      for (const end of [
+        "runs",
+        "fails",
+        "fails after it was ready",
+        "is stopped",
+        "never starts",
+        "is cut off again",
+        "is cut off again once ready",
+      ] as const)
+        it.effect(
+          `gives ${asker} one result of a turn cut off ${wrote ? "after" : "before"} it wrote something, when its continuation ${end}`,
+          () => {
+            const local = asker === "its coordinator";
+            const agent = local ? WORKER : COORDINATOR;
+            const id = local ? "mcp-agent-message:ask" : `cp-send:${COORDINATOR}:reach:one`;
+            const results = (fake: FakeProvider) =>
+              Effect.gen(function* () {
+                if (local) return toldAboutWorker(fake);
+                const sql = yield* SqlClient.SqlClient;
+                const rows = yield* sql<{ text: string }>`
+                  SELECT payload_json AS text FROM projection_thread_activities
+                  WHERE thread_id = ${COORDINATOR} AND kind = ${REACH_RESULT_ACTIVITY_KIND}`;
+                return rows.map((row) => row.text);
+              });
+            return killAndRestart({
+              reactors: false,
+              before: () =>
+                Effect.gen(function* () {
+                  yield* send(
+                    agent,
+                    id,
+                    undefined,
+                    local ? ask : { kind: "agent", threadId: linkedHome, replyTo: linkedHome },
+                  );
+                  yield* began(agent, id, "cut-off");
+                  if (wrote) yield* say(agent, "cut-off", "Let me look.");
+                  yield* canContinue(agent, "cut-off");
+                }),
+              ...(end.startsWith("is cut off again")
+                ? {
+                    killedAgain: (fake: FakeProvider) =>
+                      end === "is cut off again"
+                        ? fake.reached("send", agent)
+                        : readyToContinue(fake, agent).pipe(Effect.orDie),
+                  }
+                : {}),
+              after: (fake) =>
+                Effect.gen(function* () {
+                  if (!end.startsWith("is cut off again")) {
+                    yield* end === "fails"
+                      ? fake.reached("send", agent)
+                      : readyToContinue(fake, agent);
+                    yield* settle;
+                    // The continued turn still answers.
+                    assert.deepStrictEqual(yield* results(fake), []);
+                  }
+                  if (end.startsWith("fails")) yield* setSession(agent, "error");
+                  if (end === "is stopped") yield* stopThread(agent);
+                  if (end === "never starts") yield* TestClock.adjust("11 minutes");
+                  if (end === "runs") {
+                    yield* setSession(agent, "running", "resumed");
+                    yield* say(agent, "resumed", "The whole answer.");
+                    yield* setSession(agent, "ready");
+                  }
+                  yield* settle;
+                  const told = yield* results(fake);
+                  assert.lengthOf(told, 1);
+                  if (end === "runs") assert.include(told[0], "The whole answer.");
+                  // Nothing follows later either.
+                  yield* TestClock.adjust("11 minutes");
+                  yield* settle;
+                  assert.lengthOf(yield* results(fake), 1);
+                }),
+            });
+          },
+        );
 
   for (const form of ["direct", "queued"] as const)
     for (const agent of ["idle", "continued first", "continued last"] as const)
