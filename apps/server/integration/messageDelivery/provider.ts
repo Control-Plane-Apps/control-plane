@@ -36,6 +36,8 @@ export class FakeProvider {
   readonly turns: Array<Turn> = [];
   /** Turns whose input contains one of these stay open until the scenario finishes them. */
   readonly hold = new Set<string>();
+  /** Also keep turns open that continue an interrupted one. Those carry no text. */
+  holdContinued = false;
   private record = "";
   private readonly server = NodeNet.createServer((socket) => this.connect(socket));
 
@@ -94,7 +96,10 @@ export class FakeProvider {
         params,
       };
       NodeFS.appendFileSync(this.record, `${JSON.stringify(entry)}\n`);
-      if (![...this.hold].some((marker) => text.includes(marker))) this.finish(turn);
+      const held = text
+        ? [...this.hold].some((marker) => text.includes(marker))
+        : this.holdContinued;
+      if (!held) this.finish(turn);
     });
   }
 

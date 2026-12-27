@@ -84,6 +84,38 @@ async function sendThrough({ world, ...options }: Context, flow: Flow, fault: Fa
   return { messages, problems: [] };
 }
 
+/**
+ * The home server dies before an instruction leaves it, or once it arrived. The coordinator's turn continues after
+ * the restart, and the coordinator, which never got an answer, sends the same words again.
+ */
+async function repeatAfterCrash(
+  { world, ...options }: Context,
+  phase: "before" | "during",
+): Promise<Report> {
+  const { home, provider, toPeer } = world;
+  const { message, match, fire } = await prepare(world, "instruction");
+  provider.holdContinued = true;
+  let restarted: Promise<void> = Promise.resolve();
+  const struck = toPeer.arm({
+    match,
+    phase,
+    drop: true,
+    run: async () => {
+      await home.kill();
+      restarted = home.start();
+    },
+  });
+  await Promise.all([fire(), struck]);
+  await restarted;
+  const continued = await until("the continued turn", () =>
+    provider.turns.find((turn) => turn.session.server === "home" && !turn.text),
+  );
+  await world.recorded(home, world.coordinator);
+  message.tool = await world.instruct(continued, `Made-up instruction ${message.marker}`);
+  provider.finish(continued);
+  return { messages: await settle(world, [message], options), problems: [] };
+}
+
 /** The server that holds or runs a waiting message dies before its turn comes. */
 async function killWhileWaiting({ world, ...options }: Context, name: "home" | "peer") {
   const { message, fire } = await prepare(world, "queued");
@@ -398,6 +430,11 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario("4-sender-killed/while-waiting/queued", (context) => killWhileWaiting(context, "home")),
   scenario("4-sender-killed/while-waiting-turn-open/queued", killDuringQueuingTurn),
+  ...(["before", "during"] as const).map((phase) =>
+    scenario(`4-sender-killed/${phase}-then-repeated/instruction`, (context) =>
+      repeatAfterCrash(context, phase),
+    ),
+  ),
   ...PHASES.flatMap((phase) =>
     faulted("5-receiver-killed", { type: "kill", side: "receiver", phase }, phase),
   ),
