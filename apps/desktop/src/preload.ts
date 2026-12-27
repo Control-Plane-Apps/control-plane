@@ -1,6 +1,7 @@
 import type {
   DesktopBridge,
   DesktopPreviewGuestShortcut,
+  DesktopPreviewHostedTab,
   DesktopPreviewPointerEvent,
   DesktopPreviewRecordingFrame,
   DesktopPreviewTabState,
@@ -435,6 +436,25 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       ipcRenderer.on(IpcChannels.PREVIEW_STATE_CHANGE_CHANNEL, wrappedListener);
       return () =>
         ipcRenderer.removeListener(IpcChannels.PREVIEW_STATE_CHANGE_CHANNEL, wrappedListener);
+    },
+    onHostedTabs: (listener) => {
+      let changed = false;
+      const wrappedListener = (_event: Electron.IpcRendererEvent, tabs: unknown) => {
+        changed = true;
+        listener(tabs as ReadonlyArray<DesktopPreviewHostedTab>);
+      };
+      ipcRenderer.on(IpcChannels.PREVIEW_HOSTED_TABS_CHANNEL, wrappedListener);
+      // A window that was just recreated has missed the earlier changes.
+      void ipcRenderer
+        .invoke(IpcChannels.PREVIEW_GET_HOSTED_TABS_CHANNEL)
+        .then((tabs: unknown) => {
+          if (!changed) listener(tabs as ReadonlyArray<DesktopPreviewHostedTab>);
+        })
+        .catch(() => undefined);
+      return () => {
+        changed = true;
+        ipcRenderer.removeListener(IpcChannels.PREVIEW_HOSTED_TABS_CHANNEL, wrappedListener);
+      };
     },
     onPointerEvent: (listener) => {
       const wrappedListener = (_event: Electron.IpcRendererEvent, pointerEvent: unknown) => {

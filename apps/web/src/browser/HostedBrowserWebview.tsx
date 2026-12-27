@@ -29,6 +29,7 @@ import {
   resolveHostedBrowserHiddenSize,
   resolveHostedBrowserWebviewWrapperStyle,
 } from "./hostedBrowserWebviewStyle";
+import { hostedPaintScale, resolveHostedViewport, useHostedTabs } from "./hostedTabs";
 import { usePreviewWebviewConfig } from "./previewWebviewConfigState";
 import { useBrowserViewportResize } from "./useBrowserViewportResize";
 import {
@@ -187,7 +188,12 @@ export function HostedBrowserWebview(props: {
   const active = presentation.visible && presentation.rect !== null;
   const lastRect = presentation.rect;
   const shownInPanel = active && !presentation.fitSourceContent;
-  const viewport = useAgentBrowserViewport(runtimeTabId, savedViewport, shownInPanel);
+  const hosted = useHostedTabs((state) => state.byTabId[runtimeTabId]);
+  const viewport = resolveHostedViewport(
+    hosted,
+    savedViewport,
+    useAgentBrowserViewport(runtimeTabId, savedViewport, shownInPanel),
+  );
   const normalizedZoomFactor = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
   const viewportWidth = viewport._tag === "fill" ? null : viewport.width;
   const viewportHeight = viewport._tag === "fill" ? null : viewport.height;
@@ -211,7 +217,9 @@ export function HostedBrowserWebview(props: {
     lastRect,
   });
   const containerSize = active && lastRect ? lastRect : hiddenSize;
-  const deviceToolbarVisible = shownInPanel && viewport._tag !== "fill";
+  // A size that follows someone else's screen is not a choice made here.
+  const sizedElsewhere = hosted?.size != null && savedViewport._tag === "fill";
+  const deviceToolbarVisible = shownInPanel && viewport._tag !== "fill" && !sizedElsewhere;
 
   // In the panel the tab uses the saved size, not an agent's.
   useEffect(() => {
@@ -274,7 +282,8 @@ export function HostedBrowserWebview(props: {
 
   if (!clientSettingsHydrated || !config) return null;
 
-  const renderingActive = active || backgroundActivity || pictureInPicture || recordingActive;
+  const renderingActive =
+    active || backgroundActivity || pictureInPicture || recordingActive || hosted !== undefined;
   const wrapperStyle = resolveHostedBrowserWebviewWrapperStyle({
     active,
     renderingActive,
@@ -287,6 +296,10 @@ export function HostedBrowserWebview(props: {
     rect: lastRect,
     hiddenSize,
   });
+  const paintScale =
+    hosted && !active
+      ? hostedPaintScale(hiddenSize, { width: window.innerWidth, height: window.innerHeight })
+      : 1;
 
   return (
     <div
@@ -295,7 +308,13 @@ export function HostedBrowserWebview(props: {
         "group/browser-viewport fixed overflow-hidden",
         deviceToolbarVisible ? "bg-surface-3" : "bg-muted/35",
       )}
-      style={{ ...wrapperStyle, overscrollBehavior: "contain" }}
+      style={{
+        ...wrapperStyle,
+        overscrollBehavior: "contain",
+        ...(paintScale < 1
+          ? { transform: `scale(${paintScale})`, transformOrigin: "top left" }
+          : {}),
+      }}
       onScroll={syncContentPresentation}
       data-preview-rendering={renderingActive ? "active" : "suspended"}
       data-preview-viewport={runtimeTabId}
@@ -361,7 +380,7 @@ export function HostedBrowserWebview(props: {
             borderRadius: deviceToolbarVisible ? 12 / layout.viewportScale : undefined,
           }}
         />
-        {active && effectiveViewport._tag !== "fill" && !fittedSourceViewport ? (
+        {active && effectiveViewport._tag !== "fill" && !fittedSourceViewport && !sizedElsewhere ? (
           <>
             <BrowserViewportResizeHandles
               layout={layout}

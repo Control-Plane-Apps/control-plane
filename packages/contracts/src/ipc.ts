@@ -776,10 +776,21 @@ export interface DesktopPreviewPointerEvent {
    * click pulled into the guest.
    */
   phase: "move" | "click" | "release";
+  /** Set when a person elsewhere clicked, not an agent. */
+  by?: "person";
   x: number;
   y: number;
   sequence: number;
   createdAt: string;
+}
+
+/**
+ * A tab someone watches from another device. The window has to keep it loaded
+ * and painting, at the size they asked for when there is one.
+ */
+export interface DesktopPreviewHostedTab {
+  tabId: string;
+  size: { width: number; height: number } | null;
 }
 
 /**
@@ -1493,6 +1504,8 @@ export interface DesktopPreviewBridge {
   };
   onStateChange: (listener: (tabId: string, state: DesktopPreviewTabState) => void) => () => void;
   onPointerEvent: (listener: (event: DesktopPreviewPointerEvent) => void) => () => void;
+  /** Tabs people watch from elsewhere: the current list, then every change. */
+  onHostedTabs: (listener: (tabs: ReadonlyArray<DesktopPreviewHostedTab>) => void) => () => void;
   /** A browser shortcut pressed while the page itself had focus. */
   onGuestShortcut: (listener: (shortcut: DesktopPreviewGuestShortcut) => void) => () => void;
 }

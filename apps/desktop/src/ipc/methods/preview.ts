@@ -90,6 +90,11 @@ export const installPreviewEventForwarding = Effect.fn(
   yield* manager.subscribePointerEvents((event) =>
     electronWindow.sendAll(IpcChannels.PREVIEW_POINTER_EVENT_CHANNEL, event),
   );
+  yield* manager.subscribeHostedTabs((tabs) =>
+    electronWindow.sendAll(IpcChannels.PREVIEW_HOSTED_TABS_CHANNEL, tabs),
+  );
+  const sharedTabs = yield* manager.sharedTabs;
+  yield* Effect.try(() => sharedTabs.removeLeftovers()).pipe(Effect.ignore);
 });
 
 export const createTab = makePreviewIpcMethod({
@@ -103,6 +108,21 @@ export const createTab = makePreviewIpcMethod({
   }) {
     const manager = yield* PreviewManager.PreviewManager;
     yield* manager.createTab(tabId, { zoomFactor, colorScheme });
+  }),
+});
+
+export const getHostedTabs = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_GET_HOSTED_TABS_CHANNEL,
+  payload: Schema.Void,
+  result: Schema.Array(
+    Schema.Struct({
+      tabId: Schema.String,
+      size: Schema.NullOr(Schema.Struct({ width: Schema.Number, height: Schema.Number })),
+    }),
+  ),
+  handler: Effect.fn("desktop.ipc.preview.getHostedTabs")(function* () {
+    const manager = yield* PreviewManager.PreviewManager;
+    return (yield* manager.sharedTabs).hosted();
   }),
 });
 

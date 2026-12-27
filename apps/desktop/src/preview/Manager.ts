@@ -40,6 +40,7 @@ import {
   type Session,
   clipboard,
   nativeImage,
+  screen,
   shell,
   webContents,
 } from "electron";
@@ -94,6 +95,8 @@ import {
 } from "./HumanHold.ts";
 import { captureFavicon, safeHttpOrigin, selectFaviconCandidates } from "./FaviconCapture.ts";
 import { classifyLoadUrlRejection } from "./loadUrlRejection.ts";
+import { createSharedTabs, type HostedTab, type SharedTabs } from "./shared/SharedTabs.ts";
+import { createTransferFiles } from "./shared/TransferFiles.ts";
 
 export type PreviewNavStatus =
   | { kind: "Idle" }
@@ -154,6 +157,8 @@ const HUMAN_HOLD_WATCH_INTERVAL_MS = 500;
 const FOCUSED_FIELD_PROBE_TIMEOUT_MS = 500;
 /** One notch of a wheel is many events, so interruptions are reported at this pace. */
 const WHEEL_INPUT_INTERVAL_MS = 250;
+/** How long a person's press waits for an interrupted agent to clean up. */
+const AGENT_LETS_GO_MS = 300;
 /**
  * Cold guests can reject capturePage with UnknownVizError or never settle it.
  * Bound each attempt so snapshots release control even when Chromium stalls.
@@ -508,6 +513,7 @@ interface BrowserControlSession {
     event: Electron.Event,
     method: string,
     params: Record<string, unknown>,
+    sessionId?: string,
   ) => void;
 }
 
@@ -517,6 +523,7 @@ interface BrowserDiagnostics {
   readonly requests: ReadonlyMap<string, { url: string; method: string }>;
 }
 
+type HostedTabsListener = (tabs: ReadonlyArray<HostedTab>) => Effect.Effect<void>;
 type PointerEventListener = (event: DesktopPreviewPointerEvent) => Effect.Effect<void>;
 
 interface ExpectedAgentInput {
@@ -560,6 +567,12 @@ const POPUP_WINDOW_OPTIONS = {
     nodeIntegration: false,
     sandbox: true,
   },
+} satisfies Electron.BrowserWindowConstructorOptions;
+
+/** A popup for someone who watches from elsewhere. They see it as another tab. */
+const HIDDEN_POPUP_WINDOW_OPTIONS = {
+  show: false,
+  webPreferences: { ...POPUP_WINDOW_OPTIONS.webPreferences, backgroundThrottling: false },
 } satisfies Electron.BrowserWindowConstructorOptions;
 
 /**
@@ -726,6 +739,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   >(new Map());
   const pictureInPictureAspectRatiosRef = yield* Ref.make<ReadonlyMap<string, number>>(new Map());
   const pictureInPictureMutationSemaphore = yield* Semaphore.make(1);
+  const hostedTabsListeners = new Set<HostedTabsListener>();
   const closingTabIdsRef = yield* Ref.make<ReadonlySet<string>>(new Set());
   // Tab recording uses `setDisplayMediaRequestHandler` because Electron's legacy
   // `getMediaSourceId` + `chromeMediaSource: "tab"` capture path was removed upstream
@@ -1411,6 +1425,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
     if (control) {
       yield* Scope.close(control.scope, Exit.void).pipe(Effect.ignore);
+      runFork(Effect.promise(() => sharedTabs.connectionLost(webContentsId)));
     }
     yield* Effect.all(
       [
@@ -1473,7 +1488,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           const handleDebuggerMessage = Effect.fnUntraced(function* (
             method: string,
             params: Record<string, unknown>,
+            sessionId: string | undefined,
           ) {
+            if (sharedTabs.message(wc.id, method, params, sessionId)) return;
             if (method === "Page.screencastFrame") {
               const sessionId = params["sessionId"];
               if (typeof sessionId === "number") {
@@ -1517,8 +1534,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             }
             yield* captureDiagnosticMessage(wc.id, method, params);
           });
-          const onMessage: BrowserControlSession["onMessage"] = (_event, method, params) => {
-            runFork(handleDebuggerMessage(method, params));
+          const onMessage: BrowserControlSession["onMessage"] = (
+            _event,
+            method,
+            params,
+            sessionId,
+          ) => {
+            // Electron reports an empty string for the page's own session.
+            runFork(handleDebuggerMessage(method, params, sessionId || undefined));
           };
           // Electron emits `detach` when Chromium closes the debugger session on its
           // own (target crash or swap). The cached session would otherwise fail every
@@ -1654,6 +1677,69 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
   });
 
+  const sharedTabs = createSharedTabs({
+    isMac: hostPlatform === "darwin",
+    files: createTransferFiles(path.join(artifactDirectory, "..", "browser-transfers")),
+    contentsOf: (tabId) => {
+      const webContentsId = SynchronizedRef.getUnsafe(tabsRef).get(tabId)?.webContentsId;
+      return webContentsId == null ? null : (webContents.fromId(webContentsId) ?? null);
+    },
+    connect: (contents) =>
+      Effect.runPromiseWith(context)(
+        ensureControlSession(contents).pipe(
+          Effect.map(
+            (control) => (method: string, params?: Record<string, unknown>, sessionId?: string) =>
+              sessionId === undefined
+                ? control.debugger.sendCommand(method, params)
+                : control.debugger.sendCommand(method, params, sessionId),
+          ),
+        ),
+      ),
+    keepPainting: async (contents) => {
+      await Effect.runPromiseWith(context)(acquireStillCaptureUnthrottled(contents));
+      return () => Effect.runPromiseWith(context)(releaseStillCaptureUnthrottled(contents));
+    },
+    takeTurn: (tabId) =>
+      Effect.runPromiseWith(context)(
+        Effect.gen(function* () {
+          yield* noteHumanInput(tabId);
+          const tab = (yield* SynchronizedRef.get(tabsRef)).get(tabId);
+          if (tab?.controller !== "agent" || tab.webContentsId === null) return;
+          // The agent's own cleanup must not release what this person presses next.
+          const control = (yield* SynchronizedRef.get(controlSessionsRef)).get(tab.webContentsId);
+          yield* (control?.semaphore.withPermit(Effect.void) ?? Effect.void).pipe(
+            Effect.timeoutOption(AGENT_LETS_GO_MS),
+          );
+        }),
+      ),
+    onPress: (tabId, phase, at) =>
+      Effect.runPromiseWith(context)(
+        Effect.gen(function* () {
+          yield* emitPointerEvent({
+            tabId,
+            phase,
+            by: "person",
+            ...at,
+            sequence: yield* nextCounter(pointerSequenceRef),
+            createdAt: yield* currentIso,
+          });
+        }),
+      ),
+    display: (contents) => {
+      const window = BrowserWindow.fromWebContents(contents.hostWebContents ?? contents);
+      if (!window || window.isDestroyed()) return null;
+      const [width = 0, height = 0] = window.getContentSize();
+      return {
+        width,
+        height,
+        scaleFactor: screen.getDisplayMatching(window.getBounds()).scaleFactor,
+      };
+    },
+    onHostedChange: (tabs) => {
+      for (const listener of hostedTabsListeners) runFork(listener(tabs));
+    },
+  });
+
   /**
    * What kind of field has focus. Null when the page does not answer, which
    * callers treat as a secret: a busy page is not proof that it is safe to look.
@@ -1691,8 +1777,19 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       !wc || wc.isDestroyed() || isGuestCrashed(wc)
         ? { nested: false, secret: false, inputCount: 0 }
         : yield* readFocusedField(wc).pipe(Effect.orElseSucceed(() => null));
+    const popups = yield* Effect.forEach(
+      sharedTabs.popupContents(tabId),
+      (popup) => readFocusedField(popup).pipe(Effect.orElseSucceed(() => null)),
+      { concurrency: "unbounded" },
+    );
     const hold = humanHolds.get(tabId);
-    const secret = field === null || field.secret;
+    // An open page dialog stops the page from answering. What was known stays.
+    const unanswered =
+      sharedTabs.openPrompts(tabId).length > 0 && field === null
+        ? (hold?.secret ?? false)
+        : field === null;
+    const secret =
+      unanswered || field?.secret === true || popups.some((popup) => popup?.secret === true);
     if (hold && !hold.pageChanged) humanHolds.set(tabId, { ...hold, secret });
     return { secret, nestedInputCount: field?.nested ? field.inputCount : null };
   });
@@ -2292,6 +2389,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (isPreviewInputSignal(rawSignal) && (yield* consumeExpectedAgentInput(tabId, rawSignal))) {
         return;
       }
+      sharedTabs.noteInput(tabId);
       yield* noteHumanInput(tabId);
       yield* update(tabId, { controller: "human" });
       yield* Effect.sleep(750);
@@ -2350,6 +2448,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     // otherwise spawn native windows without limit. Nothing in an OAuth flow
     // opens a second popup, so the chain stops at the first one.
     const windowCreated = (window: Electron.BrowserWindow): void => {
+      sharedTabs.popupOpened(tabId, window);
       window.webContents.setIgnoreMenuShortcuts(true);
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("before-input-event", (_event, input) => {
@@ -2452,7 +2551,12 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.ipc.on(MOUSE_NAVIGATE_CHANNEL, mouseNavigate);
         wc.setWindowOpenHandler((details) => {
           if (previewWindowOpenAction(details) === "popup") {
-            return { action: "allow", overrideBrowserWindowOptions: POPUP_WINDOW_OPTIONS };
+            return {
+              action: "allow",
+              overrideBrowserWindowOptions: sharedTabs.usedRemotely(tabId)
+                ? HIDDEN_POPUP_WINDOW_OPTIONS
+                : POPUP_WINDOW_OPTIONS,
+            };
           }
           runFork(
             attemptPromise({ operation: "openPreviewWindow", tabId, webContentsId: wc.id }, () =>
@@ -2590,6 +2694,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         { concurrency: 2, discard: true },
       );
     }
+    yield* Effect.promise(() => sharedTabs.tabClosed(tabId));
     tabLifecycleGenerations.delete(tabId);
     humanHolds.delete(tabId);
     yield* Effect.all(
@@ -2772,6 +2877,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     // must not fail the registration it was attaching for.
     yield* assertTabAudioMuted(tabId).pipe(Effect.ignore);
     runFork(restoreControlSession(tabId, wc));
+    runFork(Effect.promise(() => sharedTabs.pageAttached(tabId)));
     // emitIfCurrent, not emit: audio-state-changed can land between the commit
     // above and here, and republishing this snapshot would roll the UI back to
     // a superseded audibility that syncTabAudible will not re-send.
@@ -5228,6 +5334,17 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     startRecording,
     closePictureInPicture,
     stopRecording,
+    sharedTabs,
+    subscribeHostedTabs: (listener: HostedTabsListener) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          hostedTabsListeners.add(listener);
+        }),
+        () =>
+          Effect.sync(() => {
+            hostedTabsListeners.delete(listener);
+          }),
+      ),
     subscribePointerEvents: (listener: PointerEventListener) =>
       subscribe(pointerEventListenersRef, listener),
     subscribeRecordingFrames: (listener: RecordingFrameListener) =>
@@ -5664,6 +5781,12 @@ export class PreviewManager extends Context.Service<
     ) => Effect.Effect<void, PreviewManagerError>;
     /** The person hands the tab back before the wait is over. */
     readonly letAgentContinue: (tabId: string) => Effect.Effect<void>;
+    /** Lets people elsewhere see and use tabs. Not for agents. */
+    readonly sharedTabs: Effect.Effect<SharedTabs>;
+    /** Tabs the app window has to keep rendering for people elsewhere. */
+    readonly subscribeHostedTabs: (
+      listener: HostedTabsListener,
+    ) => Effect.Effect<void, never, Scope.Scope>;
     readonly subscribeStateChanges: (listener: Listener) => Effect.Effect<void, never, Scope.Scope>;
     readonly subscribePointerEvents: (
       listener: PointerEventListener,
@@ -5796,6 +5919,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     automationWaitFor: operations.automationWaitFor,
     awaitAgentTurn: operations.awaitAgentTurn,
     letAgentContinue: operations.letAgentContinue,
+    sharedTabs: Effect.succeed(operations.sharedTabs),
+    subscribeHostedTabs: operations.subscribeHostedTabs,
     subscribeStateChanges: operations.subscribeStateChanges,
     subscribePointerEvents: operations.subscribePointerEvents,
     subscribeRecordingFrames: operations.subscribeRecordingFrames,
