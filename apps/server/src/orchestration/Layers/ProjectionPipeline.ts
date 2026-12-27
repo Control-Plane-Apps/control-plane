@@ -673,7 +673,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           // Keeps updated_at, so a status write never reorders the sidebar.
           yield* projectionProjectRepository.upsert({
             ...existingRow.value,
-            assistant: withStatus(assistant, event.payload.statusId, event.payload.status),
+            assistant: withStatus(assistant, event.payload.statusId, event.payload.status, event),
           });
           return;
         }

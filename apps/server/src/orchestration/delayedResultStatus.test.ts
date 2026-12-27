@@ -46,6 +46,7 @@ import {
   TurnId,
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
+  type OrchestrationReadModel,
   type OrchestrationSessionStatus,
   type RemoteAgentRecord,
   statusLineMessageId,
@@ -70,7 +71,7 @@ import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import { agentDeliveryStartId, agentPushId } from "./agentProtocol.ts";
 import { reportAssignment } from "./assignmentReceipts.ts";
-import { permitsStatusWrite } from "./statusResultGuard.ts";
+import { permitsStatusWrite, statusAssignmentAtWrite } from "./statusResultGuard.ts";
 import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
@@ -1952,6 +1953,7 @@ describe("Status writes in turns the server starts", () => {
   const check = (
     f: Turns,
     change: Extract<OrchestrationCommand, { type: "project.status.set" }>["change"],
+    alter = (model: OrchestrationReadModel) => model,
   ) =>
     Effect.gen(function* () {
       const run: Array<readonly [string, ReadonlyArray<unknown>]> = [];
@@ -1963,7 +1965,7 @@ describe("Status writes in turns the server starts", () => {
           return statement;
         },
       });
-      const model = yield* (yield* ProjectionSnapshotQuery).getCommandReadModel();
+      const model = alter(yield* (yield* ProjectionSnapshotQuery).getCommandReadModel());
       const answer = yield* permitsStatusWrite(
         recording,
         model,
@@ -2150,6 +2152,144 @@ describe("Status writes in turns the server starts", () => {
           createdAt: NOW,
         });
         yield* f.set("plan");
+      }),
+    );
+
+  /** Status events of another row. Only the 550 newest can be read without failing. */
+  const otherEdits = (f: Turns, author: string | null = null) =>
+    f.sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<600)
+      INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,
+        occurred_at,command_id,actor_kind,payload_json,metadata_json)
+      SELECT 'other'||i,'project',${PROJECT},(SELECT max(stream_version) FROM orchestration_events
+          WHERE aggregate_kind='project' AND stream_id=${PROJECT})+i,
+        'project.status-updated',${NOW},'other:'||i,'server',
+        CASE WHEN i<=50 THEN 'unreadable' ELSE '{"statusId":"other"}' END,
+        CASE WHEN ${author} IS NULL THEN '{}' ELSE json_object('statusAuthor',${author}) END FROM n`;
+  const withoutStatusEvents = (model: OrchestrationReadModel): OrchestrationReadModel => ({
+    ...model,
+    projects: model.projects.map((project) => {
+      if (!project.assistant) return project;
+      const { statusEvents: _events, ...assistant } = project.assistant;
+      return { ...project, assistant };
+    }),
+  });
+
+  test(
+    "reads a fixed number of old Status events, and never takes a missing one for permission",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+      yield* f.set("plan");
+      yield* f.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("marker-again"),
+        projectId: PROJECT,
+        assistant: { coordinatorThreadId: COORDINATOR },
+      });
+      yield* otherEdits(f);
+      yield* f.startTurn(COORDINATOR, PEER_ROOT, PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      const line = (id: string) => ({
+        kind: "upsert" as const,
+        id,
+        title: id,
+        statusKind: "in-progress" as const,
+      });
+      // The board records the row's newest event, however old it is.
+      assert.strictEqual((yield* check(f, line("plan"))).answer, true);
+      assert.strictEqual((yield* check(f, line("brand-new"))).answer, true);
+      // An older version drops the record. The row then has to be read again.
+      assert.include(
+        String((yield* check(f, line("plan"), withoutStatusEvents)).answer),
+        "Read it with cp_status_list",
+      );
+      const [plan] = yield* f.sql<{ at: string }>`
+        SELECT json_extract(assistant_json,'$.statuses[0].updatedAt') AS at
+        FROM projection_projects WHERE project_id=${PROJECT}`;
+      yield* f.set("plan", {}, false, plan!.at);
+      // Without its message, the turn cannot show a new id was not removed since.
+      yield* f.sql`UPDATE orchestration_events SET command_id='lost'
+        WHERE event_type='thread.message-sent' AND stream_id=${COORDINATOR}`;
+      assert.include(
+        String((yield* check(f, line("brand-new"))).answer),
+        "Too much changed on this board",
+      );
+    }),
+  );
+
+  test(
+    "saves a new row without the turn's message while the whole board history is in reach",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+      yield* f.set("plan");
+      yield* f.startTurn(COORDINATOR, PEER_ROOT, PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.sql`UPDATE orchestration_events SET command_id='lost'
+        WHERE event_type='thread.message-sent' AND stream_id=${COORDINATOR}`;
+      const change = { kind: "upsert" as const, id: "brand-new", title: "New" };
+      assert.strictEqual((yield* check(f, change)).answer, true);
+    }),
+  );
+
+  for (const [name, author, created, linked, records] of [
+    [
+      "the manager is newer than the events in reach",
+      "coordinator",
+      "2026-09-28T12:00:01.000Z",
+      false,
+      true,
+    ],
+    ["the manager may have been linked out of reach", "coordinator", NOW, false, false],
+    ["the events in reach carry no server clock", null, "2026-09-28T12:00:01.000Z", false, false],
+    ["the manager was linked in reach", "coordinator", "2026-09-28T12:00:01.000Z", true, false],
+  ] as const)
+    test(
+      `${records ? "records" : "records no"} first link evidence on a long board when ${name}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        const manager = makeRecord({
+          createdAt: created,
+          homeProjectId: PROJECT,
+          manager: true,
+          firstMessageId: "first",
+          firstMessageAccepted: true,
+          inFlight: {
+            messageId: "first",
+            replyTo: COORDINATOR,
+            sentAt: NOW,
+            baselineTurnId: null,
+            suppressed: false,
+          },
+        });
+        yield* otherEdits(f, author);
+        if (linked)
+          yield* f.sql`UPDATE orchestration_events SET payload_json=json_object('statusId','earlier',
+            'status',json_object('agents',json_array(${manager.threadId}))) WHERE event_id='other600'`;
+        const agents = [ThreadId.make(manager.threadId)];
+        const assignment = yield* statusAssignmentAtWrite(
+          f.sql,
+          yield* (yield* ProjectionSnapshotQuery).getCommandReadModel(),
+          {
+            type: "project.status.set",
+            actorThreadId: COORDINATOR,
+            projectId: PROJECT,
+            commandId: CommandId.make("link"),
+            createdAt: NOW,
+            change: { kind: "upsert", id: "work", title: "Work", agents },
+          },
+          {
+            id: "work",
+            title: "Work",
+            kind: "in-progress",
+            state: "working",
+            agents,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+          [manager],
+        );
+        assert.strictEqual(assignment?.manager, records ? manager.threadId : undefined);
       }),
     );
 
@@ -2496,14 +2636,13 @@ describe("Status writes in turns the server starts", () => {
         f.sql`UPDATE orchestration_events SET metadata_json=${metadata}
           WHERE command_id=${commandId}`;
       // The Assistant's edit carries no text, so only its author tells it apart.
+      yield* f.set("plan");
       yield* f.finish("plan", "done");
       const [edit] = yield* f.sql<{ id: string; author: string }>`
         SELECT command_id AS id, json_extract(metadata_json,'$.statusAuthor') AS author
         FROM orchestration_events
         WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
       assert.strictEqual(edit!.author, COORDINATOR);
-      yield* f.set("plan");
-      yield* f.finish("plan", "done");
       yield* other(edit!.id, '{"statusAuthor":"assistant-thread"}');
       yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
       const { updatedAt } = yield* f.row;

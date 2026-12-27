@@ -20,7 +20,7 @@ import {
   ProjectScheduleAgentChange,
   withoutSchedulePrompts,
 } from "./assistants.ts";
-import { IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EventId, IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ClientOrchestrationCommand, OrchestrationShellSnapshot } from "./orchestration.ts";
 
 const decodeClientCommand = Schema.decodeUnknownEffect(ClientOrchestrationCommand);
@@ -282,9 +282,10 @@ describe("schedules", () => {
     }),
   );
 
-  it("strips prompts for the shell", () => {
+  it("strips prompts and Status event ids for the shell", () => {
     const marker = {
       coordinatorThreadId: COORDINATOR,
+      statusEvents: { plan: { last: EventId.make("e2"), edit: EventId.make("e1") } },
       schedulePrompts: { "morning-brief": "Summarize." },
       scheduleRuns: {},
     };

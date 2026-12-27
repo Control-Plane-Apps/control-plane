@@ -376,6 +376,7 @@ export const decideAssistantMetaUpdate = Effect.fn("decideAssistantMetaUpdate")(
       ...(formerTitle !== undefined ? { formerTitle } : {}),
       ...(archivedAt !== undefined ? { archivedAt } : {}),
       ...(retiredAt !== undefined && retiredAt !== null ? { retiredAt } : {}),
+      ...(current?.statusEvents ? { statusEvents: current.statusEvents } : {}),
       // Users never write Status; the coordinator's board survives meta updates.
       ...(current?.statuses !== undefined
         ? {
