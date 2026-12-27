@@ -14,7 +14,9 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
 - `--repeat <n>` runs each scenario n times. Killing a server races against its own work, so some
   failures only show in some runs. Use at least 3 for groups 4 and 5 before calling a fix good.
 - `--concurrency <n>` sets how many server pairs run at once (default 8, about 1 GB each).
-- `--deadline <seconds>` is how long a message may stay without an outcome (default 120).
+- `--deadline <seconds>` is how long a message may stay without an outcome (default 420). A home server
+  gives an older peer 5 minutes to say what became of a message, so less than that reports false
+  failures.
 - `--load` measures the home server's main thread instead. Compare builds only with runs made on
   the same machine while it was otherwise quiet. `--database small` makes a quick check of it.
 - `--out <new folder>` receives `results.md`, `results.json` and the homes of failed scenarios.

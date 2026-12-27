@@ -23,7 +23,7 @@ const { values } = NodeUtil.parseArgs({
     only: { type: "string", default: "" },
     repeat: { type: "string", default: "1" },
     concurrency: { type: "string", default: "8" },
-    deadline: { type: "string", default: "120" },
+    deadline: { type: "string", default: "420" },
     out: { type: "string" },
     load: { type: "boolean", default: false },
     database: { type: "string", default: "mini" },
@@ -104,6 +104,13 @@ interface Row {
   readonly error?: string;
 }
 
+/** The part of a long report that says what happened. `results.json` has all of it. */
+const brief = (text: string) => {
+  const start = text.search(/^(A queued message|\d+ queued messages|Unknown delivery: )/m);
+  const part = text.slice(Math.max(0, start));
+  return part.length > 400 ? `${part.slice(0, 400)}...` : part;
+};
+
 const describe = (row: Row) =>
   row.error ??
   [
@@ -111,7 +118,9 @@ const describe = (row: Row) =>
       ({ outcome, seconds, notices, blockedBy }) =>
         outcome +
         (seconds === null ? "" : ` after ${seconds}s`) +
-        (notices.length ? ` [${notices.map((n) => `${n.meaning}: ${n.text}`).join(" | ")}]` : "") +
+        (notices.length
+          ? ` [${notices.map((n) => `${n.meaning}: ${brief(n.text)}`).join(" | ")}]`
+          : "") +
         (blockedBy ? ` [blocked: ${blockedBy}]` : ""),
     ) ?? []),
     ...(row.report?.problems ?? []),
