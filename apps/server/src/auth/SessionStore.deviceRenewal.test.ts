@@ -71,12 +71,16 @@ const storedLifetime = (sessionId: string) =>
 const days = (count: number) => Duration.toMillis(Duration.days(count));
 
 /** Leaves a browser as 0.0.149 did when it was last used on the given day. */
-const renewedByOldVersion = (sessionId: string, lastUsedOnDay: number) =>
+const renewedByOldVersion = (browser: SessionStore.IssuedSession, lastUsedOnDay: number) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    // The test clock starts at the epoch, and the browser was paired then.
-    const expiresAt = DateTime.formatIso(DateTime.makeUnsafe(days(lastUsedOnDay + 180)));
-    yield* sql`UPDATE auth_sessions SET expires_at = ${expiresAt} WHERE session_id = ${sessionId}`;
+    // Paired for 30 days, then given 180 from its last use.
+    const expiresAt = DateTime.formatIso(
+      DateTime.add(browser.expiresAt, { days: lastUsedOnDay + 180 - 30 }),
+    );
+    yield* sql`
+      UPDATE auth_sessions SET expires_at = ${expiresAt} WHERE session_id = ${browser.sessionId}
+    `;
   });
 
 /** Wraps the real repository, so a test can count renewals or step in just before one. */
@@ -140,7 +144,7 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
         for (let day = 1; day < 30; day += 1) {
           yield* TestClock.adjust(Duration.days(1));
           const session = yield* store.verify(browser.token);
-          expect(session.expiresAt!.epochMilliseconds).toBe(days(30));
+          expect(session.expiresAt!.epochMilliseconds).toBe(browser.expiresAt.epochMilliseconds);
         }
         expect(yield* storedLifetime(browser.sessionId)).toBe(days(30));
         yield* TestClock.adjust(Duration.days(1));
@@ -153,7 +157,7 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
     Effect.gen(function* () {
       const store = yield* SessionStore.SessionStore;
       const browser = yield* pairPhone({ method: "browser-session-cookie" });
-      yield* renewedByOldVersion(browser.sessionId, 20);
+      yield* renewedByOldVersion(browser, 20);
       yield* TestClock.adjust(Duration.millis(days(30) - 1));
       expect(yield* outcome(browser.token)).toEqual(browser.scopes);
       const socket = yield* store.holdDeviceSession(browser.sessionId).pipe(Effect.forkChild);
