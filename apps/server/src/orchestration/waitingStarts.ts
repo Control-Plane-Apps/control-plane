@@ -17,6 +17,11 @@
  * sends. `last_sequence` follows every event this release writes, so an event it
  * did not write breaks the chain for good and the row is only ever reported.
  *
+ * A linked home from before this record tells its sender that a message did not
+ * arrive when it gets no answer, and never asks again. Its start is `unanswered`
+ * until right before the answer goes out, and after a restart such a one is not
+ * sent. If that home had it in a queue, it finds the failure in the thread's turns.
+ *
  * This holds for a killed or crashed process. A power failure or a kernel crash
  * can take the last commits with it: a message together with its row, or a stamp
  * alone, and then a message may be sent twice. Syncing each write would close
@@ -65,8 +70,9 @@ const MAX_WAIT_MS = 24 * 60 * 60 * 1000;
 export const recordWaitingStart = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   event: OrchestrationEvent,
-  resent: boolean,
+  options: { readonly resendsWaitingStart: boolean; readonly unansweredStart: boolean },
 ) {
+  const resent = options.resendsWaitingStart;
   // Retention may drop an event in between, hence no strict equality.
   yield* sql`UPDATE waiting_turn_starts SET last_sequence = ${event.sequence}
     WHERE last_sequence >= (
@@ -76,9 +82,9 @@ export const recordWaitingStart = Effect.fnUntraced(function* (
     const now = DateTime.formatIso(yield* DateTime.now);
     // A start that is requested again keeps its place in the thread's order.
     yield* sql`INSERT INTO waiting_turn_starts
-        (thread_id, message_id, sequence, position, last_sequence, accepted_at)
+        (thread_id, message_id, sequence, position, last_sequence, accepted_at, unanswered)
       VALUES (${event.payload.threadId}, ${event.payload.messageId}, ${event.sequence},
-        ${event.sequence}, ${event.sequence}, ${now})
+        ${event.sequence}, ${event.sequence}, ${now}, ${options.unansweredStart ? 1 : 0})
       ON CONFLICT (thread_id, message_id) DO UPDATE SET sequence = excluded.sequence,
         last_sequence = excluded.last_sequence, handed_over_at = NULL, accepted_turn = NULL,
         accepted_at = ${resent ? sql`accepted_at` : now}, attempts = attempts + ${resent ? 1 : 0}`;
@@ -123,6 +129,24 @@ export const removeWaitingStart = (sql: SqlClient.SqlClient, threadId: string, m
   sql`DELETE FROM waiting_turn_starts WHERE thread_id = ${threadId} AND message_id = ${messageId}`.pipe(
     Effect.asVoid,
   );
+
+/** Call right before the answer to the home that sent this goes out. */
+export const markAnswered = (sql: SqlClient.SqlClient, threadId: string, messageId: string) =>
+  sql`UPDATE waiting_turn_starts SET unanswered = 0
+    WHERE thread_id = ${threadId} AND message_id = ${messageId}`.pipe(Effect.asVoid);
+
+/**
+ * Whether a home that never looks a start up may have sent this one directly. It then
+ * reports a missing answer at once. What it queues first it sends again under the same id:
+ * a result, a peer message and a user's decision, whose id is a bare digest.
+ */
+export const mayBeReportedByHome = (threadId: string, messageId: string) => {
+  const prefix = `cp-remote-send:${threadId}:`;
+  return (
+    messageId.startsWith(prefix) &&
+    !/^(result:|peer:(?!reply:)|[0-9a-f]{64}$)/.test(messageId.slice(prefix.length))
+  );
+};
 
 /**
  * Call right before anything that may give the message to a provider. If this
@@ -173,6 +197,7 @@ interface WaitingRow {
   readonly acceptedAt: string;
   readonly acceptedTurn: string | null;
   readonly attempts: number;
+  readonly unanswered: number;
   /** Another release wrote events since, so nothing here proves what became of the message. */
   readonly foreign: number;
   /** The start as it was requested. */
@@ -214,7 +239,7 @@ const listWaitingStarts = (sql: SqlClient.SqlClient) =>
     SELECT w.thread_id AS "threadId", w.message_id AS "messageId", w.sequence, w.position,
       w.last_sequence AS "lastSequence",
       w.handed_over_at AS "handedOverAt", w.accepted_at AS "acceptedAt",
-      w.accepted_turn AS "acceptedTurn", w.attempts,
+      w.accepted_turn AS "acceptedTurn", w.attempts, w.unanswered,
       w.last_sequence < (SELECT MAX(sequence) FROM orchestration_events) AS "foreign",
       e.payload_json AS start, first.command_id AS "requestedBy",
       COALESCE(t.title, '') AS title, t.deleted_at AS "deletedAt",
@@ -473,11 +498,14 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
       const closed = row.archivedAt !== null || row.deletedAt !== null;
       const sender = source?.kind === "agent" && !source.scheduleId ? source : null;
       const owesResult = sender?.replyTo !== undefined;
+      // The home that sent an unanswered message reports it itself.
       const managerTold =
-        sender && (owesResult ? closed : !row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX))
+        !row.unanswered &&
+        sender &&
+        (owesResult ? closed : !row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX))
           ? yield* tellLinkedManager({ ...row, source: sender, text, detail })
           : false;
-      const listener = managerTold ? null : yield* noticeThread(row, source);
+      const listener = managerTold || row.unanswered ? null : yield* noticeThread(row, source);
       if (listener !== null)
         yield* append({
           id: `cp-waiting-notice:${row.sequence}`,
@@ -505,6 +533,7 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
         payload: {
           requestId: row.messageId,
           detail,
+          ...(row.unanswered ? { unanswered: true } : {}),
           // Bars the automatic second attempt that a failed result otherwise gets.
           ...(unconfirmed && row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)
             ? { resultDelivery: "uncertain" }
@@ -613,6 +642,10 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
     if (row.messageId.startsWith(MANAGER_PHASE_PREFIX))
       return "An approved phase is only ever sent once. Its manager has to assign it again.";
     if (row.deletedAt !== null) return "The agent was deleted while this message waited.";
+    // While another turn went on here, an older home that had this in its queue could take
+    // that turn for the answer. It never misses one that runs.
+    if (row.unanswered && !(deferred && row.messageId.includes(":instruction-")))
+      return "The machine that sent it was not told yet that it had arrived.";
     if (stopped !== null)
       return source?.kind !== "agent" && stopped === "agent"
         ? "The agent was stopped, but not by you, while this message waited."
@@ -641,6 +674,27 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       : null;
   });
 
+  const failSession = Effect.fnUntraced(function* (row: WaitingRow, lastError: string) {
+    const { threadId } = row;
+    const createdAt = yield* nowIso;
+    yield* engine.dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make(`cp-waiting-session:${row.sequence}`),
+      threadId,
+      session: {
+        threadId,
+        status: "error",
+        providerName: row.providerName,
+        ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
+        runtimeMode: row.runtimeMode ?? "full-access",
+        activeTurnId: null,
+        lastError,
+        updatedAt: createdAt,
+      },
+      createdAt,
+    });
+  });
+
   const recover = Effect.fnUntraced(function* (row: WaitingRow) {
     const { threadId, messageId } = row;
     const message = yield* getMessage(row);
@@ -662,7 +716,12 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
         },
       });
     const reason = yield* heldBack(row, source, stopped, message.text);
-    if (reason !== null) return yield* report(row, source, message.text, reason);
+    if (reason !== null) {
+      // A home reads from the session that a start failed. A Stop stays a Stop.
+      if (row.unanswered && !deferred && stopped === null && row.settledAt === null)
+        yield* failSession(row, reason);
+      return yield* report(row, source, message.text, reason);
+    }
 
     const start = yield* decodeStart(row.start);
     const createdAt = yield* nowIso;
@@ -674,22 +733,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
         row.sessionStatus === "running" ||
         row.sessionStatus === "starting")
     ) {
-      yield* engine.dispatch({
-        type: "thread.session.set",
-        commandId: CommandId.make(`cp-waiting-session:${row.sequence}`),
-        threadId,
-        session: {
-          threadId,
-          status: "error",
-          providerName: row.providerName,
-          ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
-          runtimeMode: row.runtimeMode ?? start.runtimeMode,
-          activeTurnId: null,
-          lastError: ENDED_BY_RESTART.replaced,
-          updatedAt: createdAt,
-        },
-        createdAt,
-      });
+      yield* failSession(row, ENDED_BY_RESTART.replaced);
       settled.add(threadId);
     }
     const { messageId: _, threadId: __, createdAt: ___, ...request } = start;

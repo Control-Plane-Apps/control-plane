@@ -52,10 +52,13 @@ import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { NUDGE_MESSAGE_PREFIX } from "../quietThreads/coordinatorNudge.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
+import { markAnswered } from "./waitingStarts.ts";
 import { agentDeliveryStartId, agentPeerMessageId, agentPushId } from "./agentProtocol.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
+import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { judgeRequest } from "../agentMachines/remoteAgentState.ts";
 import { ProviderCommandReactorLive } from "./Layers/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionLive } from "./Layers/ProviderRuntimeIngestion.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
@@ -373,24 +376,28 @@ const send = (
     readonly attachments?: ReadonlyArray<ChatAttachment>;
     readonly runtimeMode?: "full-access" | "approval-required";
     readonly commandId?: string;
+    readonly unanswered?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
-    yield* (yield* OrchestrationEngineService).dispatch({
-      type: "thread.turn.start",
-      commandId: options.commandId ? CommandId.make(options.commandId) : commandId("send"),
-      threadId,
-      message: {
-        messageId: MessageId.make(id),
-        role: "user",
-        text,
-        attachments: options.attachments ?? [],
-        ...(source ? { source } : {}),
+    yield* (yield* OrchestrationEngineService).dispatch(
+      {
+        type: "thread.turn.start",
+        commandId: options.commandId ? CommandId.make(options.commandId) : commandId("send"),
+        threadId,
+        message: {
+          messageId: MessageId.make(id),
+          role: "user",
+          text,
+          attachments: options.attachments ?? [],
+          ...(source ? { source } : {}),
+        },
+        runtimeMode: options.runtimeMode ?? "full-access",
+        interactionMode: "default",
+        createdAt,
       },
-      runtimeMode: options.runtimeMode ?? "full-access",
-      interactionMode: "default",
-      createdAt,
-    });
+      options.unanswered ? { unansweredStart: true } : undefined,
+    );
   });
 
 const setSession = (
@@ -658,12 +665,18 @@ describe("messages waiting when the server is killed", () => {
   }
 
   /** Stops the server in the normal way while the provider is at `step`. */
-  const shutDownDuring = (step: Step, end: "release" | "exit", id: string, source?: Source) =>
+  const shutDownDuring = (
+    step: Step,
+    end: "release" | "exit",
+    id: string,
+    source?: Source,
+    unanswered = false,
+  ) =>
     ({
       hangAt: (at: Step) => at === step,
       before: (fake: FakeProvider, shutdown: { begun: boolean }) =>
         Effect.gen(function* () {
-          yield* send(WORKER, id, undefined, source);
+          yield* send(WORKER, id, undefined, source, { unanswered });
           yield* fake.reached(step, WORKER);
           shutdown.begun = true;
           yield* fake[end];
@@ -694,6 +707,95 @@ describe("messages waiting when the server is killed", () => {
             yield* expectSenderTold(fake, source);
           }),
       }),
+    );
+  }
+
+  // A home of an older release has said that these did not arrive, unless it got the answer.
+  const linkedHome = ThreadId.make("coordinator-of-the-home");
+  const linkedAsk = { kind: "agent" as const, threadId: linkedHome };
+  for (const [form, id] of [
+    ["direct", `cp-remote-send:${WORKER}:one`],
+    ["queued", `cp-remote-send:${WORKER}:instruction-one`],
+  ] as const) {
+    for (const answer of ["never went out", "went out", "is looked up later"] as const)
+      it.live(`handles a ${form} message of a linked home whose answer ${answer}`, () =>
+        killAndRestart({
+          reactors: false,
+          before: () =>
+            Effect.gen(function* () {
+              yield* send(WORKER, id, undefined, linkedAsk, {
+                unanswered: answer !== "is looked up later",
+              });
+              if (answer === "went out")
+                yield* markAnswered(yield* SqlClient.SqlClient, WORKER, id);
+            }),
+          after: (fake) =>
+            Effect.gen(function* () {
+              if (answer !== "never went out") return yield* expectSentOnce(fake, WORKER, id);
+              yield* expectReported(fake, WORKER, id);
+              // A home that had it in its queue looks for a turn, and then at the session.
+              const query = yield* ProjectionSnapshotQuery;
+              const shell = Option.getOrThrow(yield* query.getThreadShellById(WORKER));
+              assert.deepInclude(
+                judgeRequest({ baselineTurnId: null, thread: shell, sentAgeMs: 0 }),
+                { kind: "done", startFailure: true },
+              );
+              const detail = yield* query.getThreadDetailSnapshot(WORKER, {
+                turnLimit: 16,
+                agentTurns: true,
+              });
+              assert.deepStrictEqual(Option.getOrThrow(detail).page?.agentTurns, [
+                {
+                  requestId: MessageId.make(id),
+                  turnId: TurnId.make(`cp-not-run:${id}`),
+                  state: "error",
+                },
+              ]);
+              // That home reports it. Nobody here does so as well.
+              assert.deepStrictEqual(sentTo(fake, COORDINATOR), []);
+              assert.deepStrictEqual(yield* notices(COORDINATOR), []);
+            }),
+        }),
+      );
+
+    it.live(`never drops a ${form} message of a linked home behind a turn that goes on`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(WORKER, "earlier");
+            yield* began(WORKER, "earlier", "earlier-turn");
+            yield* canContinue(WORKER, "earlier-turn");
+            yield* send(WORKER, id, undefined, linkedAsk, { unanswered: true });
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* fake.reached("send", WORKER);
+            yield* setSession(WORKER, "ready");
+            yield* setSession(WORKER, "running", "on again");
+            yield* settle;
+            // A home reports a direct one itself, whatever happens here.
+            const runs = form === "queued";
+            assert.deepStrictEqual(
+              sentTo(fake, WORKER),
+              runs ? [CONTINUE, `text of ${id}`] : [CONTINUE],
+            );
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, runs ? [] : [id]);
+          }),
+      }),
+    );
+
+    it.live(
+      `does not send a ${form} message of a linked home that a shutdown left unanswered`,
+      () =>
+        killAndRestart({
+          ...shutDownDuring("start", "exit", id, linkedAsk, true),
+          after: (fake, first) =>
+            Effect.gen(function* () {
+              assert.deepStrictEqual(sentTo(first, WORKER), []);
+              yield* expectReported(fake, WORKER, id);
+            }),
+        }),
     );
   }
 

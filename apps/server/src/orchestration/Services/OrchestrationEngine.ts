@@ -125,6 +125,8 @@ export interface OrchestrationEngineShape {
        * reached a provider: its message is stored and its send limits are spent.
        */
       readonly resendsWaitingStart?: true;
+      /** Server-only. A linked home that never looks this start up still waits for the answer. */
+      readonly unansweredStart?: true;
       /** Local startup only. Persist the directory marker inside the session write transaction. */
       readonly restartPreparation?: {
         readonly previousTurnId?: string;

@@ -9,6 +9,7 @@ import { linkedCreationTime } from "./linkedCreation.ts";
 import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
 import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 import {
+  LOOKS_UP_START_HEADER,
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
   AuthOrchestrationOperateScope,
@@ -31,6 +32,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as HttpEffect from "effect/unstable/http/HttpEffect";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -58,6 +60,7 @@ import {
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { markAnswered, mayBeReportedByHome } from "./waitingStarts.ts";
 
 function withHttpAgentMessageSource(command: OrchestrationCommand): OrchestrationCommand {
   if (command.type !== "thread.turn.start" || command.message.source !== undefined) {
@@ -85,6 +88,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
     const admittedLaunches = yield* Semaphore.make(1);
     const reach = yield* Reach;
+    const sql = yield* SqlClient.SqlClient;
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
     const receipts = yield* OrchestrationCommandReceiptRepository;
@@ -98,6 +102,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       estimate?: AgentWorkloadEstimate,
       remoteManager?: RemoteManagerIdentity,
       launchMeasured?: true,
+      looksUp?: string,
     ) {
       yield* annotateEnvironmentRequest(endpoint);
       const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
@@ -142,12 +147,21 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         normalized.type === "thread.create" && createdAt !== undefined
           ? { ...normalized, createdAt }
           : normalized;
+      const linked =
+        principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes]);
+      const unanswered =
+        endpoint === "dispatch" &&
+        linked &&
+        looksUp !== "1" &&
+        normalizedCommand.type === "thread.turn.start" &&
+        mayBeReportedByHome(normalizedCommand.threadId, normalizedCommand.message.messageId)
+          ? normalizedCommand
+          : null;
       const holder =
         (endpoint === "agentStart" ||
           endpoint === "estimatedAgentStart" ||
           endpoint === "admittedAgentLaunchTurn") &&
-        principal.method === "bearer-access-token" &&
-        isLinkTokenScopes([...principal.scopes])
+        linked
           ? linkSubjectHolder(principal.subject)
           : null;
       const options =
@@ -161,7 +175,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             ? { remoteManager }
             : estimate
               ? { agentEstimate: estimate }
-              : undefined;
+              : unanswered
+                ? { unansweredStart: true as const }
+                : undefined;
       const result = yield* orchestrationEngine.dispatch(normalizedCommand, options).pipe(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>
@@ -214,6 +230,13 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         projectCloneTracker,
         normalizedCommand,
       );
+      if (unanswered) {
+        // Before the answer, so a start whose home got one always runs. If the home hung up
+        // or this process dies earlier, the start stays unanswered.
+        yield* markAnswered(sql, unanswered.threadId, unanswered.message.messageId).pipe(
+          Effect.catch((cause) => failEnvironmentInternal("orchestration_dispatch_failed", cause)),
+        );
+      }
       return result;
     });
     return handlers
@@ -564,7 +587,16 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         dispatch("estimatedAgentStart", args.payload.command, args.payload.estimate),
       )
       .handle("agentStart", (args) => dispatch("agentStart", args.payload))
-      .handle("dispatch", (args) => dispatch("dispatch", args.payload))
+      .handle("dispatch", (args) =>
+        dispatch(
+          "dispatch",
+          args.payload,
+          undefined,
+          undefined,
+          undefined,
+          args.headers[LOOKS_UP_START_HEADER],
+        ),
+      )
       .handle("agentLifecycle", (args) => dispatch("agentLifecycle", args.payload))
       .handle("handoffDispatch", (args) => dispatch("handoffDispatch", args.payload));
   }),

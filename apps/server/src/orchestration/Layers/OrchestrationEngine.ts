@@ -157,6 +157,7 @@ interface CommandEnvelope {
   handedOver: { readonly from: ThreadId; readonly claim: string } | undefined;
   canceledPushSequence: number | undefined;
   resendsWaitingStart: boolean;
+  unansweredStart: boolean;
   restartPreparation: NonNullable<
     Parameters<OrchestrationEngineShape["dispatch"]>[1]
   >["restartPreparation"];
@@ -1684,7 +1685,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
                 yield* commandReadModelStore.stageEvent(stagedReadModel, savedEvent);
                 const cleanup = yield* projectionPipeline.projectEventDeferred(savedEvent);
                 attachmentCleanups.push(cleanup);
-                yield* recordWaitingStart(sql, savedEvent, envelope.resendsWaitingStart);
+                yield* recordWaitingStart(sql, savedEvent, envelope);
                 yield* followOpenSends(sql, savedEvent.sequence);
                 yield* recordPhaseEvent(
                   sql,
@@ -1998,6 +1999,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           handedOver: options?.handedOver,
           canceledPushSequence: options?.canceledPushSequence,
           resendsWaitingStart: options?.resendsWaitingStart === true,
+          unansweredStart: options?.unansweredStart === true,
           restartPreparation: options?.restartPreparation,
           movePermit,
           result,

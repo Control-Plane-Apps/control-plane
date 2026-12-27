@@ -3,6 +3,7 @@ import {
   AuthEnvironmentBootstrapTokenType,
   AuthTokenExchangeGrantType,
   CommandId,
+  LOOKS_UP_START_HEADER,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -705,6 +706,7 @@ describe("dispatchPeerCommand", () => {
         createdAt: "2026-09-29T12:00:00.000Z",
       });
       expect(sent).toEqual({ sequence: 7 });
+      expect(peer.requests[0]!.headers[LOOKS_UP_START_HEADER]).toBe("1");
     }).pipe(Effect.provide(peer.layer));
   });
 
@@ -801,6 +803,7 @@ describe("dispatchPeerCommand", () => {
         BASE_URL + "/api/orchestration/dispatch",
         BASE_URL + "/api/orchestration/agent-start",
       ]);
+      expect(older.requests.some((r) => LOOKS_UP_START_HEADER in r.headers)).toBe(false);
     });
   });
 

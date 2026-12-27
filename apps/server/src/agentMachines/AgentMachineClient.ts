@@ -19,6 +19,7 @@ import {
   AuthOrchestrationReadScope,
   AuthTokenExchangeGrantType,
   EnvironmentHttpApi,
+  LOOKS_UP_START_HEADER,
   ProjectId,
   ThreadId,
   WS_METHODS,
@@ -621,9 +622,16 @@ export const dispatchPeerCommand = (
                 : isGuardedHandoffCommand(command)
                   ? client.orchestration.handoffDispatch
                   : client.orchestration.dispatch;
-          const request = { headers: bearer(token), payload: command } as Parameters<
-            typeof client.orchestration.dispatch
-          >[0];
+          const request = {
+            headers: {
+              ...bearer(token),
+              // This release asks for a start again before it says that it did not arrive.
+              ...(dispatch === client.orchestration.dispatch && command.type === "thread.turn.start"
+                ? { [LOOKS_UP_START_HEADER]: "1" }
+                : {}),
+            },
+            payload: command,
+          } as Parameters<typeof client.orchestration.dispatch>[0];
           const { sequence } = yield* (
             estimate && firstTurn
               ? client.orchestration.estimatedAgentStart({

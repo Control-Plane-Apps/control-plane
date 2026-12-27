@@ -18,6 +18,7 @@ export default Effect.gen(function* () {
     handed_over_at TEXT,
     accepted_turn TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
+    unanswered INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread_id, message_id)
   ) STRICT, WITHOUT ROWID`;
 });

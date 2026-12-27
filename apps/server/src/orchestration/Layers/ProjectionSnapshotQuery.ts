@@ -4532,6 +4532,24 @@ pending_approval_requests AS (
                 ...(state === "running" ? { guardedAnswer: true as const } : {}),
               });
             }
+          // An older home only looks for a turn, and waits for ever for a message without one.
+          const turnless = [...(visible ?? [])].filter(
+            (requestId) => !agentTurns?.some((turn) => turn.requestId === requestId),
+          );
+          if (agentTurns && turnless.length > 0)
+            for (const { requestId } of yield* sql<{ requestId: MessageId }>`
+              SELECT DISTINCT json_extract(payload_json,'$.requestId') AS "requestId"
+              FROM projection_thread_activities
+              WHERE thread_id=${threadId} AND kind='provider.turn.start.failed'
+                AND json_extract(payload_json,'$.unanswered')=1
+                AND json_extract(payload_json,'$.requestId') IN ${sql.in(turnless)}`.pipe(
+              Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.unansweredStarts")),
+            ))
+              agentTurns.push({
+                requestId,
+                turnId: TurnId.make(`cp-not-run:${requestId}`),
+                state: "error",
+              });
           // Absence from a bounded message window proves nothing. Consult the
           // same durable command log that deduplicates a concurrent dispatch.
           const id = window.decisionRequest;
