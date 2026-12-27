@@ -4,8 +4,6 @@ import { isLocalLoopbackHost, isPrivateNetworkHost } from "@cp/shared/hostClassi
 
 import { readPreparedConnection } from "~/state/session";
 
-import { readSharedBrowserEnvironment } from "./sharedBrowser/mode";
-
 export {
   normalizeHostname,
   isLocalLoopbackHost,
@@ -78,8 +76,6 @@ export function resolveDiscoveredServerUrl(environmentId: EnvironmentId, rawUrl:
     const normalizedUrl = normalizePreviewUrl(rawUrl);
     const parsed = new URL(normalizedUrl);
     if (!isLoopbackHost(parsed.hostname)) return normalizedUrl;
-    // The page runs on the same machine as the server, so localhost is right there.
-    if (readSharedBrowserEnvironment(environmentId).mode === "shared") return normalizedUrl;
     return resolveEnvironmentPortTarget(
       environmentId,
       {

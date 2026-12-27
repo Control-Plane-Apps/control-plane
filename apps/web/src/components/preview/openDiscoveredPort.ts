@@ -1,10 +1,8 @@
 import type { DiscoveredLocalServer, ScopedThreadRef } from "@cp/contracts";
-import {
-  mapAtomCommandResult,
-  type AtomCommandResult,
-} from "@cp/client-runtime/state/runtime";
+import { mapAtomCommandResult, type AtomCommandResult } from "@cp/client-runtime/state/runtime";
 
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
+import { readSharedBrowserEnvironment } from "~/browser/sharedBrowser/mode";
 import type { BrowserSettingsReadError, OpenPreviewMutation } from "~/browser/openFileInPreview";
 import { recordVisitForThread } from "~/browserHistoryStore";
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -15,7 +13,12 @@ export async function openDiscoveredPort<E>(input: {
   readonly port: DiscoveredLocalServer;
   readonly openPreview: OpenPreviewMutation<E>;
 }): Promise<AtomCommandResult<void, E | BrowserSettingsReadError>> {
-  const resolvedUrl = resolveDiscoveredServerUrl(input.threadRef.environmentId, input.port.url);
+  const { environmentId } = input.threadRef;
+  // A shared page runs on the same machine as the server, so localhost is right there.
+  const resolvedUrl =
+    readSharedBrowserEnvironment(environmentId).mode === "shared"
+      ? input.port.url
+      : resolveDiscoveredServerUrl(environmentId, input.port.url);
   const result = await openPreviewSession({
     openPreview: input.openPreview,
     threadRef: input.threadRef,

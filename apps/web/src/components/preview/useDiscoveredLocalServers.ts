@@ -4,6 +4,7 @@ import { useMemo } from "react";
 
 import type { EnvironmentId } from "@cp/contracts";
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
+import { useSharedBrowserEnvironment } from "~/browser/sharedBrowser/mode";
 import { useDiscoveredPortsState } from "~/portDiscoveryState";
 
 export interface PreviewableServer extends DiscoveredLocalServer {
@@ -28,19 +29,21 @@ export function useDiscoveredLocalServers(
   input: UseDiscoveredLocalServersInput,
 ): ReadonlyArray<PreviewableServer> {
   const scannerState = useDiscoveredPortsState(input.environmentId, input.configuredUrls);
+  // A shared page runs on the same machine as the server, so localhost is right there.
+  const isShared = useSharedBrowserEnvironment(input.environmentId).mode === "shared";
 
   return useMemo(
     () =>
       mergeServers({
         scanner: scannerState.servers.map((server) => ({
           ...server,
-          url: resolveDiscoveredServerUrl(input.environmentId, server.url),
+          url: isShared ? server.url : resolveDiscoveredServerUrl(input.environmentId, server.url),
           requestedUrl: server.url,
         })),
         configuredUrls: input.configuredUrls ?? [],
         configuredUrlProbing: scannerState.configuredUrlProbing,
       }),
-    [input.environmentId, scannerState, input.configuredUrls],
+    [input.environmentId, isShared, scannerState, input.configuredUrls],
   );
 }
 
