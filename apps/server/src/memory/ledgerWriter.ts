@@ -46,6 +46,17 @@ export const LEDGER_GIT_NAME = "Control Plane Memory Ledger";
 export const LEDGER_GIT_EMAIL = "memory-ledger@control-plane.local";
 export { LedgerLockedError } from "./writerLock.ts";
 
+/** A git lock file is in the way: a git command is running here, or one was killed. */
+export class LedgerGitLockError extends Error {
+  constructor(path: string, cause: unknown) {
+    super(
+      `Git's lock file ${path} is in the way, so the memory folder can't be changed. Try again in a moment. If it stays, delete that file, but only when no git process and no Control Plane is using the folder.`,
+      { cause },
+    );
+    this.name = "LedgerGitLockError";
+  }
+}
+
 export class LedgerConflictError extends Error {
   constructor(message: string) {
     super(message);
@@ -173,13 +184,18 @@ export class LedgerWriter {
           return false;
         },
       );
-      // A main that exists but can't be read is damage, not a new ledger.
+      // A main that can't be read but has a history log is damage, not a new ledger.
       const unborn =
         !hasMain &&
-        (await NodeFSP.readFile(head, "utf8")).trim() === "ref: refs/heads/main" &&
-        !(await NodeFSP.readdir(NodePath.join(this.root, ".git", "refs", "heads"))).includes(
-          "main",
-        );
+        (await this.git(["symbolic-ref", "-q", "HEAD"]).catch(() => "")).trim() ===
+          "refs/heads/main" &&
+        (await this.git(["reflog", "exists", "refs/heads/main"]).then(
+          () => false,
+          (error) => {
+            if (error.code !== 1) throw error;
+            return true;
+          },
+        ));
       if (unborn) {
         await this.writeFile("README.md", README);
         await this.writeFile(
@@ -823,7 +839,7 @@ export class LedgerWriter {
         save.removed.some((path) => found.has(path))
       ) {
         throw new LedgerConflictError(
-          "Something else changed the memory folder during this save, so it isn't confirmed. Check whether the memory is there, then try again.",
+          "Something else changed the memory folder during this save, so it was undone. Try again.",
         );
       }
     };
@@ -832,7 +848,11 @@ export class LedgerWriter {
     const message = trailers.length > 0 ? `${subject}\n\n${trailers.join("\n")}` : subject;
     await this.git(["commit", "-q", "--no-verify", "-m", message]);
     const commit = (await this.git(["rev-parse", "HEAD"])).trim();
-    await confirm(["ls-tree", "-r", "-z", "--name-only", commit]);
+    await confirm(["ls-tree", "-r", "-z", "--name-only", commit]).catch(async (error) => {
+      // The caller's rollback goes to HEAD, which must not be this commit.
+      await this.git(["update-ref", "HEAD", `${commit}^`, commit]);
+      throw error;
+    });
     try {
       this.onCommit?.(commit);
     } catch {
@@ -869,7 +889,10 @@ export class LedgerWriter {
         env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
         maxBuffer: 16 * 1024 * 1024,
       },
-    );
+    ).catch((error) => {
+      const lock = /'([^'\n]+\.lock)'/.exec(String(error.stderr))?.[1];
+      throw lock ? new LedgerGitLockError(lock, error) : error;
+    });
     return stdout;
   }
 

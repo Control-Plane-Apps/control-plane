@@ -2,7 +2,6 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import { displayOrder, overlapNotes, recallGroups } from "./recallGroups.ts";
 import {
   ARCHIVE_DIR,
   DROPPED_DIR,
@@ -14,6 +13,7 @@ import {
   type MemoryType,
   parseMemoryFile,
 } from "./schema.ts";
+import { recallNotes } from "./recallNotes.ts";
 
 // Fork-owned. Read side of the Memory Ledger. Pure file reads, no git and no
 // writer lock, so any process (the week 1 context loader, tests, the doctor)
@@ -152,7 +152,8 @@ export interface RecallOptions {
 }
 
 export interface RecallHit {
-  readonly notes: readonly string[];
+  /** Copies of this memory and possible conflicts with it, for the reader to compare. */
+  readonly notes: ReadonlyArray<string>;
   readonly id: string;
   readonly title: string;
   readonly type: MemoryType;
@@ -194,23 +195,17 @@ function tokenize(text: string): string[] {
 
 /**
  * Keyword recall over current memories. Title and description matches weigh
- * more than body matches. Ties prefer corrections, Project scope, then date. Superseded memories
+ * more than body matches; ties go to the newer memory. Superseded memories
  * live only in archive/, which this never reads.
  */
-/** All the notes in one recall answer together. The best hits get theirs first. */
-const RECALL_NOTES_BUDGET_BYTES = 1_024;
-const NOTES_CUT = "More possible conflicts not listed";
-
 export async function recall(root: string, options: RecallOptions): Promise<RecallHit[]> {
   const terms = [...new Set(tokenize(options.query))];
-  const current = (
-    await listCurrent(root, options.scopes ? { scopes: options.scopes } : {})
-  ).filter((m) => m.path.startsWith(m.scope + "/"));
-  const retired = new Set(current.flatMap((m) => m.supersedes));
-  const visible = current.filter(
-    (m) => !retired.has(m.id) && (!options.types || options.types.includes(m.type)),
-  );
-  const relevance = (memory: LedgerMemory) => {
+  const memories = await listCurrent(root, {
+    ...(options.scopes ? { scopes: options.scopes } : {}),
+    ...(options.types ? { types: options.types } : {}),
+  });
+  const hits: Array<{ memory: LedgerMemory; score: number }> = [];
+  for (const memory of memories) {
     const head = tokenize(
       `${memory.title} ${memory.description ?? ""} ${memory.name ?? ""} ${memory.id} ${memory.scope} ${(memory.keywords ?? []).join(" ")}`,
     );
@@ -222,39 +217,30 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
       const bodyCount = body.filter((word) => word === term || word.startsWith(term)).length;
       score += Math.min(bodyCount, 3);
     }
-    return score;
-  };
-  const groups = recallGroups(visible);
-  const named = new Set<string>();
-  let notesLeft = RECALL_NOTES_BUDGET_BYTES - NOTES_CUT.length;
-  const notesFor = (group: (typeof groups)[number]) => {
-    const notes: string[] = [];
-    if (notesLeft < 0) return notes;
-    for (const note of overlapNotes(group, groups, named)) {
-      notesLeft -= Buffer.byteLength(note);
-      if (notesLeft < 0) return [...notes, NOTES_CUT];
-      notes.push(note);
-    }
-    return notes;
-  };
-  return groups
-    .map((group) => ({ group, score: Math.max(...group.members.map(relevance)) }))
-    .filter(({ score }) => terms.length === 0 || score > 0)
-    .toSorted((a, b) => b.score - a.score || displayOrder(a.group.primary, b.group.primary))
-    .slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)))
-    .map(({ group, score }) => {
-      const memory = group.primary;
-      return {
-        notes: notesFor(group),
-        id: memory.id,
-        title: memory.title,
-        type: memory.type,
-        scope: memory.scope,
-        path: memory.path,
-        validFrom: memory.validFrom,
-        score,
-        excerpt: memory.body.split("\n").slice(0, 3).join("\n").slice(0, 400),
-        body: memory.body,
-      };
-    });
+    if (terms.length > 0 && score === 0) continue;
+    hits.push({ memory, score });
+  }
+  hits.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.memory.validFrom.localeCompare(a.memory.validFrom) ||
+      a.memory.id.localeCompare(b.memory.id),
+  );
+  const shown = hits.slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)));
+  const notes = recallNotes(
+    shown.map((hit) => hit.memory),
+    memories,
+  );
+  return shown.map(({ memory, score }, index) => ({
+    notes: notes[index] ?? [],
+    id: memory.id,
+    title: memory.title,
+    type: memory.type,
+    scope: memory.scope,
+    path: memory.path,
+    validFrom: memory.validFrom,
+    score,
+    excerpt: memory.body.split("\n").slice(0, 3).join("\n").slice(0, 400),
+    body: memory.body,
+  }));
 }

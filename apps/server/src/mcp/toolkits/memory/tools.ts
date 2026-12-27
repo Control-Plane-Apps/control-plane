@@ -122,7 +122,9 @@ export const MemoryRecallInput = Schema.Struct({
 export type MemoryRecallInput = typeof MemoryRecallInput.Type;
 
 export const MemoryHit = Schema.Struct({
-  notes: Schema.Array(Schema.String),
+  notes: Schema.Array(Schema.String).annotate({
+    description: "Exact copies and possible conflicts to compare, each with its ID and date.",
+  }),
   id: Schema.String,
   title: Schema.String,
   type: Schema.String,

@@ -618,7 +618,7 @@ describe("writer leases", () => {
       }
       await NodeFSP.writeFile(blocker, "");
       const failed = { ...input, id: "failed", supersedes: ["whole"] };
-      await expect(next.record(failed)).rejects.toThrow();
+      await expect(next.record(failed)).rejects.toThrow(`Git's lock file ${blocker} is in the way`);
       expect(await NodeFSP.readFile(marker(), "utf8")).toContain("token");
       await NodeFSP.unlink(blocker);
       // Another process has to notice too.
@@ -670,6 +670,46 @@ describe("writer leases", () => {
     expect((await listCurrent(root)).map((m) => m.id)).toEqual(["kept"]);
   });
 
+  it("undoes a save when only its memory file goes missing", async () => {
+    await writer.record({ ...input, id: "before" });
+    const git = (writer as any).git.bind(writer);
+    const commits = commitCount(root);
+    // Lost from the folder before staging, then from the staged files before the commit.
+    for (const [step, lose] of [
+      ["add", () => NodeFSP.unlink(NodePath.join(root, "global", "lost.md"))],
+      ["commit", () => git(["rm", "-q", "--cached", "global/lost.md"])],
+    ] as const) {
+      let lost = false;
+      (writer as any).git = async (args: string[]) => {
+        if (args[0] === step && !lost) {
+          lost = true;
+          await lose();
+        }
+        return git(args);
+      };
+      await expect(
+        writer.supersede({ ...input, id: "lost", supersedes: ["before"] }),
+      ).rejects.toBeInstanceOf(LedgerConflictError);
+      expect(lost).toBe(true);
+      expect(commitCount(root)).toBe(commits);
+      expect(gitStatus(root)).toBe("");
+      expect((await listCurrent(root)).map((m) => m.id)).toEqual(["before"]);
+    }
+  });
+
+  it("creates and reopens a ledger where git defaults to the reftable format", async () => {
+    const folder = NodePath.join(root, "nested");
+    process.env.GIT_DEFAULT_REF_FORMAT = "reftable";
+    try {
+      await new LedgerWriter({ root: folder }).record({ ...input, id: "first" });
+      await new LedgerWriter({ root: folder }).record({ ...input, id: "second" });
+      expect((await listCurrent(folder)).map((m) => m.id)).toEqual(["first", "second"]);
+      expect(commitCount(folder)).toBe(3);
+    } finally {
+      delete process.env.GIT_DEFAULT_REF_FORMAT;
+    }
+  });
+
   it("refuses a damaged main branch instead of starting a new ledger over it", async () => {
     await writer.record({ ...input, id: "listed" });
     await writer.close();
@@ -702,35 +742,70 @@ describe("writer leases", () => {
   }, 10000);
 });
 
-it("groups visible copies before limiting, retaining dated competing sources", async () => {
-  const rule = {
-    ...base,
-    status: "current" as const,
-    scope: "global",
-    title: "Nightly report format",
-    body: "Use CSV",
-  };
-  await writer.record({ ...rule, id: "first" });
-  await writer.record({ ...rule, id: "second", scope: "projects/demo", source: "copy source" });
-  await writer.record({
-    ...rule,
-    id: "updated",
-    type: "correction",
-    body: "Use JSON",
-    source: "new source",
-  });
-  await writer.record({ ...rule, id: "foreign", scope: "projects/other", source: "private" });
-  await writer.record({ ...rule, id: "future", status: "proposed", source: "pending" });
-  const scopes = ["global", "projects/demo"];
-  const hits = await recall(root, { query: "nightly", scopes });
-  expect(hits.map((h) => h.id)).toEqual(["updated", "second"]);
-  expect(hits[1]?.notes.join(" ")).toMatch(/Same text: second, .*first, 2026-12-10/);
-  const one = await recall(root, { query: "CSV", scopes, limit: 1 });
-  expect(one[0]?.notes.join(" ")).toMatch(
-    /Possible conflict: second, 2026-12-10 \| updated, 2026-12-10, Nightly/,
+it("recalls everything live in the usual order, whatever a hand edit changed", async () => {
+  const rule = { ...base, status: "current" as const, scope: "global", body: "Text" };
+  await writer.record({ ...rule, id: "plain", title: "Nightly report" });
+  await writer.close();
+  const file = (id: string, fields: string) =>
+    NodeFSP.writeFile(
+      NodePath.join(root, "global", `${id}.md`),
+      `---\nid: ${id}\ntitle: Nightly report\n${fields}\n---\nText of ${id}\n`,
+    );
+  await file(
+    "mutual-a",
+    "type: decision\nscope: global\nvalid_from: 2026-12-11\nsupersedes: [mutual-b]",
   );
-  expect(JSON.stringify(hits)).not.toMatch(/private|pending/);
-  expect(await listCurrent(root)).toHaveLength(4);
+  await file(
+    "mutual-b",
+    "type: decision\nscope: global\nvalid_from: 2026-12-12\nsupersedes: [mutual-a]",
+  );
+  await file("moved", "type: decision\nscope: projects/demo\nvalid_from: 2026-12-13");
+  await file("capitals", "type: decision\nscope: Global\nvalid_from: 2026-12-14");
+  await file(
+    "active",
+    "type: decision\nscope: global\nstatus: active # by hand\nvalid_from: 2026-12-15",
+  );
+  await file("newest", "type: preference\nscope: global\nvalid_from: 2026-12-16");
+  await file("correction", "type: correction\nscope: global\nvalid_from: 2026-12-09");
+  const hits = await recall(root, { query: "nightly", scopes: ["global", "projects/demo"] });
+  expect(hits.map((hit) => hit.id)).toEqual([
+    "newest",
+    "active",
+    "capitals",
+    "moved",
+    "mutual-b",
+    "mutual-a",
+    "plain",
+    "correction",
+  ]);
+  const [mutual] = await recall(root, { query: "mutual" });
+  expect(mutual!.notes.join()).toContain("mutual-b, 2026-12-12 | mutual-a, 2026-12-11");
+});
+
+it("keeps every copy as its own result and says they are the same", async () => {
+  const rule = { ...base, status: "current" as const, title: "Nightly format", body: "CSV" };
+  await writer.record({ ...rule, id: "first", scope: "global" });
+  await writer.record({ ...rule, id: "second", scope: "projects/demo" });
+  await writer.record({ ...rule, id: "private", scope: "projects/other" });
+  await writer.record({ ...rule, id: "json", scope: "global", body: "JSON" });
+  await writer.record({ ...rule, id: "pending", scope: "global", status: "proposed" });
+  const hits = await recall(root, { query: "nightly", scopes: ["global", "projects/demo"] });
+  expect(hits.map((hit) => [hit.id, hit.scope, hit.notes])).toEqual([
+    [
+      "first",
+      "global",
+      [
+        "Same text: first, 2026-12-10 | second, 2026-12-10",
+        "Possible conflict: first, 2026-12-10 | json, 2026-12-10, Nightly format",
+      ],
+    ],
+    [
+      "json",
+      "global",
+      ["Possible conflict: json, 2026-12-10 | second, 2026-12-10, Nightly format"],
+    ],
+    ["second", "projects/demo", []],
+  ]);
 });
 
 it("names a few conflicts per result and counts the rest", async () => {
@@ -746,7 +821,7 @@ it("names a few conflicts per result and counts the rest", async () => {
   }
   const [hit] = await recall(root, { query: "nightly", limit: 1 });
   expect(hit!.notes.filter((note) => note.startsWith("Possible conflict"))).toHaveLength(3);
-  expect(hit!.notes.at(-1)).toBe("2 more with a similar title");
+  expect(hit!.notes.at(-1)).toBe("2 more possible conflicts");
   const notes = (await recall(root, { query: "nightly" })).flatMap((h) => h.notes);
   expect(notes.at(-1)).toBe("More possible conflicts not listed");
   expect(Buffer.byteLength(notes.join(""))).toBeLessThanOrEqual(1_024);
