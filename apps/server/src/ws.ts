@@ -97,7 +97,12 @@ import {
   MAX_PEER_MESSAGES,
 } from "@cp/contracts";
 import { resolveServerBackgroundActivitySettings } from "@cp/shared/backgroundActivitySettings";
-import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
+import {
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerRespondable,
+  HttpServerResponse,
+} from "effect/unstable/http";
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -4415,7 +4420,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         );
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
-          () => rpcWebSocketHttpEffect,
+          () =>
+            // Revoking a paired device closes its open socket too, not just its next connection.
+            Effect.raceFirst(
+              rpcWebSocketHttpEffect,
+              sessions
+                .holdDeviceSession(session.sessionId)
+                .pipe(Effect.as(HttpServerResponse.empty())),
+            ),
           () => sessions.markDisconnected(session.sessionId),
         );
       }).pipe(

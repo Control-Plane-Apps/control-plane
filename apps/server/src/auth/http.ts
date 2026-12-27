@@ -247,8 +247,10 @@ export const authHttpApiLayer = HttpApiBuilder.group(
               sessions.cookieName,
               sessions.legacyCookieName,
             );
+            // Pages ask this when they load or reconnect. Setting the cookie again lets the
+            // browser keep it as long as the renewed session lasts.
             if (
-              credential?.source === "legacy-cookie" &&
+              (credential?.source === "cookie" || credential?.source === "legacy-cookie") &&
               result.authenticated &&
               result.sessionMethod === "browser-session-cookie" &&
               result.expiresAt

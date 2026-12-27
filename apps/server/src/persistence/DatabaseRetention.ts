@@ -29,6 +29,7 @@ import { MainThreadLoad } from "../observability/mainThreadGauge.ts";
 import { forkParked } from "../serverActivation.ts";
 import {
   computeRetentionCutoffIso,
+  computeSessionExpiryCutoffIso,
   resolveDatabaseRetentionPolicy,
   type DatabaseRetentionPolicy,
   allowsPinnedEventCompaction,
@@ -1954,7 +1955,8 @@ const make = Effect.gen(function* () {
               // 1. Ephemeral auth_sessions cleanup
               if (!(yield* overBudget())) {
                 const expired = sql`(
-                  (revoked_at IS NOT NULL AND revoked_at < ${cutoffIso}) OR expires_at < ${cutoffIso}
+                  (revoked_at IS NOT NULL AND revoked_at < ${cutoffIso})
+                  OR expires_at < ${computeSessionExpiryCutoffIso(policy.retentionDays, nowUtc)}
                 )`;
                 const expiredSessions = yield* sql<{ readonly sessionId: string }>`
                   SELECT session_id AS "sessionId"
