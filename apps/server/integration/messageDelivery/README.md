@@ -51,6 +51,13 @@ error to the sending agent, an error in the sender's conversation, or a message 
 became of the request. A report and its entry in the conversation are one notice. Notices that only
 say the message is still waiting, or that it arrived, are not counted.
 
+The `4-home-killed`, `4-manager-machine-killed`, `9-home-shut-down` and `9-manager-machine-shut-down`
+scenarios cut off the sending agent before it gets an answer. The last part of their name says what
+it does after the restart: `nothing`, `repeat` the same words, send them `again` on purpose once it knows
+the outcome, `repeat` after a `second-crash`, or `repeat` while the other machine is `unreachable`. A
+repeat belongs to the first message: together they may arrive once. A deliberate `again` counts as
+a message of its own. All of them restart the server once more at the end, and nothing new may happen.
+
 The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
 after 15.
 
