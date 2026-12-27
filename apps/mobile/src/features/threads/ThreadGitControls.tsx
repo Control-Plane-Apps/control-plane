@@ -109,6 +109,8 @@ type ThreadGitControlsProps = ThreadGitMenuProps & {
   readonly showGitControls?: boolean;
   /** Toolbar items placed before the thread actions, such as a coordinator's Memory. */
   readonly leadingToolbarItems?: ReactNode;
+  /** Absent where the machine has no browser to show. */
+  readonly onOpenBrowser?: (() => void) | undefined;
   readonly onOpenTerminal: (terminalId?: string | null) => void;
   readonly onOpenNewTerminal: () => void;
   readonly onRunProjectScript: (script: ProjectScript) => Promise<void>;
@@ -459,6 +461,16 @@ export function useThreadGitRightHeaderItems(
                   disabled: true,
                   onPress: props.onOpenNewTerminal,
                 },
+            ...(props.onOpenBrowser
+              ? [
+                  {
+                    type: "action" as const,
+                    label: "Browser",
+                    icon: { name: "globe", type: "sfSymbol" as const },
+                    onPress: props.onOpenBrowser,
+                  },
+                ]
+              : []),
             ...(projectItems ?? []),
             ...(projectItems !== null && props.auxiliaryPaneControl
               ? [
@@ -488,6 +500,7 @@ export function useThreadGitRightHeaderItems(
       actionItems,
       props.canOpenFiles,
       props.canOpenTerminal,
+      props.onOpenBrowser,
       props.onOpenNewTerminal,
       props.auxiliaryPaneControl,
       projectItems,
@@ -501,10 +514,26 @@ export function useThreadGitCenterHeaderItems(props: ThreadGitControlsProps): He
   const showGitControls = props.showGitControls ?? true;
   return useMemo(
     () =>
-      (showGitControls
-        ? [actionItems.files, actionItems.git, actionItems.terminal]
-        : [actionItems.files, actionItems.terminal]) as HeaderItems,
-    [actionItems, showGitControls],
+      [
+        actionItems.files,
+        ...(showGitControls ? [actionItems.git] : []),
+        actionItems.terminal,
+        ...(props.onOpenBrowser
+          ? [
+              {
+                accessibilityLabel: "Open browser",
+                icon: { name: "globe", type: "sfSymbol" },
+                identifier: "thread-right-browser",
+                label: "Browser",
+                onPress: props.onOpenBrowser,
+                sharesBackground: true,
+                type: "button",
+                variant: "plain",
+              },
+            ]
+          : []),
+      ] as HeaderItems,
+    [actionItems, props.onOpenBrowser, showGitControls],
   );
 }
 

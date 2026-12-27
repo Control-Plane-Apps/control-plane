@@ -33,6 +33,7 @@ import {
 } from "./features/keyboard/HardwareKeyboardCommandProvider";
 import { ReviewCommentComposerSheet } from "./features/review/ReviewCommentComposerSheet";
 import { ReviewSheet } from "./features/review/ReviewSheet";
+import { ThreadBrowserRouteScreen } from "./features/browser/ThreadBrowserRouteScreen";
 import { ThreadTerminalRouteScreen } from "./features/terminal/ThreadTerminalRouteScreen";
 import {
   ProjectStatusRouteScreen,
@@ -752,6 +753,11 @@ export const RootStack = createNativeStackNavigator({
     ThreadTerminal: createNativeStackScreen({
       screen: ThreadTerminalRouteScreen,
       linking: `${THREAD_LINKING_PREFIX}/terminal`,
+      options: SOLID_HEADER_OPTIONS,
+    }),
+    ThreadBrowser: createNativeStackScreen({
+      screen: ThreadBrowserRouteScreen,
+      linking: `${THREAD_LINKING_PREFIX}/browser`,
       options: SOLID_HEADER_OPTIONS,
     }),
     ThreadReview: createNativeStackScreen({
