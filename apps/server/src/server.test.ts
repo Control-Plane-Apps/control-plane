@@ -168,6 +168,7 @@ import * as ServerSettings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
+import { issueActiveMcpCredential } from "./mcp/McpSessionRegistry.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
@@ -6401,6 +6402,39 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  const sharedBrowserEnvironment = (sharedBrowser: boolean) => ({
+    getDescriptor: Effect.succeed({
+      ...testEnvironmentDescriptor,
+      capabilities: {
+        ...testEnvironmentDescriptor.capabilities,
+        ...(sharedBrowser ? { sharedBrowser } : {}),
+      },
+    }),
+  });
+  const wsUrlForToken = Effect.fn(function* (accessToken: string | undefined) {
+    const response = yield* HttpClient.post("/api/auth/websocket-ticket", {
+      headers: { authorization: `Bearer ${accessToken ?? ""}` },
+    });
+    const { ticket } = (yield* response.json) as { readonly ticket: string };
+    return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+  });
+  /** The machine's own app. */
+  const ownerAppWsUrl = Effect.gen(function* () {
+    const { body } = yield* exchangeAccessToken();
+    return yield* wsUrlForToken(body.access_token);
+  });
+  /** Any other device, paired with these scopes. */
+  const pairedWsUrl = Effect.fn(function* (scopes: ReadonlyArray<string>) {
+    const { body: owner } = yield* exchangeAccessToken();
+    const response = yield* HttpClient.post("/api/auth/pairing-token", {
+      headers: { authorization: `Bearer ${owner.access_token ?? ""}` },
+      body: yield* HttpBody.json({ scopes }),
+    });
+    const { credential } = (yield* response.json) as { readonly credential: string };
+    const { body } = yield* exchangeAccessToken(credential, { scope: scopes.join(" ") });
+    return yield* wsUrlForToken(body.access_token);
+  });
+
   const sharedBrowserCases = [
     { name: "a shared browser", sharedBrowser: true },
     { name: "a server without an owner", sharedBrowser: false },
@@ -6426,15 +6460,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           });
         yield* buildAppUnderTest({
           layers: {
-            serverEnvironment: {
-              getDescriptor: Effect.succeed({
-                ...testEnvironmentDescriptor,
-                capabilities: {
-                  ...testEnvironmentDescriptor.capabilities,
-                  ...(sharedBrowser ? { sharedBrowser } : {}),
-                },
-              }),
-            },
+            serverEnvironment: sharedBrowserEnvironment(sharedBrowser),
             previewManager: {
               open: () => reach("open", snapshot),
               navigate: () => reach("navigate", snapshot),
@@ -6446,23 +6472,6 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           },
         });
 
-        const connect = Effect.fn(function* (accessToken: string) {
-          const response = yield* HttpClient.post("/api/auth/websocket-ticket", {
-            headers: { authorization: `Bearer ${accessToken}` },
-          });
-          const { ticket } = (yield* response.json) as { readonly ticket: string };
-          return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
-        });
-        const { body: owner } = yield* exchangeAccessToken();
-        const pair = Effect.fn(function* (scopes: ReadonlyArray<string>) {
-          const response = yield* HttpClient.post("/api/auth/pairing-token", {
-            headers: { authorization: `Bearer ${owner.access_token ?? ""}` },
-            body: yield* HttpBody.json({ scopes }),
-          });
-          const { credential } = (yield* response.json) as { readonly credential: string };
-          const { body } = yield* exchangeAccessToken(credential, { scope: scopes.join(" ") });
-          return yield* connect(body.access_token ?? "");
-        });
         const useEverything = (url: string) =>
           Effect.scoped(
             withWsRpcClient(url, (client) => {
@@ -6488,18 +6497,18 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           );
         const commands = ["open", "navigate", "resize", "refresh", "close"];
 
-        yield* useEverything(yield* connect(owner.access_token ?? ""));
+        yield* useEverything(yield* ownerAppWsUrl);
         assert.deepEqual(reached.splice(0), [...commands, "report"]);
 
         // Another person's app has full access but does not hold the real page.
         yield* useEverything(
-          yield* pair(["orchestration:read", "orchestration:operate", "terminal:operate"]),
+          yield* pairedWsUrl(["orchestration:read", "orchestration:operate", "terminal:operate"]),
         );
         assert.deepEqual(reached.splice(0), sharedBrowser ? commands : [...commands, "report"]);
 
         // A linked machine's access covers chats only.
         const results = yield* useEverything(
-          yield* pair(["orchestration:read", "orchestration:operate"]),
+          yield* pairedWsUrl(["orchestration:read", "orchestration:operate"]),
         );
         assert.deepEqual(reached.splice(0), sharedBrowser ? [] : [...commands, "report"]);
         for (const result of sharedBrowser ? results.slice(0, 5) : []) {
@@ -6510,6 +6519,122 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           }
         }
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect.each(sharedBrowserCases)(
+    "takes agent answers and focus reports from the right sessions on $name",
+    ({ sharedBrowser }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* buildAppUnderTest({
+            layers: { serverEnvironment: sharedBrowserEnvironment(sharedBrowser) },
+          });
+          const guestUrl = yield* pairedWsUrl([
+            "orchestration:read",
+            "orchestration:operate",
+            "terminal:operate",
+          ]);
+          // Signing the machine's app in again ends its earlier session, so this comes last.
+          const ownerUrl = yield* ownerAppWsUrl;
+          const asked: string[] = [];
+
+          const reply = yield* withWsRpcClient(ownerUrl, (owner) =>
+            withWsRpcClient(guestUrl, (guest) =>
+              // The streams must end before their sockets do.
+              Effect.scoped(
+                Effect.gen(function* () {
+                  const answer = (title: string) => ({
+                    available: true,
+                    visible: true,
+                    tabId: null,
+                    url: null,
+                    title,
+                    loading: false,
+                  });
+                  const startWindow = Effect.fn(function* (clientId: string) {
+                    const connected = yield* Deferred.make<string>();
+                    const host = {
+                      clientId,
+                      environmentId: testEnvironmentDescriptor.environmentId,
+                    };
+                    yield* owner[WS_METHODS.previewAutomationConnect](host).pipe(
+                      Stream.runForEach((event) => {
+                        if (event.type === "connected") {
+                          return Deferred.succeed(connected, event.connectionId);
+                        }
+                        asked.push(clientId);
+                        const response = {
+                          clientId,
+                          connectionId: event.connectionId,
+                          requestId: event.request.requestId,
+                          ok: true,
+                        };
+                        // The guest knows every ID and answers first.
+                        return guest[WS_METHODS.previewAutomationRespond]({
+                          ...response,
+                          result: answer("from-guest"),
+                        }).pipe(
+                          Effect.andThen(
+                            owner[WS_METHODS.previewAutomationRespond]({
+                              ...response,
+                              result: answer("from-owner"),
+                            }),
+                          ),
+                        );
+                      }),
+                      Effect.forkScoped,
+                    );
+                    return { ...host, connectionId: yield* Deferred.await(connected) };
+                  });
+                  const first = yield* startWindow("window-1");
+                  yield* startWindow("window-2");
+                  yield* guest[WS_METHODS.previewAutomationFocusHost]({ ...first, focused: true });
+
+                  const credential = yield* issueActiveMcpCredential({
+                    threadId: defaultThreadId,
+                    providerInstanceId: ProviderInstanceId.make("codex"),
+                    capabilities: new Set(["preview"]),
+                  });
+                  const headers = {
+                    accept: "application/json, text/event-stream",
+                    authorization: credential?.config.authorizationHeader ?? "",
+                  };
+                  const initialized = yield* HttpClient.post("/mcp", {
+                    headers,
+                    body: yield* HttpBody.json({
+                      jsonrpc: "2.0",
+                      id: 1,
+                      method: "initialize",
+                      params: {
+                        protocolVersion: "2025-06-18",
+                        capabilities: {},
+                        clientInfo: { name: "test", version: "1.0.0" },
+                      },
+                    }),
+                  });
+                  const called = yield* HttpClient.post("/mcp", {
+                    headers: {
+                      ...headers,
+                      "mcp-protocol-version": "2025-06-18",
+                      "mcp-session-id": initialized.headers["mcp-session-id"] ?? "",
+                    },
+                    body: yield* HttpBody.json({
+                      jsonrpc: "2.0",
+                      id: 2,
+                      method: "tools/call",
+                      params: { name: "preview_status", arguments: {} },
+                    }),
+                  });
+                  return yield* called.text;
+                }),
+              ),
+            ),
+          );
+
+          assert.deepEqual(asked, [sharedBrowser ? "window-2" : "window-1"]);
+          assert.include(reply, sharedBrowser ? "from-owner" : "from-guest");
+        }),
+      ).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("rejects websocket rpc handshake when session authentication is missing", () =>

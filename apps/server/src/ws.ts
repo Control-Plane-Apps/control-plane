@@ -792,6 +792,12 @@ const makeWsRpcLayer = (
       /** On a shared browser these reach a signed-in page, so they need more than a chat does. */
       const authorizeBrowserCommand = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         sharedBrowser.enabled ? authorizeEffect(AuthTerminalOperateScope, effect) : effect;
+      /**
+       * On a shared browser only the owner answers agents and reports focus. Older apps on other
+       * machines may still send these, so they get an empty success instead of an error.
+       */
+      const ifBrowserHost = <E, R>(effect: Effect.Effect<void, E, R>) =>
+        sharedBrowser.enabled && !sharedBrowser.isOwner(currentSession) ? Effect.void : effect;
       const toDispatchCommandError = (cause: unknown, fallbackMessage: string) =>
         isOrchestrationDispatchCommandError(cause)
           ? cause
@@ -4058,9 +4064,7 @@ const makeWsRpcLayer = (
             WS_METHODS.previewReportStatus,
             // Older apps still load their own copy of a shared page and report where it is. Only
             // the owner's page is the real one.
-            sharedBrowser.enabled && !sharedBrowser.isOwner(currentSession)
-              ? Effect.void
-              : previewManager.reportStatus(input),
+            ifBrowserHost(previewManager.reportStatus(input)),
             { "rpc.aggregate": "preview" },
           ),
         [WS_METHODS.previewAutomationConnect]: (input) =>
@@ -4072,13 +4076,13 @@ const makeWsRpcLayer = (
         [WS_METHODS.previewAutomationRespond]: (input) =>
           observeRpcEffect(
             WS_METHODS.previewAutomationRespond,
-            previewAutomationBroker.respond(input),
+            ifBrowserHost(previewAutomationBroker.respond(input)),
             { "rpc.aggregate": "preview-automation" },
           ),
         [WS_METHODS.previewAutomationFocusHost]: (input) =>
           observeRpcEffect(
             WS_METHODS.previewAutomationFocusHost,
-            previewAutomationBroker.focusHost(input),
+            ifBrowserHost(previewAutomationBroker.focusHost(input)),
             { "rpc.aggregate": "preview-automation" },
           ),
         [WS_METHODS.subscribePreviewEvents]: (_input) =>
