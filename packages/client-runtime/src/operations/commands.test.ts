@@ -510,6 +510,14 @@ describe("sending a message over a connection that drops", () => {
   });
   const refused = new OrchestrationDispatchCommandError({ message: "The thread is archived." });
   type Outcome = "deliver" | "fail" | "interrupt" | "refuse";
+  /** Never the same bytes twice, so an id made again for a repeat would differ. */
+  const distinctCrypto = Layer.sync(Crypto.Crypto, () => {
+    let calls = 0;
+    return Crypto.make({
+      randomBytes: (size) => new Uint8Array(size).fill(++calls),
+      digest: (_algorithm, data) => Effect.succeed(data),
+    });
+  });
 
   /** Each send gets the next outcome; the last one repeats. */
   const send = Effect.fn("TestSend")(function* (
@@ -549,24 +557,37 @@ describe("sending a message over a connection that drops", () => {
 
   it.effect("sends the same command again, so the server can tell it is a repeat", () =>
     Effect.gen(function* () {
+      const ids = new Set<string | undefined>();
       for (const loss of ["fail", "interrupt"] as const) {
         const { exit, received } = yield* send([loss, loss, "deliver"]);
+        ids.add(received[0]?.commandId);
         expect(exit._tag).toBe("Success");
         expect(received).toHaveLength(3);
         expect(received[1]).toEqual(received[0]);
         expect(received[2]).toEqual(received[0]);
       }
+      // Two messages do get two ids.
+      expect(ids.size).toBe(2);
+    }).pipe(Effect.provide(distinctCrypto)),
+  );
+
+  it.effect("reports a refusal of the first copy as it is", () =>
+    Effect.gen(function* () {
+      const { exit, received } = yield* send(["refuse"]);
+      expect(received).toHaveLength(1);
+      expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(refused);
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 
-  it.effect("reports a refusal at once, also when it answers the repeat", () =>
+  it.effect("says it may have been sent when only the repeat is refused", () =>
     Effect.gen(function* () {
-      const first = yield* send(["refuse"]);
-      expect(first.received).toHaveLength(1);
-      const second = yield* send(["fail", "refuse"]);
-      expect(second.received).toHaveLength(2);
-      for (const { exit } of [first, second])
-        expect(Exit.isFailure(exit) && Cause.squash(exit.cause)).toBe(refused);
+      for (const loss of ["fail", "interrupt"] as const) {
+        const { exit, received } = yield* send([loss, "refuse"]);
+        expect(received).toHaveLength(2);
+        const error = Exit.isFailure(exit) ? Cause.squash(exit.cause) : null;
+        expect(error).toMatchObject({ _tag: "EnvironmentRpcUnavailableError" });
+        expect((error as Error).message).toMatch(/may have been sent/);
+      }
     }).pipe(Effect.provide(TEST_CRYPTO_LAYER)),
   );
 

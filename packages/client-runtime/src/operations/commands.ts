@@ -529,12 +529,13 @@ export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = E
         const error = Cause.squash(cause);
         // A session that closes mid-request fails it or interrupts it.
         const unconfirmed = isRpcClientError(error) || Cause.hasInterruptsOnly(cause);
-        // Never sent at all, or answered: nothing to find out by repeating it.
-        if (!unconfirmed && !(giveUpAt !== null && isUnavailableError(error)))
-          return yield* Effect.failCause(cause);
+        // Never sent at all, or refused at once: it was certainly not accepted.
+        if (!unconfirmed && giveUpAt === null) return yield* Effect.failCause(cause);
         const now = yield* Clock.currentTimeMillis;
         giveUpAt ??= now + TURN_RESEND_WINDOW_MS;
-        if (now >= giveUpAt) {
+        // A refused repeat says nothing about the copy that was lost before it.
+        const refused = !unconfirmed && !isUnavailableError(error);
+        if (refused || now >= giveUpAt) {
           const { target } = yield* EnvironmentSupervisor;
           return yield* new EnvironmentRpcUnavailableError({
             environmentId: target.environmentId,

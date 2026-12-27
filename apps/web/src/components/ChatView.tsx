@@ -559,7 +559,8 @@ import {
   resolveDraftHeroState,
   findRecordedWorktreeSetup,
   resolveVisibleWorktreeSetup,
-  restorePlanFollowUpComposer,
+  composerIsFree,
+  returnFailedPlanFollowUp,
   isPaintOnlyThreadTimeline,
   peekHeldThreadTimeline,
   peekRememberedThreadTimeline,
@@ -8523,6 +8524,18 @@ export default function ChatView(props: ChatViewProps) {
         setComposerReply(activeThreadKey, { kind: "quote", draft: quoteReplyDraftForSend });
       }
     };
+    const composerFreeForRestore = (storedOnly: boolean) =>
+      composerIsFree(
+        useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
+        storedOnly
+          ? null
+          : {
+              prompt: promptRef.current,
+              images: composerImagesRef.current,
+              files: composerFilesRef.current,
+              terminalContexts: composerTerminalContextsRef.current,
+            },
+      );
     if (
       !directAnnotation &&
       !queuedMessage &&
@@ -8564,11 +8577,14 @@ export default function ChatView(props: ChatViewProps) {
       const followUpTerminalContexts = [...sendableComposerTerminalContexts];
       const followUpReviewComments = [...composerReviewComments];
       const followUpPreviewAnnotations = [...composerPreviewAnnotations];
+      const followUpMessageId = newMessageId();
+      const followUpCreatedAt = new Date().toISOString();
       promptRef.current = "";
       clearComposerDraftContent(composerDraftTarget);
       composerRef.current?.resetCursorState();
       clearReplyHeaders();
       const followUpSent = await onSubmitPlanFollowUp({
+        messageId: followUpMessageId,
         text: followUp.text,
         context: buildMessageContext({
           terminalContexts: sendableComposerTerminalContexts,
@@ -8578,15 +8594,40 @@ export default function ChatView(props: ChatViewProps) {
         interactionMode: followUp.interactionMode,
       });
       if (!followUpSent) {
-        promptRef.current = followUpPromptSnapshot;
-        restoreReplyHeaders();
-        composerTerminalContextsRef.current = [...followUpTerminalContexts];
-        restorePlanFollowUpComposer({
+        // The user may be in another thread by now, or have typed something newer here.
+        const composerMovedOn = currentRouteThreadKeyRef.current !== routeThreadKey;
+        const replyReplaced =
+          !!statusReplyTagForSend?.openedAt &&
+          !!activeThreadKey &&
+          (!!useStatusReplyStore.getState().tagsByThreadKey[activeThreadKey] ||
+            !!readQuoteReplyDraft(activeThreadKey));
+        const composerFree = composerFreeForRestore(composerMovedOn) && !replyReplaced;
+        if (composerFree) restoreReplyHeaders();
+        returnFailedPlanFollowUp({
+          threadKey: activeThreadKey,
+          composerFree,
+          composerMovedOn,
+          submitted: {
+            id: followUpMessageId,
+            prompt: withReplyHeaders(followUpPromptSnapshot),
+            ...quietBinding,
+            images: [],
+            files: [],
+            terminalContexts: followUpTerminalContexts,
+            reviewComments: followUpReviewComments,
+            previewAnnotations: followUpPreviewAnnotations,
+            submissionIntent,
+            createdAt: followUpCreatedAt,
+          },
           snapshot: {
             prompt: followUpPromptSnapshot,
             terminalContexts: followUpTerminalContexts,
             reviewComments: followUpReviewComments,
             previewAnnotations: followUpPreviewAnnotations,
+          },
+          writeLive: ({ prompt, terminalContexts }) => {
+            promptRef.current = prompt;
+            composerTerminalContextsRef.current = [...terminalContexts];
           },
           writePrompt: (prompt) => setComposerDraftPrompt(composerDraftTarget, prompt),
           writeTerminalContexts: (contexts) =>
@@ -9592,19 +9633,7 @@ export default function ChatView(props: ChatViewProps) {
         );
         clearBackgroundDraftSubmissionByRef(scopeThreadRef(environmentId, threadIdForSend));
       }
-      const composerFree =
-        backgroundDraftOpened || composerMovedOn
-          ? !composerDraftHasUserContent(
-              useComposerDraftStore.getState().getComposerDraft(composerDraftTarget),
-            )
-          : promptRef.current.length === 0 &&
-            composerImagesRef.current.length === 0 &&
-            composerFilesRef.current.length === 0 &&
-            composerTerminalContextsRef.current.length === 0 &&
-            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)
-              ?.previewAnnotations.length ?? 0) === 0 &&
-            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.reviewComments
-              .length ?? 0) === 0;
+      const composerFree = composerFreeForRestore(backgroundDraftOpened || composerMovedOn);
       if (
         holdFailedFollowUp(
           activeThreadKey,
@@ -10054,8 +10083,10 @@ export default function ChatView(props: ChatViewProps) {
       text,
       context,
       interactionMode: nextInteractionMode,
+      messageId: messageIdForSend = newMessageId(),
     }: {
       text: string;
+      messageId?: MessageId;
       context?: ReturnType<typeof buildMessageContext>;
       interactionMode: "default" | "plan";
       // Whether the message actually went out. A `false` return tells the caller to put the
@@ -10089,7 +10120,6 @@ export default function ChatView(props: ChatViewProps) {
       } = sendCtx;
 
       const threadIdForSend = activeThread.id;
-      const messageIdForSend = newMessageId();
       const messageCreatedAt = new Date().toISOString();
       const outgoingMessageText = formatOutgoingPrompt({
         provider: ctxSelectedProvider,
