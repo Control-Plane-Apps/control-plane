@@ -68,7 +68,8 @@ export const GetAuthSessionByIdInput = Schema.Struct({
 export type GetAuthSessionByIdInput = typeof GetAuthSessionByIdInput.Type;
 
 export const ListActiveAuthSessionsInput = Schema.Struct({
-  now: Schema.DateTimeUtcFromString,
+  /** Leaves out sessions that expired at or before this, unless they are connected. */
+  expiresAfter: Schema.DateTimeUtcFromString,
   connectedSessionIds: Schema.optionalKey(Schema.Array(AuthSessionId)),
 });
 export type ListActiveAuthSessionsInput = typeof ListActiveAuthSessionsInput.Type;
@@ -100,9 +101,9 @@ export type SetAuthSessionClientConnectionInput = typeof SetAuthSessionClientCon
 
 export const ExtendAuthSessionExpiryInput = Schema.Struct({
   sessionId: AuthSessionId,
-  now: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
-  /** Only a session that expires before this is extended. */
+  /** Only a session whose stored expiry lies between these two is extended. */
+  ifExpiresAfter: Schema.DateTimeUtcFromString,
   ifExpiresBefore: Schema.DateTimeUtcFromString,
 });
 export type ExtendAuthSessionExpiryInput = typeof ExtendAuthSessionExpiryInput.Type;
@@ -131,7 +132,7 @@ export class AuthSessionRepository extends Context.Service<
     readonly revokeAllExcept: (
       input: RevokeOtherAuthSessionsInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
-    /** Moves a live session's expiry later. Never touches a revoked or expired one. */
+    /** Moves a session's expiry later. Never touches a revoked one. */
     readonly extendExpiry: (
       input: ExtendAuthSessionExpiryInput,
     ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
@@ -304,7 +305,7 @@ export const make = Effect.gen(function* () {
   const listActiveSessionRows = SqlSchema.findAll({
     Request: ListActiveAuthSessionsInput,
     Result: AuthSessionRawDbRow,
-    execute: ({ now, connectedSessionIds = [] }) =>
+    execute: ({ expiresAfter, connectedSessionIds = [] }) =>
       sql`
         SELECT
           session_id AS "sessionId",
@@ -323,7 +324,7 @@ export const make = Effect.gen(function* () {
           revoked_at AS "revokedAt"
         FROM auth_sessions
         WHERE revoked_at IS NULL
-          AND (expires_at > ${now} OR ${sql.in("session_id", connectedSessionIds)})
+          AND (expires_at > ${expiresAfter} OR ${sql.in("session_id", connectedSessionIds)})
         ORDER BY issued_at DESC, session_id DESC
       `,
   });
@@ -332,13 +333,13 @@ export const make = Effect.gen(function* () {
   const extendExpiryRows = SqlSchema.findAll({
     Request: ExtendAuthSessionExpiryInput,
     Result: Schema.Struct({ sessionId: AuthSessionId }),
-    execute: ({ sessionId, now, expiresAt, ifExpiresBefore }) =>
+    execute: ({ sessionId, expiresAt, ifExpiresAfter, ifExpiresBefore }) =>
       sql`
         UPDATE auth_sessions
         SET expires_at = ${expiresAt}
         WHERE session_id = ${sessionId}
           AND revoked_at IS NULL
-          AND expires_at > ${now}
+          AND expires_at > ${ifExpiresAfter}
           AND expires_at < ${ifExpiresBefore}
         RETURNING session_id AS "sessionId"
       `,
