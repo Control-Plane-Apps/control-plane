@@ -175,7 +175,7 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
       CAPTURE_TIMEOUT_MS,
     );
     if (!running || run !== startedRun) return;
-    if (!changeExpected) echoUntil = performance.now() + ECHO_MS;
+    if (!changeExpected && view === startedView) echoUntil = performance.now() + ECHO_MS;
     const data =
       typeof captured === "object" && captured !== null && "data" in captured
         ? captured.data

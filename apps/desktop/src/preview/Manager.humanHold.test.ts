@@ -283,6 +283,9 @@ describe("waiting for the person using the browser", () => {
       Effect.gen(function* () {
         const popup = new Map<string, (...args: ReadonlyArray<unknown>) => void>();
         guest.openPopup({
+          once: vi.fn(),
+          isDestroyed: () => false,
+          isVisible: () => true,
           webContents: {
             setIgnoreMenuShortcuts: vi.fn(),
             setWindowOpenHandler: vi.fn(),
