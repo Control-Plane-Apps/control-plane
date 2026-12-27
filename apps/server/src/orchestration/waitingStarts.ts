@@ -760,8 +760,12 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       )
       .pipe(
         // A linked home that still read the restart's error here would report a failure.
+        // A compaction is refused while its session starts.
         Effect.tap(() =>
-          !deferred && row.sessionStatus !== null && messageId.startsWith("cp-remote-send:")
+          !deferred &&
+          row.sessionStatus !== null &&
+          messageId.startsWith("cp-remote-send:") &&
+          message.text.trim().toLowerCase() !== "/compact"
             ? setSession(row, null)
             : Effect.void,
         ),

@@ -824,6 +824,26 @@ describe("messages waiting when the server is killed", () => {
     );
   }
 
+  it.live("runs a compaction that a linked home asked for", () =>
+    killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "earlier");
+          yield* began(WORKER, "earlier", "earlier-turn");
+          yield* setSession(WORKER, "ready");
+          yield* send(WORKER, `cp-remote-send:${WORKER}:one`, "/compact", linkedAsk);
+        }),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* fake.reached("compact", WORKER);
+          yield* settle;
+          assert.deepStrictEqual(fake.compacted, [WORKER]);
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+        }),
+    }),
+  );
+
   it.live("delivers a result whose manager was starting", () =>
     killAndRestart({
       hangAt: (step, threadId) => step === "start" && threadId === COORDINATOR,
