@@ -245,7 +245,15 @@ async function exchangeBootstrapCredential(credential: string): Promise<AuthBrow
         cause: error,
       });
     }
-  });
+  }, canResendCredential);
+}
+
+/**
+ * A pairing code works once. When no response came back, the server may have
+ * used it up already, and sending it again would call a good code invalid.
+ */
+function canResendCredential(error: unknown): boolean {
+  return isTransientBootstrapError(error) && !gotNoResponse(error);
 }
 
 async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionState> {
@@ -273,13 +281,16 @@ const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
 const BOOTSTRAP_RETRY_STEP_MS = 500;
 
-export async function retryTransientBootstrap<T>(operation: () => Promise<T>): Promise<T> {
+export async function retryTransientBootstrap<T>(
+  operation: () => Promise<T>,
+  canRetry: (error: unknown) => boolean = isTransientBootstrapError,
+): Promise<T> {
   const startedAt = Date.now();
   while (true) {
     try {
       return await operation();
     } catch (error) {
-      if (!isTransientBootstrapError(error)) {
+      if (!canRetry(error)) {
         throw error;
       }
 
@@ -298,15 +309,19 @@ function waitForBootstrapRetry(delayMs: number): Promise<void> {
   });
 }
 
+/** `status` reads 500 for these, because there was none. */
+function gotNoResponse(error: unknown): boolean {
+  return (
+    isPrimaryEnvironmentRequestError(error) &&
+    HttpClientError.isHttpClientError(error.cause) &&
+    error.cause.reason._tag === "TransportError"
+  );
+}
+
 /** Whether the server was unreachable or restarting, rather than answering with a refusal. */
 export function isTransientBootstrapError(error: unknown): boolean {
   if (isPrimaryEnvironmentRequestError(error)) {
-    return (
-      TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) ||
-      // No response at all. `status` reads 500 here because there was none.
-      (HttpClientError.isHttpClientError(error.cause) &&
-        error.cause.reason._tag === "TransportError")
-    );
+    return TRANSIENT_BOOTSTRAP_STATUS_CODES.has(error.status) || gotNoResponse(error);
   }
 
   if (error instanceof TypeError) {
