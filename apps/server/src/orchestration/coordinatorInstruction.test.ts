@@ -1,3 +1,4 @@
+import { ThreadId } from "@cp/contracts";
 import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -5,6 +6,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { Statement } from "effect/unstable/sql/Statement";
 
 import { runMigrations } from "../persistence/Migrations.ts";
+import { makeAgentLineage } from "./agentLineage.ts";
 import { instructionBlock } from "./coordinatorInstruction.ts";
 
 const at = "2026-01-01T00:00:00.000Z";
@@ -48,7 +50,13 @@ const withClaim = <A, E>(
     return yield* body(sql);
   }).pipe(Effect.provide(NodeSqliteClient.layerMemory()));
 
-const block = (sql: SqlClient.SqlClient) => instructionBlock(sql, "claim", "boss", "agent", false);
+/** The refusal, checked against who the agent lineage says created the agent. */
+const block = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  const reason = yield* instructionBlock(sql, "claim", "boss", "agent", false);
+  const { creatorOf } = yield* makeAgentLineage;
+  assert.strictEqual(reason === null, (yield* creatorOf(ThreadId.make("agent"))) === "boss");
+  return reason;
+});
 
 it.effect("lets only the agent's latest creator instruct it", () =>
   withClaim(
@@ -90,7 +98,7 @@ it.effect("finds the agent's creation without walking its history", () =>
       });
       for (const when of ["without statistics", "after ANALYZE"]) {
         statements.length = 0;
-        assert.isNull(yield* block(recording));
+        assert.isNull(yield* instructionBlock(recording, "claim", "boss", "agent", false));
         // The full statement is built last, after the fragments inside it.
         const [text, params] = statements.at(-1)!.compile();
         const plan = (yield* sql.unsafe<{ readonly detail: string }>(
