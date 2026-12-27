@@ -48,6 +48,10 @@ export interface FixtureShape {
   readonly otherEvents: number;
   readonly otherEventBytes: number;
   readonly projects: number;
+  /** Days of history, 9 unless given. Retention keeps five. */
+  readonly historyDays?: number;
+  /** Gives the first Projects most of the coordinator events, so several threads are long. */
+  readonly unevenCoordinators?: boolean;
 }
 
 export const FIXTURE_SHAPES = {
@@ -76,6 +80,18 @@ export const FIXTURE_SHAPES = {
     otherEvents: 555_000,
     otherEventBytes: 1_300,
     projects: 8,
+  },
+  // The coordinator machine the speed targets are set for: many Projects and threads, and little
+  // that retention still has to delete. instant-feel-bench.ts runs a real server on it.
+  coordinator: {
+    longThreadEvents: 210_000,
+    longThreadEventBytes: 850,
+    otherThreads: 800,
+    otherEvents: 430_000,
+    otherEventBytes: 460,
+    projects: 40,
+    historyDays: 5,
+    unevenCoordinators: true,
   },
 } as const satisfies Record<string, FixtureShape>;
 
@@ -122,7 +138,7 @@ export interface FixtureManifest {
   readonly counts: Readonly<Record<string, number>>;
 }
 
-interface Random {
+export interface Random {
   readonly next: () => number;
   readonly int: (min: number, max: number) => number;
   readonly uuid: () => string;
@@ -132,7 +148,7 @@ interface Random {
 
 const SIZE_SPREAD = 1.1;
 
-function makeRandom(seed: number): Random {
+export function makeRandom(seed: number): Random {
   let state = seed >>> 0;
   // mulberry32
   const next = () => {
@@ -218,9 +234,18 @@ const agentSource = (threadId: string, replyTo?: string) => ({
   ...(replyTo === undefined ? {} : { replyTo }),
 });
 
+const projectShares = (count: number) =>
+  Array.from({ length: count }, (_, index) => 1 / (index + 1)).reduce(
+    (sum, share) => sum + share,
+    0,
+  );
+
 function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
   const random = makeRandom(seed);
-  const historyStart = FIXTURE_NOW_MS - HISTORY_DAYS * DAY;
+  const historyDays = shape.historyDays ?? HISTORY_DAYS;
+  const historyStart = FIXTURE_NOW_MS - historyDays * DAY;
+  // The second Project gets a share of 1, the third a half, the fourth a third.
+  const shareTotal = projectShares(shape.projects - 1);
   const projectIds = Array.from({ length: shape.projects }, () => random.uuid());
   const longProjectId = projectIds[0]!;
   const caseProjectId = projectIds[1]!;
@@ -234,11 +259,15 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
       id: own.uuid(),
       projectId,
       // Retention keeps five days, so part of every coordinator is due for deletion.
-      start: FIXTURE_NOW_MS - (isLong ? 6.5 : 8) * DAY,
+      start: FIXTURE_NOW_MS - Math.min(historyDays, isLong ? 6.5 : 8) * DAY,
       end: FIXTURE_NOW_MS - 10 * 60 * SECOND,
       events: isLong
         ? shape.longThreadEvents
-        : Math.round((shape.otherEvents * 0.25) / Math.max(1, shape.projects - 1)),
+        : Math.round(
+            shape.unevenCoordinators === true
+              ? (shape.otherEvents * 0.25) / index / shareTotal
+              : (shape.otherEvents * 0.25) / Math.max(1, shape.projects - 1),
+          ),
       eventBytes: isLong ? shape.longThreadEventBytes : shape.otherEventBytes,
       turns: [],
       state: "live",
@@ -270,7 +299,7 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
     const coordinator = coordinators[projectIndex]!;
     const start = isFixed
       ? FIXTURE_NOW_MS - 3 * DAY
-      : historyStart + own.next() * (HISTORY_DAYS * DAY - 6 * HOUR);
+      : historyStart + own.next() * (historyDays * DAY - 6 * HOUR);
     const end = Math.min(
       FIXTURE_NOW_MS - HOUR,
       start + (isFixed ? 2.5 * DAY : (1 + own.next() * 30) * HOUR),
