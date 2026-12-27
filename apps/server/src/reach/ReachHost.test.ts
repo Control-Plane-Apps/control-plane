@@ -1,5 +1,6 @@
 import { answerReceipts } from "../orchestration/quietStatus.ts";
 import * as Legacy from "./status139.fixture.ts";
+import * as Release149 from "./status149.fixture.ts";
 import { readStatusUpdates } from "../orchestration/statusUpdates.ts";
 import { TestClock } from "effect/testing";
 import {
@@ -528,6 +529,59 @@ describe("ReachHost", () => {
         }
         expect((yield* call("status.setNonDecision", input, Schema.Unknown)).ok).toBe(true);
         expect((yield* history).updates).toMatchObject([{ actor: "assistant", text: "Ready" }]);
+      }),
+    ),
+  );
+
+  it.effect("serves lines and history to a linked 0.0.149 Assistant and takes its writes", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(AT));
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: { kind: "upsert", id: "work", title: "Work", summary: "Started" },
+        });
+        // A line the retired model wrote before the update stays in the history.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE orchestration_events
+          SET payload_json=json_set(payload_json,'$.update.actor','status-model')
+          WHERE event_type='project.status-updated'`;
+        const input = Release149.decodeWrite({
+          id: "work",
+          kind: "in-progress",
+          summary: "Checked",
+          clarification: "Only a hint for the model",
+        });
+        expect(input.clarification).toBeDefined();
+        expect(
+          yield* call(
+            "status.setNonDecision",
+            { projectId: ACME, note: false, input },
+            Legacy.StatusSetResult,
+          ),
+        ).toMatchObject({ ok: true, value: { status: { summary: "Checked" } } });
+        const listed = yield* call("status.list", { projectId: ACME }, Schema.Unknown);
+        expect(listed).toMatchObject({ ok: true, value: { statuses: [{ summary: "Checked" }] } });
+        expect(JSON.stringify(listed)).not.toContain("Only a hint");
+        expect(
+          yield* call(
+            "status.history",
+            { environmentId: SELF, projectId: ACME, statusId: "work", limit: 4 },
+            Release149.StatusHistoryResult,
+          ),
+        ).toEqual({
+          ok: true,
+          value: {
+            updates: [
+              { text: "Checked", actor: "assistant", at: AT },
+              { text: "Started", actor: "status-model", at: AT },
+            ],
+          },
+        });
       }),
     ),
   );
