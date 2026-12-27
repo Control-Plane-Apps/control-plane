@@ -30,6 +30,19 @@ export interface EnvironmentPresentation {
 export function presentConnectionState(
   state: SupervisorConnectionState,
 ): EnvironmentConnectionPresentation {
+  // Kept while the app checks again, so "Pair again" does not blink away on
+  // every return to the app.
+  if (
+    state.lastFailure?.reason === "sign-in-ended" &&
+    (state.phase === "blocked" || state.phase === "connecting")
+  ) {
+    return {
+      phase: "error",
+      error: state.lastFailure.message,
+      traceId: state.lastFailure.traceId ?? null,
+      signInEnded: true,
+    };
+  }
   switch (state.phase) {
     case "available":
       return { phase: "available", error: null, traceId: null };
@@ -54,7 +67,6 @@ export function presentConnectionState(
         phase: state.lastFailure?.reason === "unsupported" ? "unsupported" : "error",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
-        ...(state.lastFailure?.reason === "sign-in-ended" ? { signInEnded: true as const } : {}),
       };
   }
 }

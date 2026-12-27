@@ -128,6 +128,16 @@ describe("connection presentation", () => {
       "This device's sign-in has ended. Pair it again to reconnect.",
     );
     expect(connectionStatusTitle(connection)).toBe("Sign-in ended");
+    expect(
+      presentEnvironmentConnection(
+        supervisorState({
+          phase: "connecting",
+          stage: "opening",
+          attempt: 1,
+          lastFailure: signInEndedError("trace-1"),
+        }),
+      ),
+    ).toEqual(connection);
   });
 
   it("preserves the latest failure while the next attempt is active", () => {
