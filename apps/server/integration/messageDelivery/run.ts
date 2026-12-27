@@ -245,7 +245,7 @@ await Promise.all(
       const row = await runScenario(next, root, builds);
       rows.push(row);
       console.log(
-        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(11)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : `${describe(row)}; ${describeLoad(row.machine.after)}`}`,
+        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(11)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? row.report?.messages.map(({ outcome }) => outcome).join("; ") : `${describe(row)}; ${describeLoad(row.machine.after)}`}`,
       );
       if (row.result === "pass" && !values.keep)
         NodeFS.rmSync(NodePath.join(root, row.id.replaceAll("/", "_")), { recursive: true });

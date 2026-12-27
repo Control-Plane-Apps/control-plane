@@ -71,7 +71,8 @@ export async function stopBeforeAnswer(
       },
     });
     const fired = fire();
-    const hit = await await until("the message to leave", () => stopped, 60_000);
+    await until("the message to leave", () => stopped !== undefined, 60_000);
+    const hit = (await stopped) === true;
     // A machine that shuts down normally may still get its answer out. That is a valid end too.
     const inTime = hit && (signal === "SIGTERM" || !answered());
     if (hit) await peer.start();
