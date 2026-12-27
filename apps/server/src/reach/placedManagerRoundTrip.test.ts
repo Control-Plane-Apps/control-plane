@@ -1,4 +1,5 @@
 import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { openSend, recoverOpenSends } from "../mcp/toolkits/threads/openSends.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
@@ -17,6 +18,7 @@ import {
 } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -27,6 +29,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -250,6 +253,8 @@ const connect = Effect.fn("connect")(function* (
     hidden?: ThreadId;
     /** A thread whose session and latest turn are gone, as after a reset. */
     reset?: ThreadId;
+    /** Reads of the machine's threads wait for this, as when this server is killed then. */
+    hang?: Effect.Effect<never>;
     shells: number;
   } = {
     shells: 0,
@@ -262,33 +267,35 @@ const connect = Effect.fn("connect")(function* (
     ...makeFakePeer({ machineId: "peer" }).service,
     shell: () =>
       Effect.suspend(() =>
-        silent.read === "manager" || (silent.read === "worker" && ++silent.shells > 1)
-          ? Effect.fail(timeout)
-          : peerQuery.getShellSnapshot().pipe(
-              Effect.orDie,
-              // An older machine sends only the original snapshot fields.
-              Effect.map((shell) =>
-                capabilities.shellExtras
-                  ? shell
-                  : {
-                      snapshotSequence: shell.snapshotSequence,
-                      projects: shell.projects,
-                      threads: shell.threads,
-                      updatedAt: shell.updatedAt,
-                    },
-              ),
-              Effect.map((shell) =>
-                silent.read === "missing"
-                  ? { ...shell, threads: shell.threads.filter((t) => t.id !== silent.hidden) }
-                  : shell,
-              ),
-              Effect.map((shell) => ({
-                ...shell,
-                threads: shell.threads.map((t) =>
-                  t.id === silent.reset ? { ...t, session: null, latestTurn: null } : t,
+        silent.hang
+          ? silent.hang
+          : silent.read === "manager" || (silent.read === "worker" && ++silent.shells > 1)
+            ? Effect.fail(timeout)
+            : peerQuery.getShellSnapshot().pipe(
+                Effect.orDie,
+                // An older machine sends only the original snapshot fields.
+                Effect.map((shell) =>
+                  capabilities.shellExtras
+                    ? shell
+                    : {
+                        snapshotSequence: shell.snapshotSequence,
+                        projects: shell.projects,
+                        threads: shell.threads,
+                        updatedAt: shell.updatedAt,
+                      },
                 ),
-              })),
-            ),
+                Effect.map((shell) =>
+                  silent.read === "missing"
+                    ? { ...shell, threads: shell.threads.filter((t) => t.id !== silent.hidden) }
+                    : shell,
+                ),
+                Effect.map((shell) => ({
+                  ...shell,
+                  threads: shell.threads.map((t) =>
+                    t.id === silent.reset ? { ...t, session: null, latestTurn: null } : t,
+                  ),
+                })),
+              ),
       ),
     thread: (_machine, threadId, turnLimit, beforeCursor, decisionRequest, includeArchived) =>
       Effect.suspend(() =>
@@ -5328,3 +5335,408 @@ for (const lost of ["the home got it", "the home never got it", "nothing"] as co
         }),
       ),
   );
+
+/** One start of the home and its linked machine on the data in `dir`. */
+const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
+  const engine = yield* OrchestrationEngineService;
+  const sql = yield* SqlClient.SqlClient;
+  const store = yield* RemoteAgentStore;
+  const query = yield* ProjectionSnapshotQuery;
+  const link = yield* connect(dir);
+  // As at a real start: before anything polls or sends.
+  yield* recoverOpenSends(sql, engine, query, store);
+  let step = 0;
+  const tick = TestClock.adjust("1 second").pipe(
+    Effect.andThen(DateTime.now),
+    Effect.map(DateTime.formatIso),
+  );
+  const at = (side: Side) => (side === "peer" ? link.peerEngine : engine);
+  const session = (
+    thread: ThreadId,
+    side: Side,
+    turn: string | null,
+    status: "running" | "ready" | "starting" | "stopped" | "error" = turn ? "running" : "ready",
+  ) =>
+    Effect.gen(function* () {
+      const createdAt = yield* tick;
+      yield* at(side).dispatch({
+        type: "thread.session.set",
+        threadId: thread,
+        commandId: CommandId.make(`${run}:session:${++step}`),
+        createdAt,
+        session: {
+          threadId: thread,
+          status,
+          providerName: "codex",
+          providerInstanceId: codex,
+          runtimeMode: "approval-required",
+          activeTurnId: turn ? TurnId.make(turn) : null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+    });
+  const human = (thread: ThreadId, text: string) =>
+    Effect.gen(function* () {
+      const createdAt = yield* tick;
+      const id = `${run}:human:${++step}`;
+      yield* engine.dispatch({
+        type: "thread.turn.start",
+        threadId: thread,
+        commandId: CommandId.make(id),
+        message: { messageId: MessageId.make(id), role: "user", text, attachments: [] },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt,
+      });
+    });
+  const poll = yield* link.home(
+    Effect.gen(function* () {
+      const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+      const bridge = yield* makeRemoteAgentBridge;
+      yield* reactor.start();
+      return Effect.gen(function* () {
+        for (let pass = 0; pass < 4; pass++) {
+          yield* reactor.drain;
+          yield* bridge.pollOnce;
+        }
+        yield* reactor.drain;
+      });
+    }).pipe(Effect.provide(yield* link.home(Layer.build(AgentCompletionReactor.layer)))),
+  );
+  const tools = yield* link.home(toolsFor("home", coordinator));
+  const messages = (thread: ThreadId, side: Side, text: string) =>
+    (side === "peer" ? link.peerQuery : query)
+      .getThreadDetailSnapshot(thread)
+      .pipe(
+        Effect.map((detail) =>
+          Option.getOrThrow(detail).thread.messages.filter(
+            (m) => m.role === "user" && m.text.includes(text),
+          ),
+        ),
+      );
+  return { engine, sql, store, query, link, tick, session, human, poll, tools, messages };
+});
+type Home = Effect.Success<ReturnType<typeof startHome>>;
+type HomeServices = Layer.Success<ReturnType<typeof server>> | Crypto.Crypto;
+
+const WORDS = "Correct the total in part two";
+const tellWorker = (home: Home, worker: ThreadId, tool: "send" | "message") =>
+  tool === "send"
+    ? outcome(home.link.home(home.tools.send({ threadId: worker, message: WORDS })))
+    : outcome(home.link.home(home.tools.message({ to: worker, message: WORDS })));
+
+/** What a start does with the turn it cut off: a new one goes on without a prompt, or it failed. */
+const goOn = (home: Home, turn: string | null) =>
+  home
+    .session(coordinator, "home", null, turn ? "starting" : "error")
+    .pipe(Effect.andThen(turn ? home.session(coordinator, "home", turn) : Effect.void));
+
+/** Runs `before` with an idle worker and a working coordinator, kills the home, then `after`. */
+const acrossKill = (
+  side: Side,
+  /** `dead` ends whatever waits for it, once the killed server can write nothing any more. */
+  before: (
+    home: Home,
+    worker: ThreadId,
+    dead: Effect.Effect<never>,
+  ) => Effect.Effect<void, never, HomeServices>,
+  ...after: ReadonlyArray<
+    (home: Home, worker: ThreadId) => Effect.Effect<void, never, HomeServices>
+  >
+) =>
+  Effect.gen(function* () {
+    const dead = yield* Deferred.make<never>();
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cut-send-" });
+    const start = <A, E2, R2>(body: Effect.Effect<A, E2, R2>) =>
+      body.pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+    const worker = yield* start(
+      Effect.gen(function* () {
+        const createProject = yield* initializeHome(dir);
+        const home = yield* startHome(dir, "first");
+        yield* home.link.peerEngine.dispatch(createProject(peerId));
+        yield* home.human(coordinator, "Plan the work");
+        yield* home.session(coordinator, "home", "plan");
+        const { threadId } = yield* home.link.home(
+          home.tools.create({
+            title: "Writer",
+            message: "Write the draft",
+            machine: side === "peer" ? "peer" : "local",
+          }),
+        );
+        yield* home.session(threadId, side, "draft");
+        yield* home.session(threadId, side, null);
+        yield* home.poll;
+        yield* before(home, threadId, Deferred.await(dead));
+        return threadId;
+      }),
+    );
+    yield* Deferred.die(dead, "killed");
+    yield* TestClock.adjust("1 second");
+    let run = 0;
+    for (const body of after)
+      yield* start(
+        Effect.gen(function* () {
+          yield* body(yield* startHome(dir, `again-${++run}`), worker);
+        }),
+      );
+  }).pipe(Effect.provide(NodeServices.layer));
+
+/** Starts the send and leaves it where `home` hangs, so the server dies with it. */
+const cutSend = (home: Home, worker: ThreadId, tool: "send" | "message") =>
+  Effect.gen(function* () {
+    const left = home.sql<{ id: string | null }>`SELECT message_id AS id FROM open_sends`;
+    yield* Effect.forkDetach(tellWorker(home, worker, tool));
+    // The row precedes the claim, and the hook of the hanging step follows it.
+    for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+    yield* TestClock.adjust("1 second");
+    return yield* left;
+  });
+
+const openRows = (home: Home) => home.sql`SELECT * FROM open_sends`;
+const reports = (home: Home) =>
+  home
+    .messages(coordinator, "home", WORDS)
+    .pipe(Effect.map((all) => all.filter((m) => !m.text.startsWith("Agent "))));
+
+for (const tool of ["send", "message"] as const)
+  it.effect(`a send killed before it left is reported once and can be repeated (${tool})`, () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        home.link.silent.hang = dead;
+        expect(yield* cutSend(home, worker, tool)).toEqual([{ id: null }]);
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* goOn(home, "continued");
+        yield* home.poll;
+        const told = yield* reports(home);
+        expect(told).toHaveLength(1);
+        expect(told[0]!.text).toContain("it did not arrive");
+        expect(told[0]!.text).toContain("Send it again only if it still applies");
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
+        expect(yield* tellWorker(home, worker, tool)).toBe("sent");
+        expect(yield* openRows(home)).toEqual([]);
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* home.poll;
+        expect(yield* reports(home)).toHaveLength(1);
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+      }, Effect.orDie),
+    ),
+  );
+
+for (const turn of ["continued", null])
+  it.effect(
+    `an instruction killed on its way to the machine is ${turn ? "sent" : "reported"} once`,
+    () =>
+      acrossKill(
+        "peer",
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+          home.link.race.next = dead;
+          const [row] = yield* cutSend(home, worker, "send");
+          expect(row?.id).toContain(":instruction-");
+          expect(home.link.race.next).toBeUndefined();
+        }, Effect.orDie),
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          yield* goOn(home, turn);
+          if (turn)
+            for (let i = 0; i < 2; i++)
+              expect(yield* tellWorker(home, worker, "send")).toContain("still delivers");
+          yield* home.poll;
+          // A failed turn may still turn out to have completed for a while.
+          yield* TestClock.adjust("6 minutes");
+          yield* home.poll;
+          const told = yield* reports(home);
+          expect(told).toHaveLength(turn ? 0 : 1);
+          expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(turn ? 1 : 0);
+          if (turn) return;
+          expect(told[0]!.text).toContain("did not run");
+          // The report starts the next turn, which may say the same again.
+          yield* home.session(coordinator, "home", "next");
+          expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+        }, Effect.orDie),
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          yield* home.poll;
+          expect(yield* reports(home)).toHaveLength(turn ? 0 : 1);
+          expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+        }, Effect.orDie),
+      ),
+  );
+
+for (const block of ["Stop", "open approval"] as const)
+  it.effect(`an instruction killed on its way respects the ${block} of its coordinator`, () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        home.link.race.next = dead;
+        yield* cutSend(home, worker, "send");
+        if (block === "open approval") return;
+        yield* home.engine.dispatch({
+          type: "thread.session.stop",
+          threadId: coordinator,
+          commandId: CommandId.make("user-stop"),
+          createdAt: yield* home.tick,
+        });
+        yield* home.session(coordinator, "home", null, "stopped");
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        const approval = (kind: "approval.requested" | "approval.resolved") =>
+          Effect.gen(function* () {
+            const createdAt = yield* home.tick;
+            yield* home.engine.dispatch({
+              type: "thread.activity.append",
+              threadId: coordinator,
+              commandId: CommandId.make(kind),
+              createdAt,
+              activity: {
+                id: EventId.make(kind),
+                tone: "approval",
+                kind,
+                summary: "Run it",
+                payload: { requestId: "ask", requestKind: "command", decision: "accept" },
+                turnId: TurnId.make("continued"),
+                createdAt,
+              },
+            });
+          });
+        if (block === "open approval") {
+          yield* goOn(home, "continued");
+          yield* approval("approval.requested");
+        }
+        yield* home.poll;
+        yield* TestClock.adjust("6 minutes");
+        yield* home.poll;
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
+        if (block === "open approval") {
+          yield* approval("approval.resolved");
+          yield* home.poll;
+        }
+        const detail = Option.getOrThrow(yield* home.query.getThreadDetailSnapshot(coordinator));
+        const shown = detail.thread.activities.filter((a) => a.kind === "agent.send.report");
+        expect(shown.length + (yield* reports(home)).length).toBe(block === "Stop" ? 1 : 0);
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(block === "Stop" ? 0 : 1);
+      }, Effect.orDie),
+    ),
+  );
+
+it.effect("an instruction that arrived before the kill runs once and its result comes back", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      const { dispatch } = home.link.peerEngine;
+      // The machine takes it, and this server is gone before it hears so.
+      const engine = home.link.peerEngine as { dispatch: typeof dispatch };
+      engine.dispatch = (...args) => dispatch(...args).pipe(Effect.andThen(dead));
+      yield* cutSend(home, worker, "send");
+      engine.dispatch = dispatch;
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* goOn(home, "continued");
+      yield* home.poll;
+      yield* home.session(worker, "peer", "fix");
+      yield* home.poll;
+      expect(yield* tellWorker(home, worker, "send")).toContain("still delivers");
+      yield* home.session(worker, "peer", null);
+      yield* home.poll;
+      expect(yield* tellWorker(home, worker, "send")).toContain("already reached");
+      expect(yield* reports(home)).toHaveLength(0);
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+      expect(yield* home.messages(coordinator, "home", `(threadId ${worker})`)).toHaveLength(2);
+      // Refused once, so the sender is never stuck.
+      expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+    }, Effect.orDie),
+  ),
+);
+
+it.effect("an unreachable machine gives one notice that the message may have arrived", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      home.link.race.next = dead;
+      yield* cutSend(home, worker, "send");
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* goOn(home, "continued");
+      home.link.silent.read = "no evidence";
+      for (let i = 0; i < 8; i++) {
+        yield* home.poll;
+        yield* TestClock.adjust("1 minute");
+      }
+      yield* home.poll;
+      const told = yield* reports(home);
+      expect(told).toHaveLength(1);
+      expect(told[0]!.text).toContain("may have arrived");
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
+    }, Effect.orDie),
+  ),
+);
+
+/** Leaves a local send where the kill came: after its claim, or after its message. */
+const cutLocal = (home: Home, worker: ThreadId) =>
+  Effect.gen(function* () {
+    yield* home.tick;
+    yield* Scope.provide(
+      openSend(home.sql, home.store.get, (detail) => new PeerError({ kind: "rejected", detail }), {
+        sender: coordinator,
+        turnId: TurnId.make("plan"),
+        target: worker,
+        label: "Writer",
+        text: WORDS,
+      }),
+      yield* Scope.make(),
+    );
+    return yield* claimInstruction(home.sql, home.engine, {
+      sender: coordinator,
+      target: worker,
+      active: TurnId.make("plan"),
+      parent: MessageId.make("first:human:1"),
+      text: WORDS,
+    });
+  });
+
+for (const state of ["working", "stopped"] as const)
+  it.effect(`a claim for a worker on this server is settled too (${state} coordinator)`, () =>
+    acrossKill(
+      "home",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* cutLocal(home, worker);
+        if (state === "stopped")
+          yield* home.engine.dispatch({
+            type: "thread.session.stop",
+            threadId: coordinator,
+            commandId: CommandId.make("user-stop"),
+            createdAt: yield* home.tick,
+          });
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* home.poll;
+        const told = yield* reports(home);
+        const detail = Option.getOrThrow(yield* home.query.getThreadDetailSnapshot(coordinator));
+        const shown = detail.thread.activities.filter((a) => a.kind === "agent.send.report");
+        // A stopped coordinator only sees it. Nothing wakes it.
+        expect([told.length, shown.length]).toEqual(state === "stopped" ? [0, 1] : [1, 0]);
+        expect(yield* home.messages(worker, "home", WORDS)).toHaveLength(0);
+        if (state === "stopped") return;
+        // Even in the same turn, which a session can take back.
+        expect(yield* tellWorker(home, worker, "send")).toBe("sent");
+        expect(yield* home.messages(worker, "home", WORDS)).toHaveLength(1);
+      }, Effect.orDie),
+    ),
+  );
+
+it.effect("a claim from before this version is never reported", () =>
+  acrossKill(
+    "home",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* cutLocal(home, worker);
+      yield* home.sql`DELETE FROM open_sends`;
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home) {
+      yield* home.poll;
+      expect(yield* reports(home)).toHaveLength(0);
+    }, Effect.orDie),
+  ),
+);

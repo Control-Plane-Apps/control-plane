@@ -31,6 +31,8 @@ const quote = (body: string, limit: number) =>
     : body;
 
 const MESSAGE_CHARS = 2_000;
+/** As much of a message as its sender needs to decide about it. */
+export const quoteMessage = (body: string) => quote(body, MESSAGE_CHARS);
 const RESULT_CHARS = 4_000;
 const TOTAL_CHARS = 60_000;
 

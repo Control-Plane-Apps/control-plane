@@ -44,6 +44,7 @@ import * as Scope from "effect/Scope";
 import * as ServerConfig from "./config.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { recoverOpenSends } from "./mcp/toolkits/threads/openSends.ts";
 import { recoverUnadoptedAsks } from "./orchestration/AgentCompletionReactor.ts";
 import * as OrchestrationEngine from "./orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -1303,6 +1304,23 @@ export const make = (options?: StartupOptions) =>
             yield* recoverWaiting(new Set(live.map((session) => session.threadId)));
           }).pipe(Effect.ignoreCause({ log: true, message: "Could not recover waiting messages" })),
         );
+      // Before the link to other machines is polled, and before anyone can send again.
+      yield* runStartupPhase(
+        "open-sends.recover",
+        Effect.gen(function* () {
+          const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+          const agents = yield* Effect.serviceOption(RemoteAgentStore);
+          if (Option.isNone(sql) || Option.isNone(agents)) return;
+          yield* recoverOpenSends(
+            sql.value,
+            yield* OrchestrationEngine.OrchestrationEngineService,
+            yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery,
+            agents.value,
+          );
+        }).pipe(
+          Effect.ignoreCause({ log: true, message: "Could not settle sends a restart cut off" }),
+        ),
+      );
       yield* runStartupPhase("worktree-setups.reconcile", reconcileWorktreeSetups);
 
       yield* Effect.logDebug("startup phase: syncing clean projects");

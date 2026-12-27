@@ -17,6 +17,7 @@ import {
   independentPeer,
 } from "./queuedDecision.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 import {
   confirmedPlacement,
   PlacedManagerAuthority,
@@ -627,6 +628,12 @@ export interface RemoteAgentsShape {
       /** A causal exception for one question must never fall back to queued work. */
       readonly requiredAnswer?: { readonly assignment: string; readonly question: string };
       readonly receiptId?: string;
+      /**
+       * Runs once the message id is fixed and before anything is saved or sent under it.
+       * `entry` waits in the queue as this message does when its machine gives no answer,
+       * so a restart can put it there. A reply to a running turn has none.
+       */
+      readonly leaving?: (messageId: string, entry?: QueuedSend) => Effect.Effect<void, SqlError>;
     },
   ) => Effect.Effect<
     {
@@ -2833,6 +2840,37 @@ const make = Effect.gen(function* () {
       const waking = view.settledAt === null ? {} : { wakes: view.settledAt };
       const requested = input.peerMessageLimits ?? DEFAULT_PEER_MESSAGE_LIMITS;
       const limits = linkedPeerLimits(requested, shell);
+      const waiting = {
+        ...managed,
+        ...waking,
+        ...(input.assignmentContext ? { assignmentContext: input.assignmentContext } : {}),
+        messageId,
+        text: input.text,
+        replyTo: input.replyTo ?? input.sender.id,
+        ...(input.replyPath ? { replyPath: input.replyPath } : {}),
+        ...revision,
+        queuedAt: createdAt,
+        sender: input.sender,
+      };
+      // With a baseline, the queue first asks the machine whether it already arrived.
+      const attempted = { ...waiting, baselineTurnId: view.latestTurn?.turnId ?? null };
+      if (input.leaving)
+        yield* input
+          .leaving(
+            messageId,
+            answering
+              ? undefined
+              : userDecision
+                ? { ...waiting, decision: userDecision }
+                : input.peer
+                  ? {
+                      ...waiting,
+                      ...(input.peerMessageLimits ? { peerMessageLimits: limits } : {}),
+                      ...(input.replyTo === null ? { noResult: true as const } : {}),
+                    }
+                  : attempted,
+          )
+          .pipe(Effect.mapError(storeFailed));
       if (input.peer) {
         if (view.settledAt != null) return yield* refused(settledPeer(latest));
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
@@ -3062,21 +3100,7 @@ const make = Effect.gen(function* () {
                   : {
                       ...current,
                       queuedSends: [
-                        {
-                          ...managed,
-                          ...waking,
-                          ...(input.assignmentContext
-                            ? { assignmentContext: input.assignmentContext }
-                            : {}),
-                          messageId,
-                          text: input.text,
-                          replyTo: input.replyTo ?? input.sender.id,
-                          ...(input.replyPath ? { replyPath: input.replyPath } : {}),
-                          ...revision,
-                          queuedAt: createdAt,
-                          sender: input.sender,
-                          baselineTurnId: view.latestTurn?.turnId ?? null,
-                        },
+                        attempted,
                         ...(wakes ? supersede(current, latest, wakes) : current).queuedSends,
                       ],
                     },

@@ -60,6 +60,7 @@ import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { withSendDeadline } from "../../../agentMachines/patientShell.ts";
 import { writeDeliveryReport } from "../../../orchestration/deliveryReport.ts";
 import { callManagerHome } from "../agents/placedManagerClient.ts";
+import { PlacedManagerAuthority } from "../agents/placedManagerAuthority.ts";
 import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
 import { UNBOUND_ANSWER } from "../../../reach/placedManagerProtocol.ts";
 import { AgentListResult, AgentReadResult } from "../agents/tools.ts";
@@ -142,6 +143,7 @@ import {
   releaseInstruction,
 } from "./instructionClaim.ts";
 import { makeInstructionLookup } from "./instructionLookup.ts";
+import { type OpenSend, openSend, untrackedSend } from "./openSends.ts";
 import {
   PeerAmbiguousError,
   PeerBudgetExhaustedError,
@@ -413,6 +415,38 @@ const make = Effect.gen(function* () {
           ),
         )
       : Effect.fail(instructionDenied("Cannot verify the coordinator request."));
+
+  /**
+   * Keeps this send on record until the caller's scope closes. The machine of a placed
+   * manager has its own record and report for what the manager sends through its home.
+   */
+  const trackSend = (
+    sender: OrchestrationThreadShell,
+    target: { readonly id: ThreadId; readonly title: string },
+    text: string,
+  ) =>
+    Effect.gen(function* () {
+      if (!sql || Option.isSome(yield* Effect.serviceOption(PlacedManagerAuthority)))
+        return untrackedSend;
+      return yield* openSend(
+        sql,
+        remote.get,
+        (detail) => new ThreadSendFailedError({ detail, cause: new Error(detail) }),
+        {
+          sender: sender.id,
+          turnId: sender.session?.activeTurnId ?? null,
+          target: target.id,
+          label: target.title,
+          text,
+        },
+      ).pipe(
+        Effect.provideService(Crypto.Crypto, crypto),
+        Effect.catchIf(
+          (error) => error._tag !== "ThreadSendFailedError",
+          (error) => toSendFailure(Effect.fail(error)),
+        ),
+      );
+    });
 
   const releaseRefused = (sender: ThreadId, reservation: { key: EventId; turnId: TurnId }) =>
     toSendFailure(releaseInstruction(engine, sender, reservation.key, reservation.turnId));
@@ -1692,6 +1726,11 @@ const make = Effect.gen(function* () {
     const target = { kind: "remote", record } as const;
     const continues = !!input.followUp || input.message === resumeAssignment;
     const answers = input.as === "answer" && !continues;
+    const open = yield* trackSend(
+      sender,
+      { id: ThreadId.make(record.threadId), title: record.title },
+      input.message,
+    );
     const reply = yield* resolveReply(sender, ThreadId.make(record.threadId), record.title, {
       instruction:
         sql &&
@@ -1710,15 +1749,17 @@ const make = Effect.gen(function* () {
       intent: input.threadId === record.threadId && continues ? "resume" : undefined,
     });
     if (scope && reply.claim) {
-      const sent = yield* sendPeer(scope, target, input.message, false, reply);
+      const sent = yield* sendPeer(scope, target, input.message, false, { reply, open });
       return sentPeer(sent);
     }
     const { queued, dropped } = yield* pastCancel(
       sender,
       record,
       input.message,
+      open,
       remote
         .send(record, {
+          leaving: open.leaving,
           ...reply.route,
           ...(reply.instruction
             ? {
@@ -1752,7 +1793,7 @@ const make = Effect.gen(function* () {
       deliveredAs: deliveredAs(reply, true, continues),
       ...(dropped ? { dropped } : {}),
     };
-  });
+  }, Effect.scoped);
 
   /**
    * A cancelled tool call must not cut a hand-over in half, or lose its outcome.
@@ -1762,6 +1803,7 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     record: RemoteAgentRecord,
     message: string,
+    open: OpenSend,
     send: Effect.Effect<A, E, R>,
   ) =>
     Effect.gen(function* () {
@@ -1788,11 +1830,13 @@ const make = Effect.gen(function* () {
           Effect.logWarning("delivery report not written", { cause: String(cause) }),
         ),
       );
+      open.detach();
       yield* Effect.forkDetach(
         send.pipe(
           Effect.onExit((exit) => Deferred.done(outcome, exit)),
           Effect.exit,
           Effect.andThen(Effect.suspend(() => (cancelled ? report : Effect.void))),
+          Effect.ensuring(open.close),
         ),
       );
       return yield* Deferred.await(outcome).pipe(
@@ -2283,6 +2327,7 @@ const make = Effect.gen(function* () {
     claimed: Extract<Reply, { claim: unknown }> | undefined,
     mine: Instruction | undefined,
     spoken: Spoken | undefined,
+    open: OpenSend,
     /** Wraps the delivery itself, so its caller knows whether the message may have left. */
     leaving: <A, E extends object, R>(
       delivery: Effect.Effect<A, E, R>,
@@ -2472,8 +2517,10 @@ const make = Effect.gen(function* () {
         sender,
         record,
         message,
+        open,
         remote
           .send(record, {
+            leaving: open.leaving,
             ...reply.route,
             text: reply.completedAnswer ? assignmentAnswer(text) : text,
             sender: { id: sender.id, title: sender.title },
@@ -2686,6 +2733,7 @@ const make = Effect.gen(function* () {
       ...reply.route,
       ...(sender.title.trim().length > 0 ? { threadTitle: sender.title } : {}),
     };
+    yield* toSendFailure(open.leaving(id));
     yield* toSendFailure(
       // An answer always takes the held path: one command id, so two calls at
       // once cannot both deliver.
@@ -2762,9 +2810,11 @@ const make = Effect.gen(function* () {
     target: PeerTarget,
     message: string,
     notify: boolean,
-    claimed?: Extract<Reply, { claim: unknown }>,
+    /** From cp_thread_send, which already keeps this send on record. */
+    prepared?: { readonly reply: Extract<Reply, { claim: unknown }>; readonly open: OpenSend },
   ) {
     const { sender } = scope;
+    const claimed = prepared?.reply;
     const agent =
       target.kind === "local"
         ? {
@@ -2781,6 +2831,9 @@ const make = Effect.gen(function* () {
             }
           : undefined;
     const mine = agent && ownWords(scope, agent, agent.creator, message);
+    // The home of a placed agent has its own record of what is sent through it.
+    const open =
+      prepared?.open ?? (agent ? yield* trackSend(sender, agent, message) : untrackedSend);
     const placed =
       target.kind === "home" && sql ? yield* verifiedRemoteManager(sql, sender.id) : undefined;
     const spoken = claimed
@@ -2796,20 +2849,29 @@ const make = Effect.gen(function* () {
             )
           : undefined;
     let left = false;
-    return yield* deliverPeer(scope, target, message, notify, claimed, mine, spoken, (delivery) =>
-      Effect.suspend(() => {
-        left = true;
-        return delivery;
-      }).pipe(
-        // Here, not below: a cancelled tool call no longer waits for the outcome.
-        Effect.tapError((error) =>
-          spoken && provenUnsent(error) ? releaseRevision(sender.id, spoken) : Effect.void,
+    return yield* deliverPeer(
+      scope,
+      target,
+      message,
+      notify,
+      claimed,
+      mine,
+      spoken,
+      open,
+      (delivery) =>
+        Effect.suspend(() => {
+          left = true;
+          return delivery;
+        }).pipe(
+          // Here, not below: a cancelled tool call no longer waits for the outcome.
+          Effect.tapError((error) =>
+            spoken && provenUnsent(error) ? releaseRevision(sender.id, spoken) : Effect.void,
+          ),
         ),
-      ),
     ).pipe(
       Effect.tapError(() => (spoken && !left ? releaseRevision(sender.id, spoken) : Effect.void)),
     );
-  });
+  }, Effect.scoped);
 
   /** A first message no turn has adopted yet reads as starting. */
   const peerPhase = (
@@ -3388,6 +3450,7 @@ const make = Effect.gen(function* () {
           )
             instruction = step ?? { by: "coordinator", text };
         }
+        const open = yield* trackSend(sender.value, target, text);
         const reply = yield* resolveReply(sender.value, target.id, target.title, {
           instruction,
           answers,
@@ -3534,6 +3597,7 @@ const make = Effect.gen(function* () {
           attachments: [],
           source,
         };
+        yield* toSendFailure(open.leaving(messageId));
         const receipt = yield* toSendFailure(
           engine
             .dispatch(
@@ -3598,7 +3662,7 @@ const make = Effect.gen(function* () {
           queued: event.type === "thread.message-sent",
           deliveredAs: as,
         };
-      }).pipe((call) => withSendDeadline(call)),
+      }).pipe(Effect.scoped, (call) => withSendDeadline(call)),
 
     cp_agent_receipt: (input) =>
       Effect.gen(function* () {
