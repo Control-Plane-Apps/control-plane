@@ -4674,6 +4674,69 @@ describe("launches nobody confirmed", () => {
     );
   });
 
+  it.effect("reports each unanswered retry to the same receiver, once per attempt", () => {
+    const h = harness({
+      beforeDispatch: () => noAnswer,
+      replayPush: true,
+      beforeAppend: receipts(),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        for (const told of [[STANDING], [STANDING, STANDING]]) {
+          yield* startStanding;
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* poll;
+          yield* poll;
+          expect(reports(h)).toEqual(told);
+        }
+      }),
+    );
+  });
+
+  for (const [age, createdAt] of [
+    ["the same time", TEST_NOW],
+    ["an earlier time", "1969-12-31T00:00:00.000Z"],
+  ] as const)
+    it.effect(`never calls a thread it found there unsent: created at ${age}`, () => {
+      const asked: Array<string> = [];
+      const h = harness({
+        beforeDispatch: (command) => {
+          asked.push(command.type);
+          // The other machine refuses to stop a thread with another creation time.
+          return "agentLifecycle" in command && command.agentLifecycle?.createdAt !== createdAt
+            ? Effect.fail(new PeerError({ kind: "turn-refused", detail: "Not that thread." }))
+            : Effect.void;
+        },
+      });
+      return h.run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          // This home lost its record of the start that made this running thread.
+          const thread = makePeerThread("remote-1", {
+            createdAt,
+            session: { status: "running", activeTurnId: "turn-1" } as never,
+          });
+          h.peer.threads.set("remote-1", thread);
+          expect((yield* Effect.flip(launch)).detail).toContain("already on Mac Mini");
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* poll;
+          yield* poll;
+          expect(yield* saved).toMatchObject({ state: "pending", createAttempted: true });
+          expect(h.pushes()).toEqual([]);
+          h.peer.threads.delete("remote-1");
+          expect((yield* Effect.flip(remote.read(yield* saved, 1))).detail).toContain(
+            "Control Plane does not know whether Pricing started.",
+          );
+          h.peer.threads.set("remote-1", thread);
+          const stop = yield* Effect.exit(remote.stop(yield* saved, { archive: false }));
+          expect(asked).toEqual(["thread.session.stop"]);
+          // A refused Stop is an error, never a claim that it stopped.
+          expect(Exit.isSuccess(stop)).toBe(createdAt === TEST_NOW);
+          expect((yield* saved).state).toBe(createdAt === TEST_NOW ? "settled" : "pending");
+        }),
+      );
+    });
+
   for (const refuses of ["its receiver", "everyone"] as const)
     it.effect(`does not repeat a report refused by ${refuses}`, () => {
       const tried: Array<string> = [];

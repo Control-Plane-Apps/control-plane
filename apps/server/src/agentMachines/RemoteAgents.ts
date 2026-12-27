@@ -1808,15 +1808,25 @@ const make = Effect.gen(function* () {
       );
       const peerProject = peerShell.projects.find((entry) => entry.id === record.peerProjectId);
       const alreadyThere = peerShell.threads.some((t) => t.id === record.threadId);
-      // This home lost its record of an earlier start. Keep this one, so a retry
-      // stays on that machine.
-      if (alreadyThere && !possiblyDispatched) attempt.sent = true;
+      if (alreadyThere && !possiblyDispatched) {
+        // This home lost its record of an earlier start. Keep this one as attempted, so
+        // a retry stays on that machine and nothing later says that nothing was sent.
+        attempt.sent = true;
+        yield* store
+          .update(record.threadId, (current) =>
+            samePlacement(current, record) ? { ...current, createAttempted: true } : current,
+          )
+          .pipe(Effect.mapError(storeFailed));
+        return yield* new RemoteAgentError({
+          detail: `The thread of ${record.title} is already on ${record.machineLabel}, but this machine has no record of starting it. Check there before launching it again, or the same work may run twice.`,
+        });
+      }
       if (
         !peerProject ||
         peerProject.assistant?.archivedAt != null ||
         peerProject.assistant?.retiredAt != null ||
         (record.manager && peerProject.assistant != null) ||
-        (alreadyThere && (!possiblyDispatched || !livePlacement(peerShell, record)))
+        (alreadyThere && !livePlacement(peerShell, record))
       )
         return yield* placementChanged();
       if (record.requiredModel && peerShell.projectRequiredModel !== true) {

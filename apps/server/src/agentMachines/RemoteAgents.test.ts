@@ -961,10 +961,15 @@ describe("RemoteAgents.reserve and start", () => {
         // This home lost its record of an earlier start with the same request.
         const { record } = yield* remote.reserve(input);
         peer.threads.set(record.threadId, makePeerThread(record.threadId));
-        yield* Effect.flip(remote.start(input, record));
+        expect((yield* Effect.flip(remote.start(input, record))).detail).toBe(
+          "The thread of Pricing is already on Mac Mini, but this machine has no record of starting it. Check there before launching it again, or the same work may run twice.",
+        );
         expect(peer.commands).toEqual([]);
         // It pins the next try to that machine, so the work cannot start on another one.
-        expect(yield* remote.get(record.threadId)).toEqual(Option.some(record));
+        // The launcher has its answer, so there is nothing to report later.
+        expect(yield* remote.get(record.threadId)).toEqual(
+          Option.some({ ...record, createAttempted: true }),
+        );
       }),
     );
   });
