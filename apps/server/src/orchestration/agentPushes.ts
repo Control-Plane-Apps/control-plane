@@ -668,8 +668,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 
   // Every row pendingDelivery can accept: no start yet, or a push whose start
   // failed. This only narrows the search, so each query still applies
-  // isDelivery and pendingDelivery. Join it first, with CROSS JOIN, or SQLite
-  // may go back to reading every message.
+  // isDelivery and pendingDelivery. Join these ids, the messages, then the
+  // threads, in that order with CROSS JOIN, or SQLite may repeat the search for
+  // every thread. NOT INDEXED still finds a message by rowid, and stops SQLite
+  // from reading every message when its statistics are old.
   const heldCandidates = (threadIds: Fragment) => sql`(
     ${unstarted(threadIds)}
     UNION
@@ -691,8 +693,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              0 AS "handled",
              r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
       FROM ${heldCandidates(liveThreads(projectId))} held
-      CROSS JOIN projection_thread_messages m ON m.rowid = held.id
-      JOIN projection_threads r ON r.thread_id = m.thread_id
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
         AND ${isDelivery}
         AND ${pendingDelivery({ projectId })}
@@ -733,8 +735,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
              0 AS "handled",
              r.runtime_mode AS "runtimeMode", r.interaction_mode AS "interactionMode"
       FROM ${heldCandidates(sql`SELECT ${threadId}`)} held
-      CROSS JOIN projection_thread_messages m ON m.rowid = held.id
-      JOIN projection_threads r ON r.thread_id = m.thread_id
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE m.thread_id = ${threadId} AND m.message_id GLOB ${pushPattern} AND ${isDelivery}
         AND (${pendingDelivery({ threadId })} OR (${notStarted} AND (
           SELECT result_sequence FROM orchestration_command_receipts
@@ -759,9 +761,9 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     execute: ({ projectId, since }) => sql`
       SELECT m.thread_id AS "threadId", r.title, m.message_id AS "messageId", m.text,
              json_extract(m.source_json, '$.threadId') AS "senderId"
-      FROM projection_threads r
-      JOIN (${unstarted(liveThreads(projectId))} LIMIT -1) u ON u.thread_id = r.thread_id
-      CROSS JOIN projection_thread_messages m ON m.rowid = u.id
+      FROM (${unstarted(liveThreads(projectId))}) u
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = u.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.project_id = ${projectId} AND r.deleted_at IS NULL AND r.archived_at IS NULL
         AND m.created_at > ${since} AND m.role = 'user' AND m.message_id GLOB ${sendPattern}
         AND json_extract(m.source_json, '$.kind') = 'agent'
@@ -787,7 +789,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     execute: ({ threadId }) => sql`
       SELECT EXISTS (
         SELECT 1 FROM ${heldCandidates(sql`SELECT ${threadId}`)} held
-        CROSS JOIN projection_thread_messages m ON m.rowid = held.id
+        CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
         WHERE ${isDelivery} AND ${pendingDelivery({ threadId })}
       ) AS "held"
     `,
@@ -800,8 +802,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       FROM ${heldCandidates(sql`
         SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL
       `)} held
-      CROSS JOIN projection_thread_messages m ON m.rowid = held.id
-      JOIN projection_threads r ON r.thread_id = m.thread_id
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = held.id
+      CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
       WHERE r.deleted_at IS NULL AND r.archived_at IS NULL AND ${isDelivery} AND ${pendingDelivery({})}
     `,
   });
