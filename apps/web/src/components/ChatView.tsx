@@ -403,8 +403,8 @@ import {
 } from "../lib/composerContextRecords";
 import {
   desktopUpdateBarrier,
-  isQueuedMessageDue,
   latestCompletedToolActivityId,
+  mayQueuedMessageLeave,
   type QueuedComposerMessage,
   retireConfirmedRetries,
   useQueuedMessages,
@@ -9770,7 +9770,7 @@ export default function ChatView(props: ChatViewProps) {
   useEffect(() => {
     if (!nextQueuedMessage || isSendBusy || queueBlockedByPendingRequest || queueSendGate) return;
     if (sendInFlightRef.current) return;
-    if (!isQueuedMessageDue({ message: nextQueuedMessage, phase, latestToolActivityId })) return;
+    if (!mayQueuedMessageLeave({ message: nextQueuedMessage, phase, latestToolActivityId })) return;
     sendQueuedMessage(nextQueuedMessage);
   }, [
     isSendBusy,

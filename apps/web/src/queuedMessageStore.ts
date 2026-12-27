@@ -10,6 +10,7 @@ import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
 } from "./composerDraftStore";
+import { signInMark } from "./environments/primary/signInMark";
 import type { TerminalContextDraft } from "./lib/terminalContext";
 import { randomUUID } from "./lib/utils";
 import type { ReviewCommentContext } from "./reviewCommentContext";
@@ -206,6 +207,14 @@ export function isQueuedMessageDue(input: {
     input.message.queuedAfterToolActivityId !== undefined &&
     input.latestToolActivityId !== input.message.queuedAfterToolActivityId
   );
+}
+
+/** Whether a due message may leave by itself. One queued under an earlier sign-in never does. */
+export function mayQueuedMessageLeave(
+  input: Parameters<typeof isQueuedMessageDue>[0],
+  signIn: Pick<typeof signInMark, "isCurrent"> = signInMark,
+): boolean {
+  return isQueuedMessageDue(input) && signIn.isCurrent();
 }
 
 export function useQueuedMessages(threadKey: string): QueuedComposerMessage[] {

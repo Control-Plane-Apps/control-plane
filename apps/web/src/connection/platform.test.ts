@@ -14,6 +14,7 @@ import {
   primaryRegistrationToRetainAfterTopologyRead,
   provisionDesktopSshEnvironment,
   readPrimaryEnvironmentTargetResult,
+  requireCurrentSignIn,
   secondaryRegistrationsToRetainAfterTopologyRead,
   secondaryBearerExpiresAtEpochMs,
   secondaryBearerRefreshAtEpochMs,
@@ -222,4 +223,15 @@ describe("primary topology cache", () => {
       }),
     ).toBeUndefined();
   });
+});
+
+describe("requireCurrentSignIn", () => {
+  it.effect("stops a page left from an earlier sign-in from connecting", () =>
+    Effect.gen(function* () {
+      yield* requireCurrentSignIn({ isCurrent: () => true });
+      const error = yield* Effect.flip(requireCurrentSignIn({ isCurrent: () => false }));
+      // Transient, so the page connects again if the server refuses the new code.
+      expect(error._tag).toBe("ConnectionTransientError");
+    }),
+  );
 });

@@ -43,6 +43,9 @@ export function createSignInMark(storage: () => MarkStorage) {
     try {
       storage().setItem(STORAGE_KEY, newMark());
     } catch {
+      // Handled below, like storage that accepts a value without keeping it.
+    }
+    if (read() === null) {
       blocked = true;
       current = newMark();
     }
@@ -52,6 +55,12 @@ export function createSignInMark(storage: () => MarkStorage) {
 
   return {
     page,
+    /**
+     * Whether this page's sign-in still stands. False from before a new pairing
+     * code is sent, in every tab, so a page that has not loaded again yet can
+     * stop itself from acting under the new sign-in.
+     */
+    isCurrent: () => read() === page,
     /** Whether this browser signed in anew since this page loaded, here or in another tab. */
     hasNewSignIn: () => {
       const mark = read();

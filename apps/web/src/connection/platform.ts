@@ -48,6 +48,7 @@ import { hasPrimarySession } from "../environments/primary/auth";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import { primaryEnvironmentHttpLayer } from "../environments/primary/httpLayer";
 import { primaryServerKey, primaryStartup } from "../environments/primary/primaryStartup";
+import { signInMark } from "../environments/primary/signInMark";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -111,6 +112,20 @@ const startupCheckOutlastedAttempt = Stream.fromEffect(
     );
   }),
 );
+
+/** Keeps a page left from an earlier sign-in from connecting under the new one. */
+export function requireCurrentSignIn(signIn: Pick<typeof signInMark, "isCurrent">) {
+  return Effect.suspend(() =>
+    signIn.isCurrent()
+      ? Effect.void
+      : Effect.fail(
+          new ConnectionTransientError({
+            reason: "remote-unavailable",
+            detail: "This browser is signing in again.",
+          }),
+        ),
+  );
+}
 
 const wakeupsLayer = Wakeups.layer({
   changes: Stream.merge(
@@ -242,6 +257,7 @@ const capabilitiesLayer = Layer.effectContext(
     const primaryAuth = PrimaryEnvironmentAuth.of({
       // Every primary connection starts here, so none opens before the check passes.
       bearerToken: Effect.promise(primaryStartup.allowed).pipe(
+        Effect.andThen(requireCurrentSignIn(signInMark)),
         Effect.andThen(
           Effect.tryPromise({
             try: readDesktopPrimaryBearerToken,

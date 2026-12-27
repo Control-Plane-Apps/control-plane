@@ -30,6 +30,40 @@ describe("signInMark", () => {
     expect(openSaved(bob.page, sealSaved(alice.page, "late"))).toBeNull();
   });
 
+  it("cuts off a second open tab from before the code is sent", () => {
+    const load = browser();
+    const pairing = load();
+    const other = load();
+    const change = pairing.begin();
+    expect(other.isCurrent()).toBe(false);
+    change.accepted();
+    expect(other.isCurrent()).toBe(false);
+    expect(other.hasNewSignIn()).toBe(true);
+
+    const reloaded = load();
+    expect(reloaded.isCurrent()).toBe(true);
+    // Neither side can open what the other saves.
+    expect(openSaved(reloaded.page, sealSaved(other.page, "old"))).toBeNull();
+    expect(openSaved(other.page, sealSaved(reloaded.page, "new"))).toBeNull();
+  });
+
+  it("lets every tab go on when the server refuses the code", () => {
+    const load = browser();
+    const pairing = load();
+    const other = load();
+    pairing.begin().refused();
+    expect(pairing.isCurrent()).toBe(true);
+    expect(other.isCurrent()).toBe(true);
+  });
+
+  it("shows nothing saved when storage does not keep the mark", () => {
+    const load = () => createSignInMark(() => ({ getItem: () => null, setItem: () => {} }));
+    const page = load();
+    expect(page.isCurrent()).toBe(true);
+    expect(page.hasNewSignIn()).toBe(false);
+    expect(openSaved(load().page, sealSaved(page.page, "old"))).toBeNull();
+  });
+
   it("never opens content that does not say which sign-in saved it", () => {
     const load = browser();
     const page = load();
