@@ -214,14 +214,16 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
   options: RpcSession.RpcSessionOptions = {},
 ) {
   const sockets: TestWebSocket[] = [];
-  const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url) => {
+  const socketOptions: Array<Socket.WebSocketConstructorOptions | undefined> = [];
+  const constructorLayer = Layer.succeed(Socket.WebSocketConstructor, (url, options) => {
     const socket = new TestWebSocket(url);
+    socketOptions.push(options);
     sockets.push(socket);
     return socket as unknown as globalThis.WebSocket;
   });
   const layer = RpcSession.layerWithOptions(options).pipe(Layer.provide(constructorLayer));
   const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
-  return { factory, sockets };
+  return { factory, sockets, socketOptions };
 });
 
 const awaitSocket = Effect.fn("TestRpcSessionFactory.awaitSocket")(function* (
@@ -287,6 +289,55 @@ const publishConfigEvents = Effect.fn("TestRpcSessionFactory.publishConfigEvents
 });
 
 describe("RpcSessionFactory", () => {
+  it.effect("sends the bearer credential only in the upgrade header", () =>
+    Effect.gen(function* () {
+      const { factory, sockets, socketOptions } = yield* makeFactory();
+      const session = yield* factory.connect({
+        ...PREPARED,
+        socketUrl: "wss://environment.example.test/ws",
+        socketUpgrade: {
+          bearerToken: "bearer-token",
+          ticketSocketUrl: Effect.die("The session must not ask for a ticket."),
+        },
+      });
+      const socket = yield* awaitSocket(sockets);
+      expect(socket.url).toBe("wss://environment.example.test/ws");
+      expect(socketOptions).toEqual([{ headers: { authorization: "Bearer bearer-token" } }]);
+      socket.open();
+      yield* session.opened!;
+    }),
+  );
+
+  it.effect("reports a refused bearer upgrade without the credential", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect({
+        ...PREPARED,
+        socketUpgrade: { bearerToken: "bearer-token", ticketSocketUrl: Effect.die("unused") },
+      });
+      const failure = yield* Effect.forkChild(Effect.flip(session.opened!));
+      const socket = yield* awaitSocket(sockets);
+      socket.close(1006);
+      const error = yield* Fiber.join(failure);
+      expect(error._tag).toBe("ConnectionTransientError");
+      expect(error.detail).not.toContain("bearer-token");
+    }),
+  );
+
+  it.effect("gives up on a silent bearer upgrade after five seconds", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect({
+        ...PREPARED,
+        socketUpgrade: { bearerToken: "bearer-token", ticketSocketUrl: Effect.die("unused") },
+      });
+      const failure = yield* Effect.forkChild(Effect.flip(session.opened!));
+      yield* awaitSocket(sockets);
+      yield* TestClock.adjust("5 seconds");
+      expect((yield* Fiber.join(failure))._tag).toBe("ConnectionTransientError");
+    }),
+  );
+
   it.effect("owns one scoped websocket attempt and exposes readiness and closure", () =>
     Effect.gen(function* () {
       const { factory, sockets } = yield* makeFactory();

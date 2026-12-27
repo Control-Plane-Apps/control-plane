@@ -65,7 +65,12 @@ export const watchDiscoveredCompatibility = Effect.fn("connection.watchDiscovere
   },
 );
 
-export function layerWithOptions(options: RpcSession.RpcSessionOptions) {
+export interface ConnectionLayerOptions extends RpcSession.RpcSessionOptions {
+  /** This platform's WebSocket constructor accepts `{ headers }`. */
+  readonly socketUpgradeHeaders?: boolean;
+}
+
+export function layerWithOptions({ socketUpgradeHeaders, ...options }: ConnectionLayerOptions) {
   const driverLayer = ConnectionDriver.layer.pipe(
     Layer.provide(Layer.mergeAll(ConnectionResolver.layer, RpcSession.layerWithOptions(options))),
   );
@@ -90,7 +95,16 @@ export function layerWithOptions(options: RpcSession.RpcSessionOptions) {
   );
   return connectionStartupLayer.pipe(
     Layer.provideMerge(connectionServicesLayer),
-    Layer.provideMerge(RemoteEnvironmentAuthorization.layer),
+    Layer.provideMerge(
+      RemoteEnvironmentAuthorization.layer.pipe(
+        Layer.provide(
+          Layer.succeed(
+            RemoteEnvironmentAuthorization.SocketUpgradeHeaders,
+            socketUpgradeHeaders === true,
+          ),
+        ),
+      ),
+    ),
   );
 }
 

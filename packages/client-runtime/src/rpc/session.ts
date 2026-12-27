@@ -44,6 +44,9 @@ import {
 import { environmentMismatchError } from "../connection/errors.ts";
 
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
+// A server that accepts the bearer header answers the upgrade within a few
+// round trips. Leave the ticket fallback most of the setup time.
+const BEARER_UPGRADE_OPEN_TIMEOUT = "5 seconds";
 
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
@@ -51,6 +54,8 @@ export interface RpcSession {
   readonly subscribeServerConfig: (
     input: ServerConfigSubscriptionInput,
   ) => ServerConfigSubscription;
+  /** Resolves once the server accepts the upgrade. Test doubles can omit it. */
+  readonly opened?: Effect.Effect<void, ConnectionAttemptError>;
   readonly ready: Effect.Effect<void, ConnectionAttemptError>;
   readonly probe: Effect.Effect<void, ConnectionAttemptError>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
@@ -197,10 +202,19 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Effect.asVoid,
       ),
     });
+    const upgrade = connection.socketUpgrade;
     const liveness = yield* Socket.makeWebSocket(connection.socketUrl, {
-      openTimeout: SOCKET_OPEN_TIMEOUT,
+      openTimeout: upgrade === undefined ? SOCKET_OPEN_TIMEOUT : BEARER_UPGRADE_OPEN_TIMEOUT,
     }).pipe(
-      Effect.provideService(Socket.WebSocketConstructor, webSocketConstructor),
+      Effect.provideService(
+        Socket.WebSocketConstructor,
+        upgrade === undefined
+          ? webSocketConstructor
+          : (url) =>
+              webSocketConstructor(url, {
+                headers: { authorization: `Bearer ${upgrade.bearerToken}` },
+              }),
+      ),
       Effect.flatMap((socket) => makeSocketLiveness(socket)),
     );
     const socketLayer = Layer.succeed(Socket.Socket, liveness.socket);
@@ -394,6 +408,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       client: protocolClient,
       initialConfig,
       subscribeServerConfig,
+      opened: Effect.raceFirst(Deferred.await(connected), Deferred.await(disconnected)),
       ready: Deferred.await(connected).pipe(
         Effect.andThen(initialConfig),
         Effect.asVoid,

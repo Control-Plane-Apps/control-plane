@@ -316,6 +316,48 @@ describe("ConnectionResolver", () => {
     }),
   );
 
+  it.effect("passes the bearer upgrade on with the protocol on both socket addresses", () =>
+    Effect.gen(function* () {
+      const target = new BearerConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        connectionId: "bearer-upgrade",
+        label: "Remote",
+      });
+      const profile = new BearerConnectionProfile({
+        connectionId: target.connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: target.label,
+        ...ENDPOINT,
+      });
+      const brokerLayer = yield* makeDependencies({
+        credentials: [
+          [target.connectionId, new BearerConnectionCredential({ token: "bearer-token" })],
+        ],
+        authorizeBearer: (input) => {
+          expect(input.allowSocketUpgrade).toBe(true);
+          return Effect.succeed({
+            environmentId: input.expectedEnvironmentId,
+            label: target.label,
+            httpBaseUrl: input.httpBaseUrl,
+            socketUrl: "wss://environment.example.test/ws",
+            httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
+            socketUpgrade: {
+              bearerToken: input.bearerToken,
+              ticketSocketUrl: Effect.succeed("wss://environment.example.test/ws?wsTicket=t"),
+            },
+          });
+        },
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+      const prepared = yield* broker.prepare(catalogEntry(target, Option.some(profile)));
+      const protocol = `orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}`;
+      expect(prepared.socketUrl).toBe(`wss://environment.example.test/ws?${protocol}`);
+      expect(yield* prepared.socketUpgrade!.ticketSocketUrl).toBe(
+        `wss://environment.example.test/ws?wsTicket=t&${protocol}`,
+      );
+    }),
+  );
+
   it.effect("prepares relay connections with the authorized endpoint and credentials", () =>
     Effect.gen(function* () {
       const target = new RelayConnectionTarget({

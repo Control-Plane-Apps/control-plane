@@ -171,6 +171,7 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       wsBaseUrl: profile.wsBaseUrl,
       bearerToken: credential.token,
       connectionMethod: "direct",
+      allowSocketUpgrade: true,
     });
     return {
       prepared: {
@@ -178,6 +179,9 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
         label: authorized.label,
         httpBaseUrl: authorized.httpBaseUrl,
         socketUrl: authorized.socketUrl,
+        ...(authorized.socketUpgrade === undefined
+          ? {}
+          : { socketUpgrade: authorized.socketUpgrade }),
         httpAuthorization: authorized.httpAuthorization,
         target,
       },
@@ -368,7 +372,20 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    return { ...prepared, socketUrl: appendOrchestrationProtocol(prepared.socketUrl) };
+    return {
+      ...prepared,
+      socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+      ...(prepared.socketUpgrade === undefined
+        ? {}
+        : {
+            socketUpgrade: {
+              ...prepared.socketUpgrade,
+              ticketSocketUrl: prepared.socketUpgrade.ticketSocketUrl.pipe(
+                Effect.map(appendOrchestrationProtocol),
+              ),
+            },
+          }),
+    };
   });
 
   return ConnectionResolver.of({ prepare });

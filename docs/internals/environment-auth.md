@@ -26,7 +26,11 @@ implement a general-purpose OAuth authorization server.
 
 Bearer and DPoP clients obtain short-lived WebSocket tickets through authenticated
 HTTP so long-lived tokens stay out of socket URLs. Browser sessions can
-authenticate the upgrade with their cookie. A successful handshake grants no
+authenticate the upgrade with their cookie. The mobile app saves the ticket
+request by sending its bearer token in the upgrade's `Authorization` header, only
+after the environment check and only to the address that check covered. A failed
+upgrade hides the server's reason, so the app then asks for a ticket once, which
+reports it. A successful handshake grants no
 extra authority: [every RPC declares a required
 scope](../../apps/server/src/auth/RpcAuthorization.ts).
 
