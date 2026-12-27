@@ -674,16 +674,19 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
       : null;
   });
 
-  const failSession = Effect.fnUntraced(function* (row: WaitingRow, lastError: string) {
+  /** Without an error, the session waits for the message that was just sent again. */
+  const setSession = Effect.fnUntraced(function* (row: WaitingRow, lastError: string | null) {
     const { threadId } = row;
     const createdAt = yield* nowIso;
     yield* engine.dispatch({
       type: "thread.session.set",
-      commandId: CommandId.make(`cp-waiting-session:${row.sequence}`),
+      commandId: CommandId.make(
+        `${lastError === null ? "cp-waiting-starting" : "cp-waiting-session"}:${row.sequence}`,
+      ),
       threadId,
       session: {
         threadId,
-        status: "error",
+        status: lastError === null ? "starting" : "error",
         providerName: row.providerName,
         ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
         runtimeMode: row.runtimeMode ?? "full-access",
@@ -719,7 +722,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
     if (reason !== null) {
       // A home reads from the session that a start failed. A Stop stays a Stop.
       if (row.unanswered && !deferred && stopped === null && row.settledAt === null)
-        yield* failSession(row, reason);
+        yield* setSession(row, reason);
       return yield* report(row, source, message.text, reason);
     }
 
@@ -733,7 +736,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
         row.sessionStatus === "running" ||
         row.sessionStatus === "starting")
     ) {
-      yield* failSession(row, ENDED_BY_RESTART.replaced);
+      yield* setSession(row, ENDED_BY_RESTART.replaced);
       settled.add(threadId);
     }
     const { messageId: _, threadId: __, createdAt: ___, ...request } = start;
@@ -756,6 +759,12 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
         { resendsWaitingStart: true },
       )
       .pipe(
+        // A linked home that still read the restart's error here would report a failure.
+        Effect.tap(() =>
+          !deferred && row.sessionStatus !== null && messageId.startsWith("cp-remote-send:")
+            ? setSession(row, null)
+            : Effect.void,
+        ),
         Effect.catch((error) =>
           report(
             row,

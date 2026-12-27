@@ -870,6 +870,8 @@ export const make = Effect.gen(function* () {
   const [attempts] = yield* sql<{ last: number }>`
     SELECT coalesce(max(rowid), 0) AS last FROM provider_restart_attempts`;
   const earlierAttempts = attempts?.last ?? 0;
+  /** Starts, by sequence, that a restart left waiting and this server has not decided on yet. */
+  const putAside = new Set<number>();
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const getThread = (threadId: ThreadId) =>
     threads.getById({ threadId }).pipe(Effect.map(Option.getOrNull));
@@ -1746,7 +1748,7 @@ export const make = Effect.gen(function* () {
     if (assistant?.archivedAt != null) return;
     if (assistant != null) {
       const project = { id: projectId, title: row.title, assistant };
-      for (const owed of yield* queries.listOwedResults(projectId)) {
+      for (const owed of yield* queries.listOwedResults(projectId, putAside)) {
         yield* deliverResult(project, owed, terminals).pipe(
           warnOnFailure("agent result not delivered", {
             agentThreadId: owed.agentThreadId,
@@ -1828,8 +1830,10 @@ export const make = Effect.gen(function* () {
   // Waiting messages to and from threads whose interrupted turn continues first.
   const deferredStarts: DeferredStarts = new Map();
   const keepDeferred = (later: DeferredStarts) => {
-    for (const [threadId, starts] of later)
+    for (const [threadId, starts] of later) {
       deferredStarts.set(threadId, new Set([...(deferredStarts.get(threadId) ?? []), ...starts]));
+      for (const start of starts) putAside.add(start);
+    }
   };
   const recoverStarts = (
     scope: Pick<Parameters<typeof recoverWaitingStarts>[0], "live" | "deferred">,
@@ -1874,6 +1878,8 @@ export const make = Effect.gen(function* () {
       live: new Set(),
       deferred: { threadId, starts, earlierAttempts },
     }).pipe(
+      // Only now: each was sent or given up, so its agent's result counts again.
+      Effect.tap(() => Effect.sync(() => starts.forEach((start) => putAside.delete(start)))),
       // Some wait for the other end's interrupted turn as well.
       Effect.map(keepDeferred),
       warnOnFailure("waiting messages not recovered", { threadId }),
@@ -2016,9 +2022,12 @@ export const make = Effect.gen(function* () {
       case "thread.archived":
         return handOverClosed(event.payload.threadId, event.sequence, "settled").pipe(
           Effect.andThen(closeThreadQuestions(event.payload.threadId)),
+          Effect.andThen(sendDeferred(event.payload.threadId)),
         );
       case "thread.deleted":
-        return closeThreadQuestions(event.payload.threadId);
+        return closeThreadQuestions(event.payload.threadId).pipe(
+          Effect.andThen(sendDeferred(event.payload.threadId)),
+        );
       case "thread.session-stop-requested":
       case "thread.turn-interrupt-requested":
         // Settling and moving an agent also stop its session. Neither is a Stop.

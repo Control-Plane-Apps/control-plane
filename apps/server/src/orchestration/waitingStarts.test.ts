@@ -785,6 +785,31 @@ describe("messages waiting when the server is killed", () => {
       }),
     );
 
+    it.live(`shows the home of a ${form} message no failure while it is still to be sent`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          send(WORKER, id, undefined, linkedAsk).pipe(
+            Effect.andThen(setSession(WORKER, "starting")),
+          ),
+        hangAfter: (step, threadId) => step === "start" && threadId === WORKER,
+        after: (fake) =>
+          Effect.gen(function* () {
+            const query = yield* ProjectionSnapshotQuery;
+            const judged = query.getThreadShellById(WORKER).pipe(
+              Effect.map(Option.getOrThrow),
+              Effect.map((thread) => judgeRequest({ baselineTurnId: null, thread, sentAgeMs: 0 })),
+            );
+            const first = yield* judged;
+            yield* fake.reached("start", WORKER);
+            assert.deepStrictEqual(
+              [first, yield* judged],
+              [{ kind: "waiting" }, { kind: "waiting" }],
+            );
+          }),
+      }),
+    );
+
     it.live(
       `does not send a ${form} message of a linked home that a shutdown left unanswered`,
       () =>
@@ -1959,10 +1984,14 @@ describe("messages waiting when the server is killed", () => {
     form === "direct" ? "mcp-agent-message:ask" : `cp-send:${WORKER}:managed-v2:${INSTRUCTION}`;
 
   /** The coordinator's running turn has sent this, and nothing has picked it up. */
-  const instruct = (form: Form) =>
+  const instruct = (form: Form, running?: FakeProvider) =>
     Effect.gen(function* () {
       const id = instructionId(form);
       yield* send(COORDINATOR, "work");
+      if (running) {
+        yield* running.reached("send", COORDINATOR);
+        yield* (yield* ProviderCommandReactor).drain;
+      }
       yield* began(COORDINATOR, "work", "sending");
       yield* (yield* OrchestrationEngineService).dispatch({
         type: "thread.activity.append",
@@ -1992,8 +2021,10 @@ describe("messages waiting when the server is killed", () => {
           },
           createdAt,
         });
-        yield* send(WORKER, id, undefined, ask);
-      } else yield* send(WORKER, id, undefined, ask, { commandId: INSTRUCTION });
+      }
+      yield* send(WORKER, id, undefined, ask, {
+        commandId: form === "queued" ? `cp-start:${id}` : INSTRUCTION,
+      });
     });
 
   const toldAboutWorker = (fake: FakeProvider) =>
@@ -2084,6 +2115,115 @@ describe("messages waiting when the server is killed", () => {
             });
           },
         );
+
+  for (const form of ["direct", "queued"] as const)
+    for (const exit of ["kill", "shutdown"] as const)
+      for (const [end, runs] of [
+        ["runs", true],
+        ["never starts", true],
+        ["fails", false],
+        ["is stopped", false],
+        ["is cut off again", false],
+      ] as const)
+        it.effect(
+          `gives one result for a ${form} instruction to an agent that was starting at the ${exit}, once the sender's turn ${end}`,
+          () => {
+            const id = instructionId(form);
+            return killAndRestart({
+              ...(exit === "kill"
+                ? { reactors: false as const }
+                : {
+                    hangAt: (step: Step, threadId: string) =>
+                      step === "start" && threadId === WORKER,
+                  }),
+              before: (fake, shutdown) =>
+                Effect.gen(function* () {
+                  yield* instruct(form, exit === "shutdown" ? fake : undefined);
+                  if (exit === "shutdown") {
+                    yield* fake.reached("start", WORKER);
+                    shutdown.begun = true;
+                    yield* fake.exit;
+                    yield* settle;
+                  }
+                  yield* setSession(WORKER, "starting");
+                  yield* canContinue(COORDINATOR, "sending");
+                }),
+              ...(end === "is cut off again"
+                ? { killedAgain: (fake: FakeProvider) => fake.reached("send", COORDINATOR) }
+                : {}),
+              after: (fake) =>
+                Effect.gen(function* () {
+                  if (end !== "is cut off again") {
+                    yield* end === "fails"
+                      ? fake.reached("send", COORDINATOR)
+                      : readyToContinue(fake, COORDINATOR);
+                    yield* settle;
+                    // It can still run, so nothing is said about it.
+                    assert.deepStrictEqual(sentTo(fake, WORKER), []);
+                    assert.deepStrictEqual(toldAboutWorker(fake), []);
+                    assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+                  }
+                  if (end === "runs") yield* setSession(COORDINATOR, "running", "resumed");
+                  if (end === "fails") yield* setSession(COORDINATOR, "error");
+                  if (end === "is stopped") yield* stopThread(COORDINATOR);
+                  if (end === "never starts") yield* TestClock.adjust("11 minutes");
+                  yield* settle;
+                  assert.deepStrictEqual(sentTo(fake, WORKER), runs ? [`text of ${id}`] : []);
+                  if (runs) {
+                    yield* began(WORKER, id, "worker-turn");
+                    yield* setSession(WORKER, "ready");
+                    if (end === "runs") yield* setSession(COORDINATOR, "ready");
+                    yield* settle;
+                  }
+                  const told = toldAboutWorker(fake);
+                  assert.lengthOf(told, 1);
+                  assert.strictEqual(told[0]?.includes("failed to start"), !runs);
+                  // Nothing follows later either.
+                  yield* setSession(COORDINATOR, "running", "next");
+                  yield* setSession(COORDINATOR, "ready");
+                  yield* TestClock.adjust("11 minutes");
+                  yield* settle;
+                  assert.lengthOf(toldAboutWorker(fake), 1);
+                  assert.lengthOf(sentTo(fake, WORKER), runs ? 1 : 0);
+                }),
+            });
+          },
+        );
+
+  for (const gone of ["archived", "deleted"] as const)
+    it.live(`gives up an instruction once its former coordinator is ${gone}`, () => {
+      const id = instructionId("direct");
+      return killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* instruct("direct");
+            yield* setSession(WORKER, "starting");
+            yield* canContinue(COORDINATOR, "sending");
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            const { dispatch } = yield* OrchestrationEngineService;
+            yield* readyToContinue(fake, COORDINATOR);
+            yield* settle;
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+            yield* dispatch({
+              type: "project.meta.update",
+              commandId: commandId("coordinator"),
+              projectId: PROJECT,
+              assistant: { coordinatorThreadId: OTHER },
+            });
+            yield* dispatch({
+              type: gone === "archived" ? "thread.archive" : "thread.delete",
+              commandId: commandId(gone),
+              threadId: COORDINATOR,
+            });
+            yield* settle;
+            assert.deepStrictEqual(sentTo(fake, WORKER), []);
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id]);
+          }),
+      });
+    });
 
   it.live("keeps what agents sent to one agent in order, and never holds up the user", () => {
     const id = instructionId("direct");

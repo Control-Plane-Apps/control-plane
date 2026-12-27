@@ -189,9 +189,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // Receipts are keyed by `agentPushId` and `agentStopId`; the concatenations
   // below build the same ids.
   const findOwedResults = SqlSchema.findAll({
-    Request: Schema.Struct({ projectId: Schema.String, foldedSince: Schema.String }),
+    Request: Schema.Struct({
+      projectId: Schema.String,
+      foldedSince: Schema.String,
+      putAside: Schema.Array(Schema.Number),
+    }),
     Result: OwedResultRow,
-    execute: ({ projectId, foldedSince }) => sql`
+    execute: ({ projectId, foldedSince, putAside }) => sql`
       SELECT m.thread_id AS "agentThreadId", m.message_id AS "requestId",
              json_extract(m.source_json, '$.replyTo') AS "replyTo",
              json_extract(m.source_json, '$.replyPath') AS "replyPath"
@@ -264,11 +268,13 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             -- else reports it. A later turn means the request was folded into
             -- it; a held send that never started is still a delivery.
             s.status IN ('error', 'stopped', 'interrupted')
-            -- Unless a restart just sent it again and it waits for its session.
+            -- Unless it is still to be sent: a restart put it aside, or sent it again
+            -- and it waits for its session. Giving it up is recorded as a failure.
             AND NOT EXISTS (
               SELECT 1 FROM waiting_turn_starts w
               WHERE w.thread_id = m.thread_id AND w.message_id = m.message_id
-                AND w.attempts > 0 AND w.handed_over_at IS NULL
+                AND (w.attempts > 0 OR ${putAside.length > 0 ? sql`w.sequence IN ${sql.in(putAside)}` : sql`0`})
+                AND w.handed_over_at IS NULL
                 AND NOT EXISTS (
                   SELECT 1 FROM orchestration_events halt
                   WHERE halt.aggregate_kind = 'thread' AND halt.stream_id = w.thread_id
@@ -797,13 +803,16 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 
   /**
    * Requests owed a result. `foldedSince` bounds recovery of folded requests
-   * (see findOwedResults) to recent ones.
+   * (see findOwedResults) to recent ones. `putAside` are the starts, by sequence, that
+   * this server still sends or gives up itself.
    */
   const listOwedResults = (
     projectId: ProjectId,
+    putAside: ReadonlySet<number> = new Set(),
   ): Effect.Effect<ReadonlyArray<OwedResult>, ProjectionRepositoryError> =>
     Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
       findOwedResults({
+        putAside: [...putAside],
         projectId,
         foldedSince: DateTime.formatIso(DateTime.makeUnsafe(nowMs - FOLDED_RESULT_WINDOW_MS)),
       }),
