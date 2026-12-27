@@ -107,10 +107,7 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
   const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
   const connect = Effect.suspend(() => {
     events.length = 0;
-    return driver.connect(
-      { target, profile: Option.none(), enabled: true },
-      () => Effect.void,
-    );
+    return driver.connect({ target, profile: Option.none(), enabled: true }, () => Effect.void);
   }).pipe(
     Effect.map((lease) => ({ lease, during: [...events] })),
     Effect.scoped,
