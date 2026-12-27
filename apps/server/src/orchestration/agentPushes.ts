@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import type * as Statement from "effect/unstable/sql/Statement";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 
 import {
@@ -110,6 +111,8 @@ const decodeReplies = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Sch
 
 const AgentResultRow = Schema.Struct({
   latestTurnState: Schema.NullOr(Schema.String),
+  /** A restart ended that turn, and none went on with it. It then reads as completed. */
+  cutOff: Schema.BooleanFromBit,
   requestStarted: Schema.BooleanFromBit,
   displaced: Schema.BooleanFromBit,
   sessionStatus: Schema.NullOr(Schema.String),
@@ -383,6 +386,12 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   const replyContaining = (text: string | undefined) =>
     text === undefined ? sql`` : sql`AND instr(am.text, ${text}) > 0`;
 
+  // Reads by key. A turn that goes on under a new id leaves this one behind.
+  const cutOff = (threadId: Statement.Fragment, turnId: Statement.Fragment) => sql`EXISTS (
+    SELECT 1 FROM projection_threads t JOIN provider_restart_attempts a
+      ON a.thread_id = t.thread_id AND a.thread_created_at = t.created_at
+    WHERE t.thread_id = ${threadId} AND a.previous_turn = ${turnId})`;
+
   // Only a completed continuation is owed. Read its own state even if a
   // later, unrelated turn failed before the next reconciliation.
   const findContinuationResult = SqlSchema.findOne({
@@ -408,6 +417,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           SELECT state FROM projection_turns
           WHERE thread_id = ${agentThreadId} AND turn_id = ${turnId}
         ) AS "latestTurnState",
+        ${cutOff(sql`${agentThreadId}`, sql`${turnId}`)} AS "cutOff",
         1 AS "requestStarted",
         0 AS "displaced",
         NULL AS "sessionStatus",
@@ -491,6 +501,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       )
       SELECT
         (SELECT state FROM answers ORDER BY row_id DESC LIMIT 1) AS "latestTurnState",
+        ${cutOff(sql`${agentThreadId}`, sql`(SELECT turn_id FROM answers ORDER BY row_id DESC LIMIT 1)`)} AS "cutOff",
         request.turn_row IS NOT NULL AS "requestStarted",
         request.turn_row IS NULL AND EXISTS (
           SELECT 1 FROM projection_turns t
@@ -962,7 +973,13 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
       case "interrupted":
         return { kind: "stopped" };
       default:
-        return { kind: "finished" };
+        return row.cutOff
+          ? {
+              kind: "failed",
+              lastError:
+                "a restart of Control Plane cut it off. Any text below is only what it had written so far.",
+            }
+          : { kind: "finished" };
     }
   }
   if (row.startFailed) return { kind: "failed-to-start", detail: row.startFailureDetail };

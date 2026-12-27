@@ -2266,6 +2266,9 @@ describe("messages waiting when the server is killed", () => {
                   const told = yield* results(fake);
                   assert.lengthOf(told, 1);
                   if (end === "runs") assert.include(told[0], "The whole answer.");
+                  // Half an answer never passes for a finished one.
+                  assert.strictEqual(told[0]!.includes("): finished"), end === "runs");
+                  if (wrote && end !== "runs") assert.include(told[0], "Let me look.");
                   // Nothing follows later either.
                   yield* TestClock.adjust("11 minutes");
                   yield* settle;
