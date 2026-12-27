@@ -4,7 +4,10 @@
  * Requests start on schedule even when earlier ones still wait, so a freeze delays every request
  * that falls into it, as it does for people. Answers are read but not decoded.
  */
-import type { InstantFeelManifest } from "../InstantFeelFixture.integration.ts";
+import {
+  type InstantFeelManifest,
+  rowsWithoutAssignments,
+} from "../InstantFeelFixture.integration.ts";
 import type { Sample } from "./report.ts";
 import type { McpSession, RunningServer } from "./server.ts";
 
@@ -175,6 +178,16 @@ export async function prepareLoad(
   manifest: InstantFeelManifest,
 ): Promise<PreparedLoad> {
   const { token, url } = server;
+  // Without this work full Project reads look far cheaper than on a real machine.
+  const shell = JSON.parse((await http(`${url}/api/orchestration/shell`, { token })).body) as {
+    readonly projects: Parameters<typeof rowsWithoutAssignments>[1];
+  };
+  const wrong = rowsWithoutAssignments(manifest, shell.projects);
+  if (manifest.assignmentRows.length === 0 || wrong.length > 0) {
+    throw new Error(
+      `A full Project read did not work through the assignments: ${wrong.length} of ${manifest.assignmentRows.length} Status rows are wrong`,
+    );
+  }
   const working = manifest.projects.slice(0, WORKING_COORDINATORS);
   for (const [index, { coordinatorThreadId }] of working.entries()) {
     await http(`${url}/api/orchestration/dispatch`, {

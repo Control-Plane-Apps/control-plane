@@ -18,7 +18,7 @@ import * as ThreadBackgroundLiveness from "../src/orchestration/ThreadBackground
 import * as ThreadPlanProgress from "../src/orchestration/ThreadPlanProgress.ts";
 import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../src/project/RepositoryIdentityResolver.ts";
-import { instantFeelFixture } from "./InstantFeelFixture.integration.ts";
+import { instantFeelFixture, rowsWithoutAssignments } from "./InstantFeelFixture.integration.ts";
 import { readProfile } from "./instantFeel/profile.ts";
 import {
   cpuWork,
@@ -129,6 +129,17 @@ it("measures the load of the measured time only, and the receipt lookup of old a
   });
 });
 
+it("finds the Status rows a server returned without reading their assignments", () => {
+  const assignmentRows = ["a", "b", "c"].map((projectId) => ({ projectId, rowId: "row" }));
+  const project = (id: string, kind: string) => ({
+    id,
+    assistant: { statuses: [{ id: "row", kind }] },
+  });
+  expect(
+    rowsWithoutAssignments({ assignmentRows }, [project("a", "waiting"), project("b", "queued")]),
+  ).toEqual(assignmentRows.slice(1));
+});
+
 it("gives CPU time to the work that was running, within the asked part of a profile", () => {
   const frame = (functionName: string) => ({
     functionName,
@@ -185,15 +196,23 @@ it.live(
         ),
       );
 
-      expect(shell.projects.map((project) => project.assistant?.statuses?.length)).toEqual(
-        manifest.projects.map(() => 30),
-      );
-      const linked = new Set(agents.map((agent) => agent.threadId));
+      const boards = shell.projects.flatMap((project) => project.assistant?.statuses ?? []);
+      expect(boards).toHaveLength(manifest.counts.statusRows!);
+      expect(manifest.counts.statusRows).toBe(3 * 30);
+      // These rows are stored as queued. Only a read that ran the assignment query says otherwise.
+      expect(manifest.assignmentRows.length).toBeGreaterThan(0);
+      expect(rowsWithoutAssignments(manifest, shell.projects)).toEqual([]);
+      const linked = new Set<string>(agents.map((agent) => agent.threadId));
+      const named = new Set<string>(boards.flatMap((row) => row.agents ?? []));
+      expect([...named].some((id) => linked.has(id))).toBe(true);
+      expect([...named].some((id) => !linked.has(id))).toBe(true);
       const local = rows.filter((row) => !linked.has(row.target) && row.phase === "Assignment");
       expect(local.filter((row) => row.manager !== row.coordinator).length).toBeGreaterThan(10);
       // Every assignment found its receipts: none is left at the state a missing one would give.
       expect(new Set(rows.map((row) => row.state))).toEqual(new Set(["working", "verified"]));
-      expect(rows.filter((row) => linked.has(row.target))).toHaveLength(agents.length);
+      const ofLinked = rows.filter((row) => linked.has(row.target));
+      expect(ofLinked.filter((row) => row.phase === "Assignment")).toHaveLength(agents.length);
+      expect(ofLinked.some((row) => row.phase !== "Assignment")).toBe(true);
       expect(rows.filter((row) => row.phase !== "Assignment")).toHaveLength(
         manifest.counts.handoffs!,
       );

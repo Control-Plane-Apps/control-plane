@@ -31,7 +31,7 @@ import { ORCHESTRATION_PROJECTOR_NAMES } from "../src/orchestration/Layers/Proje
 import { ATTACHMENT_CLEANUP_PROJECTOR_NAME } from "../src/persistence/DatabaseRetentionState.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
 
-const FIXTURE_VERSION = 4;
+const FIXTURE_VERSION = 5;
 
 /** The fixture's present. Every row is older, and the check runs its clock from here. */
 export const FIXTURE_NOW_MS = Date.parse("2026-12-20T12:00:00.000Z");
@@ -139,6 +139,8 @@ export interface FixtureManifest {
   readonly projectIds: ReadonlyArray<string>;
   /** Standing managers. Empty unless the shape has managed work. */
   readonly managerIds: ReadonlyArray<string>;
+  /** Workers settled before their last assignment was verified, one in most Projects. */
+  readonly unverifiedIds: ReadonlyArray<string>;
   readonly cases: ReadonlyArray<{
     readonly name: DeliveryCase;
     readonly threadId: string;
@@ -224,7 +226,15 @@ export interface AssignmentReceipt {
   readonly scopeVersion: number;
   readonly revision: number;
   readonly state: "accepted" | "working" | "verified";
+  readonly evidence: string;
 }
+
+/** Receipts say what was done and checked, so most are a paragraph long. */
+export const receiptEvidence = (random: Random) =>
+  "Synthetic evidence of where this request stands. "
+    .repeat(21)
+    .slice(0, random.int(100, 1_000))
+    .trim();
 
 /** The activity of a receipt, under the ID the server looks it up by. */
 export const receiptActivity = (receipt: AssignmentReceipt) => {
@@ -238,7 +248,6 @@ export const receiptActivity = (receipt: AssignmentReceipt) => {
     payload: {
       ...receipt,
       reporter: state === "verified" ? managerId : target,
-      evidence: "Synthetic evidence of where this request stands.",
     },
   };
 };
@@ -330,6 +339,7 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
   let owed: FixtureManifest["owed"] | null = null;
 
   const managers: Array<PlannedThread> = [];
+  const unverified = new Map<string, string>();
   const managerCount = shape.managedWork === true ? Math.round(shape.otherThreads * 0.06) : 0;
 
   const workers = weights.map((weight, index): PlannedThread => {
@@ -438,8 +448,10 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
         });
       }
     }
+    const isUnverified = state === "settled" && isManaged && !unverified.has(coordinator.projectId);
+    if (isUnverified) unverified.set(coordinator.projectId, id);
     for (const [index, request] of requests.entries()) {
-      const isOpen = state === "live" && index === requests.length - 1;
+      const isOpen = (state === "live" || isUnverified) && index === requests.length - 1;
       const report = (at: number, revision: number, state: AssignmentReceipt["state"]) =>
         owner.turns.push({
           at: Math.max(owner.start, at),
@@ -455,13 +467,22 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
               scopeVersion: index + 1,
               revision,
               state,
+              evidence: receiptEvidence(own),
             },
           },
         });
       report(request.at + 5 * SECOND, 0, "accepted");
       // Open work reported minutes ago, so a server that starts now has nobody to chase.
-      if (isOpen) report(FIXTURE_NOW_MS - own.int(60, 540) * SECOND, 1, "working");
-      else report(request.doneAt + 30 * SECOND, 1, "verified");
+      if (isOpen) {
+        report(FIXTURE_NOW_MS - own.int(60, 540) * SECOND, 1, "working");
+        continue;
+      }
+      const updates = own.int(0, 5);
+      for (let update = 1; update <= updates; update += 1) {
+        const share = update / (updates + 1);
+        report(request.at + share * (request.doneAt - request.at), update, "working");
+      }
+      report(request.doneAt + 30 * SECOND, updates + 1, "verified");
     }
     if (caseName !== undefined) {
       const worker = own.uuid();
@@ -521,6 +542,7 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
       caseProjectId,
       projectIds,
       managerIds: managers.map((manager) => manager.id),
+      unverifiedIds: [...unverified.values()],
       cases,
       owed,
     },

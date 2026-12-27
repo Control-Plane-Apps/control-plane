@@ -26,13 +26,14 @@ import {
   generateFixture,
   makeRandom,
   receiptActivity,
+  receiptEvidence,
   readFixtureManifest,
   type FixtureManifest,
   type FixtureSize,
   type Random,
 } from "./LargeDatabaseFixture.integration.ts";
 
-const INSTANT_FEEL_VERSION = 5;
+const INSTANT_FEEL_VERSION = 6;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 
@@ -43,10 +44,15 @@ const MERGED_PULL_REQUESTS = 160;
 const LINKED_AGENTS = 290;
 const RUNNING_LINKED_AGENTS = 6;
 const LINKED_AGENT_BYTES = 34_000;
-/** Rows on each Status board. A server rebuilds the assignments of every board that names agents. */
+/** Three Projects in four have a Status board. The rest have a coordinator that keeps none. */
+const PROJECTS_PER_MISSING_BOARD = 4;
+/** Rows on each board. A server rebuilds the assignments of every board that names agents. */
 const OPEN_STATUS_ROWS = 12;
 const DONE_STATUS_ROWS = 18;
 const PHASES_PER_MANAGER = 6;
+const LINKED_PHASES = 40;
+/** The queued row that names a settled worker whose assignment nobody verified. */
+const UNVERIFIED_ROW = 3;
 
 export interface LinkedMachine {
   readonly id: string;
@@ -68,6 +74,11 @@ export interface InstantFeelManifest {
   /** Ordinary threads a client opens, shortest history first. */
   readonly openThreadIds: ReadonlyArray<string>;
   readonly machines: ReadonlyArray<LinkedMachine>;
+  /**
+   * Status rows stored as queued that a full Project read must return as waiting. Only the read
+   * of the Project's assignments finds out why, so any other answer means it did not run.
+   */
+  readonly assignmentRows: ReadonlyArray<{ readonly projectId: string; readonly rowId: string }>;
   readonly counts: Readonly<Record<string, number>>;
 }
 
@@ -190,13 +201,16 @@ const STATUS_STATES = {
   done: "done",
 } as const satisfies Record<StatusKind, string>;
 
-/** Fills every coordinator's Status board. Rows name the Project's agents, live ones first. */
+/** Fills the Status boards. Rows name the Project's local and linked agents, live ones first. */
 function writeStatusBoards(
   db: NodeSqlite.DatabaseSync,
   projects: InstantFeelManifest["projects"],
   threads: ReadonlyArray<ThreadRow>,
+  linkedAgents: ReadonlyArray<RemoteAgentRecord>,
+  unverifiedIds: ReadonlySet<string>,
   random: Random,
 ) {
+  const assignmentRows: Array<InstantFeelManifest["assignmentRows"][number]> = [];
   const save = db.prepare(`UPDATE projection_projects
     SET assistant_json = json_set(assistant_json, '$.statuses', json(?)) WHERE project_id = ?`);
   const latest = db.prepare(`INSERT INTO projection_status_latest
@@ -204,11 +218,24 @@ function writeStatusBoards(
   const history = db.prepare(`INSERT INTO projection_status_updates
     (project_id, status_id, sequence, at_ms, actor, text) VALUES (?, ?, ?, ?, 'coordinator', ?)`);
   let sequence = 0;
-  for (const { id, coordinatorThreadId } of projects) {
+  for (const [projectIndex, { id, coordinatorThreadId }] of projects.entries()) {
+    if (projectIndex % PROJECTS_PER_MISSING_BOARD === PROJECTS_PER_MISSING_BOARD - 1) continue;
+    // Running ones come first in the list.
+    const linked = linkedAgents.filter((agent) => agent.homeProjectId === id);
     const agents = threads
       .filter((thread) => thread.projectId === id && thread.id !== coordinatorThreadId)
       .sort((a, b) => a.isSettled + a.isArchived - (b.isSettled + b.isArchived))
       .map((thread) => thread.id);
+    const unverified = agents.find((agent) => unverifiedIds.has(agent));
+    if (unverified !== undefined) {
+      assignmentRows.push({ projectId: id, rowId: `synthetic-${UNVERIFIED_ROW + 1}` });
+    }
+    const namedIn = (index: number) => {
+      if (index === UNVERIFIED_ROW && unverified !== undefined) return [unverified];
+      const local = [index * 2, index * 2 + 1].flatMap((at) => agents[at % agents.length] ?? []);
+      const placed = index % 2 === 0 ? linked[(index / 2) % linked.length] : undefined;
+      return [...new Set([...local, ...(placed === undefined ? [] : [placed.threadId])])];
+    };
     const rows = Array.from({ length: OPEN_STATUS_ROWS + DONE_STATUS_ROWS }, (_, index) => {
       const kind =
         index < OPEN_STATUS_ROWS ? OPEN_STATUS_KINDS[index % OPEN_STATUS_KINDS.length]! : "done";
@@ -231,9 +258,7 @@ function writeStatusBoards(
         summary: text,
         detail: words(random, 200),
         // Several rows share an agent once a Project has fewer agents than rows.
-        agents: [
-          ...new Set([index * 2, index * 2 + 1].map((at) => agents[at % agents.length]!)),
-        ].slice(0, agents.length),
+        agents: namedIn(index),
         updatedAt: iso(updatedMs),
         ...(kind === "waiting" ? { waitingOn: "A synthetic review" } : {}),
         ...(kind === "your-move" ? { action: "Try the synthetic change" } : {}),
@@ -246,10 +271,16 @@ function writeStatusBoards(
     });
     save.run(JSON.stringify(rows), id);
   }
+  return assignmentRows;
 }
 
 /** Approved handoffs that ran and were verified. Open work is covered by the assignments. */
-function writeHandoffs(db: NodeSqlite.DatabaseSync, base: FixtureManifest) {
+function writeHandoffs(
+  db: NodeSqlite.DatabaseSync,
+  base: FixtureManifest,
+  projects: InstantFeelManifest["projects"],
+  linkedAgents: ReadonlyArray<RemoteAgentRecord>,
+) {
   const workersOf = db.prepare(`SELECT threads.thread_id AS id, threads.project_id AS projectId,
       json_extract(projects.assistant_json, '$.coordinatorThreadId') AS coordinatorId,
       turns.turn_id AS turnId, turns.completed_at AS completedAt
@@ -261,9 +292,10 @@ function writeHandoffs(db: NodeSqlite.DatabaseSync, base: FixtureManifest) {
   const insert = db.prepare(`INSERT INTO manager_phases
     (request_id, project_id, manager_id, coordinator_id, assignment_id, phase_id, decision_id,
      destination_id, action, results_json, approved_sequence, next_worker_id, accepted,
-     adopted_at, adopted_turn_id, receipt_state, receipt_evidence, receipt_revision)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Synthetic handoff', '[]', ?, ?, 1, ?, ?, 'verified',
-     'Synthetic evidence', 1)`);
+     adopted_at, adopted_turn_id, linked_grant, linked_route, linked_sent, linked_completed,
+     receipt_state, receipt_evidence, receipt_revision)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Synthetic handoff', '[]', ?, ?, 1, ?, ?, ?, ?, ?, ?,
+     'verified', 'Synthetic evidence', 1)`);
   const insertReceipt = db.prepare(`INSERT INTO manager_phase_receipts
     (request_id, scope_version, revision, state, reporter_id, evidence, recorded_at)
     VALUES (?, 1, ?, ?, ?, 'Synthetic evidence', ?)`);
@@ -288,10 +320,47 @@ function writeHandoffs(db: NodeSqlite.DatabaseSync, base: FixtureManifest) {
         id!,
         completedAt!,
         turnId!,
+        null,
+        null,
+        0,
+        null,
       );
       insertReceipt.run(requestId, 0, "accepted", id!, completedAt!);
       insertReceipt.run(requestId, 1, "verified", managerId, completedAt!);
     }
+  }
+  const managers = new Set(base.managerIds);
+  const coordinators = new Map(
+    projects.map((project) => [project.id, project.coordinatorThreadId]),
+  );
+  const finished = linkedAgents.filter(
+    (agent) => agent.endedAt !== null && managers.has(agent.creatorThreadId),
+  );
+  for (const agent of finished.slice(0, LINKED_PHASES)) {
+    count += 1;
+    const { threadId, homeProjectId, creatorThreadId, machineId, peerProjectId, createdAt } = agent;
+    const assignmentId = `synthetic-linked-assignment-${count}`;
+    const requestId = `${MANAGER_PHASE_PREFIX}${JSON.stringify([homeProjectId, assignmentId, "phase"])}`;
+    insert.run(
+      requestId,
+      homeProjectId,
+      creatorThreadId,
+      coordinators.get(homeProjectId)!,
+      assignmentId,
+      "phase",
+      `synthetic-decision-${count}`,
+      machineId,
+      count,
+      threadId,
+      null,
+      null,
+      JSON.stringify({ title: agent.title, alternateDestinationIds: [] }),
+      JSON.stringify({ machineId, peerProjectId, createdAt }),
+      1,
+      agent.endedAt,
+    );
+    insertReceipt.run(requestId, 0, "accepted", threadId, createdAt);
+    insertReceipt.run(requestId, 1, "verified", creatorThreadId, agent.endedAt!);
   }
   return count;
 }
@@ -300,6 +369,7 @@ function writeHandoffs(db: NodeSqlite.DatabaseSync, base: FixtureManifest) {
 function writeLinkedReceipts(
   db: NodeSqlite.DatabaseSync,
   agents: ReadonlyArray<RemoteAgentRecord>,
+  random: Random,
 ) {
   const insert = db.prepare(`INSERT INTO projection_thread_activities
     (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at)
@@ -317,6 +387,7 @@ function writeLinkedReceipts(
         scopeVersion: 1,
         revision,
         state,
+        evidence: receiptEvidence(random),
       });
       insert.run(
         activity.id,
@@ -439,6 +510,27 @@ function linkedAgent(
   };
 }
 
+/** The rows of `manifest.assignmentRows` that a server's full Project read got wrong. */
+export function rowsWithoutAssignments(
+  manifest: Pick<InstantFeelManifest, "assignmentRows">,
+  projects: ReadonlyArray<{
+    readonly id: string;
+    readonly assistant?:
+      | {
+          readonly statuses?:
+            | ReadonlyArray<{ readonly id: string; readonly kind?: string | undefined }>
+            | undefined;
+        }
+      | null
+      | undefined;
+  }>,
+) {
+  return manifest.assignmentRows.filter(({ projectId, rowId }) => {
+    const project = projects.find(({ id }) => id === projectId);
+    return project?.assistant?.statuses?.find(({ id }) => id === rowId)?.kind !== "waiting";
+  });
+}
+
 const readJson = <A>(file: string): A | null =>
   NodeFS.existsSync(file) ? (JSON.parse(NodeFS.readFileSync(file, "utf8")) as A) : null;
 
@@ -481,14 +573,15 @@ export const instantFeelFixture = Effect.fn("instantFeelFixture")(function* (
   let projects: InstantFeelManifest["projects"];
   let openThreadIds: ReadonlyArray<string>;
   let agents: ReadonlyArray<RemoteAgentRecord>;
+  let assignmentRows: InstantFeelManifest["assignmentRows"];
   let handoffs: number;
+  let statusRows: number;
+  let receipts: number;
   try {
     db.exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF; BEGIN");
     const owned = writeOwnership(db, written, random);
     projects = owned.projects;
     writePullRequests(db, projects, owned.threads, random);
-    writeStatusBoards(db, projects, owned.threads, random);
-    handoffs = writeHandoffs(db, written);
     const managerIds = new Set(written.managerIds);
     const managers = new Map(
       [
@@ -501,7 +594,28 @@ export const instantFeelFixture = Effect.fn("instantFeelFixture")(function* (
     agents = Array.from({ length: LINKED_AGENTS }, (_, index) =>
       linkedAgent(projects, managers, index, random),
     );
-    writeLinkedReceipts(db, agents);
+    writeLinkedReceipts(db, agents, random);
+    assignmentRows = writeStatusBoards(
+      db,
+      projects,
+      owned.threads,
+      agents,
+      new Set(written.unverifiedIds),
+      random,
+    );
+    handoffs = writeHandoffs(db, written, projects, agents);
+    statusRows = Number(
+      db
+        .prepare(`SELECT SUM(json_array_length(assistant_json, '$.statuses')) AS count
+          FROM projection_projects`)
+        .get()!.count,
+    );
+    receipts = Number(
+      db
+        .prepare(`SELECT COUNT(*) AS count FROM projection_thread_activities
+          WHERE kind = 'agent.assignment.receipt'`)
+        .get()!.count,
+    );
     openThreadIds = db
       .prepare(`SELECT threads.thread_id AS id, COUNT(*) AS activities
         FROM projection_threads AS threads
@@ -528,11 +642,13 @@ export const instantFeelFixture = Effect.fn("instantFeelFixture")(function* (
     projects,
     openThreadIds,
     machines: MACHINES,
+    assignmentRows,
     counts: {
       ...written.counts,
       projects: FIXTURE_SHAPES[size].projects,
       managers: written.managerIds.length,
-      statusRows: projects.length * (OPEN_STATUS_ROWS + DONE_STATUS_ROWS),
+      statusRows,
+      assignmentReceipts: receipts,
       handoffs,
       pullRequests: OPEN_PULL_REQUESTS + MERGED_PULL_REQUESTS,
       linkedAgents: LINKED_AGENTS,
