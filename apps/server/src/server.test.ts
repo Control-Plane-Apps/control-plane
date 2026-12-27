@@ -2347,11 +2347,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         const body = yield* responseJsonEffect<{ readonly authenticated: boolean }>(response);
 
         assert.equal(body.authenticated, true);
-        // A cookie session gets its own cookie back; the stale one is never carried over.
-        assert.equal(
-          response.headers["set-cookie"]?.split(";")[0],
-          source === "cookie" ? sessionCookie : undefined,
-        );
+        assert.isUndefined(response.headers["set-cookie"]);
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -4999,7 +4995,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
-  it.effect("lets the browser keep a paired session's cookie as long as the session", () =>
+  // A late answer to an older check would put a browser that was just paired again back
+  // on its previous sign-in.
+  it.effect("a session check with a current cookie sets no cookie", () =>
     Effect.gen(function* () {
       yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
       const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
@@ -5013,18 +5011,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       const sessionUrl = yield* getHttpServerUrl("/api/auth/session");
       const response = yield* fetchEffect(sessionUrl, { headers: { cookie } });
-      const body = yield* responseJsonEffect<{ readonly expiresAt: string }>(response);
-      const renewed = response.headers["set-cookie"] ?? "";
-      assert.equal(renewed.split(";")[0], cookie);
-      assert.include(
-        renewed,
-        `Expires=${DateTime.toDateUtc(DateTime.makeUnsafe(body.expiresAt)).toUTCString()}`,
-      );
-      assert.include(renewed, "HttpOnly");
-
-      // A signed-out browser is never handed its cookie back.
-      const signedOut = yield* fetchEffect(sessionUrl, { headers: { cookie: `${cookie}x` } });
-      assert.isUndefined(signedOut.headers["set-cookie"]);
+      const body = yield* responseJsonEffect<{
+        readonly authenticated: boolean;
+        readonly sessionMethod: string;
+      }>(response);
+      assert.isTrue(body.authenticated);
+      assert.equal(body.sessionMethod, "browser-session-cookie");
+      assert.isUndefined(response.headers["set-cookie"]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

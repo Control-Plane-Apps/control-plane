@@ -35,8 +35,9 @@ such as `127.0.0.1` reaches only the device opening the link.
 
 Pairing authorizes that device for future connections. Use a fresh one-time link
 for each new device; you do not need the original token to reconnect. A paired
-device stays signed in as long as it connects at least once every 180 days. One
-used only on the day you paired it is signed out after 30 days. Links
+phone or desktop app stays signed in as long as it connects at least once every
+180 days. One used only on the day you paired it is signed out after 30 days. A
+browser has to be paired again 30 days after you paired it. Links
 created in Settings can only be copied from the client that created them while
 its Connections page stays open. If you leave or reload that page, create
 another link to share.

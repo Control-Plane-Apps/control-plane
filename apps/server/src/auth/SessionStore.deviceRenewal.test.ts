@@ -341,7 +341,7 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("a session check reports the renewed expiry, which sets the browser's cookie", () =>
+  it.effect("a session check reports the renewed expiry", () =>
     Effect.gen(function* () {
       const store = yield* SessionStore.SessionStore;
       const browser = yield* pairPhone({ method: "browser-session-cookie" });
