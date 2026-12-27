@@ -347,4 +347,62 @@ describe("tabs people watch from elsewhere", () => {
     shared.message(1, "Page.screencastFrame", frame, undefined);
     expect(events.map((event) => event.type)).toContain("picture");
   });
+
+  it("tells which tab the person at this machine used, watched or not", async () => {
+    const { shared, watcher, act } = setup();
+    const notices: unknown[] = [];
+    const unsubscribe = shared.subscribe((notice) => notices.push(notice));
+    shared.noteInput("tab");
+    await shared.watch("tab", watcher);
+    await act();
+    shared.noteInput("tab");
+    expect(notices).toEqual([{ type: "local-input", tabId: "tab" }]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    shared.noteInput("tab");
+    expect(notices).toHaveLength(2);
+    unsubscribe();
+    shared.noteInput("tab");
+    expect(notices).toHaveLength(2);
+  });
+
+  it("lists pop-ups, and tells when one opens, moves or closes", () => {
+    const { shared } = setup();
+    const notice = vi.fn();
+    shared.subscribe(notice);
+    const window = makePopup(2);
+    shared.popupOpened("tab", window as never);
+    expect(notice.mock.calls).toEqual([[{ type: "popups", tabId: "tab" }]]);
+    expect(shared.popups("tab")).toMatchObject([
+      { tabId: expect.stringMatching(/^popup-/), page: { title: "Made up" } },
+    ]);
+    window.webContents.emit("did-navigate");
+    expect(notice).toHaveBeenCalledTimes(2);
+    window.emit("closed");
+    expect(notice).toHaveBeenCalledTimes(3);
+    expect(shared.popups("tab")).toEqual([]);
+  });
+
+  it("never goes back to an earlier page number when people come and go", async () => {
+    const { shared, watcher, contents } = setup();
+    await shared.watch("tab", watcher);
+    contents.emit("did-navigate");
+    const before = shared.view("tab") ?? 0;
+    await shared.unwatch("tab");
+    await shared.watch("tab", watcher);
+    expect(shared.view("tab")).toBeGreaterThan(before);
+  });
+
+  it("takes the turn without any input and moves the page only while there is one", async () => {
+    const { shared, contents, page, takeTurn } = setup();
+    await shared.takeTurn("tab");
+    expect(takeTurn).toHaveBeenCalledWith("tab");
+    const goBack = vi.fn();
+    const goForward = vi.fn();
+    Object.assign(contents.navigationHistory, { goBack, goForward });
+    expect(shared.act("tab", { kind: "back" })).toBe(true);
+    shared.act("tab", { kind: "forward" });
+    expect([goBack.mock.calls.length, goForward.mock.calls.length]).toEqual([1, 0]);
+    page.current = null;
+    expect(shared.act("tab", { kind: "back" })).toBe(false);
+  });
 });

@@ -165,6 +165,44 @@ beforeEach(() => {
 });
 
 describe("waiting for the person using the browser", () => {
+  effectIt.effect(
+    "tells people elsewhere about the hold, and of an agent only while it waits",
+    () =>
+      withTab((manager, guest) =>
+        Effect.gen(function* () {
+          expect(manager.sharedTabState("made-up")).toBeNull();
+          expect(manager.sharedTabState("tab_1")).toMatchObject({ agent: "idle", hold: null });
+          const sharedTabs = yield* manager.sharedTabs;
+          const notices: string[] = [];
+          sharedTabs.subscribe(({ type }) => notices.push(type));
+          guest.human();
+          yield* TestClock.adjust(4_000);
+          expect(manager.sharedTabState("tab_1")).toMatchObject({
+            agent: "idle",
+            hold: { reason: "person", endsInMs: 6_000 },
+          });
+          const turn = yield* manager
+            .awaitAgentTurn("tab_1", "click", 60_000)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust(1);
+          expect(manager.sharedTabState("tab_1")?.agent).toBe("waiting");
+          yield* TestClock.adjust(7_000);
+          yield* Fiber.join(turn);
+          expect(manager.sharedTabState("tab_1")).toMatchObject({ agent: "idle", hold: null });
+          expect(notices.filter((type) => type === "agent")).toHaveLength(2);
+
+          guest.human();
+          yield* TestClock.adjust(1);
+          const stopped = yield* manager
+            .awaitAgentTurn("tab_1", "click", 60_000)
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* TestClock.adjust(1);
+          yield* Fiber.interrupt(stopped);
+          expect(manager.sharedTabState("tab_1")?.agent).toBe("idle");
+        }),
+      ),
+  );
+
   effectIt.effect("holds an action until 10 seconds after the last input", () =>
     withTab((manager, guest) =>
       Effect.gen(function* () {
