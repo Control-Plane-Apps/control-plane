@@ -30,6 +30,7 @@ import {
   type DesktopBridge,
   type DesktopEnvironmentBootstrap,
   type DesktopSshEnvironmentTarget,
+  type EnvironmentId,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
 } from "@cp/contracts";
 import * as Clock from "effect/Clock";
@@ -46,6 +47,8 @@ import { APP_VERSION } from "../branding";
 import { hasPrimarySession } from "../environments/primary/auth";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import { primaryEnvironmentHttpLayer } from "../environments/primary/httpLayer";
+import { primaryServerKey, primaryStartup } from "../environments/primary/primaryStartup";
+import { signInMark } from "../environments/primary/signInMark";
 import {
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
@@ -92,6 +95,38 @@ const connectivityLayer = Connectivity.layer({
   ),
 });
 
+const CONNECTION_ATTEMPT_MS = 25_000;
+
+// A connection attempt gives up while the startup check waits for a slow
+// server. Once the check passes, try again at once instead of after its delay.
+const startupCheckOutlastedAttempt = Stream.fromEffect(
+  Effect.suspend(() => {
+    if (!primaryStartup.isChecking()) return Effect.never;
+    const startedAt = performance.now();
+    return Effect.promise(primaryStartup.allowed).pipe(
+      Effect.flatMap(() =>
+        performance.now() - startedAt < CONNECTION_ATTEMPT_MS
+          ? Effect.never
+          : Effect.succeed("application-active" as const),
+      ),
+    );
+  }),
+);
+
+/** Keeps a page left from an earlier sign-in from connecting under the new one. */
+export function requireCurrentSignIn(signIn: Pick<typeof signInMark, "isCurrent">) {
+  return Effect.suspend(() =>
+    signIn.isCurrent()
+      ? Effect.void
+      : Effect.fail(
+          new ConnectionTransientError({
+            reason: "remote-unavailable",
+            detail: "This browser is signing in again.",
+          }),
+        ),
+  );
+}
+
 const wakeupsLayer = Wakeups.layer({
   changes: Stream.merge(
     Stream.callback<"application-active">((queue) =>
@@ -111,8 +146,11 @@ const wakeupsLayer = Wakeups.layer({
           }),
       ).pipe(Effect.asVoid),
     ),
-    managedRelayAccountChanges(appAtomRegistry).pipe(
-      Stream.map(() => "credentials-changed" as const),
+    Stream.merge(
+      managedRelayAccountChanges(appAtomRegistry).pipe(
+        Stream.map(() => "credentials-changed" as const),
+      ),
+      startupCheckOutlastedAttempt,
     ),
   ),
 });
@@ -217,15 +255,27 @@ const capabilitiesLayer = Layer.effectContext(
       deviceId: Effect.succeed(Option.none()),
     });
     const primaryAuth = PrimaryEnvironmentAuth.of({
-      bearerToken: Effect.tryPromise({
-        try: readDesktopPrimaryBearerToken,
-        catch: (cause) =>
-          new ConnectionTransientError({
-            reason: "remote-unavailable",
-            detail: `Could not load the desktop primary credential: ${String(cause)}`,
+      // Every primary connection starts here, so none opens before the check passes.
+      bearerToken: Effect.promise(primaryStartup.allowed).pipe(
+        Effect.andThen(requireCurrentSignIn(signInMark)),
+        Effect.andThen(
+          Effect.tryPromise({
+            try: readDesktopPrimaryBearerToken,
+            catch: (cause) =>
+              new ConnectionTransientError({
+                reason: "remote-unavailable",
+                detail: `Could not load the desktop primary credential: ${String(cause)}`,
+              }),
           }),
-      }).pipe(Effect.map(Option.fromNullishOr)),
-      hasSession: Effect.promise(hasPrimarySession),
+        ),
+        Effect.map(Option.fromNullishOr),
+      ),
+      hasSession: Effect.promise(async () => {
+        const signedIn = await hasPrimarySession();
+        if (!signedIn) primaryStartup.signInEnded();
+        return signedIn;
+      }),
+      confirmSignIn: requireCurrentSignIn(signInMark),
     });
     const ssh = SshEnvironmentGateway.of({
       provision: Effect.fn("web.connectionPlatform.ssh.provision")(function* (target) {
@@ -294,20 +344,30 @@ const capabilitiesLayer = Layer.effectContext(
   }),
 );
 
-const loadPrimaryConnectionRegistration = Effect.fn(
-  "web.connectionPlatform.loadPrimaryConnectionRegistration",
-)(function* (resolved: PrimaryEnvironmentTarget) {
-  const descriptor = yield* fetchRemoteEnvironmentDescriptor({
-    httpBaseUrl: resolved.target.httpBaseUrl,
-  }).pipe(Effect.provide(primaryEnvironmentHttpLayer), Effect.mapError(mapRemoteEnvironmentError));
-  return new PrimaryConnectionRegistration({
+const primaryRegistration = (
+  resolved: PrimaryEnvironmentTarget,
+  { environmentId, label }: { readonly environmentId: EnvironmentId; readonly label: string },
+) =>
+  new PrimaryConnectionRegistration({
     target: new PrimaryConnectionTarget({
-      environmentId: descriptor.environmentId,
-      label: descriptor.label,
+      environmentId,
+      label,
       httpBaseUrl: resolved.target.httpBaseUrl,
       wsBaseUrl: resolved.target.wsBaseUrl,
     }),
   });
+
+const loadPrimaryConnectionRegistration = Effect.fn(
+  "web.connectionPlatform.loadPrimaryConnectionRegistration",
+)(function* (resolved: PrimaryEnvironmentTarget) {
+  const server = primaryServerKey(resolved);
+  const remembered = primaryStartup.rememberedFor(server);
+  if (remembered !== null) return primaryRegistration(resolved, remembered);
+  const descriptor = yield* fetchRemoteEnvironmentDescriptor({
+    httpBaseUrl: resolved.target.httpBaseUrl,
+  }).pipe(Effect.provide(primaryEnvironmentHttpLayer), Effect.mapError(mapRemoteEnvironmentError));
+  primaryStartup.identified(server, descriptor);
+  return primaryRegistration(resolved, descriptor);
 });
 
 // A desktop-local secondary backend (e.g. a parallel WSL backend) lives on its

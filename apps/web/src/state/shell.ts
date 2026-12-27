@@ -21,10 +21,18 @@ import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
+import { atRestWhileUnchecked, snapshotAtRest } from "./savedContent";
 
 export const shellEnvironment = createShellEnvironmentAtoms(connectionAtomRuntime);
 export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
-export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(environmentShell.stateAtom);
+export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(
+  Atom.family((environmentId: EnvironmentId) =>
+    atRestWhileUnchecked(environmentShell.stateAtom(environmentId), environmentId, (state) => ({
+      ...state,
+      snapshot: Option.map(state.snapshot, snapshotAtRest),
+    })),
+  ),
+);
 
 export const allEnvironmentShellsBootstrappedAtom = Atom.make((get) => {
   const catalog = AsyncResult.value(get(environmentCatalog.catalogAtom));

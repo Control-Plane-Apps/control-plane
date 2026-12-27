@@ -12,6 +12,7 @@ import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
+import * as ConnectionDriver from "./driver.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
@@ -35,6 +36,7 @@ import {
 } from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import { remoteHttpClientLayer } from "../rpc/http.ts";
+import * as RpcSession from "../rpc/session.ts";
 import {
   GitHubRoutingPermissions,
   gitHubRoutingConnectionKey,
@@ -82,6 +84,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly authorizeDpop?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeDpop"];
   readonly primaryBearerToken?: string;
   readonly primaryHasSession?: Effect.Effect<boolean>;
+  readonly primaryConfirmSignIn?: Effect.Effect<void, ConnectionTransientError>;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
   readonly descriptorProtocolVersion?: number | null | undefined;
   readonly onDescriptorFetch?: (url: string) => void;
@@ -177,6 +180,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
       ClientCapabilities.PrimaryEnvironmentAuth.of({
         bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
         ...(options?.primaryHasSession ? { hasSession: options.primaryHasSession } : {}),
+        ...(options?.primaryConfirmSignIn ? { confirmSignIn: options.primaryConfirmSignIn } : {}),
       }),
     ),
     Layer.succeed(
@@ -484,6 +488,121 @@ describe("ConnectionResolver", () => {
       expect(prepared.socketUrl).toBe(`wss://environment.example.test/ws?${protocol}`);
       expect(yield* prepared.socketUpgrade!.ticketSocketUrl).toBe(
         `wss://environment.example.test/ws?wsTicket=t&${protocol}`,
+      );
+    }),
+  );
+
+  const primaryEntry = catalogEntry(
+    new PrimaryConnectionTarget({
+      environmentId: ENVIRONMENT_ID,
+      label: "Primary",
+      httpBaseUrl: "http://127.0.0.1:3777",
+      wsBaseUrl: "ws://127.0.0.1:3777",
+    }),
+  );
+  const signInReplaced = new ConnectionTransientError({
+    reason: "remote-unavailable",
+    detail: "This browser is signing in again.",
+  });
+
+  /** Connects for real up to the socket, which is only counted. */
+  const makeCountingDriver = Effect.fn("TestConnectionResolver.makeCountingDriver")(function* (
+    resolverLayer: Layer.Layer<ConnectionResolver.ConnectionResolver>,
+  ) {
+    let sockets = 0;
+    const driver = yield* ConnectionDriver.ConnectionDriver.pipe(
+      Effect.provide(
+        ConnectionDriver.layer.pipe(
+          Layer.provide(resolverLayer),
+          Layer.provide(
+            Layer.succeed(
+              RpcSession.RpcSessionFactory,
+              RpcSession.RpcSessionFactory.of({
+                connect: () =>
+                  Effect.sync(() => {
+                    sockets += 1;
+                    return { ready: Effect.void } as unknown as RpcSession.RpcSession;
+                  }),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+    return {
+      connect: driver.connect(primaryEntry, () => Effect.void).pipe(Effect.scoped),
+      sockets: () => sockets,
+    };
+  });
+
+  it.effect("opens no socket when another sign-in starts during the session check", () =>
+    Effect.gen(function* () {
+      let current = true;
+      let replaceDuringCheck = false;
+      const { connect, sockets } = yield* makeCountingDriver(
+        yield* makeDependencies({
+          primaryHasSession: Effect.sync(() => {
+            if (replaceDuringCheck) current = false;
+            return true;
+          }),
+          primaryConfirmSignIn: Effect.suspend(() =>
+            current ? Effect.void : Effect.fail(signInReplaced),
+          ),
+        }),
+      );
+
+      yield* connect;
+      yield* connect;
+      expect(sockets()).toBe(2);
+
+      replaceDuringCheck = true;
+      expect(yield* Effect.flip(connect)).toBe(signInReplaced);
+      expect(sockets()).toBe(2);
+    }),
+  );
+
+  it.effect("opens no socket when another sign-in starts during the descriptor request", () =>
+    Effect.gen(function* () {
+      let current = true;
+      const { connect, sockets } = yield* makeCountingDriver(
+        yield* makeDependencies({
+          onDescriptorFetch: () => {
+            current = false;
+          },
+          primaryConfirmSignIn: Effect.suspend(() =>
+            current ? Effect.void : Effect.fail(signInReplaced),
+          ),
+        }),
+      );
+
+      expect(yield* Effect.flip(connect)).toBe(signInReplaced);
+      expect(sockets()).toBe(0);
+    }),
+  );
+
+  it.effect("does not hold other connections to the primary's sign-in", () =>
+    Effect.gen(function* () {
+      const brokerLayer = yield* makeDependencies({
+        credentials: [["saved-1", new BearerConnectionCredential({ token: "secret-bearer" })]],
+        primaryConfirmSignIn: Effect.fail(signInReplaced),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+      const identity = { environmentId: ENVIRONMENT_ID, label: "Saved", connectionId: "saved-1" };
+
+      yield* broker.prepare(
+        catalogEntry(new RelayConnectionTarget({ environmentId: ENVIRONMENT_ID, label: "Cloud" })),
+      );
+      yield* broker.prepare(
+        catalogEntry(
+          new BearerConnectionTarget(identity),
+          Option.some(new BearerConnectionProfile({ ...identity, ...ENDPOINT })),
+        ),
+      );
+      yield* broker.prepare(
+        catalogEntry(
+          new SshConnectionTarget(identity),
+          Option.some(new SshConnectionProfile({ ...identity, target: SSH_TARGET })),
+        ),
       );
     }),
   );

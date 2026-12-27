@@ -20,6 +20,7 @@ import {
 
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
+import { signInMark } from "./signInMark";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -273,6 +274,18 @@ function canResendCredential(error: unknown): boolean {
   return isTransientBootstrapError(error) && !gotNoResponse(error);
 }
 
+/** Pairs this browser anew, so content saved under an earlier sign-in stops showing. */
+async function exchangePairingCredential(credential: string): Promise<void> {
+  const change = signInMark.begin();
+  try {
+    await exchangeBootstrapCredential(credential);
+  } catch (error) {
+    if (isPrimaryEnvironmentPairingCredentialRejectedError(error)) change.refused();
+    throw error;
+  }
+  change.accepted();
+}
+
 async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionState> {
   const startedAt = Date.now();
 
@@ -296,7 +309,11 @@ async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionS
 
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_RETRY_STEP_MS = 500;
+// Quick at first, for a restart. Slower after that, because the check behind
+// saved content keeps asking for as long as the server is away.
+const BOOTSTRAP_RETRY_QUICK_FOR_MS = 2_000;
+const BOOTSTRAP_RETRY_QUICK_STEP_MS = 500;
+const BOOTSTRAP_RETRY_STEP_MS = 2_000;
 
 export async function retryTransientBootstrap<T>(
   operation: () => Promise<T>,
@@ -311,11 +328,16 @@ export async function retryTransientBootstrap<T>(
         throw error;
       }
 
-      if (Date.now() - startedAt >= BOOTSTRAP_RETRY_TIMEOUT_MS) {
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= BOOTSTRAP_RETRY_TIMEOUT_MS) {
         throw error;
       }
 
-      await waitForBootstrapRetry(BOOTSTRAP_RETRY_STEP_MS);
+      await waitForBootstrapRetry(
+        elapsedMs < BOOTSTRAP_RETRY_QUICK_FOR_MS
+          ? BOOTSTRAP_RETRY_QUICK_STEP_MS
+          : BOOTSTRAP_RETRY_STEP_MS,
+      );
     }
   }
 }
@@ -363,10 +385,16 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
   }
 
   try {
-    await exchangeBootstrapCredential(bootstrapCredential);
+    // The desktop app's own credential is the same person starting it again.
+    await (urlCredential
+      ? exchangePairingCredential(urlCredential)
+      : exchangeBootstrapCredential(bootstrapCredential));
     await waitForAuthenticatedSessionAfterBootstrap();
     return { status: "authenticated" };
   } catch (error) {
+    // An unreachable server has not refused the desktop's own credential, so
+    // startup can try again. A token from the URL is used up by now.
+    if (!urlCredential && isTransientBootstrapError(error)) throw error;
     return {
       status: "requires-auth",
       auth: currentSession.auth,
@@ -384,7 +412,7 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   }
 
   resolvedAuthenticatedGateState = null;
-  await exchangeBootstrapCredential(trimmedCredential);
+  await exchangePairingCredential(trimmedCredential);
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
   bootstrapPromise = null;

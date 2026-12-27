@@ -56,9 +56,16 @@ import { useUiStateStore } from "../uiStateStore";
 import { syncBrowserChromeTheme } from "../hooks/useTheme";
 import { configureClientTracing } from "../observability/clientTracing";
 import {
+  peekPairingTokenFromUrl,
   PrimaryEnvironmentRequestError,
   resolveInitialServerAuthGateState,
 } from "../environments/primary";
+import {
+  beginFromSavedContent,
+  primaryStartup,
+  primaryStartupAtom,
+} from "../environments/primary/primaryStartup";
+import { signInMark } from "../environments/primary/signInMark";
 import { recoverWhenServerAnswers } from "../environments/primary/startupRecovery";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
@@ -82,6 +89,8 @@ import { getDesktopSnapShotBridge } from "../lib/desktopSnapShot";
 import { installDesktopPasteAsText } from "../lib/desktopPasteAsText";
 import { shouldResumeSnapShotSetupOnStartup } from "../lib/snapShotSetupResume";
 
+const WAITS_FOR_SERVER = new Set(["/pair", "/connect", "/welcome"]);
+
 export const Route = createRootRoute({
   beforeLoad: async ({ location }) => {
     if (location.pathname === "/pair" && hasHostedPairingRequest(new URL(window.location.href))) {
@@ -100,7 +109,29 @@ export const Route = createRootRoute({
       };
     }
 
+    const refusal = primaryStartup.refusal();
+    if (refusal) {
+      // Pairing asks the server again from here on.
+      if (location.pathname === "/pair") primaryStartup.clearRefusal();
+      return { authGateState: refusal };
+    }
+    // Setup and pairing need the server's own answer.
+    if (
+      !WAITS_FOR_SERVER.has(location.pathname) &&
+      peekPairingTokenFromUrl() === null &&
+      beginFromSavedContent(new URL(window.location.href))
+    ) {
+      return { authGateState: { status: "remembered" } as const };
+    }
+
     const authGateState = await desktopUiReceipts.loadAuth(resolveInitialServerAuthGateState);
+    if (authGateState.status === "authenticated" && signInMark.hasNewSignIn()) {
+      // This page may still hold the earlier sign-in's content and queued messages.
+      if (location.pathname === "/pair") window.history.replaceState({}, "", "/");
+      window.location.reload();
+      return new Promise<never>(() => {});
+    }
+    primaryStartup.signInChecked(authGateState);
     if (
       authGateState.status === "authenticated" &&
       getDesktopSnapShotBridge() &&
@@ -144,6 +175,23 @@ function RootRouteView() {
   const pathname = useLocation({ select: (location) => location.pathname });
   const { authGateState } = Route.useRouteContext();
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
+  const startsFromSavedContent = authGateState.status === "remembered";
+  const startupPhase = useAtomValue(primaryStartupAtom).phase;
+  const router = useRouter();
+  useEffect(() => {
+    if (startupPhase === "passed" || startupPhase === "refused") void router.invalidate();
+    // Loading again drops everything held for the server that used to be here.
+    if (startupPhase === "changed") window.location.replace(router.history.createHref("/"));
+    if (startupPhase === "ended") window.location.replace(router.history.createHref("/pair"));
+  }, [router, startupPhase]);
+  useEffect(() => {
+    // Another tab signed in anew, so what this tab holds is no longer its own.
+    const onStorage = () => {
+      if (signInMark.hasNewSignIn()) window.location.reload();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
   useEffect(
     () => watchDesktopUi(primaryEnvironmentAuthenticated),
     [primaryEnvironmentAuthenticated],
@@ -156,6 +204,15 @@ function RootRouteView() {
       window.cancelAnimationFrame(frame);
     };
   }, [pathname]);
+
+  // The saved content goes at once, without waiting for the route to change.
+  if (
+    startupPhase === "changed" ||
+    startupPhase === "ended" ||
+    (startupPhase === "refused" && startsFromSavedContent)
+  ) {
+    return null;
+  }
 
   if (pathname === "/pair" || pathname === "/connect") {
     return (
@@ -186,7 +243,11 @@ function RootRouteView() {
     );
   }
 
-  if (authGateState.status !== "authenticated" && authGateState.status !== "hosted-static") {
+  if (
+    !primaryEnvironmentAuthenticated &&
+    !startsFromSavedContent &&
+    authGateState.status !== "hosted-static"
+  ) {
     return (
       <>
         <DocumentTitleSync />
@@ -210,7 +271,7 @@ function RootRouteView() {
 
         <FontAppearanceSync />
         <FirstRunGate
-          enabled={primaryEnvironmentAuthenticated}
+          enabled={primaryEnvironmentAuthenticated || startsFromSavedContent}
           hostedStatic={authGateState.status === "hosted-static"}
         >
           {primaryEnvironmentAuthenticated ? <AuthenticatedTracingBootstrap /> : null}
