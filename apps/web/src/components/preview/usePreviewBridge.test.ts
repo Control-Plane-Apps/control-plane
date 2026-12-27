@@ -47,4 +47,10 @@ describe("projectDesktopState", () => {
     ).toBeNull();
     expect(projectDesktopState(state({ kind: "Idle" })).favicon).toBeNull();
   });
+
+  it("keeps why agents have to wait", () => {
+    const idle = state({ kind: "Idle" });
+    expect(projectDesktopState(idle)).not.toHaveProperty("agentHold");
+    expect(projectDesktopState({ ...idle, agentHold: "secret" }).agentHold).toBe("secret");
+  });
 });

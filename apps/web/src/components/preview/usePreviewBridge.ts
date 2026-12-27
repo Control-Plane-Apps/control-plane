@@ -124,6 +124,7 @@ export function projectDesktopState(state: DesktopPreviewTabState): DesktopPrevi
     audioMuted: state.audioMuted,
     audible: state.audible,
     controller: state.controller,
+    ...(state.agentHold ? { agentHold: state.agentHold } : {}),
     favicon: state.favicon && originOf(state.favicon.pageUrl) === navOrigin ? state.favicon : null,
   };
 }

@@ -21,6 +21,7 @@ import {
   setAgentBrowserViewport,
   setBrowserViewportShownInPanel,
 } from "~/browser/agentBrowserViewport";
+import { useWaitingAgents } from "~/browser/waitingAgents";
 import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
 import { browserViewportSettingKey } from "~/browser/browserViewportLayout";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
@@ -516,9 +517,12 @@ describe("PreviewAutomationHosts resize", () => {
 
   it("leaves the tab alone and passes on why while a person is using it", async () => {
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    mocks.bridgeAwaitTurn.mockRejectedValueOnce(
-      new Error("A person is using the browser, so nothing was done (resize)."),
-    );
+    const waitingTabs = () => useWaitingAgents.getState().countByTabId;
+    let duringWait = {};
+    mocks.bridgeAwaitTurn.mockImplementationOnce(async () => {
+      duringWait = waitingTabs();
+      throw new Error("A person is using the browser, so nothing was done (resize).");
+    });
 
     const response = await runResize("resize-held");
 
@@ -529,6 +533,8 @@ describe("PreviewAutomationHosts resize", () => {
     const waited = mocks.bridgeAwaitTurn.mock.calls[0]![1].timeoutMs;
     expect(waited).toBeGreaterThan(0);
     expect(waited).toBeLessThan(2_000);
+    expect(duringWait).toEqual({ [runtimeTabId]: 1 });
+    expect(waitingTabs()).toEqual({});
     expect(response).toMatchObject({ ok: false });
     expect(JSON.stringify(response)).toContain("nothing was done");
     expect(readAgentBrowserViewport(runtimeTabId)).toBeNull();

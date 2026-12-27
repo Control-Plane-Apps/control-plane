@@ -7,7 +7,7 @@ import {
   FILL_PREVIEW_VIEWPORT,
   ThreadId,
 } from "@cp/contracts";
-import { act, Profiler } from "react";
+import { act, Profiler, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -34,6 +34,9 @@ const mocks = vi.hoisted(() => ({
   pictureInPicture: false,
   showEmptyState: false,
   loading: false,
+  agentHold: undefined as "input" | "secret" | undefined,
+  letAgentContinue: vi.fn(async (_tabId: string): Promise<void> => undefined),
+  letAgentContinueButton: null as (() => void) | null,
   recordVisitForThread: vi.fn(),
 }));
 
@@ -115,6 +118,7 @@ vi.mock("~/previewStateStore", () => ({
         audioMuted: false,
         audible: false,
         controller: "none",
+        agentHold: mocks.agentHold,
       },
     },
     recentlySeenUrls: [],
@@ -207,6 +211,7 @@ vi.mock("~/components/ui/toast", () => ({
 vi.mock("./previewBridge", () => ({
   previewBridge: {
     navigate: mocks.navigate,
+    automation: { letAgentContinue: mocks.letAgentContinue },
     pickElement: mocks.pickElement,
     getBookmarks: () => Promise.resolve({ nodes: [] }),
     setBookmarks: () => Promise.resolve(),
@@ -215,6 +220,27 @@ vi.mock("./previewBridge", () => ({
       open: mocks.openPictureInPicture,
       close: mocks.closePictureInPicture,
     },
+  },
+}));
+
+// Static markup only ever shows a store as it was created.
+vi.mock("~/browser/waitingAgents", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("~/browser/waitingAgents")>();
+  const { useWaitingAgents } = actual;
+  type State = ReturnType<typeof useWaitingAgents.getState>;
+  return {
+    ...actual,
+    useWaitingAgents: (select: (state: State) => unknown) => select(useWaitingAgents.getState()),
+  };
+});
+
+vi.mock("~/components/ui/button", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("~/components/ui/button")>()),
+  Button: (props: { children?: ReactNode; onClick?: () => void }) => {
+    if (props.children === "Let agent continue") {
+      mocks.letAgentContinueButton = props.onClick ?? null;
+    }
+    return <button type="button">{props.children}</button>;
   },
 }));
 
@@ -261,6 +287,7 @@ vi.mock("./usePreviewSession", () => ({ usePreviewSession: vi.fn() }));
 import { PreviewView } from "./PreviewView";
 import { toastManager } from "~/components/ui/toast";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
+import { whileAgentWaits } from "~/browser/waitingAgents";
 
 const TEST_THREAD_REF = {
   environmentId: EnvironmentId.make("environment-1"),
@@ -356,7 +383,31 @@ describe("PreviewView navigation", () => {
     mocks.pictureInPicture = false;
     mocks.showEmptyState = false;
     mocks.loading = false;
+    mocks.agentHold = undefined;
+    mocks.letAgentContinue.mockClear();
+    mocks.letAgentContinueButton = null;
     mocks.recordVisitForThread.mockClear();
+  });
+
+  it("offers to let the agent continue only while one waits for this person", async () => {
+    const render = () =>
+      renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+    mocks.agentHold = "input";
+    expect(render()).not.toContain("Agent is waiting");
+
+    let endWait = () => {};
+    const wait = whileAgentWaits(
+      TEST_RUNTIME_TAB_ID,
+      () => new Promise((resolve) => (endWait = resolve)),
+    );
+    expect(render()).toContain("Agent is waiting");
+    mocks.letAgentContinueButton?.();
+    expect(mocks.letAgentContinue).toHaveBeenCalledExactlyOnceWith(TEST_RUNTIME_TAB_ID);
+
+    mocks.agentHold = undefined;
+    expect(render()).not.toContain("Agent is waiting");
+    endWait();
+    await wait;
   });
 
   it("does not rerender while loading time passes", async () => {

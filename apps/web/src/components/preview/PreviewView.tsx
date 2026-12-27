@@ -76,8 +76,10 @@ import { describeOpenFailure, type OpenFailureText } from "./previewFailureText"
 import { revealInFileExplorerLabel } from "./fileExplorerLabel";
 import { shouldShowPreviewEmptyState } from "./previewEmptyStateLogic";
 import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
 import { BrowserSurfaceSlot } from "~/browser/BrowserSurfaceSlot";
 import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
+import { useWaitingAgents } from "~/browser/waitingAgents";
 import { usePreviewSession } from "./usePreviewSession";
 import { ZoomIndicator } from "./ZoomIndicator";
 import { AgentBrowserCursor } from "./AgentBrowserCursor";
@@ -191,6 +193,10 @@ export function PreviewView({
   const isUnreachable = navStatus._tag === "LoadFailed";
   const showEmptyState = shouldShowPreviewEmptyState(snapshot);
   const controller = desktopOverlay?.controller ?? "none";
+  const agentWantsTurn = useWaitingAgents(
+    (state) => runtimeTabId !== null && state.countByTabId[runtimeTabId] !== undefined,
+  );
+  const agentIsWaiting = agentWantsTurn && desktopOverlay?.agentHold !== undefined;
   const viewport = snapshot?.viewport ?? FILL_PREVIEW_VIEWPORT;
   const browserDefaults = useBrowserDefaults();
   // A tab created before profiles existed carries no profile of its own. It
@@ -1021,7 +1027,23 @@ export function PreviewView({
             controller={controller}
           />
         ) : null}
-        {controller !== "none" ? (
+        {agentIsWaiting && runtimeTabId ? (
+          <div className="pointer-events-none absolute left-3 top-3 z-40 flex items-center gap-2 rounded-full border border-border/70 bg-background/90 px-2.5 py-1 text-[0.6875rem] font-medium shadow-sm backdrop-blur">
+            <span role="status">Agent is waiting</span>
+            <Button
+              variant="ghost"
+              size="xs"
+              type="button"
+              className="pointer-events-auto -my-1 -mr-2 rounded-full"
+              onClick={() =>
+                // Fails only when the tab just closed, and then nothing waits.
+                void previewBridge?.automation.letAgentContinue(runtimeTabId).catch(() => undefined)
+              }
+            >
+              Let agent continue
+            </Button>
+          </div>
+        ) : controller !== "none" ? (
           <div className="pointer-events-none absolute left-3 top-3 z-40 rounded-full border border-border/70 bg-background/90 px-2.5 py-1 text-[0.6875rem] font-medium shadow-sm backdrop-blur">
             {controller === "agent" ? "Agent controlling browser" : "Human control"}
           </div>

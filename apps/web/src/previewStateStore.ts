@@ -10,6 +10,7 @@ import { scopedThreadKey } from "@cp/client-runtime/environment";
 import {
   type DesktopPreviewColorScheme,
   type DesktopPreviewFavicon,
+  type DesktopPreviewTabState,
   type PreviewEvent,
   type PreviewListResult,
   type PreviewSessionSnapshot,
@@ -31,6 +32,8 @@ export interface DesktopPreviewOverlay {
   audioMuted: boolean;
   audible: boolean;
   controller: "human" | "agent" | "none";
+  /** Set while a person uses this tab, so agent actions would have to wait. */
+  agentHold?: NonNullable<DesktopPreviewTabState["agentHold"]>;
   favicon: DesktopPreviewFavicon | null;
 }
 
@@ -373,6 +376,7 @@ function isPreviewStateEqual(
       previous.audioMuted === next.audioMuted &&
       previous.audible === next.audible &&
       previous.controller === next.controller &&
+      previous.agentHold === next.agentHold &&
       previous.favicon?.dataUrl === next.favicon?.dataUrl &&
       previous.favicon?.pageUrl === next.favicon?.pageUrl &&
       previous.favicon?.capturedAt === next.favicon?.capturedAt)

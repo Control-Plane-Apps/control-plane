@@ -359,9 +359,12 @@ describe("previewStateStore (single-tab)", () => {
 
     applyPreviewDesktopState(ref, snapshot.tabId, overlay);
     applyPreviewDesktopState(ref, snapshot.tabId, { ...overlay, favicon: { ...overlay.favicon } });
+    expect(updateCount).toBe(1);
+    applyPreviewDesktopState(ref, snapshot.tabId, { ...overlay, agentHold: "input" });
     unsubscribe();
 
-    expect(updateCount).toBe(1);
+    expect(updateCount).toBe(2);
+    expect(readThreadPreviewState(ref).desktopOverlay?.agentHold).toBe("input");
   });
 
   it("retains multiple tabs and switches active desktop state", () => {

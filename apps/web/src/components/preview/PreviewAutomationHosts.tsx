@@ -45,6 +45,7 @@ import {
 } from "~/browser/browserRecording";
 import { resolveBrowserRecordingStopTarget } from "~/browser/browserRecordingScope";
 import { uploadBrowserRecording } from "~/browser/browserRecordingUpload";
+import { whileAgentWaits } from "~/browser/waitingAgents";
 import {
   acquireBrowserSurfaceActivity,
   useBrowserSurfaceStore,
@@ -421,12 +422,13 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
         };
         // The desktop app checks again when the action starts. Waiting here lets
         // an action outlast a short pause within its own time limit.
-        const awaitTurn = async (runtimeTabId: string) => {
-          await previewBridge?.automation.awaitTurn(runtimeTabId, {
-            operation: request.operation,
-            timeoutMs: Math.max(0, Math.floor(hostDeadlineMs - Date.now())),
+        const awaitTurn = (runtimeTabId: string) =>
+          whileAgentWaits(runtimeTabId, async () => {
+            await previewBridge?.automation.awaitTurn(runtimeTabId, {
+              operation: request.operation,
+              timeoutMs: Math.max(0, Math.floor(hostDeadlineMs - Date.now())),
+            });
           });
-        };
         const requireReadyTab = async () => {
           const bridge = previewBridge;
           const readyTabId = tabId;
