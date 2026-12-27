@@ -100,6 +100,7 @@ export type Transfer = {
 const PING_EVERY_MS = 4_000;
 /** The server says something at least every 15 seconds, and answers our pings. */
 const SILENT_MS = 20_000;
+const RENEW_AGAIN_MS = 60_000;
 const PAUSES_MS = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 /** A field that gets the caret this soon after a tap was the person's choice. */
 const TOUCHED_MS = 4_000;
@@ -146,7 +147,8 @@ export class BrowserSession {
   /** The attempt that last sent `watch`. */
   #watchedOn = -1;
   #failures = 0;
-  #renewed = false;
+  /** When the sign-in was last renewed. Expiring again right after is final. */
+  #renewedAt = -Infinity;
   #viewerId: string | null = null;
   #features: ReadonlyArray<string> = [];
   #sentQuality: BrowserQualityMode = "normal";
@@ -198,7 +200,7 @@ export class BrowserSession {
   retry(): void {
     this.#end();
     this.#failures = 0;
-    this.#renewed = false;
+    this.#renewedAt = -Infinity;
     this.start();
   }
 
@@ -290,8 +292,8 @@ export class BrowserSession {
     if (reason === null || BROWSER_STREAM_CLOSE[reason].next === "reconnect") {
       return this.#reconnect(reason);
     }
-    if (reason === "expired" && !this.#renewed) {
-      this.#renewed = true;
+    if (reason === "expired" && this.#host.now() - this.#renewedAt > RENEW_AGAIN_MS) {
+      this.#renewedAt = this.#host.now();
       this.phase = "connecting";
       this.#host.changed();
       void this.#connect(true);
@@ -437,7 +439,6 @@ export class BrowserSession {
         this.phase = "live";
         this.notice = null;
         this.#failures = 0;
-        this.#renewed = false;
         this.machine = message.machine;
         this.#viewerId = message.viewerId;
         this.#features = message.features;
@@ -634,6 +635,7 @@ export class BrowserSession {
   // ----- tabs and pages
 
   show(tabId: string | null): void {
+    if (tabId === this.tabId && this.#watchedOn === this.#attempt) return;
     if (tabId !== this.tabId) {
       this.focus = null;
       this.#taking = false;
@@ -650,8 +652,8 @@ export class BrowserSession {
 
   openTab(url: string | null): void {
     const requestId = `open-${++this.#ids}`;
-    if (this.#send({ type: "tab-open", requestId, url, profileId: null }))
-      this.#opening = requestId;
+    this.#opening = requestId;
+    this.#send({ type: "tab-open", requestId, url, profileId: null });
   }
 
   closeTab(tabId: string): void {
@@ -708,7 +710,9 @@ export class BrowserSession {
   }
 
   #take(tabId: string): void {
-    if (this.#send({ type: "take-control", tabId }) && tabId === this.tabId) this.#taking = true;
+    // Set first: the answer clears it.
+    if (tabId === this.tabId) this.#taking = this.#socket !== null;
+    this.#send({ type: "take-control", tabId });
   }
 
   /** For buttons: takes control first when needed, except during password entry. */
@@ -778,9 +782,8 @@ export class BrowserSession {
       const { tabId } = this;
       if (tabId === null || !this.has("clipboard") || !this.#mayAct(tabId)) return failed();
       const requestId = `copy-${++this.#ids}`;
-      if (this.#send({ type: "copy", requestId, tabId, cut })) {
-        this.#copies.set(requestId, { done, failed });
-      } else failed();
+      this.#copies.set(requestId, { done, failed });
+      this.#send({ type: "copy", requestId, tabId, cut });
     });
   }
 

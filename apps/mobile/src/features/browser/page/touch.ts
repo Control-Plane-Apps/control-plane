@@ -33,6 +33,10 @@ export class PictureView {
     this.#settle();
   }
 
+  get stage(): { readonly width: number; readonly height: number } {
+    return this.#stage;
+  }
+
   setPage(width: number, height: number): void {
     if (width === this.#page.width && height === this.#page.height) return;
     this.#page = { width, height };

@@ -83,12 +83,16 @@ svg {
   stroke-linejoin: round;
 }
 .strip {
+  position: absolute;
+  inset: auto 8px 8px;
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 44px;
-  padding: 0 8px 0 16px;
-  border-bottom: 1px solid var(--border);
+  min-height: 48px;
+  padding: 0 7px 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--card);
   font-size: 14px;
 }
 .strip span {
@@ -180,15 +184,16 @@ small {
   background: var(--screen);
 }
 .keys {
-  gap: 6px;
-  padding: 4px 8px;
+  gap: 4px;
+  padding: 4px 6px;
   overflow-x: auto;
+  scrollbar-width: none;
 }
 .keys button {
   flex: 1 0 auto;
-  min-width: 40px;
+  min-width: 30px;
   min-height: 40px;
-  padding: 0 10px;
+  padding: 0 6px;
 }
 .pill {
   display: flex;
@@ -347,8 +352,9 @@ progress {
   accent-color: var(--primary);
 }
 .toast {
+  z-index: 3;
   position: absolute;
-  inset: auto 16px 72px;
+  inset: auto 16px 64px;
   width: fit-content;
   margin: 0 auto;
   padding: 10px 16px;
@@ -360,7 +366,20 @@ progress {
   pointer-events: none;
 }
 .cover {
+  z-index: 4;
   position: fixed;
   inset: 0;
   background: var(--screen);
+}
+/* Over the icons of the bar, which make layers of their own. */
+.shade,
+.sheet {
+  z-index: 2;
+}
+main:has(.sheet) .toast {
+  inset: 16px 16px auto;
+}
+.keys .primary {
+  position: sticky;
+  right: 0;
 }

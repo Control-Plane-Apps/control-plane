@@ -95,14 +95,14 @@ function openDownload(transferId: string, name: Sensitive<string>, mime: string)
 const canvas = h("canvas", { attributes: { role: "img", "aria-label": "Shared page" } });
 const agentDot = h("div", { class: "agent-dot", attributes: { hidden: "" } });
 const overlay = h("div", { class: "overlay" });
-const stage = h("div", { class: "stage" }, canvas, agentDot, overlay);
 const strip = h("div", { class: "strip", attributes: { role: "status" } });
-const sheets = h("div", { class: "sheets" });
 const toast = h("div", { class: "toast", attributes: { role: "status", hidden: "" } });
+const stage = h("div", { class: "stage" }, canvas, agentDot, strip, overlay, toast);
+const sheets = h("div", { class: "sheets" });
 const keys = h("div", { class: "keys" });
 const bar = h("div", { class: "bar" });
 const cover = h("div", { class: "cover", attributes: { hidden: "" } });
-const root = h("main", {}, strip, stage, sheets, keys, bar, toast, cover);
+const root = h("main", {}, stage, sheets, keys, bar, cover);
 
 const view = new PictureView();
 let session: BrowserSession | null = null;
@@ -151,6 +151,7 @@ function place(): void {
 // ---------------------------------------------------------------------------
 // Layout: the page area keeps its size under the keyboard, only the picture moves up.
 
+let spaceTimer = 0;
 function layout(): void {
   const visible = window.visualViewport;
   const height = visible?.height ?? window.innerHeight;
@@ -160,7 +161,12 @@ function layout(): void {
   const typing = keyboard.isOpen || document.activeElement instanceof HTMLInputElement;
   if (!typing) {
     view.setStage(width, stageHeight);
-    session?.setSpace(width, stageHeight, window.devicePixelRatio);
+    // Not while the keyboard slides away: the page would change size twice.
+    window.clearTimeout(spaceTimer);
+    spaceTimer = window.setTimeout(
+      () => session?.setSpace(view.stage.width, view.stage.height, window.devicePixelRatio),
+      400,
+    );
   }
   const area = session?.focus?.area;
   lift = keyboard.isOpen && area ? view.reveal(area, stageHeight) : 0;
@@ -428,7 +434,7 @@ function menuSheet(live: BrowserSession): HTMLElement {
           live.setFitToPhone(!live.fitToPhone);
           closeSheet();
         },
-        "Sizes the page for this screen while you are in control",
+        "While you are in control",
         live.fitToPhone,
       ),
       live.has("clipboard") &&
@@ -781,7 +787,7 @@ function renderStrip(live: BrowserSession): void {
           : `${otherController} is in control`;
       action = ["Take control", () => live.takeControl()];
     } else if (agentWaits !== null) {
-      text = `The agent waits, ${agentWaits} s`;
+      text = `Agent waits, ${agentWaits} s`;
       if (inControl) action = ["Let agent continue", () => live.letAgentContinue()];
     } else if (control.agent === "acting") text = "The agent is using this page";
   }
