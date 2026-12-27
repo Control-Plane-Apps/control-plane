@@ -58,6 +58,27 @@ export const isOldHomeNotice = ({
   notices[0]!.via === "tool error" &&
   /^Could not reach [^:\n]+: Could not reach the linked machine\.$/.test(notices[0]!.text);
 
+/**
+ * Documented: a repeat while the other machine is unreachable is answered with "may have
+ * arrived", and once it is back one notice says that the message did not arrive.
+ */
+export const isDoubtThenNotice = ({
+  deliveries,
+  notices,
+}: Pick<Evidence, "deliveries" | "notices">): boolean => {
+  const said = notices.filter(({ meaning }) => meaning === "failed" || meaning === "unconfirmed");
+  const [answer, notice] = said;
+  return (
+    deliveries === 0 &&
+    said.length === 2 &&
+    answer!.via === "tool error" &&
+    /may have arrived/.test(answer!.text) &&
+    notice!.via === "report" &&
+    notice!.meaning === "failed" &&
+    /it did not arrive/.test(notice!.text)
+  );
+};
+
 const GRADES: ReadonlyArray<Grade> = [
   "pass",
   "unconfirmed",

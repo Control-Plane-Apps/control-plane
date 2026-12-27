@@ -22,6 +22,8 @@ export interface Fault {
   readonly run?: () => Promise<void> | void;
   /** Reset the sender's connection instead of carrying on. */
   readonly drop?: boolean;
+  /** With `before`: answer the sender like this instead of passing the request on. */
+  readonly answer?: (request: LinkRequest) => { readonly status: number; readonly body: string };
 }
 
 export class LinkProxy {
@@ -102,6 +104,12 @@ export class LinkProxy {
       return fault.drop === true;
     };
     if (await at("before")) return;
+    if (fault?.answer) {
+      const { status, body: text } = fault.answer(request);
+      entry.status = status;
+      res.writeHead(status, { "content-type": "application/json" });
+      return void res.end(text);
+    }
 
     const target = new URL(request.path, this.target());
     const upstream = NodeHttp.request(

@@ -7,7 +7,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { assertSandboxHome, createRunRoot, sandboxEnv } from "./sandbox.ts";
 import { gradeReport } from "./scenarios.ts";
-import { grade, judge, pairReports, readNotice, readReport, type Evidence } from "./verdict.ts";
+import {
+  grade,
+  isDoubtThenNotice,
+  judge,
+  pairReports,
+  readNotice,
+  readReport,
+  type Evidence,
+} from "./verdict.ts";
 
 describe("sandbox homes", () => {
   let outside: string;
@@ -165,6 +173,17 @@ describe("reports to the sender", () => {
         "[[a]]",
       )?.meaning,
     ).toBe("unconfirmed");
+  });
+  it("accepts a doubt followed by one notice only when nothing arrived", () => {
+    const doubt = readNotice("tool error", "Nothing was sent. An earlier one may have arrived.");
+    const told = readReport(
+      'Delivery report for your earlier message to B ("[[a]]"): it did not arrive and will not be delivered.',
+      "[[a]]",
+    )!;
+    expect(isDoubtThenNotice({ deliveries: 0, notices: [doubt, told] })).toBe(true);
+    expect(isDoubtThenNotice({ deliveries: 1, notices: [doubt, told] })).toBe(false);
+    expect(isDoubtThenNotice({ deliveries: 0, notices: [doubt, told, told] })).toBe(false);
+    expect(isDoubtThenNotice({ deliveries: 0, notices: [told, told] })).toBe(false);
   });
   it("counts a report and its entry once, and anything beyond that again", () => {
     const told = readReport(report, "[[a]]")!;

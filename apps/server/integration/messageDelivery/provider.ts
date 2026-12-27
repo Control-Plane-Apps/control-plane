@@ -28,9 +28,22 @@ export interface Turn {
 type Report =
   | { type: "hello"; server: string; endpoint?: string; token?: string }
   | { type: "turn"; providerThreadId: string; turnId: string; text: string; params?: unknown }
+  | { type: "continue"; providerThreadId: string; key: string | number }
   | { type: "answer"; id: string };
 
+/** A server's request to go on with an interrupted turn, which its provider has not answered. */
+export interface Stalled {
+  readonly server: string;
+  readonly providerThreadId: string;
+  readonly release: () => void;
+  readonly refuse: () => void;
+}
+
 const DEFAULT_REPLY = "Done.";
+
+const send = (socket: NodeNet.Socket, message: Record<string, string | number>) => {
+  if (socket.writable) socket.write(`${JSON.stringify(message)}\n`);
+};
 
 export class FakeProvider {
   readonly turns: Array<Turn> = [];
@@ -38,6 +51,9 @@ export class FakeProvider {
   readonly hold = new Set<string>();
   /** Also keep turns of this provider thread open that continue an interrupted one. Those carry no text. */
   holdContinued = "";
+  /** Do not let this provider thread go on with an interrupted turn before the scenario says so. */
+  stallContinued = "";
+  readonly stalled: Array<Stalled> = [];
   private record = "";
   private readonly server = NodeNet.createServer((socket) => this.connect(socket));
 
@@ -77,6 +93,14 @@ export class FakeProvider {
           token: report.token ?? "",
           socket,
         };
+      if (report.type === "continue" && session) {
+        const { providerThreadId, key } = report;
+        const answer = (type: string) => () => void send(socket, { type, key });
+        const release = answer("continue");
+        if (this.stallContinued !== providerThreadId) return release();
+        const refuse = answer("refuse-continue");
+        this.stalled.push({ server: session.server, providerThreadId, release, refuse });
+      }
       if (report.type !== "turn" || !session) return;
       const { providerThreadId, turnId, text, params } = report;
       const turn: Turn = {
@@ -107,11 +131,15 @@ export class FakeProvider {
     turn.finished = true;
     this.order(turn, { type: "finish", turnId: turn.turnId, status, text });
   }
+  /** Adds an answer to a turn that goes on. */
+  say(turn: Turn, text: string) {
+    this.order(turn, { type: "say", turnId: turn.turnId, text });
+  }
   askApproval(turn: Turn) {
     this.order(turn, { type: "approval", turnId: turn.turnId });
   }
   private order(turn: Turn, message: Record<string, string>) {
-    if (turn.session.socket.writable) turn.session.socket.write(`${JSON.stringify(message)}\n`);
+    send(turn.session.socket, message);
   }
 
   /** Turns on one server whose input carries the marker: the delivery count. */
@@ -141,6 +169,8 @@ export async function callTool(
   turn: Turn,
   name: string,
   input: Record<string, unknown>,
+  /** Runs right before the call itself leaves, when everything before it has been answered. */
+  leaving?: () => void,
 ): Promise<ToolOutcome> {
   const headers = {
     authorization: `Bearer ${turn.session.token}`,
@@ -169,6 +199,7 @@ export async function callTool(
     });
     const session = opened.response.headers.get("mcp-session-id") ?? undefined;
     await post({ method: "notifications/initialized" }, session);
+    leaving?.();
     const { response, text } = await post(
       { id: 2, method: "tools/call", params: { name, arguments: input } },
       session,

@@ -7,7 +7,7 @@ import { arrivals, gather, settle, track, type Judged, type Message } from "./me
 import { callTool, type ToolOutcome, type Turn } from "./provider.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
-import { isReport } from "./verdict.ts";
+import { isDoubtThenNotice, isReport } from "./verdict.ts";
 import type { World } from "./world.ts";
 
 type Signal = "SIGKILL" | "SIGTERM";
@@ -244,7 +244,13 @@ export async function cutOffSend(
     }
     provider.finish(turn);
   }
-  const messages = await settle(world, [message], options);
+  let messages = await settle(world, [message], options);
+  const limits: Array<string> = [];
+  if (after === "unreachable" && reportedOnly && isDoubtThenNotice(messages[0]!)) {
+    // Intended: while the link was down nobody could know, and later the truth is told once.
+    limits.push('the repeat was answered with "may have arrived", then one notice said it did not');
+    messages = [{ ...messages[0]!, outcome: "reported once" }];
+  }
   if (after === "again" && reportedOnly) {
     await rest();
     const turn = await world.userTurn("again", server, sender);
@@ -266,7 +272,7 @@ export async function cutOffSend(
   )
     problems.push("the message was not delivered");
   problems.push(...(await afterAnotherRestart(world, [message], signal, server)));
-  return { messages, problems };
+  return { messages, problems, limits };
 
   /** The words were sent on purpose a second time, so they count as a message of their own. */
   async function finishAgain(

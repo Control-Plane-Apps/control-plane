@@ -73,6 +73,25 @@ The `10-stopped-before-answer` scenarios stop the linked machine once it has sto
 it answers. The false notice of an older home is not accepted there: the machine under test must not
 run a message that its home reports as not arrived.
 
+Two known limits come from these cut-off sends. The same words said on purpose a third time while the
+second is still waiting are answered as a duplicate and not sent. And a repeat while the other
+machine is unreachable is answered with "may have arrived", followed by one notice that it did not.
+
+Groups 11 to 15 look at the result the coordinator reads, which has to be one, and the real one:
+
+- `11-half-answer` and `14-half-answer-at-home`: an agent has written half of its answer when its
+  server goes away. The turn goes on (`resumed`) or its provider refuses to (`refused`). In the
+  second case the result must not say that the agent finished.
+- `12-answer-again`: the home server sent an answer to a linked worker's question twice, and it still
+  waits behind the worker's interrupted turn. It must not count as run before that.
+- `13-slow-start`: the last turn of a linked worker failed, and its next one takes long to start
+  because its worktree is checked out again. It must not be reported as failed to start.
+- `15-refused-in-shutdown`: the linked machine refuses a message while the sender's server shuts down.
+  The sender is told once after the restart, also when it said the same words twice.
+
+Groups 11 to 13 also run with an older release on either side. A fault that lies in the older
+release still shows as a FAIL there.
+
 The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
 after 15.
 

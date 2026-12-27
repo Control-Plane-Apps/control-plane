@@ -23,6 +23,8 @@ const endpoint = args
 tell({ type: "hello", server, endpoint, token: process.env.CP_MCP_BEARER_TOKEN });
 
 const active = new Map();
+/** Starts of continued turns, by request, that wait for the harness. */
+const stalled = new Map();
 const turnOf = (id, status, error = null) => ({
   id,
   items: [],
@@ -33,17 +35,18 @@ const turnOf = (id, status, error = null) => ({
   completedAt: null,
   durationMs: null,
 });
+const say = (turnId, text) =>
+  notify("item/completed", {
+    threadId: active.get(turnId),
+    turnId,
+    completedAtMs: Date.now(),
+    item: { type: "agentMessage", id: `item-${crypto.randomUUID()}`, text },
+  });
 const finish = (turnId, status, text) => {
   const threadId = active.get(turnId);
   if (threadId === undefined) return;
+  if (text) say(turnId, text);
   active.delete(turnId);
-  if (text)
-    notify("item/completed", {
-      threadId,
-      turnId,
-      completedAtMs: Date.now(),
-      item: { type: "agentMessage", id: `item-${crypto.randomUUID()}`, text },
-    });
   notify("turn/completed", {
     threadId,
     turn: turnOf(
@@ -57,6 +60,10 @@ const finish = (turnId, status, text) => {
 NodeReadline.createInterface({ input: harness }).on("line", (line) => {
   const order = JSON.parse(line);
   if (order.type === "finish") finish(order.turnId, order.status, order.text);
+  if (order.type === "say") say(order.turnId, order.text);
+  if (order.type === "continue") stalled.get(order.key)?.();
+  if (order.type === "refuse-continue")
+    write({ jsonrpc: "2.0", id: order.key, error: { code: -32000, message: "Harness refused" } });
   if (order.type === "approval")
     write({
       jsonrpc: "2.0",
@@ -149,20 +156,11 @@ NodeReadline.createInterface({ input: process.stdin })
     if (method === undefined) return tell({ type: "answer", id });
     if (method === "turn/start" || method === "turn/steer") {
       const steering = method === "turn/steer";
-      const turnId = steering ? params.expectedTurnId : crypto.randomUUID();
       const text = (params.input ?? []).map((part) => part.text ?? "").join("\n");
-      if (!steering) active.set(turnId, params.threadId);
-      write({ id, result: steering ? { turnId } : { turn: turnOf(turnId, "inProgress") } });
-      if (!steering)
-        notify("turn/started", { threadId: params.threadId, turn: turnOf(turnId, "inProgress") });
-      return tell({
-        type: "turn",
-        providerThreadId: params.threadId,
-        turnId,
-        text,
-        // A turn without text continues an interrupted one. Keep what it was given instead.
-        ...(text ? {} : { params }),
-      });
+      const run = () => begin(id, params, steering, text);
+      if (text) return run();
+      stalled.set(id, run);
+      return tell({ type: "continue", key: id, providerThreadId: params.threadId });
     }
     if (method === "turn/interrupt") {
       write({ id, result: {} });
@@ -171,3 +169,19 @@ NodeReadline.createInterface({ input: process.stdin })
     if (id !== undefined) write({ id, result: handlers[method]?.(params) ?? {} });
   })
   .on("close", () => process.exit(0));
+
+function begin(id, params, steering, text) {
+  const turnId = steering ? params.expectedTurnId : crypto.randomUUID();
+  if (!steering) active.set(turnId, params.threadId);
+  write({ id, result: steering ? { turnId } : { turn: turnOf(turnId, "inProgress") } });
+  if (!steering)
+    notify("turn/started", { threadId: params.threadId, turn: turnOf(turnId, "inProgress") });
+  tell({
+    type: "turn",
+    providerThreadId: params.threadId,
+    turnId,
+    text,
+    // A turn without text continues an interrupted one. Keep what it was given instead.
+    ...(text ? {} : { params }),
+  });
+}

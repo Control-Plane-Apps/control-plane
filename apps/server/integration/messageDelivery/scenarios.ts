@@ -18,6 +18,7 @@ import { afterAnotherRestart, CUT_OFF, cutOffId, cutOffSend } from "./cutOff.ts"
 import { callTool, type Turn } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
+import { answerAgain, halfAnswer, refusedInShutdown, slowStart } from "./restarted.ts";
 import { stopBeforeAnswer, UNANSWERED } from "./unanswered.ts";
 import { grade, isOldHomeNotice, worst, type Grade, type Outcome } from "./verdict.ts";
 import { asUser, type World } from "./world.ts";
@@ -449,6 +450,21 @@ const faulted = (
 
 const FREEZES = [5, 10, 20];
 const PHASES = ["before", "during", "after"] as const;
+const SIGNALS = [
+  ["killed", "SIGKILL"],
+  ["shut-down", "SIGTERM"],
+] as const;
+/** The build under test on both sides, and with each of the last two releases on either side. */
+const PAIRS = [
+  ["both-build", {}],
+  ...(["0.0.146", "0.0.148"] as const).flatMap(
+    (old) =>
+      [
+        [`home-${old}`, { home: old }],
+        [`peer-${old}`, { peer: old }],
+      ] as const,
+  ),
+] as const;
 const OLD = ["0.0.143", "0.0.146", "0.0.148"] as const;
 
 export const SCENARIOS: ReadonlyArray<Scenario> = [
@@ -557,6 +573,43 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
           (context) => stopBeforeAnswer(context, send, signal),
           { home, manager: send.startsWith("manager") },
         ),
+      ),
+    ),
+  ),
+  ...PAIRS.flatMap(([pair, versions]) => [
+    ...SIGNALS.flatMap(([label, signal]) => [
+      ...(["resumed", "refused"] as const).map((continuation) =>
+        scenario(
+          `11-half-answer/${pair}/${label}/${continuation}`,
+          (context) => halfAnswer(context, "linked", signal, continuation),
+          versions,
+        ),
+      ),
+      scenario(
+        `12-answer-again/${pair}/${label}`,
+        (context) => answerAgain(context, signal),
+        versions,
+      ),
+    ]),
+    ...(["failed-turn", "killed", "shut-down"] as const).map((before) =>
+      scenario(
+        `13-slow-start/${pair}/${before}`,
+        (context) => slowStart(context, before),
+        versions,
+      ),
+    ),
+  ]),
+  ...SIGNALS.flatMap(([label, signal]) =>
+    (["resumed", "refused"] as const).map((continuation) =>
+      scenario(`14-half-answer-at-home/${label}/${continuation}`, (context) =>
+        halfAnswer(context, "local", signal, continuation),
+      ),
+    ),
+  ),
+  ...(["cp_thread_send", "cp_agent_message"] as const).flatMap((tool) =>
+    (["once", "twice"] as const).map((times) =>
+      scenario(`15-refused-in-shutdown/${tool}/${times}`, (context) =>
+        refusedInShutdown(context, tool, times),
       ),
     ),
   ),
