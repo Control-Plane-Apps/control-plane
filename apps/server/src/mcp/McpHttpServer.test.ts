@@ -24,6 +24,7 @@ import { RemoteAgentsLocalOnly } from "../agentMachines/testFixtures.ts";
 import { AgentCreateLockLive } from "../reach/placedManagerHost.ts";
 import { AgentsToolkitRegistrationLive } from "./toolkits/agents/handlers.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as SharedBrowser from "../preview/SharedBrowser.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
@@ -54,6 +55,7 @@ const client = McpSchema.McpServerClient.of({
 const TestLayer = McpHttpServer.PreviewToolkitRegistrationLive.pipe(
   Layer.provideMerge(McpServer.McpServer.layer),
   Layer.provideMerge(PreviewAutomationBroker.layer),
+  Layer.provideMerge(SharedBrowser.layerTest()),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-mcp-http-server-test-" })),
   Layer.provideMerge(NodeServices.layer),
 );

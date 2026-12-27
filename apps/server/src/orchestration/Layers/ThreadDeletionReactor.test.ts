@@ -20,6 +20,7 @@ import {
   ProviderService,
   type ProviderServiceShape,
 } from "../../provider/Services/ProviderService.ts";
+import * as PreviewManager from "../../preview/Manager.ts";
 import * as TerminalManager from "../../terminal/Manager.ts";
 import {
   OrchestrationEngineService,
@@ -87,6 +88,7 @@ describe("ThreadDeletionReactor drain", () => {
       // subscriber has not received it yet: the stream releases it on demand.
       const releaseSecondEvent = yield* Deferred.make<void>();
       const latestSequence = yield* Ref.make(0);
+      const closedBrowserTabs: string[] = [];
       const engine = {
         latestSequence: Ref.get(latestSequence),
         streamDomainEvents: Stream.concat(
@@ -111,6 +113,11 @@ describe("ThreadDeletionReactor drain", () => {
       const layer = ThreadDeletionReactorLive.pipe(
         Layer.provide(Layer.succeed(ProviderService, providerService)),
         Layer.provide(Layer.succeed(TerminalManager.TerminalManager, terminalManager)),
+        Layer.provide(
+          Layer.mock(PreviewManager.PreviewManager)({
+            close: ({ threadId }) => Effect.sync(() => void closedBrowserTabs.push(threadId)),
+          }),
+        ),
         Layer.provide(Layer.succeed(OrchestrationEngineService, engine)),
       );
 
@@ -132,6 +139,7 @@ describe("ThreadDeletionReactor drain", () => {
           yield* Deferred.succeed(releaseSecondEvent, undefined);
           yield* Fiber.join(drained);
           expect(stops).toEqual([1, 2]);
+          expect(closedBrowserTabs).toHaveLength(2);
         }),
       ).pipe(Effect.provide(layer));
     }),
