@@ -80,7 +80,7 @@ it.effect("returns a typed failure when the database cannot be opened", () =>
   }),
 );
 
-it.effect("hands a reserved connection back quietly after the database has closed", () =>
+it.effect("hands a reserved connection back without failing after the database has closed", () =>
   Effect.gen(function* () {
     const reservation = yield* Scope.make();
     yield* Effect.gen(function* () {

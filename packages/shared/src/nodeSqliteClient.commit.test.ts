@@ -6,10 +6,15 @@ import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
+import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { isSqlError } from "effect/unstable/sql/SqlError";
+import { vi } from "vite-plus/test";
 
 import * as SqliteClient from "./nodeSqliteClient.ts";
 
@@ -190,4 +195,102 @@ it.effect("undoes only the failed savepoint, and all of an interrupted transacti
       ["outer", "outer again", "after"],
     );
   }).pipe(Effect.provide(SqliteClient.layerMemory())),
+);
+
+/** Every ROLLBACK that reaches SQLite, whether run directly or through a prepared statement. */
+const recordRollbacks = Effect.acquireRelease(
+  Effect.sync(() => ({
+    exec: vi.spyOn(NodeSqlite.DatabaseSync.prototype, "exec"),
+    prepare: vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare"),
+  })),
+  ({ exec, prepare }) =>
+    Effect.sync(() => {
+      exec.mockRestore();
+      prepare.mockRestore();
+    }),
+).pipe(
+  Effect.map(
+    ({ exec, prepare }) =>
+      () =>
+        [...exec.mock.calls, ...prepare.mock.calls].filter(([sql]) => /^\s*ROLLBACK/i.test(sql))
+          .length,
+  ),
+);
+
+const createDeferredForeignKey = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`PRAGMA foreign_keys = ON`;
+  yield* sql`CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)`;
+  yield* sql`CREATE TABLE parents(id INTEGER PRIMARY KEY)`;
+  yield* sql`CREATE TABLE children(
+    parent_id INTEGER NOT NULL REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+  )`;
+});
+
+it.effect("runs no rollback and logs no warning after a good commit", () => {
+  const warnings: Array<unknown> = [];
+  const logger = Logger.make(({ logLevel, message }) => {
+    if (logLevel === "Warn") warnings.push(message);
+  });
+
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* createDeferredForeignKey;
+    const rollbacks = yield* recordRollbacks;
+
+    yield* sql.withTransaction(sql`INSERT INTO notes(body) VALUES ('good')`);
+    assert.deepEqual({ rollbacks: rollbacks(), warnings }, { rollbacks: 0, warnings: [] });
+
+    // The same counter sees the one rollback that a refused COMMIT needs.
+    const refused = yield* Effect.exit(
+      sql.withTransaction(sql`INSERT INTO children(parent_id) VALUES (404)`),
+    );
+    assert.equal(outcome(refused), "FOREIGN KEY constraint failed");
+    assert.deepEqual({ rollbacks: rollbacks(), warnings }, { rollbacks: 1, warnings: [] });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(SqliteClient.layerMemory()),
+    Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+  );
+});
+
+it.effect("rolls back before a waiting transaction gets the lock", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* createDeferredForeignKey;
+    const holdsLock = yield* Deferred.make<void>();
+    const mayCommit = yield* Deferred.make<void>();
+
+    // Pauses after every step, so a waiting fiber runs as soon as the lock is free. Three is
+    // the smallest budget that works: resuming uses two, and a fiber with less never moves on.
+    const refused = yield* sql
+      .withTransaction(
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO children(parent_id) VALUES (404)`;
+          yield* Deferred.succeed(holdsLock, undefined);
+          yield* Deferred.await(mayCommit);
+        }),
+      )
+      .pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 3), Effect.forkScoped);
+    yield* Deferred.await(holdsLock);
+
+    // Starts at once and runs until it has to wait for the lock.
+    const waiting = yield* sql
+      .withTransaction(sql`INSERT INTO notes(body) VALUES ('waited')`)
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    assert.isUndefined(waiting.pollUnsafe());
+
+    yield* Deferred.succeed(mayCommit, undefined);
+    const outcomes = {
+      refused: outcome(yield* Fiber.await(refused)),
+      waiting: outcome(yield* Fiber.await(waiting)),
+    };
+    assert.deepEqual(outcomes, { refused: "FOREIGN KEY constraint failed", waiting: "ok" });
+
+    const rows = yield* sql<{ readonly body: string }>`SELECT body FROM notes`;
+    assert.deepEqual(
+      rows.map((row) => row.body),
+      ["waited"],
+    );
+  }).pipe(Effect.scoped, Effect.provide(SqliteClient.layerMemory())),
 );
