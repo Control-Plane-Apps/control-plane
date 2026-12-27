@@ -51,7 +51,6 @@ import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -1855,18 +1854,22 @@ const make = Effect.gen(function* () {
       open.detach();
       yield* Effect.forkDetach(
         Effect.gen(function* () {
-          const exit = yield* Effect.exit(send);
+          const exit = yield* Effect.exit(
+            send.pipe(
+              Effect.tapError((error) => (provenUnsent(error) ? open.refused : Effect.void)),
+            ),
+          );
           // Before the answer: a start never reports a send whose caller got one.
           // Except for a failure while the server goes: nobody may read it any more.
-          leftOpen = Exit.isFailure(exit) && open.shuttingDown();
-          const closed = !cancelled && !leftOpen;
-          if (closed) yield* open.close;
+          leftOpen = open.staysOpen(exit);
+          const ended = !cancelled;
+          if (ended) yield* open.end(exit);
           yield* Deferred.done(outcome, exit);
           if (!cancelled) return;
           // Its caller is gone and the server is going, so the next start settles it.
-          if (!closed && open.shuttingDown()) return;
+          if ((!ended || leftOpen) && open.shuttingDown()) return;
           yield* report;
-          if (!closed) yield* open.close;
+          if (!ended) yield* open.end(exit);
         }),
       );
       return yield* Deferred.await(outcome).pipe(

@@ -47,7 +47,7 @@ import type { ReachShape } from "../../../reach/Reach.ts";
 import { isReachSentId, keepsReachSend, reachSentId } from "../../../reach/reachOutbox.ts";
 import { failedSendId, supersededId } from "../../../orchestration/resultHandover.ts";
 import type { OrchestrationEngineShape } from "../../../orchestration/Services/OrchestrationEngine.ts";
-import { instructionDigest, releaseInstruction } from "./instructionClaim.ts";
+import { ALREADY_CLAIMED, instructionDigest, releaseInstruction } from "./instructionClaim.ts";
 
 const QueueEntry = Schema.fromJsonString(RemoteAgentQueuedSend);
 const encodeEntry = Schema.encodeSync(QueueEntry);
@@ -65,10 +65,15 @@ export interface OpenSend {
     messageId: string,
     entry?: RemoteAgentQueuedSend,
   ) => Effect.Effect<void, SqlError>;
-  /** Marks a send that goes on after its call, which then has to run `close` itself. */
+  /** Its machine provably refused it, so a start must not hand it over again. */
+  readonly refused: Effect.Effect<void>;
+  /** Marks a send that goes on after its call, which then has to run `end` itself. */
   readonly detach: () => void;
-  readonly close: Effect.Effect<void>;
-  /** While true, a send that fails or whose caller is gone stays open for the next start. */
+  /** Whether the next start has to report this end, because nobody may read it any more. */
+  readonly staysOpen: (exit: Exit.Exit<unknown, unknown>) => boolean;
+  /** Closes the send unless it stays open. One that went out answers for failed ones before it. */
+  readonly end: (exit: Exit.Exit<unknown, unknown>) => Effect.Effect<void>;
+  /** While true, a send whose caller is gone stays open for the next start. */
   readonly shuttingDown: () => boolean;
   /** The same words of a send that a crash cut off still go out, so this one must not. */
   readonly waits?: boolean;
@@ -88,9 +93,24 @@ export type CutReachLookup = Pick<ReachShape, "unsettledSends" | "resolveSend" |
 
 export const untrackedSend: OpenSend = {
   leaving: () => Effect.void,
+  refused: Effect.void,
   detach: () => {},
-  close: Effect.void,
+  staysOpen: () => false,
+  end: () => Effect.void,
   shuttingDown: () => false,
+};
+
+/**
+ * Sends of this process that failed while it was stopping, with their digest. A repeat in
+ * the same turn that goes out takes their place. A row alone does not show whether its
+ * call has ended.
+ */
+const failedAtShutdown = new Map<string, string>();
+
+/** The first attempt has the claim, so its own row or its answer tells what became of it. */
+const refusedAsRepeat = (cause: Cause.Cause<unknown>) => {
+  const error = Cause.squash(cause);
+  return error instanceof Error && error.message.startsWith(ALREADY_CLAIMED);
 };
 
 /** Frees what the send claimed, so its sender may say or answer the same again. */
@@ -249,14 +269,29 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
   const now = yield* DateTime.now;
   const sendId = yield* (yield* Crypto.Crypto).randomUUIDv4.pipe(Effect.orDie);
   let detached = false;
-  const close = removeSend(sql, sendId).pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning("finished send not closed", { cause: String(cause) }),
-    ),
-  );
   const digestIn = (turnId: TurnId | null) =>
     instructionDigest([send.sender, send.target, turnId, text]);
   const digest = yield* digestIn(send.turnId);
+  const staysOpen: OpenSend["staysOpen"] = (exit) =>
+    Exit.isFailure(exit) && shutdown.begun && !refusedAsRepeat(exit.cause);
+  const end: OpenSend["end"] = (exit) =>
+    Effect.gen(function* () {
+      if (staysOpen(exit)) {
+        if (send.turnId !== null) failedAtShutdown.set(sendId, digest);
+        return;
+      }
+      yield* removeSend(sql, sendId);
+      if (Exit.isFailure(exit)) return;
+      for (const [failed, words] of failedAtShutdown) {
+        if (words !== digest) continue;
+        yield* removeSend(sql, failed);
+        failedAtShutdown.delete(failed);
+      }
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("finished send not closed", { cause: String(cause) }),
+      ),
+    );
   const cut = Effect.gen(function* () {
     const same: SendRow[] = [];
     for (const row of yield* sendRows(sql))
@@ -297,13 +332,12 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         (_, exit) =>
           Effect.suspend(() => {
             if (detached) return Effect.void;
-            if (Exit.isSuccess(exit)) return close;
-            // The turn that would read a failure now ends with the server.
-            if (shutdown.begun) return Effect.void;
-            if (!Cause.hasInterrupts(exit.cause)) return close;
+            // The turn that would read a failure ends with a server that is stopping.
+            if (Exit.isSuccess(exit) || shutdown.begun || !Cause.hasInterrupts(exit.cause))
+              return end(exit);
             // A stop signal can end the agent, and with it this call, before it gets here.
             return Effect.sleep(CANCEL_GRACE).pipe(
-              Effect.andThen(Effect.suspend(() => (shutdown.begun ? Effect.void : close))),
+              Effect.andThen(end(exit)),
               Effect.forkDetach,
               Effect.asVoid,
             );
@@ -321,10 +355,18 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         queue_entry=${entry ? encodeEntry(entry) : null} WHERE send_id=${sendId}`.pipe(
         Effect.asVoid,
       ),
+    refused: sql`UPDATE open_sends SET message_id=NULL, queue_entry=NULL
+      WHERE send_id=${sendId}`.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("refused send not marked", { cause: String(cause) }),
+      ),
+      Effect.asVoid,
+    ),
     detach: () => {
       detached = true;
     },
-    close,
+    staysOpen,
+    end,
     shuttingDown: () => shutdown.begun,
   } satisfies OpenSend as OpenSend;
 });
@@ -414,5 +456,12 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
         Effect.logWarning("cut off send not settled", { cause: String(cause) }),
       ),
     );
+  // The same words twice in one turn are one message, so one of them is enough: one whose
+  // outcome still comes, then one that may have arrived, then one that never left.
+  yield* sql`DELETE FROM open_sends WHERE rowid IN (
+    SELECT less.rowid FROM open_sends less JOIN open_sends more ON more.digest=less.digest
+    WHERE less.cut_at IS NOT NULL AND more.cut_at IS NOT NULL AND less.turn_id IS NOT NULL
+      AND ((more.message_id IS NOT NULL)+(more.text IS NULL), more.rowid)
+        > ((less.message_id IS NOT NULL)+(less.text IS NULL), less.rowid))`;
   yield* pruneCutSends(sql, store);
 });

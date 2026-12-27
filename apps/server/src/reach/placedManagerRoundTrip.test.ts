@@ -86,6 +86,7 @@ import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { OrchestrationCommandInvariantError } from "../orchestration/Errors.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../orchestration/ThreadBackgroundLiveness.ts";
@@ -6499,6 +6500,67 @@ for (const cut of ["before it left", "refused later"] as const)
 
 type Placed = Effect.Success<ReturnType<typeof connect>>;
 
+/** Starts a placed manager's machine again on what the last one left, up to its reports. */
+const restartPlaced = Effect.fn("restartPlaced")(function* (dir: string, manager: ThreadId) {
+  const link: Placed = yield* connect(dir, undefined, true);
+  const sql = Context.get(link.peer, SqlClient.SqlClient);
+  yield* recoverOpenSends(sql, link.peerEngine, Context.get(link.peer, RemoteAgentStore));
+  const session = Effect.fnUntraced(function* (turn: string | null) {
+    yield* TestClock.adjust("1 second");
+    const createdAt = DateTime.formatIso(yield* DateTime.now);
+    yield* link.peerEngine.dispatch({
+      type: "thread.session.set",
+      threadId: manager,
+      commandId: CommandId.make(`placed-cut:${createdAt}`),
+      createdAt,
+      session: {
+        threadId: manager,
+        status: turn ? "running" : "ready",
+        providerName: "codex",
+        providerInstanceId: codex,
+        runtimeMode: "approval-required",
+        activeTurnId: turn ? TurnId.make(turn) : null,
+        lastError: null,
+        updatedAt: createdAt,
+      },
+    });
+  });
+  yield* session("continued");
+  const { reactor, bridge } = yield* link.destination(
+    Effect.gen(function* () {
+      const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
+      yield* reactor.start();
+      return { reactor, bridge: yield* makeReachBridge };
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          yield* link
+            .destination(Layer.build(AgentCompletionReactor.layer))
+            .pipe(Effect.map(Layer.succeedContext)),
+          ServerConfig.layerTest(dir, `${dir}/peer`).pipe(Layer.provide(NodeServices.layer)),
+        ),
+      ),
+    ),
+  );
+  const settle = Effect.gen(function* () {
+    for (let pass = 0; pass < 3; pass++) {
+      yield* TestClock.adjust("20 seconds");
+      yield* bridge.pollOnce;
+      yield* reactor.drain;
+    }
+  });
+  const reported = link.peerQuery
+    .getThreadDetailSnapshot(manager)
+    .pipe(
+      Effect.map((detail) =>
+        Option.getOrThrow(detail).thread.messages.filter(
+          (m) => m.role === "user" && m.text.includes(WORDS),
+        ),
+      ),
+    );
+  return { link, sql, session, settle, reported };
+});
+
 /** What the exited server left of a manager's message that went through its home. */
 const PLACED_CUTS = {
   "not on record yet": "did not arrive",
@@ -6554,69 +6616,11 @@ for (const to of ["worker at home", "worker on its machine", "coordinator"] as c
             yield* TestClock.adjust("1 second");
 
             yield* Effect.gen(function* () {
-              const link: Placed = yield* connect(dir, undefined, true);
+              const { link, sql, session, settle, reported } = yield* restartPlaced(
+                dir,
+                ids.manager,
+              );
               link.wire.noOutcome = cut.endsWith("old home");
-              const sql = Context.get(link.peer, SqlClient.SqlClient);
-              yield* recoverOpenSends(
-                sql,
-                link.peerEngine,
-                Context.get(link.peer, RemoteAgentStore),
-              );
-              const session = Effect.fnUntraced(function* (turn: string | null) {
-                yield* TestClock.adjust("1 second");
-                const createdAt = DateTime.formatIso(yield* DateTime.now);
-                yield* link.peerEngine.dispatch({
-                  type: "thread.session.set",
-                  threadId: ids.manager,
-                  commandId: CommandId.make(`placed-cut:${createdAt}`),
-                  createdAt,
-                  session: {
-                    threadId: ids.manager,
-                    status: turn ? "running" : "ready",
-                    providerName: "codex",
-                    providerInstanceId: codex,
-                    runtimeMode: "approval-required",
-                    activeTurnId: turn ? TurnId.make(turn) : null,
-                    lastError: null,
-                    updatedAt: createdAt,
-                  },
-                });
-              });
-              yield* session("continued");
-              const { reactor, bridge } = yield* link.destination(
-                Effect.gen(function* () {
-                  const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
-                  yield* reactor.start();
-                  return { reactor, bridge: yield* makeReachBridge };
-                }).pipe(
-                  Effect.provide(
-                    Layer.mergeAll(
-                      yield* link
-                        .destination(Layer.build(AgentCompletionReactor.layer))
-                        .pipe(Effect.map(Layer.succeedContext)),
-                      ServerConfig.layerTest(dir, `${dir}/peer`).pipe(
-                        Layer.provide(NodeServices.layer),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-              const settle = Effect.gen(function* () {
-                for (let pass = 0; pass < 3; pass++) {
-                  yield* TestClock.adjust("20 seconds");
-                  yield* bridge.pollOnce;
-                  yield* reactor.drain;
-                }
-              });
-              const reported = link.peerQuery
-                .getThreadDetailSnapshot(ids.manager)
-                .pipe(
-                  Effect.map((detail) =>
-                    Option.getOrThrow(detail).thread.messages.filter(
-                      (m) => m.role === "user" && m.text.includes(WORDS),
-                    ),
-                  ),
-                );
               yield* settle;
               // It may still say the same again in this turn.
               expect(yield* reported).toHaveLength(0);
@@ -6673,3 +6677,225 @@ for (const to of ["worker at home", "worker on its machine", "coordinator"] as c
             }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
           }).pipe(Effect.provide(NodeServices.layer)),
       );
+
+// While the server stops nobody may read what a call answers. The same words twice in one
+// turn are still one message: it arrives without a report, or gets exactly one.
+for (const machine of ["peer", "home"] as const)
+  for (const tool of ["send", "message"] as const)
+    for (const [twice, arrives, told] of [
+      ["the first one arrived", 1, 0],
+      ["the first one waits", 1, 0],
+      ["the first one is refused", 1, 0],
+      ["both are refused", 0, 1],
+      ["the first one arrived without an answer", 1, 0],
+      // Only a message between agents may say the same again once the first one has started.
+      ["the first one ran and the second one is refused", 1, 1],
+    ] as const) {
+      if (twice === "the first one waits" && machine === "home") continue;
+      // Its refusal of a message between agents also holds for the same words.
+      const delivered =
+        machine === "peer" && tool === "message" && twice === "the first one is refused"
+          ? 0
+          : arrives;
+      if (twice === "the first one ran and the second one is refused" && tool === "send") continue;
+      it.effect(`the same words twice around a shutdown, ${machine}, ${tool}: ${twice}`, () => {
+        const once = Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          yield* goOn(home, "continued");
+          yield* home.poll;
+          yield* home.session(coordinator, "home", null);
+          yield* home.poll;
+          expect(yield* home.messages(worker, machine, WORDS)).toHaveLength(delivered);
+          expect(yield* reports(home)).toHaveLength(delivered === arrives ? told : 1);
+          // One that is known to have arrived stays for a while to recognize a repeat.
+          if (twice !== "the first one arrived without an answer")
+            expect(yield* openRows(home)).toEqual([]);
+        }, Effect.orDie);
+        return acrossKill(
+          machine,
+          Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+            const shutdown = yield* ServerShutdown;
+            const engine = (machine === "peer" ? home.link.peerEngine : home.engine) as {
+              dispatch: typeof home.engine.dispatch;
+            };
+            const { dispatch } = engine;
+            const isWords = (command: OrchestrationCommand) =>
+              (command.type === "thread.turn.start" ||
+                command.type === "thread.message.user.append") &&
+              command.threadId === worker;
+            const refuse = Effect.sync(() => {
+              if (machine === "peer")
+                home.link.refusals.push(
+                  new PeerError({ kind: "turn-refused", detail: "Not accepted." }),
+                );
+              else
+                engine.dispatch = (command, ...rest) => {
+                  if (!isWords(command)) return dispatch(command, ...rest);
+                  engine.dispatch = dispatch;
+                  return Effect.fail(
+                    new OrchestrationCommandInvariantError({
+                      commandType: command.type,
+                      detail: "Not accepted.",
+                    }),
+                  );
+                };
+            });
+            const say = home.tick.pipe(Effect.andThen(tellWorker(home, worker, tool)));
+
+            if (twice === "the first one arrived") expect(yield* say).toBe("sent");
+            if (twice === "the first one waits") {
+              home.link.refusals.push(new PeerError({ kind: "unreachable", detail: "No answer." }));
+              expect(yield* say).toBe("sent");
+            }
+            if (twice === "the first one ran and the second one is refused") {
+              expect(yield* say).toBe("sent");
+              yield* home.poll;
+              yield* home.session(worker, machine, "words");
+              yield* home.session(worker, machine, null);
+              yield* home.poll;
+              // Other work in between makes the same words a new message.
+              expect(
+                yield* outcome(
+                  home.link.home(
+                    home.tools.send({ threadId: worker, message: "Check part three" }),
+                  ),
+                ),
+              ).toBe("sent");
+              yield* home.poll;
+              yield* home.session(worker, machine, "other");
+              yield* home.session(worker, machine, null);
+              yield* home.poll;
+            }
+            shutdown.begun = true;
+            if (twice === "the first one is refused" || twice === "both are refused") {
+              yield* refuse;
+              expect(yield* say).not.toBe("sent");
+            }
+            if (twice === "the first one arrived without an answer" && machine === "peer") {
+              home.link.race.loseReply = true;
+              yield* say;
+              delete home.link.silent.read;
+            } else if (twice === "the first one arrived without an answer") {
+              engine.dispatch = (command, ...rest) =>
+                isWords(command)
+                  ? dispatch(command, ...rest).pipe(
+                      Effect.andThen(Effect.fail(new Error("The answer is lost.") as never)),
+                    )
+                  : dispatch(command, ...rest);
+              yield* say;
+              engine.dispatch = dispatch;
+            }
+            if (twice === "both are refused" || twice.endsWith("second one is refused"))
+              yield* refuse;
+            const answer = yield* say;
+            if (told) expect(answer).toMatch(/Not accepted|Could not send/);
+          }, Effect.orDie),
+          once,
+          once,
+        );
+      });
+    }
+
+for (const [to, twice, arrives, told] of [
+  ["worker", "the first one arrived", 1, 0],
+  ["worker", "the first one is refused", 1, 0],
+  ["worker", "both are refused", 0, 1],
+  ["coordinator", "the first one arrived", 1, 0],
+  ["coordinator", "the first one is refused", 1, 0],
+  ["coordinator", "both are refused", 0, 1],
+  ["coordinator", "the first one ran and the second one is refused", 1, 1],
+] as const)
+  for (const tool of ["send", "message"] as const) {
+    if (to === "coordinator" && tool === "send") continue;
+    // The home keeps the claim of a refused message to its worker, so a repeat is refused too.
+    const claimed = to === "worker" && tool === "message" && twice !== "the first one arrived";
+    it.effect(
+      `a placed manager says the same twice around a shutdown, ${to}, ${tool}: ${twice}`,
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-shut-" });
+          const shutdown = { begun: false };
+          const ids = yield* Effect.gen(function* () {
+            const link = yield* connect(dir, undefined, true);
+            const team = yield* makeTeam(link, yield* initializeHome(dir), {
+              manager: "peer",
+              worker: "home",
+            });
+            yield* team.human(team.manager, "Plan the parts");
+            yield* team.begin(team.manager, "parts");
+            const engine = (yield* OrchestrationEngineService) as {
+              dispatch: OrchestrationEngineService["Service"]["dispatch"];
+            };
+            const { dispatch } = engine;
+            const target = to === "worker" ? team.worker : coordinator;
+            const say = (refused: boolean) =>
+              Effect.gen(function* () {
+                yield* TestClock.adjust("1 second");
+                engine.dispatch = (command, ...rest) =>
+                  refused &&
+                  (command.type === "thread.turn.start" ||
+                    command.type === "thread.message.user.append") &&
+                  command.threadId === target
+                    ? Effect.fail(
+                        new OrchestrationCommandInvariantError({
+                          commandType: command.type,
+                          detail: "Not accepted.",
+                        }),
+                      )
+                    : dispatch(command, ...rest);
+                const call = yield* Effect.forkChild(
+                  tool === "send"
+                    ? tell(team, WORDS)
+                    : outcome(
+                        team.asManager(
+                          team.managerTools.message({
+                            to: target,
+                            message: WORDS,
+                          }),
+                        ),
+                      ),
+                );
+                yield* TestClock.adjust("1 minute");
+                return yield* Fiber.join(call);
+              });
+            if (twice === "the first one arrived" || twice.startsWith("the first one ran"))
+              expect(yield* say(false)).toBe("sent");
+            if (twice.startsWith("the first one ran")) {
+              yield* team.begin(coordinator, "words");
+              yield* team.finish(coordinator, "words", "Seen");
+              // Other work in between makes the same words a new message.
+              yield* team.human(coordinator, "Check part three");
+              yield* team.begin(coordinator, "other");
+              yield* team.finish(coordinator, "other", "Checked");
+            }
+            shutdown.begun = true;
+            if (twice === "the first one is refused" || twice === "both are refused")
+              expect(yield* say(true)).toContain("Not accepted.");
+            const answer = yield* say(told > 0);
+            if (told) expect(answer).toContain(claimed ? "already claimed" : "Not accepted.");
+            return { manager: team.manager, worker: team.worker };
+          }).pipe(
+            Effect.scoped,
+            Effect.provide(Layer.fresh(server(dir, "home"))),
+            Effect.provideService(ServerShutdown, shutdown),
+          );
+          yield* TestClock.adjust("1 second");
+          yield* Effect.gen(function* () {
+            const { sql, session, settle, reported } = yield* restartPlaced(dir, ids.manager);
+            yield* session("continued");
+            yield* settle;
+            yield* session(null);
+            yield* settle;
+            expect(yield* reported).toHaveLength(claimed ? 1 : told);
+            const target = to === "worker" ? ids.worker : coordinator;
+            const detail = Option.getOrThrow(
+              yield* (yield* ProjectionSnapshotQuery).getThreadDetailSnapshot(target),
+            );
+            expect(
+              detail.thread.messages.filter((m) => m.role === "user" && m.text.includes(WORDS)),
+            ).toHaveLength(claimed ? 0 : arrives);
+            expect(yield* sql`SELECT 1 FROM open_sends`).toEqual([]);
+          }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
+  }
