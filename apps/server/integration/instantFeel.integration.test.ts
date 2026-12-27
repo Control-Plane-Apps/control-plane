@@ -1,5 +1,24 @@
-import { expect, it } from "@effect/vitest";
+// @effect-diagnostics nodeBuiltinImport:off - reads and removes temporary fixture files.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
+import { RemoteAgentRecord } from "@cp/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+
+import { currentHandoffs, recoveryWake } from "../src/orchestration/handoffRecovery.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "../src/orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { ProjectionSnapshotQuery } from "../src/orchestration/Services/ProjectionSnapshotQuery.ts";
+import * as ThreadBackgroundLiveness from "../src/orchestration/ThreadBackgroundLiveness.ts";
+import * as ThreadPlanProgress from "../src/orchestration/ThreadPlanProgress.ts";
+import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
+import * as RepositoryIdentityResolver from "../src/project/RepositoryIdentityResolver.ts";
+import { instantFeelFixture } from "./InstantFeelFixture.integration.ts";
 import { readProfile } from "./instantFeel/profile.ts";
 import {
   cpuWork,
@@ -100,3 +119,53 @@ it("gives CPU time to the work that was running, within the asked part of a prof
     { work: "readFileSync", percent: 40 },
   ]);
 });
+
+const decodeRegistry = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ agents: Schema.Array(RemoteAgentRecord) })),
+);
+
+it.live(
+  "gives the server's own reads managers, assignments and Status boards to work through",
+  () =>
+    Effect.gen(function* () {
+      const directory = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-instant-feel-"))),
+        (path) => Effect.sync(() => NodeFS.rmSync(path, { recursive: true, force: true })),
+      );
+      const { database, registry, manifest } = yield* instantFeelFixture(directory, "small", 1);
+      const { agents } = decodeRegistry(NodeFS.readFileSync(registry, "utf8"));
+      const { shell, rows } = yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const snapshots = yield* ProjectionSnapshotQuery;
+        return {
+          shell: yield* snapshots.getShellSnapshot(),
+          rows: yield* currentHandoffs(sql, agents, undefined, true),
+        };
+      }).pipe(
+        Effect.provide(
+          OrchestrationProjectionSnapshotQueryLive.pipe(
+            Layer.provide(ThreadBackgroundLiveness.layer),
+            Layer.provide(ThreadPlanProgress.layer),
+            Layer.provide(RepositoryIdentityResolver.layer),
+            Layer.provideMerge(makeSqlitePersistenceLive(database)),
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      );
+
+      expect(shell.projects.map((project) => project.assistant?.statuses?.length)).toEqual(
+        manifest.projects.map(() => 30),
+      );
+      const linked = new Set(agents.map((agent) => agent.threadId));
+      const local = rows.filter((row) => !linked.has(row.target) && row.phase === "Assignment");
+      expect(local.filter((row) => row.manager !== row.coordinator).length).toBeGreaterThan(10);
+      // Every assignment found its receipts: none is left at the state a missing one would give.
+      expect(new Set(rows.map((row) => row.state))).toEqual(new Set(["working", "verified"]));
+      expect(rows.filter((row) => linked.has(row.target))).toHaveLength(agents.length);
+      expect(rows.filter((row) => row.phase !== "Assignment")).toHaveLength(
+        manifest.counts.handoffs!,
+      );
+      // A fresh server must not open with a burst of reminders the real machine would not send.
+      expect(rows.flatMap((row) => recoveryWake(row, manifest.nowMs, 15) ?? [])).toEqual([]);
+    }).pipe(Effect.scoped),
+);
