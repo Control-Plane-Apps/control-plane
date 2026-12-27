@@ -12,6 +12,7 @@
 import type { AuthEnvironmentScope } from "@cp/contracts";
 import * as Duration from "effect/Duration";
 
+import { DEVICE_SESSION_GRACE_DAYS } from "../persistence/DatabaseRetentionPolicy.ts";
 import type { AuthSessionRecord } from "../persistence/AuthSessions.ts";
 
 /** How long an unused device stays signed in, counted from its last use. */
@@ -23,6 +24,13 @@ export const DEVICE_SESSION_IDLE_LIMIT = Duration.days(180);
  * for every SSH connection, and those must not each stay valid for the whole idle limit.
  */
 export const DEVICE_SESSION_RENEW_INTERVAL = Duration.days(1);
+
+/**
+ * How long after its stored expiry an unrevoked device can still come back, by using
+ * its token. That use renews it like any other. Counted from the stored expiry, so
+ * failed attempts do not stretch it, and no longer than cleanup keeps the row.
+ */
+export const DEVICE_SESSION_GRACE = Duration.days(DEVICE_SESSION_GRACE_DAYS);
 
 /** Subjects of the pairing links people open on a device: a normal one and the startup one. */
 const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([

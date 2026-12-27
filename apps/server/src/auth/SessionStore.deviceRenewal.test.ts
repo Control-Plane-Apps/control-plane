@@ -132,7 +132,7 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
       yield* outcome(phone.token);
       yield* TestClock.adjust(Duration.millis(days(180) - 1));
       expect(yield* outcome(phone.token)).toEqual(AuthStandardClientScopes);
-      yield* TestClock.adjust(Duration.days(180));
+      yield* TestClock.adjust(Duration.days(185));
       const expiry = yield* storedLifetime(phone.sessionId);
       expect(yield* outcome(phone.token)).toBe("SessionTokenExpiredError");
       yield* store.holdDeviceSession(phone.sessionId);
@@ -146,15 +146,16 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
       const phone = yield* pairPhone();
       yield* TestClock.adjust(Duration.hours(23));
       expect(yield* outcome(phone.token)).toEqual(AuthStandardClientScopes);
-      yield* TestClock.adjust(Duration.days(30));
+      expect(yield* storedLifetime(phone.sessionId)).toBe(days(30));
+      yield* TestClock.adjust(Duration.days(35));
       expect(yield* outcome(phone.token)).toBe("SessionTokenExpiredError");
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("a token never used after pairing still ends after 30 days", () =>
+  it.effect("a token never used after pairing still ends after 30 days and the grace", () =>
     Effect.gen(function* () {
       const phone = yield* pairPhone();
-      yield* TestClock.adjust(Duration.days(30));
+      yield* TestClock.adjust(Duration.days(35));
       expect(yield* outcome(phone.token)).toBe("SessionTokenExpiredError");
     }).pipe(Effect.provide(layer)),
   );
@@ -212,7 +213,7 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
         layerWithExtend(
           (extend, repository) => (input) =>
             repository
-              .revoke({ sessionId: input.sessionId, revokedAt: input.now })
+              .revoke({ sessionId: input.sessionId, revokedAt: input.ifExpiresAfter })
               .pipe(Effect.andThen(extend(input))),
         ),
       ),

@@ -32,6 +32,12 @@ export interface DatabaseRetentionPolicy {
 export const DEFAULT_DATABASE_RETENTION_DAYS = 5;
 
 /**
+ * Days an expired session row is kept however short retention is set, because a
+ * paired device can still come back in that time (auth/deviceSession.ts).
+ */
+export const DEVICE_SESSION_GRACE_DAYS = 5;
+
+/**
  * Upper bound for any batch size. Batches are bound as one SQL parameter per row and
  * SQLite allows at most 32766 parameters per statement.
  */
@@ -94,6 +100,11 @@ export function computeRetentionCutoffIso(
         ? now
         : DateTime.makeUnsafe(now.getTime());
   return DateTime.formatIso(DateTime.subtract(nowUtc, { days }));
+}
+
+/** Session rows that expired before this can go: past retention and past the device grace. */
+export function computeSessionExpiryCutoffIso(retentionDays: number, now?: Date | DateTime.Utc) {
+  return computeRetentionCutoffIso(Math.max(retentionDays, DEVICE_SESSION_GRACE_DAYS), now);
 }
 
 /**
