@@ -4999,7 +4999,6 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         `Expires=${DateTime.toDateUtc(DateTime.makeUnsafe(body.expiresAt)).toUTCString()}`,
       );
       assert.include(renewed, "HttpOnly");
-      assert.isAbove(Date.parse(body.expiresAt), Date.parse(paired.body.expiresAt));
 
       // A signed-out browser is never handed its cookie back.
       const signedOut = yield* fetchEffect(sessionUrl, { headers: { cookie: `${cookie}x` } });

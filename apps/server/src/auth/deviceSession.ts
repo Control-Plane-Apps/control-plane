@@ -17,7 +17,11 @@ import type { AuthSessionRecord } from "../persistence/AuthSessions.ts";
 /** How long an unused device stays signed in, counted from its last use. */
 export const DEVICE_SESSION_IDLE_LIMIT = Duration.days(180);
 
-/** Renew at most this often, so ordinary requests do not each write to the database. */
+/**
+ * Renew at most this often, so ordinary requests do not each write to the database.
+ * A session younger than this is not renewed either: the desktop app starts a new one
+ * for every SSH connection, and those must not each stay valid for the whole idle limit.
+ */
 export const DEVICE_SESSION_RENEW_INTERVAL = Duration.days(1);
 
 /** Subjects of the pairing links people open on a device: a normal one and the startup one. */

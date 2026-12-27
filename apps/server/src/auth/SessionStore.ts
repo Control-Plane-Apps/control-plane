@@ -810,7 +810,11 @@ export const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const expiresAt = DateTime.addDuration(now, DEVICE_SESSION_IDLE_LIMIT);
       const ifExpiresBefore = DateTime.subtractDuration(expiresAt, DEVICE_SESSION_RENEW_INTERVAL);
-      if (row.expiresAt.epochMilliseconds >= ifExpiresBefore.epochMilliseconds) {
+      const firstRenewal = DateTime.addDuration(row.issuedAt, DEVICE_SESSION_RENEW_INTERVAL);
+      if (
+        now.epochMilliseconds < firstRenewal.epochMilliseconds ||
+        row.expiresAt.epochMilliseconds >= ifExpiresBefore.epochMilliseconds
+      ) {
         return row.expiresAt;
       }
       const renewed = yield* authSessions.extendExpiry({
@@ -832,15 +836,29 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const holdDeviceSession: SessionStore["Service"]["holdDeviceSession"] = (sessionId) =>
-    Effect.gen(function* () {
+  const holdDeviceSession: SessionStore["Service"]["holdDeviceSession"] = (sessionId) => {
+    // A failed read says nothing about the session, so it is `None` and tried again later.
+    const read = authSessions.getById({ sessionId }).pipe(
+      Effect.asSome,
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to check a connected device's session.").pipe(
+          Effect.annotateLogs({ sessionId, cause }),
+          Effect.as(Option.none()),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
       // What kind of session this is never changes, so the others wait here without
       // a subscription that nobody would read from.
-      const first = yield* authSessions
-        .getById({ sessionId })
-        .pipe(Effect.orElseSucceed(() => Option.none()));
-      if (Option.isSome(first) && !isDeviceSession(first.value)) return yield* Effect.never;
-      // Subscribed before the first look, so a revoke in between is not missed.
+      let first = yield* read;
+      while (Option.isNone(first)) {
+        yield* Effect.sleep(DEVICE_SESSION_CHECK_INTERVAL);
+        first = yield* read;
+      }
+      if (Option.isSome(first.value) && !isDeviceSession(first.value.value)) {
+        return yield* Effect.never;
+      }
+      // Subscribed before the next look, so a revoke in between is not missed.
       const changes = yield* PubSub.subscribe(changesPubSub);
       const removed = PubSub.take(changes).pipe(
         Effect.repeat({
@@ -848,20 +866,10 @@ export const make = Effect.gen(function* () {
         }),
       );
       for (;;) {
-        const row = yield* authSessions.getById({ sessionId }).pipe(
-          Effect.asSome,
-          Effect.catchCause((cause) =>
-            Effect.logWarning("Failed to check a connected device's session.").pipe(
-              Effect.annotateLogs({ sessionId, cause }),
-              Effect.as(Option.none()),
-            ),
-          ),
-        );
-        // A failed read says nothing about the session: look again later.
+        const row = yield* read;
         if (Option.isSome(row)) {
           if (Option.isNone(row.value)) return;
           const session = row.value.value;
-          if (!isDeviceSession(session)) return yield* Effect.never;
           const now = yield* DateTime.now;
           if (
             session.revokedAt !== null ||
@@ -874,6 +882,7 @@ export const make = Effect.gen(function* () {
         yield* removed.pipe(Effect.timeoutOption(DEVICE_SESSION_CHECK_INTERVAL));
       }
     }).pipe(Effect.scoped, Effect.withSpan("SessionStore.holdDeviceSession"));
+  };
 
   const verify: SessionStore["Service"]["verify"] = Effect.fn("SessionStore.verify")(
     function* (token) {
