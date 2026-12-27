@@ -633,6 +633,22 @@ it("groups visible copies before limiting, retaining dated competing sources", a
   expect(await listCurrent(root)).toHaveLength(4);
 });
 
+it("names a few conflicts per result and counts the rest", async () => {
+  for (let i = 0; i < 6; i++) {
+    await writer.record({
+      ...base,
+      id: `rule-${i}`,
+      scope: "global",
+      status: "current",
+      title: `Nightly report format ${i}`,
+      body: `Use ${i}`,
+    });
+  }
+  const [hit] = await recall(root, { query: "nightly", limit: 1 });
+  expect(hit!.notes.filter((note) => note.startsWith("Possible conflict"))).toHaveLength(3);
+  expect(hit!.notes.at(-1)).toMatch(/^2 more with a similar title/);
+});
+
 it("releases on failed initialization so the same instance can recover", async () => {
   await writer.close();
   const head = NodePath.join(root, ".git", "HEAD");

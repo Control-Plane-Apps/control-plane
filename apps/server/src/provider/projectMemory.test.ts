@@ -238,6 +238,40 @@ effectIt.effect("shows overlap sources in both prompts and only one copy of a ru
       expect(text).toContain("original");
       expect(text).toContain("2026-12-02");
       expect(text).not.toContain("Choose XML");
+      expect(text.match(/Possible conflict/g)).toHaveLength(1);
     }
+    const other = renderMemory({ scopes: [scope], task: "Sidebar colors" });
+    for (const text of [other.inline, other.pointer]) {
+      expect(text).not.toContain("Possible conflict");
+    }
+  }),
+);
+
+effectIt.effect("keeps overlap notes small however many memories share a topic", () =>
+  Effect.gen(function* () {
+    const files = Object.fromEntries(
+      Array.from({ length: 300 }, (_, i) => [
+        `memory/rule-${i}.md`,
+        memoryFile(
+          { title: `Release report format ${i}`, source: `made-up source ${i}` },
+          `Rule ${i}`,
+        ),
+      ]),
+    );
+    const scope = yield* loadMemoryScope(projectMemoryDir(ROOT), io(files));
+    const result = renderMemory({ scopes: [scope], task: "Release report" });
+    const size = (text: string) =>
+      Buffer.byteLength(
+        text
+          .split("\n")
+          .filter((line) =>
+            /^(Source|Possible conflict|Same text|\d+ more with|\[More overlaps)/.test(line),
+          )
+          .join("\n"),
+      );
+    expect(size(result.inline)).toBeGreaterThan(0);
+    expect(size(result.inline)).toBeLessThanOrEqual(2_048);
+    expect(size(result.pointer)).toBeGreaterThan(0);
+    expect(size(result.pointer)).toBeLessThanOrEqual(1_024);
   }),
 );

@@ -55,7 +55,8 @@ function reference(entry: Entry) {
     .replace(/\s+/g, " ");
 }
 
-export function recallGroups<T extends Entry>(visible: readonly T[], surface: "prompt" | "search") {
+/** Visible memories with exact copies folded together, in display order. */
+export function recallGroups<T extends Entry>(visible: readonly T[]) {
   const copies = new Map<string, T[]>();
   for (const entry of visible.toSorted(displayOrder)) {
     // Preserve case, whitespace in code, distinct labels and design targets.
@@ -64,7 +65,7 @@ export function recallGroups<T extends Entry>(visible: readonly T[], surface: "p
     group.push(entry);
     copies.set(key, group);
   }
-  const groups = [...copies.values()].map((members) => {
+  return [...copies.values()].map((members) => {
     const primary = members[0]!;
     return {
       primary,
@@ -74,26 +75,46 @@ export function recallGroups<T extends Entry>(visible: readonly T[], surface: "p
       parents: new Set(members.flatMap((m) => m.supersedes)),
     };
   });
-  return groups.map((group) => {
-    const related = groups.filter((other) => {
-      if (group === other) return false;
-      if (group.title === other.title) return true;
-      if ([...group.parents].some((id) => other.parents.has(id))) return true;
-      const shared = [...group.words].filter((word) => other.words.has(word)).length;
-      return shared >= 2 && shared * 2 >= Math.max(group.words.size, other.words.size);
-    });
-    const notes = [
-      ...(group.members.length > 1 || related.length
-        ? ["Source: " + reference(group.primary)]
-        : []),
-      ...group.members.slice(1).map((copy) => "Same text: " + reference(copy)),
-      ...related.flatMap(({ primary, members }) => [
-        "Possible conflict, compare before applying: " +
-          reference(primary) +
-          (surface === "search" ? " | " + primary.body.replace(/\s+/g, " ").slice(0, 160) : ""),
-        ...members.slice(1).map((copy) => "Same text as " + primary.id + ": " + reference(copy)),
-      ]),
-    ];
-    return { ...group, notes };
+}
+
+type RecallGroup<T extends Entry> = ReturnType<typeof recallGroups<T>>[number];
+
+/** Conflicts named per memory. A broad title can overlap with dozens. */
+const MAX_CONFLICTS = 3;
+
+/**
+ * What to know before applying `group`: its copies and possible conflicts. It compares
+ * against every group, so ask only for memories being shown. `named` holds the
+ * conflicts already listed, so a shared list names each pair once.
+ */
+export function overlapNotes<T extends Entry>(
+  group: RecallGroup<T>,
+  groups: readonly RecallGroup<T>[],
+  options: { readonly excerpt?: boolean; readonly named?: Set<string> } = {},
+) {
+  const related = groups.filter((other) => {
+    if (group === other) return false;
+    if (options.named?.has(other.primary.path + "\n" + group.primary.path)) return false;
+    if (group.title === other.title) return true;
+    if ([...group.parents].some((id) => other.parents.has(id))) return true;
+    const shared = [...group.words].filter((word) => other.words.has(word)).length;
+    return shared >= 2 && shared * 2 >= Math.max(group.words.size, other.words.size);
   });
+  if (group.members.length === 1 && related.length === 0) return [];
+  const shown = related.slice(0, MAX_CONFLICTS);
+  for (const other of shown) {
+    options.named?.add(group.primary.path + "\n" + other.primary.path);
+  }
+  const more = related.length - shown.length;
+  return [
+    "Source: " + reference(group.primary),
+    ...group.members.slice(1).map((copy) => "Same text: " + reference(copy)),
+    ...shown.flatMap(({ primary, members }) => [
+      "Possible conflict, compare before applying: " +
+        reference(primary) +
+        (options.excerpt ? " | " + primary.body.replace(/\s+/g, " ").slice(0, 160) : ""),
+      ...members.slice(1).map((copy) => "Same text as " + primary.id + ": " + reference(copy)),
+    ]),
+    ...(more > 0 ? [`${more} more with a similar title. Recall this title to compare.`] : []),
+  ];
 }

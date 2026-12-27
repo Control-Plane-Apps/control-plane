@@ -2,7 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
-import { recallGroups, displayOrder } from "./recallGroups.ts";
+import { displayOrder, overlapNotes, recallGroups } from "./recallGroups.ts";
 import {
   ARCHIVE_DIR,
   DROPPED_DIR,
@@ -206,7 +206,6 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
   const visible = current.filter(
     (m) => !retired.has(m.id) && (!options.types || options.types.includes(m.type)),
   );
-  const hits: RecallHit[] = [];
   const relevance = (memory: LedgerMemory) => {
     const head = tokenize(
       `${memory.title} ${memory.description ?? ""} ${memory.name ?? ""} ${memory.id} ${memory.scope} ${(memory.keywords ?? []).join(" ")}`,
@@ -221,22 +220,25 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
     }
     return score;
   };
-  for (const { primary: memory, members, notes } of recallGroups(visible, "search")) {
-    const score = Math.max(...members.map(relevance));
-    if (terms.length > 0 && score === 0) continue;
-    hits.push({
-      notes,
-      id: memory.id,
-      title: memory.title,
-      type: memory.type,
-      scope: memory.scope,
-      path: memory.path,
-      validFrom: memory.validFrom,
-      score,
-      excerpt: memory.body.split("\n").slice(0, 3).join("\n").slice(0, 400),
-      body: memory.body,
+  const groups = recallGroups(visible);
+  return groups
+    .map((group) => ({ group, score: Math.max(...group.members.map(relevance)) }))
+    .filter(({ score }) => terms.length === 0 || score > 0)
+    .toSorted((a, b) => b.score - a.score || displayOrder(a.group.primary, b.group.primary))
+    .slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)))
+    .map(({ group, score }) => {
+      const memory = group.primary;
+      return {
+        notes: overlapNotes(group, groups, { excerpt: true }),
+        id: memory.id,
+        title: memory.title,
+        type: memory.type,
+        scope: memory.scope,
+        path: memory.path,
+        validFrom: memory.validFrom,
+        score,
+        excerpt: memory.body.split("\n").slice(0, 3).join("\n").slice(0, 400),
+        body: memory.body,
+      };
     });
-  }
-  hits.sort((a, b) => b.score - a.score || displayOrder(a, b));
-  return hits.slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)));
 }

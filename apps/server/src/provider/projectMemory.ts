@@ -3,7 +3,7 @@ import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
 
-import { recallGroups } from "../memory/recallGroups.ts";
+import { overlapNotes, recallGroups } from "../memory/recallGroups.ts";
 import { capUtf8 } from "../orchestration/agentProtocol.ts";
 
 // Fork-owned. Project memory for every agent, worker or coordinator.
@@ -37,6 +37,10 @@ export const MEMORY_INDEX_BUDGET_BYTES = 16_384;
 export const MEMORY_GLOBAL_INDEX_BUDGET_BYTES = 6_144;
 /** Task-matched memories inlined in full, per agent across scopes. */
 export const MEMORY_MATCHED_BUDGET_BYTES = 16_384;
+/** Possible conflicts between task-matched memories, out of the index budget. */
+const MEMORY_OVERLAP_BUDGET_BYTES = 2_048;
+/** The same list in the pointer, which some adapters resend with every prompt. */
+const MEMORY_POINTER_OVERLAP_BUDGET_BYTES = 1_024;
 /** One memory or section never takes more than this. */
 export const MEMORY_ENTRY_CAP_BYTES = 6_144;
 /** A single MEMORY.md with no topic files: whole sections, matched first, up to this. */
@@ -841,7 +845,6 @@ export function renderMemory(input: {
   let indexPool = MEMORY_INDEX_BUDGET_BYTES;
   const groups = recallGroups(
     input.scopes.flatMap((scope) => scope.entries.filter((entry) => !retired.has(entry.id))),
-    "prompt",
   );
   const selected = new Map(
     groups.map(({ primary, members }) => [
@@ -858,17 +861,25 @@ export function renderMemory(input: {
       },
     ]),
   );
-  const notes = groups
-    .filter((group) => group.notes.length)
+  // Only overlaps among memories that match the task, each pair once.
+  const named = new Set<string>();
+  const matchedGroups = groups
     .map((group) => ({
+      group,
       score: Math.max(...group.members.map((entry) => scoreEntry(entry, task))),
-      notes: group.notes,
     }))
-    .toSorted((a, b) => b.score - a.score)
-    .flatMap((group) => group.notes);
-  const guidance = notes.length
-    ? capLines(notes.join("\n"), 2048, "[More overlaps. Use memory_recall for details.]")
-    : "";
+    .filter((item) => item.score > 0)
+    .toSorted((a, b) => b.score - a.score);
+  let notes = "";
+  for (const { group } of matchedGroups) {
+    // Each group is compared with every other, so stop once the budget is spent.
+    if (bytes(notes) > MEMORY_OVERLAP_BUDGET_BYTES) break;
+    notes = [...(notes ? [notes] : []), ...overlapNotes(group, groups, { named })].join("\n");
+  }
+  const overlaps = (budget: number) =>
+    notes && capLines(notes, budget, "[More overlaps. Use memory_recall for details.]");
+  const guidance = overlaps(MEMORY_OVERLAP_BUDGET_BYTES);
+  const pointerGuidance = overlaps(MEMORY_POINTER_OVERLAP_BUDGET_BYTES);
   if (guidance) {
     parts.push(guidance);
     indexPool -= bytes(guidance);
@@ -893,7 +904,7 @@ export function renderMemory(input: {
   const indexPaths = input.scopes.map((scope) => `\`${scope.indexPath}\``).join(", ");
   const pointer = [
     `Project memory (the user's standing rules and decisions; they override your defaults): read ${indexPaths} before acting.`,
-    ...(guidance ? [guidance] : []),
+    ...(pointerGuidance ? [pointerGuidance] : []),
     ...(matchedPaths.length
       ? [
           `Read these too, they match your task: ${matchedPaths
