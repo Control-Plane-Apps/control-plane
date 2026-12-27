@@ -220,6 +220,18 @@ export async function cutOffSend(
       const first = await settle(world, [message], options);
       const next = begin(turn, message.marker);
       next.tool = await call(turn, after === "again" ? words : `${words}, a second time`);
+      const { tool: answer } = next;
+      if (tool === "cp_agent_message" && answer.ok && answer.value.duplicate === true) {
+        // Intended: until the first copy has started, the same words are not sent again.
+        provider.holdContinued = "";
+        provider.finish(turn);
+        await rest();
+        problems.push(...(await afterAnotherRestart(world, [message], signal, server)));
+        const total = arrivals(world, message).length;
+        if (total !== 1) problems.push(`${total} deliveries in all`);
+        const limits = ["the same words a third time were answered as a duplicate and not sent"];
+        return { messages: first, problems, limits };
+      }
       return finishAgain(turn, first, next);
     }
     provider.holdContinued = "";
