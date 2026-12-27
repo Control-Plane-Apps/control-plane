@@ -288,12 +288,13 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
   const [current] = yield* sql`SELECT 1 FROM orchestration_events notice
     WHERE notice.aggregate_kind='thread' AND notice.stream_id=${coordinator}
       AND notice.event_type='thread.message-sent' AND notice.command_id=${notice}
-      AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
+      AND notice.sequence > (SELECT sequence FROM orchestration_events
         WHERE aggregate_kind='project' AND stream_id=${projectId}
           AND event_type='project.status-updated'
           -- The status model only rewords progress, often while the notice waits.
           AND command_id NOT GLOB 'status-model:*'
-          AND json_extract(payload_json,'$.statusId')=${row.id})`;
+          AND json_extract(payload_json,'$.statusId')=${row.id}
+        ORDER BY sequence DESC LIMIT 1)`;
   return current ? AGENT_RESULT : refused;
 });
 
@@ -352,54 +353,64 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   if (row?.userDoneFrom || row?.taskAddedFrom)
     return "The user marked this row done or added it to Tasks. Leave it as it is unless they ask for a change." as const;
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
+  // An append stores its message under the message's own id, or under the id a
+  // managed send names in it, and a start that brings its message shares its
+  // command id. The unary + looks them up by
+  // command id, since walking the thread reads every message in it. A message an
+  // earlier turn already ran is a replay, and its own start cannot date it.
   const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
     SELECT start.sequence,
-      (SELECT min(sequence) FROM orchestration_events
-        WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
-          AND event_type='thread.message-sent' AND json_extract(payload_json,'$.messageId')=
-            json_extract(start.payload_json,'$.messageId')) AS message,
+      coalesce((SELECT min(sequence) FROM orchestration_events
+        WHERE +aggregate_kind='thread' AND stream_id=${actorThreadId}
+          AND event_type='thread.message-sent' AND command_id IN (start.message_id,
+            substr(start.message_id, instr(start.message_id,'managed-v2:') + 11))
+          AND json_extract(payload_json,'$.messageId')=start.message_id),
+        (SELECT min(sequence) FROM orchestration_events
+        WHERE +aggregate_kind='thread' AND stream_id=${actorThreadId}
+          AND event_type='thread.message-sent' AND command_id=start.command_id
+          AND NOT EXISTS (SELECT 1 FROM projection_turns ran
+            WHERE ran.thread_id=${actorThreadId} AND ran.pending_message_id=start.message_id
+              AND ran.turn_id IS NOT NULL AND ran.turn_id IS NOT ${turn}))) AS message,
       EXISTS (SELECT 1 FROM orchestration_events stop
         WHERE stop.aggregate_kind='thread' AND stop.stream_id=${actorThreadId}
           AND stop.sequence > start.sequence AND stop.event_type IN
             ('thread.session-stop-requested','thread.turn-interrupt-requested')) AS stopped
-    FROM orchestration_events start
-    WHERE start.aggregate_kind='thread' AND start.stream_id=${actorThreadId}
-      AND start.event_type='thread.turn-start-requested'
-      AND (${turn} IS NULL OR json_extract(start.payload_json,'$.messageId')=(
-        SELECT pending_message_id FROM projection_turns
-        WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
-    ORDER BY start.sequence DESC LIMIT 1`;
+    FROM (SELECT sequence, command_id, json_extract(payload_json,'$.messageId') AS message_id
+      FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+        AND event_type='thread.turn-start-requested'
+        AND (${turn} IS NULL OR json_extract(payload_json,'$.messageId')=(
+          SELECT pending_message_id FROM projection_turns
+          WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
+      ORDER BY sequence DESC LIMIT 1) start`;
   if (start?.stopped)
     return "This turn was stopped, so it can no longer change the board." as const;
-  // Two ways a row is newer than this turn knows: it changed after the message
-  // arrived, or someone else changed it after the coordinator last wrote it.
-  // Without a known message or start, every earlier change counts as newer.
-  const changes = yield* sql<{ recent: number; authored: number }>`
-    WITH edits AS (
-      SELECT sequence, json_extract(metadata_json,'$.statusAuthor') AS author,
-        json_extract(payload_json,'$.update.actor') AS actor
-      FROM orchestration_events
-      WHERE aggregate_kind='project' AND stream_id=${projectId}
-        AND event_type='project.status-updated'
-        AND json_extract(payload_json,'$.statusId')=${change.id}
-        AND command_id NOT GLOB 'status-model:*' AND command_id NOT GLOB 'status-expire:*'
-    ), judged AS (
-      SELECT author IS NOT NULL AS authored,
-        sequence > ${start?.message ?? 0}
-          AND NOT (sequence > ${start?.sequence ?? Number.MAX_SAFE_INTEGER}
-            AND author IS ${actorThreadId}) AS recent,
-        -- Events from before authors were recorded name the coordinator only with their text.
-        sequence > coalesce((SELECT max(sequence) FROM edits WHERE author IS ${actorThreadId}
-          OR (author IS NULL AND actor='coordinator')), 0) AS others
-      FROM edits
-    )
-    SELECT recent, authored FROM judged WHERE recent OR others`;
+  const edits = sql`aggregate_kind='project' AND stream_id=${projectId}
+    AND event_type='project.status-updated'
+    AND json_extract(payload_json,'$.statusId')=${change.id}
+    AND command_id NOT GLOB 'status-model:*' AND command_id NOT GLOB 'status-expire:*'`;
+  // It changed after the message arrived, other than by this turn. Without a
+  // known message or start, every earlier change counts as newer.
+  const [recent] = yield* sql`SELECT 1 FROM orchestration_events
+    WHERE ${edits} AND sequence > ${start?.message ?? 0}
+      AND NOT (sequence > ${start?.sequence ?? Number.MAX_SAFE_INTEGER}
+        AND json_extract(metadata_json,'$.statusAuthor') IS ${actorThreadId})
+    ORDER BY sequence DESC LIMIT 1`;
+  // A new row has no history to find, so never search the whole board for one.
   if (!row)
-    return changes.some((c) => c.recent || c.authored)
+    return recent
       ? ("This row was removed after the message that started this turn arrived. Use a new id if the work still needs a row." as const)
       : undefined;
-  if (changes.length && expectedRevision === undefined)
-    return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  if (expectedRevision === undefined) {
+    // Or someone else made the newest edit. Events from before authors were
+    // recorded name the coordinator only with their text.
+    const [newest] = yield* sql<{ own: number }>`
+      SELECT coalesce(json_extract(metadata_json,'$.statusAuthor')=${actorThreadId},
+        json_extract(payload_json,'$.update.actor')='coordinator', 0) AS own
+      FROM orchestration_events WHERE ${edits} ORDER BY sequence DESC LIMIT 1`;
+    if (recent || (newest && !newest.own))
+      return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  }
   // Checking a row off keeps its revision, so a matching one cannot show it.
   if (row.dismissedAt && !finishes(change)) {
     const [hidden] = yield* sql<{ expired: number }>`
@@ -408,7 +419,9 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
         AND event_type='project.status-updated'
         AND json_extract(payload_json,'$.statusId')=${change.id}
         AND json_extract(payload_json,'$.status.dismissedAt')=${row.dismissedAt}
-      ORDER BY sequence LIMIT 1`;
+        -- Later edits keep the mark. Only hiding the row happened at that time.
+        AND occurred_at=${row.dismissedAt}
+      ORDER BY sequence DESC LIMIT 1`;
     if (!hidden?.expired)
       return "The user checked this row off. Leave it hidden unless they ask for it." as const;
   }
@@ -718,18 +731,20 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
       if (childId) {
         // managerReport proved the request. Resolve its queued activity to check
         // the recorded placement, including replacement children with the same ID.
-        const queued = yield* sql<{
+        const receipt = live.resultReceipts?.find(
+          (push) =>
+            `cp-remote-send:${sender}:result:${encodeURIComponent(push)}` === binding.requestId,
+        );
+        // The unary + finds it by command id, not by reading the thread's activities.
+        const [report, other] = yield* sql<{
           push: string;
         }>`SELECT command_id AS push FROM orchestration_events
-          WHERE aggregate_kind='thread' AND stream_id=${actorThreadId} AND sequence<${start.sequence}
+          WHERE +aggregate_kind='thread' AND stream_id=${actorThreadId} AND sequence<${start.sequence}
+          AND command_id=${receipt ?? null}
           AND event_type='thread.activity-appended'
           AND json_extract(payload_json,'$.activity.kind')='agent-results.queued'
           AND json_extract(payload_json,'$.activity.payload.managerThreadId')=${sender}
           AND json_extract(payload_json,'$.activity.payload.agentThreadId')=${childId}`;
-        const [report, other] = queued.filter(
-          ({ push }) =>
-            `cp-remote-send:${sender}:result:${encodeURIComponent(push)}` === binding.requestId,
-        );
         if (!report || other) return false;
         const prior = live.resultPlacements?.[report.push];
         const local = model.threads.find((t) => t.id === childId);
@@ -759,9 +774,9 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
       }>`SELECT json_extract(delivery.payload_json,'$.source') AS original,
         json_extract(revision.metadata_json,'$.statusAssignment') AS assignment
         FROM orchestration_events delivery
-        JOIN orchestration_events revision ON revision.sequence=(SELECT MAX(sequence) FROM orchestration_events
+        JOIN orchestration_events revision ON revision.sequence=(SELECT sequence FROM orchestration_events
           WHERE aggregate_kind='project' AND stream_id=${projectId} AND event_type='project.status-updated'
-          AND json_extract(payload_json,'$.statusId')=${row.id})
+          AND json_extract(payload_json,'$.statusId')=${row.id} ORDER BY sequence DESC LIMIT 1)
         JOIN orchestration_events start ON start.sequence=${start.sequence}
         JOIN orchestration_command_receipts receipt ON receipt.command_id=start.command_id
           AND receipt.result_sequence=start.sequence AND receipt.status='accepted'
@@ -780,7 +795,8 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
           AND (start.command_id=${agentDeliveryStartId(start.messageId)}
             OR (start.command_id=${agentDeliveryRetryId(start.messageId)}
               AND EXISTS (SELECT 1 FROM orchestration_command_receipts initial
-                JOIN orchestration_events failure ON failure.stream_id=a.thread_id
+                JOIN orchestration_events failure ON failure.aggregate_kind='thread'
+                  AND failure.stream_id=a.thread_id
                   AND failure.event_type='thread.activity-appended'
                   AND json_extract(failure.payload_json,'$.activity.kind')='provider.turn.start.failed'
                   AND json_extract(failure.payload_json,'$.activity.payload.requestId')=delivery.command_id

@@ -70,7 +70,7 @@ import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import { agentDeliveryStartId, agentPushId } from "./agentProtocol.ts";
 import { reportAssignment } from "./assignmentReceipts.ts";
-import { permitsResultStatusWrite } from "./statusResultGuard.ts";
+import { permitsStatusWrite } from "./statusResultGuard.ts";
 import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
@@ -1948,6 +1948,45 @@ describe("Status writes in turns the server starts", () => {
               WHERE aggregate_kind='thread' AND stream_id=${COORDINATOR})+i,
             ${type},${NOW},'old:'||${type}||i,'server','unreadable','{}' FROM n`;
     });
+  /** The guard's answer for one write, and how SQLite serves every statement it runs. */
+  const check = (
+    f: Turns,
+    change: Extract<OrchestrationCommand, { type: "project.status.set" }>["change"],
+  ) =>
+    Effect.gen(function* () {
+      const run: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      const recording = new Proxy(f.sql, {
+        apply: (target, self, args) => {
+          const statement = Reflect.apply(target, self, args);
+          const [text, params] = statement.compile();
+          if (text.trimStart().startsWith("SELECT")) run.push([text, params]);
+          return statement;
+        },
+      });
+      const model = yield* (yield* ProjectionSnapshotQuery).getCommandReadModel();
+      const answer = yield* permitsStatusWrite(
+        recording,
+        model,
+        {
+          type: "project.status.set",
+          actorThreadId: COORDINATOR,
+          projectId: PROJECT,
+          commandId: CommandId.make("check"),
+          createdAt: NOW,
+          change,
+        },
+        Effect.succeed([]),
+        { creatorOf: () => Effect.succeed(null) },
+        undefined,
+      );
+      const plan = (yield* Effect.forEach(run, ([text, params]) =>
+        f.sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params),
+      ))
+        .flat()
+        .map((row) => row.detail);
+      assert.isNotEmpty(plan);
+      return { answer, plan };
+    });
   const acknowledge = (f: Turns, id: MessageId) =>
     f.dispatch({
       type: "thread.activity.append",
@@ -2019,39 +2058,13 @@ describe("Status writes in turns the server starts", () => {
         yield* begin(f);
         yield* f.beginTurn(COORDINATOR, TURN);
 
-        // Record every statement the check runs, to see how SQLite serves it.
-        const run: Array<readonly [string, ReadonlyArray<unknown>]> = [];
-        const recording = new Proxy(f.sql, {
-          apply: (target, self, args) => {
-            const statement = Reflect.apply(target, self, args);
-            const [text, params] = statement.compile();
-            if (text.trimStart().startsWith("SELECT")) run.push([text, params]);
-            return statement;
-          },
+        const { answer, plan } = yield* check(f, {
+          kind: "upsert",
+          id: "plan",
+          title: "plan",
+          ...QUESTION,
         });
-        const model = yield* (yield* ProjectionSnapshotQuery).getCommandReadModel();
-        const answer = yield* permitsResultStatusWrite(
-          recording,
-          model,
-          {
-            type: "project.status.set",
-            actorThreadId: COORDINATOR,
-            projectId: PROJECT,
-            commandId: CommandId.make("check"),
-            createdAt: NOW,
-            change: { kind: "upsert", id: "plan", title: "plan" },
-          },
-          Effect.succeed([]),
-          { creatorOf: () => Effect.succeed(null) },
-          undefined,
-        );
         assert.strictEqual(answer, allowed);
-        const plan = (yield* Effect.forEach(run, ([text, params]) =>
-          f.sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${text}`, params),
-        ))
-          .flat()
-          .map((row) => row.detail);
-        assert.isNotEmpty(plan);
         assert.isEmpty(plan.filter((step) => step.startsWith("SCAN")));
         // A notice and an acknowledgment have a known command id. A turn can hold
         // thousands of activities, so neither may be found by walking the thread.
@@ -2066,6 +2079,79 @@ describe("Status writes in turns the server starts", () => {
       }),
     );
   }
+
+  const MANAGED = "cp-managed-send:1";
+  const NOTICE_ROOT = M(recoveryPrefix + "gone");
+  const queued = (id: MessageId, command?: string) => (f: Turns) =>
+    f.append(id, PEER, command).pipe(Effect.andThen(f.start(id)));
+  for (const [name, begin] of [
+    ["an agent message", (f: Turns) => f.startTurn(COORDINATOR, PEER_ROOT, PEER)],
+    ["a queued agent message", queued(M(`cp-send:${COORDINATOR}:1`))],
+    ["a queued managed send", queued(M(`cp-send:${COORDINATOR}:managed-v2:${MANAGED}`), MANAGED)],
+    ["a queued agent result", queued(pushIdOf(REPORTER, M("report")))],
+    ["a handoff notice", queued(NOTICE_ROOT)],
+  ] as const)
+    test(
+      `saves routine lines in a turn started by ${name} without reading older history`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+        yield* f.sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<50)
+          INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,
+            occurred_at,command_id,actor_kind,payload_json,metadata_json)
+          SELECT 'status'||i,'project',${PROJECT},(SELECT max(stream_version) FROM orchestration_events
+              WHERE aggregate_kind='project' AND stream_id=${PROJECT})+i,
+            'project.status-updated',${NOW},'old:status'||i,'server','unreadable','{}' FROM n`;
+        yield* f.set("plan");
+        yield* buryInHistory(f);
+        const line = (id: string) => ({
+          kind: "upsert" as const,
+          id,
+          title: id,
+          statusKind: "in-progress" as const,
+        });
+        yield* begin(f);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        for (const id of ["plan", "brand-new"]) {
+          const { answer, plan } = yield* check(f, line(id));
+          assert.strictEqual(answer, true);
+          // The turn's own start is one row, already found through an index.
+          assert.isEmpty(plan.filter((step) => /^SCAN (?!start\b)/.test(step)));
+          yield* f.set(id);
+        }
+        // An edit by someone else is found without reading past it.
+        yield* f.sql`UPDATE orchestration_events SET metadata_json='{"statusAuthor":"assistant"}'
+          WHERE sequence=(SELECT max(sequence) FROM orchestration_events
+            WHERE event_type='project.status-updated')`;
+        assert.include(
+          String((yield* check(f, line("brand-new"))).answer),
+          "changed since you last wrote it",
+        );
+        // Hiding a row is found from the newest edit back.
+        yield* f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make("mcp-status:finish"),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change: { kind: "upsert", id: "plan", statusKind: "done", state: "done" },
+          createdAt: NOW,
+        });
+        const [finished] = yield* f.sql<{ at: string }>`
+          SELECT json_extract(s.value,'$.updatedAt') AS at
+          FROM projection_projects, json_each(assistant_json,'$.statuses') s
+          WHERE project_id=${PROJECT} AND json_extract(s.value,'$.id')='plan'`;
+        yield* f.dispatch({
+          type: "project.status.dismiss",
+          commandId: CommandId.make("status-expire:plan"),
+          projectId: PROJECT,
+          statusId: "plan",
+          updatedAt: finished!.at,
+          dismissed: true,
+          createdAt: NOW,
+        });
+        yield* f.set("plan");
+      }),
+    );
 
   for (const [name, root] of [
     ["result", pushIdOf(REPORTER, M("report"))],
