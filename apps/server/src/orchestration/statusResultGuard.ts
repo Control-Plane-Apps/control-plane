@@ -355,9 +355,9 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
   // An append stores its message under the message's own id, or under the id a
   // managed send names in it, and a start that brings its message shares its
-  // command id. The unary + looks them up by
-  // command id, since walking the thread reads every message in it. A message an
-  // earlier turn already ran is a replay, and its own start cannot date it.
+  // command id. The unary + looks them up by command id, since walking the thread
+  // reads every message in it. A message an earlier turn already ran is a replay,
+  // and its own start cannot date it.
   const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
     SELECT start.sequence,
       coalesce((SELECT min(sequence) FROM orchestration_events

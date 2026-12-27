@@ -1,3 +1,4 @@
+import { fleetOnRelease } from "./StatusDeadlineReactor.ts";
 import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
   CommandId,
@@ -325,7 +326,7 @@ it.effect("allows only attributed history on open questions and legacy user acti
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("keeps scheduled, already hidden and Next deploy rows, using doneAt across edits", () => {
+it("keeps scheduled, already hidden and Next deploy rows with no named release, using doneAt across edits", () => {
   const done = {
     ...create(),
     kindSince: undefined,
@@ -346,6 +347,14 @@ it("keeps scheduled, already hidden and Next deploy rows, using doneAt across ed
     { state: "working" as const },
   ])
     expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
+});
+
+it("accepts a version at or above the target and blocks older, offline or unknown machines", () => {
+  expect(fleetOnRelease("0.0.142", ["0.0.142", "0.0.143", "0.1.0"])).toBe(true);
+  expect(fleetOnRelease("0.0.99", ["0.0.142"])).toBe(true);
+  for (const version of [null, "", "unknown", "0.0.99", "0.0.141", "0.0.142-beta.1"])
+    expect(fleetOnRelease("0.0.142", ["0.0.142", version])).toBe(false);
+  expect(fleetOnRelease("unknown", ["0.0.142"])).toBe(false);
 });
 
 it("keeps only the release the coordinator names and drops one an older server filled in", () => {
@@ -377,8 +386,9 @@ it("keeps only the release the coordinator names and drops one an older server f
   ).toMatchObject({ nextDeploy: false, outcomes: research });
   expect(planned.deployVersion).toBeUndefined();
   const assigned = write([planned], { ...row, deployVersion: "4.2.1", statusKind: "done" });
-  for (const statusKind of ["done", "in-progress"] as const)
-    expect(write([assigned], { ...row, statusKind }).deployVersion).toBe("4.2.1");
+  expect(write([assigned], { ...row, statusKind: "done" }).deployVersion).toBe("4.2.1");
+  // Reopened work must be given its next release.
+  expect(write([assigned], { ...row, statusKind: "in-progress" }).deployVersion).toBeUndefined();
   expect(write([assigned], { ...row, nextDeploy: false }).deployVersion).toBeUndefined();
   const { deployVersionExplicit: _, ...defaulted } = assigned;
   expect(write([defaulted], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();
