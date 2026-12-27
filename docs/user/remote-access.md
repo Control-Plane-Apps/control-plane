@@ -165,9 +165,9 @@ For Antigravity's Google callback on a remote host, see
 
 On the host, **Settings → Connections** lets authorized administrators create
 pairing links and revoke client sessions. Revoking an unused link prevents new
-pairings; revoke a device's session to disconnect it and remove its access. The
-device then has to be paired again. Command-line
-management is available through `cplane auth --help`.
+pairings. Revoking a device's session signs it out, and it has to be paired
+again to reconnect. Command-line management is available through
+`cplane auth --help`.
 
 A session with an open connection stays listed after its access credential
 expires.
