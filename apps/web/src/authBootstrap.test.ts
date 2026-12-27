@@ -317,6 +317,26 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(attempts).toBe(4);
   });
 
+  it("does not call the desktop signed out when the server goes away during sign-in", async () => {
+    vi.useFakeTimers();
+    installDesktopBootstrap();
+    let calls = 0;
+    __setPrimaryHttpRunnerForTests(async <A>() => {
+      calls += 1;
+      if (calls > 1) throw unreachable();
+      return unauthenticatedSession(DESKTOP_AUTH) as A;
+    });
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+
+    const outcome = resolveInitialServerAuthGateState().then(
+      (state) => state,
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(16_000);
+
+    expect(await outcome).toMatchObject({ operation: "exchange-bootstrap-credential" });
+  });
+
   it("recovers a failed startup once the server answers again", async () => {
     vi.useFakeTimers();
     let reachable = false;

@@ -367,6 +367,9 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
     await waitForAuthenticatedSessionAfterBootstrap();
     return { status: "authenticated" };
   } catch (error) {
+    // An unreachable server has not refused the desktop's own credential, so
+    // startup can try again. A token from the URL is used up by now.
+    if (!urlCredential && isTransientBootstrapError(error)) throw error;
     return {
       status: "requires-auth",
       auth: currentSession.auth,
