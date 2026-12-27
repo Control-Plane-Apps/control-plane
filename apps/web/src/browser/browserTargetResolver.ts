@@ -1,12 +1,10 @@
-import type {
-  BrowserNavigationTarget,
-  EnvironmentId,
-  PreviewUrlResolution,
-} from "@cp/contracts";
+import type { BrowserNavigationTarget, EnvironmentId, PreviewUrlResolution } from "@cp/contracts";
 import { isLoopbackHost, normalizePreviewUrl } from "@cp/shared/preview";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@cp/shared/hostClassification";
 
 import { readPreparedConnection } from "~/state/session";
+
+import { readSharedBrowserEnvironment } from "./sharedBrowser/mode";
 
 export {
   normalizeHostname,
@@ -80,6 +78,8 @@ export function resolveDiscoveredServerUrl(environmentId: EnvironmentId, rawUrl:
     const normalizedUrl = normalizePreviewUrl(rawUrl);
     const parsed = new URL(normalizedUrl);
     if (!isLoopbackHost(parsed.hostname)) return normalizedUrl;
+    // The page runs on the same machine as the server, so localhost is right there.
+    if (readSharedBrowserEnvironment(environmentId).mode === "shared") return normalizedUrl;
     return resolveEnvironmentPortTarget(
       environmentId,
       {

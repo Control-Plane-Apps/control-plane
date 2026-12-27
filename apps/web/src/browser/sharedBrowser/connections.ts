@@ -149,6 +149,7 @@ const subscribeToEntries = (listener: () => void) => {
   listeners.add(listener);
   return () => void listeners.delete(listener);
 };
+const NO_PROFILES: SharedBrowserState["profiles"] = [];
 const noSubscription = () => () => {};
 
 /** Keeps a connection for as long as the component is on screen. */
@@ -173,6 +174,45 @@ export function useExistingSharedBrowser(threadRef: ScopedThreadRef | null): {
     client ? client.getState() : null,
   );
   return useMemo(() => ({ client, state }), [client, state]);
+}
+
+/**
+ * The tabs on the thread's machine, or null while they are not known. Changes
+ * only with the tab list or an agent starting and stopping, not with every
+ * pointer move, so a whole chat can read it.
+ */
+export function useSharedBrowserTabs(threadRef: ScopedThreadRef | null): {
+  readonly tabs: SharedBrowserState["tabs"];
+  readonly profiles: SharedBrowserState["profiles"];
+  readonly agentTabIds: ReadonlySet<string>;
+} {
+  const key = threadRef ? scopedThreadKey(threadRef) : null;
+  const client = useSyncExternalStore(key === null ? noSubscription : subscribeToEntries, () =>
+    key === null ? null : (entries.get(key)?.client ?? null),
+  );
+  const subscribe = client?.subscribe ?? noSubscription;
+  const tabs = useSyncExternalStore(subscribe, () => {
+    const state = client?.getState();
+    const kind = state?.connection.kind;
+    return kind === "connected" || kind === "reconnecting" ? (state?.tabs ?? null) : null;
+  });
+  const profiles = useSyncExternalStore(
+    subscribe,
+    () => client?.getState().profiles ?? NO_PROFILES,
+  );
+  const agentTabs = useSyncExternalStore(subscribe, () =>
+    Object.entries(client?.getState().controlByTabId ?? {})
+      .flatMap(([tabId, { agent }]) => (agent === "idle" ? [] : [tabId]))
+      .join("\n"),
+  );
+  return useMemo(
+    () => ({
+      tabs,
+      profiles,
+      agentTabIds: new Set(agentTabs === "" ? [] : agentTabs.split("\n")),
+    }),
+    [agentTabs, profiles, tabs],
+  );
 }
 
 /** Opens a tab on the thread's machine and returns its ID. */

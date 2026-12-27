@@ -216,6 +216,13 @@ import { BrowserSettingsReadError } from "../browser/openFileInPreview";
 import { addBrowserSurface } from "./preview/addBrowserSurface";
 import { BookmarksSurface } from "./preview/bookmarks/BookmarksPage";
 import { closePreviewSession } from "./preview/closePreviewSession";
+import {
+  closeSharedBrowserTab,
+  openSharedBrowserTab,
+  useSharedBrowserTabs,
+} from "../browser/sharedBrowser/connections";
+import { useSharedBrowserEnvironment } from "../browser/sharedBrowser/mode";
+import { useShownPreviewState } from "../browser/sharedBrowser/useShownPreviewState";
 import { ThreadPreviewMiniPlayer } from "./preview/ThreadPreviewMiniPlayer";
 import { subscribePreviewAction } from "./preview/previewActionBus";
 import { getConfiguredPreviewUrls } from "./preview/previewEmptyStateLogic";
@@ -2138,7 +2145,15 @@ export default function ChatView(props: ChatViewProps) {
   const activeRightPanelSurface = useRightPanelStore((state) =>
     selectActiveRightPanelSurface(state.byThreadKey, activeThreadRef),
   );
-  const activePreviewState = useThreadPreviewState(activeThreadRef);
+  const sharedBrowser = useSharedBrowserEnvironment(activeThreadRef?.environmentId);
+  const isSharedBrowser = sharedBrowser.mode === "shared";
+  const { profiles: sharedBrowserProfiles } = useSharedBrowserTabs(
+    isSharedBrowser ? activeThreadRef : null,
+  );
+  const activePreviewState = useShownPreviewState(
+    activeThreadRef,
+    useThreadPreviewState(activeThreadRef),
+  );
   const activePreviewServerEpoch = activePreviewState.serverEpoch;
   const resolvePreviewRuntimeTabId = useMemo(
     () =>
@@ -4731,6 +4746,21 @@ export default function ChatView(props: ChatViewProps) {
   const createBrowserSurface = useCallback(
     (profileId?: string) => {
       if (!activeThreadRef) return;
+      if (isSharedBrowser) {
+        // The page opens on the thread's machine, never here instead.
+        void openSharedBrowserTab(activeThreadRef, profileId ?? null).then(
+          (tabId) => useRightPanelStore.getState().openBrowser(activeThreadRef, tabId),
+          () =>
+            toastManager.add(
+              stackedThreadToast({
+                type: "error",
+                title: "Unable to open browser",
+                description: `The browser on ${sharedBrowser.machine} is not running.`,
+              }),
+            ),
+        );
+        return;
+      }
       void addBrowserSurface({
         threadRef: activeThreadRef,
         openPreview,
@@ -4749,7 +4779,7 @@ export default function ChatView(props: ChatViewProps) {
         }
       });
     },
-    [activeThreadRef, openPreview],
+    [activeThreadRef, isSharedBrowser, openPreview, sharedBrowser.machine],
   );
   const addDiffSurface = useCallback(() => {
     if (!activeThreadRef || !isServerThread || !isGitRepo) return;
@@ -5579,6 +5609,9 @@ export default function ChatView(props: ChatViewProps) {
       if (!activeThreadRef) return;
       for (const surface of surfaces) {
         if (surface.kind === "preview" && surface.resourceId) {
+          if (isSharedBrowser && closeSharedBrowserTab(activeThreadRef, surface.resourceId)) {
+            continue;
+          }
           void closePreviewSession({
             closePreview,
             snapshot: activePreviewState.sessions[surface.resourceId] ?? null,
@@ -5602,6 +5635,7 @@ export default function ChatView(props: ChatViewProps) {
       activePreviewState.sessions,
       closePreview,
       closeTerminalMutation,
+      isSharedBrowser,
       storeCloseTerminal,
     ],
   );
@@ -11811,6 +11845,7 @@ export default function ChatView(props: ChatViewProps) {
           activeSurfaceId={renderedRightPanelSurface?.id ?? null}
           pendingSurfaceIds={pendingFileSurfaceIds}
           previewSessions={activePreviewState.sessions}
+          sharedBrowserProfiles={isSharedBrowser ? sharedBrowserProfiles : undefined}
           desktopByTabId={activePreviewState.desktopByTabId}
           previewRuntimeTabId={resolvePreviewRuntimeTabId}
           terminalLabelsById={activeTerminalLabelsById}
@@ -11874,6 +11909,7 @@ export default function ChatView(props: ChatViewProps) {
             activeSurfaceId={renderedRightPanelSurface?.id ?? null}
             pendingSurfaceIds={pendingFileSurfaceIds}
             previewSessions={activePreviewState.sessions}
+            sharedBrowserProfiles={isSharedBrowser ? sharedBrowserProfiles : undefined}
             desktopByTabId={activePreviewState.desktopByTabId}
             previewRuntimeTabId={resolvePreviewRuntimeTabId}
             terminalLabelsById={activeTerminalLabelsById}

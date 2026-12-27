@@ -110,6 +110,11 @@ interface Props {
   onBookmarkPage?: (() => void) | undefined;
   /** Opens the Bookmarks page. */
   onOpenBookmarks: () => void;
+  /**
+   * Set when the page runs on another machine. Actions that would reach this
+   * machine's own browser are off, so they never clear or change the wrong one.
+   */
+  shared?: { readonly onHardReload: (() => void) | undefined } | undefined;
 }
 
 /**
@@ -137,6 +142,7 @@ export function PreviewMoreMenu({
   floatDisabled,
   onBookmarkPage,
   onOpenBookmarks,
+  shared,
 }: Props) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   if (!previewBridge) return null;
@@ -235,7 +241,10 @@ export function PreviewMoreMenu({
           <Camera />
           Screenshot
         </MenuItem>
-        <MenuItem onClick={() => onCapture(true)} disabled={captureDisabled && !recording}>
+        <MenuItem
+          onClick={() => onCapture(true)}
+          disabled={(captureDisabled || shared !== undefined) && !recording}
+        >
           <CircleDotIcon />
           {recording ? "Stop recording" : "Record"}
         </MenuItem>
@@ -288,7 +297,10 @@ export function PreviewMoreMenu({
           Developer tools
         </MenuItem>
         <MenuSeparator />
-        <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
+        <MenuItem
+          onClick={shared ? shared.onHardReload : callTab(bridge.hardReload)}
+          disabled={shared ? !shared.onHardReload : tabDisabled}
+        >
           <RotateCwIcon />
           Hard reload
         </MenuItem>
@@ -341,6 +353,7 @@ export function PreviewMoreMenu({
             <MenuGroupLabel className="max-w-64 truncate">Profile: {profileName}</MenuGroupLabel>
           ) : null}
           <MenuItem
+            disabled={shared !== undefined}
             onClick={() =>
               void bridge.clearCookies(environmentId, profileId).catch(() => undefined)
             }
@@ -349,6 +362,7 @@ export function PreviewMoreMenu({
             Clear cookies
           </MenuItem>
           <MenuItem
+            disabled={shared !== undefined}
             onClick={() => void bridge.clearCache(environmentId, profileId).catch(() => undefined)}
           >
             <Trash2 />

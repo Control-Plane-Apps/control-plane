@@ -18,6 +18,12 @@ import {
 } from "~/browser/browserRecording";
 import { useBrowserSurfaceStore } from "~/browser/browserSurfaceStore";
 import type { BrowserViewportResizeDirection } from "~/browser/browserViewportLayout";
+import {
+  useExistingSharedBrowser,
+  useSharedBrowserConnection,
+} from "~/browser/sharedBrowser/connections";
+import { useSharedBrowserEnvironment } from "~/browser/sharedBrowser/mode";
+import { SharedBrowserSurface } from "~/browser/sharedBrowser/SharedBrowserSurface";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
@@ -127,6 +133,18 @@ const RESIZE_HANDLES: ReadonlyArray<{
 /** Floats the thread's browser tab or device stream over chat. */
 export function ThreadPreviewMiniPlayer({ threadRef, miniPlayer, composerOverlayElement }: Props) {
   const { source } = miniPlayer;
+  const { mode } = useSharedBrowserEnvironment(threadRef.environmentId);
+  if (source.kind === "browser" && mode === "shared") {
+    return (
+      <SharedBrowserMiniPlayer
+        key={source.tabId}
+        threadRef={threadRef}
+        tabId={source.tabId}
+        miniPlayer={miniPlayer}
+        composerOverlayElement={composerOverlayElement}
+      />
+    );
+  }
   return source.kind === "browser" ? (
     <BrowserMiniPlayer
       key={source.tabId}
@@ -244,6 +262,61 @@ function BrowserMiniPlayer({
             </div>
           ) : null}
         </>
+      )}
+    </MiniPlayerShell>
+  );
+}
+
+/** The live picture of a page on another machine, at the size it already has. */
+function SharedBrowserMiniPlayer({
+  threadRef,
+  tabId,
+  miniPlayer,
+  composerOverlayElement,
+}: Props & { readonly tabId: string }) {
+  useSharedBrowserConnection(threadRef);
+  const { client, state } = useExistingSharedBrowser(threadRef);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const page = state?.page?.tabId === tabId ? state.page : null;
+  const sourceSize = resolvePreviewMiniPlayerSourceSize(
+    page ? { _tag: "freeform", width: page.width, height: page.height } : FILL_PREVIEW_VIEWPORT,
+    null,
+    1,
+  );
+  return (
+    <MiniPlayerShell
+      threadRef={threadRef}
+      miniPlayer={miniPlayer}
+      sourceSize={sourceSize}
+      composerOverlayElement={composerOverlayElement}
+      label="Floating browser preview"
+      onOpenInPanel={() => {
+        usePreviewMiniPlayerStore.getState().close(threadRef);
+        useRightPanelStore.getState().openBrowser(threadRef, tabId);
+      }}
+    >
+      {() => (
+        <div
+          className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]"
+          style={{ zIndex: PREVIEW_MINI_PLAYER_WEBVIEW_Z_INDEX }}
+        >
+          {client && state ? (
+            <SharedBrowserSurface
+              client={client}
+              state={state}
+              tabId={tabId}
+              viewportKey={`shared-floating:${tabId}`}
+              viewport={FILL_PREVIEW_VIEWPORT}
+              fitted
+              canvasRef={canvasRef}
+            />
+          ) : null}
+          {!page || state?.connection.kind !== "connected" ? (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-muted text-xs text-muted-foreground">
+              Reconnecting preview…
+            </div>
+          ) : null}
+        </div>
       )}
     </MiniPlayerShell>
   );

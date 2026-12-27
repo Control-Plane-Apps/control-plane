@@ -33,8 +33,9 @@ export function AgentBrowserCursor(props: {
   );
 }
 
-function AgentBrowserCursorEvent(props: {
-  readonly event: DesktopPreviewPointerEvent;
+/** One pointer move or click. Give it a new key for each event. */
+export function AgentBrowserCursorEvent(props: {
+  readonly event: Pick<DesktopPreviewPointerEvent, "phase" | "x" | "y" | "sequence">;
   readonly content: {
     readonly x: number;
     readonly y: number;

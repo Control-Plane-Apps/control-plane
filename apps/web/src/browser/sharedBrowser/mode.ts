@@ -3,6 +3,7 @@ import type { EnvironmentId, ServerConfig } from "@cp/contracts";
 import { Atom } from "effect/unstable/reactivity";
 
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentPresentations } from "~/state/presentation";
 
 /**
@@ -14,11 +15,6 @@ import { environmentPresentations } from "~/state/presentation";
  */
 export type SharedBrowserMode = "local" | "shared" | "update" | "unknown";
 
-type Capabilities = ServerConfig["environment"]["capabilities"] & {
-  /** Set by servers whose desktop app hosts the browser. */
-  readonly sharedBrowser?: boolean;
-};
-
 export function resolveSharedBrowserMode(input: {
   /** True for the server this app started itself. */
   readonly isThisMachine: boolean;
@@ -26,7 +22,7 @@ export function resolveSharedBrowserMode(input: {
 }): SharedBrowserMode {
   if (input.isThisMachine) return "local";
   if (!input.serverConfig) return "unknown";
-  const capabilities: Capabilities = input.serverConfig.environment.capabilities;
+  const { capabilities } = input.serverConfig.environment;
   if (capabilities.sharedBrowser === true) return "shared";
   // Only a desktop app can host a browser. Other servers keep today's rule.
   return capabilities.serverSelfUpdate === "desktop-managed" ? "update" : "local";
@@ -82,6 +78,12 @@ export function useSharedBrowserEnvironment(
   const environments = useSharedBrowserEnvironments();
   return (environmentId && environments.get(environmentId)) || LOCAL;
 }
+
+/** For code outside React. */
+export const readSharedBrowserEnvironment = (
+  environmentId: EnvironmentId,
+): SharedBrowserEnvironment =>
+  appAtomRegistry.get(sharedBrowserEnvironmentsAtom).get(environmentId) ?? LOCAL;
 
 /** False for a thread whose page runs on another machine. */
 export const mayHostHere = (
