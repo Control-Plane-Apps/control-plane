@@ -4921,6 +4921,106 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  // A phone can open its socket with a ticket or with its own token.
+  it.effect.each(["a ticket", "its own token"])(
+    "closes a paired device's open socket, opened with %s, when it is revoked",
+    (route) =>
+      Effect.gen(function* () {
+        yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+          body: yield* HttpBody.json({}),
+        });
+        const { credential } = (yield* pairing.json) as { readonly credential: string };
+        const { body: access } = yield* exchangeAccessToken(credential, {
+          scope: AuthStandardClientScopes.join(" "),
+          clientMetadata: { label: "Test phone", deviceType: "mobile" },
+        });
+        const authorization = `Bearer ${access.access_token ?? ""}`;
+        let wsUrl = yield* getWsServerUrl("/ws", { authenticated: false });
+        if (route === "a ticket") {
+          const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { authorization },
+          });
+          const { ticket } = (yield* ticketResponse.json) as { readonly ticket: string };
+          wsUrl = `${wsUrl}?wsTicket=${encodeURIComponent(ticket)}`;
+        }
+        const socket = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new NodeSocket.NodeWS.WebSocket(
+                wsUrl,
+                route === "a ticket" ? {} : { headers: { authorization } },
+              ),
+          ),
+          (open) => Effect.sync(() => open.close()),
+        );
+        const closed = yield* Effect.callback<void>((resume) => {
+          socket.addEventListener("close", () => resume(Effect.void), { once: true });
+        }).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* Effect.callback<void, Error>((resume) => {
+          socket.once("open", () => resume(Effect.void));
+          socket.once("error", (cause) => resume(Effect.fail(cause)));
+        });
+
+        const clientsResponse = yield* HttpClient.get("/api/auth/clients", {
+          headers: { cookie: ownerCookie },
+        });
+        const clients = (yield* clientsResponse.json) as ReadonlyArray<{
+          readonly sessionId: string;
+          readonly client: { readonly label?: string };
+        }>;
+        const phone = clients.find((entry) => entry.client.label === "Test phone");
+        const revoked = yield* HttpClient.post("/api/auth/clients/revoke", {
+          headers: { cookie: ownerCookie },
+          body: yield* HttpBody.json({ sessionId: phone?.sessionId }),
+        });
+        assert.equal(revoked.status, 200);
+        yield* Fiber.join(closed);
+
+        const refused = yield* HttpClient.post("/api/auth/websocket-ticket", {
+          headers: { authorization },
+        });
+        assert.equal(refused.status, 401);
+        const reopened = yield* Effect.callback<number | undefined>((resume) => {
+          const retry = new NodeSocket.NodeWS.WebSocket(wsUrl, { headers: { authorization } });
+          retry.once("unexpected-response", (_request, response) => {
+            resume(Effect.succeed(response.statusCode));
+            retry.terminate();
+          });
+          retry.on("error", () => resume(Effect.succeed(undefined)));
+        });
+        assert.equal(reopened, 401);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  // A late answer to an older check would put a browser that was just paired again back
+  // on its previous sign-in.
+  it.effect("a session check with a current cookie sets no cookie", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({}),
+      });
+      const { credential } = (yield* pairing.json) as { readonly credential: string };
+      const paired = yield* bootstrapBrowserSession(credential);
+      const cookie = (paired.cookie ?? "").split(";")[0]!;
+
+      const sessionUrl = yield* getHttpServerUrl("/api/auth/session");
+      const response = yield* fetchEffect(sessionUrl, { headers: { cookie } });
+      const body = yield* responseJsonEffect<{
+        readonly authenticated: boolean;
+        readonly sessionMethod: string;
+      }>(response);
+      assert.isTrue(body.authenticated);
+      assert.equal(body.sessionMethod, "browser-session-cookie");
+      assert.isUndefined(response.headers["set-cookie"]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("allows reusing the desktop bootstrap credential", () =>
     Effect.gen(function* () {
       // The desktop-bootstrap grant is delivered over trusted IPC at

@@ -41,6 +41,7 @@ import {
 } from "../pullRequest/PullRequestService.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { MAX_PER_TURN, makeTurnCounter } from "./eventLoopTurns.testHelper.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import {
@@ -1403,6 +1404,70 @@ describe("ThreadSettlementReactor", () => {
               { cwd: "/workspace/project-root", branch: "feature/deleted" },
             ]),
           );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("lets waiting requests run between the threads it settles", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(
+            Array.from({ length: 400 }, (_, index) => makeThread(`thread-${index}`)),
+          ),
+          onDispatch: () => turns.count,
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* ThreadSettlementReactor.ThreadSettlementReactor;
+          yield* startHarness(reactor, fixture.activation, fixture.snapshotReads);
+          assert.strictEqual((yield* Ref.get(fixture.commands)).length, 400);
+          assert.isAtMost(turns.most(), MAX_PER_TURN);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("lets waiting requests run between pull requests that settle nothing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          // Resumed after their pull request merged, so each lookup ends without a decision.
+          snapshot: makeSnapshot(
+            Array.from({ length: 400 }, (_, index) =>
+              makeThread(`thread-${index}`, {
+                branch: `branch-${index}`,
+                latestUserMessageAt: "2026-08-28T11:00:00.000Z",
+                branchPullRequest: {
+                  projectId: PROJECT_ID,
+                  repository: "owner/repository",
+                  number: index + 1,
+                  url: `https://example.test/owner/repository/pull/${index + 1}`,
+                },
+              }),
+            ),
+          ),
+          pullRequestSummary: (input) =>
+            turns.count.pipe(
+              Effect.as(
+                makePullRequestSummary({
+                  ...input,
+                  state: "merged",
+                  updatedAt: "2026-08-27T00:00:00.000Z",
+                }),
+              ),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* ThreadSettlementReactor.ThreadSettlementReactor;
+          yield* startHarness(reactor, fixture.activation, fixture.snapshotReads);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 400);
+          assert.strictEqual((yield* Ref.get(fixture.commands)).length, 0);
+          assert.isAtMost(turns.most(), MAX_PER_TURN);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),

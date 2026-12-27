@@ -51,6 +51,12 @@ export interface RpcSession {
   readonly subscribeServerConfig: (
     input: ServerConfigSubscriptionInput,
   ) => ServerConfigSubscription;
+  /**
+   * Resolves once the server accepts the upgrade. A bearer upgrade that got no
+   * answer in time fails with reason "timeout", a refused one with "transport".
+   * The socket is closed before this fails. Test doubles can omit it.
+   */
+  readonly opened?: Effect.Effect<void, ConnectionAttemptError>;
   readonly ready: Effect.Effect<void, ConnectionAttemptError>;
   readonly probe: Effect.Effect<void, ConnectionAttemptError>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
@@ -178,6 +184,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     const connected = yield* Deferred.make<void>();
     const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
+    const upgrade = connection.socketUpgrade;
+    let upgradeTimedOut = false;
     const hooks = RpcClient.ConnectionHooks.of({
       onConnect: Deferred.succeed(connected, undefined).pipe(Effect.asVoid),
       onDisconnect: Deferred.isDone(connected).pipe(
@@ -185,7 +193,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           Deferred.fail(
             disconnected,
             new ConnectionTransientErrorClass({
-              reason: "transport",
+              reason: upgradeTimedOut ? "timeout" : "transport",
               detail: `${
                 wasConnected
                   ? `${connection.label} disconnected.`
@@ -200,7 +208,30 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const liveness = yield* Socket.makeWebSocket(connection.socketUrl, {
       openTimeout: SOCKET_OPEN_TIMEOUT,
     }).pipe(
-      Effect.provideService(Socket.WebSocketConstructor, webSocketConstructor),
+      Effect.provideService(
+        Socket.WebSocketConstructor,
+        upgrade === undefined
+          ? webSocketConstructor
+          : (url) =>
+              webSocketConstructor(url, {
+                headers: { authorization: `Bearer ${upgrade.bearerToken}` },
+              }),
+      ),
+      Effect.map((socket) =>
+        upgrade === undefined
+          ? socket
+          : Socket.make({
+              reader: socket.reader.pipe(
+                Effect.tapError(({ reason }) =>
+                  Effect.sync(() => {
+                    upgradeTimedOut =
+                      reason._tag === "SocketOpenError" && reason.kind === "Timeout";
+                  }),
+                ),
+              ),
+              writer: socket.writer,
+            }),
+      ),
       Effect.flatMap((socket) => makeSocketLiveness(socket)),
     );
     const socketLayer = Layer.succeed(Socket.Socket, liveness.socket);
@@ -394,6 +425,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       client: protocolClient,
       initialConfig,
       subscribeServerConfig,
+      opened: Effect.raceFirst(Deferred.await(connected), Deferred.await(disconnected)),
       ready: Deferred.await(connected).pipe(
         Effect.andThen(initialConfig),
         Effect.asVoid,

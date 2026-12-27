@@ -1,3 +1,6 @@
+import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
+import type { EnvironmentThreadStatus } from "@cp/client-runtime/state/threads";
+
 import type { ChatLoadingLinesVariant } from "../connection/chatLoadingPresentation";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 
@@ -18,6 +21,26 @@ export function threadFeedHeaderVisible(input: {
   if (input.userScroll) return true;
   if (input.empty) return !input.awaitingSync;
   return input.loaded && (input.fits || input.landed);
+}
+
+/**
+ * An empty feed waits for sync only when nothing is saved. The Assistant can
+ * have a saved conversation and still show no rows: its window holds only
+ * hidden agent reports, or its home covers the chat. Sync has no time limit,
+ * so waiting there leaves the reader on loading lines.
+ */
+export function awaitsEmptyFeedSync(input: {
+  readonly syncStatus: EnvironmentThreadStatus | undefined;
+  readonly connection: EnvironmentConnectionPhase;
+  readonly savedAssistantChat: boolean;
+}): boolean {
+  return (
+    !input.savedAssistantChat &&
+    input.syncStatus === "synchronizing" &&
+    (input.connection === "connected" ||
+      input.connection === "connecting" ||
+      input.connection === "reconnecting")
+  );
 }
 
 /**

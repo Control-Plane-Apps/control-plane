@@ -15,6 +15,7 @@ import {
 import {
   allowsPinnedEventCompaction,
   computeRetentionCutoffIso,
+  computeSessionExpiryCutoffIso,
   DEFAULT_DATABASE_RETENTION_DAYS,
   pinnedEventCompactionCeiling,
   resolveDatabaseRetentionPolicy,
@@ -1818,7 +1819,9 @@ export function analyzeDatabaseRetentionDryRun(
               `SELECT COUNT(*) AS count FROM auth_sessions
                WHERE (revoked_at IS NOT NULL AND revoked_at < ?) OR expires_at < ?`,
             )
-            .get(cutoffIso, cutoffIso) as Record<string, unknown> | undefined
+            .get(cutoffIso, computeSessionExpiryCutoffIso(policy.retentionDays, now)) as
+            | Record<string, unknown>
+            | undefined
         )?.count,
       );
       tableEstimates.push({

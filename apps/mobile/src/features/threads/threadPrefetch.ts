@@ -1,5 +1,9 @@
 import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
-import type { EnvironmentThreadState } from "@cp/client-runtime/state/threads";
+import type { EnvironmentProject } from "@cp/client-runtime/state/models";
+import {
+  type EnvironmentThreadState,
+  selectCoordinatorThreads,
+} from "@cp/client-runtime/state/threads";
 import type { EnvironmentId, ThreadId } from "@cp/contracts";
 
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -13,8 +17,13 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 // resume cache for back navigation. Nothing here talks to the server itself.
 
 export const PREFETCH_THREAD_LIMIT = 8;
-/** Recently opened threads always make the list, ahead of activity. */
+/** Recently opened threads make the list ahead of activity. */
 const RECENT_VISIT_LIMIT = 4;
+/**
+ * Slots each group gets before any group takes more, so many coordinators or
+ * running agents cannot push the others out.
+ */
+const RESERVED = { coordinators: 3, running: 2, pinned: 1, visited: 1 } as const;
 export const PREFETCH_CONCURRENCY = 2;
 /** Give up on a thread that cannot reach live in this long (offline host). */
 export const PREFETCH_TIMEOUT_MS = 20_000;
@@ -28,12 +37,9 @@ export interface PrefetchTarget {
   readonly threadId: ThreadId;
 }
 
-function needsAttention(thread: EnvironmentThreadShell): boolean {
+function waitsOnUser(thread: EnvironmentThreadShell): boolean {
   return (
-    thread.hasPendingApprovals ||
-    thread.hasPendingUserInput ||
-    thread.hasActionableProposedPlan ||
-    thread.session?.status === "running"
+    thread.hasPendingApprovals || thread.hasPendingUserInput || thread.hasActionableProposedPlan
   );
 }
 
@@ -44,10 +50,13 @@ function isSnoozed(thread: EnvironmentThreadShell, nowMs: number): boolean {
 
 /**
  * The threads worth warming, most likely to be opened first: ones waiting on
- * Nick or running, pinned ones, the last few he opened, then the most recently
- * active. Archived, settled and snoozed threads are left cold.
+ * Nick, the Assistant and coordinators, running ones, pinned ones, the last few
+ * he opened, then the most recently active. Each group gets a few slots first,
+ * then the rest fill up in that order. Archived, settled and snoozed threads are
+ * left cold.
  */
 export function selectPrefetchTargets(input: {
+  readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly lastVisitedAtByKey: Readonly<Record<string, string>>;
   readonly connectedEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -67,25 +76,40 @@ export function selectPrefetchTargets(input: {
   const byRecentActivity = (left: EnvironmentThreadShell, right: EnvironmentThreadShell) =>
     right.updatedAt.localeCompare(left.updatedAt);
 
-  const ordered: EnvironmentThreadShell[] = [
-    ...candidates.filter(needsAttention).sort(byRecentActivity),
-    ...candidates.filter((thread) => thread.pinnedAt != null).sort(byRecentActivity),
-    ...candidates
-      .filter((thread) => visitedAt(thread) !== "")
-      .sort((left, right) => visitedAt(right).localeCompare(visitedAt(left)))
-      .slice(0, RECENT_VISIT_LIMIT),
-    ...[...candidates].sort(byRecentActivity),
-  ];
+  const waiting = candidates.filter(waitsOnUser).sort(byRecentActivity);
+  const coordinators = selectCoordinatorThreads(input.projects, candidates);
+  const running = candidates
+    .filter((thread) => thread.session?.status === "running")
+    .sort(byRecentActivity);
+  const pinned = candidates.filter((thread) => thread.pinnedAt != null).sort(byRecentActivity);
+  const visited = candidates
+    .filter((thread) => visitedAt(thread) !== "")
+    .sort((left, right) => visitedAt(right).localeCompare(visitedAt(left)))
+    .slice(0, RECENT_VISIT_LIMIT);
 
   const seen = new Set<string>();
   const targets: PrefetchTarget[] = [];
-  for (const thread of ordered) {
-    const key = scopedThreadKey(thread.environmentId, thread.id);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    targets.push({ environmentId: thread.environmentId, threadId: thread.id });
-    if (targets.length >= limit) break;
-  }
+  const take = (threads: ReadonlyArray<EnvironmentThreadShell>, count = limit) => {
+    let left = count;
+    for (const thread of threads) {
+      if (left === 0 || targets.length >= limit) return;
+      const key = scopedThreadKey(thread.environmentId, thread.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push({ environmentId: thread.environmentId, threadId: thread.id });
+      left -= 1;
+    }
+  };
+  take(waiting);
+  take(coordinators, RESERVED.coordinators);
+  const isCoordinator = new Set(coordinators);
+  const others = (group: ReadonlyArray<EnvironmentThreadShell>) =>
+    group.filter((thread) => !isCoordinator.has(thread));
+  take(others(running), RESERVED.running);
+  take(others(pinned), RESERVED.pinned);
+  take(others(visited), RESERVED.visited);
+  for (const group of [coordinators, running, pinned, visited]) take(group);
+  take([...candidates].sort(byRecentActivity));
   return targets;
 }
 

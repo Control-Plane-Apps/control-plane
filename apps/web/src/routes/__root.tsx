@@ -30,6 +30,7 @@ import { SnapShotCoordinator } from "../components/desktop/SnapShotCoordinator";
 import { DesktopAppActivationCoordinator } from "../components/desktop/DesktopAppActivationCoordinator";
 import { ProviderUpdateLaunchNotification } from "../components/ProviderUpdateLaunchNotification";
 import { ThreadNotificationCoordinator } from "../components/ThreadNotificationCoordinator";
+import { CoordinatorThreadWarmup } from "../components/CoordinatorThreadWarmup";
 import { AssistantPingToasts } from "../components/assistant/AssistantPingToasts";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
 import { SlowRpcRequestToastCoordinator } from "../components/SlowRpcRequestToastCoordinator";
@@ -58,6 +59,7 @@ import {
   PrimaryEnvironmentRequestError,
   resolveInitialServerAuthGateState,
 } from "../environments/primary";
+import { recoverWhenServerAnswers } from "../environments/primary/startupRecovery";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { shellEnvironment } from "../state/shell";
@@ -218,6 +220,7 @@ function RootRouteView() {
           <SshPasswordPromptDialog />
           <SnapShotCoordinator />
           <ThreadNotificationCoordinator />
+          <CoordinatorThreadWarmup />
           <AssistantPingToasts />
           <ConfirmDialogHost />
           <AssistantDialogsHost />
@@ -320,6 +323,7 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
     }
   }, [error]);
   const router = useRouter();
+  useEffect(() => recoverWhenServerAnswers(error, () => void router.invalidate()), [error, router]);
   const message = errorMessage(error);
   // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".
   const pathname = useLocation({ select: (location) => location.pathname });

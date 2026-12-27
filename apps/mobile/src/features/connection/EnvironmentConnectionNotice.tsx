@@ -5,6 +5,7 @@ import {
   type EnvironmentConnectionPresentation,
 } from "@cp/client-runtime/connection";
 import { SymbolView } from "../../components/AppSymbol";
+import { useNavigation } from "@react-navigation/native";
 import { ActivityIndicator, Pressable, View } from "react-native";
 
 import { AppText as Text } from "../../components/AppText";
@@ -59,6 +60,7 @@ export function EnvironmentConnectionNotice(props: {
   readonly resourceName: string;
   readonly onRetry: () => void;
 }) {
+  const navigation = useNavigation();
   const visible = useConnectionStatusVisible(
     props.connection.phase !== "connected",
     props.connection.phase === "offline",
@@ -84,7 +86,9 @@ export function EnvironmentConnectionNotice(props: {
         )}
 
         <Text className="text-center text-lg font-t3-bold text-foreground">
-          {noticeTitle(props.connection.phase, props.environmentLabel)}
+          {props.connection.signInEnded
+            ? `Your sign-in to ${props.environmentLabel} has ended`
+            : noticeTitle(props.connection.phase, props.environmentLabel)}
         </Text>
         <Text className="text-center text-sm leading-normal text-foreground-muted">
           {noticeDetail(props.connection.phase, props.resourceName, props.connection.error)}
@@ -97,9 +101,15 @@ export function EnvironmentConnectionNotice(props: {
           <Pressable
             accessibilityRole="button"
             className="mt-1 rounded-full bg-subtle px-4 py-2.5 active:opacity-70"
-            onPress={props.onRetry}
+            onPress={
+              props.connection.signInEnded
+                ? () => navigation.navigate("ConnectionsNew")
+                : props.onRetry
+            }
           >
-            <Text className="text-sm font-t3-bold text-foreground">Retry now</Text>
+            <Text className="text-sm font-t3-bold text-foreground">
+              {props.connection.signInEnded ? "Pair again" : "Retry now"}
+            </Text>
           </Pressable>
         ) : null}
       </View>

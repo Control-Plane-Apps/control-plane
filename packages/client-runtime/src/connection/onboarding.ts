@@ -34,6 +34,7 @@ import {
   ConnectionBlockedError,
   SshConnectionTarget,
   type ConnectionAttemptError,
+  pairedConnectionId,
 } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRegistry from "./registry.ts";
@@ -180,7 +181,7 @@ export const preparePairingRegistration = Effect.fn(
     scopes: presentation.scopes,
     clientMetadata: presentation.metadata,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
-  const connectionId = `bearer:${descriptor.environmentId}`;
+  const connectionId = pairedConnectionId(descriptor.environmentId);
 
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({

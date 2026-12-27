@@ -2,7 +2,7 @@ import { StatusToggle } from "../status/PhoneStatusIcons";
 import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
 import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
 import { phoneHeaderTarget, phoneBoard, statusHeaderItems } from "../status/phoneStatus.logic";
-import { coordinatorThinkingSince } from "@cp/client-runtime/state/session-activity";
+import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
 import { quietMobileHistory, cardForDecision } from "./quietThread";
 import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
 import { useQuietClock, useQuietRetry } from "./useQuietRead";
@@ -54,7 +54,7 @@ import { Pressable, Alert, Platform, ScrollView, useWindowDimensions, View } fro
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
 import { remoteAgentConnectionHint } from "@cp/client-runtime/state/assistants";
-import { useProjects } from "../../state/entities";
+import { readThreadShells, useProjects } from "../../state/entities";
 import { useEnvironmentShellState } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
 import { clearPendingThreadCreationOutcome } from "../../state/pending-thread-creation";
@@ -294,9 +294,17 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
   return (
     <ThreadUnavailableScreen
       actionLabel={
-        routeEnvironmentRuntime === null ? "Manage environments" : "Reconnect environment"
+        routeEnvironmentRuntime === null
+          ? "Manage environments"
+          : routeEnvironmentRuntime.signInEnded
+            ? "Pair again"
+            : "Reconnect environment"
       }
       onAction={() => {
+        if (routeEnvironmentRuntime?.signInEnded) {
+          navigation.navigate("ConnectionsNew");
+          return;
+        }
         if (routeEnvironmentRuntime !== null) {
           onReconnectEnvironment(environmentId);
           return;
@@ -640,6 +648,26 @@ function ThreadRouteContent(
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeConnectionError = routeEnvironmentRuntime?.connectionError ?? null;
+  const signInEnded = routeEnvironmentRuntime?.signInEnded === true;
+  const progress = composer.turnProgress;
+  const coordinatorStepLive = quietHistory !== undefined && progress?.phase === "thinking";
+  const coordinatorStep = useMemo(
+    () =>
+      coordinatorStepLive && selectedThreadDetail
+        ? coordinatorActivity({
+            activities: selectedThreadDetail.activities,
+            turn: selectedThreadDetail.latestTurn,
+            sessionActivity: composer.sessionActivity,
+            agentTitle: (id) =>
+              findAgentTitle(
+                id,
+                readThreadShells(),
+                selectedThreadProject ? [selectedThreadProject] : [],
+              ),
+          })
+        : null,
+    [coordinatorStepLive, selectedThreadDetail, composer.sessionActivity, selectedThreadProject],
+  );
   const selectedThreadWithDraftSettings = useMemo(
     () =>
       selectedThread
@@ -672,8 +700,12 @@ function ThreadRouteContent(
     if (!environmentId) {
       return;
     }
+    if (signInEnded) {
+      navigation.navigate("ConnectionsNew");
+      return;
+    }
     onReconnectEnvironment(environmentId);
-  }, [environmentId, onReconnectEnvironment]);
+  }, [environmentId, navigation, onReconnectEnvironment, signInEnded]);
 
   /* ─── Git action progress (for overlay banner) ──────────────────── */
   const gitActionProgressTarget = useMemo(
@@ -1352,9 +1384,10 @@ function ThreadRouteContent(
             proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
             activeWorkStartedAt={
               quietHistory
-                ? coordinatorThinkingSince(selectedThreadDetail?.latestTurn)
-                : composer.activeWorkStartedAt
+                ? (progress?.since ?? null)
+                : (composer.activeWorkStartedAt ?? progress?.since ?? null)
             }
+            coordinatorActivity={progress?.activity ?? coordinatorStep}
             sessionActivity={quietHistory ? null : composer.sessionActivity}
             creationState={creationState}
             setupWorkingStartedAt={
@@ -1395,6 +1428,9 @@ function ThreadRouteContent(
             threadSyncStatus={selectedThreadDetailState.status}
             loadEarlier={loadEarlierTurns}
             assistantTimeline={assistantTimeline}
+            savedAssistantChat={
+              assistantScreen !== null && (selectedThreadDetail?.messages.length ?? 0) > 0
+            }
             feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
             renderBeforeMessage={renderBeforeMessage}
             renderFeedEntryAccessory={
@@ -1485,6 +1521,7 @@ function ThreadRouteContent(
             serverConfig={serverConfig}
             onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
             onSendMessage={composer.onSendMessage}
+            signInEnded={signInEnded}
             onReconnectEnvironment={handleReconnectEnvironment}
             onUpdateThreadModelSelection={composer.onUpdateModelSelection}
             onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}

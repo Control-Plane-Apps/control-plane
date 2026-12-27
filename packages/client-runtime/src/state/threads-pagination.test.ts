@@ -19,6 +19,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
 
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
@@ -137,6 +138,8 @@ const makeHarness = Effect.fn("TestThreadPagination.makeHarness")(function* (opt
   readonly initialResponse?: LoaderResponse;
   /** Cached snapshot returned by the cache store (simulates a warm cache). */
   readonly cached?: OrchestrationThreadDetailSnapshot;
+  /** The server says when a resumed thread has caught up. */
+  readonly completionMarker?: boolean;
 }) {
   const inputs = yield* Queue.unbounded<OrchestrationThreadStreamItem>();
   const observed = yield* Queue.unbounded<EnvironmentThreadState>();
@@ -159,6 +162,7 @@ const makeHarness = Effect.fn("TestThreadPagination.makeHarness")(function* (opt
     initialConfig: Effect.succeed({
       threadSnapshotPagination: options?.paginationCapability !== false,
       reasoningMessages: options?.reasoningCapability === true,
+      threadResumeCompletionMarker: options?.completionMarker === true,
     } as never),
     subscribeServerConfig: (input) => client.subscribeServerConfig(input),
     ready: Effect.void,
@@ -659,6 +663,45 @@ describe("thread pagination state", () => {
         Effect.repeat({ until: (input) => input !== undefined }),
       );
       expect(subscribeInput?.afterSequence).toBe(10);
+    }),
+  );
+
+  it.effect("saves a running thread with the cursor its messages were loaded with", () =>
+    Effect.gen(function* () {
+      const running = {
+        ...BASE_THREAD,
+        session: {
+          threadId: THREAD_ID,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: "2026-04-01T00:01:00.000Z",
+        },
+      } as OrchestrationThread;
+      const harness = yield* makeHarness({
+        cached: { ...WINDOWED_SNAPSHOT, snapshotSequence: 5, thread: running },
+        completionMarker: true,
+      });
+      yield* harness.awaitState((value) => Option.isSome(value.data));
+      yield* Queue.offer(harness.inputs, {
+        kind: "snapshot",
+        snapshot: { ...WINDOWED_SNAPSHOT, thread: running },
+      });
+      for (let index = 0; index < 20; index += 1) yield* Effect.yieldNow;
+      // Earlier turns load before the catch-up ends.
+      requestOlderThreadTurns(TARGET.environmentId, THREAD_ID);
+      yield* harness.resolveNextPage(Option.some(OLDER_PAGE));
+      for (let index = 0; index < 20; index += 1) yield* Effect.yieldNow;
+      yield* Queue.offer(harness.inputs, { kind: "synchronized" });
+      const live = yield* harness.awaitState((value) => value.status === "live");
+      expect(Option.getOrThrow(live.data).messages).toHaveLength(2);
+      yield* TestClock.adjust("1 second");
+
+      const saved = (yield* Ref.get(harness.savedThreads)).at(-1);
+      expect(saved?.thread.messages).toHaveLength(1);
+      expect(saved?.page).toMatchObject({ beforeCursor: "cursor-1", hasMore: true });
     }),
   );
 });

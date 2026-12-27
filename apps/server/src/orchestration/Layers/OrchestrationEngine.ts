@@ -12,7 +12,7 @@ import { issuePhaseClaim } from "../managerPhaseClaim.ts";
 import type { PhaseClaim } from "../managerPhaseProvenance.ts";
 import {
   carriedStatusAssignment,
-  permitsResultStatusWrite,
+  permitsStatusWrite,
   statusAssignmentAtWrite,
 } from "../statusResultGuard.ts";
 import type { ManagerPhaseApproval } from "@cp/contracts";
@@ -669,7 +669,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
         const statusCommand =
           envelope.command.type === "project.status.set" ? envelope.command : null;
         const statusGuard = statusCommand
-          ? yield* permitsResultStatusWrite(
+          ? yield* permitsStatusWrite(
               sql,
               commandReadModelStore.getReadModel(),
               statusCommand,
@@ -678,8 +678,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
               envelope.statusPeer,
             ).pipe(
               Effect.orElseSucceed(
-                () =>
-                  "Could not read delivery or linked machine evidence. Check connectivity before retrying." as const,
+                () => "Could not read this Status row's history. Try again." as const,
               ),
             )
           : true;

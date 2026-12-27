@@ -230,6 +230,20 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
   };
 });
 
+const authorizeWithUpgrade = Effect.fn("TestRemoteAuthorization.authorizeWithUpgrade")(function* (
+  wsBaseUrl: string = ENDPOINT.wsBaseUrl,
+) {
+  const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  return yield* remote.authorizeBearer({
+    expectedEnvironmentId: ENVIRONMENT_ID,
+    httpBaseUrl: ENDPOINT.httpBaseUrl,
+    wsBaseUrl,
+    bearerToken: "bearer-token",
+    connectionMethod: "direct",
+    allowSocketUpgrade: true,
+  });
+});
+
 describe("RemoteEnvironmentAuthorization", () => {
   it.effect("reuses a validated bearer descriptor while issuing fresh websocket tickets", () =>
     Effect.gen(function* () {
@@ -1033,6 +1047,86 @@ describe("RemoteEnvironmentAuthorization", () => {
         expect(yield* Ref.get(harness.bootstrapCalls)).toBe(1);
       }),
   );
+
+  it.effect("checks the environment, then offers the header upgrade without a ticket", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        responses: [Response.json(DESCRIPTOR), websocketTicket("fallback-ticket")],
+      });
+      const authorized = yield* authorizeWithUpgrade().pipe(
+        Effect.provide(harness.layer),
+        Effect.provideService(RemoteEnvironmentAuthorization.SocketUpgradeHeaders, true),
+      );
+
+      expect(harness.fetch.calls.map(([url]) => String(url))).toEqual([
+        "https://environment.example.test/.well-known/t3/environment",
+      ]);
+      expect(authorized.socketUrl).not.toContain("wsTicket");
+      expect(authorized.socketUrl).not.toContain("bearer-token");
+      expect(authorized.socketUpgrade?.bearerToken).toBe("bearer-token");
+
+      const ticketUrl = yield* authorized.socketUpgrade!.ticketSocketUrl;
+      expect(new URL(ticketUrl).searchParams.get("wsTicket")).toBe("fallback-ticket");
+    }),
+  );
+
+  it.effect("checks the environment again before a late ticket fallback", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        responses: [
+          Response.json(DESCRIPTOR),
+          Response.json({ ...DESCRIPTOR, environmentId: "environment-2" }),
+        ],
+      });
+      const authorized = yield* authorizeWithUpgrade().pipe(
+        Effect.provide(harness.layer),
+        Effect.provideService(RemoteEnvironmentAuthorization.SocketUpgradeHeaders, true),
+      );
+      yield* TestClock.adjust("11 seconds");
+      const error = yield* Effect.flip(authorized.socketUpgrade!.ticketSocketUrl);
+      expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+      expect(harness.fetch.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+        "/.well-known/t3/environment",
+        "/.well-known/t3/environment",
+      ]);
+    }),
+  );
+
+  it.effect("never offers the credential when a different environment answers", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        responses: [Response.json({ ...DESCRIPTOR, environmentId: "environment-2" })],
+      });
+      const error = yield* authorizeWithUpgrade().pipe(
+        Effect.provide(harness.layer),
+        Effect.provideService(RemoteEnvironmentAuthorization.SocketUpgradeHeaders, true),
+        Effect.flip,
+      );
+      expect(error).toMatchObject({ _tag: "ConnectionBlockedError", reason: "configuration" });
+      expect(harness.fetch.calls).toHaveLength(1);
+    }),
+  );
+
+  for (const [name, headers, wsBaseUrl] of [
+    ["the platform cannot set headers", false, ENDPOINT.wsBaseUrl],
+    ["the socket is on another host", true, "wss://other.example.test"],
+    ["the socket is on another port", true, "wss://environment.example.test:8443"],
+    ["the socket is not encrypted", true, "ws://environment.example.test:443"],
+  ] as const) {
+    it.effect(`uses a ticket when ${name}`, () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [Response.json(DESCRIPTOR), websocketTicket("ticket-1")],
+        });
+        const authorized = yield* authorizeWithUpgrade(wsBaseUrl).pipe(
+          Effect.provide(harness.layer),
+          Effect.provideService(RemoteEnvironmentAuthorization.SocketUpgradeHeaders, headers),
+        );
+        expect(authorized.socketUpgrade).toBeUndefined();
+        expect(new URL(authorized.socketUrl).searchParams.get("wsTicket")).toBe("ticket-1");
+      }),
+    );
+  }
 
   it.effect("returns the validated descriptor from authorizeBearer", () =>
     Effect.gen(function* () {
