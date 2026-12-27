@@ -89,6 +89,8 @@ export class World {
   readonly project = "demo-project";
   worker = "";
   manager = "";
+  /** A worker the manager created itself. */
+  ownWorker = "";
   home!: SandboxServer;
   peer!: SandboxServer;
   /** Requests the home server makes to the peer. */
@@ -149,6 +151,20 @@ export class World {
       this[role] = String(created.value.threadId);
     }
 
+    this.provider.finish(turn);
+    await this.quiet();
+  }
+
+  /** The placed manager creates a worker of its own on the peer. */
+  async addOwnWorker() {
+    const turn = await this.userTurn("staff", this.peer, this.manager);
+    const created = await callTool(turn, "cp_agent_create", {
+      title: "Demo own worker",
+      message: "Say hello, own worker.",
+      machine: "peer",
+    });
+    if (!created.ok) throw new Error(`Could not create the manager's worker: ${created.error}`);
+    this.ownWorker = String(created.value.threadId);
     this.provider.finish(turn);
     await this.quiet();
   }
@@ -246,7 +262,12 @@ export class World {
   }
 
   /** Sends a user message and returns its turn, held open. */
-  async userTurn(label: string, server = this.home, threadId = this.coordinator): Promise<Turn> {
+  async userTurn(
+    label: string,
+    server = this.home,
+    threadId = this.coordinator,
+    write = (marker: string) => `Made-up request ${marker}`,
+  ): Promise<Turn> {
     const marker = this.marker(label);
     this.provider.hold.add(marker);
     await asUser(server, {
@@ -255,7 +276,7 @@ export class World {
       message: {
         messageId: `harness-user:${marker}`,
         role: "user",
-        text: `Made-up request ${marker}`,
+        text: write(marker),
         attachments: [],
       },
       runtimeMode: "full-access",
@@ -299,7 +320,7 @@ export class World {
 
   /** Every agent has answered, every answer has been read, and nothing is in flight. */
   async quiet(timeoutMs = 90_000) {
-    const agents = [this.worker, this.manager].filter(Boolean);
+    const agents = [this.worker, this.manager, this.ownWorker].filter(Boolean);
     let polls = this.toPeer.polls;
     let turns = this.provider.turns.length;
     await until(
@@ -329,7 +350,7 @@ export class World {
     );
   }
 
-  instruct(turn: Turn, message: string): Promise<ToolOutcome> {
-    return callTool(turn, "cp_thread_send", { threadId: this.worker, message });
+  instruct(turn: Turn, message: string, threadId = this.worker): Promise<ToolOutcome> {
+    return callTool(turn, "cp_thread_send", { threadId, message });
   }
 }

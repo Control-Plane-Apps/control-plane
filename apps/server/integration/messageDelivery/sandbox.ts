@@ -89,10 +89,55 @@ export function sandboxEnv(home: string): NodeJS.ProcessEnv {
     XDG_RUNTIME_DIR: dir("run"),
     LANG: "C.UTF-8",
     GIT_CONFIG_NOSYSTEM: "1",
+    // Usage analytics. `assertAnalyticsOff` proves that each build really reads these.
+    CP_TELEMETRY_ENABLED: "false",
     T3CODE_TELEMETRY_ENABLED: "false",
+    T3CODE_POSTHOG_HOST: "http://127.0.0.1:9",
     T3CODE_AGENT_LAUNCH_CHECK: "off",
     CPLANE_SCHEDULES_BACKEND: "dry-run",
   };
+}
+
+const ANALYTICS_PROBE = `
+import { runtimeConfig } from "@cp/shared/runtimeConfig";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+const enabled = runtimeConfig("TELEMETRY_ENABLED", Config.Boolean).pipe(Config.withDefault(true));
+process.stdout.write(String(Effect.runSync(enabled)));
+`;
+
+/**
+ * Asks a build's own code whether usage analytics would run in this
+ * environment, and once more without our variables, so that a renamed variable
+ * cannot look like a disabled one.
+ */
+export function assertAnalyticsOff(build: string, env: NodeJS.ProcessEnv): string {
+  const service = NodePath.join(build, "apps/server/src/telemetry/AnalyticsService.ts");
+  if (!NodeFS.readFileSync(service, "utf8").includes('enabled: runtimeConfig("TELEMETRY_ENABLED"'))
+    throw new Error(`Refusing to start: ${build} reads another analytics variable.`);
+  const enabled = (environment: NodeJS.ProcessEnv) =>
+    NodeChildProcess.execFileSync(
+      process.execPath,
+      ["--input-type=module", "--eval", ANALYTICS_PROBE],
+      { cwd: NodePath.join(build, "apps/server"), env: environment, encoding: "utf8" },
+    );
+  const { CP_TELEMETRY_ENABLED: _, T3CODE_TELEMETRY_ENABLED: __, ...without } = env;
+  const answers = [enabled(env), enabled(without)];
+  if (answers[0] !== "false" || answers[1] !== "true")
+    throw new Error(`Refusing to start: analytics is not provably off in ${build}: ${answers}`);
+  return `analytics off (enabled=${answers[0]}; without our variables it would be ${answers[1]})`;
+}
+
+/** The pid outside this run's process namespace, which is what the host's tools show. */
+function hostPid(pid: number): string {
+  const nested = NodeFS.readFileSync(`/proc/self/status`, "utf8");
+  if (!/^NSpid:\t\d+\t/m.test(nested)) return String(pid);
+  const siblings = NodeFS.readFileSync("/proc/thread-self/children", "utf8");
+  for (const candidate of siblings.trim().split(" ")) {
+    const status = NodeFS.readFileSync(`/proc/${candidate}/status`, "utf8");
+    if (/^NSpid:.*\t(\d+)$/m.exec(status)?.[1] === String(pid)) return candidate;
+  }
+  return `unknown (${pid} inside the namespace)`;
 }
 
 const takenPorts = new Set<number>();
@@ -142,7 +187,7 @@ export class SandboxServer {
   private started = false;
   private thaw: NodeJS.Timeout | undefined;
   private log = "";
-  readonly options: ServerOptions;
+  options: ServerOptions;
 
   constructor(options: ServerOptions) {
     this.options = options;
@@ -212,6 +257,10 @@ export class SandboxServer {
     this.child = child;
     this.started = true;
     running.add(child);
+    NodeFS.appendFileSync(
+      NodePath.join(NodePath.dirname(this.options.root), "servers.log"),
+      `${new Date(this.startedAt).toISOString()} pid=${hostPid(child.pid!)} home=${home} build=${this.options.build}\n`,
+    );
     const onOutput = (chunk: Buffer) => {
       this.log += String(chunk);
       NodeFS.appendFileSync(NodePath.join(this.home, "server.log"), chunk);
@@ -247,6 +296,13 @@ export class SandboxServer {
     });
     if (!response.ok) throw new Error(`Token exchange failed: ${await response.text()}`);
     this.adminToken = ((await response.json()) as { access_token: string }).access_token;
+  }
+
+  /** Stops the server the way an update does and starts another build on the same data. */
+  async upgrade(build: string): Promise<void> {
+    await this.kill("SIGTERM");
+    this.options = { ...this.options, build };
+    await this.start();
   }
 
   /** SIGSTOP now, SIGCONT after `ms`. Returns when the process has been resumed. */

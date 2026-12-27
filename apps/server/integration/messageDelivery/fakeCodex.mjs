@@ -155,7 +155,14 @@ NodeReadline.createInterface({ input: process.stdin })
       write({ id, result: steering ? { turnId } : { turn: turnOf(turnId, "inProgress") } });
       if (!steering)
         notify("turn/started", { threadId: params.threadId, turn: turnOf(turnId, "inProgress") });
-      return tell({ type: "turn", providerThreadId: params.threadId, turnId, text });
+      return tell({
+        type: "turn",
+        providerThreadId: params.threadId,
+        turnId,
+        text,
+        // A turn without text continues an interrupted one. Keep what it was given instead.
+        ...(text ? {} : { params }),
+      });
     }
     if (method === "turn/interrupt") {
       write({ id, result: {} });

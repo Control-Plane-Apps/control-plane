@@ -1,8 +1,11 @@
 /** Decides whether one message was delivered exactly once or reported as failed. */
 
 export interface Notice {
-  /** `failed` says it did not arrive, `unconfirmed` that nobody can tell, `waiting` that it is still being tried. */
-  readonly meaning: "failed" | "unconfirmed" | "waiting";
+  /**
+   * `failed` says it did not arrive, `unconfirmed` that nobody can tell, `waiting` that it is
+   * still being tried, `arrived` that it got there after all.
+   */
+  readonly meaning: "failed" | "unconfirmed" | "waiting" | "arrived";
   readonly via: string;
   readonly text: string;
 }
@@ -27,12 +30,21 @@ export type Outcome =
   | "silent, still queued"
   | "silent, lost";
 
-const PASSING: ReadonlySet<Outcome> = new Set([
-  "delivered once",
-  "reported once",
-  "unconfirmed (old peer)",
-]);
-export const passes = (outcome: Outcome) => PASSING.has(outcome);
+/**
+ * `unconfirmed` and `known limit` are neither a pass nor a new fault: the first is all an old
+ * peer allows, the second is a gap the build under test documents.
+ */
+export type Grade = "pass" | "unconfirmed" | "known limit" | "FAIL";
+
+export function grade(outcome: Outcome, knownLimits: ReadonlyArray<Outcome> = []): Grade {
+  if (outcome === "delivered once" || outcome === "reported once") return "pass";
+  if (outcome === "unconfirmed (old peer)") return "unconfirmed";
+  return knownLimits.includes(outcome) ? "known limit" : "FAIL";
+}
+
+const GRADES: ReadonlyArray<Grade> = ["pass", "unconfirmed", "known limit", "FAIL"];
+export const worst = (grades: ReadonlyArray<Grade>): Grade =>
+  GRADES[Math.max(0, ...grades.map((item) => GRADES.indexOf(item)))]!;
 
 const WAITING = /keeps (checking|trying|retrying)|will (keep|retry)|\bwaits for it\b/i;
 const UNCONFIRMED =
@@ -49,8 +61,55 @@ export function readNotice(via: string, text: string): Notice {
   return { meaning, via, text };
 }
 
+const DELIVERY_REPORT = /^Delivery report for your earlier /m;
+const REPORT = /could not be delivered\.\n|^Unknown delivery: |^Delivery report for your earlier /m;
+/** The message in which an agent reads what became of messages it sent. It quotes each of them. */
+export const isReport = (text: string) => REPORT.test(text);
+
+/** What such a report says about the message with this marker, or null. */
+export function readReport(text: string, marker: string): Notice | null {
+  if (!isReport(text)) return null;
+  if (DELIVERY_REPORT.test(text)) {
+    if (!text.includes(marker)) return null;
+    const meaning = /it waits in the agent's queue/.test(text)
+      ? "waiting"
+      : /: it (arrived|was carried out)/.test(text)
+        ? "arrived"
+        : /it is unknown whether/.test(text)
+          ? "unconfirmed"
+          : readNotice("report", text).meaning;
+    return { meaning, via: "report", text };
+  }
+  const [listed = ""] = text.split("\nStill in line and delivered in order.");
+  if (!listed.includes(marker)) return null;
+  const unknown = listed.search(/^Unknown delivery: /m);
+  const uncertain = unknown >= 0 && listed.indexOf(marker) > unknown;
+  return { meaning: uncertain ? "unconfirmed" : "failed", via: "report", text };
+}
+
+/**
+ * A report comes with one entry per message in the sender's conversation. Both
+ * are the same notice, so each entry is matched with one report. Anything left over counts.
+ */
+export function pairReports(
+  reports: ReadonlyArray<Notice>,
+  entries: ReadonlyArray<Notice>,
+): Array<Notice> {
+  const spare = [...reports];
+  return [
+    ...reports,
+    ...entries.filter((entry) => {
+      const match = spare.findIndex(
+        (report) => entry.via === "agent-send.failed" && report.meaning === entry.meaning,
+      );
+      if (match >= 0) spare.splice(match, 1);
+      return match < 0;
+    }),
+  ];
+}
+
 export function judge({ deliveries, notices, pending, oldPeer }: Evidence): Outcome {
-  const final = notices.filter((notice) => notice.meaning !== "waiting");
+  const final = notices.filter(({ meaning }) => meaning === "failed" || meaning === "unconfirmed");
   if (deliveries > 1) return "duplicate delivery";
   if (final.length > 1) return "reported more than once";
   const [notice] = final;

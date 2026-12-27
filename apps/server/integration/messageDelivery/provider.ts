@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalFetch:off preferSchemaOverJson:off - Talks newline-delimited JSON to the fake provider.
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalFetch:off preferSchemaOverJson:off - Talks newline-delimited JSON to the fake provider.
 /**
  * The harness's side of the fake provider. Every turn any server starts is
  * recorded here, outside the servers, so killing one loses no evidence.
@@ -9,6 +9,7 @@ import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 
 import { until } from "./sandbox.ts";
+import { isReport } from "./verdict.ts";
 
 interface Session {
   readonly server: string;
@@ -26,7 +27,7 @@ export interface Turn {
 }
 type Report =
   | { type: "hello"; server: string; endpoint?: string; token?: string }
-  | { type: "turn"; providerThreadId: string; turnId: string; text: string }
+  | { type: "turn"; providerThreadId: string; turnId: string; text: string; params?: unknown }
   | { type: "answer"; id: string };
 
 const DEFAULT_REPLY = "Done.";
@@ -35,6 +36,7 @@ export class FakeProvider {
   readonly turns: Array<Turn> = [];
   /** Turns whose input contains one of these stay open until the scenario finishes them. */
   readonly hold = new Set<string>();
+  private record = "";
   private readonly server = NodeNet.createServer((socket) => this.connect(socket));
 
   /** Starts listening and returns the launcher to configure as a server's Codex binary. */
@@ -42,6 +44,7 @@ export class FakeProvider {
     await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve));
     const address = this.server.address();
     const port = typeof address === "object" && address ? address.port : 0;
+    this.record = NodePath.join(folder, "turns.jsonl");
     const script = NodePath.join(import.meta.dirname, "fakeCodex.mjs");
     return (name) => {
       const launcher = NodePath.join(folder, `codex-${name}`);
@@ -73,7 +76,7 @@ export class FakeProvider {
           socket,
         };
       if (report.type !== "turn" || !session) return;
-      const { providerThreadId, turnId, text } = report;
+      const { providerThreadId, turnId, text, params } = report;
       const turn: Turn = {
         session,
         providerThreadId,
@@ -83,6 +86,14 @@ export class FakeProvider {
         finished: false,
       };
       this.turns.push(turn);
+      const entry = {
+        at: new Date().toISOString(),
+        server: session.server,
+        providerThreadId,
+        text,
+        params,
+      };
+      NodeFS.appendFileSync(this.record, `${JSON.stringify(entry)}\n`);
       if (![...this.hold].some((marker) => text.includes(marker))) this.finish(turn);
     });
   }
@@ -101,7 +112,8 @@ export class FakeProvider {
   /** Turns on one server whose input carries the marker: the delivery count. */
   deliveries(server: string, marker: string): Array<Turn> {
     return this.turns.filter(
-      (turn) => turn.session.server === server && turn.text.includes(marker),
+      (turn) =>
+        turn.session.server === server && turn.text.includes(marker) && !isReport(turn.text),
     );
   }
   turn(server: string, marker: string, timeoutMs?: number): Promise<Turn> {

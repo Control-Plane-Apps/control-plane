@@ -5,19 +5,23 @@ import * as NodeFS from "node:fs";
 import {
   FLOWS,
   instruct,
+  occupy,
   occupyWorker,
   prepare,
   settle,
+  track,
   type Flow,
   type Judged,
   type Message,
 } from "./message.ts";
+import { callTool } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
-import { until, type SandboxServer } from "./sandbox.ts";
-import { passes } from "./verdict.ts";
+import { sleep, until, type SandboxServer } from "./sandbox.ts";
+import { grade, worst, type Grade, type Outcome } from "./verdict.ts";
 import { asUser, type World } from "./world.ts";
 
-type Version = "build" | "0.0.143" | "0.0.146";
+/** The build under test, or the tag of a release. */
+type Version = string;
 
 export interface Report {
   readonly messages: ReadonlyArray<Judged>;
@@ -28,12 +32,16 @@ export interface Context {
   readonly world: World;
   readonly deadlineMs: number;
   readonly oldPeer: boolean;
+  /** The checkout of the build under test, to upgrade an older server to. */
+  readonly build: string;
 }
 export interface Scenario {
   readonly id: string;
   readonly home: Version;
   readonly peer: Version;
   readonly manager: boolean;
+  /** Outcomes the build under test documents as a gap. They are listed apart, not passed. */
+  readonly knownLimits: ReadonlyArray<Outcome>;
   readonly run: (context: Context) => Promise<Report>;
 }
 
@@ -102,20 +110,101 @@ const inOrder = (messages: ReadonlyArray<Judged>) => {
     : ["delivered out of order"];
 };
 
-/** A message whose own coordinator turn failed sits first, with two good ones behind it. */
-async function refusedHead({ world, ...options }: Context, old: boolean): Promise<Report> {
-  const busy = await occupyWorker(world);
+type Behind = "instructions" | "user" | "instructions-and-user" | "withdrawn-user";
+interface RefusedHead {
+  /**
+   * What waits behind the refused message. With instructions in between, the agent's
+   * assignment changes before the user's answer to it comes up, so that answer may be refused.
+   */
+  readonly behind: Behind;
+  /**
+   * `fresh`: the agent was busy until just now.
+   * `queued-days-ago`: the same, but the messages are three days old. Being busy is no reason to drop them.
+   * `idle-too-long`: the agent has been idle behind the blocked message for longer than an
+   * instruction stays valid. Older servers block forever, so one of them runs until the upgrade.
+   */
+  readonly age: "fresh" | "queued-days-ago" | "idle-too-long";
+}
+/** Just over the 15 minutes after which an instruction behind a blocked one is out of date. */
+const OUTDATED_MS = 16 * 60_000;
+
+/** The user answers a question about the agent, and the coordinator passes those words on. */
+async function sendUserAnswer(world: World, target: string): Promise<Message> {
+  const { home, provider, coordinator } = world;
+  const asking = await world.userTurn("ask");
+  const status = { id: "demo", title: "Demo choice" };
+  const asked = await callTool(asking, "cp_status_set", {
+    ...status,
+    kind: "decide",
+    summary: "A made-up choice",
+    question: "Which made-up option?",
+    recommendation: "Take the first made-up option.",
+    answer: "First",
+    blocking: true,
+    agents: [target],
+  });
+  if (!asked.ok) throw new Error(`Could not ask the user: ${asked.error}`);
+  provider.finish(asking);
+  await until("the coordinator to rest", () => world.idle(home, coordinator));
+  const [{ opened } = { opened: "" }] = home.query<{ opened: string }>(
+    `SELECT json_extract(s.value,'$.decision.openedAt') AS opened
+     FROM projection_projects p, json_each(p.assistant_json,'$.statuses') s
+     WHERE json_extract(s.value,'$.id') = ?`,
+    status.id,
+  );
+  const words = (marker: string) => `Made-up answer ${marker}`;
+  let sent: Message | undefined;
+  const answering = await world.userTurn("user", home, coordinator, (marker) => {
+    sent = track(world, "user", marker, target);
+    return `Re: ${status.title} [status:${status.id}@${Date.parse(opened)}]\n\n${words(marker)}`;
+  });
+  // Only this tool passes the words on as the user's own. `cp_thread_send` makes them an instruction.
+  sent!.tool = await callTool(answering, "cp_agent_message", {
+    to: target,
+    message: words(sent!.marker),
+  });
+  if (!sent!.tool.ok) throw new Error(`The answer was not queued: ${sent!.tool.error}`);
+  const queued = world.record(target)?.queuedSends;
+  if (!queued?.some((send) => send.decision && String(send.text).includes(sent!.marker)))
+    throw new Error("The home server did not take the message as the user's own.");
+  provider.finish(answering);
+  await until("the coordinator to rest", () => world.idle(home, coordinator));
+  return sent!;
+}
+
+/** A message whose own coordinator turn failed sits first, with good ones behind it. */
+async function refusedHead(context: Context, { behind, age }: RefusedHead): Promise<Report> {
+  const { world, build, ...options } = context;
+  const { home, provider, coordinator } = world;
+  const target = behind === "instructions" ? world.worker : world.manager;
+  const rest = () => until("the coordinator to rest", () => world.idle(home, coordinator));
+  const busy = await occupy(world, target);
   const failing = await world.userTurn("failing");
-  const sent: Array<Message> = [await instruct(world, failing)];
-  world.provider.finish(failing, "", "failed");
-  await until("the failed turn to be recorded", () => world.idle(world.home, world.coordinator));
-  const next = await world.userTurn("next");
-  sent.push(await instruct(world, next), await instruct(world, next));
-  world.provider.finish(next);
-  await until("the coordinator to rest", () => world.idle(world.home, world.coordinator));
-  if (old) {
-    await world.home.kill("SIGTERM");
-    const file = world.home.userdata("remote-agents.json");
+  const sent: Array<Message> = [await instruct(world, failing, "queued", target)];
+  provider.finish(failing, "", "failed");
+  await rest();
+  if (behind !== "user") {
+    const next = await world.userTurn("next");
+    sent.push(await instruct(world, next, "queued", target));
+    sent.push(await instruct(world, next, "queued", target));
+    provider.finish(next);
+    await rest();
+  }
+  if (behind !== "instructions") sent.push(await sendUserAnswer(world, target));
+  if (behind === "withdrawn-user") {
+    const closing = await world.userTurn("close");
+    const closed = await callTool(closing, "cp_status_set", {
+      id: "demo",
+      kind: "done",
+      summary: "No longer needed",
+    });
+    if (!closed.ok) throw new Error(`Could not close the question: ${closed.error}`);
+    provider.finish(closing);
+    await rest();
+  }
+  if (age === "queued-days-ago") {
+    await home.kill("SIGTERM");
+    const file = home.userdata("remote-agents.json");
     const days = 3 * 24 * 60 * 60 * 1000;
     NodeFS.writeFileSync(
       file,
@@ -124,15 +213,75 @@ async function refusedHead({ world, ...options }: Context, old: boolean): Promis
         (_, at: string) => `"queuedAt":"${new Date(Date.parse(at) - days).toISOString()}"`,
       ),
     );
-    await world.home.start();
+    await home.start();
   }
-  world.provider.finish(busy);
+  provider.finish(busy);
+  if (age === "idle-too-long") {
+    await until("the agent to rest", () => world.idle(world.peer, target));
+    await sleep(OUTDATED_MS);
+    const early = sent.filter(({ marker }) => provider.deliveries("peer", marker).length);
+    if (early.length) throw new Error("The old server did not block, so nothing could get old.");
+    await home.upgrade(build);
+  }
+
   const messages = await settle(world, sent, options);
   const problems = inOrder(messages);
-  if (messages[0]!.deliveries) problems.push("the refused message was delivered");
-  for (const message of messages.slice(1))
-    if (message.deliveries !== 1) problems.push(`${message.marker} was held up`);
+  const reports = new Set(
+    messages.flatMap(({ notices }) =>
+      notices.filter(({ via }) => via === "report").map(({ text }) => text),
+    ),
+  );
+  if (reports.size !== 1) problems.push(`the sender read ${reports.size} reports, not one`);
+  messages.forEach(({ marker, deliveries, notices }, index) => {
+    const mine = sent[index]!.flow === "user";
+    const dropped = index === 0 || (!mine && age === "idle-too-long");
+    if (!mine && dropped) {
+      if (deliveries) problems.push(`${marker} was delivered although it was refused or outdated`);
+      if (!notices.some(({ via }) => via === "report"))
+        problems.push(`${marker} is not quoted in the report to its sender`);
+    }
+    if (mine) {
+      if (deliveries && behind === "withdrawn-user")
+        problems.push(`${marker} was delivered after its question was closed`);
+      if (!deliveries && behind === "user") problems.push(`${marker} was held up`);
+      const told = notices.filter(({ via }) => via === "user-message.undelivered");
+      if (!deliveries && !told.some(({ text }) => text.includes(marker)))
+        problems.push("the user was not told in the chat, with their own words");
+      if (told.some(({ text }) => /out of date/.test(text)))
+        problems.push("the user's message was dropped for being old");
+    } else if (!dropped && deliveries !== 1) problems.push(`${marker} was held up`);
+  });
+  for (const text of reports)
+    if (!/None of these \d+ messages ran|This message did not run/.test(text))
+      problems.push("the report does not say that nothing ran");
   return { messages, problems };
+}
+
+/**
+ * A manager on the peer writes to its own idle worker, which existed before the
+ * home server was updated: right after the home answers again, and a minute later.
+ */
+async function managerAfterUpgrade(context: Context, upgrade: boolean): Promise<Report> {
+  const { world, build, ...options } = context;
+  const { home, peer, provider, manager } = world;
+  await world.addOwnWorker();
+  const open = await world.userTurn("open", peer, manager);
+  if (upgrade) await home.upgrade(build);
+  const answered = performance.now();
+  const send = async (turn: typeof open) => {
+    const message = await instruct(world, turn, "own-worker", world.ownWorker);
+    provider.finish(turn);
+    await until("the manager to rest", () => world.idle(peer, manager));
+    return message;
+  };
+  const sent = [await send(open), await send(await world.userTurn("again", peer, manager))];
+  await sleep(Math.max(0, 60_000 - (performance.now() - answered)));
+  sent.push(await send(await world.userTurn("later", peer, manager)));
+  const messages = await settle(world, sent, options);
+  const problems = messages
+    .filter(({ deliveries }) => deliveries !== 1)
+    .map(({ marker }) => `the manager could not reach its own worker with ${marker}`);
+  return { messages, problems: [...problems, ...inOrder(messages)] };
 }
 
 type Halt = "stop" | "approval" | "hold";
@@ -199,14 +348,23 @@ async function haltDuringRetry({ world, ...options }: Context, halt: Halt): Prom
 const scenario = (
   id: string,
   run: Scenario["run"],
-  options: { manager?: boolean; home?: Version; peer?: Version } = {},
+  options: {
+    manager?: boolean;
+    home?: Version;
+    peer?: Version;
+    knownLimits?: ReadonlyArray<Outcome>;
+  } = {},
 ): Scenario => ({
   id,
   run,
   home: options.home ?? "build",
   peer: options.peer ?? "build",
   manager: options.manager ?? false,
+  knownLimits: options.knownLimits ?? [],
 });
+
+/** After a crash, a message that was just being handed over is reported as unknown and not repeated. */
+const AFTER_CRASH: ReadonlyArray<Outcome> = ["delivered and reported as unconfirmed"];
 
 const faulted = (
   group: string,
@@ -217,13 +375,14 @@ const faulted = (
   FLOWS.map((flow) =>
     scenario(`${group}/${label}/${flow}`, (context) => sendThrough(context, flow, fault), {
       manager: flow === "manager",
+      ...(fault.type === "kill" ? { knownLimits: AFTER_CRASH } : {}),
       ...versions,
     }),
   );
 
 const FREEZES = [5, 10, 20];
 const PHASES = ["before", "during", "after"] as const;
-const OLD = ["0.0.143", "0.0.146"] as const;
+const OLD = ["0.0.143", "0.0.146", "0.0.148"] as const;
 
 export const SCENARIOS: ReadonlyArray<Scenario> = [
   ...faulted("0-healthy", { type: "none" }, "no-fault"),
@@ -261,12 +420,46 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ),
   ),
-  scenario("7-refused-head/fresh", (context) => refusedHead(context, false)),
-  scenario("7-refused-head/old", (context) => refusedHead(context, true)),
+  ...OLD.flatMap((old) =>
+    [old, "build"].map((peer) =>
+      scenario(
+        `6-home-upgraded/from-${old}/manager-on-${peer}`,
+        (context) => managerAfterUpgrade(context, true),
+        { manager: true, home: old, peer },
+      ),
+    ),
+  ),
+  ...["build", ...OLD].map((version) =>
+    scenario(`6-home-not-restarted/${version}`, (context) => managerAfterUpgrade(context, false), {
+      manager: true,
+      home: version,
+      peer: version,
+    }),
+  ),
+  ...(["instructions", "user", "instructions-and-user", "withdrawn-user"] as const).flatMap(
+    (behind) => [
+      ...(["fresh", "queued-days-ago"] as const).map((age) =>
+        scenario(
+          `7-refused-head/${age}/${behind}`,
+          (context) => refusedHead(context, { behind, age }),
+          {
+            manager: behind !== "instructions",
+          },
+        ),
+      ),
+      scenario(
+        `7-refused-head/idle-too-long/${behind}`,
+        (context) => refusedHead(context, { behind, age: "idle-too-long" }),
+        { manager: behind !== "instructions", home: "0.0.146" },
+      ),
+    ],
+  ),
   scenario("8-halted-retry/stop", (context) => haltDuringRetry(context, "stop")),
   scenario("8-halted-retry/approval", (context) => haltDuringRetry(context, "approval")),
   scenario("8-halted-retry/hold", (context) => haltDuringRetry(context, "hold")),
 ];
 
-export const succeeded = (report: Report) =>
-  report.problems.length === 0 && report.messages.every((message) => passes(message.outcome));
+export const gradeReport = (report: Report, { knownLimits }: Scenario): Grade =>
+  report.problems.length
+    ? "FAIL"
+    : worst(report.messages.map(({ outcome }) => grade(outcome, knownLimits)));

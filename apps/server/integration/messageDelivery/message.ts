@@ -3,7 +3,14 @@
 import { callTool, type ToolOutcome, type Turn } from "./provider.ts";
 import type { LinkProxy, LinkRequest } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
-import { judge, readNotice, type Notice, type Outcome } from "./verdict.ts";
+import {
+  judge,
+  pairReports,
+  readNotice,
+  readReport,
+  type Notice,
+  type Outcome,
+} from "./verdict.ts";
 import type { World } from "./world.ts";
 
 /**
@@ -17,7 +24,9 @@ export type Flow = (typeof FLOWS)[number];
 
 export interface Message {
   readonly marker: string;
-  readonly flow: Flow;
+  /** `own-worker`: the placed manager to a worker of its own. `user`: the user's own words. */
+  readonly flow: Flow | "own-worker" | "user";
+  readonly target: string;
   readonly sender: SandboxServer;
   readonly receiver: SandboxServer;
   readonly senderThread: string;
@@ -49,22 +58,35 @@ const activities = (server: SandboxServer, threads: ReadonlyArray<string>) =>
   server.query<Activity>(
     `SELECT activity_id, thread_id, tone, kind, summary, payload_json
      FROM projection_thread_activities
-     WHERE thread_id IN (${threads.map(() => "?").join(",")}) AND kind LIKE 'agent%'`,
+     WHERE thread_id IN (${threads.map(() => "?").join(",")}) AND (kind LIKE 'agent%' OR kind LIKE 'user-message%')
+     ORDER BY created_at, activity_id`,
     ...threads,
   );
 const claims = (server: SandboxServer, thread: string) =>
   activities(server, [thread]).filter((row) => row.kind === "agent-instruction.claim");
 
-function track(world: World, flow: Flow, marker: string): Message {
+export function track(
+  world: World,
+  flow: Message["flow"],
+  marker: string,
+  target = world.worker,
+): Message {
   const toHome = flow === "result" || flow === "manager";
-  const [sender, receiver] = toHome ? [world.peer, world.home] : [world.home, world.peer];
+  const [sender, receiver] = toHome
+    ? [world.peer, world.home]
+    : [flow === "own-worker" ? world.peer : world.home, world.peer];
   return {
     marker,
     flow,
+    target,
     sender,
     receiver,
     senderThread:
-      flow === "result" ? world.worker : flow === "manager" ? world.manager : world.coordinator,
+      flow === "result"
+        ? world.worker
+        : flow === "manager" || flow === "own-worker"
+          ? world.manager
+          : world.coordinator,
     sentAt: performance.now(),
     knownActivities: new Set(
       [
@@ -76,9 +98,14 @@ function track(world: World, flow: Flow, marker: string): Message {
 }
 
 /** Sends an instruction to the worker from an open coordinator turn. */
-export async function instruct(world: World, turn: Turn, flow: Flow = "queued"): Promise<Message> {
-  const message = track(world, flow, world.marker(flow));
-  message.tool = await world.instruct(turn, `Made-up instruction ${message.marker}`);
+export async function instruct(
+  world: World,
+  turn: Turn,
+  flow: Message["flow"] = "queued",
+  target = world.worker,
+): Promise<Message> {
+  const message = track(world, flow, world.marker(flow), target);
+  message.tool = await world.instruct(turn, `Made-up instruction ${message.marker}`, target);
   return message;
 }
 
@@ -87,7 +114,7 @@ export async function occupyWorker(world: World): Promise<Turn> {
   return occupy(world, world.worker);
 }
 
-async function occupy(world: World, threadId: string): Promise<Turn> {
+export async function occupy(world: World, threadId: string): Promise<Turn> {
   const marker = world.marker("busy");
   world.provider.hold.add(marker);
   const turn = await world.userTurn("assign");
@@ -168,13 +195,14 @@ function gather(world: World, message: Message, all: ReadonlyArray<Message>, old
   const { marker, flow, receiver } = message;
   const deliveries = world.provider.deliveries(receiver.name, marker).length;
   const notices: Array<Notice> = [];
+  const entries: Array<Notice> = [];
   if (message.tool?.ok === false) notices.push(readNotice("tool error", message.tool.error));
 
   const fresh = [
     ...activities(world.home, [world.coordinator]),
     ...activities(world.peer, [world.worker, world.manager].filter(Boolean)),
   ].filter((row) => !message.knownActivities.has(row.activity_id));
-  if (flow === "instruction" || flow === "queued") {
+  if (flow === "instruction" || flow === "queued" || flow === "user") {
     const taken = new Set(all.filter((other) => other !== message).map((other) => other.claim));
     message.claim ??= claims(world.home, world.coordinator).find(
       (row) => !message.knownActivities.has(row.activity_id) && !taken.has(row.activity_id),
@@ -188,19 +216,23 @@ function gather(world: World, message: Message, all: ReadonlyArray<Message>, old
       (claim !== undefined && row.payload_json.includes(claim));
     if (!named && all.length > 1) continue;
     const { detail } = JSON.parse(row.payload_json) as { detail?: string };
-    notices.push(readNotice(row.kind, `${row.summary}. ${detail ?? ""}`));
+    entries.push(readNotice(row.kind, `${row.summary}. ${detail ?? ""}`));
   }
+  const reports = world.provider.turns.flatMap((turn) =>
+    turn.session.server === message.sender.name ? (readReport(turn.text, marker) ?? []) : [],
+  );
+  notices.push(...pairReports(reports, entries));
   // The home server also tells the coordinator in a message how a request ended.
   for (const turn of world.provider.turns) {
     if (turn.session.server !== "home" || turn.at < message.sentAt || turn.text.includes(marker))
       continue;
     const report = isFailureReport.exec(turn.text)?.[0];
-    if (!report || flow === "manager") continue;
+    if (!report || flow === "manager" || flow === "own-worker") continue;
     const aboutDelivery = flow === "result" ? report.includes("unverified") : deliveries === 0;
     if (aboutDelivery && all.length === 1) notices.push(readNotice("agent result", report));
   }
 
-  const record = world.record(flow === "manager" ? world.manager : world.worker);
+  const record = world.record(flow === "manager" ? world.manager : message.target);
   const holds = (value: unknown) => {
     const text = JSON.stringify(value) ?? "";
     return text.includes(marker) || (claim !== undefined && text.includes(claim));

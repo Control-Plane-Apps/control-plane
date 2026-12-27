@@ -12,8 +12,9 @@ import * as NodeUtil from "node:util";
 
 import type { FixtureSize } from "../LargeDatabaseFixture.integration.ts";
 import { measureLoad } from "./load.ts";
-import { createRunRoot } from "./sandbox.ts";
-import { SCENARIOS, succeeded, type Report, type Scenario } from "./scenarios.ts";
+import { assertAnalyticsOff, createRunRoot, sandboxEnv } from "./sandbox.ts";
+import { SCENARIOS, gradeReport, type Report, type Scenario } from "./scenarios.ts";
+import type { Grade } from "./verdict.ts";
 import { World } from "./world.ts";
 
 const { values } = NodeUtil.parseArgs({
@@ -97,7 +98,7 @@ function isolate(builds: Record<string, string>): never {
 
 interface Row {
   readonly id: string;
-  readonly result: "pass" | "FAIL" | "ERROR";
+  readonly result: Grade | "ERROR";
   readonly seconds: number;
   readonly report?: Report;
   readonly error?: string;
@@ -135,10 +136,11 @@ async function runScenario(
       world,
       deadlineMs: Number(values.deadline) * 1000,
       oldPeer: scenario.home !== "build" || scenario.peer !== "build",
+      build: builds.build!,
     });
     return {
       id: scenario.id,
-      result: succeeded(report) ? "pass" : "FAIL",
+      result: gradeReport(report, scenario),
       seconds: seconds(),
       report,
     };
@@ -153,11 +155,18 @@ if (values.list) {
   for (const { id } of SCENARIOS) console.log(id);
   process.exit(0);
 }
+const chosen = SCENARIOS.filter(({ id }) => new RegExp(values.only).test(id));
 const inherited = process.env.MESSAGE_DELIVERY_BUILDS;
 if (!inherited) {
   isolate({
     build: checkout(values.build ?? REPO),
-    ...(values.load ? {} : { "0.0.143": checkout("0.0.143"), "0.0.146": checkout("0.0.146") }),
+    ...(values.load
+      ? {}
+      : Object.fromEntries(
+          [...new Set(chosen.flatMap(({ home, peer }) => [home, peer]))]
+            .filter((version) => version !== "build")
+            .map((version) => [version, checkout(version)]),
+        )),
   });
 }
 const builds = JSON.parse(inherited) as Record<string, string>;
@@ -173,6 +182,10 @@ const out = NodePath.resolve(
 const root = createRunRoot(out);
 console.log(`Build under test: ${head}\nOutput: ${out}`);
 
+const proof = createRunRoot(NodePath.join(out, "analytics-proof"));
+for (const [version, path] of Object.entries(builds))
+  console.log(`${version} (${path}): ${assertAnalyticsOff(path, sandboxEnv(proof))}`);
+
 if (values.load) {
   const numbers = await measureLoad(root, builds.build!, values.database as FixtureSize);
   NodeFS.writeFileSync(NodePath.join(out, "load.json"), JSON.stringify({ head, numbers }, null, 2));
@@ -181,11 +194,10 @@ if (values.load) {
 }
 
 const sameBuild = (version: string) => git(builds[version]!, "rev-parse", "HEAD") === head;
-const wanted = SCENARIOS.filter(
+const wanted = chosen.filter(
   ({ id, home, peer }) =>
-    new RegExp(values.only).test(id) &&
     // Two copies of the build under test are not a mixed pair.
-    !(id.startsWith("6-") && sameBuild(home) && sameBuild(peer)),
+    !(id.startsWith("6-mixed") && sameBuild(home) && sameBuild(peer)),
 );
 const repeat = Number(values.repeat);
 const queue = Array.from({ length: repeat }, (_, round) =>
@@ -202,7 +214,7 @@ await Promise.all(
       const row = await runScenario(next, root, builds);
       rows.push(row);
       console.log(
-        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(5)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : describe(row)}`,
+        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(11)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : describe(row)}`,
       );
       if (row.result === "pass" && !values.keep)
         NodeFS.rmSync(NodePath.join(root, row.id.replaceAll("/", "_")), { recursive: true });
@@ -221,6 +233,6 @@ NodeFS.writeFileSync(NodePath.join(out, "results.md"), `Build ${head}\n\n${table
 NodeFS.writeFileSync(NodePath.join(out, "results.json"), JSON.stringify({ head, rows }, null, 2));
 const count = (result: Row["result"]) => rows.filter((row) => row.result === result).length;
 console.log(
-  `${count("pass")} passed, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
+  `${count("pass")} passed, ${count("unconfirmed")} unconfirmed (old peer), ${count("known limit")} known limit, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
 );
-process.exit(count("pass") === rows.length ? 0 : 1);
+process.exit(count("FAIL") + count("ERROR") === 0 ? 0 : 1);

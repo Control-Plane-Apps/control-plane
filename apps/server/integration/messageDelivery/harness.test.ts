@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { assertSandboxHome, createRunRoot, sandboxEnv } from "./sandbox.ts";
-import { judge, readNotice, type Evidence } from "./verdict.ts";
+import { grade, judge, pairReports, readNotice, readReport, type Evidence } from "./verdict.ts";
 
 describe("sandbox homes", () => {
   let outside: string;
@@ -78,5 +78,45 @@ describe("verdicts", () => {
       "delivered and reported as unconfirmed",
     );
     expect(verdict({ deliveries: 2, notices: [unsure], oldPeer: true })).toBe("duplicate delivery");
+  });
+  it("grades unconfirmed and documented gaps apart from passes", () => {
+    expect(grade("unconfirmed (old peer)")).toBe("unconfirmed");
+    const limits = ["delivered and reported as unconfirmed"] as const;
+    expect(grade("delivered and reported as unconfirmed", limits)).toBe("known limit");
+    expect(grade("delivered and reported as unconfirmed")).toBe("FAIL");
+    expect(grade("silent, lost", limits)).toBe("FAIL");
+  });
+});
+
+describe("reports to the sender", () => {
+  const report = [
+    'A queued message to agent "Demo" (threadId x) could not be delivered.\n',
+    "This message did not run. Send it again only if it still applies:",
+    "- Queued now. Refused.\n  Message: [[a]]",
+    '\nUnknown delivery: a queued message to agent "Demo" (threadId x) may have arrived.',
+    "- Queued now. Lost.\n  Message: [[b]]",
+    "\nStill in line and delivered in order. Do not send these again:\n- [[c]]",
+  ].join("\n");
+  it("reads the outcome of each message it lists", () => {
+    expect(readReport(report, "[[a]]")?.meaning).toBe("failed");
+    expect(readReport(report, "[[b]]")?.meaning).toBe("unconfirmed");
+    expect(readReport(report, "[[c]]")).toBeNull();
+    expect(readReport("Do [[a]]", "[[a]]")).toBeNull();
+  });
+  it("reads a delivery report", () => {
+    const said = (what: string) =>
+      readReport(`Delivery report for your earlier message to B ("[[a]]"): ${what}`, "[[a]]")
+        ?.meaning;
+    expect(said("it did not arrive and will not be delivered.")).toBe("failed");
+    expect(said("it arrived. Do not send it again.")).toBe("arrived");
+    expect(said("it is unknown whether it arrived. B cannot confirm it.")).toBe("unconfirmed");
+  });
+  it("counts a report and its entry once, and anything beyond that again", () => {
+    const told = readReport(report, "[[a]]")!;
+    const entry = readNotice("agent-send.failed", "Refused.");
+    expect(pairReports([told], [entry])).toHaveLength(1);
+    expect(pairReports([told], [entry, entry])).toHaveLength(2);
+    expect(pairReports([told, told], [entry])).toHaveLength(2);
+    expect(pairReports([], [entry])).toHaveLength(1);
   });
 });
