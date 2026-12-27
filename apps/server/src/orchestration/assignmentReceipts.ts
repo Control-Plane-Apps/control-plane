@@ -69,24 +69,77 @@ export const readEach = <T, A, E, R>(
   );
 
 /**
- * Runs a long read in pieces, with `pause` letting other requests in between them. A write
- * during a pause could mix two states, so the read then runs again without pausing, from
- * pages that are now in memory. Inside a transaction it never pauses.
+ * What a Project's assignments are read from. Each change to it is stored together with its
+ * event, except that retention deletes messages and manager phases have no events of their own.
+ */
+const assignmentState = (sql: SqlClient.SqlClient, project: ProjectId) =>
+  Effect.map(
+    sql<{ sequence: number; others: number; messages: number; phases: number }>`
+    SELECT ifnull((SELECT max(sequence) FROM orchestration_events),0) AS sequence,data_version AS others,
+      (SELECT count(*) FROM projection_threads w CROSS JOIN projection_thread_messages v
+        ON v.thread_id=w.thread_id AND v.role='user' WHERE w.project_id=${project}) AS messages,
+      (SELECT count(*) FROM manager_phases WHERE project_id=${project}) AS phases
+    FROM pragma_data_version`,
+    ([state]) => state!,
+  );
+
+/**
+ * Whether a later event can change those assignments. A busy server stores tool activity and
+ * streamed text all the time, and neither can. Any event not known to be harmless counts.
+ */
+const changedSince = (sql: SqlClient.SqlClient, project: ProjectId, sequence: number) =>
+  Effect.map(
+    sql`SELECT 1 FROM orchestration_events e LEFT JOIN projection_threads t ON t.thread_id=e.stream_id
+      WHERE e.sequence>${sequence} AND CASE e.aggregate_kind
+        WHEN 'project' THEN e.stream_id=${project}
+        WHEN 'thread' THEN CASE e.event_type
+          WHEN 'thread.activity-appended' THEN (json_extract(e.payload_json,'$.activity.kind') GLOB 'tool.*'
+            OR json_extract(e.payload_json,'$.activity.kind') GLOB 'task.*'
+            OR json_extract(e.payload_json,'$.activity.kind')='context-window.updated'
+            OR t.project_id<>${project}) IS NOT TRUE
+          WHEN 'thread.message-sent' THEN (json_extract(e.payload_json,'$.role')<>'user'
+            AND (json_extract(e.payload_json,'$.streaming')=1 OR t.project_id<>${project})) IS NOT TRUE
+          WHEN 'thread.created' THEN 1
+          WHEN 'thread.history-restored' THEN 1
+          WHEN 'thread.session-stop-requested' THEN 1
+          WHEN 'thread.turn-interrupt-requested' THEN 1
+          ELSE (t.project_id<>${project}) IS NOT TRUE END
+        ELSE 0 END LIMIT 1`,
+    (rows) => rows.length > 0,
+  );
+
+/**
+ * Runs a long read of a Project's assignments in pieces, with `pause` letting other requests
+ * in between them. A change during a pause could mix two states, so the read then starts over,
+ * the second time without pausing. Inside a transaction it never pauses.
  */
 export const readInPieces = <A, E, R>(
   sql: SqlClient.SqlClient,
+  project: ProjectId,
   read: (pause: Effect.Effect<void> | null) => Effect.Effect<A, E, R>,
 ) =>
   Effect.gen(function* () {
     if (yield* inTransaction(sql)) return yield* read(null);
-    // Counts writes on this connection and commits on any other.
-    const writes = sql<{
-      n: number;
-    }>`SELECT total_changes()+data_version AS n FROM pragma_data_version`;
-    const [before] = yield* writes;
-    const result = yield* read(Effect.yieldNow);
-    const [after] = yield* writes;
-    return before!.n === after!.n ? result : yield* read(null);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let paused = false;
+      const before = yield* assignmentState(sql, project);
+      const result = yield* read(
+        Effect.suspend(() => {
+          paused = true;
+          return Effect.yieldNow;
+        }),
+      );
+      if (!paused) return result;
+      const after = yield* assignmentState(sql, project);
+      if (
+        before.others === after.others &&
+        before.messages === after.messages &&
+        before.phases === after.phases &&
+        !(yield* changedSince(sql, project, before.sequence))
+      )
+        return result;
+    }
+    return yield* read(null);
   });
 
 // Ordinary managed requests already have durable delivery IDs. Recording them
@@ -98,7 +151,7 @@ export const assignmentEvidence = (
   records: readonly RemoteAgentRecord[],
   recovery = false,
 ) =>
-  readInPieces(sql, (pause) =>
+  readInPieces(sql, project, (pause) =>
     readAssignments(sql, project, viewer, records, recovery, pause, () => true),
   );
 

@@ -162,7 +162,7 @@ export const currentHandoffs = (
         ),
         Effect.map((rows) => rows.flat()),
       )
-    : readInPieces(sql, (pause) =>
+    : readInPieces(sql, project, (pause) =>
         readCurrent(sql, records, project, includeVerified, agents, pause),
       );
 

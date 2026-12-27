@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { readInPieces } from "./assignmentReceipts.ts";
 import { currentHandoffs, handoffAgents, handoffStatus, type Handoff } from "./handoffRecovery.ts";
 
 const NOW = "2026-12-01T12:00:00.000Z";
@@ -28,6 +29,16 @@ const setup = Effect.gen(function* () {
   }
   return sql;
 });
+
+const storeEvent = (
+  sql: SqlClient.SqlClient,
+  kind: string,
+  stream: string,
+  type: string,
+  payload = "{}",
+) =>
+  sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+    SELECT 'event:'||count(*),${kind},${stream},count(*),${type},${NOW},'server',${payload},'{}' FROM orchestration_events`;
 
 const status = (fields: Partial<ProjectStatus>): ProjectStatus => ({
   id: "row" as ProjectStatus["id"],
@@ -79,7 +90,12 @@ it.effect("lets others in between workers without mixing two states", () =>
     const writer = yield* Effect.forkChild(
       Effect.gen(function* () {
         for (;;) {
-          yield* sql`UPDATE projection_threads SET settled_at=CASE WHEN settled_at IS NULL THEN ${NOW} END WHERE thread_id<>${HOME}`;
+          yield* sql.withTransaction(
+            Effect.andThen(
+              sql`UPDATE projection_threads SET settled_at=CASE WHEN settled_at IS NULL THEN ${NOW} END WHERE thread_id<>${HOME}`,
+              storeEvent(sql, "thread", "first", "thread.settled"),
+            ),
+          );
           writes++;
           yield* Effect.yieldNow;
         }
@@ -100,6 +116,49 @@ it.effect("lets others in between workers without mixing two states", () =>
     assert.strictEqual(inside[0], 2);
     assert.isAtMost(inside[1]! - before, 1);
     yield* Fiber.interrupt(writer);
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("starts over only for a change that can alter the assignments", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup;
+    yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,created_at,updated_at)
+      VALUES('elsewhere','other','Elsewhere',${NOW},${NOW})`;
+    const activity = (kind: string) => `{"activity":{"kind":"${kind}"}}`;
+    const message = (role: string, streaming: boolean) =>
+      `{"role":"${role}","streaming":${streaming}}`;
+    const thread = (type: string, payload?: string, stream = "first") =>
+      storeEvent(sql, "thread", stream, "thread." + type, payload);
+    const cases: [string, Effect.Effect<unknown, unknown>, boolean][] = [
+      ["tool activity", thread("activity-appended", activity("tool.updated")), false],
+      ["streamed text", thread("message-sent", message("assistant", true)), false],
+      ["another Project's agent", thread("settled", "{}", "elsewhere"), false],
+      ["another Project", storeEvent(sql, "project", "other", "project.meta-updated"), false],
+      ["a task", storeEvent(sql, "task", "task", "task.updated"), false],
+      ["a receipt", thread("activity-appended", activity("agent.assignment.receipt")), true],
+      ["a question", thread("activity-appended", activity("user-input.requested")), true],
+      ["a request", thread("message-sent", message("user", false)), true],
+      ["a finished answer", thread("message-sent", message("assistant", false)), true],
+      ["a turn's end", thread("session-set"), true],
+      ["an unknown event", thread("something-new"), true],
+      ["an unknown thread", thread("settled", "{}", "missing"), true],
+      ["a Stop elsewhere", thread("session-stop-requested", "{}", "elsewhere"), true],
+      ["this Project", storeEvent(sql, "project", PROJECT, "project.meta-updated"), true],
+      [
+        "retention",
+        sql`DELETE FROM projection_thread_messages WHERE rowid=(SELECT max(rowid) FROM projection_thread_messages)`,
+        true,
+      ],
+    ];
+    for (const [name, write, startsOver] of cases) {
+      const paused: boolean[] = [];
+      yield* readInPieces(sql, PROJECT, (pause) => {
+        paused.push(pause !== null);
+        return Effect.andThen(pause ?? Effect.void, write);
+      });
+      // The last attempt never pauses, so a busy server cannot keep a read going.
+      assert.deepStrictEqual(paused, startsOver ? [true, true, false] : [true], name);
+    }
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 
