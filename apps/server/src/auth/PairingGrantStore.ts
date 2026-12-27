@@ -20,6 +20,9 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
 
+/** Subject of sessions made from the startup credential only this machine's own app receives. */
+export const DESKTOP_BOOTSTRAP_SUBJECT = "desktop-bootstrap";
+
 export interface BootstrapGrant {
   readonly method: ServerAuthBootstrapMethod;
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
@@ -316,7 +319,7 @@ export const make = Effect.gen(function* () {
         yield* seedGrant(token, {
           method: "desktop-bootstrap",
           scopes: AuthAdministrativeScopes,
-          subject: "desktop-bootstrap",
+          subject: DESKTOP_BOOTSTRAP_SUBJECT,
           expiresAt: DateTime.add(now, {
             milliseconds: Duration.toMillis(DESKTOP_BOOTSTRAP_TTL_HOURS),
           }),

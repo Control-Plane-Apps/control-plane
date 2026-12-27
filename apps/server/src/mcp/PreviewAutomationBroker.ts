@@ -36,11 +36,9 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
-import {
-  previewFailureReason,
-  sanitizePreviewFailureText,
-} from "@cp/shared/previewFailureReason";
+import { previewFailureReason, sanitizePreviewFailureText } from "@cp/shared/previewFailureReason";
 
+import * as SharedBrowser from "../preview/SharedBrowser.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 
 /**
@@ -65,8 +63,10 @@ export interface PreviewAutomationInvokeInput {
 export class PreviewAutomationBroker extends Context.Service<
   PreviewAutomationBroker,
   {
+    /** `isOwner` comes from the server's session record, never from the host's own message. */
     readonly connect: (
       host: PreviewAutomationHost,
+      isOwner?: boolean,
     ) => Effect.Effect<Stream.Stream<PreviewAutomationStreamEvent>>;
     readonly focusHost: (host: PreviewAutomationHostFocus) => Effect.Effect<void>;
     readonly respond: (
@@ -353,6 +353,7 @@ const classifyResponseError = (
 
 export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
   const crypto = yield* Crypto.Crypto;
+  const sharedBrowser = yield* SharedBrowser.SharedBrowser;
   const state = yield* SynchronizedRef.make<BrokerState>({
     clients: new Map(),
     assignments: new Map(),
@@ -427,15 +428,34 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
     return registration.registeredConnection;
   });
 
+  /**
+   * Another machine's app on a shared browser. Older apps offer their browser to every server and
+   * expect to stay connected, so they get a connection that is never registered and never asked.
+   */
+  const idleConnection = Stream.concat(
+    Stream.fromEffect(
+      crypto.randomUUIDv4.pipe(
+        Effect.orDie,
+        Effect.map((connectionId): PreviewAutomationStreamEvent => ({
+          type: "connected",
+          connectionId,
+        })),
+      ),
+    ),
+    Stream.never,
+  );
+
   const connect: PreviewAutomationBroker["Service"]["connect"] = Effect.fn(
     "PreviewAutomationBroker.connect",
-  )((host) =>
+  )((host, isOwner = false) =>
     Effect.succeed(
-      Stream.unwrap(
-        Effect.acquireRelease(acquireConnection(host), (connection) =>
-          disconnect(connection.clientId, connection.queue),
-        ).pipe(Effect.map((connection) => Stream.fromQueue(connection.queue))),
-      ),
+      sharedBrowser.enabled && !isOwner
+        ? idleConnection
+        : Stream.unwrap(
+            Effect.acquireRelease(acquireConnection(host), (connection) =>
+              disconnect(connection.clientId, connection.queue),
+            ).pipe(Effect.map((connection) => Stream.fromQueue(connection.queue))),
+          ),
     ),
   );
 
@@ -555,7 +575,9 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
                 )[0];
       if (!connection) {
         if (!hasLiveAssignment) assignments.delete(assignmentKey);
-        return [undefined, { ...current, assignments }] as const;
+        // null: no app is there at all, and on a shared browser only one machine can help.
+        const ownerGone = sharedBrowser.enabled && current.clients.size === 0;
+        return [ownerGone ? null : undefined, { ...current, assignments }] as const;
       }
       const canReuseAssignedTab =
         assigned !== undefined &&
@@ -602,6 +624,7 @@ export const make = Effect.gen(function* PreviewAutomationBrokerMake() {
         threadId: input.scope.threadId,
         providerSessionId: input.scope.providerSessionId,
         providerInstanceId: input.scope.providerInstanceId,
+        ...(route === null ? { machine: sharedBrowser.machine } : {}),
       });
     }
     const { connection, requestId, requestContext, requestSequence } = route;

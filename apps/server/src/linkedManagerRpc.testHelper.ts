@@ -20,6 +20,7 @@ import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as PreviewManager from "./preview/Manager.ts";
+import * as SharedBrowser from "./preview/SharedBrowser.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
@@ -159,6 +160,7 @@ const dependencies = Layer.mergeAll(
   Layer.mock(UsageService.UsageService)({}),
   Layer.mock(RelayClient.RelayClient)({}),
   Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+  SharedBrowser.layerTest(),
   Layer.mock(WorkspacePaths.WorkspacePaths)({}),
 );
 export const dispatchLinked = (

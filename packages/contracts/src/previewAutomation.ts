@@ -730,9 +730,14 @@ export class PreviewAutomationNoAvailableHostError extends Schema.TaggedError<Pr
     tabId: Schema.optional(PreviewTabId),
     timeoutMs: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
     ...PreviewAutomationOptionalRemoteDiagnosticFields,
+    /** Set when only this machine's own app may host the browser. */
+    machine: Schema.optional(TrimmedNonEmptyString),
   },
 ) {
   override get message(): string {
+    if (this.machine !== undefined) {
+      return `The browser on ${this.machine} is not running. Nothing was done. Open Control Plane on ${this.machine}, then try again.`;
+    }
     const summary = `No preview automation host is available for ${this.operation} in environment ${this.environmentId}.`;
     return summary;
   }

@@ -25,9 +25,15 @@ const isServerEnvironmentIdPersistenceError = Schema.is(
   ServerEnvironment.ServerEnvironmentIdPersistenceError,
 );
 
-const makeServerEnvironmentLayer = (baseDir: string) =>
+const makeServerEnvironmentLayer = (baseDir: string, mode: "desktop" | "web" = "web") =>
   ServerEnvironment.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
+    Layer.provide(
+      Layer.effect(
+        ServerConfig.ServerConfig,
+        ServerConfig.ServerConfig.pipe(Effect.map((config) => ({ ...config, mode }))),
+      ),
+    ),
     Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
   );
 
@@ -146,6 +152,21 @@ it.layer(NodeServices.layer)("ServerEnvironmentLive", (it) => {
 
       expect(first).toBe(second);
       expect(persisted.trim()).toBe(first);
+    }),
+  );
+
+  it.effect.each([
+    { mode: "desktop" as const, expected: true },
+    { mode: "web" as const, expected: undefined },
+  ])("tells clients about the shared browser in $mode mode: $expected", ({ mode, expected }) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-shared-browser-" });
+      const { capabilities } = yield* ServerEnvironment.ServerEnvironment.pipe(
+        Effect.flatMap((environment) => environment.getDescriptor),
+        Effect.provide(makeServerEnvironmentLayer(baseDir, mode)),
+      );
+      expect(capabilities.sharedBrowser).toBe(expected);
     }),
   );
 

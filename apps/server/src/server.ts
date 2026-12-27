@@ -70,6 +70,7 @@ import * as DeviceService from "./device/DeviceService.ts";
 import { deviceHubProxyRouteLayer } from "./device/DeviceHubProxy.ts";
 import { browserStreamRouteLayer, browserStreamUntracedLayer } from "./preview/BrowserStream.ts";
 import * as PreviewManager from "./preview/Manager.ts";
+import * as SharedBrowser from "./preview/SharedBrowser.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -472,7 +473,7 @@ const TerminalLayerLive = TerminalManager.layer.pipe(
 );
 
 const PreviewLayerLive = Layer.empty.pipe(
-  Layer.provideMerge(PreviewManager.layer),
+  Layer.provideMerge(PreviewManager.layerLive),
   Layer.provideMerge(PortScannerLayerLive),
 );
 
@@ -671,6 +672,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   Layer.provide(PullRequestServiceLive),
   Layer.provide(MemoryLedger.layer),
   Layer.provide(PreviewAutomationBroker.layer),
+  Layer.provide(SharedBrowser.layer),
   Layer.provide(ServerSelfUpdate.layer.pipe(Layer.provide(DesktopAppUpdateLayerLive))),
   Layer.provide(commandReadinessLayer),
   Layer.provide(browserApiCorsLayer),

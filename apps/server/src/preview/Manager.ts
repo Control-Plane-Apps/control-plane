@@ -1,5 +1,6 @@
 /**
- * In-memory PreviewManager implementation.
+ * In-memory PreviewManager implementation. A server with a shared browser also keeps its tabs on
+ * disk (see `SavedBrowserTabs`), so they are still there after a restart.
  *
  * Sessions are keyed by `(threadId, tabId)`; a single thread can host
  * multiple tabs (browser-style). `open` always creates a new tab — tab
@@ -40,6 +41,9 @@ import * as PubSub from "effect/PubSub";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
+
+import * as ServerConfig from "../config.ts";
+import * as SavedBrowserTabs from "./SavedBrowserTabs.ts";
 
 export class PreviewManager extends Context.Service<
   PreviewManager,
@@ -153,15 +157,62 @@ const buildIdleSnapshot = (input: {
   updatedAt: input.updatedAt,
 });
 
-/** @public Service construction is part of the canonical Effect module API. */
-export const make = Effect.gen(function* PreviewManagerMake() {
+const restoreSessions = (
+  tabs: ReadonlyArray<SavedBrowserTabs.SavedTab>,
+): ManagerState["sessions"] =>
+  new Map(
+    tabs.map(({ profileId, tabId, threadId, title, updatedAt, url }) => [
+      compositeKey(threadId, tabId),
+      {
+        threadId,
+        tabId,
+        snapshot: {
+          threadId,
+          tabId,
+          navStatus: { _tag: "Success", url, title },
+          canGoBack: false,
+          canGoForward: false,
+          viewport: FILL_PREVIEW_VIEWPORT,
+          ...(profileId === undefined ? {} : { profileId }),
+          updatedAt,
+        },
+      },
+    ]),
+  );
+
+const makeManager = Effect.fn("PreviewManager.make")(function* (
+  saved: SavedBrowserTabs.SavedBrowserTabs | null,
+) {
   const serverEpoch = NodeCrypto.randomUUID();
-  const stateRef = yield* SynchronizedRef.make<ManagerState>(initialState);
+  const stateRef = yield* SynchronizedRef.make<ManagerState>(
+    saved === null
+      ? initialState
+      : { ...initialState, sessions: restoreSessions(yield* saved.load) },
+  );
   // Unbounded PubSub is fine here — events are tiny and we don't want to
   // block publishers if a subscriber is slow. WS clients backpressure on
   // their own queues downstream.
   const eventsPubSub = yield* PubSub.unbounded<PreviewEvent>();
   const events: Stream.Stream<PreviewEvent> = Stream.fromPubSub(eventsPubSub);
+
+  if (saved !== null) {
+    const saveNow = SynchronizedRef.get(stateRef).pipe(
+      Effect.map((state) =>
+        SavedBrowserTabs.toSavedTabs([...state.sessions.values()].map((s) => s.snapshot)),
+      ),
+      Effect.flatMap(saved.save),
+    );
+    // Pages can change their title or address many times a second. One pending save is enough,
+    // since it reads the newest state. The last one runs when the server stops.
+    const changes = yield* PubSub.subscribe(eventsPubSub);
+    yield* Effect.addFinalizer(() => saveNow);
+    yield* PubSub.takeAll(changes).pipe(
+      Effect.andThen(saveNow),
+      Effect.andThen(Effect.sleep("1 second")),
+      Effect.forever,
+      Effect.forkScoped,
+    );
+  }
 
   /**
    * Atomic read-modify-write over the session for `(threadId, tabId)`. The
@@ -456,6 +507,18 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     events,
     subscribeEvents: PubSub.subscribe(eventsPubSub),
   });
-}).pipe(Effect.withSpan("PreviewManager.make"));
+});
 
-export const layer = Layer.effect(PreviewManager, make);
+/** Tabs are gone when the server stops. */
+export const layer = Layer.effect(PreviewManager, makeManager(null));
+
+/** Tabs survive a restart when this server's own desktop app owns the browser. */
+export const layerLive = Layer.effect(
+  PreviewManager,
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    return yield* makeManager(
+      config.mode === "desktop" ? yield* SavedBrowserTabs.make(config.browserTabsPath) : null,
+    );
+  }),
+);
