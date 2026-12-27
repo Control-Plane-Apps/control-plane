@@ -8,6 +8,7 @@ import {
   DesktopPreviewAutomationStatusSchema,
   DesktopPreviewAutomationTypeInputSchema,
   DesktopPreviewAutomationWaitForInputSchema,
+  DesktopPreviewAwaitTurnInputSchema,
   DesktopPreviewConfigInputSchema,
   DesktopPreviewNavigateInputSchema,
   DesktopPreviewRecordingArtifactSchema,
@@ -89,6 +90,11 @@ export const installPreviewEventForwarding = Effect.fn(
   yield* manager.subscribePointerEvents((event) =>
     electronWindow.sendAll(IpcChannels.PREVIEW_POINTER_EVENT_CHANNEL, event),
   );
+  yield* manager.subscribeHostedTabs((tabs) =>
+    electronWindow.sendAll(IpcChannels.PREVIEW_HOSTED_TABS_CHANNEL, tabs),
+  );
+  const sharedTabs = yield* manager.sharedTabs;
+  yield* Effect.try(() => sharedTabs.removeLeftovers()).pipe(Effect.ignore);
 });
 
 export const createTab = makePreviewIpcMethod({
@@ -102,6 +108,21 @@ export const createTab = makePreviewIpcMethod({
   }) {
     const manager = yield* PreviewManager.PreviewManager;
     yield* manager.createTab(tabId, { zoomFactor, colorScheme });
+  }),
+});
+
+export const getHostedTabs = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_GET_HOSTED_TABS_CHANNEL,
+  payload: Schema.Void,
+  result: Schema.Array(
+    Schema.Struct({
+      tabId: Schema.String,
+      size: Schema.NullOr(Schema.Struct({ width: Schema.Number, height: Schema.Number })),
+    }),
+  ),
+  handler: Effect.fn("desktop.ipc.preview.getHostedTabs")(function* () {
+    const manager = yield* PreviewManager.PreviewManager;
+    return (yield* manager.sharedTabs).hosted();
   }),
 });
 
@@ -493,6 +514,26 @@ export const automationWaitFor = makePreviewIpcMethod({
   }),
 });
 
+export const automationAwaitTurn = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_AUTOMATION_AWAIT_TURN_CHANNEL,
+  payload: DesktopPreviewAwaitTurnInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.automationAwaitTurn")(function* ({ tabId, input }) {
+    const manager = yield* PreviewManager.PreviewManager;
+    yield* manager.awaitAgentTurn(tabId, input.operation, input.timeoutMs);
+  }),
+});
+
+export const automationLetAgentContinue = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_AUTOMATION_LET_CONTINUE_CHANNEL,
+  payload: DesktopPreviewTabInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.automationLetAgentContinue")(function* ({ tabId }) {
+    const manager = yield* PreviewManager.PreviewManager;
+    yield* manager.letAgentContinue(tabId);
+  }),
+});
+
 export const saveRecording = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_RECORDING_SAVE_CHANNEL,
   payload: DesktopPreviewRecordingSaveInputSchema,
@@ -505,6 +546,7 @@ export const saveRecording = makePreviewIpcMethod({
 
 export const methods = [
   createTab,
+  getHostedTabs,
   closeTab,
   registerWebview,
   navigate,
@@ -537,6 +579,8 @@ export const methods = [
   automationScroll,
   automationEvaluate,
   automationWaitFor,
+  automationAwaitTurn,
+  automationLetAgentContinue,
   startRecording,
   stopRecording,
   saveRecording,

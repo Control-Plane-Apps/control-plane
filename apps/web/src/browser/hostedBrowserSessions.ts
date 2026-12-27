@@ -7,8 +7,8 @@ import { previewRuntimeTabId } from "./previewRuntimeTabId";
 
 /**
  * Maximum number of live Electron webview guests kept mounted simultaneously.
- * Pinned tabs (visible, recording, active agent automation, Picture-in-Picture,
- * or unmuted audible tabs) are always kept live even if they exceed this budget;
+ * Pinned tabs (visible, recording, active agent automation, watched from another
+ * device, Picture-in-Picture, or unmuted audible tabs) are always kept live even if they exceed this budget;
  * excess hidden tabs are evicted in least-recently-used order while their
  * session metadata stays in previewStateStore for seamless remounting.
  */
@@ -27,6 +27,7 @@ export interface HostedBrowserSessionOptions {
   readonly visibleTabIds?: ReadonlySet<string>;
   readonly recordingTabIds?: ReadonlySet<string>;
   readonly activeAutomationTabIds?: ReadonlySet<string>;
+  readonly watchedTabIds?: ReadonlySet<string>;
   readonly lastActiveAtByTabId?: Readonly<Record<string, number>>;
 }
 
@@ -92,7 +93,8 @@ export function hostedBrowserSessions(
         agentControlled ||
         visibleTabIds?.has(runtimeTabId) === true ||
         recordingTabIds?.has(runtimeTabId) === true ||
-        activeAutomationTabIds?.has(runtimeTabId) === true;
+        activeAutomationTabIds?.has(runtimeTabId) === true ||
+        options?.watchedTabIds?.has(runtimeTabId) === true;
 
       if (isPinned) {
         pinned.push(session);

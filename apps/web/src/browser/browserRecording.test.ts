@@ -1,8 +1,4 @@
-import {
-  DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER,
-  EnvironmentId,
-  ThreadId,
-} from "@cp/contracts";
+import { DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER, EnvironmentId, ThreadId } from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { ensureClientSettingsHydrated } from "~/hooks/useSettings";
@@ -11,6 +7,7 @@ const {
   clientSettings,
   events,
   getDisplayMedia,
+  hold,
   registrySet,
   requestDisplayMediaCapture,
   save,
@@ -21,6 +18,7 @@ const {
   return {
     clientSettings: { browserRecordingFrameRate: 30 as 30 | 60 },
     events,
+    hold: { listeners: new Set<(tabId: string, state: { agentHold?: string }) => void>() },
     getDisplayMedia: vi.fn(),
     requestDisplayMediaCapture: vi.fn((_tabId: string) => undefined),
     registrySet: vi.fn((_atom: unknown, value: { readonly tabIds: ReadonlySet<string> }) => {
@@ -45,6 +43,10 @@ const {
 
 vi.mock("~/components/preview/previewBridge", () => ({
   previewBridge: {
+    onStateChange: (listener: (tabId: string, state: { agentHold?: string }) => void) => {
+      hold.listeners.add(listener);
+      return () => hold.listeners.delete(listener);
+    },
     recording: {
       onFrame: vi.fn(),
       save,
@@ -116,6 +118,14 @@ class FakeMediaRecorder {
     this.state = "recording";
   }
 
+  pause(): void {
+    this.state = "paused";
+  }
+
+  resume(): void {
+    this.state = "recording";
+  }
+
   stop(): void {
     if (FakeMediaRecorder.stopError !== undefined) throw FakeMediaRecorder.stopError;
     this.state = "inactive";
@@ -179,6 +189,35 @@ describe("browser recording", () => {
     expect(requestDisplayMediaCapture).toHaveBeenCalledWith("automation-recording-tab");
     expect(getDisplayMedia).toHaveBeenCalledOnce();
     await stopBrowserRecording("automation-recording-tab");
+  });
+
+  it("leaves out what a person types into a password field when the agent records", async () => {
+    const report = (tabId: string, agentHold?: string) => {
+      for (const listener of hold.listeners) listener(tabId, agentHold ? { agentHold } : {});
+    };
+    await startBrowserRecording("agent-tab", null, "agent-tab", { startedByAgent: true });
+    const recorder = FakeMediaRecorder.instances.at(-1)!;
+    report("other-tab", "secret");
+    report("agent-tab", "input");
+    expect(recorder.state).toBe("recording");
+    report("agent-tab", "secret");
+    expect(recorder.state).toBe("paused");
+    report("agent-tab");
+    expect(recorder.state).toBe("recording");
+    report("agent-tab", "secret");
+    await stopBrowserRecording("agent-tab");
+    expect(save).toHaveBeenCalledOnce();
+    expect(hold.listeners.size).toBe(0);
+
+    startScreencast.mockImplementationOnce(async () => report("agent-tab", "secret"));
+    await startBrowserRecording("agent-tab", null, "agent-tab", { startedByAgent: true });
+    expect(FakeMediaRecorder.instances.at(-1)!.state).toBe("paused");
+    await stopBrowserRecording("agent-tab");
+
+    await startBrowserRecording("own-tab");
+    report("own-tab", "secret");
+    expect(FakeMediaRecorder.instances.at(-1)!.state).toBe("recording");
+    await stopBrowserRecording("own-tab");
   });
 
   it("saves locally and releases capture before transferring the encoded recording once", async () => {

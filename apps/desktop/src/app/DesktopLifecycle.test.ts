@@ -82,6 +82,7 @@ function makeElectronWindowLayer(destroyAll: Effect.Effect<void> = Effect.void) 
 function makeDesktopWindowLayer(
   input: {
     readonly activate?: Effect.Effect<void>;
+    readonly recreateHidden?: Effect.Effect<void>;
     readonly flushMainWindowBounds?: Effect.Effect<void>;
   } = {},
 ) {
@@ -91,6 +92,7 @@ function makeDesktopWindowLayer(
     revealOrCreateMain: Effect.die("unexpected window creation"),
     activate: input.activate ?? Effect.void,
     createMainIfBackendReady: Effect.void,
+    recreateHidden: input.recreateHidden ?? Effect.void,
     showConnectingSplash: Effect.void,
     handleBackendReady: () => Effect.void,
     handleBackendNotReady: Effect.void,
@@ -108,6 +110,7 @@ describe("DesktopLifecycle", () => {
     it.effect(`lets the updater's quit event proceed on ${platform}`, () => {
       const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
       let windowsDestroyed = false;
+      let recreated = 0;
       const environmentLayer = Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
         platform,
         isDevelopment: false,
@@ -120,10 +123,18 @@ describe("DesktopLifecycle", () => {
           makeElectronWindowLayer(
             Effect.sync(() => {
               windowsDestroyed = true;
+              // Electron reports this while the last window is destroyed.
+              appListeners.get("window-all-closed")?.();
             }),
           ),
         ),
-        Layer.provideMerge(makeDesktopWindowLayer()),
+        Layer.provideMerge(
+          makeDesktopWindowLayer({
+            recreateHidden: Effect.sync(() => {
+              recreated += 1;
+            }),
+          }),
+        ),
         Layer.provideMerge(environmentLayer),
         Layer.provideMerge(DesktopShutdown.layer),
         Layer.provideMerge(DesktopState.layer),
@@ -150,9 +161,56 @@ describe("DesktopLifecycle", () => {
             "cancelling this event prevents the updater from completing its relaunch",
           );
           assert.isTrue(windowsDestroyed);
+          assert.equal(recreated, 0);
 
           const state = yield* DesktopState.DesktopState;
           assert.isTrue(yield* Ref.get(state.quitting));
+        }),
+      ).pipe(Effect.provide(layer));
+    });
+  }
+
+  for (const [platform, expected] of [
+    ["darwin", ["recreate"]],
+    ["linux", ["quit"]],
+  ] as const) {
+    it.effect(`handles the last window closing on ${platform}`, () => {
+      const appListeners = new Map<string, (...args: readonly unknown[]) => void>();
+      const events: string[] = [];
+      const layer = DesktopLifecycle.layer.pipe(
+        Layer.provideMerge(
+          makeElectronAppLayer(
+            appListeners,
+            Effect.sync(() => {
+              events.push("quit");
+            }),
+          ),
+        ),
+        Layer.provideMerge(electronThemeLayer),
+        Layer.provideMerge(makeElectronWindowLayer()),
+        Layer.provideMerge(
+          makeDesktopWindowLayer({
+            recreateHidden: Effect.sync(() => {
+              events.push("recreate");
+            }),
+          }),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(DesktopEnvironment.DesktopEnvironment, {
+            platform,
+            isDevelopment: false,
+          } as DesktopEnvironment.DesktopEnvironment["Service"]),
+        ),
+        Layer.provideMerge(DesktopShutdown.layer),
+        Layer.provideMerge(DesktopState.layer),
+      );
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const lifecycle = yield* DesktopLifecycle.DesktopLifecycle;
+          yield* lifecycle.register;
+          appListeners.get("window-all-closed")?.();
+          yield* Effect.yieldNow;
+          assert.deepEqual(events, [...expected]);
         }),
       ).pipe(Effect.provide(layer));
     });

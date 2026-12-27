@@ -123,6 +123,9 @@ interface ActiveRecording {
   releaseSurfaceActivity: (() => void) | null;
   stream: MediaStream | null;
   recorder: MediaRecorder | null;
+  /** A person is typing a password or code, which the agent must not see. */
+  secretHeld: boolean;
+  stopWatchingHold: (() => void) | null;
   savedBlob?: Blob;
   uploadPromise?: Promise<string>;
   lifecycle: BrowserRecordingLifecycle;
@@ -380,7 +383,15 @@ const captureTabMediaStreamWithTimeout = async (
   }
 };
 
+/** Leaves out what happens while a person types a password or code. */
+const syncSecretPause = ({ recorder, secretHeld }: ActiveRecording): void => {
+  if (secretHeld && recorder?.state === "recording") recorder.pause();
+  else if (!secretHeld && recorder?.state === "paused") recorder.resume();
+};
+
 const clearActiveRecording = (recording: ActiveRecording): void => {
+  recording.stopWatchingHold?.();
+  recording.stopWatchingHold = null;
   recording.releaseSurfaceActivity?.();
   recording.releaseSurfaceActivity = null;
   if (activeRecordings.get(recording.tabId) !== recording) return;
@@ -486,6 +497,7 @@ export async function startBrowserRecording(
   tabId: string,
   threadRef: ScopedThreadRef | null = null,
   serverTabId = tabId,
+  options: { readonly startedByAgent?: boolean } = {},
 ): Promise<string> {
   const bridge = previewBridge;
   if (!bridge) throw new BrowserRecordingUnavailableError({ tabId });
@@ -525,8 +537,17 @@ export async function startBrowserRecording(
     releaseSurfaceActivity,
     stream: null,
     recorder: null,
+    secretHeld: false,
+    stopWatchingHold: null,
     lifecycle: startingLifecycle,
   };
+  if (options.startedByAgent) {
+    recording.stopWatchingHold = bridge.onStateChange((changedTabId, state) => {
+      if (changedTabId !== tabId) return;
+      recording.secretHeld = state.agentHold === "secret";
+      syncSecretPause(recording);
+    });
+  }
   activeRecordings.set(tabId, recording);
   publishActiveRecordingTabIds();
   try {
@@ -636,6 +657,7 @@ export async function startBrowserRecording(
     }
     try {
       recorder.start(1_000);
+      syncSecretPause(recording);
     } catch (cause) {
       const cleanupCause = await cleanupFailedRecordingStart(bridge, recording);
       throw new BrowserRecordingOperationError({

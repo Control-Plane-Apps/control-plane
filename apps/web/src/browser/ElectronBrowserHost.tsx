@@ -15,6 +15,7 @@ import { useActiveBrowserRecordingTabIds } from "./browserRecording";
 import { useBrowserSurfaceStore } from "./browserSurfaceStore";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
 import { hostedBrowserSessions } from "./hostedBrowserSessions";
+import { setHostedTabs, useHostedTabs } from "./hostedTabs";
 
 export function ElectronBrowserHost() {
   const { resolvedTheme } = useTheme();
@@ -37,6 +38,7 @@ export function ElectronBrowserHost() {
   );
   const lastActiveAtByTabId = useBrowserSurfaceStore((state) => state.lastActiveAtByTabId);
   const activeRecordingTabIds = useActiveBrowserRecordingTabIds();
+  const hostedTabs = useHostedTabs((state) => state.byTabId);
 
   const visibleTabIds = useMemo(() => new Set(visibleTabIdList), [visibleTabIdList]);
   const activeAutomationTabIds = useMemo(
@@ -50,6 +52,7 @@ export function ElectronBrowserHost() {
         visibleTabIds,
         recordingTabIds: activeRecordingTabIds,
         activeAutomationTabIds,
+        watchedTabIds: new Set(Object.keys(hostedTabs)),
         lastActiveAtByTabId,
       }),
     [
@@ -57,6 +60,7 @@ export function ElectronBrowserHost() {
       visibleTabIds,
       activeRecordingTabIds,
       activeAutomationTabIds,
+      hostedTabs,
       lastActiveAtByTabId,
     ],
   );
@@ -100,10 +104,12 @@ export function ElectronBrowserHost() {
     const focusGuard = createAgentClickFocusGuard();
     return preview.onPointerEvent((event) => {
       focusGuard.handle(event);
-      if (event.phase === "release") return;
+      if (event.phase === "release" || event.by === "person") return;
       useBrowserPointerStore.getState().apply(event);
     });
   }, []);
+
+  useEffect(() => window.desktopBridge?.preview?.onHostedTabs?.(setHostedTabs), []);
 
   if (!isElectron) return null;
   return (

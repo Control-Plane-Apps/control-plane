@@ -380,7 +380,11 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
   const handleRequest = useCallback(
     async (request: PreviewAutomationRequest): Promise<unknown> => {
       // Session sync and tab creation consume the same budget as overlay registration.
-      const hostDeadlineMs = Date.now() + resolveHostWaitBudgetMs(request.timeoutMs);
+      const receivedAtMs = Date.now();
+      const hostDeadlineMs = receivedAtMs + resolveHostWaitBudgetMs(request.timeoutMs);
+      // Waiting for a person to finish must not push an action past its limit.
+      const remainingTimeoutMs = (timeoutMs = request.timeoutMs) =>
+        Math.max(1, Math.floor(Math.min(timeoutMs, receivedAtMs + request.timeoutMs - Date.now())));
       const threadRef: ScopedThreadRef = {
         environmentId,
         threadId: request.threadId,
@@ -414,6 +418,14 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
           threadId: request.threadId,
           tabId,
           bridgeAvailable: Boolean(previewBridge),
+        };
+        // The desktop app checks again when the action starts. Waiting here lets
+        // an action outlast a short pause within its own time limit.
+        const awaitTurn = async (runtimeTabId: string) => {
+          await previewBridge?.automation.awaitTurn(runtimeTabId, {
+            operation: request.operation,
+            timeoutMs: Math.max(0, Math.floor(hostDeadlineMs - Date.now())),
+          });
         };
         const requireReadyTab = async () => {
           const bridge = previewBridge;
@@ -451,6 +463,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
             request.operation,
             hostDeadlineMs,
           );
+          await awaitTurn(runtimeTabId);
           return {
             bridge,
             tabId: readyTabId,
@@ -505,6 +518,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
               readThreadPreviewState(threadRef).serverEpoch,
               activeTabId,
             );
+            if (reusedExistingTab && resolvedInputUrl) await awaitTurn(activeRuntimeTabId);
             const shouldPresentPreview = shouldOpenPreviewMiniPlayer(
               input,
               (await resolveBrowserDefaults()).autoShowFloatingPreview,
@@ -560,7 +574,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
                 activeRuntimeTabId,
                 request.operation,
                 "load",
-                request.timeoutMs,
+                remainingTimeoutMs(),
               );
             }
             return await currentStatus(threadRef, activeTabId);
@@ -583,7 +597,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
               ready.runtimeTabId,
               request.operation,
               input.readiness ?? "load",
-              input.timeoutMs ?? request.timeoutMs,
+              remainingTimeoutMs(input.timeoutMs),
             );
             return await currentStatus(threadRef, ready.tabId);
           }
@@ -613,7 +627,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
                 ready.tabId,
                 ready.runtimeTabId,
                 setting,
-                input.timeoutMs ?? request.timeoutMs,
+                remainingTimeoutMs(input.timeoutMs),
                 {
                   requestId: request.requestId,
                   operation: request.operation,
@@ -683,10 +697,11 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
           }
           case "waitFor": {
             const ready = await requireReadyTab();
-            return await ready.bridge.automation.waitFor(
-              ready.runtimeTabId,
-              request.input as Parameters<typeof ready.bridge.automation.waitFor>[1],
-            );
+            const input = request.input as Parameters<typeof ready.bridge.automation.waitFor>[1];
+            return await ready.bridge.automation.waitFor(ready.runtimeTabId, {
+              ...input,
+              timeoutMs: remainingTimeoutMs(input.timeoutMs),
+            });
           }
           case "recordingStart": {
             const ready = await requireReadyTab();
@@ -694,6 +709,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
               ready.runtimeTabId,
               threadRef,
               ready.tabId,
+              { startedByAgent: true },
             );
             return {
               tabId: ready.tabId,

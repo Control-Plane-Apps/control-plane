@@ -194,6 +194,7 @@ export const make = DesktopLifecycle.of({
     const electronApp = yield* ElectronApp.ElectronApp;
     const electronTheme = yield* ElectronTheme.ElectronTheme;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const state = yield* DesktopState.DesktopState;
     const context = yield* Effect.context<DesktopLifecycleRegistrationServices>();
     const runEffect = Effect.runPromiseWith(context);
     let quitAllowed = false;
@@ -212,8 +213,10 @@ export const make = DesktopLifecycle.of({
       // the listener returns, so a forked destroyAll would race the quit
       // and windows could still be open when the process exits (visible on
       // macOS). Destroy them inline.
+      // Mark the quit first, or closing the last window would open a hidden one.
       Effect.runSyncWith(context)(
-        electronWindow.destroyAll.pipe(
+        Ref.set(state.quitting, true).pipe(
+          Effect.andThen(electronWindow.destroyAll),
           Effect.andThen(logLifecycleInfo("allowing updater-controlled quit")),
           Effect.catchCause((cause) =>
             logLifecycleError("failed to destroy windows before updater quit", { cause }),
@@ -245,10 +248,18 @@ export const make = DesktopLifecycle.of({
       void runEffect(
         Effect.gen(function* () {
           const app = yield* ElectronApp.ElectronApp;
-          const state = yield* DesktopState.DesktopState;
-          if (environment.platform !== "darwin" && !(yield* Ref.get(state.quitting))) {
+          if (yield* Ref.get(state.quitting)) return;
+          if (environment.platform !== "darwin") {
             yield* app.quit;
+            return;
           }
+          // The app stays open without a window here, and agents may still be
+          // using its browser tabs, which live in the window.
+          yield* desktopWindow.recreateHidden.pipe(
+            Effect.catchCause((cause) =>
+              logLifecycleError("failed to keep browser tabs running without a window", { cause }),
+            ),
+          );
         }).pipe(Effect.withSpan("desktop.lifecycle.windowAllClosed")),
       );
     });

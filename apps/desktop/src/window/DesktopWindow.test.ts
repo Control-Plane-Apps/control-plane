@@ -53,6 +53,7 @@ import {
 } from "../ipc/channels.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
+import { isBackgroundHostWindow } from "./backgroundHostWindow.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 
 const environmentInput = {
@@ -295,6 +296,7 @@ function makeTestLayer(input: {
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
   return DesktopWindow.layer.pipe(
+    Layer.provideMerge(DesktopState.layer),
     Layer.provide(
       Layer.mergeAll(
         desktopAssetsLayer,
@@ -302,7 +304,6 @@ function makeTestLayer(input: {
         desktopAppSettingsLayer,
         desktopClientSettingsLayer,
         desktopServerExposureLayer,
-        DesktopState.layer,
         electronAppLayer,
         Layer.succeed(ElectronMenu.ElectronMenu, {
           setApplicationMenu: () => Effect.void,
@@ -416,6 +417,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
           DesktopAppSettings.layerTest(),
           desktopClientSettingsLayer,
           desktopServerExposureLayer,
+          DesktopState.layer,
           electronAppLayer,
           electronMenuLayer,
           Layer.succeed(ElectronShell.ElectronShell, {
@@ -904,6 +906,69 @@ describe("DesktopWindow", () => {
         }
         readyToShow();
         assert.deepEqual(fakeWindow.setBackgroundThrottling.mock.calls, [[true]]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("recreates a closed main window hidden and shows it only when activated", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const revealed: Electron.BrowserWindow[] = [];
+      const layer = makeTestLayer({
+        window: fakeWindow.window,
+        createCount,
+        mainWindow,
+        onReveal: (window) => revealed.push(window),
+        environmentLayer: packagedDesktopEnvironmentLayer,
+        desktopSettings: {
+          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+          mainWindowMaximized: true,
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        // Still starting up: nothing to host yet.
+        yield* desktopWindow.recreateHidden;
+        assert.equal(yield* Ref.get(createCount), 0);
+
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        yield* Ref.set(mainWindow, Option.none());
+        yield* desktopWindow.recreateHidden;
+        assert.equal(yield* Ref.get(createCount), 2);
+        fakeWindow.windowListeners.get("ready-to-show")?.();
+        assert.deepEqual(revealed, []);
+        assert.equal(fakeWindow.maximize.mock.calls.length, 0);
+        assert.deepEqual(fakeWindow.setBackgroundThrottling.mock.calls, [[true]]);
+        assert.isTrue(isBackgroundHostWindow(fakeWindow.window));
+
+        yield* desktopWindow.activate;
+        assert.deepEqual(revealed, [fakeWindow.window]);
+        assert.equal(yield* Ref.get(createCount), 2);
+        fakeWindow.windowListeners.get("show")?.();
+        assert.equal(fakeWindow.maximize.mock.calls.length, 1);
+        assert.isFalse(isBackgroundHostWindow(fakeWindow.window));
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("does not recreate a window while the app quits", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const layer = makeTestLayer({ window: fakeWindow.window, createCount, mainWindow });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        const state = yield* DesktopState.DesktopState;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        yield* Ref.set(mainWindow, Option.none());
+        yield* Ref.set(state.quitting, true);
+        yield* desktopWindow.recreateHidden;
+        assert.equal(yield* Ref.get(createCount), 1);
       }).pipe(Effect.provide(layer));
     }),
   );

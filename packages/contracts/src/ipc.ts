@@ -68,6 +68,7 @@ import {
   PreviewAutomationEvaluateInput,
   PreviewAutomationHost,
   PreviewAutomationHostFocus,
+  PreviewAutomationOperation,
   PreviewAutomationPressInput,
   PreviewAutomationResponse,
   PreviewAutomationScrollInput,
@@ -89,7 +90,7 @@ import type {
   OrchestrationThreadStreamItem,
 } from "./orchestration.ts";
 import { SnapShotSource } from "./orchestration.ts";
-import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 import type {
   BrowserBookmarkImportInput,
@@ -721,6 +722,11 @@ export interface DesktopPreviewTabState {
    */
   audible: boolean;
   controller: "human" | "agent" | "none";
+  /**
+   * Set while agent actions wait for the person using this tab. "secret" means
+   * a password or one-time code field has focus, so agents cannot look either.
+   */
+  agentHold?: "input" | "secret";
   favicon?: DesktopPreviewFavicon;
   updatedAt: string;
 }
@@ -770,10 +776,21 @@ export interface DesktopPreviewPointerEvent {
    * click pulled into the guest.
    */
   phase: "move" | "click" | "release";
+  /** Set when a person elsewhere clicked, not an agent. */
+  by?: "person";
   x: number;
   y: number;
   sequence: number;
   createdAt: string;
+}
+
+/**
+ * A tab someone watches from another device. The window has to keep it loaded
+ * and painting, at the size they asked for when there is one.
+ */
+export interface DesktopPreviewHostedTab {
+  tabId: string;
+  size: { width: number; height: number } | null;
 }
 
 /**
@@ -1199,6 +1216,17 @@ export const DesktopPreviewAutomationEvaluateInputSchema = Schema.Struct({
   input: PreviewAutomationEvaluateInput,
 });
 
+export const DesktopPreviewAwaitTurnInput = Schema.Struct({
+  operation: PreviewAutomationOperation,
+  timeoutMs: NonNegativeInt,
+});
+export type DesktopPreviewAwaitTurnInput = typeof DesktopPreviewAwaitTurnInput.Type;
+
+export const DesktopPreviewAwaitTurnInputSchema = Schema.Struct({
+  tabId: DesktopPreviewTabIdSchema,
+  input: DesktopPreviewAwaitTurnInput,
+});
+
 export const DesktopPreviewAutomationWaitForInputSchema = Schema.Struct({
   tabId: DesktopPreviewTabIdSchema,
   input: PreviewAutomationWaitForInput,
@@ -1469,9 +1497,15 @@ export interface DesktopPreviewBridge {
     scroll: (tabId: string, input: PreviewAutomationScrollInput) => Promise<void>;
     evaluate: (tabId: string, input: PreviewAutomationEvaluateInput) => Promise<unknown>;
     waitFor: (tabId: string, input: PreviewAutomationWaitForInput) => Promise<void>;
+    /** Resolves once no person is using the tab. Rejects when `timeoutMs` runs out. */
+    awaitTurn: (tabId: string, input: DesktopPreviewAwaitTurnInput) => Promise<void>;
+    /** Ends the wait early, until the person uses the tab again. */
+    letAgentContinue: (tabId: string) => Promise<void>;
   };
   onStateChange: (listener: (tabId: string, state: DesktopPreviewTabState) => void) => () => void;
   onPointerEvent: (listener: (event: DesktopPreviewPointerEvent) => void) => () => void;
+  /** Tabs people watch from elsewhere: the current list, then every change. */
+  onHostedTabs: (listener: (tabs: ReadonlyArray<DesktopPreviewHostedTab>) => void) => () => void;
   /** A browser shortcut pressed while the page itself had focus. */
   onGuestShortcut: (listener: (shortcut: DesktopPreviewGuestShortcut) => void) => () => void;
 }

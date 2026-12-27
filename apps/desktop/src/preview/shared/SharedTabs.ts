@@ -1,0 +1,750 @@
+// @effect-diagnostics globalTimers:off -- Listener driven. Typed text and pictures must not reach spans or causes.
+import * as NodeCrypto from "node:crypto";
+
+import {
+  createPagePrompts,
+  MAX_FILES,
+  type OpenPrompt,
+  type PagePromptAnswer,
+  type PagePrompts,
+  type PromptCloseReason,
+} from "./PagePrompts.ts";
+import {
+  IN_PAGE_SELECT_EXPRESSION,
+  RESTORE_SELECT_EXPRESSION,
+  type FocusedField,
+} from "./PageScripts.ts";
+import {
+  createPictureFeed,
+  type PictureFeed,
+  type PictureMode,
+  type TabPicture,
+} from "./PictureFeed.ts";
+import {
+  createRemoteInput,
+  type RemoteInput,
+  type RemoteInputEvent,
+  type Send,
+} from "./RemoteInput.ts";
+import { MAX_TRANSFER_BYTES, safeFileName, type TransferFiles } from "./TransferFiles.ts";
+
+export interface PageSize {
+  /** CSS pixels. */
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface SharedPageState {
+  readonly url: string;
+  readonly title: string;
+  readonly loading: boolean;
+  readonly canGoBack: boolean;
+  readonly canGoForward: boolean;
+}
+
+export type SharedTabEvent =
+  /** Answer each with `acknowledge` once it was passed on. */
+  | { readonly type: "picture"; readonly picture: TabPicture }
+  | { readonly type: "page"; readonly page: SharedPageState }
+  | ({ readonly type: "focus" } & FocusedField)
+  /** A CSS cursor name. */
+  | { readonly type: "cursor"; readonly cursor: string }
+  | ({ readonly type: "prompt" } & OpenPrompt)
+  | {
+      readonly type: "prompt-closed";
+      readonly promptId: string;
+      readonly reason: PromptCloseReason;
+    }
+  /** A finished download, waiting in a temporary file. */
+  | {
+      readonly type: "download";
+      readonly transferId: string;
+      readonly name: string;
+      readonly mime: string;
+      readonly size: number;
+      readonly path: string;
+    }
+  | { readonly type: "download-failed"; readonly reason: "too-large" | "failed" }
+  /** The page opened another window. Watch `tabId` to see it. */
+  | { readonly type: "popup"; readonly tabId: string }
+  | { readonly type: "closed" };
+
+export interface WatchOptions {
+  readonly mode: PictureMode;
+  readonly onEvent: (event: SharedTabEvent) => void;
+}
+
+/** A tab the app window has to keep rendering, even when nobody looks at it there. */
+export interface HostedTab {
+  readonly tabId: string;
+  /** The size a remote person asked for. Null keeps the tab's own size. */
+  readonly size: PageSize | null;
+}
+
+export interface SharedTabsOptions {
+  readonly isMac: boolean;
+  readonly files: TransferFiles;
+  /** The page of a tab, null while it is not loaded. */
+  readonly contentsOf: (tabId: string) => Electron.WebContents | null;
+  /** Commands for Chromium. Rejects while developer tools are open. */
+  readonly connect: (contents: Electron.WebContents) => Promise<Send>;
+  /** Keeps a page painting in the background until the returned call. */
+  readonly keepPainting: (contents: Electron.WebContents) => Promise<() => Promise<void>>;
+  /** A remote person acts on the tab: stops the agent and holds its next actions. */
+  readonly takeTurn: (tabId: string) => Promise<void>;
+  readonly onPress: (
+    tabId: string,
+    phase: "click" | "release",
+    at: { readonly x: number; readonly y: number },
+  ) => Promise<void>;
+  /** Content size of the window that shows a page, and pixels for each point there. */
+  readonly display: (
+    contents: Electron.WebContents,
+  ) => (PageSize & { readonly scaleFactor: number }) | null;
+  readonly onHostedChange: (tabs: ReadonlyArray<HostedTab>) => void;
+}
+
+/** After this machine's own person acted, questions of the page go to them. */
+const LOCAL_TURN_MS = 10_000;
+/** Remote input comes back as events of the page within this time. */
+const REMOTE_ECHO_MS = 1_000;
+const RECONNECT_MS = 1_000;
+const FOCUS_REPORT_MS = 120;
+/**
+ * The click that takes control also brings a new page size. Applied at once, the
+ * page would move under the button before it is released.
+ */
+const RESIZE_AFTER_MS = 300;
+const DOWNLOAD_KEPT_MS = 600_000;
+/**
+ * Chromium paints a page inside the window only this far beyond the visible
+ * part (30%). A larger picture would repeat parts of the page.
+ */
+const PAINTED_BEYOND_WINDOW = 1.25;
+const SHARP_PIXELS_PER_POINT = 2;
+const MAX_SHARP_PIXELS = 9_000_000;
+/** A blinking caret would make every page with a focused field look busy. */
+const STEADY_CARET_CSS = "*{caret-animation:manual!important}";
+
+/** Electron names a few cursors differently from CSS. */
+const cssCursor = (type: string) =>
+  type === "pointer"
+    ? "default"
+    : type === "hand"
+      ? "pointer"
+      : /^[a-z-]{1,64}$/.test(type)
+        ? type
+        : "default";
+
+interface Live {
+  readonly contents: Electron.WebContents;
+  readonly send: Send;
+  readonly feed: PictureFeed;
+  readonly input: RemoteInput;
+  readonly prompts: PagePrompts;
+  readonly frameSessions: Map<string, string>;
+  readonly dispose: () => Promise<void>;
+}
+
+interface Tab {
+  readonly tabId: string;
+  /** Set for pop-ups, which live in a window of their own. */
+  readonly popup: { readonly openerTabId: string; readonly window: Electron.BrowserWindow } | null;
+  watch: WatchOptions | null;
+  size: PageSize | null;
+  resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  live: Live | null;
+  /** Rises whenever the current page or its watcher changes. */
+  generation: number;
+  retry: ReturnType<typeof setTimeout> | undefined;
+  localInputAt: number;
+  localTimer: ReturnType<typeof setTimeout> | undefined;
+  remoteInputAt: number;
+  seq: number;
+  readonly downloads: Map<string, { path: string; timer: ReturnType<typeof setTimeout> }>;
+}
+
+/**
+ * Lets people elsewhere see and use tabs of this app. Plain local interface:
+ * who may watch, who is in control and how pictures travel is decided by the
+ * caller. While a tab is not watched, none of this touches it.
+ */
+export const createSharedTabs = (options: SharedTabsOptions) => {
+  const tabs = new Map<string, Tab>();
+  const focusReporters = new WeakMap<Live, () => void>();
+  const downloadSessions = new WeakSet<Electron.Session>();
+
+  const tabFor = (tabId: string, popup: Tab["popup"] = null): Tab => {
+    let tab = tabs.get(tabId);
+    if (!tab) {
+      tab = {
+        tabId,
+        popup,
+        watch: null,
+        size: null,
+        resizeTimer: undefined,
+        live: null,
+        generation: 0,
+        retry: undefined,
+        localInputAt: Number.NEGATIVE_INFINITY,
+        localTimer: undefined,
+        remoteInputAt: Number.NEGATIVE_INFINITY,
+        seq: 0,
+        downloads: new Map(),
+      };
+      tabs.set(tabId, tab);
+    }
+    return tab;
+  };
+
+  const popupsOf = (tabId: string) =>
+    [...tabs.values()].filter((tab) => tab.popup?.openerTabId === tabId);
+  const tabOf = (contents: Electron.WebContents) =>
+    [...tabs.values()].find((tab) => contentsOf(tab)?.id === contents.id);
+
+  const contentsOf = (tab: Tab): Electron.WebContents | null => {
+    const contents = tab.popup
+      ? tab.popup.window.isDestroyed()
+        ? null
+        : tab.popup.window.webContents
+      : options.contentsOf(tab.tabId);
+    return contents && !contents.isDestroyed() ? contents : null;
+  };
+
+  const emit = (tab: Tab, event: SharedTabEvent) => tab.watch?.onEvent(event);
+
+  /** The tab a person sees as one: a pop-up belongs to the page that opened it. */
+  const root = (tab: Tab) => (tab.popup ? (tabs.get(tab.popup.openerTabId) ?? tab) : tab);
+
+  const usedRemotely = (tab: Tab): boolean => {
+    const watched = tab.watch !== null || root(tab).watch !== null;
+    return watched && performance.now() - root(tab).localInputAt >= LOCAL_TURN_MS;
+  };
+
+  const hosted = (): ReadonlyArray<HostedTab> =>
+    [...tabs.values()]
+      .filter((tab) => tab.watch !== null && tab.popup === null)
+      .map(({ tabId, size }) => ({ tabId, size }));
+  const publishHosted = () => options.onHostedChange(hosted());
+
+  const syncFileChooser = (tab: Tab) => {
+    const live = tab.live;
+    if (!live) return;
+    const enabled = usedRemotely(tab);
+    for (const sessionId of [undefined, ...live.frameSessions.values()]) {
+      void live
+        .send("Page.setInterceptFileChooserDialog", { enabled }, sessionId)
+        .catch(() => undefined);
+    }
+  };
+
+  const runInFrames = (contents: Electron.WebContents, expression: string) => {
+    try {
+      for (const frame of contents.mainFrame.framesInSubtree) {
+        void frame.executeJavaScript(expression).catch(() => undefined);
+      }
+    } catch {
+      // The page is being replaced.
+    }
+  };
+
+  const pageState = (contents: Electron.WebContents): SharedPageState => ({
+    url: contents.getURL(),
+    title: contents.getTitle(),
+    loading: contents.isLoading(),
+    canGoBack: contents.navigationHistory.canGoBack(),
+    canGoForward: contents.navigationHistory.canGoForward(),
+  });
+
+  const sharpScale = (contents: Electron.WebContents, view: PageSize) => {
+    const display = options.display(contents);
+    if (!display) return 1;
+    const inWindow =
+      contents.getType() === "webview"
+        ? Math.min(
+            (display.width * PAINTED_BEYOND_WINDOW) / view.width,
+            (display.height * PAINTED_BEYOND_WINDOW) / view.height,
+          )
+        : Number.POSITIVE_INFINITY;
+    const wanted = SHARP_PIXELS_PER_POINT / display.scaleFactor;
+    const affordable =
+      Math.sqrt(MAX_SHARP_PIXELS / (view.width * view.height)) / display.scaleFactor;
+    return Math.min(Math.max(1, Math.min(wanted, inWindow)), affordable);
+  };
+
+  // A call, so that a check before an await is not taken as still true after it.
+  const liveOf = (tab: Tab): Live | null => tab.live;
+
+  const connect = async (tab: Tab) => {
+    const contents = contentsOf(tab);
+    const watch = tab.watch;
+    if (!contents || !watch || tab.live) return;
+    const generation = ++tab.generation;
+    const stale = () => tab.generation !== generation || tab.watch === null;
+    const cleanups: Array<() => unknown> = [];
+    const dispose = async () => {
+      for (const cleanup of cleanups.splice(0).toReversed()) {
+        try {
+          await cleanup();
+        } catch {
+          // The page may already be gone.
+        }
+      }
+    };
+    const listen = (event: string, listener: (...args: Array<never>) => void) => {
+      contents.on(event as "dom-ready", listener as () => void);
+      cleanups.push(() => {
+        if (!contents.isDestroyed()) contents.off(event as "dom-ready", listener as () => void);
+      });
+    };
+    const open = async () => {
+      const send = await options.connect(contents);
+      if (stale()) return;
+      cleanups.push(await options.keepPainting(contents));
+      const frameSessions = new Map<string, string>();
+      const feed = createPictureFeed({
+        send,
+        deliver: (picture) => emit(tab, { type: "picture", picture }),
+        nextSeq: () => (tab.seq += 1),
+        zoom: () => (contents.isDestroyed() ? 1 : contents.getZoomFactor()),
+        sharpScale: (view) => sharpScale(contents, view),
+        onResize: () => reportFocus(),
+      });
+      const input = createRemoteInput({
+        send,
+        contents,
+        isMac: options.isMac,
+        view: () => feed.view,
+        beforeAct: async () => {
+          root(tab).remoteInputAt = performance.now();
+          root(tab).localInputAt = Number.NEGATIVE_INFINITY;
+          await options.takeTurn(root(tab).tabId);
+        },
+        onPress: (phase, at) => options.onPress(tab.tabId, phase, at),
+        frameSession: (frameId) => frameSessions.get(frameId),
+      });
+      const prompts = createPagePrompts({
+        contents,
+        send,
+        answeredRemotely: () => usedRemotely(tab),
+        onOpen: (prompt) => emit(tab, { type: "prompt", ...prompt }),
+        onClose: (promptId, reason) => emit(tab, { type: "prompt-closed", promptId, reason }),
+      });
+      let focusTimer: ReturnType<typeof setTimeout> | undefined;
+      let lastFocus = "";
+      const reportFocus = () => {
+        clearTimeout(focusTimer);
+        focusTimer = setTimeout(async () => {
+          const field = await input.focusedField();
+          const next = JSON.stringify(field);
+          if (!field || next === lastFocus || tab.live !== live) return;
+          lastFocus = next;
+          emit(tab, { type: "focus", ...field });
+        }, FOCUS_REPORT_MS);
+      };
+      cleanups.push(() => clearTimeout(focusTimer));
+      const live: Live = { contents, send, feed, input, prompts, frameSessions, dispose };
+      focusReporters.set(live, reportFocus);
+
+      let caretKey: string | undefined;
+      const preparePage = () => {
+        void contents
+          .insertCSS(STEADY_CARET_CSS, { cssOrigin: "user" })
+          .then((key) => (caretKey = key))
+          .catch(() => undefined);
+        runInFrames(contents, IN_PAGE_SELECT_EXPRESSION);
+      };
+      const reportPage = () => {
+        if (!contents.isDestroyed()) emit(tab, { type: "page", page: pageState(contents) });
+      };
+      listen("dom-ready", preparePage);
+      listen("did-frame-finish-load", () => runInFrames(contents, IN_PAGE_SELECT_EXPRESSION));
+      listen("did-navigate", () => {
+        feed.pageChanged();
+        prompts.pageChanged();
+        reportFocus();
+        reportPage();
+      });
+      for (const event of [
+        "did-navigate-in-page",
+        "page-title-updated",
+        "did-start-loading",
+        "did-stop-loading",
+      ]) {
+        listen(event, reportPage);
+      }
+      let cursor = "";
+      listen("cursor-changed", ((_event: unknown, type: string) => {
+        const next = cssCursor(type);
+        if (next === cursor) return;
+        cursor = next;
+        emit(tab, { type: "cursor", cursor });
+      }) as never);
+
+      prompts.start();
+      cleanups.push(async () => {
+        await input.release();
+        prompts.stop("page-changed");
+        await feed.stop();
+        if (contents.isDestroyed()) return;
+        runInFrames(contents, RESTORE_SELECT_EXPRESSION);
+        if (caretKey) await contents.removeInsertedCSS(caretKey).catch(() => undefined);
+        await Promise.allSettled([
+          send("Page.setInterceptFileChooserDialog", { enabled: false }),
+          send("Target.setAutoAttach", {
+            autoAttach: false,
+            waitForDebuggerOnStart: false,
+            flatten: true,
+          }),
+          send("Emulation.setFocusEmulationEnabled", { enabled: false }),
+          send("Page.disable"),
+        ]);
+      });
+      tab.live = live;
+      watchDownloads(contents.session);
+      await send("Page.enable");
+      // Gives frames of other sites a session, for typing and file fields there.
+      await send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      });
+      if (stale()) return;
+      syncFileChooser(tab);
+      preparePage();
+      reportPage();
+      reportFocus();
+      await feed.start(watch.mode);
+    };
+    const failed = await open().then(
+      () => false,
+      () => true,
+    );
+    if (!failed && !stale()) return;
+    if (liveOf(tab)?.dispose === dispose) tab.live = null;
+    await dispose();
+    if (!stale()) retryLater(tab);
+  };
+
+  const retryLater = (tab: Tab) => {
+    clearTimeout(tab.retry);
+    tab.retry = setTimeout(() => void connect(tab), RECONNECT_MS);
+  };
+
+  const disconnect = async (tab: Tab) => {
+    tab.generation += 1;
+    clearTimeout(tab.retry);
+    const live = tab.live;
+    tab.live = null;
+    await live?.dispose();
+  };
+
+  const forgetDownload = (tab: Tab, transferId: string) => {
+    const download = tab.downloads.get(transferId);
+    if (!download) return;
+    clearTimeout(download.timer);
+    tab.downloads.delete(transferId);
+    void options.files.remove(download.path).catch(() => undefined);
+  };
+
+  const takeDownload = (tab: Tab, item: Electron.DownloadItem) => {
+    const transferId = NodeCrypto.randomUUID();
+    const name = safeFileName(item.getFilename());
+    const target = options.files.reserve(root(tab).tabId, name);
+    item.setSavePath(target);
+    let tooLarge = false;
+    const checkSize = () => {
+      if (Math.max(item.getTotalBytes(), item.getReceivedBytes()) <= MAX_TRANSFER_BYTES) return;
+      tooLarge = true;
+      item.cancel();
+    };
+    item.on("updated", checkSize);
+    item.once("done", (_event, state) => {
+      if (state !== "completed" || tooLarge || !tabs.has(tab.tabId)) {
+        void options.files.remove(target).catch(() => undefined);
+        emit(tab, { type: "download-failed", reason: tooLarge ? "too-large" : "failed" });
+        return;
+      }
+      tab.downloads.set(transferId, {
+        path: target,
+        timer: setTimeout(() => forgetDownload(tab, transferId), DOWNLOAD_KEPT_MS),
+      });
+      emit(tab, {
+        type: "download",
+        transferId,
+        name,
+        mime: item.getMimeType().slice(0, 255),
+        size: item.getReceivedBytes(),
+        path: target,
+      });
+    });
+    checkSize();
+  };
+
+  const watchDownloads = (session: Electron.Session) => {
+    if (downloadSessions.has(session)) return;
+    downloadSessions.add(session);
+    session.on("will-download", (_event, item, contents) => {
+      const tab = contents ? tabOf(contents) : undefined;
+      if (!tab || !usedRemotely(tab)) return;
+      takeDownload(tab, item);
+    });
+  };
+
+  const applySize = (tab: Tab, size: PageSize | null) => {
+    const contents = contentsOf(tab);
+    const display = contents && options.display(contents);
+    const zoom = contents?.getZoomFactor() ?? 1;
+    const fit = (wanted: number, available: number | undefined) =>
+      Math.max(
+        200,
+        Math.round(
+          available === undefined || tab.popup
+            ? wanted
+            : Math.min(wanted, (available * PAINTED_BEYOND_WINDOW) / zoom),
+        ),
+      );
+    const next = size && {
+      width: fit(size.width, display?.width),
+      height: fit(size.height, display?.height),
+    };
+    if (next?.width === tab.size?.width && next?.height === tab.size?.height) return;
+    tab.size = next;
+    if (!tab.popup) publishHosted();
+    else if (next && !tab.popup.window.isDestroyed()) {
+      tab.popup.window.setContentSize(
+        Math.round(next.width * zoom),
+        Math.round(next.height * zoom),
+      );
+    }
+  };
+
+  const close = async (tab: Tab) => {
+    if (!tabs.delete(tab.tabId)) return;
+    clearTimeout(tab.localTimer);
+    clearTimeout(tab.resizeTimer);
+    const { watch } = tab;
+    tab.watch = null;
+    const pending = disconnect(tab);
+    for (const transferId of tab.downloads.keys()) forgetDownload(tab, transferId);
+    watch?.onEvent({ type: "closed" });
+    await pending;
+  };
+
+  return {
+    /** Removes temporary files an earlier run of the app left behind. */
+    removeLeftovers: () => options.files.clean(),
+    /** Whether questions, downloads and pop-ups of the tab go to people elsewhere. */
+    usedRemotely: (tabId: string) => {
+      const tab = tabs.get(tabId);
+      return tab !== undefined && usedRemotely(tab);
+    },
+    watched: (tabId: string) => tabs.get(tabId)?.watch != null,
+    hosted,
+
+    /**
+     * Starts pictures and events of a tab. One caller for each tab: a second
+     * call replaces the first. The tab does not have to be loaded yet.
+     */
+    watch: async (tabId: string, watch: WatchOptions) => {
+      const tab = tabFor(tabId);
+      const known = tab.watch !== null;
+      if (known) await disconnect(tab);
+      tab.watch = watch;
+      if (!known) publishHosted();
+      for (const popup of popupsOf(tabId)) watch.onEvent({ type: "popup", tabId: popup.tabId });
+      await connect(tab);
+    },
+    unwatch: async (tabId: string) => {
+      const tab = tabs.get(tabId);
+      if (!tab?.watch) return;
+      tab.watch = null;
+      clearTimeout(tab.resizeTimer);
+      tab.size = null;
+      publishHosted();
+      await disconnect(tab);
+    },
+    acknowledge: (tabId: string) => tabs.get(tabId)?.live?.feed.acknowledged(),
+    setMode: (tabId: string, mode: PictureMode) => {
+      const tab = tabs.get(tabId);
+      if (!tab?.watch) return;
+      tab.watch = { ...tab.watch, mode };
+      tab.live?.feed.setMode(mode);
+    },
+    refresh: (tabId: string) => tabs.get(tabId)?.live?.feed.refresh(),
+    view: (tabId: string) => tabs.get(tabId)?.live?.feed.view ?? null,
+
+    /**
+     * Sizes the page for the person in control. Null goes back to its own size.
+     * Applied after a short pause, and never while a mouse button is down.
+     */
+    resize: (tabId: string, size: PageSize | null) => {
+      const tab = tabs.get(tabId);
+      if (!tab?.watch) return;
+      const apply = () => {
+        if (tab.live?.input.pressing()) {
+          tab.resizeTimer = setTimeout(apply, RESIZE_AFTER_MS);
+          return;
+        }
+        applySize(tab, size);
+      };
+      clearTimeout(tab.resizeTimer);
+      tab.resizeTimer = setTimeout(apply, RESIZE_AFTER_MS);
+    },
+
+    /** Resolves once the page has the event. Dropped when the tab is not live. */
+    input: async (tabId: string, event: RemoteInputEvent) => {
+      const live = tabs.get(tabId)?.live;
+      if (!live) return;
+      live.feed.expectChange();
+      await live.input.handle(event);
+      if (event.kind !== "pointer" || event.phase !== "move") focusReporters.get(live)?.();
+    },
+    copy: async (tabId: string, cut: boolean) =>
+      (await tabs.get(tabId)?.live?.input.copy(cut)) ?? null,
+
+    openPrompts: (tabId: string) => tabs.get(tabId)?.live?.prompts.list() ?? [],
+    /** False when the question is closed or the answer does not fit it. */
+    answer: async (tabId: string, promptId: string, answer: PagePromptAnswer) =>
+      (await tabs.get(tabId)?.live?.prompts.answer(promptId, answer)) ?? false,
+    /** A temporary file for a file question. Null when it cannot take one. */
+    startUpload: async (
+      tabId: string,
+      promptId: string,
+      file: { readonly name: string; readonly size: number },
+      alreadyStarted: number,
+    ) => {
+      const tab = tabs.get(tabId);
+      const prompt = tab?.live?.prompts.prompt(promptId);
+      if (!tab || prompt?.kind !== "files") return null;
+      if (file.size > MAX_TRANSFER_BYTES) return null;
+      if (alreadyStarted >= (prompt.multiple ? MAX_FILES : 1)) return null;
+      const path = options.files.reserve(root(tab).tabId, file.name);
+      return options.files.openUpload(path, file.size);
+    },
+    /** The file was passed on or declined. */
+    finishDownload: (tabId: string, transferId: string) => {
+      const tab = tabs.get(tabId);
+      if (tab) forgetDownload(tab, transferId);
+    },
+
+    // The rest is called by the preview manager.
+
+    /** Input of a page arrived. True when it came from a remote person. */
+    noteInput: (tabId: string): boolean => {
+      const tab = tabs.get(tabId);
+      if (!tab) return false;
+      if (performance.now() - tab.remoteInputAt < REMOTE_ECHO_MS) return true;
+      tab.localInputAt = performance.now();
+      clearTimeout(tab.localTimer);
+      const sync = () => {
+        for (const each of [tab, ...popupsOf(tabId)]) syncFileChooser(each);
+      };
+      tab.localTimer = setTimeout(sync, LOCAL_TURN_MS);
+      sync();
+      for (const { popup } of popupsOf(tabId)) {
+        if (popup && !popup.window.isDestroyed() && !popup.window.isVisible()) popup.window.show();
+      }
+      return false;
+    },
+    /** The tab has another page process, or its debugger connection was lost. */
+    pageAttached: async (tabId: string) => {
+      const tab = tabs.get(tabId);
+      if (!tab?.watch) return;
+      if (tab.live && tab.live.contents.id === contentsOf(tab)?.id) return;
+      await disconnect(tab);
+      await connect(tab);
+    },
+    connectionLost: async (contentsId: number) => {
+      for (const tab of tabs.values()) {
+        if (tab.live?.contents.id !== contentsId) continue;
+        await disconnect(tab);
+        if (tab.watch) retryLater(tab);
+      }
+    },
+    /** True when the message was meant for this engine and needs no other handling. */
+    message: (
+      contentsId: number,
+      method: string,
+      params: Record<string, unknown>,
+      sessionId: string | undefined,
+    ): boolean => {
+      const tab = [...tabs.values()].find((each) => each.live?.contents.id === contentsId);
+      const live = tab?.live;
+      if (!tab || !live) return false;
+      switch (method) {
+        case "Page.screencastFrame":
+          live.feed.frame(params);
+          return true;
+        case "Page.fileChooserOpened":
+          void live.prompts.fileChooserOpened(params, sessionId);
+          return true;
+        case "Input.dragIntercepted":
+          live.input.dragIntercepted(params["data"]);
+          return true;
+        case "Target.attachedToTarget": {
+          const info = params["targetInfo"] as { targetId?: string; type?: string } | undefined;
+          const attached = params["sessionId"];
+          if (info?.type !== "iframe" || !info.targetId || typeof attached !== "string")
+            return true;
+          live.frameSessions.set(info.targetId, attached);
+          void Promise.allSettled([
+            live.send("Page.enable", {}, attached),
+            live.send(
+              "Page.setInterceptFileChooserDialog",
+              { enabled: usedRemotely(tab) },
+              attached,
+            ),
+            // Frames inside this frame.
+            live.send(
+              "Target.setAutoAttach",
+              { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+              attached,
+            ),
+          ]);
+          return true;
+        }
+        case "Target.detachedFromTarget":
+          for (const [frameId, attached] of live.frameSessions) {
+            if (attached === params["sessionId"]) live.frameSessions.delete(frameId);
+          }
+          return true;
+        default:
+          return sessionId !== undefined;
+      }
+    },
+    popupOpened: (openerTabId: string, window: Electron.BrowserWindow) => {
+      const opener = tabFor(openerTabId);
+      const tabId = `popup-${NodeCrypto.randomUUID()}`;
+      const popup = tabFor(tabId, { openerTabId, window });
+      window.once("closed", () => void close(popup));
+      emit(opener, { type: "popup", tabId });
+    },
+    popupContents: (tabId: string) =>
+      popupsOf(tabId).flatMap((tab) => {
+        const contents = contentsOf(tab);
+        return contents ? [contents] : [];
+      }),
+    closePopup: (tabId: string) => {
+      const popup = tabs.get(tabId)?.popup;
+      if (popup && !popup.window.isDestroyed()) popup.window.close();
+    },
+    /** The tab is gone, with its temporary files and the windows nobody saw. */
+    tabClosed: async (tabId: string) => {
+      const tab = tabs.get(tabId);
+      if (tab) {
+        for (const { popup } of popupsOf(tabId)) {
+          if (popup && !popup.window.isDestroyed() && !popup.window.isVisible()) {
+            popup.window.destroy();
+          }
+        }
+        const watched = tab.watch !== null;
+        await close(tab);
+        if (watched) publishHosted();
+      }
+      await options.files.removeTab(tabId).catch(() => undefined);
+    },
+  };
+};
+
+export type SharedTabs = ReturnType<typeof createSharedTabs>;

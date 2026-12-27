@@ -649,7 +649,12 @@ describe("PreviewManager", () => {
         yield* manager.registerWebview("tab_editing", 42);
 
         const popup = makeFaviconWebContents({ id: 43 });
-        preview.listeners.get("did-create-window")!({ webContents: popup.webContents } as never);
+        preview.listeners.get("did-create-window")!({
+          once: vi.fn(),
+          isDestroyed: () => false,
+          isVisible: () => true,
+          webContents: popup.webContents,
+        } as never);
         expect(
           (popup.webContents as Electron.WebContents).setIgnoreMenuShortcuts,
         ).toHaveBeenCalledWith(true);
