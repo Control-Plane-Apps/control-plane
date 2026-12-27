@@ -1420,7 +1420,6 @@ export const make = Effect.gen(function* () {
     );
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
-    yield* Effect.yieldNow;
     const deliveries = yield* queries.listDeliveries(projectId);
     parkedDeliveries.delete(projectId);
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {

@@ -171,45 +171,78 @@ const finishedResults = (from: number, count: number) =>
       WHERE true ON CONFLICT DO NOTHING`;
   });
 
-for (const statistics of ["no", "current", "old"] as const) {
-  it.effect(
-    `finds held deliveries without reading finished ones, with ${statistics} statistics`,
-    () =>
-      Effect.gen(function* () {
-        yield* prepare;
-        const sql = yield* SqlClient.SqlClient;
-        yield* finishedResults(0, statistics === "old" ? 3 : 1000);
-        if (statistics !== "no") yield* sql`ANALYZE`;
-        if (statistics === "old") yield* finishedResults(3, 1000);
-        const queries = makeAgentPushQueries(sql);
-        const lookups = {
-          listDeliveries: yield* planOf(queries.listDeliveries(project)),
-          hasHeldDelivery: yield* planOf(queries.hasHeldDelivery(thread)),
-          listProjectsWithHeldDeliveries: yield* planOf(queries.listProjectsWithHeldDeliveries()),
-          listWaitingResults: yield* planOf(queries.listWaitingResults(thread, 5000)),
-          listSettledRequests: yield* planOf(queries.listSettledRequests(project)),
-        };
-        for (const [caller, plan] of Object.entries(lookups)) {
-          // Message rows hold the text. Only rows already picked out by id may be opened.
-          assert.deepStrictEqual(
-            plan.filter((line) => /^(SEARCH|SCAN) m\b/.test(line)),
-            ["SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"],
-            caller,
-          );
-          const byThread = plan.filter((line) => /^(SEARCH|SCAN) d\b.*thread_id=/.test(line));
-          assert.deepStrictEqual(
-            byThread,
-            [
-              "SEARCH d USING COVERING INDEX idx_projection_thread_messages_user_requests (thread_id=?)",
-            ],
-            caller,
-          );
+/** Live threads that came after the statistics were taken. */
+const moreThreads = (count: number) =>
+  Effect.flatMap(
+    SqlClient.SqlClient,
+    (sql) => sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})
+      INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at)
+      SELECT 'live-' || i, ${project}, 'Live', ${at}, ${at} FROM n`,
+  );
+
+const analyze = Effect.flatMap(SqlClient.SqlClient, (sql) => sql`ANALYZE`);
+const grown = Effect.andThen(finishedResults(1000, 1000), moreThreads(300));
+const statistics = {
+  "no statistics": grown,
+  "current statistics": Effect.andThen(grown, analyze),
+  "old statistics from a few messages": finishedResults(0, 3).pipe(
+    Effect.andThen(analyze),
+    Effect.andThen(grown),
+  ),
+  "old statistics from a thread with no messages": event(1, "thread.settled").pipe(
+    Effect.andThen(analyze),
+    Effect.andThen(grown),
+  ),
+  "old statistics from one long thread": finishedResults(0, 1000).pipe(
+    Effect.andThen(analyze),
+    Effect.andThen(grown),
+  ),
+};
+for (const [name, history] of Object.entries(statistics)) {
+  it.effect(`finds held deliveries once and reads only those messages, with ${name}`, () =>
+    Effect.gen(function* () {
+      yield* prepare;
+      const sql = yield* SqlClient.SqlClient;
+      yield* history;
+      const queries = makeAgentPushQueries(sql);
+      const lookups = {
+        listDeliveries: yield* planOf(queries.listDeliveries(project)),
+        hasHeldDelivery: yield* planOf(queries.hasHeldDelivery(thread)),
+        listProjectsWithHeldDeliveries: yield* planOf(queries.listProjectsWithHeldDeliveries()),
+        listWaitingResults: yield* planOf(queries.listWaitingResults(thread, 5000)),
+        listSettledRequests: yield* planOf(queries.listSettledRequests(project)),
+      };
+      for (const [caller, plan] of Object.entries(lookups)) {
+        // Message rows hold the text. Only rows already picked out by id may be opened.
+        assert.deepStrictEqual(
+          plan.filter((line) => /^(SEARCH|SCAN) m\b/.test(line)),
+          ["SEARCH m USING INTEGER PRIMARY KEY (rowid=?)"],
+          caller,
+        );
+        const byThread = plan.filter((line) => /^(SEARCH|SCAN) d\b.*thread_id=/.test(line));
+        assert.deepStrictEqual(
+          byThread,
+          [
+            "SEARCH d USING COVERING INDEX idx_projection_thread_messages_user_requests (thread_id=?)",
+          ],
+          caller,
+        );
+        // With no messages in the statistics, SQLite takes these tables for empty.
+        if (name !== "old statistics from a thread with no messages")
           assert.isEmpty(
             plan.filter((line) => /^SCAN (d|f|t|e|stop|boundary)\b/.test(line)),
             caller,
           );
-        }
-      }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+        // An outer loop over threads would repeat the list, or a message read, for each one.
+        const thread = plan.findIndex((line) => /^(SEARCH|SCAN) r\b/.test(line));
+        if (caller !== "hasHeldDelivery")
+          assert.isAbove(
+            thread,
+            plan.findIndex((line) => /^SEARCH m\b/.test(line)),
+            caller,
+          );
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
   );
 }
 
