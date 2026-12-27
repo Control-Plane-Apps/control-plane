@@ -61,7 +61,8 @@ export class PrimaryEnvironmentAuth extends Context.Service<
     readonly hasSession?: Effect.Effect<boolean>;
     /**
      * Fails when another sign-in replaced this one while the connection was
-     * being prepared. Runs last, right before the socket opens, so it must not wait.
+     * being prepared. Runs right before the socket opens and again once the
+     * session is ready, right before the app gets it, so it must not wait.
      */
     readonly confirmSignIn?: Effect.Effect<void, ConnectionAttemptError>;
   }

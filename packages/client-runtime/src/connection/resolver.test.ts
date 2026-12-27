@@ -514,6 +514,12 @@ describe("ConnectionResolver", () => {
       Effect.provide(
         ConnectionDriver.layer.pipe(
           Layer.provide(resolverLayer),
+          // The driver's own check is left out, so these tests prove the resolver's.
+          Layer.provide(
+            Layer.succeed(ClientCapabilities.PrimaryEnvironmentAuth, {
+              bearerToken: Effect.succeedNone,
+            }),
+          ),
           Layer.provide(
             Layer.succeed(
               RpcSession.RpcSessionFactory,
