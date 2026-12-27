@@ -245,7 +245,13 @@ export async function cutOffSend(
   if (signal === "SIGKILL" && reportedOnly && after === "nothing") {
     if (only!.outcome !== "reported once" || !/it did not arrive/.test(only!.notices[0]!.text))
       problems.push("a message that never left was not reported as not arrived");
-  } else if (signal === "SIGKILL" && target !== "local" && only!.deliveries !== 1)
+  } else if (
+    signal === "SIGKILL" &&
+    target !== "local" &&
+    // A repeat that was refused while the link was down brings nothing there either.
+    !(reportedOnly && after === "unreachable") &&
+    only!.deliveries !== 1
+  )
     problems.push("the message was not delivered");
   problems.push(...(await afterAnotherRestart(world, [message], signal, server)));
   return { messages, problems };
