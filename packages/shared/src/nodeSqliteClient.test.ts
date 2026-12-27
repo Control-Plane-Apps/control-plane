@@ -1,6 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as SqliteClient from "./nodeSqliteClient.ts";
@@ -75,5 +77,18 @@ it.effect("returns a typed failure when the database cannot be opened", () =>
 
     assert.equal(error._tag, "SqlError");
     assert.equal(error.reason.operation, "open");
+  }),
+);
+
+it.effect("hands a reserved connection back quietly after the database has closed", () =>
+  Effect.gen(function* () {
+    const reservation = yield* Scope.make();
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql.reserve.pipe(Scope.provide(reservation));
+    }).pipe(Effect.provide(SqliteClient.layerMemory()));
+
+    const closed = yield* Effect.exit(Scope.close(reservation, Exit.void));
+    assert.isTrue(Exit.isSuccess(closed));
   }),
 );
