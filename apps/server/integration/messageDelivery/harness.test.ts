@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { assertSandboxHome, createRunRoot, sandboxEnv } from "./sandbox.ts";
+import { gradeReport } from "./scenarios.ts";
 import { grade, judge, pairReports, readNotice, readReport, type Evidence } from "./verdict.ts";
 
 describe("sandbox homes", () => {
@@ -85,6 +86,47 @@ describe("verdicts", () => {
     expect(grade("delivered and reported as unconfirmed", limits)).toBe("known limit");
     expect(grade("delivered and reported as unconfirmed")).toBe("FAIL");
     expect(grade("silent, lost", limits)).toBe("FAIL");
+  });
+});
+
+describe("the false notice of an older home", () => {
+  const text = "Could not reach peer: Could not reach the linked machine.";
+  const graded = (
+    change: Partial<Evidence> = {},
+    oldHomeInstruction = true,
+    problems: ReadonlyArray<string> = [],
+  ) => {
+    const item = {
+      deliveries: 1,
+      notices: [readNotice("tool error", text)],
+      pending: false,
+      oldPeer: true,
+      ...change,
+    };
+    const message = {
+      ...item,
+      outcome: judge(item),
+      marker: "[[a]]",
+      deliveredAt: null,
+      seconds: null,
+      blockedBy: null,
+    };
+    return gradeReport({ messages: [message], problems }, { knownLimits: [], oldHomeInstruction });
+  };
+  it("is accepted for a direct instruction that arrived once", () => {
+    expect(graded()).toBe("accepted old-version limit");
+  });
+  it("is a failure in every other case", () => {
+    expect(graded({}, false)).toBe("FAIL");
+    expect(graded({}, true, ["out of order"])).toBe("FAIL");
+    expect(graded({ deliveries: 2 })).toBe("FAIL");
+    expect(graded({ notices: [readNotice("tool error", text), readNotice("report", text)] })).toBe(
+      "FAIL",
+    );
+    expect(graded({ notices: [readNotice("agent-send.failed", text)] })).toBe("FAIL");
+    const late = "Could not reach peer: The linked machine did not answer in time.";
+    expect(graded({ notices: [readNotice("tool error", late)] })).toBe("FAIL");
+    expect(graded({ deliveries: 0, notices: [] })).toBe("FAIL");
   });
 });
 

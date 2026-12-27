@@ -34,7 +34,7 @@ export type Outcome =
  * `unconfirmed` and `known limit` are neither a pass nor a new fault: the first is all an old
  * peer allows, the second is a gap the build under test documents.
  */
-export type Grade = "pass" | "unconfirmed" | "known limit" | "FAIL";
+export type Grade = "pass" | "unconfirmed" | "accepted old-version limit" | "known limit" | "FAIL";
 
 export function grade(outcome: Outcome, knownLimits: ReadonlyArray<Outcome> = []): Grade {
   if (outcome === "delivered once" || outcome === "reported once") return "pass";
@@ -42,7 +42,29 @@ export function grade(outcome: Outcome, knownLimits: ReadonlyArray<Outcome> = []
   return knownLimits.includes(outcome) ? "known limit" : "FAIL";
 }
 
-const GRADES: ReadonlyArray<Grade> = ["pass", "unconfirmed", "known limit", "FAIL"];
+/**
+ * The one false failure notice that is accepted: a released home server said itself, in the
+ * answer to the send, that it could not reach the machine, and the message arrived once.
+ * Whoever calls this has to know that the home was such a release and the message a direct
+ * instruction. A timeout, a second notice or a duplicate is not this case.
+ */
+export const isOldHomeNotice = ({
+  deliveries,
+  notices,
+}: Pick<Evidence, "deliveries" | "notices">): boolean =>
+  deliveries === 1 &&
+  notices.length === 1 &&
+  notices[0]!.meaning === "failed" &&
+  notices[0]!.via === "tool error" &&
+  /^Could not reach [^:\n]+: Could not reach the linked machine\.$/.test(notices[0]!.text);
+
+const GRADES: ReadonlyArray<Grade> = [
+  "pass",
+  "unconfirmed",
+  "accepted old-version limit",
+  "known limit",
+  "FAIL",
+];
 export const worst = (grades: ReadonlyArray<Grade>): Grade =>
   GRADES[Math.max(0, ...grades.map((item) => GRADES.indexOf(item)))]!;
 

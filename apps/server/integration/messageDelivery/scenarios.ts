@@ -18,7 +18,7 @@ import { afterAnotherRestart, CUT_OFF, cutOffId, cutOffSend } from "./cutOff.ts"
 import { callTool, type Turn } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
-import { grade, worst, type Grade, type Outcome } from "./verdict.ts";
+import { grade, isOldHomeNotice, worst, type Grade, type Outcome } from "./verdict.ts";
 import { asUser, type World } from "./world.ts";
 
 /** The build under test, or the tag of a release. */
@@ -45,6 +45,8 @@ export interface Scenario {
   readonly manager: boolean;
   /** Outcomes the build under test documents as a gap. They are listed apart, not passed. */
   readonly knownLimits: ReadonlyArray<Outcome>;
+  /** A direct instruction from a home server that stays on a released version throughout. */
+  readonly oldHomeInstruction: boolean;
   readonly run: (context: Context) => Promise<Report>;
 }
 
@@ -412,6 +414,7 @@ const scenario = (
     home?: Version;
     peer?: Version;
     knownLimits?: ReadonlyArray<Outcome>;
+    oldHomeInstruction?: boolean;
   } = {},
 ): Scenario => ({
   id,
@@ -420,6 +423,7 @@ const scenario = (
   peer: options.peer ?? "build",
   manager: options.manager ?? false,
   knownLimits: options.knownLimits ?? [],
+  oldHomeInstruction: options.oldHomeInstruction ?? false,
 });
 
 /** After a crash, a message that was just being handed over is reported as unknown and not repeated. */
@@ -437,6 +441,8 @@ const faulted = (
       manager: flow === "manager",
       ...(fault.type === "kill" ? { knownLimits: AFTER_CRASH } : {}),
       ...versions,
+      oldHomeInstruction:
+        flow === "instruction" && versions?.home !== undefined && versions.home !== "build",
     });
   });
 
@@ -545,10 +551,17 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
   scenario("8-halted-retry/hold", (context) => haltDuringRetry(context, "hold")),
 ];
 
-export const gradeReport = (report: Report, { knownLimits }: Scenario): Grade =>
+export const gradeReport = (
+  report: Report,
+  { knownLimits, oldHomeInstruction }: Pick<Scenario, "knownLimits" | "oldHomeInstruction">,
+): Grade =>
   report.problems.length
     ? "FAIL"
     : worst([
-        ...report.messages.map(({ outcome }) => grade(outcome, knownLimits)),
+        ...report.messages.map((message) =>
+          oldHomeInstruction && isOldHomeNotice(message)
+            ? "accepted old-version limit"
+            : grade(message.outcome, knownLimits),
+        ),
         ...(report.limits?.length ? (["known limit"] as const) : []),
       ]);

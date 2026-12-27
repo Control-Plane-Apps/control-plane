@@ -96,10 +96,24 @@ function isolate(builds: Record<string, string>): never {
   process.exit(status ?? 1);
 }
 
+/** How busy the machine was. A failure on a full machine has to be repeated on a quiet one. */
+function machineLoad() {
+  const available = /^MemAvailable:\s+(\d+)/m.exec(NodeFS.readFileSync("/proc/meminfo", "utf8"));
+  return {
+    load: Math.round(NodeOS.loadavg()[0]! * 10) / 10,
+    cores: NodeOS.cpus().length,
+    availableGb: Math.round((Number(available?.[1]) / 1024 ** 2) * 10) / 10,
+  };
+}
+type MachineLoad = ReturnType<typeof machineLoad>;
+const describeLoad = ({ load, cores, availableGb }: MachineLoad) =>
+  `load ${load} on ${cores} cores, ${availableGb} GB available`;
+
 interface Row {
   readonly id: string;
   readonly result: Grade | "ERROR";
   readonly seconds: number;
+  readonly machine: { readonly before: MachineLoad; readonly after: MachineLoad };
   readonly report?: Report;
   readonly error?: string;
 }
@@ -133,6 +147,8 @@ async function runScenario(
   builds: Record<string, string>,
 ): Promise<Row> {
   const started = performance.now();
+  const before = machineLoad();
+  const measured = () => ({ seconds: seconds(), machine: { before, after: machineLoad() } });
   const seconds = () => Math.round((performance.now() - started) / 1000);
   let world: World | undefined;
   try {
@@ -151,11 +167,11 @@ async function runScenario(
     return {
       id: scenario.id,
       result: gradeReport(report, scenario),
-      seconds: seconds(),
+      ...measured(),
       report,
     };
   } catch (error) {
-    return { id: scenario.id, result: "ERROR", seconds: seconds(), error: String(error) };
+    return { id: scenario.id, result: "ERROR", ...measured(), error: String(error) };
   } finally {
     await world?.close();
   }
@@ -190,7 +206,7 @@ const out = NodePath.resolve(
     ),
 );
 const root = createRunRoot(out);
-console.log(`Build under test: ${head}\nOutput: ${out}`);
+console.log(`Build under test: ${head}\nOutput: ${out}\nMachine: ${describeLoad(machineLoad())}`);
 
 const proof = createRunRoot(NodePath.join(out, "analytics-proof"));
 for (const [version, path] of Object.entries(builds))
@@ -224,7 +240,7 @@ await Promise.all(
       const row = await runScenario(next, root, builds);
       rows.push(row);
       console.log(
-        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(11)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : describe(row)}`,
+        `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(11)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? "" : `${describe(row)}; ${describeLoad(row.machine.after)}`}`,
       );
       if (row.result === "pass" && !values.keep)
         NodeFS.rmSync(NodePath.join(root, row.id.replaceAll("/", "_")), { recursive: true });
@@ -243,6 +259,6 @@ NodeFS.writeFileSync(NodePath.join(out, "results.md"), `Build ${head}\n\n${table
 NodeFS.writeFileSync(NodePath.join(out, "results.json"), JSON.stringify({ head, rows }, null, 2));
 const count = (result: Row["result"]) => rows.filter((row) => row.result === result).length;
 console.log(
-  `${count("pass")} passed, ${count("unconfirmed")} unconfirmed (old peer), ${count("known limit")} known limit, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
+  `${count("pass")} passed, ${count("unconfirmed")} unconfirmed (old peer), ${count("accepted old-version limit")} accepted old-version limit, ${count("known limit")} known limit, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
 );
 process.exit(count("FAIL") + count("ERROR") === 0 ? 0 : 1);

@@ -30,20 +30,29 @@ per scenario, `turns.jsonl` with the text of every turn a fake agent was given.
 
 ## What a result means
 
-| Outcome                                                                   | Result      |
-| ------------------------------------------------------------------------- | ----------- |
-| delivered once                                                            | pass        |
-| reported once: not delivered, one failure notice                          | pass        |
-| unconfirmed: one side is an older release, one notice, at most 1 delivery | unconfirmed |
-| an outcome below that the scenario lists under `knownLimits`              | known limit |
-| duplicate delivery                                                        | FAIL        |
-| delivered and reported as failed                                          | FAIL        |
-| delivered and reported as unconfirmed, no older release                   | FAIL        |
-| reported more than once                                                   | FAIL        |
-| silent, still queued: no outcome before the deadline                      | FAIL        |
-| silent, lost: no outcome and no record of it                              | FAIL        |
+| Outcome                                                                   | Result                     |
+| ------------------------------------------------------------------------- | -------------------------- |
+| delivered once                                                            | pass                       |
+| reported once: not delivered, one failure notice                          | pass                       |
+| unconfirmed: one side is an older release, one notice, at most 1 delivery | unconfirmed                |
+| an outcome below that the scenario lists under `knownLimits`              | known limit                |
+| the one false notice of an older home described below                     | accepted old-version limit |
+| duplicate delivery                                                        | FAIL                       |
+| delivered and reported as failed                                          | FAIL                       |
+| delivered and reported as unconfirmed, no older release                   | FAIL                       |
+| reported more than once                                                   | FAIL                       |
+| silent, still queued: no outcome before the deadline                      | FAIL                       |
+| silent, lost: no outcome and no record of it                              | FAIL                       |
 
-`unconfirmed` and `known limit` are listed apart and are not passes. `ERROR` means the scenario never
+`accepted old-version limit` is exactly this: the home server runs a released version throughout, it
+sent a direct instruction, the instruction arrived once, and the only notice is that home's own answer
+"Could not reach the linked machine". A timeout, a second notice, a loss, a duplicate, or the same
+notice from the build under test is a FAIL.
+
+Every result records the machine's load and available memory. Repeat a failure on its own while the
+machine is quiet before calling it a fault of the build.
+
+`unconfirmed`, `accepted old-version limit` and `known limit` are listed apart and are not passes. `ERROR` means the scenario never
 reached its fault, so it proves nothing.
 
 A delivery is a turn the fake provider was asked to run with the message in it. A notice is a tool
