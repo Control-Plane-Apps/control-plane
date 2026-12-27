@@ -129,7 +129,7 @@ it.effect("starts over only for a change that can alter the assignments", () =>
       `{"role":"${role}","streaming":${streaming}}`;
     const thread = (type: string, payload?: string, stream = "first") =>
       storeEvent(sql, "thread", stream, "thread." + type, payload);
-    const cases: [string, Effect.Effect<unknown, unknown>, boolean][] = [
+    const cases: [string, ReturnType<typeof thread>, boolean][] = [
       ["tool activity", thread("activity-appended", activity("tool.updated")), false],
       ["streamed text", thread("message-sent", message("assistant", true)), false],
       ["another Project's agent", thread("settled", "{}", "elsewhere"), false],
