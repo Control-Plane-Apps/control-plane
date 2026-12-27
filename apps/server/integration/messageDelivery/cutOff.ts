@@ -24,9 +24,10 @@ export interface CutOff {
   /**
    * What happens after the restart, in the sender's turn that continues.
    * `again`: after the sender was told the outcome, it sends the words once more on purpose.
+   * `reworded`: the same in different words, as the refusal of `cp_agent_message` tells it to.
    * `second-crash`: another one before the repeat. `unreachable`: a repeat while the link is down.
    */
-  readonly after: "nothing" | "repeat" | "again" | "second-crash" | "unreachable";
+  readonly after: "nothing" | "repeat" | "again" | "reworded" | "second-crash" | "unreachable";
 }
 
 const TARGETS = ["linked", "local", "home"] as const;
@@ -41,9 +42,12 @@ export const CUT_OFF: ReadonlyArray<CutOff> = TOOLS.flatMap((tool) => [
     (["unsent", "before", "during"] as const)
       .filter((phase) => target !== "local" || phase !== "before")
       .flatMap((phase) =>
-        (["nothing", "repeat", "again", "second-crash", "unreachable"] as const)
+        (["nothing", "repeat", "again", "reworded", "second-crash", "unreachable"] as const)
           // A message that left but did not arrive is sent again by the server, without a word.
           .filter((after) => after !== "again" || phase !== "before" || target === "home")
+          .filter(
+            (after) => after !== "reworded" || (tool === "cp_agent_message" && phase === "during"),
+          )
           .filter((after) => after !== "unreachable" || (target !== "local" && phase !== "unsent"))
           .map((after) => ({ signal: "SIGKILL", target, tool, phase, after }) as const),
       ),
@@ -211,10 +215,11 @@ export async function cutOffSend(
           problems.push(`the repeat was refused: ${error}`);
       }
     }
-    if (after === "again" && refused) {
+    if (after === "reworded" && !refused) problems.push("the repeat was not refused as delivered");
+    if ((after === "again" || after === "reworded") && refused) {
       const first = await settle(world, [message], options);
       const next = begin(turn, message.marker);
-      next.tool = await call(turn, words);
+      next.tool = await call(turn, after === "again" ? words : `${words}, a second time`);
       return finishAgain(turn, first, next);
     }
     provider.holdContinued = "";
