@@ -145,6 +145,8 @@ describe("redactWebSocketTicket", () => {
     ["/ws?a=1&wsTicket=secret&b=2#c", "/ws?a=1&wsTicket=REDACTED&b=2#c"],
     ["/ws?%77%73Ticke%74=secret&b=2", "/ws?wsTicket=REDACTED&b=2"],
     ["/ws?wsTic%6Bet=one&wsTic%6bet=two", "/ws?wsTicket=REDACTED&wsTicket=REDACTED"],
+    ["/ws?wsTicket=one.'two&b=2", "/ws?wsTicket=REDACTED&b=2"],
+    ["/ws?wsTicket=one.<two>three&b=2", "/ws?wsTicket=REDACTED&b=2"],
     ["/ws?wsTicket=&b=2", "/ws?wsTicket=REDACTED&b=2"],
     ["next=%2Fws%3FwsTicket%3Dsecret", "next=%2Fws%3FwsTicket=REDACTED"],
     ["Error: GET /ws?wsTicket=secret\n  at x", "Error: GET /ws?wsTicket=REDACTED\n  at x"],

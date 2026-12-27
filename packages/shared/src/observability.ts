@@ -14,7 +14,10 @@ import { RotatingFileSink } from "./logging.ts";
 
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
 export type OtlpProtocol = typeof OtlpProtocol.Type;
-/** Every exported span is serialized here, so this is where export redaction happens. */
+/**
+ * Redacts WebSocket tickets from the traces it serializes. The server and desktop exporters use
+ * it. Relay client tracing (`relayTracing.ts`) is bundled for browsers and serializes on its own.
+ */
 export const otlpSerializationLayer = (protocol: OtlpProtocol) =>
   Layer.effect(
     OtlpSerialization.OtlpSerialization,
@@ -29,10 +32,10 @@ export const otlpSerializationLayer = (protocol: OtlpProtocol) =>
   );
 
 // Matches `wsTicket=<value>` with any character of the name, or the `=`, percent-encoded.
-// The value also ends at a quote or backslash so that serialized JSON stays valid. A real
-// ticket is base64url and holds none of those characters.
+// The value ends at `&`, `#` or whitespace, and also at `"` or a backslash so that serialized
+// JSON stays valid. Text after a raw `"` or backslash in a ticket is therefore not redacted.
 const WEBSOCKET_TICKET_PATTERN = new RegExp(
-  `${Array.from("wsTicket=", (char) => `(?:${char}|%${char.charCodeAt(0).toString(16)})`).join("")}[^&#\\s"'<>\\\\]*`,
+  `${Array.from("wsTicket=", (char) => `(?:${char}|%${char.charCodeAt(0).toString(16)})`).join("")}[^&#\\s"\\\\]*`,
   "gi",
 );
 

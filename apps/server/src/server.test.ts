@@ -5148,6 +5148,27 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             assert.equal(yield* status(`/ws?wsTicket=${rejectedTicket}`), 401);
             // Not an upgrade, so the request fails with an error that names its URL.
             assert.equal(yield* status(`/ws?wsTicket=${ticket}`), 400);
+            // Only the first two parts of a ticket are verified, so this one is accepted. Sent
+            // with node:http because URL parsing would encode the quote.
+            const { port: serverPort } = new URL(yield* getHttpServerUrl());
+            const quotedStatus = yield* Effect.promise(async () => {
+              const NodeHttp = await import("node:http");
+              return await new Promise<number | undefined>((resolve, reject) => {
+                NodeHttp.get(
+                  {
+                    host: "127.0.0.1",
+                    port: serverPort,
+                    path: `/ws?quoted=1&wsTicket=${ticket}.'${ticket}`,
+                    agent: false,
+                  },
+                  (response) => {
+                    response.resume();
+                    resolve(response.statusCode);
+                  },
+                ).on("error", reject);
+              });
+            });
+            assert.equal(quotedStatus, 400);
             const devicePath = `${DeviceService.DEVICE_HUB_ROUTE_PREFIX}/api/devices`;
             assert.equal(yield* status(`${devicePath}?wsTicket=${ticket}`), 503);
             assert.equal(yield* status(`${devicePath}?wsTicket=${rejectedTicket}`), 401);
@@ -5176,6 +5197,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           assert.isTrue(
             text.includes("GET /ws?wsTicket=REDACTED"),
             `${output} lost the request error`,
+          );
+          assert.isTrue(
+            text.includes("quoted=1&wsTicket=REDACTED"),
+            `${output} lost the quoted request`,
           );
           assert.isTrue(
             text.includes("/api/devices?wsTicket=REDACTED"),
