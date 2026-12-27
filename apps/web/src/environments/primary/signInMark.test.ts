@@ -56,6 +56,67 @@ describe("signInMark", () => {
     expect(other.isCurrent()).toBe(true);
   });
 
+  describe("when two tabs pair at the same time", () => {
+    function twoTabs() {
+      const load = browser();
+      const a = load();
+      const b = load();
+      const saved = sealSaved(a.page, "old");
+      return { load, a, b, saved, pairA: a.begin(), pairB: b.begin() };
+    }
+
+    it("keeps the accepted sign-in when the other tab's code is refused", () => {
+      for (const accepted of ["pairA", "pairB"] as const) {
+        const tabs = twoTabs();
+        tabs[accepted].accepted();
+        const paired = tabs.load().page;
+        tabs[accepted === "pairA" ? "pairB" : "pairA"].refused();
+
+        expect(tabs.load().page).toBe(paired);
+        expect(openSaved(tabs.load().page, tabs.saved)).toBeNull();
+        // Both open pages still know to load again.
+        expect(tabs.a.hasNewSignIn()).toBe(true);
+        expect(tabs.b.hasNewSignIn()).toBe(true);
+      }
+    });
+
+    it("keeps the accepted sign-in when the other code was refused first", () => {
+      for (const accepted of ["pairA", "pairB"] as const) {
+        const tabs = twoTabs();
+        tabs[accepted === "pairA" ? "pairB" : "pairA"].refused();
+        // The other code may still be accepted, so the earlier sign-in must wait.
+        expect(tabs.a.isCurrent()).toBe(false);
+        expect(tabs.b.isCurrent()).toBe(false);
+        expect(openSaved(tabs.load().page, tabs.saved)).toBeNull();
+
+        tabs[accepted].accepted();
+        expect(openSaved(tabs.load().page, tabs.saved)).toBeNull();
+        expect(tabs.a.hasNewSignIn()).toBe(true);
+        expect(tabs.b.hasNewSignIn()).toBe(true);
+      }
+    });
+
+    it("lets both tabs go on when both codes are refused, in either order", () => {
+      for (const first of ["pairA", "pairB"] as const) {
+        const tabs = twoTabs();
+        tabs[first].refused();
+        tabs[first === "pairA" ? "pairB" : "pairA"].refused();
+
+        expect(tabs.a.isCurrent()).toBe(true);
+        expect(tabs.b.isCurrent()).toBe(true);
+        expect(openSaved(tabs.load().page, tabs.saved)).toBe("old");
+      }
+    });
+
+    it("keeps old content hidden when one code gets no answer and the other is refused", () => {
+      const tabs = twoTabs();
+      tabs.pairB.refused();
+      const next = tabs.load();
+      expect(openSaved(next.page, tabs.saved)).toBeNull();
+      expect(next.isCurrent()).toBe(true);
+    });
+  });
+
   it("shows nothing saved when storage does not keep the mark", () => {
     const load = () => createSignInMark(() => ({ getItem: () => null, setItem: () => {} }));
     const page = load();

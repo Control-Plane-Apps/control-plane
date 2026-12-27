@@ -10,6 +10,17 @@ function newMark(): string {
   ).join("");
 }
 
+/** The mark while codes are being checked: each code's own mark, and the sign-in they may replace. */
+function pendingMark(codes: ReadonlyArray<string>, standing: string): string {
+  return `${PENDING}${codes.join(",")}|${standing}`;
+}
+
+function readPending(mark: string): { codes: ReadonlyArray<string>; standing: string } {
+  if (!mark.startsWith(PENDING)) return { codes: [], standing: mark };
+  const [codes = "", standing = newMark()] = mark.slice(PENDING.length).split("|");
+  return { codes: codes.split(","), standing };
+}
+
 /**
  * Tells one sign-in of this browser from the next, so content saved under an
  * earlier one never shows. The server does not say which session this is, but
@@ -68,13 +79,21 @@ export function createSignInMark(storage: () => MarkStorage) {
     },
     /** Call before sending a pairing code. Throws when the change cannot be kept. */
     begin() {
-      const before = read() ?? page;
+      const before = readPending(read() ?? page);
       const next = newMark();
-      write(`${PENDING}${next}`);
+      write(pendingMark([...before.codes, next], before.standing));
       return {
         accepted: () => write(next),
-        /** The server refused the code, so the earlier sign-in still stands. */
-        refused: () => write(before),
+        /**
+         * The server refused the code. The earlier sign-in stands again only if
+         * no other tab paired meanwhile and none is still waiting for an answer.
+         */
+        refused: () => {
+          const { codes, standing } = readPending(read() ?? page);
+          if (!codes.includes(next)) return;
+          const waiting = codes.filter((code) => code !== next);
+          write(waiting.length > 0 ? pendingMark(waiting, standing) : standing);
+        },
       };
     },
   };
