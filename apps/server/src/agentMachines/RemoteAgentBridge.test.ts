@@ -41,6 +41,7 @@ import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { projectRemoteAgent } from "./statusPlacements.ts";
 import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@cp/contracts";
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
+import { UNRECORDED_START_FAILURE_MS } from "./remoteAgentState.ts";
 import { agentDeliveryStartId, assignmentAnswer } from "../orchestration/agentProtocol.ts";
 import {
   RemoteAgentError,
@@ -2097,6 +2098,129 @@ describe("RemoteAgentBridge delivery", () => {
     );
   }
 
+  // An agent whose last session failed or went to sleep looks the same as one
+  // that could not start, until its machine starts the new turn.
+  for (const requiredModel of [undefined, "claude-opus-5-6"])
+    for (const status of ["error", "stopped"] as const)
+      for (const end of [
+        "runs",
+        "runs after a restart",
+        "leaves a failure",
+        "leaves nothing",
+        "is stopped",
+      ] as const)
+        it.effect(
+          `waits for a request to an agent whose session is ${status}${requiredModel ? " and has a model" : ""}: ${end}`,
+          () => {
+            const h = harness();
+            return h.run(
+              Effect.gen(function* () {
+                const { pollOnce } = yield* RemoteAgentBridge;
+                const store = yield* RemoteAgentStore;
+                const id = request().messageId;
+                const session = {
+                  threadId: ThreadId.make("remote-1"),
+                  status,
+                  providerName: "claudeAgent",
+                  runtimeMode: "approval-required" as const,
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                };
+                const asked = {
+                  id,
+                  role: "user",
+                  text: "Compare plans.",
+                  turnId: null,
+                  source: { kind: "agent", threadId: "coordinator", requiredModel },
+                };
+                const old = completedTurn("earlier");
+                yield* seed(
+                  h,
+                  {
+                    ...(requiredModel ? { requiredModel } : {}),
+                    inFlight: request({ baselineTurnId: "earlier" }),
+                  },
+                  { latestTurn: old, session, sessionStop: "idle" },
+                );
+                h.peer.details.set("remote-1", { messages: [asked] as never });
+                yield* TestClock.adjust("20 seconds");
+                yield* pollOnce;
+                yield* TestClock.adjust("90 seconds");
+                yield* pollOnce;
+                expect(h.pushes()).toEqual([]);
+
+                if (end === "runs after a restart") {
+                  h.peer.state.reachable = false;
+                  yield* pollOnce;
+                  h.peer.state.reachable = true;
+                  // It is back, and has not started the request yet.
+                  yield* TestClock.adjust("40 seconds");
+                  yield* pollOnce;
+                  expect(h.pushes()).toEqual([]);
+                }
+                if (end.startsWith("runs")) {
+                  h.peer.threads.set(
+                    "remote-1",
+                    makePeerThread("remote-1", {
+                      latestTurn: completedTurn("new"),
+                      session: { ...session, status: "ready" },
+                    }),
+                  );
+                  h.peer.details.set("remote-1", {
+                    messages: [
+                      asked,
+                      { id: "a1", role: "assistant", text: "Plan B wins.", turnId: "new" },
+                    ] as never,
+                    latestTurn: completedTurn("new"),
+                  });
+                }
+                if (end === "leaves a failure")
+                  h.peer.details.set("remote-1", {
+                    messages: [asked] as never,
+                    activities: [
+                      {
+                        kind: "provider.turn.start.failed",
+                        turnId: null,
+                        payload: {
+                          requestId: id,
+                          detail: "No such model.",
+                          refusedBeforeSend: true,
+                        },
+                      },
+                    ] as never,
+                  });
+                if (end === "is stopped")
+                  h.peer.threads.set(
+                    "remote-1",
+                    makePeerThread("remote-1", {
+                      latestTurn: old,
+                      session,
+                      sessionStop: "requested",
+                    }),
+                  );
+                if (end === "leaves nothing") yield* TestClock.adjust("31 seconds");
+                yield* pollOnce;
+                const told = h
+                  .pushes()
+                  .map((push) => push.type === "thread.message.user.append" && push.message.text);
+                expect(told).toHaveLength(1);
+                expect(told[0]).toContain(
+                  end.startsWith("runs")
+                    ? "Plan B wins."
+                    : end === "leaves a failure"
+                      ? "No such model."
+                      : "failed to start",
+                );
+                expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+                yield* TestClock.adjust("5 minutes");
+                yield* pollOnce;
+                expect(h.pushes()).toHaveLength(1);
+              }),
+            );
+          },
+        );
+
   for (const failing of [false, true]) {
     it.effect(`reports a failed start using ${failing ? "the shell error" : "peer detail"}`, () =>
       Effect.gen(function* () {
@@ -2134,6 +2258,12 @@ describe("RemoteAgentBridge delivery", () => {
               ] as never,
             });
             yield* bridge.pollOnce;
+            if (failing) {
+              // Without the detail nothing tells a failure from a start that is still due.
+              expect(h.enqueued).toEqual([]);
+              yield* TestClock.adjust(UNRECORDED_START_FAILURE_MS);
+              yield* bridge.pollOnce;
+            }
             const store = yield* RemoteAgentStore;
             const saved = Option.getOrThrow(yield* store.get("remote-1"));
             expect(saved.inFlight).toBeNull();

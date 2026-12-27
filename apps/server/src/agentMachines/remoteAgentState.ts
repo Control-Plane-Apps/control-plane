@@ -97,12 +97,23 @@ export type RequestVerdict =
   | {
       readonly kind: "done";
       readonly outcome: AgentResultOutcome;
-      /** The request never became a turn: the caller looks for the start failure's detail. */
+      /**
+       * No turn took the request and its session is down. The caller looks for the
+       * recorded failure, and waits `UNRECORDED_START_FAILURE_MS` when there is none.
+       */
       readonly startFailure: boolean;
     };
 
 /** A stopped session with no turn this soon after the send may still be starting. */
 export const REMOTE_START_GRACE_MS = 15_000;
+
+/**
+ * How long a request may show a session that is down, with no turn, before it
+ * counts as failed to start when its machine recorded no failure and no Stop.
+ * That machine may still be about to start it: the session of an earlier turn
+ * stays down until then, and so does every session right after a restart.
+ */
+export const UNRECORDED_START_FAILURE_MS = 2 * 60_000;
 
 /** How long a repeated request waits for a turn that the peer's thread no longer shows. */
 export const REPEATED_REQUEST_GRACE_MS = 2 * 60_000;

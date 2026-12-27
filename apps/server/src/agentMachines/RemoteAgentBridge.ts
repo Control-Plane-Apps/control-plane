@@ -80,6 +80,7 @@ import {
   assignedStartRefusal,
   isThreadBusy,
   judgeRequest,
+  UNRECORDED_START_FAILURE_MS,
   remotePhase,
   remoteResultText,
   resumedResult,
@@ -614,6 +615,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   // Start the grace period at the first missed read, even for a long-running turn.
   const detailWaits = new Map<string, { since: number; notified: boolean; cursor?: string }>();
+  /** By agent: since when its request looks as if it failed to start, with nothing recorded. */
+  const startWaits = new Map<string, { messageId: string; since: number }>();
 
   const finishRequest = Effect.fn("RemoteAgentBridge.finishRequest")(function* (
     record: RemoteAgentRecord,
@@ -1642,6 +1645,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       backoffMs.set(machineId, wait);
       nextPollAt.set(machineId, now + wait);
       for (const record of records) {
+        // It may come back from a restart, with the request still to start.
+        startWaits.delete(record.threadId);
         if (record.handoff || record.stoppingAt) continue;
         yield* Effect.yieldNow;
         const outageConfirmed = (current: RemoteAgentRecord) =>
@@ -1824,6 +1829,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               sentAgeMs: now - toMs(request.sentAt),
               repeated: request.repeated,
             });
+      const unstarted =
+        verdict?.kind === "done" &&
+        verdict.startFailure &&
+        !request?.suppressed &&
+        !request?.noResult;
+      if (!unstarted || !request) startWaits.delete(record.threadId);
+      else if (startWaits.get(record.threadId)?.messageId !== request.messageId)
+        startWaits.set(record.threadId, { messageId: request.messageId, since: now });
       // The shell just answered, so the machine is reachable. A reply that cannot
       // be verified yet stays in flight and is reported to the recipient by
       // finishRequest; it must not read as "stale", which every client shows as Offline.
@@ -1837,7 +1850,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           : remotePhase({
               thread,
               reachable: true,
-              requestPending: verdict !== null && verdict.kind === "waiting",
+              requestPending: verdict !== null && (verdict.kind === "waiting" || unstarted),
             }),
         thread.updatedAt,
       );
@@ -1873,21 +1886,33 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               return;
             if (
               verdict?.kind === "done" &&
-              (!verdict.startFailure ||
-                !current.requiredModel ||
-                current.inFlight.suppressed ||
-                current.inFlight.noResult)
+              (!verdict.startFailure || current.inFlight.suppressed || current.inFlight.noResult)
             )
               return yield* finishRequest(current, thread, verdict);
+            const since = startWaits.get(current.threadId)?.since ?? now;
+            const expired = now - since >= UNRECORDED_START_FAILURE_MS;
             const detail = Option.getOrNull(
               yield* machines
                 .thread(current.machineId, current.threadId, 2)
                 .pipe(Effect.orElseSucceed(() => Option.none())),
             );
-            if (!detail || detail.page?.agentTurns?.some((t) => t.requestId === request.messageId))
-              return;
-            const refusal = assignedStartRefusal(current, detail.thread);
-            if (!refusal) return;
+            const own = detail?.page?.agentTurns?.find((t) => t.requestId === request.messageId);
+            // A failed start can be listed as a turn that ended in an error.
+            if (own && (own.state !== "error" || !unstarted)) return;
+            const refusal = detail && !own && assignedStartRefusal(current, detail.thread);
+            if (!refusal) {
+              if (verdict?.kind !== "done") return;
+              const recorded =
+                sessionHalt(thread) === "stopped" ||
+                (detail &&
+                  !current.requiredModel &&
+                  remoteStartFailureDetail({
+                    activities: detail.thread.activities,
+                    requestMessageId: request.messageId,
+                  }) !== null);
+              if (!recorded && !expired) return;
+              return yield* finishRequest(current, thread, verdict, detail ?? undefined);
+            }
             return yield* finishRequest(
               current,
               thread,
