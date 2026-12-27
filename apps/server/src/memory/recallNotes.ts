@@ -30,12 +30,12 @@ const sameText = (a: Described, b: Described) =>
   a.memory.body.trim() === b.memory.body.trim() &&
   a.memory.design === b.memory.design;
 
+const replaces = (a: Described, b: Described) => a.memory.supersedes.includes(b.memory.id);
+
 /** Guessed from titles and what each one replaced, so a pair can still be compatible. */
 function mayConflict(a: Described, b: Described) {
   if (a.title.toLowerCase() === b.title.toLowerCase()) return true;
-  const [replacedByA, replacedByB] = [a.memory.supersedes, b.memory.supersedes];
-  if (replacedByA.includes(b.memory.id) || replacedByB.includes(a.memory.id)) return true;
-  if (replacedByA.some((id) => replacedByB.includes(id))) return true;
+  if (a.memory.supersedes.some((id) => b.memory.supersedes.includes(id))) return true;
   let shared = 0;
   for (const word of a.words) if (b.words.has(word)) shared++;
   return shared >= 2 && shared * 2 >= Math.max(a.words.size, b.words.size);
@@ -61,9 +61,11 @@ export function recallNotes(
     const conflicts: string[] = [];
     for (const other of all.values()) {
       if (done.has(other.memory)) continue;
+      const conflict = `Possible conflict: ${own.label} | ${other.label}, ${other.title}`;
       if (sameText(own, other)) copies.push(`Same text: ${own.label} | ${other.label}`);
-      else if (mayConflict(own, other))
-        conflicts.push(`Possible conflict: ${own.label} | ${other.label}, ${other.title}`);
+      // One names the other as replaced, yet both are live: the likeliest conflict.
+      else if (replaces(own, other) || replaces(other, own)) conflicts.unshift(conflict);
+      else if (mayConflict(own, other)) conflicts.push(conflict);
     }
     const more = conflicts.length - MAX_CONFLICTS;
     for (const note of [

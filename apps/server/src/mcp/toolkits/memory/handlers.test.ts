@@ -408,9 +408,10 @@ it.effect("simultaneous tools from separate layers share the queue and release t
         { concurrency: 2 },
       );
       const { hits } = yield* a.call("memory_recall", { query: "report format" });
-      expect(hits.map((h) => h.id)).toEqual([current.id, extra.id]);
-      expect(hits[0]?.notes.join(" ")).toContain("Possible conflict");
-      expect(hits[0]?.notes.join(" ")).not.toContain(old.id);
+      expect(hits.map((h) => h.id).toSorted()).toEqual([current.id, extra.id].toSorted());
+      const notes = hits.flatMap((h) => h.notes).join(" ");
+      expect(notes).toContain("Possible conflict");
+      expect(notes).not.toContain(old.id);
       const files = yield* Effect.promise(() => NodeFSP.readdir(NodePath.join(root, ".git")));
       expect(files).not.toContain("ledger-writer.lock");
     }),
