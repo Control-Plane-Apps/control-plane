@@ -189,6 +189,15 @@ describe("createStartupCheck", () => {
     expect(start({ savedUnder: "same", mark: "same" }).check.begin(SERVER)).toBe(true);
   });
 
+  it("waits for the server, then works, when a pairing never finished", async () => {
+    const run = start({ savedUnder: "pending:code|old", mark: "pending:code|old" });
+    expect(run.check.begin(SERVER)).toBe(false);
+    expect(run.states).toEqual([]);
+    run.check.signInChecked(SIGNED_IN);
+    run.check.identified(SERVER, HOME);
+    await run.check.allowed();
+  });
+
   it("hides a device revoked while the app was closed once the server says so", async () => {
     let answer: (result: typeof SIGNED_OUT) => void = () => {};
     const run = start({ signIn: () => new Promise((resolve) => (answer = resolve)) });

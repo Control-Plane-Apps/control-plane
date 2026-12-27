@@ -7,6 +7,7 @@ import {
   type RememberedPrimary,
   type RememberedPrimaryStorage,
 } from "./rememberedPrimary";
+import { isPendingMark } from "./signInMark";
 
 /**
  * - `off`: nothing remembered, so startup waits for the server.
@@ -106,7 +107,7 @@ export function createStartupCheck<G extends SignIn>(deps: {
     begin(server: string): boolean {
       if (state.phase !== "off") return state.phase === "checking";
       // The sign-in already settled the ordinary way in this page.
-      if (signedIn) return false;
+      if (signedIn || isPendingMark(deps.signIn)) return false;
       const saved = readRememberedPrimary(deps.storage());
       if (saved === null || saved.server !== server || saved.signIn !== deps.signIn) return false;
       remembered = saved;

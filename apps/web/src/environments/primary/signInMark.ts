@@ -15,6 +15,11 @@ function pendingMark(codes: ReadonlyArray<string>, standing: string): string {
   return `${PENDING}${codes.join(",")}|${standing}`;
 }
 
+/** A page under such a mark cannot tell which sign-in it has, so it opens nothing saved. */
+export function isPendingMark(mark: string): boolean {
+  return mark.startsWith(PENDING);
+}
+
 function readPending(mark: string): { codes: ReadonlyArray<string>; standing: string } {
   if (!mark.startsWith(PENDING)) return { codes: [], standing: mark };
   const [codes = "", standing = newMark()] = mark.slice(PENDING.length).split("|");
@@ -108,6 +113,7 @@ export function sealSaved(mark: string, value: string): unknown {
 
 /** The saved value, or null unless it is known to belong to this sign-in. */
 export function openSaved(mark: string, saved: unknown): string | null {
+  if (isPendingMark(mark)) return null;
   if (typeof saved !== "object" || saved === null) return null;
   if (!("signIn" in saved) || !("value" in saved)) return null;
   return saved.signIn === mark && typeof saved.value === "string" ? saved.value : null;

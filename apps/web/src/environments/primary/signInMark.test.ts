@@ -160,6 +160,26 @@ describe("signInMark", () => {
     expect(openSaved(load().page, saved)).toBeNull();
   });
 
+  it("opens nothing saved while waiting when the tab closes before the accepted answer", () => {
+    const load = browser();
+    load().begin();
+    // Still the earlier session: the page loads and saves during the wait.
+    const waiting = load();
+    const saved = sealSaved(waiting.page, "saved during the wait");
+    // The code was accepted, but its tab is gone. The next load has the new session.
+    const next = load();
+    expect(openSaved(next.page, saved)).toBeNull();
+    // It still connects and loads from the server.
+    expect(next.isCurrent()).toBe(true);
+    expect(next.hasNewSignIn()).toBe(false);
+
+    // A new pairing ends the state.
+    next.begin().accepted();
+    const paired = load();
+    expect(openSaved(paired.page, saved)).toBeNull();
+    expect(openSaved(paired.page, sealSaved(paired.page, "new"))).toBe("new");
+  });
+
   it("shows nothing saved when storage is blocked", () => {
     const load = () =>
       createSignInMark(() => {
