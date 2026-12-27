@@ -5240,8 +5240,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             const json = (body: unknown): RequestInit => ({
               method: "POST",
               headers: { cookie, "content-type": "application/json" },
-              // @effect-diagnostics-next-line preferSchemaOverJson:off
-              body: JSON.stringify(body),
+              body: jsonRequestBody(body),
             });
             // Same claims, wrong signature.
             const forge = (url: string) =>
