@@ -1,0 +1,366 @@
+:root {
+  color-scheme: light dark;
+  --screen: light-dark(#fcfcfc, #0d0d0d);
+  --card: light-dark(#ffffff, #1b1b1b);
+  --subtle: light-dark(#f2f2f2, #262626);
+  --foreground: light-dark(#0d0d0d, #f2f2f2);
+  --muted: light-dark(#6e6e6e, #a3a3a3);
+  --border: light-dark(#ececec, #262626);
+  --primary: light-dark(#0d0d0d, #f2f2f2);
+  --primary-foreground: light-dark(#ffffff, #0d0d0d);
+  --backdrop: light-dark(rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0.48));
+  --agent: light-dark(#1f6feb, #5b9bff);
+}
+* {
+  box-sizing: border-box;
+  margin: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+[hidden] {
+  display: none !important;
+}
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--screen);
+  color: var(--foreground);
+  font:
+    16px/1.4 -apple-system,
+    system-ui,
+    sans-serif;
+  -webkit-text-size-adjust: 100%;
+  -webkit-user-select: none;
+  user-select: none;
+}
+main {
+  position: fixed;
+  inset: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+button,
+.primary {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 999px;
+  min-height: 44px;
+  touch-action: manipulation;
+}
+button:active {
+  opacity: 0.6;
+}
+button:disabled {
+  opacity: 0.35;
+}
+button.plain,
+.primary {
+  padding: 0 18px;
+  background: var(--subtle);
+  font-size: 15px;
+  font-weight: 500;
+}
+.primary {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+button.icon {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  padding: 0;
+}
+svg {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.strip {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.strip span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.strip button {
+  flex: none;
+  min-height: 34px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+.stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--subtle);
+}
+canvas {
+  position: absolute;
+  inset: 0 auto auto 0;
+  transform-origin: 0 0;
+  touch-action: none;
+}
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px;
+  background: var(--screen);
+  text-align: center;
+}
+.overlay button {
+  margin-top: 12px;
+}
+h2 {
+  font-size: 18px;
+  font-weight: 600;
+}
+p,
+small {
+  color: var(--muted);
+  font-size: 15px;
+}
+.agent-dot {
+  position: absolute;
+  inset: -7px auto auto -7px;
+  width: 14px;
+  height: 14px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: var(--agent);
+  pointer-events: none;
+}
+/* Has to stay on screen and drawn, or iOS offers no saved passwords. */
+.typing {
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0.01;
+  pointer-events: none;
+}
+.typing > *,
+.offscreen {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 24px;
+  border: 0;
+  padding: 0;
+  font-size: 16px;
+  caret-color: transparent;
+  resize: none;
+}
+.bar,
+.keys {
+  display: flex;
+  align-items: center;
+  padding: 4px 4px;
+  border-top: 1px solid var(--border);
+  background: var(--screen);
+}
+.keys {
+  gap: 6px;
+  padding: 4px 8px;
+  overflow-x: auto;
+}
+.keys button {
+  flex: 1 0 auto;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0 10px;
+}
+.pill {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  border-radius: 999px;
+  background: var(--subtle);
+}
+.address {
+  flex: 1;
+  min-width: 0;
+  padding: 0 0 0 14px;
+  text-align: left;
+}
+.address span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+.pill .reload {
+  flex-basis: 40px;
+}
+.pill svg {
+  width: 17px;
+  height: 17px;
+}
+.tabs::before {
+  content: "";
+  position: absolute;
+  width: 22px;
+  height: 22px;
+  border: 2px solid currentColor;
+  border-radius: 6px;
+}
+.tabs {
+  position: relative;
+  font-size: 12px;
+  font-weight: 600;
+}
+.edit {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  padding: 0 4px;
+}
+.field {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--card);
+  color: var(--foreground);
+  font: inherit;
+  resize: none;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.shade {
+  position: absolute;
+  inset: 0;
+  background: var(--backdrop);
+}
+.sheet {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 85%;
+  padding: 20px 16px 16px;
+  overflow-y: auto;
+  border-radius: 22px 22px 0 0;
+  background: var(--card);
+}
+.sheet form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.sheet ul {
+  padding: 0;
+  list-style: none;
+}
+.sheet li {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+}
+.sheet li:last-child {
+  border-bottom: 0;
+}
+.row {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  padding: 10px 32px 10px 4px;
+  border-radius: 0;
+  text-align: left;
+}
+.row b,
+.row small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row b {
+  font-weight: 400;
+}
+.current b {
+  font-weight: 600;
+}
+.row small,
+.message small {
+  font-size: 13px;
+}
+.row svg {
+  position: absolute;
+  inset: calc(50% - 10px) 4px auto auto;
+  width: 20px;
+  height: 20px;
+}
+.message {
+  max-height: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--foreground);
+  white-space: pre-wrap;
+}
+.message small {
+  display: block;
+}
+.actions {
+  display: flex;
+  gap: 8px;
+}
+.actions > * {
+  display: grid;
+  flex: 1;
+  place-items: center;
+}
+.actions label input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+progress {
+  width: 100%;
+  accent-color: var(--primary);
+}
+.toast {
+  position: absolute;
+  inset: auto 16px 72px;
+  width: fit-content;
+  margin: 0 auto;
+  padding: 10px 16px;
+  border-radius: 18px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+.cover {
+  position: fixed;
+  inset: 0;
+  background: var(--screen);
+}
