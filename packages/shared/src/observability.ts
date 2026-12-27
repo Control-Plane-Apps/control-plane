@@ -2,6 +2,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as Exit from "effect/Exit";
 import * as ExitRuntime from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
@@ -13,8 +14,46 @@ import { RotatingFileSink } from "./logging.ts";
 
 export const OtlpProtocol = Schema.Literals(["http/json", "http/protobuf"]);
 export type OtlpProtocol = typeof OtlpProtocol.Type;
+/** Every exported span is serialized here, so this is where export redaction happens. */
 export const otlpSerializationLayer = (protocol: OtlpProtocol) =>
-  protocol === "http/protobuf" ? OtlpSerialization.layerProtobuf : OtlpSerialization.layerJson;
+  Layer.effect(
+    OtlpSerialization.OtlpSerialization,
+    Effect.map(OtlpSerialization.OtlpSerialization, (serialization) => ({
+      ...serialization,
+      traces: (data) => serialization.traces(redactTraceData(data)),
+    })),
+  ).pipe(
+    Layer.provide(
+      protocol === "http/protobuf" ? OtlpSerialization.layerProtobuf : OtlpSerialization.layerJson,
+    ),
+  );
+
+// Matches `wsTicket=<value>` with any character of the name, or the `=`, percent-encoded.
+// The value also ends at a quote or backslash so that serialized JSON stays valid. A real
+// ticket is base64url and holds none of those characters.
+const WEBSOCKET_TICKET_PATTERN = new RegExp(
+  `${Array.from("wsTicket=", (char) => `(?:${char}|%${char.charCodeAt(0).toString(16)})`).join("")}[^&#\\s"'<>\\\\]*`,
+  "gi",
+);
+
+/**
+ * Removes the WebSocket ticket from any text that holds a request URL. Clients that cannot set
+ * headers send the ticket in the query, and Effect copies the URL into `url.full`, `url.query`
+ * and the message of every request error, so redacting named attributes is not enough.
+ */
+export function redactWebSocketTicket(text: string): string {
+  return text.replace(WEBSOCKET_TICKET_PATTERN, "wsTicket=REDACTED");
+}
+
+function redactTraceData<T>(value: T): T;
+function redactTraceData(value: unknown): unknown {
+  if (typeof value === "string") return redactWebSocketTicket(value);
+  if (Array.isArray(value)) return value.map((entry) => redactTraceData(entry));
+  if (!isPlainObject(value) || ArrayBuffer.isView(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, redactTraceData(entry)]),
+  );
+}
 
 const FLUSH_BUFFER_THRESHOLD = 256;
 const textEncoder = new TextEncoder();
@@ -472,7 +511,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
     filePath: options.filePath,
     push(record) {
       try {
-        buffer.push(`${JSON.stringify(record)}\n`);
+        buffer.push(`${redactWebSocketTicket(JSON.stringify(record))}\n`);
         if (buffer.length >= FLUSH_BUFFER_THRESHOLD) {
           flushUnsafe();
         }

@@ -19,6 +19,7 @@ import {
   errorTag,
   makeLocalFileTracer,
   makeTraceSink,
+  redactWebSocketTicket,
   type TraceRecord,
   type TraceSinkFlushStats,
   OtlpHeadersFromString,
@@ -135,6 +136,22 @@ describe("truncateTraceAttributes", () => {
   it("returns the same reference when nothing exceeds the limits", () => {
     const attributes = { short: "ok", nested: { fine: "also ok" } };
     assert.equal(truncateTraceAttributes(attributes), attributes);
+  });
+});
+
+describe("redactWebSocketTicket", () => {
+  it.each([
+    ["wsTicket=a.b-c_d", "wsTicket=REDACTED"],
+    ["/ws?a=1&wsTicket=secret&b=2#c", "/ws?a=1&wsTicket=REDACTED&b=2#c"],
+    ["/ws?%77%73Ticke%74=secret&b=2", "/ws?wsTicket=REDACTED&b=2"],
+    ["/ws?wsTic%6Bet=one&wsTic%6bet=two", "/ws?wsTicket=REDACTED&wsTicket=REDACTED"],
+    ["/ws?wsTicket=&b=2", "/ws?wsTicket=REDACTED&b=2"],
+    ["next=%2Fws%3FwsTicket%3Dsecret", "next=%2Fws%3FwsTicket=REDACTED"],
+    ["Error: GET /ws?wsTicket=secret\n  at x", "Error: GET /ws?wsTicket=REDACTED\n  at x"],
+    ['{"url":"/ws?wsTicket=secret","ok":true}', '{"url":"/ws?wsTicket=REDACTED","ok":true}'],
+    ["/api/auth/websocket-ticket?a=1", "/api/auth/websocket-ticket?a=1"],
+  ])("rewrites %s", (input, expected) => {
+    assert.equal(redactWebSocketTicket(input), expected);
   });
 });
 

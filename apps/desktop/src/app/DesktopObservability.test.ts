@@ -1,3 +1,4 @@
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -166,6 +167,9 @@ describe("DesktopObservability", () => {
         Effect.provide(DesktopObservability.layer.pipe(Layer.provideMerge(environmentLayer))),
       );
 
+      if (HostProcessPlatform.defaultValue() !== "win32") {
+        assert.equal((yield* fileSystem.stat(logPath)).mode & 0o777, 0o600);
+      }
       const log = yield* fileSystem.readFileString(logPath);
       const lines = log.trimEnd().split("\n");
       const start = yield* decodeDesktopBackendChildLogRecord(lines[0] ?? "");

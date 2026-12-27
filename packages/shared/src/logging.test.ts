@@ -151,6 +151,27 @@ describe("RotatingFileSink", () => {
     expect(NodeFS.readFileSync(filePath, "utf8")).toBe("oversized");
   });
 
+  it.skipIf(windowsHost)(
+    "creates owner-only files, keeps that through rotation, and leaves existing files alone",
+    () => {
+      const mode = (path: string) => NodeFS.statSync(path).mode & 0o777;
+      const filePath = NodePath.join(makeTempDirectory(), "log.ndjson");
+      NodeFS.writeFileSync(filePath, "a");
+      NodeFS.chmodSync(filePath, 0o644);
+      const sink = new RotatingFileSink({ filePath, maxBytes: 2, maxFiles: 2, throwOnError: true });
+
+      sink.write("b");
+      expect(mode(filePath)).toBe(0o644);
+      sink.write("cc");
+      expect(mode(filePath)).toBe(0o600);
+      expect(mode(`${filePath}.1`)).toBe(0o644);
+      sink.write("dd");
+      expect(mode(filePath)).toBe(0o600);
+      expect(mode(`${filePath}.1`)).toBe(0o600);
+      expect(mode(`${filePath}.2`)).toBe(0o644);
+    },
+  );
+
   it("preserves backup pruning failures", () => {
     const directory = makeTempDirectory();
     const filePath = NodePath.join(directory, "log.ndjson");

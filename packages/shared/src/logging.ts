@@ -91,7 +91,8 @@ export class RotatingFileSink {
         this.rotate();
       }
 
-      NodeFS.appendFileSync(this.filePath, buffer);
+      // Applies only when this creates the file. Rotation renames, so backups keep the mode.
+      NodeFS.appendFileSync(this.filePath, buffer, { mode: 0o600 });
       this.currentSize += buffer.length;
     } catch (cause) {
       if (isRotatingFileSinkError(cause)) {
