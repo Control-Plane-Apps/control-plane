@@ -1,23 +1,44 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
+import * as NodeUtil from "node:util";
 
 export class LedgerLockedError extends Error {
   readonly holder: string;
   constructor(holder: string) {
-    super(`Another Memory Ledger writer holds the lock (${holder}).`);
+    super(
+      `Another Memory Ledger writer holds the lock (${holder}). If no other Control Plane is running on this machine, restart the machine and try again.`,
+    );
     this.holder = holder;
     this.name = "LedgerLockedError";
   }
 }
 
 const TORN_WRITE_MS = 10_000;
+/** How far a process start and a file time may disagree before the order is trusted. */
+const CLOCK_SLACK_MS = 60_000;
 // Longer than an older version takes between reading a dead owner and removing its marker.
 const OLD_RECOVERY_MS = 100;
+
+/** When a running process started, or null when the system doesn't say. */
+async function startedAt(pid: number) {
+  try {
+    const { stdout } = await NodeUtil.promisify(NodeChildProcess.execFile)(
+      "ps",
+      ["-p", String(pid), "-o", "lstart="],
+      { env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, timeout: 2000 },
+    );
+    const at = Date.parse(`${stdout.trim()} UTC`);
+    return Number.isNaN(at) ? null : at;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Whether a marker's owner is gone. Only asked while holding the guard.
@@ -26,9 +47,9 @@ const OLD_RECOVERY_MS = 100;
  * system drops the guard when a process dies, so a marker with a token is left over
  * whatever the host name, boot or pid now says. Older versions write only a pid and a
  * host name. The host name changes with the network and each machine has its own
- * ledger, so the pid alone decides.
+ * ledger, so the process with that pid decides.
  */
-function abandoned(text: string, writtenAtMs: number) {
+async function abandoned(text: string, writtenAtMs: number) {
   let owner: { pid?: unknown; token?: unknown } | null;
   try {
     owner = JSON.parse(text);
@@ -48,8 +69,9 @@ function abandoned(text: string, writtenAtMs: number) {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
-  // In use, but by a later process when the marker is from before this boot.
-  return writtenAtMs < Date.now() - NodeOS.uptime() * 1000 - TORN_WRITE_MS;
+  // In use, but by a later process when that one started after the marker was written.
+  const started = await startedAt(pid);
+  return started !== null && started > writtenAtMs + CLOCK_SLACK_MS;
 }
 
 /**
@@ -96,7 +118,7 @@ export async function acquireWriterLock(root: string) {
     };
     const prior = await inspect();
     if (prior) {
-      if (!abandoned(prior.text, Number(prior.stat.mtimeMs)) || !(await same(prior)))
+      if (!(await abandoned(prior.text, Number(prior.stat.mtimeMs))) || !(await same(prior)))
         throw new LedgerLockedError(prior.text);
       await NodeFSP.unlink(path);
     }

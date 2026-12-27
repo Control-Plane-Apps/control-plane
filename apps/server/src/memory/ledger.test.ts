@@ -531,7 +531,8 @@ describe("writer leases", () => {
   it("clears a lock nobody can still hold", async () => {
     await writer.close();
     const token = "left-by-a-version-with-the-guard";
-    const beforeBoot = NodeOS.uptime() * 1000 + 60_000;
+    // Written well before the process that has its pid now started.
+    const reused = process.uptime() * 1000 + 24 * 3_600_000;
     for (const [holder, ageMs] of [
       // The guard is free, so the pid being in use again means nothing.
       [JSON.stringify({ pid: process.ppid, host: "elsewhere", token })],
@@ -539,7 +540,7 @@ describe("writer leases", () => {
       [JSON.stringify({ pid: deadPid(), host: NodeOS.hostname() })],
       [JSON.stringify({ pid: deadPid(), host: "previous.local" })],
       [JSON.stringify({ pid: process.pid, host: NodeOS.hostname() })],
-      [JSON.stringify({ pid: process.ppid, host: NodeOS.hostname() }), beforeBoot],
+      [JSON.stringify({ pid: process.ppid, host: "previous.local" }), reused],
       ["{"],
     ] as const) {
       await leave(holder, ageMs);
