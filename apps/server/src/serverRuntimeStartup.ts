@@ -1,6 +1,10 @@
 import { AGENT_FIRST_MESSAGE_PREFIX, MANAGER_PHASE_PREFIX } from "./orchestration/agentProtocol.ts";
 import { managerPhases } from "./orchestration/managerPhases.ts";
-import { restartAllowedByStop, restartAuthorization } from "./orchestration/restartStop.ts";
+import {
+  ENDED_BY_RESTART,
+  restartAllowedByStop,
+  restartAuthorization,
+} from "./orchestration/restartStop.ts";
 import { OrchestrationCommandInvariantError } from "./orchestration/Errors.ts";
 import { RemoteAgentStore } from "./agentMachines/RemoteAgentStore.ts";
 import { ThreadBackgroundLivenessService } from "./orchestration/ThreadBackgroundLiveness.ts";
@@ -355,12 +359,6 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
     Effect.withSpan(`server.startup.${phase}`),
   );
 
-const ORPHANED_PROVIDER_SESSION_ERROR =
-  "Provider session did not survive a server restart. Send a new message to continue.";
-const INTERRUPTED_CONTINUATION_ERROR =
-  "The server stopped again while it continued this turn, so the turn may not be finished. Check what was done, then send a new message to continue.";
-const UNSTARTED_CONTINUATION_ERROR =
-  "This turn did not start again after the server restart. Send a new message to continue.";
 /** Longer than a provider session may take to start, so only a lost continuation gets here. */
 const CONTINUATION_START_LIMIT = "10 minutes";
 const SERVER_UPDATE_CONTINUATION_KEY = "continueAfterServerUpdate";
@@ -693,7 +691,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           threadId: thread.id,
           confirmed: prior.resumed !== null,
         });
-        yield* settleAsError(INTERRUPTED_CONTINUATION_ERROR);
+        yield* settleAsError(ENDED_BY_RESTART.interrupted);
         continue;
       }
       const transition = (stopped: boolean) =>
@@ -763,7 +761,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           threadId: thread.id,
           cause: prepared.cause,
         });
-        yield* settleAsError(ORPHANED_PROVIDER_SESSION_ERROR);
+        yield* settleAsError(ENDED_BY_RESTART.orphaned);
         continue;
       }
 
@@ -788,7 +786,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
             AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
               AND stream_id=${thread.id} AND sequence>${snapshotSequence}
               AND event_type IN ('thread.session-stop-requested','thread.session-set','thread.turn-start-requested'))`;
-        if (untouched) yield* settleAsError(ORPHANED_PROVIDER_SESSION_ERROR);
+        if (untouched) yield* settleAsError(ENDED_BY_RESTART.orphaned);
         continue;
       }
       yield* forkParked(
@@ -936,9 +934,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               threadId: thread.id,
               cause: continuationExit.cause,
             });
-            yield* settleAsError(
-              "Could not continue this thread after the server restart. Send a new message to continue.",
-            ).pipe(Effect.ignoreCause);
+            yield* settleAsError(ENDED_BY_RESTART.failed).pipe(Effect.ignoreCause);
           }).pipe(Effect.forkChild);
 
           // Neither a new turn nor a failure: end it, or its result and every
@@ -991,7 +987,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           yield* providerService
             .stopSession({ threadId: thread.id })
             .pipe(Effect.timeoutOption("30 seconds"), Effect.ignoreCause({ log: true }));
-          if (yield* unstarted) yield* settleAsError(UNSTARTED_CONTINUATION_ERROR);
+          if (yield* unstarted) yield* settleAsError(ENDED_BY_RESTART.unstarted);
         }).pipe(
           Effect.catchCause((cause) =>
             Cause.hasInterrupts(cause)
@@ -1006,7 +1002,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
       continue;
     }
 
-    yield* settleAsError(ORPHANED_PROVIDER_SESSION_ERROR);
+    yield* settleAsError(ENDED_BY_RESTART.orphaned);
   }
 }).pipe(
   Effect.catchCause((cause) =>

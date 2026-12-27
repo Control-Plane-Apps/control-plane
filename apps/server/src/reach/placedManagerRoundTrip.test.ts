@@ -49,6 +49,7 @@ import {
   RemoteAgentsLocalOnly,
   TEST_NOW,
 } from "../agentMachines/testFixtures.ts";
+import { ENDED_BY_RESTART } from "../orchestration/restartStop.ts";
 import { ServerShutdown } from "../serverShutdown.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
@@ -5424,6 +5425,7 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
     status: "running" | "ready" | "starting" | "stopped" | "interrupted" | "error" = turn
       ? "running"
       : "ready",
+    lastError: string | null = null,
   ) =>
     Effect.gen(function* () {
       const createdAt = yield* tick;
@@ -5439,7 +5441,7 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
           providerInstanceId: codex,
           runtimeMode: "approval-required",
           activeTurnId: turn ? TurnId.make(turn) : null,
-          lastError: null,
+          lastError,
           updatedAt: createdAt,
         },
       });
@@ -6102,6 +6104,33 @@ for (const cut of ["before it left", "before it left, known", "on its way", "arr
         );
       },
     );
+
+for (const lastError of [...Object.values(ENDED_BY_RESTART), "The provider failed."])
+  it.effect(`an instruction on its way is reported once its turn cannot go on (${lastError})`, () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        home.link.race.next = dead;
+        yield* cutSend(home, worker, "send");
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* home.session(coordinator, "home", null, "error", lastError);
+        const told = Effect.map(home.messages(coordinator, "home", WORDS), (all) => all.length);
+        for (let i = 0; i < 3; i++) {
+          yield* home.poll;
+          yield* TestClock.adjust("3 seconds");
+        }
+        // A turn that failed in a running server may still turn out to have completed.
+        expect(yield* told).toBe(lastError === "The provider failed." ? 0 : 1);
+        for (let i = 0; i < 4; i++) {
+          yield* TestClock.adjust("2 minutes");
+          yield* home.poll;
+        }
+        expect(yield* told).toBe(1);
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
+      }, Effect.orDie),
+    ),
+  );
 
 it.effect("a send that was cut off more than a day ago is reported and not sent", () =>
   acrossKill(

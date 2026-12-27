@@ -1,6 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { SqlClient } from "effect/unstable/sql/SqlClient";
+import { ENDED_BY_RESTART } from "./restartStop.ts";
 import { sessionStopReason } from "./sessionStop.ts";
 
 /**
@@ -34,7 +35,10 @@ const REFUSALS = {
   unverifiable: { final: true, detail: "Cannot verify the original coordinator instruction." },
 } as const;
 
-/** How long a failed turn without a checkpoint may still turn out to have completed. */
+/**
+ * How long a turn that failed while the server runs, without a checkpoint, may still turn
+ * out to have completed. One that a restart ended cannot, so it is over at once.
+ */
 const TURN_SETTLE_MS = 5 * 60_000;
 
 export type InstructionRefusal = { readonly final: boolean; readonly detail: string };
@@ -67,7 +71,8 @@ export const instructionRefusal = Effect.fnUntraced(function* (
      WHEN EXISTS (SELECT 1 FROM projection_turns newer WHERE newer.thread_id=t.thread_id
          AND newer.row_id>t.row_id AND newer.turn_id IS NOT NULL)
        OR (s.active_turn_id IS NOT t.turn_id
-         AND (t.state='interrupted' OR t.checkpoint_status IN ('ready','error')))
+         AND (t.state='interrupted' OR t.checkpoint_status IN ('ready','error')
+           OR (s.status='error' AND s.last_error IN ${sql.in(Object.values(ENDED_BY_RESTART))})))
        OR (s.active_turn_id IS NOT t.turn_id AND s.status NOT IN ('starting','running')
          AND s.updated_at<${settledBefore})
      THEN 'turn-ended' ELSE 'turn-settling' END

@@ -52,6 +52,7 @@ import {
 } from "./agentProtocol.ts";
 import { instructionBlock, managerTurnUndone } from "./coordinatorInstruction.ts";
 import { resumingTurn } from "./projectQuestions.ts";
+import { ENDED_BY_RESTART } from "./restartStop.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 
 /** A message that takes the server down on every start is given up after this many resends. */
@@ -684,7 +685,7 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
           ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
           runtimeMode: row.runtimeMode ?? start.runtimeMode,
           activeTurnId: null,
-          lastError: "Provider session did not survive a server restart.",
+          lastError: ENDED_BY_RESTART.replaced,
           updatedAt: createdAt,
         },
         createdAt,
