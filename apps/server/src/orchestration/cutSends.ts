@@ -7,8 +7,9 @@
 import type { ProjectId, ThreadId, TurnId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import type * as Statement from "effect/unstable/sql/Statement";
 
-import { withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
+import { isRemoteAgentLocked, withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
 import { appendDeliveryReport } from "./deliveryReport.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
 import { sessionStopReason } from "./sessionStop.ts";
@@ -56,20 +57,29 @@ export const followOpenSends = (sql: SqlClient.SqlClient, sequence: number) =>
 export const owesReport = (row: SendRow) =>
   row.cutAt !== null && (row.messageId === null || row.entry !== null);
 
-/** A repeat and the report about the first attempt exclude each other. */
-export const withSenderLock = <A, E, R>(sender: string, effect: Effect.Effect<A, E, R>) =>
-  withRemoteAgentLock(`open-send:${sender}`, effect);
+const lockOf = (sendId: string) => `open-send:${sendId}`;
 
-/** Projects whose agents are owed a report about a cut send. */
+/**
+ * A repeat and the report about the first attempt exclude each other. Only per cut send:
+ * a repeat asks the agent's machine meanwhile, and nothing else may wait for that.
+ */
+export const withCutSendLock = <A, E, R>(sendId: string, effect: Effect.Effect<A, E, R>) =>
+  withRemoteAgentLock(lockOf(sendId), effect);
+
+const isWorking = (sql: SqlClient.SqlClient, sender: Statement.Fragment) =>
+  sql`EXISTS (SELECT 1 FROM projection_thread_sessions busy WHERE busy.thread_id=${sender}
+    AND (busy.status IN ('starting','running') OR busy.active_turn_id IS NOT NULL))`;
+
+/** Projects with a report about a cut send that can be written now. */
 export const cutSendProjects = (sql: SqlClient.SqlClient, sender?: ThreadId) =>
   sql<{ projectId: ProjectId }>`SELECT DISTINCT t.project_id AS "projectId" FROM open_sends o
     JOIN projection_threads t ON t.thread_id=o.sender_id
     WHERE o.cut_at IS NOT NULL AND (o.message_id IS NULL OR o.queue_entry IS NOT NULL)
-      AND (${sender ?? null} IS NULL OR o.sender_id=${sender ?? null})`;
+      AND (${sender ?? null} IS NULL OR o.sender_id=${sender ?? null})
+      AND NOT ${isWorking(sql, sql`o.sender_id`)}`;
 
 const working = (sql: SqlClient.SqlClient, sender: string) =>
-  sql`SELECT 1 FROM projection_thread_sessions WHERE thread_id=${sender}
-    AND (status IN ('starting','running') OR active_turn_id IS NOT NULL)`.pipe(
+  sql`SELECT 1 WHERE ${isWorking(sql, sql`${sender}`)}`.pipe(
     Effect.map((found) => found.length > 0),
   );
 
@@ -87,17 +97,18 @@ export const mayBeRepeated = Effect.fn("mayBeRepeated")(function* (
 
 /**
  * Reports the cut sends of one Project whose sender is no longer in a turn. The row goes
- * last and the report has a fixed id, so a crash in between repeats nothing.
+ * last and the report has a fixed id, so a crash in between repeats nothing. A send that
+ * is being repeated right now is left for a later pass.
  */
 export const reportCutSends = Effect.fn("reportCutSends")(function* (
   sql: SqlClient.SqlClient,
   engine: Pick<OrchestrationEngineShape, "dispatch">,
   projectId: string,
 ) {
-  const senders = new Set((yield* sendRows(sql)).filter(owesReport).map((row) => row.senderId));
-  for (const senderId of senders)
-    yield* withSenderLock(
-      senderId,
+  for (const { sendId, senderId } of (yield* sendRows(sql)).filter(owesReport)) {
+    if (isRemoteAgentLocked(lockOf(sendId))) continue;
+    yield* withCutSendLock(
+      sendId,
       Effect.gen(function* () {
         const [sender] = yield* sql<{ quiet: number; archived: number }>`
           SELECT (t.settled_at IS NOT NULL OR ${sessionStopReason(sql, "s")} IS 'requested') AS quiet,
@@ -106,21 +117,21 @@ export const reportCutSends = Effect.fn("reportCutSends")(function* (
           LEFT JOIN projection_thread_sessions s ON s.thread_id=t.thread_id
           WHERE t.thread_id=${senderId} AND t.project_id=${projectId} AND t.deleted_at IS NULL`;
         if (!sender || (yield* working(sql, senderId))) return;
-        for (const row of yield* sendRows(sql)) {
-          if (row.senderId !== senderId || !owesReport(row)) continue;
-          if (!sender.archived)
-            yield* appendDeliveryReport(engine, {
-              threadId: senderId,
-              sendId: row.sendId,
-              quiet: sender.quiet === 1,
-              text: `Delivery report for your earlier message to "${row.label}" (threadId ${row.targetId}), sent ${row.createdAt}: ${
-                row.messageId === null
-                  ? "it did not arrive, because Control Plane restarted before it was sent. Send it again only if it still applies."
-                  : "it may have arrived. Control Plane restarted while it was sent. Check with cp_agent_read before you send it again."
-              }\n\nMessage: ${quoteMessage(row.text)}`,
-            });
-          yield* removeSend(sql, row.sendId);
-        }
+        const row = (yield* sendRows(sql)).find((latest) => latest.sendId === sendId);
+        if (!row || !owesReport(row)) return;
+        if (!sender.archived)
+          yield* appendDeliveryReport(engine, {
+            threadId: senderId,
+            sendId,
+            quiet: sender.quiet === 1,
+            text: `Delivery report for your earlier message to "${row.label}" (threadId ${row.targetId}), sent ${row.createdAt}: ${
+              row.messageId === null
+                ? "it did not arrive, because Control Plane restarted before it was sent. Send it again only if it still applies."
+                : "it may have arrived. Control Plane restarted while it was sent. Check with cp_agent_read before you send it again."
+            }\n\nMessage: ${quoteMessage(row.text)}`,
+          });
+        yield* removeSend(sql, sendId);
       }),
     );
+  }
 });

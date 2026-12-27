@@ -37,7 +37,7 @@ import {
   removeSend,
   type SendRow,
   sendRows,
-  withSenderLock,
+  withCutSendLock,
 } from "../../../orchestration/cutSends.ts";
 import { failedSendId, supersededId } from "../../../orchestration/resultHandover.ts";
 import type { OrchestrationEngineShape } from "../../../orchestration/Services/OrchestrationEngine.ts";
@@ -219,13 +219,22 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
       Effect.logWarning("finished send not closed", { cause: String(cause) }),
     ),
   );
-  const waits = yield* withSenderLock(
-    send.sender,
+  const cut = sendRows(sql).pipe(
+    Effect.map((rows) =>
+      rows.filter(
+        (row) =>
+          row.cutAt !== null &&
+          row.senderId === send.sender &&
+          row.targetId === send.target &&
+          row.text === text,
+      ),
+    ),
+  );
+  const waits = yield* (yield* cut).reduceRight(
+    (settling, row) => withCutSendLock(row.sendId, settling),
     Effect.gen(function* () {
       const replaced: string[] = [];
-      for (const row of yield* sendRows(sql)) {
-        if (row.cutAt === null || row.senderId !== send.sender) continue;
-        if (row.targetId !== send.target || row.text !== text) continue;
+      for (const row of yield* cut) {
         const settled = yield* settleRepeat(
           sql,
           engine,

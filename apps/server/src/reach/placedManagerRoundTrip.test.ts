@@ -41,6 +41,7 @@ import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
 import { failedSendId } from "../orchestration/resultHandover.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
+import { isRemoteAgentLocked, withRemoteAgentLock } from "../agentMachines/remoteAgentLock.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
 import {
   fixtureCapacityHost,
@@ -5393,18 +5394,19 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
         createdAt,
       });
     });
-  const poll = yield* link.home(
+  const { poll, reported } = yield* link.home(
     Effect.gen(function* () {
       const reactor = yield* AgentCompletionReactor.AgentCompletionReactor;
       const bridge = yield* makeRemoteAgentBridge;
       yield* reactor.start();
-      return Effect.gen(function* () {
+      const poll = Effect.gen(function* () {
         for (let pass = 0; pass < 4; pass++) {
           yield* reactor.drain;
           yield* bridge.pollOnce;
         }
         yield* reactor.drain;
       });
+      return { poll, reported: reactor.drain };
     }).pipe(Effect.provide(yield* link.home(Layer.build(AgentCompletionReactor.layer)))),
   );
   const tools = yield* link.home(toolsFor("home", coordinator));
@@ -5418,7 +5420,20 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
           ),
         ),
       );
-  return { engine, sql, store, query, link, tick, session, human, poll, tools, messages };
+  return {
+    engine,
+    sql,
+    store,
+    query,
+    link,
+    tick,
+    session,
+    human,
+    poll,
+    reported,
+    tools,
+    messages,
+  };
 });
 type Home = Effect.Success<ReturnType<typeof startHome>>;
 type HomeServices = Layer.Success<ReturnType<typeof server>> | Crypto.Crypto | Scope.Scope;
@@ -6037,6 +6052,75 @@ it.effect("a send that was cut off more than a day ago is reported and not sent"
       const told = yield* reports(home);
       expect(told).toHaveLength(1);
       expect(told[0]!.text).toContain("it may have arrived");
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
+    }, Effect.orDie),
+  ),
+);
+
+/** Repeats the words and returns once that call looks up the first attempt. */
+const repeatWaits = Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+  const [cut] = yield* home.sql<{ id: string }>`SELECT send_id AS id FROM open_sends`;
+  const repeat = yield* Effect.forkScoped(tellWorker(home, worker, "send"));
+  while (!isRemoteAgentLocked(`open-send:${cut!.id}`)) yield* Effect.yieldNow;
+  return repeat;
+});
+
+it.effect("a repeat that waits for its agent's machine holds up nothing else", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      home.link.race.next = dead;
+      yield* cutSend(home, worker, "send");
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* goOn(home, "continued");
+      const { threadId: other } = yield* home.link.home(
+        home.tools.create({ title: "Other", message: "Write", machine: "local" }),
+      );
+      const busy = yield* Deferred.make<void>();
+      yield* Effect.forkScoped(withRemoteAgentLock(worker, Deferred.await(busy)));
+      yield* Effect.yieldNow;
+      const repeat = yield* repeatWaits(home, worker);
+      // It would never end here if it waited for that machine.
+      expect(
+        yield* outcome(
+          home.link.home(home.tools.send({ threadId: other, message: "Check part three" })),
+        ),
+      ).toBe("sent");
+      expect(repeat.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(busy, undefined);
+      expect(yield* Fiber.join(repeat)).toBe("sent");
+      yield* home.poll;
+      expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1);
+      expect(yield* reports(home)).toHaveLength(0);
+    }, Effect.orDie),
+  ),
+);
+
+it.effect("a failure is still reported when the repeat that held it back ends without one", () =>
+  acrossKill(
+    "peer",
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+      home.link.silent.hang = dead;
+      yield* cutSend(home, worker, "send");
+    }, Effect.orDie),
+    Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+      yield* home.sql`UPDATE open_sends SET message_id='cp-send:maybe', queue_entry=''`;
+      yield* goOn(home, "continued");
+      const busy = yield* Deferred.make<void>();
+      yield* Effect.forkScoped(withRemoteAgentLock(worker, Deferred.await(busy)));
+      yield* Effect.yieldNow;
+      const repeat = yield* repeatWaits(home, worker);
+      yield* home.session(coordinator, "home", null);
+      yield* home.reported;
+      home.link.silent.read = "no evidence";
+      yield* Deferred.succeed(busy, undefined);
+      expect(yield* Fiber.join(repeat)).toContain("may have arrived");
+      expect(yield* reports(home)).toHaveLength(0);
+      // No event follows, so the timer has to find it.
+      yield* TestClock.adjust("6 seconds");
+      yield* home.reported;
+      expect(yield* reports(home)).toHaveLength(1);
       expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(0);
     }, Effect.orDie),
   ),

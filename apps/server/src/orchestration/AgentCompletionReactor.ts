@@ -1882,6 +1882,10 @@ export const make = Effect.gen(function* () {
             ),
           ),
           warnOnFailure("manager capacity refresh skipped", {}),
+          // Such as one that waited for a repeat to end. Normally there is none.
+          Effect.andThen(cutSendProjects(sql)),
+          Effect.flatMap(Effect.forEach((row) => enqueueOther(row.projectId), { discard: true })),
+          warnOnFailure("cut off sends not looked at", {}),
         );
       }
       const terminals = queued.get(projectId) ?? [];
