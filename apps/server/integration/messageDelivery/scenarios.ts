@@ -459,7 +459,10 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
   scenario("4-sender-killed/while-waiting/queued", (context) => killWhileWaiting(context, "home")),
   scenario("4-sender-killed/while-waiting-turn-open/queued", killDuringQueuingTurn),
   ...CUT_OFF.map((cut) =>
-    scenario(cutOffId(cut), (context) => cutOffSend(context, cut), { knownLimits: AFTER_CRASH }),
+    scenario(cutOffId(cut), (context) => cutOffSend(context, cut), {
+      manager: cut.target === "home",
+      knownLimits: AFTER_CRASH,
+    }),
   ),
   ...PHASES.flatMap((phase) =>
     faulted(
