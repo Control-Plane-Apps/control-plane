@@ -318,6 +318,15 @@ it.effect(
         expect(bundle.receipts).toEqual([]);
         expect(bundle.historyCount).toBe(records.length);
         expect(bundle.project.assistant?.maxConcurrentAgents).toBe(20);
+        // The board keeps its event ids here. They never travel: an older machine
+        // drops the field and would then refuse the move over its digest.
+        const [board] = yield* (yield* Effect.provide(SqlClient.SqlClient, source))<{
+          events: string | null;
+        }>`SELECT json_extract(assistant_json,'$.statusEvents.tests.last') AS events
+          FROM projection_projects WHERE project_id=${original}`;
+        expect(board?.events).toBeTruthy();
+        expect(bundle.project.assistant?.statuses).toHaveLength(1);
+        expect(bundle.project.assistant).not.toHaveProperty("statusEvents");
         expect(bundle.project.assistant?.scheduleRuns?.daily?.slot).toBe(stamp);
         expect(src.config.attachmentsDir).not.toBe(dst.config.attachmentsDir);
         const targetFile = dst.config.attachmentsDir + "/" + attachment.id + ".txt";
