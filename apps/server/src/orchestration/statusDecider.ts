@@ -9,7 +9,6 @@
  * which drops the user's opt-in, and its deadline is handled at most once per
  * version. Only the user's own client command arms auto-accept.
  */
-import { compareSemverVersions, parseSemver } from "@cp/shared/semver";
 import {
   PROJECT_STATUS_AGENTS_MAX,
   PROJECT_STATUS_ANSWER_MAX,
@@ -224,15 +223,6 @@ function rowVersion(status: ProjectStatus | undefined) {
     status?.updatedAt,
     status?.decision?.openedAt,
     ...(status?.questions ?? []).map((q) => q.openedAt),
-  );
-}
-
-/** True when `version` includes `target`. An unreadable version never does. */
-export function includesRelease(version: string, target: string) {
-  return (
-    /^\d+\.\d+\.\d+$/.test(target) &&
-    parseSemver(version) !== null &&
-    compareSemverVersions(version, target) >= 0
   );
 }
 
@@ -790,14 +780,10 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
   );
 });
 
-/**
- * Undefined keeps the row, null expires by age, a version requires fresh fleet
- * evidence. Only a version the coordinator named counts: older servers filled in
- * this app's own next version on every Project's board.
- */
+/** Undefined keeps the row, null expires by age. Next deploy rows stay: only their coordinator knows what shipped. */
 export function statusExpiry(status: ProjectStatus, now: number) {
-  if (status.state !== "done" || status.scheduleId || status.dismissedAt) return undefined;
-  if (status.nextDeploy) return status.deployVersionExplicit ? status.deployVersion : undefined;
+  if (status.state !== "done" || status.scheduleId || status.dismissedAt || status.nextDeploy)
+    return undefined;
   return now - Date.parse(statusKindSince(status)) >= 86_400_000 ? null : undefined;
 }
 
@@ -836,9 +822,7 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       {
         actor: "status-model",
         at: command.createdAt,
-        text: command.deployVersion
-          ? "Cleared after the release was running on every machine."
-          : "Cleared 24 hours after completion.",
+        text: "Cleared 24 hours after completion.",
       },
     );
   }

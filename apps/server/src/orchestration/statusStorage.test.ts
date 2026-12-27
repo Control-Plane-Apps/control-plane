@@ -1,4 +1,3 @@
-import { fleetOnRelease } from "./StatusDeadlineReactor.ts";
 import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
   CommandId,
@@ -326,7 +325,7 @@ it.effect("allows only attributed history on open questions and legacy user acti
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("keeps scheduled, already hidden and Next deploy rows with no named release, using doneAt across edits", () => {
+it("keeps scheduled, already hidden and Next deploy rows, using doneAt across edits", () => {
   const done = {
     ...create(),
     kindSince: undefined,
@@ -347,14 +346,6 @@ it("keeps scheduled, already hidden and Next deploy rows with no named release, 
     { state: "working" as const },
   ])
     expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
-});
-
-it("accepts a version at or above the target and blocks older, offline or unknown machines", () => {
-  expect(fleetOnRelease("0.0.142", ["0.0.142", "0.0.143", "0.1.0"])).toBe(true);
-  expect(fleetOnRelease("0.0.99", ["0.0.142"])).toBe(true);
-  for (const version of [null, "", "unknown", "0.0.99", "0.0.141", "0.0.142-beta.1"])
-    expect(fleetOnRelease("0.0.142", ["0.0.142", version])).toBe(false);
-  expect(fleetOnRelease("unknown", ["0.0.142"])).toBe(false);
 });
 
 it("keeps only the release the coordinator names and drops one an older server filled in", () => {
