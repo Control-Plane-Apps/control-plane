@@ -1,0 +1,141 @@
+import type { EnvironmentId } from "@cp/contracts";
+
+import {
+  forgetPrimary,
+  readRememberedPrimary,
+  rememberPrimary,
+  type RememberedPrimary,
+  type RememberedPrimaryStorage,
+} from "./rememberedPrimary";
+
+/**
+ * - `off`: nothing remembered, so startup waits for the server.
+ * - `checking`: saved content may show, but nothing may be sent or look live.
+ * - `passed`: the server confirmed the sign-in and its identity.
+ * - `refused`: the server said this browser is not signed in.
+ * - `changed`: another server answers at this address.
+ */
+export type StartupPhase = "off" | "checking" | "passed" | "refused" | "changed";
+
+export interface StartupState {
+  readonly phase: StartupPhase;
+  /** Whose saved content is showing, or null when `phase` is `off`. */
+  readonly environmentId: EnvironmentId | null;
+}
+
+type SignIn = { readonly status: string };
+type Identity = Pick<RememberedPrimary, "environmentId" | "label">;
+
+const RETRY_MS = 2_000;
+
+/**
+ * Lets saved content show before the server answers. The sign-in and the
+ * server's identity are checked together in the background. Only an answer
+ * settles the check: an unreachable or slow server leaves it `checking`.
+ */
+export function createStartupCheck<G extends SignIn>(deps: {
+  readonly storage: () => RememberedPrimaryStorage;
+  readonly checkSignIn: () => Promise<G>;
+  readonly checkIdentity: () => Promise<Identity>;
+  /** An error that is itself a refusal, such as a 401. */
+  readonly isRefusal: (error: unknown) => boolean;
+  readonly publish: (state: StartupState) => void;
+}) {
+  let state: StartupState = { phase: "off", environmentId: null };
+  let remembered: RememberedPrimary | null = null;
+  let refusal: G | null = null;
+  let signedIn = false;
+  let identity: (Identity & { readonly server: string }) | null = null;
+  let waiting: Array<() => void> = [];
+
+  const move = (phase: StartupPhase) => {
+    state = { ...state, phase };
+    deps.publish(state);
+  };
+
+  const settle = () => {
+    if (!signedIn || identity === null || state.phase === "changed") return;
+    rememberPrimary(deps.storage(), identity);
+    if (state.phase !== "checking" && state.phase !== "refused") return;
+    move("passed");
+    for (const resume of waiting.splice(0)) resume();
+  };
+
+  const refuse = (result: G | null) => {
+    signedIn = false;
+    forgetPrimary(deps.storage());
+    if (state.phase !== "checking") return;
+    refusal = result;
+    move("refused");
+  };
+
+  const answered = async <T>(check: () => Promise<T>): Promise<T> => {
+    while (true) {
+      try {
+        return await check();
+      } catch (error) {
+        if (deps.isRefusal(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+      }
+    }
+  };
+
+  const signedInResult = (result: G) => {
+    if (result.status !== "authenticated") return refuse(result);
+    signedIn = true;
+    refusal = null;
+    settle();
+  };
+
+  const identified = (server: string, found: Identity) => {
+    if (remembered !== null && remembered.environmentId !== found.environmentId) {
+      forgetPrimary(deps.storage());
+      if (state.phase !== "changed") move("changed");
+      return;
+    }
+    identity = { server, environmentId: found.environmentId, label: found.label };
+    settle();
+  };
+
+  return {
+    /** Starts from what was remembered for `server`. False means wait for the server. */
+    begin(server: string): boolean {
+      if (state.phase !== "off") return state.phase === "checking";
+      // The sign-in already settled the ordinary way in this page.
+      if (signedIn) return false;
+      const saved = readRememberedPrimary(deps.storage());
+      if (saved === null || saved.server !== server) return false;
+      remembered = saved;
+      state = { phase: "checking", environmentId: saved.environmentId };
+      deps.publish(state);
+      void answered(deps.checkSignIn).then(signedInResult, () => refuse(null));
+      void answered(deps.checkIdentity).then(
+        (found) => identified(server, found),
+        () => refuse(null),
+      );
+      return true;
+    },
+    /** The answer that ended a start from saved content, for the pairing screen. */
+    refusal: () => refusal,
+    clearRefusal() {
+      refusal = null;
+    },
+    /** Reports a sign-in result that startup or pairing got the ordinary way. */
+    signInChecked: signedInResult,
+    /** Reports the identity a server gave the ordinary way. */
+    identified,
+    /** The remembered server, while its saved content may show. */
+    rememberedFor(server: string): Identity | null {
+      return (state.phase === "checking" || state.phase === "passed") &&
+        remembered?.server === server
+        ? remembered
+        : null;
+    },
+    /** Resolves once requests may go to the server. */
+    allowed(): Promise<void> {
+      if (state.phase === "off" || state.phase === "passed") return Promise.resolve();
+      return new Promise((resolve) => waiting.push(resolve));
+    },
+    isChecking: () => state.phase === "checking",
+  };
+}
