@@ -45,6 +45,7 @@ import { ProviderService } from "../provider/Services/ProviderService.ts";
 import { ProviderSessionDirectory } from "../provider/Services/ProviderSessionDirectory.ts";
 import { makeProviderRegistryLayer } from "../provider/testUtils/providerRegistryMock.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import { ServerShutdown } from "../serverShutdown.ts";
 import { reconcileProviderSessions } from "../serverRuntimeStartup.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
@@ -153,6 +154,8 @@ const makeProvider = (
     interrupted,
     stopped,
     layer,
+    /** What a step that hangs gets when the provider goes down with the server. */
+    exit: Deferred.die(held, new Error("The provider exited.")),
     /** Lets every step that hangs answer. */
     release: Deferred.succeed(held, undefined),
     emit: (event: ProviderRuntimeEvent) =>
@@ -161,12 +164,14 @@ const makeProvider = (
   };
 };
 type FakeProvider = ReturnType<typeof makeProvider>;
+type Source = OrchestrationAgentMessageSource;
 
 const server = (
   dbPath: string,
   fake: FakeProvider,
   activation: Effect.Effect<void>,
   remoteAgents: ReadonlyArray<RemoteAgentRecord> = [],
+  shutdown = { begun: false },
 ) =>
   AgentCompletionReactor.layer.pipe(
     Layer.provideMerge(
@@ -208,6 +213,7 @@ const server = (
     Layer.provideMerge(makeSqlitePersistenceLive(dbPath)),
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-waiting-starts-" })),
     Layer.provideMerge(Layer.succeed(ServerActivation, activation)),
+    Layer.provideMerge(Layer.succeed(ServerShutdown, shutdown)),
     Layer.provideMerge(NodeServices.layer),
   );
 
@@ -240,7 +246,7 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   readonly hangAt?: (step: Step, threadId: string) => boolean;
   /** False when the server dies between the commit and its reactors. */
   readonly reactors?: false;
-  readonly before: (fake: FakeProvider) => Effect.Effect<A, E, R>;
+  readonly before: (fake: FakeProvider, shutdown: { begun: boolean }) => Effect.Effect<A, E, R>;
   readonly whileDown?: Effect.Effect<unknown, SqlError, SqlClient.SqlClient>;
   /** Kills the second server as well, once this is done. `after` then runs on a third. */
   readonly killedAgain?: (
@@ -256,17 +262,20 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   Effect.gen(function* () {
     const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     const first = makeProvider(options.hangAt);
+    const shutdown = { begun: false };
     const activated = Deferred.makeUnsafe<void>();
     Deferred.doneUnsafe(activated, Effect.void);
     yield* Effect.gen(function* () {
       if (options.reactors !== false) yield* boot();
       yield* seed;
-      yield* options.before(first);
+      yield* options.before(first, shutdown);
       const sql = yield* SqlClient.SqlClient;
       yield* sql`VACUUM INTO ${`${dir}/after.sqlite`}`;
     }).pipe(
       Effect.scoped,
-      Effect.provide(server(`${dir}/before.sqlite`, first, Deferred.await(activated))),
+      Effect.provide(
+        server(`${dir}/before.sqlite`, first, Deferred.await(activated), [], shutdown),
+      ),
     );
     const restart = <C, E3, R3>(
       file: string,
@@ -639,6 +648,46 @@ describe("messages waiting when the server is killed", () => {
         reactors: false,
         before: () => send(WORKER, id, undefined, source),
         whileDown: olderRelease(),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* expectReported(fake, WORKER, id);
+            yield* expectSenderTold(fake, source);
+          }),
+      }),
+    );
+  }
+
+  /** Stops the server in the normal way while the provider is at `step`. */
+  const shutDownDuring = (step: Step, end: "release" | "exit", id: string, source?: Source) =>
+    ({
+      hangAt: (at: Step) => at === step,
+      before: (fake: FakeProvider, shutdown: { begun: boolean }) =>
+        Effect.gen(function* () {
+          yield* send(WORKER, id, undefined, source);
+          yield* fake.reached(step, WORKER);
+          shutdown.begun = true;
+          yield* fake[end];
+          yield* settle;
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, []);
+        }),
+    }) as const;
+
+  for (const { name, id, source } of kinds) {
+    for (const end of ["release", "exit"] as const)
+      it.live(`sends ${name} once when a shutdown came before the provider got it (${end})`, () =>
+        killAndRestart({
+          ...shutDownDuring("start", end, id, source),
+          after: (fake, first) =>
+            Effect.gen(function* () {
+              assert.deepStrictEqual(sentTo(first, WORKER), []);
+              yield* expectSentOnce(fake, WORKER, id);
+            }),
+        }),
+      );
+
+    it.live(`reports ${name} once when a shutdown took the provider that had it`, () =>
+      killAndRestart({
+        ...shutDownDuring("send", "exit", id, source),
         after: (fake) =>
           Effect.gen(function* () {
             yield* expectReported(fake, WORKER, id);
@@ -1721,6 +1770,47 @@ describe("messages waiting when the server is killed", () => {
           );
     }
   });
+
+  // Neither owes the manager a result, so nothing else would tell it.
+  for (const to of [COORDINATOR, WORKER])
+    for (const known of [true, false])
+      it.live(
+        `tells ${known ? "a manager on another machine" : "only this machine when the manager is gone"} once that its message to the ${to} may have arrived`,
+        () => {
+          const manager = makeRecord({
+            threadId: ThreadId.make("remote-manager"),
+            homeProjectId: PROJECT,
+            creatorThreadId: COORDINATOR,
+            manager: true,
+          });
+          const from = ThreadId.make(manager.threadId);
+          const id = agentPeerMessageId(to, from, "one");
+          return killAndRestart({
+            hangAt: (step) => step === "send",
+            before: (fake) =>
+              send(to, id, undefined, {
+                kind: "agent",
+                threadId: from,
+                threadTitle: "Placed manager",
+              }).pipe(Effect.andThen(fake.reached("send", to))),
+            remoteAgents: known ? [manager] : [],
+            after: (fake) =>
+              Effect.gen(function* () {
+                yield* expectReported(fake, to, id);
+                assert.deepStrictEqual(
+                  yield* notices(COORDINATOR),
+                  known || to === COORDINATOR ? [] : [id],
+                );
+                const record = Option.getOrUndefined(yield* (yield* RemoteAgentStore).get(from));
+                const told = record?.queuedSends.map(({ text }) => text) ?? [];
+                assert.lengthOf(told, known ? 1 : 0);
+                if (!known) return;
+                assert.include(told[0], "it may have arrived");
+                assert.include(told[0], `text of ${id}`);
+              }),
+          });
+        },
+      );
 
   it.live("sends the first message of an agent that another machine started here", () => {
     const placed = ThreadId.make("placed");

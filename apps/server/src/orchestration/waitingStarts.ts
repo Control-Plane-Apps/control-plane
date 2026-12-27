@@ -367,11 +367,11 @@ interface Deps {
   readonly sql: SqlClient.SqlClient;
   readonly engine: OrchestrationEngineShape;
   readonly messages: Pick<ProjectionThreadMessageRepositoryShape, "getByMessageId">;
-  /** Tells a manager on another machine that its request ended. False if that is not possible. */
+  /** Tells a manager on another machine what became of it. False if that is not possible. */
   readonly tellLinkedManager: (request: LostRequest) => Effect.Effect<boolean>;
 }
 
-/** A request of a manager on another machine whose agent here is archived or deleted. */
+/** A message of a manager on another machine that gets no result from its agent here. */
 export interface LostRequest {
   readonly threadId: ThreadId;
   readonly title: string;
@@ -470,9 +470,11 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
               : "Check what the agent did before sending it again."
           }`;
       const closed = row.archivedAt !== null || row.deletedAt !== null;
+      const sender = source?.kind === "agent" && !source.scheduleId ? source : null;
+      const owesResult = sender?.replyTo !== undefined;
       const managerTold =
-        closed && source?.kind === "agent" && source.replyTo !== undefined
-          ? yield* tellLinkedManager({ ...row, source, text, detail })
+        sender && (owesResult ? closed : !row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX))
+          ? yield* tellLinkedManager({ ...row, source: sender, text, detail })
           : false;
       const listener = managerTold ? null : yield* noticeThread(row, source);
       if (listener !== null)
@@ -485,7 +487,7 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
         });
       if (row.deletedAt !== null)
         return yield* removeWaitingStart(sql, row.threadId, row.messageId);
-      if (managerTold || (listener !== null && source?.kind === "agent" && source.replyTo))
+      if (owesResult && (managerTold || listener !== null))
         // A failure would become a second result once the agent is unarchived.
         return yield* append({
           id: `cp-stopped-start:waiting:${row.sequence}`,

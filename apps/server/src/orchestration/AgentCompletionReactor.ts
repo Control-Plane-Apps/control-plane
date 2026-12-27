@@ -747,14 +747,15 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   return true;
 });
 
-/** Puts the end of a lost request in the manager's queue, once, as its result. */
+/** Puts the end of a lost message in the queue of the manager that sent it, once, as its result. */
 const tellLinkedManager =
   (engine: OrchestrationEngineShape, store: RemoteAgentStoreShape | undefined) =>
   (request: LostRequest) =>
     Effect.gen(function* () {
       const { threadId, title, source } = request;
-      if (!store || !source.replyTo) return false;
-      const manager = Option.getOrNull(yield* store.get(source.replyTo));
+      const sender = source.replyTo ?? source.threadId;
+      if (!store || !sender) return false;
+      const manager = Option.getOrNull(yield* store.get(sender));
       if (
         manager?.manager !== true ||
         manager.homeProjectId !== request.projectId ||
@@ -763,7 +764,7 @@ const tellLinkedManager =
         return false;
       return yield* queueManagerResult(store, engine, manager, {
         pushId: agentPushId(threadId, request.messageId),
-        replyPath: [...(source.replyPath ?? [source.replyTo]), threadId],
+        replyPath: [...(source.replyPath ?? [sender]), threadId],
         sender: { id: threadId, title },
         text: formatAgentResult({
           agentTitle: title,

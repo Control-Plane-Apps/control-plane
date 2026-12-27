@@ -156,6 +156,7 @@ import {
   resolveSourceControlWriterModelSelection,
   ServerSettingsService,
 } from "../../serverSettings.ts";
+import { ServerShutdown } from "../../serverShutdown.ts";
 import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
@@ -350,6 +351,7 @@ const make = Effect.gen(function* () {
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
+  const shutdown = yield* ServerShutdown;
   /** Environment settings with the thread's project overrides applied. */
   const projectSettingsForThread = Effect.fnUntraced(function* (threadId: ThreadId) {
     const settings = yield* serverSettingsService.getSettings;
@@ -2595,8 +2597,15 @@ const make = Effect.gen(function* () {
       );
     }
 
-    /** From here on the provider may have the message, so a restart must not send it again. */
-    const handOver = markHandedOver(sql, thread.id, message.id, receivedEvent.sequence);
+    /**
+     * From here on the provider may have the message, so a restart must not send it again.
+     * A server that shuts down keeps the message instead, and the next start sends it.
+     */
+    const handOver = Effect.suspend(() =>
+      shutdown.begun
+        ? Effect.interrupt
+        : markHandedOver(sql, thread.id, message.id, receivedEvent.sequence),
+    );
     const noLongerWaiting = removeWaitingStart(sql, thread.id, message.id).pipe(
       Effect.ignore({ log: true, message: "failed to clear a message that is no longer waiting" }),
     );
@@ -2643,7 +2652,8 @@ const make = Effect.gen(function* () {
     });
 
     const handleTurnStartFailure = (cause: Cause.Cause<unknown>) => {
-      if (Cause.hasInterruptsOnly(cause)) {
+      // A shutdown takes the provider down as well. The next start decides on the message.
+      if (shutdown.begun || Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
       const only = cause.reasons.length === 1 ? cause.reasons[0] : undefined;
@@ -2839,7 +2849,7 @@ const make = Effect.gen(function* () {
 
     let compactionSessionEnsured = false;
     const handleCompactionFailure = (cause: Cause.Cause<unknown>) => {
-      if (Cause.hasInterruptsOnly(cause)) {
+      if (shutdown.begun || Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
       if (
