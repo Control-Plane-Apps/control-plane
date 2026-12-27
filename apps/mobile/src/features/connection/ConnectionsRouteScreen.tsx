@@ -64,6 +64,7 @@ export function ConnectionsRouteScreen() {
           expandedId={expandedId}
           onToggle={handleToggle}
           onReconnect={onReconnectEnvironment}
+          onPairAgain={() => navigation.navigate("ConnectionsNew")}
           onRemove={onRemoveEnvironmentPress}
           onSetEnabled={onSetEnvironmentEnabled}
           onUpdate={onUpdateEnvironment}

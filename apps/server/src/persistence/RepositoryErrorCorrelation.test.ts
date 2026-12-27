@@ -55,7 +55,7 @@ describe("persistence error correlation", () => {
         WHERE session_id = ${sessionId}
       `;
 
-      const decodeError = yield* Effect.flip(sessions.listActive({ now }));
+      const decodeError = yield* Effect.flip(sessions.listActive({ expiresAfter: now }));
       assert.instanceOf(decodeError, PersistenceErrors.PersistenceDecodeError);
       assert.deepStrictEqual(decodeError.correlation, { sessionId });
       assert.equal(

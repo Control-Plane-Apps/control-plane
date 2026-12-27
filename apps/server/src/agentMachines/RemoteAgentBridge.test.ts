@@ -58,6 +58,7 @@ import {
   MemoryRemoteAgentStore,
   TEST_NOW,
   makeFakePeer,
+  makeMemoryRemoteAgentStore,
   makePeerThread,
   makeRecord,
 } from "./testFixtures.ts";
@@ -3573,6 +3574,50 @@ describe("RemoteAgentBridge routing", () => {
 });
 
 describe("RemoteAgentBridge machine health", () => {
+  it.effect("other work runs between two agents when their machine drops and returns", () =>
+    Effect.gen(function* () {
+      const order: Array<string> = [];
+      const h = harness({
+        storeLayer: Layer.effect(
+          RemoteAgentStore,
+          Effect.map(makeMemoryRemoteAgentStore, (store) => ({
+            ...store,
+            // Each save leaves other work waiting for the main thread.
+            update: (threadId, change) =>
+              Effect.sync(() => void order.push(threadId)).pipe(
+                Effect.andThen(Effect.forkDetach(Effect.sync(() => void order.push("other")))),
+                Effect.andThen(store.update(threadId, change)),
+              ),
+          })),
+        ),
+      });
+      yield* h.run(
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          const store = yield* RemoteAgentStore;
+          const agents = ["remote-1", "remote-2", "remote-3"];
+          const seen = { lastActivityAt: TEST_NOW, workspaceObservedFor: TEST_NOW };
+          for (const threadId of agents) {
+            yield* store.put(makeRecord({ threadId, ...seen }));
+            h.peer.threads.set(threadId, makePeerThread(threadId, { updatedAt: TEST_NOW }));
+          }
+          const between = agents.flatMap((agent) => [agent, "other"]).slice(0, -1);
+          h.peer.state.reachable = false;
+          yield* bridge.pollOnce;
+          expect(order.slice(0, 5)).toEqual(between);
+          expect((yield* store.list).every((record) => record.unreachableSince)).toBe(true);
+          yield* Effect.yieldNow;
+          order.length = 0;
+          h.peer.state.reachable = true;
+          yield* TestClock.adjust(Duration.minutes(2));
+          yield* bridge.pollOnce;
+          expect(order.slice(0, 5)).toEqual(between);
+          expect((yield* store.list).some((record) => record.unreachableSince)).toBe(false);
+        }),
+      );
+    }),
+  );
+
   it.effect("preserves the observed phase after one failed poll and delivers on reconnect", () =>
     Effect.gen(function* () {
       const h = harness();

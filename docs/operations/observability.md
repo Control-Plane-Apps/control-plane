@@ -375,6 +375,22 @@ If you need those later, add client-side instrumentation or a dedicated server f
 2. Check child spans for sqlite, git, provider, or terminal work.
 3. Look at the matching duration metrics to see whether the slowness is systemic.
 
+### "Why did the whole server freeze?"
+
+Span durations cannot answer this alone: every request that waited for the main thread looks as slow
+as the work that held it.
+
+1. Search the log for `server froze for`. Every freeze over 2 seconds is there, with its length and
+   the work that probably caused it.
+2. For shorter stalls, find `mainThread.stall` records. They cover 250 ms and up, at most one every
+   ten seconds, and `skipped` counts the ones left out. When `workBefore` and `workAfter` match, that
+   work held the thread.
+3. Compare `cpuMs` with `stallMs`. Far less CPU than stall means a slow disk or a busy machine. A long
+   pause with almost no CPU and no statement running is logged as `mainThread.machinePause` instead:
+   the machine was asleep or too overloaded to run the server.
+4. `mainThread.summary`, every five minutes, shows how late the thread usually runs and how busy it
+   is.
+
 ### "Did this command take too long to acknowledge?"
 
 1. Check `t3_orchestration_command_ack_duration` by `commandType`.

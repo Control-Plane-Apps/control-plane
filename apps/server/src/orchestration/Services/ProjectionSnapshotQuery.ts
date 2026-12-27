@@ -48,6 +48,12 @@ export interface ProjectionEventReplayStats {
   readonly payloadBytes: number;
 }
 
+/** The part of a project that repository reads need. */
+export type ProjectionProjectRepository = Pick<
+  OrchestrationProjectShell,
+  "id" | "title" | "workspaceRoot" | "repositoryIdentity"
+>;
+
 export interface ProjectionThreadCheckpointContext {
   readonly threadId: ThreadId;
   readonly projectId: ProjectId;
@@ -208,6 +214,14 @@ export interface ProjectionSnapshotQueryShape {
   readonly getProjectShells: (
     projectIds?: ReadonlyArray<ProjectId>,
   ) => Effect.Effect<ReadonlyArray<OrchestrationProjectShell>, ProjectionRepositoryError>;
+
+  /**
+   * Active projects with their repositories, in `getProjectShells` order. Skips the agents and
+   * assignment history a shell carries, so background sweeps can call it per pull request.
+   */
+  readonly getProjectRepositories: (
+    projectIds?: ReadonlyArray<ProjectId>,
+  ) => Effect.Effect<ReadonlyArray<ProjectionProjectRepository>, ProjectionRepositoryError>;
 
   /**
    * Read the earliest active thread for a project.

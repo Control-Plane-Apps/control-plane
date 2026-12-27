@@ -1,7 +1,6 @@
 import type { FleetResourcesSnapshot } from "@cp/contracts";
 import {
   formatDiskFree,
-  machineCapacityLines,
   nativeCapacityExpired,
   formatMachineStatusLabel,
   formatResourcePercent,
@@ -55,22 +54,22 @@ export function machineRow(
   const resources = unavailable || (stale && !failed) ? null : live?.resources;
   const waiting = !failed && !unavailable && !!live?.waitingAgents;
   const count = live?.runningAgents;
-  const detail =
+  const summary =
     unavailable ??
     (waiting
       ? `${live?.waitingAgents} waiting`
       : count == null
         ? "-"
         : `${count} agent${count === 1 ? "" : "s"}`);
+  const detail = summary + (stale && live && !unavailable ? " · Stale" : "");
   const cpu = getCpuUsedPercent(resources);
   const memory = getMemoryUsedPercent(resources);
   const disk = formatDiskFree(resources?.diskAvailableBytes);
   const agentLabel = waiting
     ? `${live?.waitingAgents} agent${live?.waitingAgents === 1 ? "" : "s"} waiting`
-    : detail === "-"
+    : summary === "-"
       ? "Agent count unavailable"
-      : detail;
-  const capacity = live && !unavailable ? machineCapacityLines(live, now, failed) : [];
+      : summary;
   const accessibilityLabel = [
     label,
     ...(stale && live && !unavailable ? ["Out of date"] : []),
@@ -83,14 +82,12 @@ export function machineRow(
             `memory ${memory === null ? "unavailable" : formatResourcePercent(memory)}`,
             disk === "-" ? "Disk free unavailable" : `${disk} free`,
             agentLabel,
-            ...capacity,
           ]),
   ].join(", ");
   return {
     id,
     label,
     detail,
-    capacity,
     unavailable,
     waiting,
     cpu,

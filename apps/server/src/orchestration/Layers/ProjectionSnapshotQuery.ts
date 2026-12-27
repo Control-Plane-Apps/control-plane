@@ -1,5 +1,6 @@
 import { expandedPayloadBytes, hasQuietState } from "../../quietThreads/codec.ts";
-import { handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
+import { handoffAgents, handoffStatus, currentHandoffs, type Handoff } from "../handoffRecovery.ts";
+import { readEach } from "../assignmentReceipts.ts";
 import { readQuietPage } from "../../quietThreads/store.ts";
 import { ServerConfig } from "../../config.ts";
 import { QuietThreadState } from "@cp/contracts";
@@ -135,6 +136,9 @@ const ProjectionProjectDbRowSchema = ProjectionProject.mapFields(
     assistant: Schema.NullOr(Schema.fromJsonString(ProjectAssistant)),
     scripts: Schema.fromJsonString(Schema.Array(ProjectScript)),
   }),
+);
+const ProjectionProjectRepositoryDbRowSchema = ProjectionProject.mapFields(
+  Struct.pick(["projectId", "title", "workspaceRoot", "deletedAt"]),
 );
 const ProjectionThreadMessageDbRowSchema = ProjectionThreadMessage.mapFields(
   Struct.assign({
@@ -595,6 +599,29 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
       : toPersistenceSqlError(sqlOperation)(cause);
 }
 
+/**
+ * Which of `turnIds` an agent's quiet message started, and whether the user steered them.
+ * CROSS JOIN fixes the order: the page first, then one exact lookup per turn and message.
+ * With plain joins SQLite pairs every user message in the thread with every turn, which
+ * blocked the server for seconds on long coordinator threads.
+ */
+export const quietTurnRows = (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+  turnIds: ReadonlyArray<string>,
+) => sql<{ turnId: string; direct: number }>`
+  SELECT t.turn_id AS turnId, t.turn_id IN (
+    SELECT steer.turn_id FROM projection_thread_activities steer
+    WHERE steer.thread_id=${threadId} AND steer.turn_id IS NOT NULL
+      AND steer.kind='provider.user-steer.accepted'
+  ) AS direct FROM json_each(${encodeJson(turnIds)}) page
+  CROSS JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
+  CROSS JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
+  WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
+    AND json_extract(m.source_json,'$.quietOrigin')=1
+    AND json_extract(m.source_json,'$.scheduleId') IS NULL
+`;
+
 const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const dbPath = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig))?.dbPath;
   // Read-path status snapshots cache peer identity + manager proof with short
@@ -613,12 +640,13 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       const records = rows.some((row) => row.assistant)
         ? yield* placements(rows).pipe(Effect.orElseSucceed(() => [] as StatusRecord[]))
         : [];
-      const boards = rows.filter((row) =>
-        row.assistant?.statuses?.some((status) => status.agents?.length),
-      );
+      const boards = rows.flatMap((row) => {
+        const agents = handoffAgents(row.assistant?.statuses ?? []);
+        return agents.size ? [{ projectId: row.projectId, agents }] : [];
+      });
       const phases = boards.length
-        ? (yield* Effect.forEach(boards, (board) =>
-            currentHandoffs(sql, records, board.projectId, true).pipe(
+        ? (yield* readEach(sql, boards, (board) =>
+            currentHandoffs(sql, records, board.projectId, true, board.agents).pipe(
               Effect.orElseSucceed(() => [] as Handoff[]),
             ),
           )).flat()
@@ -668,7 +696,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   const resolveRepositoryIdentitiesForProjects = Effect.fn(
     "ProjectionSnapshotQuery.resolveRepositoryIdentitiesForProjects",
   )(function* (
-    projectRows: ReadonlyArray<Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>>,
+    projectRows: ReadonlyArray<Schema.Schema.Type<typeof ProjectionProjectRepositoryDbRowSchema>>,
     options?: {
       readonly includeDeleted?: boolean;
     },
@@ -726,6 +754,23 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
         FROM projection_projects
         WHERE ${filter?.activeOnly === true ? sql`deleted_at IS NULL` : sql`1 = 1`}
           AND ${filter?.projectIds === undefined ? sql`1 = 1` : sql.in("project_id", filter.projectIds)}
+        ORDER BY created_at ASC, project_id ASC
+      `,
+  });
+
+  const listActiveProjectRepositoryRows = SqlSchema.findAll({
+    Request: Schema.Struct({ projectIds: Schema.optional(Schema.Array(ProjectId)) }),
+    Result: ProjectionProjectRepositoryDbRowSchema,
+    execute: ({ projectIds }) =>
+      sql`
+        SELECT
+          project_id AS "projectId",
+          title,
+          workspace_root AS "workspaceRoot",
+          deleted_at AS "deletedAt"
+        FROM projection_projects
+        WHERE deleted_at IS NULL
+          AND ${projectIds === undefined ? sql`1 = 1` : sql.in("project_id", projectIds)}
         ORDER BY created_at ASC, project_id ASC
       `,
   });
@@ -1759,10 +1804,12 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   });
 
   // Handoff markers live in the event log, which is the only record that
-  // survives a trimmed conversation. Reading them means decoding every activity
-  // event of the thread, which on a long coordinator thread froze the server
-  // for seconds on every call. The log is append-only, so the markers are kept
-  // per thread and only events after the last one read are scanned.
+  // survives a trimmed conversation. Finding them by payload decodes every
+  // activity event of the thread, which on a long coordinator thread froze the
+  // server for seconds. The first read of a thread, and the first after
+  // retention advances, looks them up by command ID instead
+  // (indexedHandoffMarkerRows). The log is append-only, so the markers are then
+  // kept per thread and only events after the last one read are scanned.
   const threadStreamHeadRow = SqlSchema.findOneOption({
     Request: ThreadId,
     Result: Schema.Struct({
@@ -1805,6 +1852,46 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
       ORDER BY sequence`,
   });
+  // Every marker is written by a `cp-handoff-*` command (AgentMachines.ts), so
+  // the command ID index leads to them without reading other payloads. Command
+  // IDs are only a naming convention, so a caller must compare the result with
+  // projectedHandoffMarkerIds before trusting it.
+  // The + on the last sequence keeps SQLite from using it as a range: with statistics
+  // from when the log was small, it walked every event up to it instead.
+  const indexedHandoffMarkerRows = SqlSchema.findAll({
+    Request: Schema.Struct({ threadId: ThreadId, throughSequence: Schema.Number }),
+    Result: Schema.Struct({
+      activity: Schema.NullOr(Schema.String),
+      activityId: Schema.NullOr(Schema.String),
+    }),
+    execute: ({ threadId, throughSequence }) => sql`SELECT
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity') END AS activity,
+        CASE WHEN event_type = 'thread.activity-appended'
+          THEN json_extract(payload_json,'$.activity.id') END AS "activityId"
+      FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+      AND sequence IN (
+        SELECT sequence FROM orchestration_events WHERE aggregate_kind = 'thread'
+          AND stream_id = ${threadId} AND event_type = 'thread.created'
+        UNION ALL
+        SELECT sequence FROM orchestration_events
+          WHERE command_id >= 'cp-handoff-' AND command_id < 'cp-handoff.')
+      AND +sequence <= ${throughSequence}
+      AND (event_type = 'thread.created' OR (event_type = 'thread.activity-appended'
+        AND json_extract(payload_json,'$.activity.kind')
+          IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')))
+      ORDER BY sequence`,
+  });
+  // Written in the same transaction as the marker's event and kept by reverts
+  // and retention, so an ID here that the lookup above missed means it missed a
+  // marker. Not enough by itself: a repeated marker is one row here.
+  const projectedHandoffMarkerIds = SqlSchema.findAll({
+    Request: ThreadId,
+    Result: Schema.Struct({ activityId: Schema.String }),
+    execute: (threadId) => sql`SELECT activity_id AS "activityId"
+      FROM projection_thread_activities WHERE thread_id = ${threadId}
+      AND kind IN ('agent.handoff.fenced','agent.handoff.held','agent.handoff.released')`,
+  });
   const decodeHandoffMarker = Schema.decodeUnknownEffect(
     Schema.fromJsonString(OrchestrationThreadActivity),
   );
@@ -1844,11 +1931,21 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
           ? cached
           : undefined;
       if (base?.sequence === head.value.sequence) return base.markers;
-      const rows = yield* handoffMarkerRows({
+      const throughSequence = head.value.sequence;
+      const scan = handoffMarkerRows({
         threadId: id,
         afterSequence: base?.sequence ?? 0,
-        throughSequence: head.value.sequence,
+        throughSequence,
       });
+      const lookup = Effect.gen(function* () {
+        const found = yield* indexedHandoffMarkerRows({ threadId: id, throughSequence });
+        // A marker from before the ID was created again does not count as found.
+        const created = found.findLastIndex((row) => row.activity === null);
+        const ids = new Set(found.slice(created + 1).map((row) => row.activityId));
+        const projected = yield* projectedHandoffMarkerIds(id);
+        return projected.every((row) => ids.has(row.activityId)) ? found : yield* scan;
+      });
+      const rows = yield* base ? scan : lookup;
       let markers = base ? [...base.markers] : [];
       let appended: Array<string> = [];
       for (const row of rows) {
@@ -3512,6 +3609,32 @@ pending_approval_requests AS (
     );
   };
 
+  const getProjectRepositories: ProjectionSnapshotQueryShape["getProjectRepositories"] = (
+    projectIds,
+  ) => {
+    if (projectIds?.length === 0) return Effect.succeed([]);
+    return listActiveProjectRepositoryRows({ projectIds }).pipe(
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "ProjectionSnapshotQuery.getProjectRepositories:query",
+          "ProjectionSnapshotQuery.getProjectRepositories:decodeRows",
+        ),
+      ),
+      Effect.flatMap((projects) =>
+        resolveRepositoryIdentitiesForProjects(projects).pipe(
+          Effect.map((identities) =>
+            projects.map((row) => ({
+              id: row.projectId,
+              title: row.title,
+              workspaceRoot: row.workspaceRoot,
+              repositoryIdentity: identities.get(row.projectId) ?? null,
+            })),
+          ),
+        ),
+      ),
+    );
+  };
+
   const getProjectShellById: ProjectionSnapshotQueryShape["getProjectShellById"] = (projectId) =>
     getActiveProjectRowById({ projectId }).pipe(
       Effect.mapError(
@@ -4029,18 +4152,9 @@ pending_approval_requests AS (
       const agentTurnIds = new Map<string, boolean>();
       if (threadRow.value.quietThread && messageRows.length) {
         const ids = [...new Set(messageRows.flatMap((row) => (row.turnId ? [row.turnId] : [])))];
-        const rows = yield* sql<{ turnId: string; direct: number }>`
-          SELECT t.turn_id AS turnId, t.turn_id IN (
-            SELECT steer.turn_id FROM projection_thread_activities steer
-            WHERE steer.thread_id=${threadId} AND steer.turn_id IS NOT NULL
-              AND steer.kind='provider.user-steer.accepted'
-          ) AS direct FROM json_each(${encodeJson(ids)}) page
-          JOIN projection_turns t ON t.thread_id=${threadId} AND t.turn_id=page.value
-          JOIN projection_thread_messages m ON m.thread_id=t.thread_id AND m.message_id=t.pending_message_id
-          WHERE m.role='user' AND json_extract(m.source_json,'$.kind')='agent'
-            AND json_extract(m.source_json,'$.quietOrigin')=1
-            AND json_extract(m.source_json,'$.scheduleId') IS NULL
-        `.pipe(Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")));
+        const rows = yield* quietTurnRows(sql, threadId, ids).pipe(
+          Effect.mapError(toPersistenceSqlError("ProjectionSnapshotQuery.quietTurns")),
+        );
         for (const row of rows) agentTurnIds.set(row.turnId, !row.direct);
       }
       return Option.some({
@@ -4470,6 +4584,7 @@ pending_approval_requests AS (
     getActiveProjectByWorkspaceRoot,
     getProjectShellById,
     getProjectShells,
+    getProjectRepositories,
     getFirstActiveThreadIdByProjectId,
     getImportedAgentSessionSources,
     getThreadCheckpointContext,

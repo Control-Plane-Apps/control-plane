@@ -24,6 +24,14 @@ export function credentialMissingError(connectionId: string): ConnectionBlockedE
   });
 }
 
+export function signInEndedError(traceId?: string): ConnectionBlockedError {
+  return new ConnectionBlockedError({
+    reason: "sign-in-ended",
+    detail: "This device's sign-in has ended. Pair it again to reconnect.",
+    ...(traceId === undefined ? {} : { traceId }),
+  });
+}
+
 export function environmentMismatchError(input: {
   readonly expected: EnvironmentId;
   readonly actual: EnvironmentId;

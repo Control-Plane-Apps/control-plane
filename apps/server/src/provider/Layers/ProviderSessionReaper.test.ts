@@ -1,11 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  ProjectId,
-  ThreadId,
-  TurnId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-} from "@cp/contracts";
+import { ProjectId, ThreadId, TurnId, ProviderDriverKind, ProviderInstanceId } from "@cp/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -210,6 +204,13 @@ describe("ProviderSessionReaper", () => {
       respondToRequest: () => unsupported(),
       respondToUserInput: () => unsupported(),
       stopSession,
+      isSessionBusy: () => Effect.succeed(false),
+      stopIdleSession: (threadId, stillIdle) =>
+        Effect.gen(function* () {
+          if (!(yield* stillIdle)) return false;
+          yield* stopSession({ threadId });
+          return true;
+        }),
       listSessions: () => Effect.succeed([]),
       getCapabilities: () => Effect.succeed({ sessionModelSwitch: "in-session" }),
       assertConversationRollbackSupported: () => unsupported(),
@@ -265,6 +266,7 @@ describe("ProviderSessionReaper", () => {
           getEventReplayStats: () => Effect.die("unused"),
           getActiveProjectByWorkspaceRoot: () => Effect.die("unused"),
           getProjectShells: () => Effect.die("unused"),
+          getProjectRepositories: () => Effect.die("unused"),
           getProjectShellById: () => Effect.die("unused"),
           getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),
           getImportedAgentSessionSources: () => Effect.die("unused"),

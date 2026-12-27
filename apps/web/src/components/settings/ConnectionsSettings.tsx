@@ -1437,6 +1437,7 @@ type SavedBackendListRowProps = {
   environment: EnvironmentPresentation;
   removingEnvironmentId: EnvironmentId | null;
   onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
+  onPairAgain: () => void;
   onRemove: (environment: EnvironmentPresentation) => void;
 };
 
@@ -1466,6 +1467,7 @@ function savedBackendStatus(environment: EnvironmentPresentation): {
     case "unsupported":
       return { text: "Client not supported", tone: "muted" };
     case "error":
+      if (connection.signInEnded) return { text: "Sign-in ended", tone: "error" };
       return {
         text: connection.error ? `Connection failed: ${connection.error}` : "Connection failed",
         tone: "error",
@@ -1486,6 +1488,7 @@ function SavedBackendListRow({
   environment,
   removingEnvironmentId,
   onSetEnabled,
+  onPairAgain,
   onRemove,
 }: SavedBackendListRowProps) {
   const environmentId = environment.environmentId;
@@ -1607,6 +1610,11 @@ function SavedBackendListRow({
         ) : null
       }
     >
+      {enabled && environment.connection.signInEnded ? (
+        <Button size="xs" variant="outline" onClick={onPairAgain}>
+          Pair again
+        </Button>
+      ) : null}
       {showUpdateAction ? (
         <ServerUpdateAction
           environmentId={environmentId}
@@ -3806,6 +3814,10 @@ export function ConnectionsSettings() {
             environment={environment}
             removingEnvironmentId={removingSavedEnvironmentId}
             onSetEnabled={handleSetSavedBackendEnabled}
+            onPairAgain={() => {
+              setSavedBackendMode("remote");
+              setAddBackendDialogOpen(true);
+            }}
             onRemove={handleRemoveSavedBackend}
           />
         ))}
