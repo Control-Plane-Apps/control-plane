@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Struct from "effect/Struct";
 
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeFS from "node:fs";
@@ -286,7 +287,13 @@ const make = Effect.gen(function* () {
           const records = yield* load;
           const current = records.find((r) => r.threadId === threadId);
           if (current === undefined) return Option.none<RemoteAgentRecord>();
-          const next = change(current);
+          const changed = change(current);
+          // An ended record has no start to report. An older version drops the field, so
+          // keeping it would change the checksum of a Project move.
+          const next =
+            changed.endedAt === null || changed.startUnconfirmedAt === undefined
+              ? changed
+              : Struct.omit(changed, ["startUnconfirmedAt"]);
           if (threadId !== next.threadId || current.homeProjectId !== next.homeProjectId)
             return yield* new RemoteAgentStoreError({
               detail: "An agent update must preserve its thread and home Project.",

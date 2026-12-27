@@ -109,7 +109,7 @@ interface StartAttempt {
   /** The input matches the record, so a failure may change it. */
   matched: boolean;
   marked: boolean;
-  /** Set immediately before the first command leaves for the other machine. */
+  /** Set immediately before the first command leaves, or when an unrecorded start already did. */
   sent: boolean;
   /** The other machine definitely refused, or the backlog will continue it. */
   refused: boolean;
@@ -1653,7 +1653,16 @@ const make = Effect.gen(function* () {
                 }),
               ),
             )
-          : check;
+          : check?.pipe(
+              Effect.mapError((error) =>
+                // The check speaks for itself only. It cannot know what this launch already sent.
+                attempt.sent || record.createAttempted !== false
+                  ? new RemoteAgentError({
+                      detail: `${error.detail.replace(/\s*Nothing was sent\./g, "")} This launch may already have reached ${record.machineLabel}. Check there before launching it again, or the same work may run twice.`,
+                    })
+                  : error,
+              ),
+            );
       return runStart(attempt, input, record, noted(recheckCaller), noted(beforeFirstTurn)).pipe(
         Effect.onError(() => undoStart(record, attempt, backlog)),
       );
@@ -1798,13 +1807,16 @@ const make = Effect.gen(function* () {
         ),
       );
       const peerProject = peerShell.projects.find((entry) => entry.id === record.peerProjectId);
+      const alreadyThere = peerShell.threads.some((t) => t.id === record.threadId);
+      // This home lost its record of an earlier start. Keep this one, so a retry
+      // stays on that machine.
+      if (alreadyThere && !possiblyDispatched) attempt.sent = true;
       if (
         !peerProject ||
         peerProject.assistant?.archivedAt != null ||
         peerProject.assistant?.retiredAt != null ||
         (record.manager && peerProject.assistant != null) ||
-        (peerShell.threads.some((t) => t.id === record.threadId) &&
-          (!possiblyDispatched || !livePlacement(peerShell, record)))
+        (alreadyThere && (!possiblyDispatched || !livePlacement(peerShell, record)))
       )
         return yield* placementChanged();
       if (record.requiredModel && peerShell.projectRequiredModel !== true) {
@@ -2025,6 +2037,33 @@ const make = Effect.gen(function* () {
       detail: `${record.title} is no longer on ${record.machineLabel}: the thread was deleted or archived there.`,
     });
 
+  /** Why the machine has no thread for `record`. A pending launch can have moved on meanwhile. */
+  const missingError = Effect.fnUntraced(function* (record: RemoteAgentRecord) {
+    const { title, machineLabel } = record;
+    const current =
+      record.state === "pending"
+        ? Option.getOrNull(yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)))
+        : record;
+    const failed = (detail: string) => new RemoteAgentError({ detail });
+    // A start that failed before it sent anything gives up its record, and the same
+    // request can be starting again.
+    if (!current || !samePlacement(current, record))
+      return failed(
+        `${title} is no longer being launched on ${machineLabel} as it was. That launch was given up or placed again, there or on another machine. Check the agent list before launching it again.`,
+      );
+    if (current.state === "pending")
+      return failed(
+        current.createAttempted === false
+          ? `${title} has not started on ${machineLabel} yet, and may still be starting. Do not launch it again. Read it again in a moment.`
+          : `Control Plane does not know whether ${title} started. Its thread is not on ${machineLabel} now. Check ${machineLabel} before launching it again.`,
+      );
+    if (current.createAttempted === false)
+      return failed(`${title} never started on ${machineLabel}: nothing was sent.`);
+    if (record.state === "pending" && current.state === "open")
+      return failed(`${title} started on ${machineLabel} while it was being read. Read it again.`);
+    return lostError(current);
+  });
+
   const viewOf = (thread: {
     readonly latestTurn: PeerThreadView["latestTurn"];
     readonly session: PeerThreadView["session"];
@@ -2039,16 +2078,7 @@ const make = Effect.gen(function* () {
   const read: RemoteAgentsShape["read"] = (record, turns) =>
     Effect.gen(function* () {
       const detail = yield* readView(record, turns);
-      if (Option.isNone(detail))
-        return yield* record.createAttempted === false
-          ? new RemoteAgentError({
-              detail: `${record.title} never started on ${record.machineLabel}: nothing was sent.`,
-            })
-          : record.state === "pending"
-            ? new RemoteAgentError({
-                detail: `Control Plane does not know whether ${record.title} started. Its thread is not on ${record.machineLabel} now. Check ${record.machineLabel} before launching it again.`,
-              })
-            : lostError(record);
+      if (Option.isNone(detail)) return yield* yield* missingError(record);
       const thread = detail.value.thread;
       const view = viewOf(thread);
       const failedStart =

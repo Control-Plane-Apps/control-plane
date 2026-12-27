@@ -179,6 +179,30 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
     }),
   );
 
+  it.effect("drops the unconfirmed start time when a record ends", () =>
+    Effect.gen(function* () {
+      const { fs, baseDir, filePath } = yield* setup;
+      const pending = record("a", { state: "pending", startUnconfirmedAt: iso(NOW) });
+      yield* withStore(baseDir, (store) =>
+        Effect.gen(function* () {
+          yield* store.put(pending);
+          assert.deepEqual(yield* store.get("a"), Option.some(pending));
+          const ended = record("a", { state: "settled", endedAt: iso(NOW) });
+          assert.deepEqual(
+            yield* store.update("a", (current) => ({
+              ...current,
+              state: "settled",
+              endedAt: iso(NOW),
+            })),
+            Option.some(ended),
+          );
+          assert.deepEqual(yield* store.list, [ended]);
+        }),
+      );
+      assert.notInclude(yield* fs.readFileString(filePath), "startUnconfirmedAt");
+    }),
+  );
+
   it.effect("update on a missing record returns none and writes nothing", () =>
     Effect.gen(function* () {
       const { fs, baseDir, filePath } = yield* setup;
