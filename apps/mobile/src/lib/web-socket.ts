@@ -8,13 +8,30 @@ type NativeWebSocket = new (
   options?: { readonly headers: Readonly<Record<string, string>> },
 ) => globalThis.WebSocket;
 
+/**
+ * Android ignores `close` while a socket is still connecting and would keep it
+ * if the server answered later, so close it again once it opens.
+ */
+function closeEvenIfConnecting(socket: globalThis.WebSocket): globalThis.WebSocket {
+  const close = socket.close.bind(socket);
+  socket.close = (code, reason) => {
+    if (socket.readyState === 0) {
+      socket.addEventListener("open", () => close(code, reason), { once: true });
+    }
+    close(code, reason);
+  };
+  return socket;
+}
+
 /** `globalThis.WebSocket`, with support for upgrade headers. */
 export const webSocketConstructorLayer = Layer.succeed(
   Socket.WebSocketConstructor,
   (url, options) => {
     const NativeWebSocket = globalThis.WebSocket as unknown as NativeWebSocket;
-    return options === undefined || typeof options === "string" || Array.isArray(options)
-      ? new NativeWebSocket(url, options)
-      : new NativeWebSocket(url, undefined, { headers: options.headers ?? {} });
+    return closeEvenIfConnecting(
+      options === undefined || typeof options === "string" || Array.isArray(options)
+        ? new NativeWebSocket(url, options)
+        : new NativeWebSocket(url, undefined, { headers: options.headers ?? {} }),
+    );
   },
 );

@@ -190,6 +190,19 @@ describe("ConnectionDriver bearer upgrade", () => {
     }),
   );
 
+  it.effect("does not add a ticket attempt after a silent upgrade, and uses one next time", () =>
+    Effect.gen(function* () {
+      const silent = new ConnectionTransientError({ reason: "timeout", detail: "No answer." });
+      const { connect, events } = yield* makeHarness({
+        open: (prepared) =>
+          prepared.socketUpgrade === undefined ? Effect.void : Effect.fail(silent),
+      });
+      expect(yield* connect).toEqual(Result.fail(silent));
+      expect(events).toEqual(["open header", "close header"]);
+      expect(Result.getOrThrow(yield* connect).during).toEqual(["ticket", "open ticket"]);
+    }),
+  );
+
   it.effect("does not count failures while the server is unreachable", () =>
     Effect.gen(function* () {
       let online = false;

@@ -58,7 +58,8 @@ export class ConnectionDriverOverride extends Context.Reference<{
  * After this many failed header upgrades in a row where a ticket then worked,
  * something between the app and the server drops the header. Tickets are used
  * for that address until the app restarts, so it does not pay for the failed
- * upgrade on every connect.
+ * upgrade on every connect. One upgrade that is never answered counts as all of
+ * them, because it costs the whole open timeout.
  */
 const MAX_FAILED_BEARER_UPGRADES = 2;
 
@@ -85,6 +86,12 @@ export const make = Effect.gen(function* () {
       if (Result.isSuccess(opened)) {
         failedUpgrades.delete(address);
         return { prepared, session };
+      }
+      if (opened.failure.reason === "timeout") {
+        // A ticket would only add more waiting on a server this slow. Fail like
+        // any other silent socket and let the next attempt use a ticket.
+        failedUpgrades.set(address, MAX_FAILED_BEARER_UPGRADES);
+        return yield* opened.failure;
       }
       // The socket is already closed. Ending its RPC client waits up to a second
       // to cancel requests on it, so the fallback does not wait for that.
