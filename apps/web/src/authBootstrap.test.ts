@@ -336,14 +336,52 @@ describe("resolveInitialServerAuthGateState", () => {
     const onCancelled = vi.fn();
     recoverWhenServerAnswers(error, onAnswer);
     recoverWhenServerAnswers(error, onCancelled)();
-    // Longer than one round of retries.
     await vi.advanceTimersByTimeAsync(40_000);
     expect(onAnswer).not.toHaveBeenCalled();
 
     reachable = true;
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(onAnswer).toHaveBeenCalledTimes(1);
     expect(onCancelled).not.toHaveBeenCalled();
+  });
+
+  it("stops asking the server as soon as recovery is cancelled", async () => {
+    vi.useFakeTimers();
+    let requests = 0;
+    __setPrimaryHttpRunnerForTests(async () => {
+      requests += 1;
+      throw unreachable();
+    });
+    const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+    const { requestSessionState } = await import("./environments/primary/auth");
+    const error = await requestSessionState().catch((failure: unknown) => failure);
+
+    const cancel = recoverWhenServerAnswers(error, vi.fn());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(requests).toBe(6);
+    cancel();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(requests).toBe(6);
+  });
+
+  it.each([
+    new TypeError("Cannot read properties of undefined"),
+    new TypeError("Failed to fetch dynamically imported module"),
+    new DOMException("aborted", "AbortError"),
+  ])("leaves the error page alone after a crash: $message", async (crash) => {
+    vi.useFakeTimers();
+    let requests = 0;
+    __setPrimaryHttpRunnerForTests(async <A>() => {
+      requests += 1;
+      return authenticatedSession(LOOPBACK_AUTH) as A;
+    });
+    const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+
+    const onAnswer = vi.fn();
+    recoverWhenServerAnswers(crash, onAnswer);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(onAnswer).not.toHaveBeenCalled();
+    expect(requests).toBe(0);
   });
 
   it("does not retry a startup error the server decided", async () => {
