@@ -255,6 +255,25 @@ function linkedAgent(
 const readJson = <A>(file: string): A | null =>
   NodeFS.existsSync(file) ? (JSON.parse(NodeFS.readFileSync(file, "utf8")) as A) : null;
 
+/**
+ * Rewrites a file from start to end. SQLite's scattered writes leave some filesystems with a
+ * hundred thousand small pieces, which makes copies take minutes and cold reads look too slow.
+ */
+function writeInOnePass(file: string) {
+  const whole = `${file}.whole`;
+  const from = NodeFS.openSync(file, "r");
+  const to = NodeFS.openSync(whole, "w", 0o600);
+  const chunk = Buffer.allocUnsafe(8 * 1024 * 1024);
+  for (let size = 1; size > 0;) {
+    size = NodeFS.readSync(from, chunk);
+    NodeFS.writeFileSync(to, chunk.subarray(0, size));
+  }
+  NodeFS.fsyncSync(to);
+  NodeFS.closeSync(from);
+  NodeFS.closeSync(to);
+  NodeFS.renameSync(whole, file);
+}
+
 /** The fixture in `directory`, written first if this version of it is not there yet. */
 export const instantFeelFixture = Effect.fn("instantFeelFixture")(function* (
   directory: string,
@@ -272,11 +291,14 @@ export const instantFeelFixture = Effect.fn("instantFeelFixture")(function* (
   const written = yield* generateFixture(file.database, size, seed);
   const random = makeRandom(seed ^ 0x2545f491);
   const db = new NodeSqlite.DatabaseSync(file.database);
+  let projects: InstantFeelManifest["projects"];
+  let openThreadIds: ReadonlyArray<string>;
   try {
     db.exec("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF; BEGIN");
-    const { projects, threads } = writeOwnership(db, written, random);
-    writePullRequests(db, projects, threads, random);
-    const openThreads = db
+    const owned = writeOwnership(db, written, random);
+    projects = owned.projects;
+    writePullRequests(db, projects, owned.threads, random);
+    openThreadIds = db
       .prepare(`SELECT threads.thread_id AS id, COUNT(*) AS activities
         FROM projection_threads AS threads
         JOIN projection_thread_activities AS activities ON activities.thread_id = threads.thread_id
@@ -288,30 +310,31 @@ export const instantFeelFixture = Effect.fn("instantFeelFixture")(function* (
       .filter((id) => id !== written.longThreadId);
     // No ANALYZE: the server never runs it, and its statistics would change the query plans.
     db.exec("COMMIT; PRAGMA journal_mode = WAL");
-    const agents = Array.from({ length: LINKED_AGENTS }, (_, index) =>
-      linkedAgent(projects, index, random),
-    );
-    NodeFS.writeFileSync(file.registry, JSON.stringify({ version: 1, agents }));
-    const manifest: InstantFeelManifest = {
-      version: INSTANT_FEEL_VERSION,
-      seed,
-      size,
-      nowMs: FIXTURE_NOW_MS,
-      longThreadId: written.longThreadId,
-      projects,
-      openThreadIds: openThreads,
-      machines: MACHINES,
-      counts: {
-        ...written.counts,
-        projects: FIXTURE_SHAPES[size].projects,
-        pullRequests: OPEN_PULL_REQUESTS + MERGED_PULL_REQUESTS,
-        linkedAgents: LINKED_AGENTS,
-        registryBytes: NodeFS.statSync(file.registry).size,
-      },
-    };
-    NodeFS.writeFileSync(file.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
-    return { ...file, manifest } satisfies InstantFeelFixture;
   } finally {
     db.close();
   }
+  writeInOnePass(file.database);
+  const agents = Array.from({ length: LINKED_AGENTS }, (_, index) =>
+    linkedAgent(projects, index, random),
+  );
+  NodeFS.writeFileSync(file.registry, JSON.stringify({ version: 1, agents }));
+  const manifest: InstantFeelManifest = {
+    version: INSTANT_FEEL_VERSION,
+    seed,
+    size,
+    nowMs: FIXTURE_NOW_MS,
+    longThreadId: written.longThreadId,
+    projects,
+    openThreadIds,
+    machines: MACHINES,
+    counts: {
+      ...written.counts,
+      projects: FIXTURE_SHAPES[size].projects,
+      pullRequests: OPEN_PULL_REQUESTS + MERGED_PULL_REQUESTS,
+      linkedAgents: LINKED_AGENTS,
+      registryBytes: NodeFS.statSync(file.registry).size,
+    },
+  };
+  NodeFS.writeFileSync(file.manifest, `${JSON.stringify(manifest, null, 2)}\n`);
+  return { ...file, manifest } satisfies InstantFeelFixture;
 });
