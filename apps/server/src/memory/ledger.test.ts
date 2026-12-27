@@ -507,12 +507,19 @@ describe("writer leases", () => {
       );
     });
 
+  /** A lock someone left behind, written `ageMs` ago. */
+  const leave = async (holder: string, ageMs = 60_000) => {
+    await NodeFSP.writeFile(marker(), holder);
+    const at = new Date(Date.now() - ageMs);
+    await NodeFSP.utimes(marker(), at, at);
+  };
+  const deadPid = () => NodeChildProcess.spawnSync(process.execPath, ["-e", ""]).pid;
+
   it("recovers a crashed child after a hostname change and serializes process races", async () => {
     await writer.close();
     await child("await writer.open(); process.exit(0)");
     const dead = JSON.parse(await NodeFSP.readFile(marker(), "utf8"));
-    expect(dead.session).toBeTruthy();
-    await NodeFSP.writeFile(marker(), JSON.stringify({ ...dead, host: "previous.local" }));
+    await leave(JSON.stringify({ ...dead, host: "previous.local" }));
     await Promise.all(
       ["first", "second"].map((id) => child(`await writer.record({...input,id:"${id}"});`)),
     );
@@ -521,24 +528,63 @@ describe("writer leases", () => {
     expect(gitStatus(root)).toBe("");
   }, 15000);
 
-  it("preserves replacements, malformed, live, legacy and foreign owners", async () => {
-    const owner = JSON.parse(await NodeFSP.readFile(marker(), "utf8"));
+  it("clears a lock nobody can still hold", async () => {
+    await writer.close();
+    const token = "left-by-a-version-with-the-guard";
+    const beforeBoot = NodeOS.uptime() * 1000 + 60_000;
+    for (const [holder, ageMs] of [
+      // The guard is free, so the pid being in use again means nothing.
+      [JSON.stringify({ pid: process.ppid, host: "elsewhere", token })],
+      // Older versions, on this host name and on the one before it changed.
+      [JSON.stringify({ pid: deadPid(), host: NodeOS.hostname() })],
+      [JSON.stringify({ pid: deadPid(), host: "previous.local" })],
+      [JSON.stringify({ pid: process.pid, host: NodeOS.hostname() })],
+      [JSON.stringify({ pid: process.ppid, host: NodeOS.hostname() }), beforeBoot],
+      ["{"],
+    ] as const) {
+      await leave(holder, ageMs);
+      await writer.open();
+      expect(JSON.parse(await NodeFSP.readFile(marker(), "utf8")).pid).toBe(process.pid);
+      await writer.close();
+      await expect(NodeFSP.stat(marker())).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  }, 15000);
+
+  it("never takes a lock that may be held", async () => {
+    const owner = await NodeFSP.readFile(marker(), "utf8");
     await NodeFSP.rename(marker(), marker() + ".old");
-    await NodeFSP.writeFile(marker(), JSON.stringify(owner));
+    await NodeFSP.writeFile(marker(), owner);
     await expect(writer.record(input)).rejects.toBeInstanceOf(LedgerLockedError);
     await writer.close();
-    expect(await NodeFSP.readFile(marker(), "utf8")).toBe(JSON.stringify(owner));
-    for (const holder of [
-      "{",
-      JSON.stringify(owner),
-      JSON.stringify({ ...owner, pid: 0 }),
-      JSON.stringify({ pid: 2147483647, host: NodeOS.hostname() }),
-      JSON.stringify({ ...owner, pid: 2147483647, session: "foreign" }),
-    ]) {
-      await NodeFSP.writeFile(marker(), holder);
+    expect(await NodeFSP.readFile(marker(), "utf8")).toBe(owner);
+    for (const [holder, ageMs] of [
+      // An older version that is running, whatever the host name is now.
+      [JSON.stringify({ pid: process.ppid, host: NodeOS.hostname() })],
+      [JSON.stringify({ pid: process.ppid, host: "previous.local" })],
+      [JSON.stringify({ pid: 0, host: NodeOS.hostname() })],
+      // An older version may be writing it right now.
+      ["{", 0],
+    ] as const) {
+      await leave(holder, ageMs);
       await expect(writer.open()).rejects.toBeInstanceOf(LedgerLockedError);
       expect(await NodeFSP.readFile(marker(), "utf8")).toBe(holder);
     }
+  });
+
+  it("keeps an uncommitted hand edit between changes, and discards a crashed one", async () => {
+    await writer.close();
+    const next = new LedgerWriter({ root });
+    const { memory } = await next.record({ ...input, id: "edited" });
+    const file = NodePath.join(root, memory.path);
+    await NodeFSP.appendFile(file, "\nBy hand\n");
+    await next.record({ ...input, id: "later" });
+    expect(await NodeFSP.readFile(file, "utf8")).toContain("By hand");
+    await NodeFSP.appendFile(file, "\nHalf a change\n");
+    await leave(JSON.stringify({ pid: deadPid(), host: NodeOS.hostname() }));
+    await next.record({ ...input, id: "last" });
+    expect(await NodeFSP.readFile(file, "utf8")).not.toContain("Half a change");
+    await next.close();
+    expect(gitStatus(root)).toBe("");
   });
 
   it("drains queued writes and never replays a conflicting supersede", async () => {

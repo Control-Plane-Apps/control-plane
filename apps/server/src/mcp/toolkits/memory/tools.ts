@@ -111,7 +111,7 @@ export const MemoryRecallInput = Schema.Struct({
   scope: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        "Limit to one scope (and its areas). Defaults to global plus this thread's Project.",
+        "Limit to one scope (and its areas): global or this thread's Project. Defaults to both.",
     }),
   ),
   types: Schema.optional(Schema.Array(MemoryTypeSchema)),

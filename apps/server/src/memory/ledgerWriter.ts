@@ -32,8 +32,9 @@ import { acquireWriterLock } from "./writerLock.ts";
 import { scrubSecrets } from "./secrets.ts";
 
 // Fork-owned. The only code that changes the Memory Ledger. One writer per
-// machine: an in-process queue serializes every change, and a lock file in
-// .git stops a second server process from writing the same folder. Each
+// machine: an in-process queue serializes every change, and a lock in .git
+// (writerLock.ts), held for one change at a time, stops a second server
+// process from writing the same folder at once. Each
 // change is exactly one git commit, and a failed change is rolled back to the
 // last commit so the folder never holds half a supersede. Agents never
 // delete: superseded memories move to archive/ and dropped proposals move to
@@ -130,6 +131,7 @@ export class LedgerWriter {
   private queue: Promise<unknown> = Promise.resolve();
   private lock: Awaited<ReturnType<typeof acquireWriterLock>> | null = null;
   private closed = false;
+  private started = false;
 
   constructor(options: LedgerWriterOptions) {
     this.root = options.root;
@@ -161,16 +163,16 @@ export class LedgerWriter {
         if (error.code !== "ENOENT") throw error;
         await this.git(["init", "-q", "-b", "main"]);
       });
-      const ref = await NodeFSP.readFile(head, "utf8");
+      // Also refuses a folder git can't read, before anything is written to it.
+      const hasMain = await this.git(["show-ref", "--verify", "--quiet", "refs/heads/main"]).then(
+        () => true,
+        (error) => {
+          if (error.code !== 1) throw error;
+          return false;
+        },
+      );
       const unborn =
-        ref.trim() === "ref: refs/heads/main" &&
-        !(await this.git(["show-ref", "--verify", "--quiet", "refs/heads/main"]).then(
-          () => true,
-          (error) => {
-            if (error.code !== 1) throw error;
-            return false;
-          },
-        ));
+        !hasMain && (await NodeFSP.readFile(head, "utf8")).trim() === "ref: refs/heads/main";
       if (unborn) {
         await this.writeFile("README.md", README);
         await this.writeFile(
@@ -178,9 +180,12 @@ export class LedgerWriter {
           renderIndex("global", [], this.indexBudgetBytes),
         );
         await this.commit("memory: create ledger", []);
-      } else if ((await this.git(["status", "--porcelain"])).trim()) {
+      } else if (!this.started || lock.recovered) {
+        // A crash can leave a change half applied; the last commit is the truth.
+        // Not on every lease: that would discard a hand edit made in between.
         await this.rollback();
       }
+      this.started = true;
       this.lock = lock;
     } catch (error) {
       await lock.release();

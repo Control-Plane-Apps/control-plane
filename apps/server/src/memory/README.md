@@ -4,7 +4,7 @@ Nick's decisions, preferences, corrections, facts and designs: one Markdown file
 
 - `schema.ts`: file format, a superset of Claude Code auto-memory (`name`, `description`, `metadata.type`).
 - `ledgerReader.ts`: read side, safe from any process (`listCurrent`, `readIndex`, `recall`, `listInbox`).
-- `ledgerWriter.ts`: the single writer per machine. One commit per change, supersede moves the old file to `archive/` in the same commit, secrets scrubbed first, rollback on failure.
+- `ledgerWriter.ts`: the single writer per machine, behind the lock in `writerLock.ts`. One commit per change, supersede moves the old file to `archive/` in the same commit, secrets scrubbed first, rollback on failure.
 - `writePolicy.ts`: Nick's own words (quote found in a user message of the thread) save as `current`; everything else goes to `inbox/`.
 - `MemoryLedger.ts`: the server service. MCP tools live in `../mcp/toolkits/memory/`.
 

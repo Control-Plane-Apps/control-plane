@@ -1,12 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeTimersPromises from "node:timers/promises";
-import * as NodeUtil from "node:util";
 
 export class LedgerLockedError extends Error {
   readonly holder: string;
@@ -17,68 +15,55 @@ export class LedgerLockedError extends Error {
   }
 }
 
-// A kernel boot UUID survives app restarts and hostname changes. On Linux
-// signal probes also need the same PID namespace. Fail closed after reboot.
-async function localSession() {
+const TORN_WRITE_MS = 10_000;
+// Longer than an older version takes between reading a dead owner and removing its marker.
+const OLD_RECOVERY_MS = 100;
+
+/**
+ * Whether a marker's owner is gone. Only asked while holding the guard.
+ *
+ * Every version with the guard holds it for as long as its marker exists, and the
+ * system drops the guard when a process dies, so a marker with a token is left over
+ * whatever the host name, boot or pid now says. Older versions write only a pid and a
+ * host name. The host name changes with the network and each machine has its own
+ * ledger, so the pid alone decides.
+ */
+function abandoned(text: string, writtenAtMs: number) {
+  let owner: { pid?: unknown; token?: unknown } | null;
   try {
-    let boot: string;
-    let namespace = "";
-    try {
-      boot = await NodeFSP.readFile("/proc/sys/kernel/random/boot_id", "utf8");
-      namespace = await NodeFSP.readlink("/proc/self/ns/pid");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
-      boot = (
-        await NodeUtil.promisify(NodeChildProcess.execFile)(
-          "/usr/sbin/sysctl",
-          ["-n", "kern.bootsessionuuid"],
-          { timeout: 1000 },
-        )
-      ).stdout;
-    }
-    if (!/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(boot.trim())) return null;
-    return NodeCrypto.createHash("sha256")
-      .update(boot.trim() + namespace)
-      .digest("hex");
+    owner = JSON.parse(text);
   } catch {
-    return null;
+    // An older version crashed while writing it, unless it is writing it right now.
+    return Date.now() - writtenAtMs > TORN_WRITE_MS;
   }
-}
-
-let sessionPromise: Promise<string | null> | undefined;
-
-function stale(text: string, session: string | null) {
-  if (!session) return false;
-  try {
-    const owner = JSON.parse(text);
-    if (
-      owner?.session !== session ||
-      typeof owner.host !== "string" ||
-      !owner.host.trim() ||
-      typeof owner.token !== "string" ||
-      !/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(owner.token) ||
-      !Number.isSafeInteger(owner.pid) ||
-      owner.pid < 1 ||
-      owner.pid > 2147483647
-    )
-      return false;
-    process.kill(owner.pid, 0);
+  if (typeof owner?.token === "string") return true;
+  const pid = owner?.pid;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 1 || pid > 2147483647) {
     return false;
+  }
+  // This process never writes a marker without a token, so its pid was reused.
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH";
   }
+  // In use, but by a later process when the marker is from before this boot.
+  return writtenAtMs < Date.now() - NodeOS.uptime() * 1000 - TORN_WRITE_MS;
 }
 
-// SQLite's OS lock fences the entire check, stale retirement, publication,
-// write and release across processes. Never unlink the guard database.
-// The separate marker remains compatible with older exclusive-create writers.
+/**
+ * Takes the ledger's one writer lock, waiting up to about two seconds for another
+ * process to finish. SQLite's OS lock on the guard file covers the whole lease,
+ * from checking the marker to releasing it. Never unlink the guard. The marker
+ * keeps out older versions, which know nothing else and hold it until they exit.
+ */
 export async function acquireWriterLock(root: string) {
   const dir = NodePath.join(root, ".git");
   await NodeFSP.mkdir(dir, { recursive: true });
   const path = NodePath.join(dir, "ledger-writer.lock");
-  const session = await (sessionPromise ??= localSession());
   const token = NodeCrypto.randomUUID();
-  const marker = JSON.stringify({ pid: process.pid, host: NodeOS.hostname(), session, token });
+  const marker = JSON.stringify({ pid: process.pid, host: NodeOS.hostname(), token });
   const guard = new NodeSqlite.DatabaseSync(NodePath.join(dir, "ledger-writer.guard"));
   try {
     for (let attempt = 0; ; attempt++) {
@@ -111,29 +96,41 @@ export async function acquireWriterLock(root: string) {
     };
     const prior = await inspect();
     if (prior) {
-      if (!stale(prior.text, session) || !(await same(prior)))
-        throw new LedgerLockedError("unverified owner");
+      if (!abandoned(prior.text, Number(prior.stat.mtimeMs)) || !(await same(prior)))
+        throw new LedgerLockedError(prior.text);
       await NodeFSP.unlink(path);
     }
     const temp = path + "." + token;
     try {
       await NodeFSP.writeFile(temp, marker, { flag: "wx" });
-      await NodeFSP.link(temp, path).catch((error) => {
-        if (error.code === "EEXIST") throw new LedgerLockedError("owner changed");
-        throw error;
-      });
+      await NodeFSP.link(temp, path)
+        .catch((error) => {
+          if (error.code === "EEXIST") throw error;
+          // No hard links on this file system.
+          return NodeFSP.writeFile(path, marker, { flag: "wx" });
+        })
+        .catch((error) => {
+          if (error.code === "EEXIST") throw new LedgerLockedError("owner changed");
+          throw error;
+        });
     } finally {
       await NodeFSP.unlink(temp).catch(() => undefined);
     }
+    // An older version recovering the same dead owner may still remove our marker.
+    if (prior) await NodeTimersPromises.setTimeout(OLD_RECOVERY_MS);
     const owned = await inspect();
     if (owned?.text !== marker) throw new LedgerLockedError("owner changed");
     return {
+      /** The last writer died holding the lock, so its change may be half applied. */
+      recovered: prior !== null,
       async check() {
         if (!(await same(owned))) throw new LedgerLockedError("owner changed");
       },
       async release() {
         try {
           if (await same(owned)) await NodeFSP.unlink(path);
+        } catch {
+          // The change stands, and the next writer clears a marker left behind.
         } finally {
           guard.close();
         }
