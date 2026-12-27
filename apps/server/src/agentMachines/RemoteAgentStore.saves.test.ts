@@ -5,10 +5,12 @@ import { afterEach, assert, it, vi } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -523,22 +525,37 @@ it.layer(NodeServices.layer)("RemoteAgentStore leftovers", (it) => {
       const first = yield* open;
       yield* first.store.put(record("a", { title: "Before" }));
       const start = yield* secondServer(baseDir);
-      const services = yield* Effect.context<Effect.Services<typeof start>>();
       const temps = () => NodeFS.readdirSync(stateDir).filter((name) => name.endsWith(".tmp"));
 
-      let during: { before: string[]; after: string[]; warnings: string[] } | undefined;
+      // The second server pauses at its first operation. The first server's save then runs the
+      // whole start between writing its temp file and moving it into place.
+      const steps: (() => void)[] = [];
+      let paused = false;
+      const pauseAtStart: Scheduler.Scheduler = {
+        executionMode: "async",
+        shouldYield: () => !paused && (paused = true),
+        makeDispatcher: () => ({ scheduleTask: (task) => void steps.push(task), flush: () => {} }),
+      };
+      const starting = yield* start.pipe(
+        Effect.provideService(Scheduler.Scheduler, pauseAtStart),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      assert.isTrue(paused);
+      assert.isUndefined(starting.pollUnsafe());
+
+      const saves: { before: string[]; after: string[]; started: boolean }[] = [];
       replaceFs("renameSync", (original) => (from, to) => {
         if (to === file) {
           const before = temps();
-          const { warnings } = Effect.runSyncWith(services)(start);
-          during = { before, after: temps(), warnings };
+          while (steps.length > 0) steps.shift()!();
+          saves.push({ before, after: temps(), started: starting.pollUnsafe() !== undefined });
         }
         original(from, to);
       });
       yield* first.store.update("a", (agent) => ({ ...agent, title: "After" }));
-      assert.strictEqual(during?.before.length, 1);
-      assert.deepEqual(during.after, during.before);
-      assert.deepEqual(during.warnings, [stateDir]);
+      const temp = `remote-agents.json.${process.pid}.${NOW}.tmp`;
+      assert.deepEqual(saves, [{ before: [temp], after: [temp], started: true }]);
+      assert.deepEqual((yield* Fiber.join(starting)).warnings, [stateDir]);
       assert.strictEqual(decodeWhole(contents()).agents[0]!.title, "After");
       assert.deepEqual(temps(), []);
     }),
@@ -559,6 +576,26 @@ it.layer(NodeServices.layer)("RemoteAgentStore leftovers", (it) => {
       assert.isFalse(NodeFS.existsSync(`${stateDir}/${LEFTOVER}`));
       yield* started.store.put(record("a"));
       assert.strictEqual((yield* started.store.list).length, 1);
+    }),
+  );
+
+  it.effect("starts when the cleanup cannot commit", () =>
+    Effect.gen(function* () {
+      const { baseDir, stateDir } = yield* setup;
+      const start = yield* secondServer(baseDir);
+      NodeFS.writeFileSync(`${stateDir}/${LEFTOVER}`, "{");
+      let failures = 0;
+      const run = NodeSqlite.StatementSync.prototype.run;
+      vi.spyOn(NodeSqlite.StatementSync.prototype, "run").mockImplementation(function (
+        this: NodeSqlite.StatementSync,
+        ...params: unknown[]
+      ) {
+        if (this.sourceSQL === "COMMIT" && failures++ === 0) throw new Error("disk I/O error");
+        return Reflect.apply(run, this, params);
+      } as never);
+      const { warnings } = yield* start;
+      assert.strictEqual(failures, 1);
+      assert.deepEqual(warnings, [stateDir]);
     }),
   );
 

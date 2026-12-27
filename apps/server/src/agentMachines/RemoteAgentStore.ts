@@ -10,6 +10,7 @@
  */
 import { hasReturnedWorkerRoute } from "../reach/projectMoveAgentRoutes.ts";
 import { RemoteAgentRecord } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -257,7 +258,13 @@ const make = Effect.gen(function* () {
         { discard: true },
       ),
     );
-  }).pipe(Effect.catch(leftoverFailed(config.stateDir)));
+  }).pipe(
+    // A failed COMMIT is a defect, not a typed error.
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterrupts(cause),
+      (cause) => leftoverFailed(config.stateDir)(Cause.squash(cause)),
+    ),
+  );
   yield* removeLeftovers;
 
   const list = lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));
