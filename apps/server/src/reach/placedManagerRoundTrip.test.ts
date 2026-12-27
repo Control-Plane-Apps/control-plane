@@ -424,6 +424,8 @@ const connect = Effect.fn("connect")(function* (
     after?: Effect.Effect<void>;
     /** With a real `Reach`: the home cannot be reached. */
     down?: boolean;
+    /** With a real `Reach`: whatever the home is asked waits for this. */
+    asked?: Effect.Effect<void>;
     /** With a real `Reach`: the home cannot say what became of a message. */
     noOutcome?: boolean;
     /** What the manager's machine says about the turn that sends. */
@@ -533,6 +535,7 @@ const connect = Effect.fn("connect")(function* (
       reach: (_machine, body) =>
         Effect.gen(function* () {
           const request = body as ReachRequest;
+          if (wire.asked) yield* wire.asked;
           if (wire.down) return yield* new PeerError({ kind: "unreachable", detail: "No answer." });
           if (request.op === "outcome") {
             if (wire.noOutcome)
@@ -6899,3 +6902,120 @@ for (const [to, twice, arrives, told] of [
         }).pipe(Effect.provide(NodeServices.layer)),
     );
   }
+
+// The home says who an agent is, so a message can fail before anything is on its way. Nobody
+// reads that failure once the server stops.
+for (const by of [
+  "message, by id",
+  "message, by title",
+  "send, by title",
+  "send of a worker",
+] as const)
+  for (const [end, told] of [
+    ["answers in the call", 0],
+    ["fails while the server stops", 1],
+    ["fails twice while the server stops", 1],
+    ["is cancelled by the shutdown", 1],
+    ["is cut off by a kill", 1],
+    ["fails while the server stops, then is repeated", 0],
+    ["fails while the server stops, then is repeated in vain", 0],
+  ] as const)
+    it.effect(`a placed agent's message whose home does not answer ${end} (${by})`, () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-home-" });
+        const shutdown = { begun: false };
+        const dead = yield* Deferred.make<never>();
+        let title = "";
+        const sayWith = (link: Placed, tools: Effect.Success<ReturnType<typeof toolsFor>>) =>
+          by === "message, by id" || by === "message, by title"
+            ? outcome(
+                link.destination(
+                  tools.message({
+                    to: by === "message, by id" ? coordinator : title,
+                    message: WORDS,
+                  }),
+                ),
+              )
+            : outcome(
+                link.destination(
+                  tools.send(
+                    by === "send, by title"
+                      ? { threadTitle: "Writer", message: WORDS }
+                      : { threadId: coordinator, message: WORDS },
+                  ),
+                ),
+              );
+        const ended = <A>(call: Fiber.Fiber<A>) =>
+          TestClock.adjust("1 minute").pipe(Effect.andThen(Fiber.join(call)));
+        const ids = yield* Effect.gen(function* () {
+          const link = yield* connect(dir, undefined, true);
+          const team = yield* makeTeam(link, yield* initializeHome(dir), {
+            manager: "peer",
+            worker: by === "send of a worker" ? "peer" : "home",
+          });
+          const sender = by === "send of a worker" ? team.worker : team.manager;
+          yield* team.human(sender, "Plan the parts");
+          yield* team.begin(sender, "parts");
+          const { peers } = yield* link.destination(team.managerTools.peers());
+          title = peers.find((peer) => peer.threadId === coordinator)!.title;
+          const say = sayWith(link, yield* link.destination(toolsFor("peer", sender)));
+          const sql = Context.get(link.peer, SqlClient.SqlClient);
+          if (end === "is cancelled by the shutdown" || end === "is cut off by a kill") {
+            link.wire.asked = Deferred.await(dead);
+            const call = yield* Effect.forkDetach(say);
+            for (let i = 0; i < 400; i++) yield* Effect.yieldNow;
+            yield* TestClock.adjust("1 second");
+            if (end === "is cancelled by the shutdown") {
+              yield* Fiber.interrupt(call);
+              shutdown.begun = true;
+              yield* TestClock.adjust("3 seconds");
+            }
+          } else {
+            link.wire.down = true;
+            shutdown.begun = end !== "answers in the call";
+            for (let i = 0; i < (end.startsWith("fails twice") ? 2 : 1); i++)
+              expect(yield* ended(yield* Effect.forkChild(say))).not.toBe("sent");
+          }
+          if (end === "answers in the call")
+            expect(yield* sql`SELECT 1 FROM open_sends`).toEqual([]);
+          return { sender, worker: team.worker };
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(Layer.fresh(server(dir, "home"))),
+          Effect.provideService(ServerShutdown, shutdown),
+        );
+        yield* Deferred.die(dead, "killed");
+        yield* TestClock.adjust("1 second");
+        yield* Effect.gen(function* () {
+          const { link, sql, session, settle, reported } = yield* restartPlaced(dir, ids.sender);
+          yield* settle;
+          // It may still say the same again in this turn.
+          expect(yield* reported).toHaveLength(0);
+          const arrives = end.endsWith("repeated") ? 1 : 0;
+          if (end.includes("repeated")) {
+            const say = sayWith(link, yield* link.destination(toolsFor("peer", ids.sender)));
+            link.wire.down = arrives === 0;
+            // With the link up it needs no time, and moving the clock could end its deadline.
+            const answer = arrives ? yield* say : yield* ended(yield* Effect.forkChild(say));
+            if (arrives) expect(answer).toBe("sent");
+            else expect(answer).not.toBe("sent");
+            link.wire.down = false;
+          }
+          yield* session(null);
+          yield* settle;
+          yield* settle;
+          const reports = yield* reported;
+          expect(reports).toHaveLength(told);
+          if (told) expect(reports[0]!.text).toContain("did not arrive");
+          const target = by === "send, by title" ? ids.worker : coordinator;
+          const detail = Option.getOrThrow(
+            yield* (yield* ProjectionSnapshotQuery).getThreadDetailSnapshot(target),
+          );
+          expect(
+            detail.thread.messages.filter((m) => m.role === "user" && m.text.includes(WORDS)),
+          ).toHaveLength(arrives);
+          expect(yield* sql`SELECT 1 FROM open_sends`).toEqual([]);
+        }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+    );

@@ -263,6 +263,8 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
     readonly text: string;
     /** `cp_agent_message` also refuses the same words while the first ones wait there. */
     readonly holdsRepeats?: boolean;
+    /** `target` is what the sender wrote: its home is still asked who that is. */
+    readonly unresolved?: boolean;
   },
 ) {
   const text = send.text.trim();
@@ -281,7 +283,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         return;
       }
       yield* removeSend(sql, sendId);
-      if (Exit.isFailure(exit)) return;
+      if (Exit.isFailure(exit) || send.unresolved) return;
       for (const [failed, words] of failedAtShutdown) {
         if (words !== digest) continue;
         yield* removeSend(sql, failed);
@@ -309,6 +311,8 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
     Effect.gen(function* () {
       const replaced: Array<Effect.Effect<void, SqlError>> = [];
       for (const row of yield* cut) {
+        // Nothing goes out yet, so what may have arrived is left to the send itself.
+        if (send.unresolved && row.messageId !== null) continue;
         const settled = yield* settleRepeat(
           sql,
           engine,

@@ -210,7 +210,7 @@ export const reportCutSends = Effect.fn("reportCutSends")(function* (
             threadId: senderId,
             sendId,
             quiet: sender.quiet === 1,
-            text: `Delivery report for your earlier message to "${row.label}" (threadId ${row.targetId}), sent ${row.createdAt}: ${
+            text: `Delivery report for your earlier message to "${row.label}"${row.label === row.targetId ? "" : ` (threadId ${row.targetId})`}, sent ${row.createdAt}: ${
               row.messageId === null
                 ? "it did not arrive, because Control Plane restarted before it was sent. Send it again only if it still applies."
                 : "it may have arrived. Control Plane restarted while it was sent. Check with cp_agent_read before you send it again."
