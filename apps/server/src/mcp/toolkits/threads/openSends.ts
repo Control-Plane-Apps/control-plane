@@ -155,9 +155,14 @@ const settleRepeat = Effect.fnUntraced(function* <E, F>(
   refuse: (detail: string) => F,
   row: SendRow,
   now: number,
+  holdsRepeats: boolean,
 ) {
   const arrived = refuse(
-    `These words were already delivered to "${row.label}" before Control Plane restarted. Nothing was sent now. Send them again only if you want it done twice.`,
+    `These words were already delivered to "${row.label}" before Control Plane restarted. Nothing was sent now. ${
+      holdsRepeats
+        ? "Until it has started on them, the same words are not sent again. Use different words, and only if you want it done twice."
+        : "Send them again only if you want it done twice."
+    }`,
   );
   const uncertain = refuse(
     `Control Plane restarted while it sent these words to "${row.label}". They may have arrived, and its machine cannot confirm it now. Nothing was sent now. Check with cp_agent_read. You get the result, or one report.`,
@@ -236,6 +241,8 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
     readonly target: ThreadId;
     readonly label: string;
     readonly text: string;
+    /** `cp_agent_message` also refuses the same words while the first ones wait there. */
+    readonly holdsRepeats?: boolean;
   },
 ) {
   const text = send.text.trim();
@@ -275,6 +282,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
           refuse,
           row,
           DateTime.toEpochMillis(now),
+          send.holdsRepeats === true,
         );
         if (settled === "waits") return true;
         if (settled !== "free") replaced.push(settled.forget);

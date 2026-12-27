@@ -428,6 +428,7 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     target: { readonly id: ThreadId; readonly title: string },
     text: string,
+    holdsRepeats = false,
   ) =>
     Effect.gen(function* () {
       if (!sql || Option.isSome(yield* Effect.serviceOption(PlacedManagerAuthority)))
@@ -445,6 +446,7 @@ const make = Effect.gen(function* () {
           target: target.id,
           label: target.title,
           text,
+          holdsRepeats,
         },
       ).pipe(
         Effect.provideService(Crypto.Crypto, crypto),
@@ -2862,7 +2864,8 @@ const make = Effect.gen(function* () {
       agent ??
       (target.kind === "home" ? { id: target.peer.threadId, title: target.peer.title } : undefined);
     const open =
-      prepared?.open ?? (recipient ? yield* trackSend(sender, recipient, message) : untrackedSend);
+      prepared?.open ??
+      (recipient ? yield* trackSend(sender, recipient, message, true) : untrackedSend);
     if (open.waits && target.kind === "remote")
       return {
         threadId: ThreadId.make(target.record.threadId),

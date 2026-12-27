@@ -5746,6 +5746,42 @@ it.effect("an instruction that arrived before the kill runs once and its result 
   ),
 );
 
+for (const tool of ["send", "message"] as const)
+  it.effect(`a refused repeat says how to have it done twice (${tool})`, () =>
+    acrossKill(
+      "home",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        const { dispatch } = home.engine;
+        const engine = home.engine as { dispatch: typeof dispatch };
+        engine.dispatch = (command, ...rest) => {
+          const stores =
+            command.type === "thread.turn.start" || command.type === "thread.message.user.append";
+          const done = dispatch(command, ...rest);
+          return stores ? done.pipe(Effect.andThen(dead)) : done;
+        };
+        yield* cutSend(home, worker, tool);
+        engine.dispatch = dispatch;
+        expect(yield* home.messages(worker, "home", WORDS)).toHaveLength(1);
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* goOn(home, "continued");
+        const refused = yield* tellWorker(home, worker, tool);
+        expect(refused).toContain("already delivered");
+        expect(refused).toContain(
+          tool === "message" ? "the same words are not sent again" : "Send them again only if",
+        );
+        const count = Effect.map(home.messages(worker, "home", WORDS), (all) => all.length);
+        yield* tellWorker(home, worker, tool);
+        expect(yield* count).toBe(tool === "message" ? 1 : 2);
+        if (tool === "send") return;
+        yield* outcome(
+          home.link.home(home.tools.message({ to: worker, message: `${WORDS}, a second time` })),
+        );
+        expect(yield* count).toBe(2);
+      }, Effect.orDie),
+    ),
+  );
+
 for (const order of ["before", "during", "after"] as const)
   for (const fate of ["arrived", "absent", "absent, turn over", "unknown", "unsent"] as const)
     it.effect(`a repeat ${order} the startup lookup leaves one outcome, killed (${fate})`, () =>
