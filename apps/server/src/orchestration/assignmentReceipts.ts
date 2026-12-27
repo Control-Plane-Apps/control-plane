@@ -157,11 +157,14 @@ export const assignmentEvidence = (
           : null;
       // The bridge clears inFlight once the result lands. Only a matching
       // placement may recover the completed follow-up after that point.
+      // A result's ID starts with its agent, and ";" follows ":". The unary plus keeps
+      // SQLite on that range. By thread, it read the whole conversation for each agent.
       const [completed] =
         !r.assignment && !active && !pending && !r.creatorPlacement
           ? yield* sql<{ id: string }>`
         SELECT json_extract(source_json,'$.linkedResult.requestId') AS id FROM projection_thread_messages
-        WHERE thread_id=${r.creatorThreadId} AND json_extract(source_json,'$.threadId')=${r.threadId}
+        WHERE message_id>${agentPushId(r.threadId, "")} AND message_id<${agentPushId(r.threadId, "").slice(0, -1) + ";"}
+          AND +thread_id=${r.creatorThreadId} AND json_extract(source_json,'$.threadId')=${r.threadId}
           AND json_extract(source_json,'$.linkedResult.machineId')=${r.machineId}
           AND json_extract(source_json,'$.linkedResult.projectId')=${r.peerProjectId}
           AND json_extract(source_json,'$.linkedResult.peerCreatedAt')=${r.peerCreatedAt ?? r.createdAt}

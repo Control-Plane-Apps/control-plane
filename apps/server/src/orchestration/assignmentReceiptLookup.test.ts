@@ -5,7 +5,7 @@ import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { makeRecord } from "../agentMachines/testFixtures.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
-import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX, agentPushId } from "./agentProtocol.ts";
 import { assignmentEvidence } from "./assignmentReceipts.ts";
 
 const NOW = "2026-12-01T12:00:00.000Z";
@@ -98,6 +98,23 @@ const evidence = (sql: SqlClient.SqlClient, records: readonly RemoteAgentRecord[
     ),
   );
 
+/** The SQL text of every statement `effect` runs. */
+const statementsOf = <A, E, R>(effect: Effect.Effect<A, E, R>) => {
+  const statements = new Set<string>();
+  const tracer = Tracer.make({
+    span: (options) => {
+      const span = new Tracer.NativeSpan(options);
+      const attribute = span.attribute.bind(span);
+      span.attribute = (key, value) => {
+        if (key === "db.query.text" && typeof value === "string") statements.add(value);
+        attribute(key, value);
+      };
+      return span;
+    },
+  });
+  return effect.pipe(Effect.withTracer(tracer), Effect.as(statements));
+};
+
 it.effect("reads only the receipts of the requests it reports", () =>
   Effect.gen(function* () {
     const sql = yield* setup;
@@ -114,20 +131,9 @@ it.effect("reads only the receipts of the requests it reports", () =>
 it.effect("finds receipts by primary key instead of walking the journal", () =>
   Effect.gen(function* () {
     const sql = yield* setup;
-    const statements = new Set<string>();
-    const tracer = Tracer.make({
-      span: (options) => {
-        const span = new Tracer.NativeSpan(options);
-        const attribute = span.attribute.bind(span);
-        span.attribute = (key, value) => {
-          if (key === "db.query.text" && typeof value === "string") statements.add(value);
-          attribute(key, value);
-        };
-        return span;
-      },
-    });
-    yield* evidence(sql, [worker("worker", "request")]).pipe(Effect.withTracer(tracer));
-    const lookups = [...statements].filter((text) => text.includes("agent.assignment.receipt"));
+    const lookups = [...(yield* statementsOf(evidence(sql, [worker("worker", "request")])))].filter(
+      (text) => text.includes("agent.assignment.receipt"),
+    );
     assert.lengthOf(lookups, 1);
     const plan = yield* sql.unsafe<{ detail: string }>(
       "EXPLAIN QUERY PLAN " + lookups[0],
@@ -225,6 +231,69 @@ it.effect("keeps revision order, scope, owner and journal rules", () =>
         none("misfiled"),
         none("moved"),
         ['quote"\\é%_*', "working", 1, "working 0", false, at(0)],
+      ],
+    );
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
+
+it.effect("finds a linked agent's latest result among that agent's own messages", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup;
+    const linked = (target: string) =>
+      makeRecord({
+        threadId: target,
+        homeProjectId: PROJECT,
+        creatorThreadId: HOME,
+        firstMessageId: AGENT_FIRST_MESSAGE_PREFIX + target,
+        firstMessageAccepted: true,
+      });
+    const result = (target: string, request: string, overrides: Record<string, unknown> = {}) => {
+      const { machineId, peerProjectId, createdAt } = linked(target);
+      const source = {
+        kind: "agent",
+        threadId: target,
+        linkedResult: {
+          machineId,
+          projectId: peerProjectId,
+          peerCreatedAt: createdAt,
+          requestId: request,
+          recipient: HOME,
+          ...overrides,
+        },
+      };
+      return sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+        VALUES(${agentPushId(target, request)},${HOME},'user','done',0,${NOW},${NOW},${JSON.stringify(source)})`;
+    };
+    const send = (target: string, id: string) => `cp-remote-send:${target}:${id}`;
+    yield* result("a", send("a", "2"));
+    yield* result("a", send("a", "1"));
+    // Newer, but for another machine, and for an agent whose ID starts the same way.
+    yield* result("a", send("a", "3"), { machineId: "elsewhere" });
+    yield* result("a:b", send("a:b", "4"));
+    const read = assignmentEvidence(sql, PROJECT, HOME, [linked("a"), linked("a:b"), linked("c")]);
+    assert.deepStrictEqual(
+      (yield* read).map((row) => [row.targetId, row.requestId, row.receiptState]),
+      [
+        ["a", send("a", "1"), "delivered"],
+        ["a:b", send("a:b", "4"), "delivered"],
+        ["c", AGENT_FIRST_MESSAGE_PREFIX + "c", "delivered"],
+      ],
+    );
+    const lookup = [...(yield* statementsOf(read))].find((text) =>
+      text.trimStart().startsWith("SELECT json_extract(source_json,'$.linkedResult.requestId')"),
+    );
+    // Any other index here means reading the whole conversation once per agent.
+    const plan = yield* sql.unsafe<{ detail: string }>(
+      "EXPLAIN QUERY PLAN " + lookup,
+      lookup!
+        .split("?")
+        .slice(1)
+        .map(() => "x"),
+    );
+    assert.deepStrictEqual(
+      plan.map((row) => row.detail).filter((detail) => /^(SEARCH|SCAN)/.test(detail)),
+      [
+        "SEARCH projection_thread_messages USING INDEX sqlite_autoindex_projection_thread_messages_1 (message_id>? AND message_id<?)",
       ],
     );
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
