@@ -36,6 +36,11 @@ import {
   retireGraceMs,
   tokenLifetimeMs,
 } from "../agentMachines/linkToken.ts";
+import {
+  DEVICE_SESSION_IDLE_LIMIT,
+  DEVICE_SESSION_RENEW_INTERVAL,
+  isDeviceSession,
+} from "./deviceSession.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
   REUSABLE_DEV_SESSION_EXPIRES_AT,
@@ -446,6 +451,12 @@ export class SessionStore extends Context.Service<
        */
       readonly afterLock?: Effect.Effect<void>;
     }) => Effect.Effect<LinkRenewOutcome, SessionCredentialInternalError>;
+    /**
+     * Keeps a paired device signed in while its socket stays open, and completes
+     * once the device is revoked, so the caller can close the socket. Never
+     * completes for any other kind of session.
+     */
+    readonly holdDeviceSession: (sessionId: AuthSessionId) => Effect.Effect<void>;
     readonly markConnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
     readonly markDisconnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
     readonly recordClientConnection: (
@@ -461,6 +472,11 @@ export class SessionStore extends Context.Service<
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
+/**
+ * How often an open socket looks at its session. A revoke in this process is
+ * noticed at once; one made by the command line, in another process, within this.
+ */
+const DEVICE_SESSION_CHECK_INTERVAL = Duration.minutes(1);
 const SessionClaims = Schema.Struct({
   v: Schema.Literal(1),
   kind: Schema.Literal("session"),
@@ -785,6 +801,71 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  /**
+   * Pushes a used device's expiry out, about once a day. Returns the expiry now in
+   * force. Best effort: a failed write must not fail the request that triggered it,
+   * and the next use tries again.
+   */
+  const renewDeviceSession = (row: AuthSessions.AuthSessionRecord, now: DateTime.Utc) =>
+    Effect.gen(function* () {
+      const expiresAt = DateTime.addDuration(now, DEVICE_SESSION_IDLE_LIMIT);
+      const ifExpiresBefore = DateTime.subtractDuration(expiresAt, DEVICE_SESSION_RENEW_INTERVAL);
+      if (row.expiresAt.epochMilliseconds >= ifExpiresBefore.epochMilliseconds) {
+        return row.expiresAt;
+      }
+      const renewed = yield* authSessions.extendExpiry({
+        sessionId: row.sessionId,
+        now,
+        expiresAt,
+        ifExpiresBefore,
+      });
+      return renewed ? expiresAt : row.expiresAt;
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to renew a paired device's session.").pipe(
+          Effect.annotateLogs({ sessionId: row.sessionId, cause }),
+          Effect.as(row.expiresAt),
+        ),
+      ),
+    );
+
+  const holdDeviceSession: SessionStore["Service"]["holdDeviceSession"] = (sessionId) =>
+    Effect.gen(function* () {
+      // Subscribed before the first look, so a revoke in between is not missed.
+      const changes = yield* PubSub.subscribe(changesPubSub);
+      const removed = PubSub.take(changes).pipe(
+        Effect.repeat({
+          until: (change) => change.type === "clientRemoved" && change.sessionId === sessionId,
+        }),
+      );
+      for (;;) {
+        const row = yield* authSessions.getById({ sessionId }).pipe(
+          Effect.asSome,
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to check a connected device's session.").pipe(
+              Effect.annotateLogs({ sessionId, cause }),
+              Effect.as(Option.none()),
+            ),
+          ),
+        );
+        // A failed read says nothing about the session: look again later.
+        if (Option.isSome(row)) {
+          if (Option.isNone(row.value)) return;
+          const session = row.value.value;
+          if (!isDeviceSession(session)) return yield* Effect.never;
+          const now = yield* DateTime.now;
+          if (
+            session.revokedAt !== null ||
+            session.expiresAt.epochMilliseconds <= now.epochMilliseconds
+          ) {
+            return;
+          }
+          yield* renewDeviceSession(session, now);
+        }
+        yield* removed.pipe(Effect.timeoutOption(DEVICE_SESSION_CHECK_INTERVAL));
+      }
+    }).pipe(Effect.scoped, Effect.withSpan("SessionStore.holdDeviceSession"));
+
   const verify: SessionStore["Service"]["verify"] = Effect.fn("SessionStore.verify")(
     function* (token) {
       if (devAuth?.matches(token)) {
@@ -845,13 +926,6 @@ export const make = Effect.gen(function* () {
           expirationClaim: claims.exp,
         });
       }
-      if (claims.exp <= observedAt.epochMilliseconds) {
-        return yield* new SessionTokenExpiredError({
-          sessionId: claims.sid,
-          expiresAt: expiresAt.value,
-          observedAt,
-        });
-      }
 
       const row = yield* authSessions
         .getById({ sessionId: claims.sid })
@@ -860,6 +934,15 @@ export const make = Effect.gen(function* () {
             (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
           ),
         );
+      const device = Option.isSome(row) && isDeviceSession(row.value);
+      // A paired device outlives its signed expiry: its stored one, checked below, decides.
+      if (!device && claims.exp <= observedAt.epochMilliseconds) {
+        return yield* new SessionTokenExpiredError({
+          sessionId: claims.sid,
+          expiresAt: expiresAt.value,
+          observedAt,
+        });
+      }
       if (Option.isNone(row)) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
@@ -883,7 +966,7 @@ export const make = Effect.gen(function* () {
         token,
         method: claims.method,
         client: toClientMetadata(row.value.client),
-        expiresAt: expiresAt.value,
+        expiresAt: device ? yield* renewDeviceSession(row.value, observedAt) : expiresAt.value,
         subject: claims.sub,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
@@ -1257,6 +1340,7 @@ export const make = Effect.gen(function* () {
     revoke,
     revokeAllExcept,
     renewLink,
+    holdDeviceSession,
     markConnected,
     markDisconnected,
     recordClientConnection,

@@ -227,6 +227,8 @@ export interface ThreadDetailScreenProps {
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
   readonly onSendMessage: () => Promise<MessageId | null>;
+  readonly signInEnded: boolean;
+  /** Reconnects, or opens pairing when `signInEnded`. */
   readonly onReconnectEnvironment: () => void;
   readonly onUpdateThreadModelSelection: (modelSelection: ModelSelection) => void;
   readonly onUpdateThreadRuntimeMode: (runtimeMode: RuntimeMode) => void;
@@ -446,6 +448,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     syncStatus: props.threadSyncStatus,
     connectionPhase: props.connectionStateLabel,
     environmentLabel: props.environmentLabel,
+    signInEnded: props.signInEnded,
   });
   const composerConnectionLine =
     phoneComposer && chatLoading.connection !== null ? (
@@ -459,6 +462,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       connectionError: props.connectionError,
       connectionState: props.connectionStateLabel,
       environmentLabel: props.environmentLabel,
+      signInEnded: props.signInEnded,
       onReconnect: props.onReconnectEnvironment,
     });
     if (connectionStatus !== null) {

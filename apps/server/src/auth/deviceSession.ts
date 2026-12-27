@@ -1,0 +1,45 @@
+/**
+ * How long a paired phone, desktop app or browser stays signed in. Using the
+ * device pushes its expiry out again, so only a device left alone for the whole
+ * period has to pair again.
+ *
+ * The stored expiry is what counts for these sessions, not the `exp` signed into
+ * the token. The device keeps the token it was paired with, so there is no
+ * replacement to lose, and an app version from before renewal existed gets it too.
+ *
+ * @module deviceSession
+ */
+import { AuthStandardClientScopes } from "@cp/contracts";
+import * as Duration from "effect/Duration";
+
+import type { AuthSessionRecord } from "../persistence/AuthSessions.ts";
+
+/** How long an unused device stays signed in, counted from its last use. */
+export const DEVICE_SESSION_IDLE_LIMIT = Duration.days(180);
+
+/** Renew at most this often, so ordinary requests do not each write to the database. */
+export const DEVICE_SESSION_RENEW_INTERVAL = Duration.days(1);
+
+/** Subjects of the pairing links people open on a device: a normal one and the startup one. */
+const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([
+  "one-time-token",
+  "administrative-bootstrap",
+]);
+
+/**
+ * Whether a session belongs to a paired device and so stays signed in with use.
+ * Everything else keeps its fixed expiry: machine links (they renew through
+ * agentMachines/linkToken.ts), command line and bot tokens, proof-bound relay
+ * tokens, the desktop app's local token, development tokens, and any token
+ * narrower than a normal client.
+ */
+export function isDeviceSession(
+  session: Pick<AuthSessionRecord, "subject" | "method" | "scopes" | "client">,
+): boolean {
+  return (
+    DEVICE_SUBJECTS.has(session.subject) &&
+    session.method !== "dpop-access-token" &&
+    session.client.deviceType !== "bot" &&
+    AuthStandardClientScopes.every((scope) => session.scopes.includes(scope))
+  );
+}

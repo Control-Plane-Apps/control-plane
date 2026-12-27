@@ -294,9 +294,17 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
   return (
     <ThreadUnavailableScreen
       actionLabel={
-        routeEnvironmentRuntime === null ? "Manage environments" : "Reconnect environment"
+        routeEnvironmentRuntime === null
+          ? "Manage environments"
+          : routeEnvironmentRuntime.signInEnded
+            ? "Pair again"
+            : "Reconnect environment"
       }
       onAction={() => {
+        if (routeEnvironmentRuntime?.signInEnded) {
+          navigation.navigate("ConnectionsNew");
+          return;
+        }
         if (routeEnvironmentRuntime !== null) {
           onReconnectEnvironment(environmentId);
           return;
@@ -640,6 +648,7 @@ function ThreadRouteContent(
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeConnectionError = routeEnvironmentRuntime?.connectionError ?? null;
+  const signInEnded = routeEnvironmentRuntime?.signInEnded === true;
   const progress = composer.turnProgress;
   const coordinatorStepLive = quietHistory !== undefined && progress?.phase === "thinking";
   const coordinatorStep = useMemo(
@@ -691,8 +700,12 @@ function ThreadRouteContent(
     if (!environmentId) {
       return;
     }
+    if (signInEnded) {
+      navigation.navigate("ConnectionsNew");
+      return;
+    }
     onReconnectEnvironment(environmentId);
-  }, [environmentId, onReconnectEnvironment]);
+  }, [environmentId, navigation, onReconnectEnvironment, signInEnded]);
 
   /* ─── Git action progress (for overlay banner) ──────────────────── */
   const gitActionProgressTarget = useMemo(
@@ -1505,6 +1518,7 @@ function ThreadRouteContent(
             serverConfig={serverConfig}
             onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
             onSendMessage={composer.onSendMessage}
+            signInEnded={signInEnded}
             onReconnectEnvironment={handleReconnectEnvironment}
             onUpdateThreadModelSelection={composer.onUpdateModelSelection}
             onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}

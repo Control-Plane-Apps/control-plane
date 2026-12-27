@@ -23,6 +23,14 @@ export class BearerConnectionTarget extends Schema.TaggedClass<BearerConnectionT
   },
 ) {}
 
+/**
+ * The id of a connection made by pairing. Other bearer connections, such as the
+ * desktop app's own local backends, sign themselves in and use their own ids.
+ */
+export function pairedConnectionId(environmentId: EnvironmentId): string {
+  return `bearer:${environmentId}`;
+}
+
 export class RelayConnectionTarget extends Schema.TaggedClass<RelayConnectionTarget>()(
   "RelayConnectionTarget",
   {
@@ -69,6 +77,9 @@ export type ConnectionTransientReason = typeof ConnectionTransientReason.Type;
 
 export const ConnectionBlockedReason = Schema.Literals([
   "authentication",
+  // This device was paired, and that sign-in expired or was revoked. Only
+  // pairing again helps, so clients offer that instead of a retry.
+  "sign-in-ended",
   "configuration",
   "permission",
   "unsupported",

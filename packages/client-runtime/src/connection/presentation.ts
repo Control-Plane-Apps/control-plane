@@ -17,6 +17,8 @@ export interface EnvironmentConnectionPresentation {
   readonly phase: EnvironmentConnectionPhase;
   readonly error: string | null;
   readonly traceId: string | null;
+  /** The device's sign-in expired or was revoked: offer pairing, not a retry. */
+  readonly signInEnded?: true;
 }
 
 export interface EnvironmentPresentation {
@@ -52,6 +54,7 @@ export function presentConnectionState(
         phase: state.lastFailure?.reason === "unsupported" ? "unsupported" : "error",
         error: state.lastFailure?.message ?? null,
         traceId: state.lastFailure?.traceId ?? null,
+        ...(state.lastFailure?.reason === "sign-in-ended" ? { signInEnded: true as const } : {}),
       };
   }
 }
@@ -73,6 +76,7 @@ export function connectionStatusText(connection: EnvironmentConnectionPresentati
     case "unsupported":
       return "Client not supported";
     case "error":
+      if (connection.signInEnded) return connection.error ?? "Sign-in ended";
       return connection.error
         ? `Connection failed. Reason: ${connection.error}`
         : "Connection failed";

@@ -56,6 +56,17 @@ back to the reusable credential. OAuth exchanges create ordinary local bearer
 or DPoP children with normal expiry and revocation. The reusable cookie expires
 after 30 days.
 
+### Paired devices stay signed in
+
+For a paired phone, desktop app, or browser, the stored session expiry decides
+whether the session is valid, not the `exp` signed into its token. Use extends
+the stored expiry and the token never changes, so a device cannot lose its
+sign-in to a replacement it failed to save, and older app versions stay signed
+in too. Every other credential must satisfy both. Checking a paired device's
+signed `exp` anywhere signs it out 30 days after pairing.
+[Device sessions](../../apps/server/src/auth/deviceSession.ts) defines which
+sessions qualify.
+
 ## The environment is the filesystem boundary
 
 Projects are organizational boundaries, not filesystem sandboxes.
