@@ -1,3 +1,4 @@
+import { browserSupport } from "../browser/browserSupport";
 import { StatusToggle } from "../status/PhoneStatusIcons";
 import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
 import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
@@ -988,6 +989,15 @@ function ThreadRouteContent(
       terminalMenuSessions,
     ],
   );
+  const canOpenBrowser =
+    selectedThread !== null && browserSupport(routeEnvironmentRuntime?.serverConfig) !== "none";
+  const handleOpenBrowser = useCallback(() => {
+    if (!selectedThread) return;
+    void navigation.navigate("ThreadBrowser", {
+      environmentId: String(selectedThread.environmentId),
+      threadId: String(selectedThread.id),
+    });
+  }, [navigation, selectedThread]);
   const threadGitControlProps = {
     environmentId: environmentIdRaw ?? "",
     threadId: threadId ?? "",
@@ -1014,6 +1024,7 @@ function ThreadRouteContent(
       : [],
     terminalSessions: terminalMenuSessions,
     showDirectFileControl: layout.usesSplitView,
+    onOpenBrowser: canOpenBrowser ? handleOpenBrowser : undefined,
     onOpenTerminal: handleOpenTerminal,
     onOpenNewTerminal: handleOpenNewTerminal,
     onRunProjectScript: handleRunProjectScript,
@@ -1095,6 +1106,13 @@ function ThreadRouteContent(
         onPress: () => handleOpenTerminal(null),
       });
     }
+    if (canOpenBrowser) {
+      actions.push({
+        accessibilityLabel: "Open browser",
+        icon: "globe",
+        onPress: handleOpenBrowser,
+      });
+    }
     if (showGitControls) {
       actions.push({
         accessibilityLabel: "Open git controls",
@@ -1108,6 +1126,8 @@ function ThreadRouteContent(
     showGitControls,
     inspectorMode,
     panes.auxiliaryPaneVisible,
+    canOpenBrowser,
+    handleOpenBrowser,
     handleOpenFilesInspector,
     handleOpenTerminal,
     handleOpenGitInspector,

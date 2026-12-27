@@ -72,7 +72,8 @@ async function availableSharing(signal: AbortSignal) {
   return Sharing;
 }
 
-async function createCachedAttachmentFile(attachment: AttachmentFileMetadata) {
+/** An empty private file to fill, then share. The caller must dispose of the preview. */
+export async function createCachedAttachmentFile(attachment: AttachmentFileMetadata) {
   const { Directory, File, Paths } = await import("expo-file-system");
   const cache = new Directory(Paths.cache, ATTACHMENT_DOWNLOAD_DIRECTORY);
   cache.create({ idempotent: true, intermediates: true });

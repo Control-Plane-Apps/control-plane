@@ -7,7 +7,7 @@
  * The page has to be one string: an over-the-air update carries JavaScript, and a
  * web view cannot load app modules. A test fails when the file is out of date.
  */
-import * as NodeFS from "node:fs/promises";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
@@ -50,7 +50,7 @@ const POLICY = [
 ].join("; ");
 
 export async function buildBrowserPage(before = ""): Promise<string> {
-  const css = await NodeFS.readFile(NodePath.join(feature, "page/page.css"), "utf8");
+  const css = await NodeFSP.readFile(NodePath.join(feature, "page/page.css"), "utf8");
   const script = await bundle("page/main.ts");
   return [
     "<!doctype html>",
@@ -68,7 +68,10 @@ export async function buildBrowserPage(before = ""): Promise<string> {
 
 async function main(): Promise<void> {
   if (!process.argv.includes("--preview")) {
-    await NodeFS.writeFile(output, `${JSON.stringify({ html: await buildBrowserPage() })}\n`);
+    await NodeFSP.writeFile(
+      output,
+      `${JSON.stringify({ html: await buildBrowserPage() }, null, 2)}\n`,
+    );
     return;
   }
   const server = NodeHttp.createServer((request, response) => {
