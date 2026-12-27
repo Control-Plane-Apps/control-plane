@@ -33,6 +33,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { TestClock } from "effect/testing";
@@ -485,7 +486,7 @@ const test = <A, E>(
   body: Effect.Effect<
     A,
     E,
-    OrchestrationEngineService | SqlClient.SqlClient | Path.Path | ServerConfig
+    OrchestrationEngineService | SqlClient.SqlClient | Path.Path | ServerConfig | Scope.Scope
   >,
 ) => it.effect(name, () => body.pipe(Effect.provide(EngineLayer)));
 
@@ -6707,6 +6708,12 @@ describe("queued instructions that can no longer run", () => {
     test(
       `instructions behind a refused one ${hold === "none" ? "are outdated after 15 minutes" : `keep their time while held (${hold})`}`,
       Effect.gen(function* () {
+        // The clock here is a fake one, so how long this process runs must not count.
+        const { uptime } = process;
+        yield* Effect.acquireRelease(
+          Effect.sync(() => void (process.uptime = () => 1)),
+          () => Effect.sync(() => void (process.uptime = uptime)),
+        );
         const f = yield* setup;
         yield* f.beginTurn(COORDINATOR, T("c1"));
         yield* f.instruct("one", T("c1"));
