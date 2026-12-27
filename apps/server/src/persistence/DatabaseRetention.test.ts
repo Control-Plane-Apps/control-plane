@@ -802,12 +802,12 @@ describe("DatabaseRetention", () => {
         }
         yield* seedProjectorStates(sql, 1000, nowIso);
 
-        prototype.run = function (this: NodeSqlite.StatementSync, ...args: Array<never>) {
+        prototype.run = function (this: NodeSqlite.StatementSync, ...args: Array<unknown>) {
           if (this.sourceSQL === "COMMIT") {
             commits += 1;
             atCommit.push(...temporaryFiles());
           }
-          return run.apply(this, args);
+          return Reflect.apply(run, this, args);
         } as typeof run;
         const result = yield* retention.runSweep({ now, drainAll: true, skipReclamation: true });
 
