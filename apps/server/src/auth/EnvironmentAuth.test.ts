@@ -1,10 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeScopes } from "@cp/contracts";
+import { AuthAdministrativeScopes, AuthStandardClientScopes } from "@cp/contracts";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import * as HttpServerRequest from "effect/unstable/http/HttpServerRequest";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
@@ -286,6 +289,30 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
         }),
       ),
     ),
+  );
+
+  it.effect("a failed database read is a server error, never a rejected sign-in", () =>
+    Effect.gen(function* () {
+      const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
+      const sql = yield* SqlClient.SqlClient;
+      const { token } = yield* sessions.issue({ subject: "one-time-token" });
+      const bearer = makeBearerRequest(token);
+      const cookie = makeCookieRequest(sessions.cookieName, token);
+      yield* sql`ALTER TABLE auth_sessions RENAME TO auth_sessions_away`;
+      for (const failed of [
+        yield* Effect.flip(serverAuth.authenticateHttpRequest(bearer)),
+        yield* Effect.flip(serverAuth.getSessionState(cookie)),
+      ]) {
+        expect(EnvironmentAuth.isServerAuthInternalError(failed)).toBe(true);
+      }
+      // Once it can read again, the same sign-in works. The SQL client remembers a
+      // statement it could not prepare for a while, so let that lapse.
+      yield* sql`ALTER TABLE auth_sessions_away RENAME TO auth_sessions`;
+      yield* TestClock.adjust("11 minutes");
+      yield* serverAuth.authenticateHttpRequest(bearer);
+      expect((yield* serverAuth.getSessionState(cookie)).authenticated).toBe(true);
+    }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
   );
 
   it.effect("classifies invalid bootstrap credential failures for the HTTP boundary", () =>
@@ -571,5 +598,58 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
           }),
         ),
       ),
+  );
+
+  it.effect(
+    "a socket opened with the device's own token renews it, brings it back and obeys a revoke",
+    () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const phone = yield* sessions.issue({
+          subject: "one-time-token",
+          method: "bearer-access-token",
+          scopes: AuthStandardClientScopes,
+          client: { label: "iPhone", deviceType: "mobile" },
+        });
+        // No ticket: the upgrade carries only the header, so nothing else can renew the phone.
+        const connect = serverAuth.authenticateWebSocketUpgrade(
+          HttpServerRequest.fromWeb(
+            new Request("http://127.0.0.1/ws", {
+              headers: { authorization: `Bearer ${phone.token}` },
+            }),
+          ),
+        );
+        const expiryAfter = Effect.map(DateTime.now, (now) => DateTime.add(now, { days: 180 }));
+
+        yield* TestClock.adjust("20 days");
+        expect((yield* connect).expiresAt).toEqual(yield* expiryAfter);
+
+        yield* TestClock.adjust("184 days");
+        expect((yield* connect).expiresAt).toEqual(yield* expiryAfter);
+
+        yield* TestClock.adjust("186 days");
+        const tooLate = yield* Effect.flip(connect);
+        expect(EnvironmentAuth.isServerAuthCredentialError(tooLate)).toBe(true);
+
+        const second = yield* sessions.issue({
+          subject: "one-time-token",
+          method: "bearer-access-token",
+          scopes: AuthStandardClientScopes,
+          client: { label: "iPad", deviceType: "mobile" },
+        });
+        yield* TestClock.adjust("32 days");
+        yield* sessions.revoke(second.sessionId);
+        const revoked = yield* Effect.flip(
+          serverAuth.authenticateWebSocketUpgrade(
+            HttpServerRequest.fromWeb(
+              new Request("http://127.0.0.1/ws", {
+                headers: { authorization: `Bearer ${second.token}` },
+              }),
+            ),
+          ),
+        );
+        expect(EnvironmentAuth.isServerAuthCredentialError(revoked)).toBe(true);
+      }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
   );
 });

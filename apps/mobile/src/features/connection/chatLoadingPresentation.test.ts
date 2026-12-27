@@ -72,4 +72,14 @@ describe("chat loading presentation (Loading-Flow)", () => {
     }).connection;
     expect(line).toMatchObject({ label: "Can’t reach Office", retry: true });
   });
+
+  it("offers pairing when the phone's sign-in has ended", () => {
+    const line = chatLoadingPresentation({
+      ...base,
+      connectionPhase: "error",
+      connectionVisible: true,
+      signInEnded: true,
+    }).connection;
+    expect(line).toMatchObject({ label: "Sign-in ended. Pair again", retry: true });
+  });
 });

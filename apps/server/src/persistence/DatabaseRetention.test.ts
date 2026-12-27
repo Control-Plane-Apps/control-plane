@@ -310,6 +310,36 @@ describe("DatabaseRetention", () => {
     },
   );
 
+  it.effect("keeps an expired session for five days even when retention is one day", () => {
+    const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "retention-session-grace-"));
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const retention = yield* DatabaseRetention;
+      yield* seedProjectorStates(sql, 100, nowIso);
+      const expired = (days: number, minutes = 0) =>
+        DateTime.formatIso(
+          DateTime.subtract(DateTime.makeUnsafe(now.getTime()), { days, minutes }),
+        );
+      yield* sql`
+        INSERT INTO auth_sessions (session_id, subject, scopes, method, issued_at, expires_at, revoked_at)
+        VALUES
+          ('at-the-limit', 'one-time-token', '[]', 'bearer-access-token', ${expired(35)}, ${expired(5)}, NULL),
+          ('past-the-limit', 'one-time-token', '[]', 'bearer-access-token', ${expired(35)}, ${expired(5, 1)}, NULL),
+          ('revoked', 'one-time-token', '[]', 'bearer-access-token', ${expired(35)}, ${expired(3)}, ${expired(2)})
+      `;
+      yield* retention.runSweep({
+        now,
+        skipReclamation: true,
+        policyOverride: { retentionDays: 1 },
+      });
+      const kept = yield* sql<{ readonly id: string }>`SELECT session_id AS id FROM auth_sessions`;
+      expect(kept.map((row) => row.id)).toEqual(["at-the-limit"]);
+    }).pipe(
+      Effect.provide(makeTestLayer(tmpDir)),
+      Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tmpDir, { recursive: true, force: true }))),
+    );
+  });
+
   it.effect("blocks sweep when project move fences or service update seals exist", () => {
     const tmpDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-ret-fences-"));
     return Effect.gen(function* () {

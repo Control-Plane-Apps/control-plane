@@ -26,7 +26,7 @@ interface PendingSendStoreState {
   finish: (threadKey: string, messageId: ChatMessage["id"]) => void;
 }
 
-export const usePendingSendStore = create<PendingSendStoreState>((set, get) => ({
+export const usePendingSendStore = create<PendingSendStoreState>((set) => ({
   byThreadKey: {},
   begin: (threadKey, message, behindTurnId) =>
     set((state) => ({
@@ -35,7 +35,7 @@ export const usePendingSendStore = create<PendingSendStoreState>((set, get) => (
         [threadKey]: { message: withoutBlobPreviews(message), acceptedAt: null, behindTurnId },
       },
     })),
-  accept: (threadKey, messageId) => {
+  accept: (threadKey, messageId) =>
     set((state) => {
       const send = state.byThreadKey[threadKey];
       if (send?.message.id !== messageId) return state;
@@ -45,10 +45,7 @@ export const usePendingSendStore = create<PendingSendStoreState>((set, get) => (
           [threadKey]: { ...send, acceptedAt: new Date().toISOString() },
         },
       };
-    });
-    // Nobody may be viewing the thread when its message arrives.
-    setTimeout(() => get().finish(threadKey, messageId), START_WAIT_MS);
-  },
+    }),
   finish: (threadKey, messageId) =>
     set((state) => {
       if (state.byThreadKey[threadKey]?.message.id !== messageId) return state;
@@ -57,14 +54,40 @@ export const usePendingSendStore = create<PendingSendStoreState>((set, get) => (
     }),
 }));
 
-/** The view's own copy wins, since it still has its previews. */
+/** The view's own copy of a send. An upload can finish after the view moved to another thread. */
+export interface OptimisticMessage extends ChatMessage {
+  readonly threadKey: string | null;
+}
+
+/** A thread's sends. The view's own copy wins, since it still has its previews. */
 export function withPendingSend(
-  optimistic: readonly ChatMessage[],
+  optimistic: readonly OptimisticMessage[],
   pending: PendingThreadSend | undefined,
+  threadKey: string | null,
 ): readonly ChatMessage[] {
-  return !pending || optimistic.some((message) => message.id === pending.message.id)
-    ? optimistic
-    : [...optimistic, pending.message];
+  const own = optimistic.filter((message) => message.threadKey === threadKey);
+  return !pending || own.some((message) => message.id === pending.message.id)
+    ? own
+    : [...own, pending.message];
+}
+
+/**
+ * Whether the server's copy of the thread already holds this send. Nobody may
+ * have been viewing the thread when it arrived, and by the time someone is, it
+ * can be older than all the history that loads.
+ */
+export function hasLanded(
+  { message, acceptedAt }: PendingThreadSend,
+  serverMessages: readonly Pick<ChatMessage, "id" | "createdAt">[],
+): boolean {
+  if (serverMessages.some(({ id }) => id === message.id)) return true;
+  const oldest = serverMessages[0];
+  return (
+    oldest !== undefined &&
+    acceptedAt !== null &&
+    Date.now() - Date.parse(acceptedAt) >= START_WAIT_MS &&
+    Date.parse(oldest.createdAt) > Date.parse(message.createdAt)
+  );
 }
 
 /** The view revokes its blob URLs when it moves to another thread. */
