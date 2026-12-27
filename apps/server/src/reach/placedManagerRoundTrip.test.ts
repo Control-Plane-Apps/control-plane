@@ -6038,6 +6038,48 @@ for (const end of ["answered", "refused"] as const)
     ),
   );
 
+for (const [failure, tool] of [
+  ["before it was stored here", "send"],
+  ["refused by the other machine", "send"],
+  ["refused by the other machine", "message"],
+] as const)
+  it.effect(
+    `a send that fails during a shutdown is settled once after it (${failure}, ${tool})`,
+    () => {
+      const machine = failure === "before it was stored here" ? "home" : "peer";
+      const once = Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* goOn(home, "continued");
+        yield* home.poll;
+        yield* home.session(coordinator, "home", null);
+        yield* home.poll;
+        expect(yield* home.messages(worker, machine, WORDS)).toHaveLength(0);
+        expect(yield* reports(home)).toHaveLength(1);
+      }, Effect.orDie);
+      return acrossKill(
+        machine,
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          const shutdown = yield* ServerShutdown;
+          shutdown.begun = true;
+          if (machine === "home")
+            yield* claimLocal(home, worker, shutdown).pipe(
+              Effect.andThen(Effect.fail("The database is closed.")),
+              Effect.scoped,
+              Effect.flip,
+            );
+          else {
+            home.link.refusals.push(
+              new PeerError({ kind: "turn-refused", detail: "Not accepted." }),
+            );
+            expect(yield* tellWorker(home, worker, tool)).toContain("Not accepted.");
+          }
+          expect(yield* openRows(home)).toHaveLength(1);
+        }, Effect.orDie),
+        once,
+        once,
+      );
+    },
+  );
+
 for (const [end, told] of [
   ["a shutdown ended", 1],
   // The stop signal can reach the agent first. Its call then ends like a cancelled one.

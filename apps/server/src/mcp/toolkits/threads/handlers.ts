@@ -51,6 +51,7 @@ import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -1830,6 +1831,7 @@ const make = Effect.gen(function* () {
       const sendId = yield* randomUuid;
       const outcome = yield* Deferred.make<A, E>();
       let cancelled = false;
+      let leftOpen = false;
       const report = Deferred.await(outcome).pipe(
         Effect.match({
           onSuccess: ({ queued }) =>
@@ -1855,7 +1857,9 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const exit = yield* Effect.exit(send);
           // Before the answer: a start never reports a send whose caller got one.
-          const closed = !cancelled;
+          // Except for a failure while the server goes: nobody may read it any more.
+          leftOpen = Exit.isFailure(exit) && open.shuttingDown();
+          const closed = !cancelled && !leftOpen;
           if (closed) yield* open.close;
           yield* Deferred.done(outcome, exit);
           if (!cancelled) return;
@@ -1870,7 +1874,7 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             cancelled = true;
             // Already over: nothing is left to report it.
-            if (yield* Deferred.isDone(outcome)) yield* report;
+            if (!leftOpen && (yield* Deferred.isDone(outcome))) yield* report;
           }),
         ),
       );

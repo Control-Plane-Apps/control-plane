@@ -68,7 +68,7 @@ export interface OpenSend {
   /** Marks a send that goes on after its call, which then has to run `close` itself. */
   readonly detach: () => void;
   readonly close: Effect.Effect<void>;
-  /** While true, a send whose caller is gone stays open for the next start. */
+  /** While true, a send that fails or whose caller is gone stays open for the next start. */
   readonly shuttingDown: () => boolean;
   /** The same words of a send that a crash cut off still go out, so this one must not. */
   readonly waits?: boolean;
@@ -297,9 +297,10 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         (_, exit) =>
           Effect.suspend(() => {
             if (detached) return Effect.void;
-            // A call that ended with an answer is over, whatever the server does.
-            if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause)) return close;
+            if (Exit.isSuccess(exit)) return close;
+            // The turn that would read a failure now ends with the server.
             if (shutdown.begun) return Effect.void;
+            if (!Cause.hasInterrupts(exit.cause)) return close;
             // A stop signal can end the agent, and with it this call, before it gets here.
             return Effect.sleep(CANCEL_GRACE).pipe(
               Effect.andThen(Effect.suspend(() => (shutdown.begun ? Effect.void : close))),
@@ -379,6 +380,9 @@ export const recoverOpenSends = Effect.fn("recoverOpenSends")(function* (
       const [here] = yield* sql`SELECT 1 FROM projection_threads WHERE thread_id=${row.targetId}`;
       return yield* here && !outlived ? unsent : cut("unknown");
     }
+    // Its machine refused it, but the sender may not have read that any more.
+    if (record.peerReceipts?.some((r) => r.messageId === messageId && r.refusal !== undefined))
+      return yield* outlived ? cut("unknown") : unsent;
     if (keepsMessage(record, messageId)) return yield* cut("kept");
     if (outlived || DateTime.toEpochMillis(now) - Date.parse(row.createdAt) > MAX_WAIT_MS)
       return yield* cut("unknown");
