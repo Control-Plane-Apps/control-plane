@@ -224,7 +224,9 @@ const canRecover = Effect.fnUntraced(function* (
 ) {
   const { project, target, request, coordinator } = row;
   const owner = recoveryOwner(row);
-  const candidates = (yield* currentHandoffs(sql, [], project)).filter((h) => h.target === target);
+  const candidates = (yield* currentHandoffs(sql, [], project, {
+    agents: new Set([target]),
+  })).filter((h) => h.target === target);
   const [current] = candidates;
   if (
     !current ||

@@ -1415,6 +1415,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               sql.value,
               (yield* remote.list(manager.project.id)).map(({ record }) => record),
               manager.project.id,
+              { agents: new Set([targetId]) },
             ).pipe(
               Effect.map((rows) => {
                 const row = rows.find((item) => item.target === targetId);

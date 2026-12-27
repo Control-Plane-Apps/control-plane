@@ -967,7 +967,7 @@ export const makeQuietChecks = Effect.gen(function* () {
       const threadId = p.assistant!.coordinatorThreadId;
       // Cached placements can identify missing observations, never authorize a wake.
       const { agents, work } = projectAgents(threadId, p.id, local, records, new Map(), ok);
-      const assignments = yield* currentHandoffs(sql, records, p.id);
+      const assignments = yield* currentHandoffs(sql, records, p.id, { activeOnly: true });
       // A legacy or temporarily unavailable receipt still merits inspection.
       // It can never be used as the authority for a continuation.
       const covered = new Set<string>(assignments.map((a) => a.target));

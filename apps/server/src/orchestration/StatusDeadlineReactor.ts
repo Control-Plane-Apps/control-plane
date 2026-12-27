@@ -489,9 +489,9 @@ export const make = Effect.gen(function* () {
     const linked =
       all || affected.length ? yield* linkedOwners.pipe(Effect.orElseSucceed(() => null)) : null;
     const handoffs = all
-      ? yield* currentHandoffs(sql, linked)
+      ? yield* currentHandoffs(sql, linked, undefined, { activeOnly: true })
       : (yield* Effect.forEach(affected, ({ project }) =>
-          currentHandoffs(sql, linked, project),
+          currentHandoffs(sql, linked, project, { activeOnly: true }),
         )).flat();
     if (all) {
       nextRecovery = nowMs + 60_000;

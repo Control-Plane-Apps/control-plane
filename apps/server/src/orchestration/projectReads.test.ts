@@ -9,6 +9,7 @@ import { currentHandoffs, handoffAgents, handoffStatus, type Handoff } from "./h
 const NOW = "2026-12-01T12:00:00.000Z";
 const PROJECT = ProjectId.make("project");
 const HOME = ThreadId.make("coordinator");
+const all = { verified: () => true };
 
 /** Two workers with enough follow-ups that each is read in its own statement. */
 const setup = Effect.gen(function* () {
@@ -45,9 +46,9 @@ it.effect("reads only the assignments of the agents on the board", () =>
     // SQLite fails on this payload, so reading the second worker's history fails.
     yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
       VALUES('broken','second','error','provider.turn.start.failed','Failed','not json',${NOW})`;
-    const all = yield* Effect.exit(currentHandoffs(sql, [], PROJECT, true));
-    assert.strictEqual(all._tag, "Failure");
-    const rows = yield* currentHandoffs(sql, [], PROJECT, true, new Set(["first"]));
+    const every = yield* Effect.exit(currentHandoffs(sql, [], PROJECT, all));
+    assert.strictEqual(every._tag, "Failure");
+    const rows = yield* currentHandoffs(sql, [], PROJECT, { ...all, agents: new Set(["first"]) });
     assert.deepStrictEqual(
       rows.map((row) => [row.target, row.request, row.version]),
       [["first", "cp-send:first:150", 151]],
@@ -62,7 +63,7 @@ it.effect("keeps a manager's workers, but not every worker, when the board names
     yield* sql`UPDATE projection_threads SET created_by_thread_id='first' WHERE thread_id='second'`;
     yield* sql`UPDATE projection_thread_messages SET source_json=json_set(source_json,'$.threadId','first','$.replyTo','first') WHERE thread_id='second'`;
     const targets = (agent: string) =>
-      currentHandoffs(sql, [], PROJECT, true, new Set([agent])).pipe(
+      currentHandoffs(sql, [], PROJECT, { ...all, agents: new Set([agent]) }).pipe(
         Effect.map((rows) => rows.map((row) => String(row.target))),
       );
     assert.deepStrictEqual(yield* targets("first"), ["first", "second"]);
