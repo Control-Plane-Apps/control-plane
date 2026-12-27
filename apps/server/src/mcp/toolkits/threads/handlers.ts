@@ -66,6 +66,7 @@ import { readLocalPeer } from "../../../reach/placedAgentPeers.ts";
 import { UNBOUND_ANSWER } from "../../../reach/placedManagerProtocol.ts";
 import { AgentListResult, AgentReadResult } from "../agents/tools.ts";
 import { capAgentReadTurns } from "../agents/agentScope.ts";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 
 import type { AgentPhase } from "../../../agentMachines/agentPhase.ts";
@@ -429,7 +430,11 @@ const make = Effect.gen(function* () {
     sender: OrchestrationThreadShell,
     target: { readonly id: ThreadId; readonly title: string },
     text: string,
-    options: { readonly holdsRepeats?: boolean; readonly unresolved?: boolean } = {},
+    options: {
+      readonly holdsRepeats?: boolean;
+      readonly unresolved?: boolean;
+      readonly asked?: OpenSend;
+    } = {},
   ) =>
     Effect.gen(function* () {
       if (!sql || Option.isSome(yield* Effect.serviceOption(PlacedManagerAuthority)))
@@ -455,10 +460,15 @@ const make = Effect.gen(function* () {
           (error) => error._tag !== "ThreadSendFailedError",
           (error) => toSendFailure(Effect.fail(error)),
         ),
+        // Settled by an earlier send of the same words, so nothing is left to report.
+        Effect.tap((open) =>
+          open.waits && options.asked ? options.asked.end(Exit.void) : Effect.void,
+        ),
+        Effect.tapError(() => options.asked?.end(Exit.void) ?? Effect.void),
       );
     });
 
-  /** The same for as long as the sender's home is asked who `to` is. Then the send itself is kept. */
+  /** The same while the sender's home is asked who `to` is, until the send itself is kept. */
   const trackUnresolved = (sender: OrchestrationThreadShell, to: string, text: string) =>
     trackSend(sender, { id: ThreadId.make(to.trim()), title: to.trim() }, text, {
       unresolved: true,
@@ -2011,7 +2021,10 @@ const make = Effect.gen(function* () {
     if (!project || project.assistant?.archivedAt != null)
       return yield* new PeerMessagingUnavailableError({});
     const placed = yield* placementHomeOf(sender);
-    if (placed && outgoing) yield* trackUnresolved(sender, outgoing.to, outgoing.message);
+    const asked =
+      placed && outgoing
+        ? yield* trackUnresolved(sender, outgoing.to, outgoing.message)
+        : undefined;
     // Resolve once for this operation. Only list discovery can fall back to
     // the original home. Never replay a send on an ambiguous response.
     let homes: readonly HomePeer[] = [];
@@ -2042,10 +2055,11 @@ const make = Effect.gen(function* () {
       return {
         scope: { sender, project, coordinatorId: coordinator.peer.threadId, homeOnly: true },
         homes,
+        asked,
         environmentId: invocation.environmentId,
       };
     }
-    return { scope, homes, environmentId: invocation.environmentId };
+    return { scope, homes, asked, environmentId: invocation.environmentId };
   });
   const requirePeerScope = () => findPeerScope().pipe(Effect.scoped);
 
@@ -2126,15 +2140,15 @@ const make = Effect.gen(function* () {
     return titled[0]!;
   });
 
-  /** Who `to` is, for a message that is about to go there. */
+  /** Who `to` is, for a message that is about to go there. `asked` keeps it until it does. */
   const findRecipient = (to: string, message: string) =>
     Effect.gen(function* () {
-      const { scope, homes } = yield* withSendDeadline(
+      const { scope, homes, asked } = yield* withSendDeadline(
         findPeerScope({ to, message }),
         FIND_BUDGET_MS,
       );
-      return { scope, target: yield* resolvePeer(scope, to, homes) };
-    }).pipe(Effect.scoped);
+      return { scope, asked, target: yield* resolvePeer(scope, to, homes) };
+    });
 
   /** The heads-up in the coordinator's thread. It never starts a turn. */
   const notifyCoordinator = (
@@ -2883,6 +2897,8 @@ const make = Effect.gen(function* () {
     notify: boolean,
     /** From cp_thread_send, which already keeps this send on record. */
     prepared?: { readonly reply: Extract<Reply, { claim: unknown }>; readonly open: OpenSend },
+    /** From `findRecipient`. */
+    asked?: OpenSend,
   ) {
     const { sender } = scope;
     const claimed = prepared?.reply;
@@ -2908,7 +2924,10 @@ const make = Effect.gen(function* () {
     const open =
       prepared?.open ??
       (recipient
-        ? yield* trackSend(sender, recipient, message, { holdsRepeats: true })
+        ? yield* trackSend(sender, recipient, message, {
+            holdsRepeats: true,
+            ...(asked && { asked }),
+          })
         : untrackedSend);
     if (open.waits && target.kind === "remote")
       return {
@@ -3322,9 +3341,11 @@ const make = Effect.gen(function* () {
             const failed = (cause: Error) =>
               new ThreadSendFailedError({ cause, detail: cause.message });
             let threadId = input.threadId;
+            const asked = threadId
+              ? undefined
+              : yield* trackUnresolved(sender.value, ref, input.message);
             if (!threadId)
               threadId = yield* Effect.gen(function* () {
-                yield* trackUnresolved(sender.value, ref, input.message);
                 const list = yield* callManagerHome(
                   reach,
                   sender.value,
@@ -3342,12 +3363,13 @@ const make = Effect.gen(function* () {
                 if (matches.length !== 1)
                   return yield* new ThreadSendTargetAmbiguousError({ title: ref });
                 return matches[0]!.threadId;
-              }).pipe(Effect.scoped);
+              });
             const continues = !!input.followUp || input.message === resumeAssignment;
             const open = yield* trackSend(
               sender.value,
               { id: threadId, title: ref },
               input.message,
+              asked && { asked },
             );
             const reply = yield* resolveReply(sender.value, threadId, ref, {
               placedCoordinator: manager.creatorThreadId,
@@ -3389,8 +3411,8 @@ const make = Effect.gen(function* () {
           }
           if (input.followUp) return yield* followUpDenied();
           return yield* Effect.gen(function* () {
-            const { scope, target } = yield* findRecipient(ref, input.message);
-            const result = yield* sendPeer(scope, target, input.message, true);
+            const { scope, target, asked } = yield* findRecipient(ref, input.message);
+            const result = yield* sendPeer(scope, target, input.message, true, undefined, asked);
             return sentPeer(result);
           }).pipe(
             Effect.mapError((cause) => new ThreadSendFailedError({ cause, detail: cause.message })),
@@ -3802,9 +3824,10 @@ const make = Effect.gen(function* () {
         // Agents used to cp_thread_send pass threadId; take it as `to`.
         const to = input.to ?? input.threadId;
         if (to === undefined) return yield* new ThreadSendTargetMissingError({});
-        const { scope, target } = yield* findRecipient(to, input.message);
-        return yield* sendPeer(scope, target, input.message, input.notifyCoordinator !== false);
-      }).pipe((call) => withSendDeadline(call)),
+        const { scope, target, asked } = yield* findRecipient(to, input.message);
+        const notify = input.notifyCoordinator !== false;
+        return yield* sendPeer(scope, target, input.message, notify, undefined, asked);
+      }).pipe(Effect.scoped, (call) => withSendDeadline(call)),
 
     cp_agent_peer_read: (input) =>
       Effect.gen(function* () {

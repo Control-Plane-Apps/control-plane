@@ -60,6 +60,8 @@ const MAX_WAIT_MS = 24 * 60 * 60_000;
 const CANCEL_GRACE = "2 seconds";
 
 export interface OpenSend {
+  /** Its row, for the send that takes its place. Absent without one. */
+  readonly sendId?: string;
   /** Call it right before the message can be saved or sent under `messageId`. */
   readonly leaving: (
     messageId: string,
@@ -265,6 +267,8 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
     readonly holdsRepeats?: boolean;
     /** `target` is what the sender wrote: its home is still asked who that is. */
     readonly unresolved?: boolean;
+    /** The row of the same send while its home was asked. This one takes its place at once. */
+    readonly asked?: OpenSend;
   },
 ) {
   const text = send.text.trim();
@@ -327,12 +331,16 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         if (settled !== "free") replaced.push(settled.forget);
         replaced.push(removeSend(sql, row.sendId));
       }
+      const asked = send.asked?.sendId;
       yield* Effect.acquireRelease(
         sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,
             digest,created_at,last_sequence)
           VALUES (${sendId},${send.sender},${send.turnId},${send.target},${send.label},${text},
             ${digest},${DateTime.formatIso(now)},
-            (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events))`,
+            (SELECT COALESCE(MAX(sequence),0) FROM orchestration_events))`.pipe(
+          Effect.andThen(asked ? removeSend(sql, asked) : Effect.void),
+          sql.withTransaction,
+        ),
         (_, exit) =>
           Effect.suspend(() => {
             if (detached) return Effect.void;
@@ -354,6 +362,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
   );
   if (waits) return { ...untrackedSend, waits } satisfies OpenSend as OpenSend;
   return {
+    sendId,
     leaving: (messageId, entry) =>
       sql`UPDATE open_sends SET message_id=${messageId},
         queue_entry=${entry ? encodeEntry(entry) : null} WHERE send_id=${sendId}`.pipe(

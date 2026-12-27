@@ -6903,6 +6903,55 @@ for (const [to, twice, arrives, told] of [
     );
   }
 
+// A kill can hit any moment. Between the question who the recipient is and the send itself
+// the message must be on record too, or nobody ever hears of it.
+for (const by of [
+  "message, by id",
+  "message, by title",
+  "send, by title",
+  "send of a worker",
+] as const)
+  it.effect(`a placed agent's message is on record without a gap until it is sent (${by})`, () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "placed-home-" });
+      yield* Effect.gen(function* () {
+        const link = yield* connect(dir, undefined, true);
+        const team = yield* makeTeam(link, yield* initializeHome(dir), {
+          manager: "peer",
+          worker: by === "send of a worker" ? "peer" : "home",
+        });
+        const sender = by === "send of a worker" ? team.worker : team.manager;
+        yield* team.human(sender, "Plan the parts");
+        yield* team.begin(sender, "parts");
+        const { peers } = yield* link.destination(team.managerTools.peers());
+        const { title } = peers.find((peer) => peer.threadId === coordinator)!;
+        const tools = yield* link.destination(toolsFor("peer", sender));
+        const sql = Context.get(link.peer, SqlClient.SqlClient);
+        yield* sql`CREATE TEMP TABLE closed (open INTEGER)`;
+        yield* sql`CREATE TEMP TRIGGER on_close AFTER DELETE ON main.open_sends
+          BEGIN INSERT INTO closed SELECT COUNT(*) FROM open_sends; END`;
+        const said = yield* outcome(
+          link.destination(
+            by === "message, by id" || by === "message, by title"
+              ? tools.message({ to: by === "message, by id" ? coordinator : title, message: WORDS })
+              : tools.send(
+                  by === "send, by title"
+                    ? { threadTitle: "Writer", message: WORDS }
+                    : { threadId: coordinator, message: WORDS },
+                ),
+          ),
+        );
+        expect(said).toBe("sent");
+        // The question's row goes while the send's is there, and that one goes at the end.
+        expect(yield* sql`SELECT open FROM closed ORDER BY rowid`).toEqual([
+          { open: 1 },
+          { open: 0 },
+        ]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
 // The home says who an agent is, so a message can fail before anything is on its way. Nobody
 // reads that failure once the server stops.
 for (const by of [
