@@ -77,6 +77,8 @@ const setup = () => {
     finishDownload: vi.fn(),
   };
   const uploads: Array<{ path: string; discard: ReturnType<typeof vi.fn> }> = [];
+  /** Pictures and pieces as they leave the owner. */
+  const binary: Uint8Array[] = [];
   const server = new FakeStreamServer();
   const socket = server.connectOwner();
   const openTab = vi.fn(
@@ -108,7 +110,10 @@ const setup = () => {
     closeTab,
     onThreads,
     shrink: () => Buffer.from([0xff, 0xd8, 0xff, 2]),
-    send: (data) => socket.send(data as string),
+    send: (data) => {
+      if (typeof data !== "string") binary.push(data);
+      socket.send(data as string);
+    },
   });
   socket.onMessage = (data) => {
     if (typeof data === "string") return owner.message(serverToOwner.decode(data));
@@ -160,6 +165,7 @@ const setup = () => {
     navigate,
     letAgentContinue,
     onThreads,
+    binary,
   };
 };
 
@@ -606,16 +612,15 @@ describe("pictures", () => {
   });
 
   it("has two on their way at most and then sends only the newest", async () => {
-    const { join, report, engine, emit } = setup();
+    const { join, report, engine, emit, binary } = setup();
     const viewer = join({ acknowledge: false });
     report({ [ONE]: ["a"] });
     await flush();
     for (let view = 1; view <= 6; view += 1) {
       emit("a:a", { type: "picture", picture: picture(view) });
     }
-    // The server acknowledged the first, which the viewer had room for.
-    const before = viewer.pictures.length;
-    expect(before).toBeLessThanOrEqual(3);
+    // The viewer had room after the first, so that one no longer counts.
+    expect(binary).toHaveLength(3);
     const acknowledged = engine.acknowledge.mock.calls.length;
     viewer.acknowledge(viewer.pictures[0]!.seq);
     viewer.acknowledge(viewer.pictures[1]!.seq);
@@ -699,7 +704,7 @@ describe("prompts and files", () => {
     expect(engine.answer.mock.calls).toEqual([
       ["a:a", "p1", { kind: "site-login", user: "made-up user", password: "made-up password" }],
     ]);
-    emit("a:a", { type: "prompt-closed", promptId: "p1", reason: "answered" } as never);
+    emit("a:a", { type: "prompt-closed", promptId: "p1", reason: "answered" });
     expect(second.latest("prompt-closed")).toMatchObject({ promptId: "p1", reason: "answered" });
   });
 
@@ -725,7 +730,7 @@ describe("prompts and files", () => {
       kind: "files",
       paths: ["/made-up/used.txt"],
     });
-    emit("a:a", { type: "prompt-closed", promptId: "p1", reason: "answered" } as never);
+    emit("a:a", { type: "prompt-closed", promptId: "p1", reason: "answered" });
     await flush();
     expect(unused).toBeTruthy();
     expect(uploads.map(({ discard }) => discard.mock.calls.length)).toEqual([0, 1]);
@@ -753,6 +758,8 @@ describe("prompts and files", () => {
     });
     viewer.upload("p1", "unused.txt", new Uint8Array(3));
     await flush();
+    // Answered, so the page has the file, and the rest of the question is gone.
+    s.emit("a:a", { type: "prompt-closed", promptId: "p1", reason: "answered" });
     end(s, viewer);
     await flush();
     expect(s.uploads.map(({ discard }) => discard.mock.calls.length)).toEqual([1, 1]);
