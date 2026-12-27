@@ -7,6 +7,7 @@ import { RelayEnvironmentConnectScope } from "@cp/contracts/relay";
 import { withRelayClientTracing } from "@cp/shared/relayTracing";
 import {
   exchangeRemoteDpopAccessToken,
+  remoteWebSocketUrl,
   type RemoteEnvironmentAuthError,
   resolveRemoteDpopWebSocketConnectionUrl,
   resolveRemoteWebSocketConnectionUrl,
@@ -18,6 +19,7 @@ import {
   mapRemoteEnvironmentError,
 } from "../connection/errors.ts";
 import {
+  type BearerSocketUpgrade,
   ConnectionBlockedError,
   ConnectionTransientError,
   type ConnectionAttemptError,
@@ -51,6 +53,30 @@ export interface AuthorizedRemoteEnvironment {
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization;
   readonly descriptor?: ExecutionEnvironmentDescriptor;
+  readonly socketUpgrade?: BearerSocketUpgrade;
+}
+
+/**
+ * True when this platform's WebSocket constructor can set headers on the
+ * upgrade. React Native can; browsers and Electron's renderer cannot.
+ */
+export const SocketUpgradeHeaders = Context.Reference<boolean>(
+  "@cp/client-runtime/authorization/service/SocketUpgradeHeaders",
+  { defaultValue: () => false },
+);
+
+/**
+ * The environment check covers the HTTP address. The credential may only go to
+ * a socket address on that same host and port, with the same transport security.
+ */
+function isCheckedSocketAddress(httpBaseUrl: string, wsBaseUrl: string): boolean {
+  const http = new URL(httpBaseUrl);
+  const ws = new URL(wsBaseUrl);
+  return (
+    http.host === ws.host &&
+    ((http.protocol === "https:" && ws.protocol === "wss:") ||
+      (http.protocol === "http:" && ws.protocol === "ws:"))
+  );
 }
 
 export interface AuthorizedRemoteHttpEnvironment {
@@ -69,6 +95,8 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      /** The caller handles `socketUpgrade` in the result, including its fallback. */
+      readonly allowSocketUpgrade?: boolean;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
@@ -116,6 +144,7 @@ export const make = Effect.gen(function* () {
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const tokenStore = yield* TokenStore.RemoteDpopAccessTokenStore;
   const httpClient = yield* HttpClient.HttpClient;
+  const socketUpgradeHeaders = yield* SocketUpgradeHeaders;
   const tokenLock = yield* Semaphore.make(1);
   const tokenOwners = new Map<
     EnvironmentId,
@@ -141,66 +170,79 @@ export const make = Effect.gen(function* () {
     >
   >(new Map());
 
-  const authorizeBearer = Effect.fn("clientRuntime.connection.remote.authorizeBearer")(
-    function* (input: {
-      readonly expectedEnvironmentId: Parameters<
-        RemoteEnvironmentAuthorization["Service"]["authorizeBearer"]
-      >[0]["expectedEnvironmentId"];
-      readonly httpBaseUrl: string;
-      readonly wsBaseUrl: string;
-      readonly bearerToken: string;
-      readonly connectionMethod: ClientConnectionMethod;
-    }) {
-      const now = yield* Clock.currentTimeMillis;
-      const cachedDescriptor = (yield* Ref.get(bearerDescriptors)).get(input.expectedEnvironmentId);
-      const canReuseDescriptor =
-        cachedDescriptor?.httpBaseUrl === input.httpBaseUrl &&
-        cachedDescriptor.validatedAtEpochMs + BEARER_DESCRIPTOR_CACHE_TTL_MS > now;
-      const descriptor = canReuseDescriptor
-        ? cachedDescriptor.descriptor
-        : yield* fetchDescriptor(input.httpBaseUrl, input.connectionMethod).pipe(
-            Effect.provideService(HttpClient.HttpClient, httpClient),
-          );
-      if (descriptor.environmentId !== input.expectedEnvironmentId) {
-        return yield* environmentMismatchError({
-          expected: input.expectedEnvironmentId,
-          actual: descriptor.environmentId,
+  const authorizeBearer: RemoteEnvironmentAuthorization["Service"]["authorizeBearer"] = Effect.fn(
+    "clientRuntime.connection.remote.authorizeBearer",
+  )(function* (input) {
+    const now = yield* Clock.currentTimeMillis;
+    const cachedDescriptor = (yield* Ref.get(bearerDescriptors)).get(input.expectedEnvironmentId);
+    const canReuseDescriptor =
+      cachedDescriptor?.httpBaseUrl === input.httpBaseUrl &&
+      cachedDescriptor.validatedAtEpochMs + BEARER_DESCRIPTOR_CACHE_TTL_MS > now;
+    const descriptor = canReuseDescriptor
+      ? cachedDescriptor.descriptor
+      : yield* fetchDescriptor(input.httpBaseUrl, input.connectionMethod).pipe(
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+        );
+    if (descriptor.environmentId !== input.expectedEnvironmentId) {
+      return yield* environmentMismatchError({
+        expected: input.expectedEnvironmentId,
+        actual: descriptor.environmentId,
+      });
+    }
+    if (!canReuseDescriptor) {
+      yield* Ref.update(bearerDescriptors, (current) => {
+        const next = new Map(current);
+        next.set(input.expectedEnvironmentId, {
+          httpBaseUrl: input.httpBaseUrl,
+          descriptor,
+          validatedAtEpochMs: now,
         });
-      }
-      if (!canReuseDescriptor) {
-        yield* Ref.update(bearerDescriptors, (current) => {
-          const next = new Map(current);
-          next.set(input.expectedEnvironmentId, {
-            httpBaseUrl: input.httpBaseUrl,
-            descriptor,
-            validatedAtEpochMs: now,
-          });
-          return next;
-        });
-      }
-      const socketUrl = yield* resolveRemoteWebSocketConnectionUrl({
-        wsBaseUrl: input.wsBaseUrl,
-        httpBaseUrl: input.httpBaseUrl,
-        bearerToken: input.bearerToken,
-        clientMetadata: presentation.metadata,
-        connectionMethod: input.connectionMethod,
-      }).pipe(
-        Effect.mapError(mapRemoteEnvironmentError),
-        Effect.provideService(HttpClient.HttpClient, httpClient),
-      );
+        return next;
+      });
+    }
+    const authorized = {
+      environmentId: descriptor.environmentId,
+      label: descriptor.label,
+      httpBaseUrl: input.httpBaseUrl,
+      httpAuthorization: {
+        _tag: "Bearer" as const,
+        token: input.bearerToken,
+      },
+      descriptor,
+    };
+    if (
+      input.allowSocketUpgrade === true &&
+      socketUpgradeHeaders &&
+      isCheckedSocketAddress(input.httpBaseUrl, input.wsBaseUrl)
+    ) {
       return {
-        environmentId: descriptor.environmentId,
-        label: descriptor.label,
-        httpBaseUrl: input.httpBaseUrl,
-        socketUrl,
-        httpAuthorization: {
-          _tag: "Bearer" as const,
-          token: input.bearerToken,
+        ...authorized,
+        socketUrl: remoteWebSocketUrl({
+          wsBaseUrl: input.wsBaseUrl,
+          clientMetadata: presentation.metadata,
+          connectionMethod: input.connectionMethod,
+        }),
+        socketUpgrade: {
+          bearerToken: input.bearerToken,
+          // Runs the environment check again if it expired during the upgrade.
+          ticketSocketUrl: authorizeBearer({ ...input, allowSocketUpgrade: false }).pipe(
+            Effect.map((ticketed) => ticketed.socketUrl),
+          ),
         },
-        descriptor,
       };
-    },
-  );
+    }
+    const socketUrl = yield* resolveRemoteWebSocketConnectionUrl({
+      wsBaseUrl: input.wsBaseUrl,
+      httpBaseUrl: input.httpBaseUrl,
+      bearerToken: input.bearerToken,
+      clientMetadata: presentation.metadata,
+      connectionMethod: input.connectionMethod,
+    }).pipe(
+      Effect.mapError(mapRemoteEnvironmentError),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    return { ...authorized, socketUrl };
+  });
 
   const createDpopSocketUrl = Effect.fn("clientRuntime.connection.remote.createDpopSocketUrl")(
     function* (token: TokenStore.RemoteDpopAccessToken, timeoutMs?: number) {

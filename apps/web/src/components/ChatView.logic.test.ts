@@ -14,13 +14,15 @@ import {
 } from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AsyncResult } from "effect/unstable/reactivity";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { useQueuedMessageStore } from "../queuedMessageStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
 
 import type { Thread, ThreadShell, TurnDiffSummary } from "../types";
 import { deriveProviderInstanceEntries, NO_PROVIDER_MODEL_SELECTION } from "../providerInstances";
 import type { CodexArtifactTemplate } from "@cp/client-runtime/codex-artifact-templates";
-import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   type RightPanelSurface,
   pullRequestSurface,
@@ -59,6 +61,8 @@ import {
   resolveBackgroundDraftWorkspaceOptions,
   resolveComposerInteractionMode,
   restorePlanFollowUpComposer,
+  returnFailedPlanFollowUp,
+  composerIsFree,
   resolveComposerProviderSelection,
   resolveDraftPromotionNavigationTarget,
   findRecordedWorktreeSetup,
@@ -964,6 +968,14 @@ describe("resolveChatConnectionNotice", () => {
         reconnectGraceElapsed: false,
       }),
     ).toEqual({ kind: "unreachable", text: "Can’t reach this machine" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "error",
+        signInEnded: true,
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Your sign-in has ended" });
     expect(
       resolveChatConnectionNotice({
         phase: "unsupported",
@@ -2552,6 +2564,91 @@ describe("restorePlanFollowUpComposer", () => {
       prompt: "Follow up on the plan",
       detectTrigger: true,
     });
+  });
+});
+
+describe("a failed plan follow-up", () => {
+  const sentFrom = scopeThreadRef(EnvironmentId.make("plan-env"), ThreadId.make("plan-a"));
+  const other = scopeThreadRef(EnvironmentId.make("plan-env"), ThreadId.make("plan-b"));
+  const key = scopedThreadKey(sentFrom);
+  const drafts = () => useComposerDraftStore.getState();
+  const stored = (ref: typeof sentFrom) => drafts().getComposerDraft(ref)?.prompt ?? "";
+  const queue = () => useQueuedMessageStore.getState().queuesByThreadKey[key] ?? [];
+
+  /** Fails a reply sent from plan-a; `live` is the text in the composer on screen by then. */
+  const fail = (live: string, movedOn: boolean, reply = "Use tabs") => {
+    const screen = { text: live, cursorResets: 0 };
+    const snapshot = {
+      prompt: reply,
+      terminalContexts: [],
+      reviewComments: [],
+      previewAnnotations: [],
+    };
+    returnFailedPlanFollowUp({
+      threadKey: key,
+      composerMovedOn: movedOn,
+      composerFree: composerIsFree(
+        drafts().getComposerDraft(sentFrom),
+        movedOn ? null : { prompt: live, images: [], files: [], terminalContexts: [] },
+      ),
+      submitted: {
+        ...snapshot,
+        id: "plan-reply",
+        images: [],
+        files: [],
+        submissionIntent: "foreground",
+        createdAt: now,
+      },
+      snapshot,
+      writeLive: ({ prompt }) => {
+        screen.text = prompt;
+      },
+      writePrompt: (prompt) => drafts().setPrompt(sentFrom, prompt),
+      writeTerminalContexts: () => {},
+      writeReviewComments: () => {},
+      writePreviewAnnotations: () => {},
+      resetCursor: () => {
+        screen.cursorResets += 1;
+      },
+    });
+    return screen;
+  };
+
+  beforeEach(() => {
+    useQueuedMessageStore.getState().drain(key);
+    drafts().setPrompt(sentFrom, "");
+    drafts().setPrompt(other, "");
+  });
+
+  it("goes back into the composer it left", () => {
+    expect(fail("", false)).toEqual({ text: "Use tabs", cursorResets: 1 });
+    expect(stored(sentFrom)).toBe("Use tabs");
+    expect(queue()).toEqual([]);
+  });
+
+  it("goes back to its own thread after a switch, leaving the other draft alone", () => {
+    drafts().setPrompt(other, "Draft in B");
+    expect(fail("Draft in B", true)).toEqual({ text: "Draft in B", cursorResets: 0 });
+    expect(stored(other)).toBe("Draft in B");
+    expect(stored(sentFrom)).toBe("Use tabs");
+    expect(queue()).toEqual([]);
+  });
+
+  it.each([false, true])("is held when its thread has newer text (switched: %s)", (movedOn) => {
+    drafts().setPrompt(sentFrom, "Newer text");
+    const live = movedOn ? "" : "Newer text";
+    expect(fail(live, movedOn)).toEqual({ text: live, cursorResets: 0 });
+    expect(stored(sentFrom)).toBe("Newer text");
+    expect(queue()).toMatchObject([
+      { id: "plan-reply", prompt: "Use tabs", holdUntilUserAction: true },
+    ]);
+  });
+
+  it("holds nothing for Implement, which the plan still offers", () => {
+    drafts().setPrompt(sentFrom, "Newer text");
+    fail("Newer text", false, "");
+    expect(stored(sentFrom)).toBe("Newer text");
+    expect(queue()).toEqual([]);
   });
 });
 

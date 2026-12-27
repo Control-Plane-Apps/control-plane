@@ -34,7 +34,10 @@ on web and desktop and **Settings → Environments** on mobile. A loopback addre
 such as `127.0.0.1` reaches only the device opening the link.
 
 Pairing authorizes that device for future connections. Use a fresh one-time link
-for each new device; you do not need the original token to reconnect. Links
+for each new device; you do not need the original token to reconnect. A paired
+phone or desktop app stays signed in as long as it connects at least once every
+180 days. One used only on the day you paired it is signed out after 30 days. A
+browser has to be paired again 30 days after you paired it. Links
 created in Settings can only be copied from the client that created them while
 its Connections page stays open. If you leave or reload that page, create
 another link to share.
@@ -164,8 +167,10 @@ For Antigravity's Google callback on a remote host, see
 
 On the host, **Settings → Connections** lets authorized administrators create
 pairing links and revoke client sessions. Revoking an unused link prevents new
-pairings; revoke a device's session to remove its existing access. Command-line
-management is available through `cplane auth --help`.
+pairings. Revoking a device's session signs it out, and it has to be paired
+again to reconnect. A simulator or emulator screen already open on it stays
+connected until it is closed. Command-line management is available through
+`cplane auth --help`.
 
 A session with an open connection stays listed after its access credential
 expires.

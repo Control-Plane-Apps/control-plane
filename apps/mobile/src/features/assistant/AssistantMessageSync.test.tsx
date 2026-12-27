@@ -26,7 +26,7 @@ vi.mock("../../state/threads", () => ({
 }));
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
-    mount: (key: string) => {
+    subscribe: (key: string) => {
       state.mounts++;
       state.mounted.add(key);
       return () => {
