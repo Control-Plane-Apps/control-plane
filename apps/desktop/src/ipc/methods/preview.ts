@@ -546,6 +546,7 @@ export const saveRecording = makePreviewIpcMethod({
 
 export const methods = [
   createTab,
+  getHostedTabs,
   closeTab,
   registerWebview,
   navigate,

@@ -31,6 +31,7 @@ const SHARP_EVERY_MS = 1_000;
 /** Taking a sharp picture makes Chromium repaint, which looks like a change. */
 const ECHO_MS = 120;
 const CAPTURE_TIMEOUT_MS = 3_000;
+const MEASURE_TIMEOUT_MS = 500;
 /** Below this width a page is a phone layout, which needs the extra pixels. */
 const NARROW_VIEW = 600;
 
@@ -61,6 +62,15 @@ const readFrame = (params: Record<string, unknown>) => {
 };
 
 const digest = (data: string) => NodeCrypto.createHash("sha1").update(data).digest("base64");
+
+/** The answer, or null when it fails or takes too long. */
+const withTimeout = async <A>(answer: Promise<A>, timeoutMs: number): Promise<A | null> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+  });
+  return Promise.race([answer.catch(() => null), late]).finally(() => clearTimeout(timer));
+};
 
 /**
  * Turns a page into a stream of pictures: ordinary ones while it moves and one
@@ -140,27 +150,30 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
     }
     sharpWanted = false;
     capturing = true;
+    await captureSharp();
+    capturing = false;
+    // Asked for again meanwhile, also by a run that started during this one.
+    if (running && sharpWanted) scheduleStill();
+  };
+
+  const captureSharp = async () => {
     changeExpected = false;
     const startedRun = run;
+    // Frames that arrive while a picture is taken say nothing about the size.
+    await measure();
+    if (!running || run !== startedRun || size === null) return;
     const startedView = view;
     const current = size;
     const scale = options.sharpScale(current);
     sharpAt = performance.now();
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const captured = await Promise.race([
-      options
-        .send("Page.captureScreenshot", {
-          format: "jpeg",
-          quality: SHARP_QUALITY,
-          clip: { x: 0, y: 0, width: current.width, height: current.height, scale },
-        })
-        .catch(() => null),
-      new Promise<null>((resolve) => {
-        timeout = setTimeout(() => resolve(null), CAPTURE_TIMEOUT_MS);
+    const captured = await withTimeout(
+      options.send("Page.captureScreenshot", {
+        format: "jpeg",
+        quality: SHARP_QUALITY,
+        clip: { x: 0, y: 0, width: current.width, height: current.height, scale },
       }),
-    ]);
-    clearTimeout(timeout);
-    capturing = false;
+      CAPTURE_TIMEOUT_MS,
+    );
     if (!running || run !== startedRun) return;
     if (!changeExpected) echoUntil = performance.now() + ECHO_MS;
     const data =
@@ -194,7 +207,6 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
       },
       hash,
     );
-    if (sharpWanted) scheduleStill();
   };
 
   const castParams = () => {
@@ -208,21 +220,47 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
     };
   };
 
+  const setSize = (width: number, height: number, zoom: number) => {
+    if (size?.width === width && size.height === height && size.zoom === zoom) return;
+    const known = size !== null;
+    size = { width, height, zoom };
+    if (!known) return;
+    view += 1;
+    waiting = null;
+    options.onResize();
+    restart();
+  };
+
+  /** Asks the page for its size. Without an answer the last known one stays. */
+  const measure = async () => {
+    const startedRun = run;
+    const answer = await withTimeout(
+      options.send("Runtime.evaluate", {
+        expression: "[innerWidth, innerHeight]",
+        returnByValue: true,
+      }),
+      MEASURE_TIMEOUT_MS,
+    );
+    const measured = (answer as { result?: { value?: unknown } } | null)?.result?.value;
+    if (run !== startedRun || !Array.isArray(measured)) return;
+    const [width, height] = measured as Array<unknown>;
+    if (typeof width !== "number" || typeof height !== "number" || !width || !height) return;
+    const zoom = options.zoom();
+    const near = (a: number, b: number) => Math.abs(a - b) <= zoom;
+    // CSS pixels are rounded, so a size known from a frame is the better one.
+    if (size?.zoom === zoom && near(size.width, width * zoom) && near(size.height, height * zoom)) {
+      return;
+    }
+    setSize(Math.round(width * zoom), Math.round(height * zoom), zoom);
+  };
+
   const startCast = async () => {
     const startedRun = run;
     clearTimeout(ackTimer);
     ackTimer = undefined;
     heldAcks = [];
     if (size === null) {
-      const metrics = (await options.send("Page.getLayoutMetrics")) as {
-        cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
-      };
-      const zoom = options.zoom();
-      const width = metrics.cssVisualViewport?.clientWidth;
-      const height = metrics.cssVisualViewport?.clientHeight;
-      if (width && height && size === null) {
-        size = { width: Math.round(width * zoom), height: Math.round(height * zoom), zoom };
-      }
+      await measure();
       if (run !== startedRun) return;
     }
     await options.send("Page.startScreencast", castParams());
@@ -339,16 +377,7 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
         return;
       }
       const zoom = options.zoom();
-      if (size?.width !== frame.width || size.height !== frame.height || size.zoom !== zoom) {
-        const known = size !== null;
-        size = { width: frame.width, height: frame.height, zoom };
-        if (known) {
-          view += 1;
-          waiting = null;
-          options.onResize();
-          restart();
-        }
-      }
+      setSize(frame.width, frame.height, zoom);
       if (last?.hash !== hash) {
         const jpeg = Buffer.from(frame.data, "base64");
         const pixels = jpegWidth(jpeg);
