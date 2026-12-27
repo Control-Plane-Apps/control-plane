@@ -2301,6 +2301,42 @@ describe("Status writes in turns the server starts", () => {
   );
 
   test(
+    "saves a line, and asks after a handoff notice, when the retired status model wrote it last",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      yield* f.begin;
+      yield* f.sql`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,
+          event_type,occurred_at,command_id,actor_kind,payload_json,metadata_json)
+        SELECT 'model-edit','project',stream_id,stream_version+1000,event_type,occurred_at,
+          'status-model:progress','server',payload_json,'{}'
+        FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=${PROJECT}
+          AND event_type='project.status-updated' AND json_extract(payload_json,'$.statusId')='plan'
+        ORDER BY sequence DESC LIMIT 1`;
+      /** The board as 0.0.149 left it, or as this release recorded the model's edit. */
+      const recorded = (model: OrchestrationReadModel): OrchestrationReadModel => ({
+        ...model,
+        projects: model.projects.map((project) => {
+          const events = project.assistant?.statusEvents?.plan;
+          assert.isDefined(events?.edit);
+          return {
+            ...project,
+            assistant: {
+              ...project.assistant!,
+              statusEvents: { plan: { ...events, last: EventId.make("model-edit") } },
+            },
+          };
+        }),
+      });
+      const line = { kind: "upsert" as const, id: "plan", title: "plan", agents: [REPORTER] };
+      for (const board of [withoutStatusEvents, recorded]) {
+        const routine = { ...line, statusKind: "in-progress" as const };
+        assert.strictEqual((yield* check(f, routine, board)).answer, true);
+        assert.strictEqual((yield* check(f, { ...line, ...QUESTION }, board)).answer, true);
+      }
+    }),
+  );
+
+  test(
     "saves a new row without the turn's message while the whole board history is in reach",
     Effect.gen(function* () {
       const f = yield* makeServerTurns;

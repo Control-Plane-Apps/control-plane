@@ -6231,7 +6231,8 @@ describe("ProviderCommandReactor", () => {
       expect(request.input.split("Same answer.")).toHaveLength(3);
       expect(request.input).toContain("Build blocked");
       expect(request.input).toContain("Which build?");
-      expect(request.input).toContain("Never reopen completed or unlinked work");
+      expect(request.input).toContain("one open row the result clearly concerns");
+      expect(request.input).toContain("Never reopen completed work");
     }
     const receipts = await h.runEffect(sql`
       SELECT COUNT(*) AS total FROM orchestration_command_receipts
@@ -6324,7 +6325,7 @@ describe("ProviderCommandReactor", () => {
       expect(request.input.split(text)).toHaveLength(2);
       const note = request.input.slice(request.input.indexOf(text) + text.length);
       expect(note).toContain("supersedes all Status instructions");
-      expect(note).toContain("Never reopen completed or unlinked work");
+      expect(note).toContain("Never reopen completed work");
       if (standing) {
         expect(note).toContain("first eligible review");
         expect(note).toContain("cp_agent_settle");
@@ -6337,7 +6338,13 @@ describe("ProviderCommandReactor", () => {
       if (!standing && state === "linked") {
         expect(note).toContain("Visible links at delivery include build");
         expect(note).toContain("cp_status_list");
-      } else expect(note).toContain("Take no Status action");
+      } else if (standing) expect(note).toContain("Take no Status action for this result");
+      else {
+        // The Status model used to match such a result to a line by its title.
+        expect(note).toContain("No visible row lists this agent. Use cp_status_list.");
+        expect(note).toContain("a routine update");
+        expect(note).toContain("Otherwise take no Status action");
+      }
       if (index === 0) {
         expect(harness.startSession).toHaveBeenCalledTimes(rotated ? 1 : 0);
         // The provider accepted a send but did not adopt it. A retry reuses
@@ -6945,7 +6952,7 @@ describe("ProviderCommandReactor", () => {
       if (scenario === "rotate" || scenario === "recovery" || scenario === "result")
         expect(request.input).toContain('"workerId":"worker"');
       expect(request.input.split(userInput)).toHaveLength(2);
-      if (result) expect(request.input).toContain("Take no Status action");
+      if (result) expect(request.input).toContain("Otherwise take no Status action");
       else expect(request.input.endsWith(userInput)).toBe(true);
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
         "old summary sentinel",

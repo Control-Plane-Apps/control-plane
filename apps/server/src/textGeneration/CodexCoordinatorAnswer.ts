@@ -95,7 +95,7 @@ function isolatable(config: CodexSettings, source: NodeJS.ProcessEnv) {
   );
 }
 
-export const makeCodexConnection = Effect.fnUntraced(function* (
+const makeCodexConnection = Effect.fnUntraced(function* (
   config: CodexSettings,
   source: NodeJS.ProcessEnv,
 ) {

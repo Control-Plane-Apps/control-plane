@@ -1,5 +1,7 @@
-// Frozen wire shapes from 0.0.149, the last release with the background Status model. The retired
-// setting, the "updating" call, history and write hint are copied. The rest is shared with this release.
+// The parts of the 0.0.149 wire that this release retired with the background Status model: the
+// setting, the "updating" call, the model as a history author and the write hint. Only those are
+// copied, so only those are guarded. Every other field comes from the current schemas and follows
+// them, so a later change to one of those cannot fail here.
 import {
   IsoDateTime,
   ModelSelection,
