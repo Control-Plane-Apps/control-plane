@@ -57,6 +57,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { ReadWorkers } from "../../persistence/ReadWorkers.ts";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import type { Fragment } from "effect/unstable/sql/Statement";
 
@@ -632,6 +633,8 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
     syncTimeout: Duration.millis(250),
   });
   const sql = yield* SqlClient.SqlClient;
+  const workers = Option.getOrUndefined(yield* Effect.serviceOption(ReadWorkers));
+  const readTransaction = workers ? workers.read(sql) : sql.withTransaction;
   const placementsFor = (
     rows: readonly Schema.Schema.Type<typeof ProjectionProjectDbRowSchema>[],
   ) =>
@@ -2907,8 +2910,7 @@ pending_approval_requests AS (
       );
 
   const getCommandReadModel: ProjectionSnapshotQueryShape["getCommandReadModel"] = () =>
-    sql
-      .withTransaction(
+    readTransaction(
         Effect.all([
           listProjectRows(undefined).pipe(
             Effect.mapError(
@@ -3154,8 +3156,7 @@ pending_approval_requests AS (
 
   const getShellSnapshot: ProjectionSnapshotQueryShape["getShellSnapshot"] = (options) => {
     const unsettledOnly = options?.unsettledOnly === true;
-    return sql
-      .withTransaction(
+    return readTransaction(
         Effect.all([
           listProjectRows(undefined).pipe(
             Effect.mapError(
@@ -3306,8 +3307,7 @@ pending_approval_requests AS (
   };
 
   const getArchivedShellSnapshot: ProjectionSnapshotQueryShape["getArchivedShellSnapshot"] = () =>
-    sql
-      .withTransaction(
+    readTransaction(
         Effect.all([
           listProjectRows(undefined).pipe(
             Effect.mapError(
@@ -3525,10 +3525,12 @@ pending_approval_requests AS (
     "ProjectionSnapshotQuery.searchThreads",
   )(function* (input) {
     const escapedQuery = escapeLikePattern(input.query);
-    const rows = yield* searchActiveThreadRows({
-      pattern: `%${escapedQuery}%`,
-      limit: input.limit ?? 50,
-    }).pipe(
+    const rows = yield* readTransaction(
+      searchActiveThreadRows({
+        pattern: `%${escapedQuery}%`,
+        limit: input.limit ?? 50,
+      }),
+    ).pipe(
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "ProjectionSnapshotQuery.searchThreads:query",
@@ -4307,8 +4309,7 @@ pending_approval_requests AS (
     // a sequence ahead of the thread detail, causing the client to resume from
     // too far and drop events. Window resolution runs inside the same
     // transaction so the page boundary is consistent with the returned rows.
-    sql
-      .withTransaction(
+    readTransaction(
         Effect.gen(function* () {
           type ThreadDetailTxResult = {
             readonly snapshotSequence: number;

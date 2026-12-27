@@ -35,6 +35,7 @@ import * as NodePtyAdapter from "./terminal/NodePtyAdapter.ts";
 import { pullRequestHttpApiLayer } from "./pullRequest/http.ts";
 import * as PullRequestProviderRegistry from "./pullRequest/PullRequestProviderRegistry.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
+import { readWorkersLayer } from "./persistence/ReadWorkers.ts";
 import { layerConfig as SqlitePersistenceLayerLive } from "./persistence/Layers/Sqlite.ts";
 import * as PullRequestFilesViewed from "./persistence/PullRequestFilesViewed.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
@@ -521,12 +522,28 @@ const CloudManagedEndpointRuntimeLive = Layer.mergeAll(
     : CloudManagedEndpointRuntime.layerDisabled,
 );
 
+// Experiment only. CP_READ_WORKERS=thread|process, anything else keeps every read on the main connection.
+const ReadWorkersFromEnvLive = Layer.unwrap(
+  Effect.gen(function* () {
+    const { dbPath } = yield* ServerConfig.ServerConfig;
+    const transport = process.env.CP_READ_WORKERS;
+    return transport === "thread" || transport === "process"
+      ? readWorkersLayer({ filename: dbPath, transport, size: 2, maxQueue: 64, timeoutMs: 10_000 })
+      : Layer.empty;
+  }),
+);
+
 const ProviderRuntimeLayerLive = ProviderSessionReaperLive.pipe(
   // Subscribes to `account.rate-limits.updated` so usage bars track live
   // telemetry instead of waiting for the next status probe.
   Layer.provideMerge(ProviderUsageLimitsIngestionLive),
   Layer.provideMerge(ProviderLayerLive),
-  Layer.provideMerge(OrchestrationLayerLive.pipe(Layer.provide(RemoteAgentStoreLive))),
+  Layer.provideMerge(
+    OrchestrationLayerLive.pipe(
+      Layer.provide(RemoteAgentStoreLive),
+      Layer.provide(ReadWorkersFromEnvLive),
+    ),
+  ),
 );
 
 const AntigravityInstallationRefreshLive = Layer.effectDiscard(
