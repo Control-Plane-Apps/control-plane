@@ -1,8 +1,4 @@
-import type {
-  BrowserNavigationTarget,
-  EnvironmentId,
-  PreviewUrlResolution,
-} from "@cp/contracts";
+import type { BrowserNavigationTarget, EnvironmentId, PreviewUrlResolution } from "@cp/contracts";
 import { isLoopbackHost, normalizePreviewUrl } from "@cp/shared/preview";
 import { isLocalLoopbackHost, isPrivateNetworkHost } from "@cp/shared/hostClassification";
 

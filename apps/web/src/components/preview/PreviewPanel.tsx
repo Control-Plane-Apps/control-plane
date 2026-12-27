@@ -7,11 +7,16 @@ import type {
   ScopedThreadRef,
 } from "@cp/contracts";
 
+import { scopedThreadKey } from "@cp/client-runtime/environment";
+
 import type { ComposerImageAttachment } from "~/composerDraftStore";
+import { useSharedBrowserEnvironment } from "~/browser/sharedBrowser/mode";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";
 
 import { PreviewPanelShell, type PreviewPanelMode } from "./PreviewPanelShell";
 import { PreviewView } from "./PreviewView";
+import { SharedBrowserStatus } from "./SharedBrowserStatus";
+import { SharedBrowserView } from "./SharedBrowserView";
 
 interface Props {
   mode: PreviewPanelMode;
@@ -37,6 +42,7 @@ export function PreviewPanel({
   projectId,
   onRunScript,
 }: Props) {
+  const { mode: browserMode, machine } = useSharedBrowserEnvironment(threadRef.environmentId);
   if (!isPreviewSupportedInRuntime()) {
     return (
       <PreviewPanelShell mode={mode}>
@@ -49,8 +55,39 @@ export function PreviewPanel({
     );
   }
 
+  if (browserMode === "shared") {
+    return (
+      <PreviewPanelShell mode={mode}>
+        <SharedBrowserView
+          key={scopedThreadKey(threadRef)}
+          threadRef={threadRef}
+          machine={machine}
+          {...(tabId !== undefined ? { tabId } : {})}
+          configuredUrls={configuredUrls}
+          visible={visible}
+          projectId={projectId}
+          onRunScript={onRunScript}
+        />
+      </PreviewPanelShell>
+    );
+  }
+
+  if (browserMode === "unknown") {
+    return (
+      <PreviewPanelShell mode={mode}>
+        <SharedBrowserStatus heading={`Connecting to ${machine}`} busy />
+      </PreviewPanelShell>
+    );
+  }
+
   return (
     <PreviewPanelShell mode={mode}>
+      {browserMode === "update" ? (
+        <p className="shrink-0 border-b border-border/60 px-3 py-1.5 text-xs text-muted-foreground">
+          Update Control Plane on {machine} to share its browser. Until then this computer shows its
+          own copy.
+        </p>
+      ) : null}
       <PreviewView
         threadRef={threadRef}
         {...(tabId !== undefined ? { tabId } : {})}

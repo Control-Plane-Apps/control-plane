@@ -97,6 +97,8 @@ interface RightPanelTabsProps {
   activeSurfaceId: string | null;
   pendingSurfaceIds: ReadonlySet<string>;
   previewSessions: Readonly<Record<string, PreviewSessionSnapshot>>;
+  /** Profiles of a browser on another machine. This app's own when omitted. */
+  sharedBrowserProfiles?: ReadonlyArray<{ readonly id: string; readonly name: string }> | undefined;
   desktopByTabId: Readonly<Record<string, DesktopPreviewOverlay>>;
   /**
    * Maps a server session tab id to the desktop runtime tab id the Electron
@@ -900,7 +902,8 @@ export function useRightPanelWidthOptions(input: {
 
 export function RightPanelTabs(props: RightPanelTabsProps) {
   const ownsDesktopTitleBar = isElectron && props.mode === "inline";
-  const browserProfiles = useBrowserDefaults().profiles;
+  const ownBrowserProfiles = useBrowserDefaults().profiles;
+  const browserProfiles = props.sharedBrowserProfiles ?? ownBrowserProfiles;
   const { resolvedTheme } = useTheme();
   const tabListRef = useRef<HTMLDivElement>(null);
   const [renamingDevice, setRenamingDevice] = useState<string | null>(null);

@@ -16,9 +16,11 @@ import { useBrowserSurfaceStore } from "./browserSurfaceStore";
 import { HostedBrowserWebview } from "./HostedBrowserWebview";
 import { hostedBrowserSessions } from "./hostedBrowserSessions";
 import { setHostedTabs, useHostedTabs } from "./hostedTabs";
+import { mayHostHere, useSharedBrowserEnvironments } from "./sharedBrowser/mode";
 
 export function ElectronBrowserHost() {
   const { resolvedTheme } = useTheme();
+  const environments = useSharedBrowserEnvironments();
   const previewByThreadKey = useActivePreviewSessions();
   const visibleTabIdList = useBrowserSurfaceStore(
     useShallow((state) =>
@@ -54,8 +56,9 @@ export function ElectronBrowserHost() {
         activeAutomationTabIds,
         watchedTabIds: new Set(Object.keys(hostedTabs)),
         lastActiveAtByTabId,
-      }),
+      }).filter(({ threadRef }) => mayHostHere(environments, threadRef.environmentId)),
     [
+      environments,
       previewByThreadKey,
       visibleTabIds,
       activeRecordingTabIds,
