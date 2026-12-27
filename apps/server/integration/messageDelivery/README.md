@@ -2,7 +2,7 @@
 
 Runs two real, linked servers with a fake provider and made-up data, breaks them or the connection
 between them at a chosen moment, and checks that every message was delivered exactly once or
-reported as failed exactly once. It takes 15 to 20 minutes, so it is not part of the default tests.
+reported as failed exactly once. A run of everything takes well over half an hour, so it is not part of the default tests.
 
 From the repository root, on Linux:
 
@@ -20,27 +20,37 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
 - `--out <new folder>` receives `results.md`, `results.json` and the homes of failed scenarios.
 - `--keep` also keeps the homes of scenarios that passed.
 
-A commit or tag is checked out and installed under `.worktrees/`. The mixed-version scenarios do the
-same for tags `0.0.143` and `0.0.146`. An existing clean, detached worktree is reused.
+A commit or tag is checked out and installed under `.worktrees/`. The scenarios with an older server
+do the same for the released tags they need. An existing clean, detached worktree is reused.
+
+Each run folder also has `servers.log` (process ID, start time, home and build of every server) and,
+per scenario, `turns.jsonl` with the text of every turn a fake agent was given.
 
 ## What a result means
 
-| Outcome                                                | Result |
-| ------------------------------------------------------ | ------ |
-| delivered once                                         | pass   |
-| reported once: not delivered, one failure notice       | pass   |
-| unconfirmed (old peer): one notice, at most 1 delivery | pass   |
-| duplicate delivery                                     | FAIL   |
-| delivered and reported as failed                       | FAIL   |
-| delivered and reported as unconfirmed, no old peer     | FAIL   |
-| reported more than once                                | FAIL   |
-| silent, still queued: no outcome before the deadline   | FAIL   |
-| silent, lost: no outcome and no record of it           | FAIL   |
+| Outcome                                                                   | Result      |
+| ------------------------------------------------------------------------- | ----------- |
+| delivered once                                                            | pass        |
+| reported once: not delivered, one failure notice                          | pass        |
+| unconfirmed: one side is an older release, one notice, at most 1 delivery | unconfirmed |
+| an outcome below that the scenario lists under `knownLimits`              | known limit |
+| duplicate delivery                                                        | FAIL        |
+| delivered and reported as failed                                          | FAIL        |
+| delivered and reported as unconfirmed, no older release                   | FAIL        |
+| reported more than once                                                   | FAIL        |
+| silent, still queued: no outcome before the deadline                      | FAIL        |
+| silent, lost: no outcome and no record of it                              | FAIL        |
+
+`unconfirmed` and `known limit` are listed apart and are not passes. `ERROR` means the scenario never
+reached its fault, so it proves nothing.
 
 A delivery is a turn the fake provider was asked to run with the message in it. A notice is a tool
-error to the sending agent, an error in the sender's conversation, or a message telling it that the
-request failed. Notices that only say the message is still waiting are shown but not counted.
-`ERROR` means the scenario never reached its fault, so it proves nothing.
+error to the sending agent, an error in the sender's conversation, or a message telling it what
+became of the request. A report and its entry in the conversation are one notice. Notices that only
+say the message is still waiting, or that it arrived, are not counted.
+
+The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
+after 15.
 
 ## Safety
 
