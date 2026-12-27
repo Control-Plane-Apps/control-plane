@@ -34,6 +34,7 @@ import {
   statusStallMessageId,
   taskHandoffDeliveryId,
   CommandId,
+  EnvironmentId,
   EventId,
   ProviderDriverKind,
   type ProviderSession,
@@ -787,6 +788,9 @@ for (const variant of [
   "bridge finishing",
   "follow-up",
   "follow-up stale",
+  "follow-up stale, then saved",
+  "follow-up edited",
+  "user turn",
   "follow-up implicit",
   "follow-up relinked",
   "follow-up saved twice",
@@ -812,6 +816,8 @@ for (const variant of [
       variant !== "bridge finishing" &&
       variant !== "direct" &&
       variant !== "follow-up" &&
+      variant !== "follow-up edited" &&
+      variant !== "user turn" &&
       variant !== "follow-up implicit" &&
       variant !== "follow-up relinked" &&
       variant !== "follow-up saved twice" &&
@@ -937,6 +943,20 @@ for (const variant of [
           },
           id,
         );
+      /** The user's Assistant on another machine edits the line. */
+      const assistantEdit = f.dispatch({
+        type: "project.status.set",
+        commandId: CommandId.make("mcp-status:assistant-edit"),
+        projectId: PROJECT,
+        actorThreadId: A("mini-assistant"),
+        remoteActor: {
+          environmentId: EnvironmentId.make("mini"),
+          label: "Mac mini",
+          threadId: A("mini-assistant"),
+        },
+        change: { kind: "upsert", id: "work", summary: "Reviewed by the Assistant" },
+        createdAt: NOW,
+      });
       const ask = (id: string) =>
         core.set(
           { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
@@ -950,7 +970,15 @@ for (const variant of [
       );
       const initial = Option.getOrThrow(yield* store.get(manager));
       if (variant === "no metadata") yield* store.put({ ...initial, firstMessageAccepted: false });
+      if (variant === "user turn") {
+        yield* f.startTurn(COORDINATOR, M("user-asks"));
+        yield* f.beginTurn(COORDINATOR, T("user-asks"));
+      }
       yield* write("initial");
+      if (variant === "user turn") {
+        yield* write("saved-again", true);
+        yield* f.endTurn(COORDINATOR, T("user-asks"), "");
+      }
       if (variant === "no metadata") yield* store.put(initial);
       if (variant.startsWith("follow-up")) {
         const idle = { ...initial, inFlight: null, lastPhase: "completed" as const };
@@ -967,7 +995,11 @@ for (const variant of [
           });
         }).pipe(Effect.provide(RemoteAgentsLive));
         request = M(Option.getOrThrow(yield* store.get(manager)).inFlight!.messageId);
-        if (variant === "follow-up stale") yield* write("edit", true);
+        if (variant.startsWith("follow-up stale")) yield* assistantEdit;
+        // Saving again after someone else's edit does not bring the assignment back.
+        if (variant === "follow-up stale, then saved") yield* write("edit", true);
+        // The coordinator's own edit keeps the assignment, in any turn.
+        if (variant === "follow-up edited") yield* write("edit", true);
       }
       if (variant === "ambiguous linked")
         yield* core.set(
@@ -1078,10 +1110,32 @@ for (const variant of [
         manager,
         variant === "before append" ||
         variant === "after append edit" ||
-        variant === "follow-up stale"
+        variant === "follow-up stale, then saved" ||
+        variant === "follow-up edited" ||
+        variant === "user turn"
           ? reviewer
           : writer,
       ]);
+      if (
+        variant === "before append" ||
+        variant === "before append ABA" ||
+        variant === "follow-up edited" ||
+        variant === "user turn"
+      ) {
+        // The coordinator's own saves came before the report, so it still counts, once.
+        yield* ask("question");
+        const asked = yield* core.list(PROJECT);
+        assert.strictEqual(asked.statuses[0]?.decision?.question, "Ship?");
+        yield* Effect.flip(
+          core.set(
+            { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+            { id: "work", kind: "your-move", action: "Sign in" },
+            "second-verified",
+          ),
+        );
+        assert.deepStrictEqual(yield* core.list(PROJECT), asked);
+        return;
+      }
       if (delayed) {
         assert.include(
           String(yield* Effect.flip(ask("stale"))),

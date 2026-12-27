@@ -565,15 +565,17 @@ export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
   );
   const routine = isRoutineCoordinatorWrite(model, command);
   const agentResult = typeof verified === "object";
-  if (!agentResult && (verified === true || !routine)) return verified;
+  if (!routine && !agentResult) return verified;
+  if (verified === true) {
+    const held = yield* heldStatusAssignment(sql, model, command);
+    return held ? Effect.succeed(held) : true;
+  }
   // Even a verified result can be older than what the user did to the row.
   const refused = yield* refusesRoutineWrite(sql, model, command);
   if (refused) return refused;
   // A verified result also renews its assignment on the new revision.
   const renews = typeof verified === "object" && !("agentResult" in verified) ? verified : null;
   if (!routine) return renews ?? true;
-  // Any other routine save keeps the assignment the row already holds. That
-  // spends no result and earns none: the manager must report after this revision.
   const held = yield* heldStatusAssignment(sql, model, command);
   if (!renews) return held ? Effect.succeed(held) : true;
   return renews.pipe(
@@ -582,7 +584,12 @@ export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
   );
 });
 
-/** The assignment on the row's newest revision, if this write keeps its manager linked. */
+/**
+ * The assignment on the row's newest revision, if this write keeps its manager
+ * linked. Every routine save by the coordinator carries it, whoever started the
+ * turn. That spends no result and earns none: the manager must report after this
+ * revision. An edit by anyone else stores a revision without one.
+ */
 const heldStatusAssignment = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
