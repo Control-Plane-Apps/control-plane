@@ -33,6 +33,8 @@ export interface Message {
   readonly sentAt: number;
   readonly knownActivities: ReadonlySet<string>;
   tool?: ToolOutcome;
+  /** The provider thread of the sending agent, whose own turns are no deliveries. */
+  from?: string;
   /** The coordinator's reservation, which later notices refer to. */
   claim?: string | undefined;
 }
@@ -188,12 +190,23 @@ export async function prepare(world: World, flow: Flow): Promise<Shipment> {
   };
 }
 
+/** Turns that gave the message to its recipient since it was sent. */
+export const arrivals = ({ provider }: World, { marker, receiver, from, sentAt }: Message) =>
+  provider
+    .deliveries(receiver.name, marker)
+    .filter((turn) => turn.providerThreadId !== from && turn.at >= sentAt);
+
 const isFailureReport =
   /^Result from agent .*: (failed|stopped before finishing|result unverified)/m;
 
-function gather(world: World, message: Message, all: ReadonlyArray<Message>, oldPeer: boolean) {
-  const { marker, flow, receiver } = message;
-  const deliveries = world.provider.deliveries(receiver.name, marker).length;
+export function gather(
+  world: World,
+  message: Message,
+  all: ReadonlyArray<Message>,
+  oldPeer: boolean,
+) {
+  const { marker, flow } = message;
+  const deliveries = arrivals(world, message).length;
   const notices: Array<Notice> = [];
   const entries: Array<Notice> = [];
   if (message.tool?.ok === false) notices.push(readNotice("tool error", message.tool.error));
@@ -219,7 +232,9 @@ function gather(world: World, message: Message, all: ReadonlyArray<Message>, old
     entries.push(readNotice(row.kind, `${row.summary}. ${detail ?? ""}`));
   }
   const reports = world.provider.turns.flatMap((turn) =>
-    turn.session.server === message.sender.name ? (readReport(turn.text, marker) ?? []) : [],
+    turn.session.server === message.sender.name && turn.at >= message.sentAt
+      ? (readReport(turn.text, marker) ?? [])
+      : [],
   );
   notices.push(...pairReports(reports, entries));
   // The home server also tells the coordinator in a message how a request ended.
@@ -228,7 +243,10 @@ function gather(world: World, message: Message, all: ReadonlyArray<Message>, old
       continue;
     const report = isFailureReport.exec(turn.text)?.[0];
     if (!report || flow === "manager" || flow === "own-worker") continue;
-    const aboutDelivery = flow === "result" ? report.includes("unverified") : deliveries === 0;
+    const aboutDelivery =
+      flow === "result"
+        ? report.includes("unverified")
+        : deliveries === 0 || turn.text.includes(`${report} to start`);
     if (aboutDelivery && all.length === 1) notices.push(readNotice("agent result", report));
   }
 
@@ -253,6 +271,8 @@ export interface Judged {
   /** Milliseconds from the send to the delivery or notice. */
   readonly seconds: number | null;
   readonly blockedBy: string | null;
+  /** What the sending tool call answered. */
+  readonly answer?: ToolOutcome | undefined;
 }
 
 const refusal =
@@ -290,7 +310,7 @@ export async function settle(
   return evidence.map((item, index) => {
     const message = messages[index]!;
     const outcome = judge(item);
-    const delivery = world.provider.deliveries(message.receiver.name, message.marker)[0];
+    const delivery = arrivals(world, message)[0];
     const at = delivery?.at ?? firstSeen.get(message.marker);
     return {
       marker: message.marker,
@@ -300,6 +320,7 @@ export async function settle(
       notices: item.notices,
       seconds: at === undefined ? null : Math.round((at - message.sentAt) / 100) / 10,
       blockedBy: outcome.startsWith("silent") ? blocked : null,
+      answer: message.tool,
     };
   });
 }

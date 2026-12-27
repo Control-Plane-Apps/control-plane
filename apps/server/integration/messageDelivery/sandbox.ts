@@ -298,6 +298,39 @@ export class SandboxServer {
     this.adminToken = ((await response.json()) as { access_token: string }).access_token;
   }
 
+  /**
+   * Lets the server run in slices of a few milliseconds until `reached` holds while it stands
+   * still, then sends the signal. Resolves false if the server ran past that point.
+   */
+  async stopWhen(
+    reached: () => boolean,
+    missed: () => boolean,
+    signal: "SIGKILL" | "SIGTERM",
+  ): Promise<boolean> {
+    const child = this.child;
+    if (!child) throw new Error(`${this.name} is not running`);
+    const end = performance.now() + 30_000;
+    while (performance.now() < end) {
+      child.kill("SIGSTOP");
+      let found = false;
+      try {
+        found = reached();
+      } catch {
+        // The database can be locked at the moment the server stands still.
+      }
+      if (found) {
+        const stopped = this.kill(signal);
+        if (signal !== "SIGKILL") child.kill("SIGCONT");
+        await stopped;
+        return true;
+      }
+      child.kill("SIGCONT");
+      if (missed()) return false;
+      await sleep(1);
+    }
+    return false;
+  }
+
   /** Stops the server the way an update does and starts another build on the same data. */
   async upgrade(build: string): Promise<void> {
     await this.kill("SIGTERM");
@@ -332,9 +365,16 @@ export class SandboxServer {
 
   /** Reads the server's own database without ever writing to it. */
   query<Row>(sql: string, ...params: Array<string | number>): Array<Row> {
+    return this.read(2000, sql, params);
+  }
+  /** The same, but gives up at once when the database is locked. */
+  peek<Row>(sql: string, ...params: Array<string | number>): Array<Row> {
+    return this.read(0, sql, params);
+  }
+  private read<Row>(busyMs: number, sql: string, params: Array<string | number>): Array<Row> {
     const db = new NodeSqlite.DatabaseSync(this.userdata("state.sqlite"), { readOnly: true });
     try {
-      db.exec("PRAGMA busy_timeout = 2000");
+      db.exec(`PRAGMA busy_timeout = ${busyMs}`);
       return db.prepare(sql).all(...params) as Array<Row>;
     } finally {
       db.close();

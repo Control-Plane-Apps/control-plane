@@ -89,6 +89,8 @@ export class World {
   readonly project = "demo-project";
   worker = "";
   manager = "";
+  /** A worker of the coordinator on the home server itself. */
+  localWorker = "";
   /** A worker the manager created itself. */
   ownWorker = "";
   home!: SandboxServer;
@@ -152,6 +154,21 @@ export class World {
     }
 
     this.provider.finish(turn);
+    await this.quiet();
+  }
+
+  /** The coordinator creates a worker on its own machine. */
+  async addLocalWorker() {
+    const turn = await this.userTurn("staff");
+    const created = await callTool(turn, "cp_agent_create", {
+      title: "Demo local worker",
+      message: "Say hello, local worker.",
+      machine: "local",
+    });
+    if (!created.ok) throw new Error(`Could not create the local worker: ${created.error}`);
+    this.localWorker = String(created.value.threadId);
+    this.provider.finish(turn);
+    await until("the local worker to rest", () => this.idle(this.home, this.localWorker));
     await this.quiet();
   }
 

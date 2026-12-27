@@ -14,6 +14,7 @@ import {
   type Judged,
   type Message,
 } from "./message.ts";
+import { afterAnotherRestart, CUT_OFF, cutOffId, cutOffSend } from "./cutOff.ts";
 import { callTool, type Turn } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
@@ -52,7 +53,13 @@ type Fault =
   | { readonly type: "none" }
   | { readonly type: "freeze"; readonly side: Side; readonly ms: number }
   | { readonly type: "drop" }
-  | { readonly type: "kill"; readonly side: Side; readonly phase: Phase };
+  | {
+      readonly type: "kill";
+      readonly side: Side;
+      readonly phase: Phase;
+      /** A normal shutdown instead of a crash. Another restart afterwards must change nothing. */
+      readonly normally?: boolean;
+    };
 
 async function sendThrough({ world, ...options }: Context, flow: Flow, fault: Fault) {
   const { message, link, match, fire } = await prepare(world, flow);
@@ -72,7 +79,7 @@ async function sendThrough({ world, ...options }: Context, flow: Flow, fault: Fa
       phase: fault.phase,
       drop: fault.phase !== "after",
       run: async () => {
-        await side(fault.side).kill();
+        await side(fault.side).kill(fault.normally ? "SIGTERM" : "SIGKILL");
         recovered = side(fault.side).start();
       },
     });
@@ -83,39 +90,11 @@ async function sendThrough({ world, ...options }: Context, flow: Flow, fault: Fa
   await recovered;
   await fired;
   const messages = await settle(world, [message], options);
-  return { messages, problems: [] };
-}
-
-/**
- * The home server dies before an instruction leaves it, or once it arrived. The coordinator's turn continues after
- * the restart, and the coordinator, which never got an answer, sends the same words again.
- */
-async function repeatAfterCrash(
-  { world, ...options }: Context,
-  phase: "before" | "during",
-): Promise<Report> {
-  const { home, provider, toPeer } = world;
-  const { message, match, fire } = await prepare(world, "instruction");
-  provider.holdContinued = true;
-  let restarted: Promise<void> = Promise.resolve();
-  const struck = toPeer.arm({
-    match,
-    phase,
-    drop: true,
-    run: async () => {
-      await home.kill();
-      restarted = home.start();
-    },
-  });
-  await Promise.all([fire(), struck]);
-  await restarted;
-  const continued = await until("the continued turn", () =>
-    provider.turns.find((turn) => turn.session.server === "home" && !turn.text),
-  );
-  await world.recorded(home, world.coordinator);
-  message.tool = await world.instruct(continued, `Made-up instruction ${message.marker}`);
-  provider.finish(continued);
-  return { messages: await settle(world, [message], options), problems: [] };
+  const again = fault.type === "kill" && fault.normally;
+  return {
+    messages,
+    problems: again ? await afterAnotherRestart(world, [message], "SIGTERM") : [],
+  };
 }
 
 /** The server that holds or runs a waiting message dies before its turn comes. */
@@ -448,17 +427,18 @@ const AFTER_CRASH: ReadonlyArray<Outcome> = ["delivered and reported as unconfir
 
 const faulted = (
   group: string,
-  fault: Fault,
+  faultOf: Fault | ((flow: Flow) => Fault),
   label: string,
   versions?: { home?: Version; peer?: Version },
 ) =>
-  FLOWS.map((flow) =>
-    scenario(`${group}/${label}/${flow}`, (context) => sendThrough(context, flow, fault), {
+  FLOWS.map((flow) => {
+    const fault = typeof faultOf === "function" ? faultOf(flow) : faultOf;
+    return scenario(`${group}/${label}/${flow}`, (context) => sendThrough(context, flow, fault), {
       manager: flow === "manager",
       ...(fault.type === "kill" ? { knownLimits: AFTER_CRASH } : {}),
       ...versions,
-    }),
-  );
+    });
+  });
 
 const FREEZES = [5, 10, 20];
 const PHASES = ["before", "during", "after"] as const;
@@ -478,9 +458,19 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   scenario("4-sender-killed/while-waiting/queued", (context) => killWhileWaiting(context, "home")),
   scenario("4-sender-killed/while-waiting-turn-open/queued", killDuringQueuingTurn),
-  ...(["before", "during"] as const).map((phase) =>
-    scenario(`4-sender-killed/${phase}-then-repeated/instruction`, (context) =>
-      repeatAfterCrash(context, phase),
+  ...CUT_OFF.map((cut) =>
+    scenario(cutOffId(cut), (context) => cutOffSend(context, cut), { knownLimits: AFTER_CRASH }),
+  ),
+  ...PHASES.flatMap((phase) =>
+    faulted(
+      "9-home-shut-down",
+      (flow) => ({
+        type: "kill",
+        side: flow === "instruction" || flow === "queued" ? "sender" : "receiver",
+        phase,
+        normally: true,
+      }),
+      phase,
     ),
   ),
   ...PHASES.flatMap((phase) =>

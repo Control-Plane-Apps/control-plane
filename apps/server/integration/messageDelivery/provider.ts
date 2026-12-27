@@ -36,8 +36,8 @@ export class FakeProvider {
   readonly turns: Array<Turn> = [];
   /** Turns whose input contains one of these stay open until the scenario finishes them. */
   readonly hold = new Set<string>();
-  /** Also keep turns open that continue an interrupted one. Those carry no text. */
-  holdContinued = false;
+  /** Also keep turns of this provider thread open that continue an interrupted one. Those carry no text. */
+  holdContinued = "";
   private record = "";
   private readonly server = NodeNet.createServer((socket) => this.connect(socket));
 
@@ -98,7 +98,7 @@ export class FakeProvider {
       NodeFS.appendFileSync(this.record, `${JSON.stringify(entry)}\n`);
       const held = text
         ? [...this.hold].some((marker) => text.includes(marker))
-        : this.holdContinued;
+        : this.holdContinued === providerThreadId;
       if (!held) this.finish(turn);
     });
   }
@@ -173,6 +173,8 @@ export async function callTool(
       { id: 2, method: "tools/call", params: { name, arguments: input } },
       session,
     );
+    // A server that is shutting down answers without a word about the message.
+    if (!response.ok && !text.trim()) return { ok: null, error: `HTTP ${response.status}` };
     const data = text.startsWith("{") ? text : /^data: (.*)$/m.exec(text)?.[1];
     if (!response.ok || !data) return { ok: false, error: `HTTP ${response.status}: ${text}` };
     const answer = JSON.parse(data) as {

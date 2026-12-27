@@ -89,6 +89,13 @@ describe("verdicts", () => {
 });
 
 describe("reports to the sender", () => {
+  it("reads the refusal of a repeat as proof that the message arrived", () => {
+    const arrived = 'These words were already delivered to "B" before a restart. Nothing was sent.';
+    expect(readNotice("tool error", arrived).meaning).toBe("arrived");
+    expect(readNotice("tool error", "They may have arrived. Nothing was sent.").meaning).toBe(
+      "unconfirmed",
+    );
+  });
   const report = [
     'A queued message to agent "Demo" (threadId x) could not be delivered.\n',
     "This message did not run. Send it again only if it still applies:",
@@ -110,6 +117,12 @@ describe("reports to the sender", () => {
     expect(said("it did not arrive and will not be delivered.")).toBe("failed");
     expect(said("it arrived. Do not send it again.")).toBe("arrived");
     expect(said("it is unknown whether it arrived. B cannot confirm it.")).toBe("unconfirmed");
+    expect(
+      readReport(
+        'Delivery report for your earlier message to "B": it may have arrived.\n\nMessage: [[a]]',
+        "[[a]]",
+      )?.meaning,
+    ).toBe("unconfirmed");
   });
   it("counts a report and its entry once, and anything beyond that again", () => {
     const told = readReport(report, "[[a]]")!;

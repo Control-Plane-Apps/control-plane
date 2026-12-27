@@ -50,7 +50,11 @@ const WAITING = /keeps (checking|trying|retrying)|will (keep|retry)|\bwaits for 
 const UNCONFIRMED =
   /unverified|unconfirmed|not (be )?confirm|may (or may not )?have (arrived|been|reached)|(cannot tell|unknown) whether/i;
 
+/** The answer to a repeat of words that got there before. The refusal itself says so. */
+const ARRIVED = /These words were already delivered to /;
+
 export function readNotice(via: string, text: string): Notice {
+  if (ARRIVED.test(text)) return { meaning: "arrived", via, text };
   const meaning = WAITING.test(text)
     ? "waiting"
     : UNCONFIRMED.test(text)
