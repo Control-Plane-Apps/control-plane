@@ -4994,7 +4994,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const body = yield* responseJsonEffect<{ readonly expiresAt: string }>(response);
       const renewed = response.headers["set-cookie"] ?? "";
       assert.equal(renewed.split(";")[0], cookie);
-      assert.include(renewed, `Expires=${new Date(body.expiresAt).toUTCString()}`);
+      assert.include(
+        renewed,
+        `Expires=${DateTime.toDateUtc(DateTime.makeUnsafe(body.expiresAt)).toUTCString()}`,
+      );
       assert.include(renewed, "HttpOnly");
       assert.isAbove(Date.parse(body.expiresAt), Date.parse(paired.body.expiresAt));
 

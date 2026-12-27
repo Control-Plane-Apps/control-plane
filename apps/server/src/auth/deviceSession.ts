@@ -9,7 +9,7 @@
  *
  * @module deviceSession
  */
-import { AuthStandardClientScopes } from "@cp/contracts";
+import type { AuthEnvironmentScope } from "@cp/contracts";
 import * as Duration from "effect/Duration";
 
 import type { AuthSessionRecord } from "../persistence/AuthSessions.ts";
@@ -27,6 +27,19 @@ const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * What a session must be allowed to do to count as a device. Written out rather
+ * than taken from the current default scopes: a scope added there later must not
+ * sign out devices paired before it.
+ */
+const DEVICE_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
+  "orchestration:read",
+  "orchestration:operate",
+  "terminal:operate",
+  "review:write",
+  "relay:read",
+];
+
+/**
  * Whether a session belongs to a paired device and so stays signed in with use.
  * Everything else keeps its fixed expiry: machine links (they renew through
  * agentMachines/linkToken.ts), command line and bot tokens, proof-bound relay
@@ -40,6 +53,6 @@ export function isDeviceSession(
     DEVICE_SUBJECTS.has(session.subject) &&
     session.method !== "dpop-access-token" &&
     session.client.deviceType !== "bot" &&
-    AuthStandardClientScopes.every((scope) => session.scopes.includes(scope))
+    DEVICE_SCOPES.every((scope) => session.scopes.includes(scope))
   );
 }

@@ -819,7 +819,10 @@ export const make = Effect.gen(function* () {
         expiresAt,
         ifExpiresBefore,
       });
-      return renewed ? expiresAt : row.expiresAt;
+      if (renewed) return expiresAt;
+      // Another request renewed it first: use the expiry that one stored.
+      const current = yield* authSessions.getById({ sessionId: row.sessionId });
+      return Option.isSome(current) ? current.value.expiresAt : row.expiresAt;
     }).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("Failed to renew a paired device's session.").pipe(
@@ -831,6 +834,12 @@ export const make = Effect.gen(function* () {
 
   const holdDeviceSession: SessionStore["Service"]["holdDeviceSession"] = (sessionId) =>
     Effect.gen(function* () {
+      // What kind of session this is never changes, so the others wait here without
+      // a subscription that nobody would read from.
+      const first = yield* authSessions
+        .getById({ sessionId })
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      if (Option.isSome(first) && !isDeviceSession(first.value)) return yield* Effect.never;
       // Subscribed before the first look, so a revoke in between is not missed.
       const changes = yield* PubSub.subscribe(changesPubSub);
       const removed = PubSub.take(changes).pipe(
