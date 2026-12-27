@@ -97,6 +97,29 @@ describe("verdicts", () => {
   });
 });
 
+describe("documented behaviour", () => {
+  const limits = { knownLimits: [], oldHomeInstruction: false };
+  const documented = ["answered as a duplicate and not sent"];
+  it("is listed apart, and hides neither a failure nor a problem", () => {
+    const message = {
+      marker: "[[a]]",
+      deliveries: 1,
+      deliveredAt: null,
+      notices: [],
+      seconds: null,
+      blockedBy: null,
+    };
+    const once = { ...message, outcome: "delivered once" } as const;
+    const twice = { ...message, outcome: "duplicate delivery" } as const;
+    expect(gradeReport({ messages: [once], problems: [], documented }, limits)).toBe(
+      "documented behaviour",
+    );
+    expect(gradeReport({ messages: [once], problems: [], documented: [] }, limits)).toBe("pass");
+    expect(gradeReport({ messages: [twice], problems: [], documented }, limits)).toBe("FAIL");
+    expect(gradeReport({ messages: [once], problems: ["late"], documented }, limits)).toBe("FAIL");
+  });
+});
+
 describe("the false notice of an older home", () => {
   const text = "Could not reach peer: Could not reach the linked machine.";
   const graded = (
@@ -124,6 +147,14 @@ describe("the false notice of an older home", () => {
   it("is accepted for a direct instruction that arrived once", () => {
     expect(graded()).toBe("accepted old-version limit");
   });
+  it("is accepted in the words of a timeout too, under the same conditions", () => {
+    const late = "Could not reach peer: The linked machine did not answer in time.";
+    const notices = [readNotice("tool error", late)];
+    expect(graded({ notices })).toBe("accepted old-version limit");
+    expect(graded({ notices }, false)).toBe("FAIL");
+    expect(graded({ notices, deliveries: 2 })).toBe("FAIL");
+    expect(graded({ notices: [...notices, ...notices] })).toBe("FAIL");
+  });
   it("is a failure in every other case", () => {
     expect(graded({}, false)).toBe("FAIL");
     expect(graded({}, true, ["out of order"])).toBe("FAIL");
@@ -132,8 +163,6 @@ describe("the false notice of an older home", () => {
       "FAIL",
     );
     expect(graded({ notices: [readNotice("agent-send.failed", text)] })).toBe("FAIL");
-    const late = "Could not reach peer: The linked machine did not answer in time.";
-    expect(graded({ notices: [readNotice("tool error", late)] })).toBe("FAIL");
     expect(graded({ deliveries: 0, notices: [] })).toBe("FAIL");
   });
 });

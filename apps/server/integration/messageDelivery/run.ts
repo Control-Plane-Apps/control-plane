@@ -144,6 +144,7 @@ const describe = (row: Row) =>
     ) ?? []),
     ...(row.report?.problems ?? []),
     ...(row.report?.limits ?? []),
+    ...(row.report?.documented ?? []),
   ].join("; ");
 
 async function runScenario(
@@ -161,13 +162,14 @@ async function runScenario(
       root: createRunRoot(NodePath.join(root, scenario.id.replaceAll("/", "_"))),
       homeBuild: builds[scenario.home]!,
       peerBuild: builds[scenario.peer]!,
-      agents: { worker: !scenario.manager, manager: scenario.manager },
+      agents: { worker: scenario.worker, manager: scenario.manager },
     });
     const report = await scenario.run({
       world,
       deadlineMs: Number(values.deadline) * 1000,
       oldPeer: scenario.home !== "build" || scenario.peer !== "build",
       build: builds.build!,
+      earlier: scenario.earlier && builds[scenario.earlier],
     });
     return {
       id: scenario.id,
@@ -194,7 +196,11 @@ if (!inherited) {
     ...(values.load
       ? {}
       : Object.fromEntries(
-          [...new Set(chosen.flatMap(({ home, peer }) => [home, peer]))]
+          [
+            ...new Set(
+              chosen.flatMap(({ home, peer, earlier }) => [home, peer, earlier ?? "build"]),
+            ),
+          ]
             .filter((version) => version !== "build")
             .map((version) => [version, checkout(version)]),
         )),
@@ -264,6 +270,6 @@ NodeFS.writeFileSync(NodePath.join(out, "results.md"), `Build ${head}\n\n${table
 NodeFS.writeFileSync(NodePath.join(out, "results.json"), JSON.stringify({ head, rows }, null, 2));
 const count = (result: Row["result"]) => rows.filter((row) => row.result === result).length;
 console.log(
-  `${count("pass")} passed, ${count("unconfirmed")} unconfirmed (old peer), ${count("accepted old-version limit")} accepted old-version limit, ${count("known limit")} known limit, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
+  `${count("pass")} passed, ${count("unconfirmed")} unconfirmed (old peer), ${count("documented behaviour")} documented behaviour, ${count("accepted old-version limit")} accepted old-version limit, ${count("known limit")} known limit, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
 );
 process.exit(count("FAIL") + count("ERROR") === 0 ? 0 : 1);

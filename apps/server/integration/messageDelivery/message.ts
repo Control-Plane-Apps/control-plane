@@ -24,8 +24,11 @@ export type Flow = (typeof FLOWS)[number];
 
 export interface Message {
   readonly marker: string;
-  /** `own-worker`: the placed manager to a worker of its own. `user`: the user's own words. */
-  readonly flow: Flow | "own-worker" | "user";
+  /**
+   * `own-worker`: the placed manager to a worker of its own. `user`: the user's own words.
+   * `between-agents`: from a worker on one machine to a worker on the other.
+   */
+  readonly flow: Flow | "own-worker" | "user" | "between-agents";
   readonly target: string;
   readonly sender: SandboxServer;
   readonly receiver: SandboxServer;
@@ -67,6 +70,10 @@ const activities = (server: SandboxServer, threads: ReadonlyArray<string>) =>
 const claims = (server: SandboxServer, thread: string) =>
   activities(server, [thread]).filter((row) => row.kind === "agent-instruction.claim");
 
+/** Where a notice about a message can show up on the home server. */
+const homeThreads = (world: World, flow: Message["flow"]) =>
+  flow === "between-agents" ? [world.coordinator, world.localWorker] : [world.coordinator];
+
 export function track(
   world: World,
   flow: Message["flow"],
@@ -92,7 +99,7 @@ export function track(
     sentAt: performance.now(),
     knownActivities: new Set(
       [
-        ...activities(world.home, [world.coordinator]),
+        ...activities(world.home, homeThreads(world, flow)),
         ...activities(world.peer, [world.worker, world.manager]),
       ].map((row) => row.activity_id),
     ),
@@ -215,7 +222,7 @@ export function gather(
   if (message.tool?.ok === false) notices.push(readNotice("tool error", message.tool.error));
 
   const fresh = [
-    ...activities(world.home, [world.coordinator]),
+    ...activities(world.home, homeThreads(world, flow)),
     ...activities(world.peer, [world.worker, world.manager].filter(Boolean)),
   ].filter((row) => !message.knownActivities.has(row.activity_id));
   if (flow === "instruction" || flow === "queued" || flow === "user") {
@@ -245,7 +252,8 @@ export function gather(
     if (turn.session.server !== "home" || turn.at < message.sentAt || turn.text.includes(marker))
       continue;
     const report = isFailureReport.exec(turn.text)?.[0];
-    if (!report || flow === "manager" || flow === "own-worker") continue;
+    if (!report || flow === "manager" || flow === "own-worker" || flow === "between-agents")
+      continue;
     // This one says itself whether the message was not sent or may have arrived.
     const notStarted = flow !== "result" && turn.text.includes(`${report} to start`);
     const aboutDelivery =

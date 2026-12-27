@@ -1,9 +1,11 @@
 // A stand-in for `codex app-server`. It never calls a model: it tells the
 // harness about every turn it is asked to run and does what the harness says.
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeReadline from "node:readline";
 
-const [port, server, ...args] = process.argv.slice(2);
+/** `refusal`: while this file exists, no new message gets a turn. */
+const [port, server, refusal, ...args] = process.argv.slice(2);
 if (args.includes("--version")) {
   console.log("codex-cli 0.145.0");
   process.exit(0);
@@ -157,6 +159,8 @@ NodeReadline.createInterface({ input: process.stdin })
     if (method === "turn/start" || method === "turn/steer") {
       const steering = method === "turn/steer";
       const text = (params.input ?? []).map((part) => part.text ?? "").join("\n");
+      if (text && NodeFS.existsSync(refusal))
+        return write({ jsonrpc: "2.0", id, error: { code: -32000, message: "Harness refused" } });
       const run = () => begin(id, params, steering, text);
       if (text) return run();
       stalled.set(id, run);

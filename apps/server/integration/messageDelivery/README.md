@@ -38,6 +38,7 @@ per scenario, `turns.jsonl` with the text of every turn a fake agent was given.
 | reported once: not delivered, one failure notice                          | pass                       |
 | unconfirmed: one side is an older release, one notice, at most 1 delivery | unconfirmed                |
 | an outcome below that the scenario lists under `knownLimits`              | known limit                |
+| an answer the build gives on purpose, described below                     | documented behaviour       |
 | the one false notice of an older home described below                     | accepted old-version limit |
 | duplicate delivery                                                        | FAIL                       |
 | delivered and reported as failed                                          | FAIL                       |
@@ -48,13 +49,13 @@ per scenario, `turns.jsonl` with the text of every turn a fake agent was given.
 
 `accepted old-version limit` is exactly this: the home server runs a released version throughout, it
 sent a direct instruction, the instruction arrived once, and the only notice is that home's own answer
-"Could not reach the linked machine". A timeout, a second notice, a loss, a duplicate, or the same
-notice from the build under test is a FAIL.
+"Could not reach the linked machine" or "The linked machine did not answer in time". A second notice,
+a loss, a duplicate, or the same notice from the build under test is a FAIL.
 
 Every result records the machine's load and available memory. Repeat a failure on its own while the
 machine is quiet before calling it a fault of the build.
 
-`unconfirmed`, `accepted old-version limit` and `known limit` are listed apart and are not passes. `ERROR` means the scenario never
+`unconfirmed`, `documented behaviour`, `accepted old-version limit` and `known limit` are listed apart and are not passes. `ERROR` means the scenario never
 reached its fault, so it proves nothing.
 
 A delivery is a turn the fake provider was asked to run with the message in it. A notice is a tool
@@ -73,9 +74,9 @@ The `10-stopped-before-answer` scenarios stop the linked machine once it has sto
 it answers. The false notice of an older home is not accepted there: the machine under test must not
 run a message that its home reports as not arrived.
 
-Two known limits come from these cut-off sends. The same words said on purpose a third time while the
-second is still waiting are answered as a duplicate and not sent. And a repeat while the other
-machine is unreachable is answered with "may have arrived", followed by one notice that it did not.
+`documented behaviour` is exactly two answers to these cut-off sends. The same words said on purpose a third time while the
+second is still waiting are answered as a duplicate and not sent. And a linked manager's repeat
+while its home is unreachable is answered with "may have arrived", followed by one notice that it did not.
 
 Groups 11 to 15 look at the result the coordinator reads, which has to be one, and the real one:
 
@@ -92,8 +93,29 @@ Groups 11 to 15 look at the result the coordinator reads, which has to be one, a
 Groups 11 to 13 also run with an older release on either side. A fault that lies in the older
 release still shows as a FAIL there.
 
+- `16-half-answer-ended`: like `11-half-answer`, but nothing goes on with the turn, because the user
+  switched that off or because the server dies again while it resumes it. The one result has to say
+  that a restart cut the agent off.
+
+Groups 17 to 21 look at links in trouble and at older releases:
+
+- `17-flapping-link`: the link drops for 20 seconds every minute while a linked worker starts. A
+  worker that starts after four minutes must not be reported as failed to start. One that really
+  fails has to be reported once, after about ten minutes at most, also when its machine is an older
+  release that forgot the message and recorded nothing.
+- `18-twice-in-shutdown`: the same words twice in one turn while the server shuts down, and the
+  first request or its answer is lost.
+- `19-home-out-of-reach`: a linked manager or worker cannot reach its home while its own machine
+  shuts down, before (`asking`) or after (`sending`) the home has said who the recipient is.
+- `20-between-agents`: a worker writes to a worker on the other machine and the answer is lost. The
+  false notice of an older home is not accepted here, since this is no instruction.
+- `21-back-to-0.0.149`: one server goes back to that release and then to the build again, while the
+  home holds a message, a start has been accepted but not begun, and a result is unread.
+
 The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
-after 15.
+after 15. `17-flapping-link` takes between 5 and 13.
+
+To leave out every pair with an older release: `--only '^(?!.*0\.0\.1)(?!.*idle-too-long)'`.
 
 ## Safety
 

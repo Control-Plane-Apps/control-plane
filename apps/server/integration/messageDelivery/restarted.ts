@@ -12,11 +12,15 @@ import { occupyWorker, settle, track, type Judged } from "./message.ts";
 import { callTool, type Stalled, type Turn } from "./provider.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
-import { asUser, type World } from "./world.ts";
+import { asUser, rpc, type World } from "./world.ts";
 
 type Signal = "SIGKILL" | "SIGTERM";
-/** Whether the interrupted turn goes on after the restart, or its provider refuses to. */
-export type Continuation = "resumed" | "refused";
+/**
+ * Whether the interrupted turn goes on after the restart, or its provider refuses to.
+ * `switched-off`: the user turned going on after a restart off. `second-crash`: the server
+ * dies again while it resumes the turn, and must not try that a second time.
+ */
+export type Continuation = "resumed" | "refused" | "switched-off" | "second-crash";
 
 interface Result {
   /** `finished`, `failed: …` and so on, as the coordinator reads it. */
@@ -27,7 +31,7 @@ interface Result {
 const RESULT = /^Result from agent .*?\(threadId ([^)]+)\): (.*)$/gm;
 
 /** Every result about this agent that the coordinator was given since a moment. */
-function results(world: World, agent: string, since: number): Array<Result> {
+export function results(world: World, agent: string, since: number): Array<Result> {
   return world.provider.turns
     .filter((turn) => turn.session.server === "home" && turn.at >= since)
     .flatMap((turn) => {
@@ -45,7 +49,7 @@ function results(world: World, agent: string, since: number): Array<Result> {
 }
 
 /** Waits for a result and for three more polls without another one, then judges what came. */
-async function judgeResults(
+export async function judgeResults(
   { world, deadlineMs }: Context,
   { agent, since, marker }: { agent: string; since: number; marker: string },
   expected: Continuation,
@@ -75,6 +79,8 @@ async function judgeResults(
       problems.push(`a finished agent was reported as: ${said}`);
   } else if (all.some(({ outcome }) => outcome.startsWith("finished")))
     problems.push("an answer that was cut off was reported as finished");
+  else if (all.some(({ outcome }) => !/restart|cut (it )?off|stopped again/i.test(outcome)))
+    problems.push(`the result does not say that a restart cut it off: ${said}`);
   const first = all[0]?.at ?? null;
   const judged: Judged = {
     marker,
@@ -90,7 +96,7 @@ async function judgeResults(
 }
 
 /** Gives an agent a turn that stays open, from a coordinator that rests afterwards. */
-async function assign(world: World, server: SandboxServer, agent: string): Promise<Turn> {
+export async function assign(world: World, server: SandboxServer, agent: string): Promise<Turn> {
   if (server === world.peer) return occupyWorker(world);
   const marker = world.marker("busy");
   world.provider.hold.add(marker);
@@ -129,7 +135,7 @@ async function startStalled(world: World, server: SandboxServer, turn: Turn): Pr
   );
 }
 
-const polls = async (world: World, count = 3) => {
+export const polls = async (world: World, count = 3) => {
   const from = world.toPeer.polls;
   await until(`${count} polls`, () => world.toPeer.polls >= from + count, 120_000);
 };
@@ -161,8 +167,20 @@ export async function halfAnswer(
   const turn = await assign(world, server, agent);
   await sayHalf(world, server, turn);
   provider.stallContinued = provider.holdContinued = turn.providerThreadId;
+  if (continuation === "switched-off")
+    await rpc(server, (client) =>
+      client["server.updateSettings"]({ patch: { continueThreadsAfterServerUpdate: false } }),
+    );
   const since = performance.now();
   await server.kill(signal);
+  if (continuation === "switched-off" || continuation === "second-crash") {
+    if (continuation === "second-crash") {
+      await startStalled(world, server, turn);
+      await server.kill(signal);
+    }
+    await server.start();
+    return judgeResults(context, { agent, since, marker: "[[no answer]]" }, continuation);
+  }
   const stalled = await startStalled(world, server, turn);
   await polls(world);
   const early = results(world, agent, since).length;
@@ -176,13 +194,14 @@ export async function halfAnswer(
 }
 
 /**
- * From now on the linked worker lives in a worktree that is missing, and checking it out takes
- * until `release`. A message to the worker is stored at once but cannot reach it before that.
+ * From now on an agent, the linked worker unless told otherwise, lives in a worktree that is
+ * missing, and checking it out takes until `release`. A message to the agent is stored at once
+ * but cannot reach it before that.
  */
-async function slowCheckout({ peer, worker }: World) {
-  const repository = NodePath.join(peer.home, "work", "demo");
-  const hold = NodePath.join(peer.home, "git-hold");
-  const begun = NodePath.join(peer.home, "git-begun");
+export async function slowCheckout(world: World, server = world.peer, agent = world.worker) {
+  const repository = NodePath.join(server.home, "work", "demo");
+  const hold = NodePath.join(server.home, "git-hold");
+  const begun = NodePath.join(server.home, "git-begun");
   NodeFS.writeFileSync(hold, "");
   NodeFS.writeFileSync(
     NodePath.join(repository, ".git", "hooks", "post-checkout"),
@@ -192,11 +211,11 @@ async function slowCheckout({ peer, worker }: World) {
   NodeChildProcess.execFileSync("git", ["-C", repository, "branch", "demo-work"], {
     env: { PATH: "/usr/bin:/bin", HOME: repository, GIT_CONFIG_NOSYSTEM: "1" },
   });
-  await asUser(peer, {
+  await asUser(server, {
     type: "thread.meta.update",
-    threadId: worker,
+    threadId: agent,
     branch: "demo-work",
-    worktreePath: NodePath.join(peer.home, "work", "demo-work"),
+    worktreePath: NodePath.join(server.home, "work", "demo-work"),
   });
   return {
     begun: () => until("the checkout", () => NodeFS.existsSync(begun), 60_000),

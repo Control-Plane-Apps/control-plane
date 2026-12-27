@@ -1,0 +1,93 @@
+/**
+ * The user installs the build under test, goes back to the release before it, and installs the
+ * build again, all on the same data. The older release does not know the build's own records.
+ */
+import { afterAnotherRestart } from "./cutOff.ts";
+import { instruct, occupyWorker, settle, track, type Judged } from "./message.ts";
+import { polls, results, slowCheckout } from "./restarted.ts";
+import { sleep, until } from "./sandbox.ts";
+import type { Context, Report } from "./scenarios.ts";
+
+/**
+ * One server goes back while three things are open: a message that the home holds for a busy
+ * linked worker, a start that this server has accepted but not begun, and a result of the linked
+ * worker that the home has not read.
+ */
+export async function goBack(context: Context, side: "home" | "linked"): Promise<Report> {
+  const { world, build, earlier, ...options } = context;
+  const { home, peer, provider, toPeer, worker, coordinator } = world;
+  if (!earlier) throw new Error("This needs an older release to go back to.");
+  if (side === "home") await world.addLocalWorker();
+  const [server, starter] = side === "home" ? [home, world.localWorker] : [peer, world.manager];
+  const rest = () => until("the coordinator to rest", () => world.idle(home, coordinator));
+  const since = performance.now();
+
+  const busy = await occupyWorker(world);
+  const queuing = await world.userTurn("queue");
+  const held = await instruct(world, queuing);
+  provider.finish(queuing);
+  await rest();
+  if (!held.tool?.ok) throw new Error(`Not queued: ${held.tool?.error}`);
+
+  const checkout = await slowCheckout(world, server, starter);
+  const sending = await world.userTurn("send");
+  const starting = {
+    ...track(world, "instruction", world.marker("instruction"), starter),
+    receiver: server,
+  };
+  starting.tool = await world.instruct(sending, `Made-up instruction ${starting.marker}`, starter);
+  provider.finish(sending);
+  await rest();
+  if (!starting.tool.ok) throw new Error(`Not sent: ${starting.tool.error}`);
+  await checkout.begun();
+
+  toPeer.refuse = () => true;
+  const result = world.marker("result");
+  provider.finish(busy, `Made-up result ${result}`);
+  await until("the worker to rest", () => world.idle(peer, worker));
+  if (provider.deliveries(server.name, starting.marker).length)
+    throw new Error("The agent started before its server went back.");
+  if (results(world, worker, since).length)
+    throw new Error("The home read the result before a server went back.");
+
+  await server.kill("SIGTERM");
+  checkout.release();
+  await server.upgrade(earlier);
+  toPeer.refuse = undefined;
+  // The older release gets time to do with all three whatever it does.
+  await polls(world, 6);
+  await sleep(10_000);
+  await server.upgrade(build);
+
+  // The older release leaves no proof of what it did, so doubt is allowed and listed apart.
+  const judging = { ...options, oldPeer: true };
+  const [first] = await settle(world, [held, starting], judging);
+  const [second] = await settle(world, [starting], judging);
+  const own = () => results(world, worker, since).filter(({ body }) => body.includes(result));
+  await until("the unread result", () => own().length > 0, options.deadlineMs).catch(() => {});
+  await polls(world);
+  const problems = [
+    ...(await afterAnotherRestart(world, [held, starting], "SIGTERM", server)),
+    ...[
+      { agent: worker, ran: first!.deliveries, other: own().length },
+      { agent: starter, ran: second!.deliveries, other: 0 },
+    ].flatMap(({ agent, ran, other }) => {
+      const count = results(world, agent, since).length - other;
+      return count > 1 || (ran === 1 && count !== 1)
+        ? [`${count} results for the message to ${agent}, which ran ${ran} times`]
+        : [];
+    }),
+  ];
+  const read = own();
+  const unread: Judged = {
+    marker: result,
+    outcome:
+      read.length === 1 ? "delivered once" : read.length ? "duplicate delivery" : "silent, lost",
+    deliveries: read.length,
+    deliveredAt: read[0]?.at ?? null,
+    notices: [],
+    seconds: null,
+    blockedBy: null,
+  };
+  return { messages: [first!, second!, unread], problems };
+}

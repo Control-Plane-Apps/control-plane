@@ -229,8 +229,10 @@ export async function cutOffSend(
         problems.push(...(await afterAnotherRestart(world, [message], signal, server)));
         const total = arrivals(world, message).length;
         if (total !== 1) problems.push(`${total} deliveries in all`);
-        const limits = ["the same words a third time were answered as a duplicate and not sent"];
-        return { messages: first, problems, limits };
+        const documented = [
+          "the same words a third time were answered as a duplicate and not sent",
+        ];
+        return { messages: first, problems, documented };
       }
       return finishAgain(turn, first, next);
     }
@@ -245,10 +247,12 @@ export async function cutOffSend(
     provider.finish(turn);
   }
   let messages = await settle(world, [message], options);
-  const limits: Array<string> = [];
+  const documented: Array<string> = [];
   if (after === "unreachable" && reportedOnly && isDoubtThenNotice(messages[0]!)) {
     // Intended: while the link was down nobody could know, and later the truth is told once.
-    limits.push('the repeat was answered with "may have arrived", then one notice said it did not');
+    documented.push(
+      'the repeat was answered with "may have arrived", then one notice said it did not',
+    );
     messages = [{ ...messages[0]!, outcome: "reported once" }];
   }
   if (after === "again" && reportedOnly) {
@@ -272,7 +276,7 @@ export async function cutOffSend(
   )
     problems.push("the message was not delivered");
   problems.push(...(await afterAnotherRestart(world, [message], signal, server)));
-  return { messages, problems, limits };
+  return { messages, problems, documented };
 
   /** The words were sent on purpose a second time, so they count as a message of their own. */
   async function finishAgain(

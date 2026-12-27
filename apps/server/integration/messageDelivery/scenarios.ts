@@ -19,7 +19,14 @@ import { callTool, type Turn } from "./provider.ts";
 import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import { answerAgain, halfAnswer, refusedInShutdown, slowStart } from "./restarted.ts";
+import { goBack } from "./goingBack.ts";
 import { stopBeforeAnswer, UNANSWERED } from "./unanswered.ts";
+import {
+  betweenAgents,
+  homeOutOfReach,
+  startOnFlappingLink,
+  twiceInShutdown,
+} from "./unreachable.ts";
 import { grade, isOldHomeNotice, worst, type Grade, type Outcome } from "./verdict.ts";
 import { asUser, type World } from "./world.ts";
 
@@ -32,6 +39,8 @@ export interface Report {
   readonly problems: ReadonlyArray<string>;
   /** Gaps the build under test documents that showed up. The scenario is then listed apart. */
   readonly limits?: ReadonlyArray<string>;
+  /** Answers the build under test gives on purpose that are no plain pass. Also listed apart. */
+  readonly documented?: ReadonlyArray<string>;
 }
 export interface Context {
   readonly world: World;
@@ -39,12 +48,18 @@ export interface Context {
   readonly oldPeer: boolean;
   /** The checkout of the build under test, to upgrade an older server to. */
   readonly build: string;
+  /** The checkout of the scenario's `earlier` release. */
+  readonly earlier?: string | undefined;
 }
 export interface Scenario {
   readonly id: string;
   readonly home: Version;
   readonly peer: Version;
   readonly manager: boolean;
+  /** Whether there is a linked worker. By default only without a manager. */
+  readonly worker: boolean;
+  /** A release that a server goes back to in between. */
+  readonly earlier?: Version | undefined;
   /** Outcomes the build under test documents as a gap. They are listed apart, not passed. */
   readonly knownLimits: ReadonlyArray<Outcome>;
   /** A direct instruction from a home server that stays on a released version throughout. */
@@ -413,6 +428,8 @@ const scenario = (
   run: Scenario["run"],
   options: {
     manager?: boolean;
+    worker?: boolean;
+    earlier?: Version;
     home?: Version;
     peer?: Version;
     knownLimits?: ReadonlyArray<Outcome>;
@@ -424,6 +441,8 @@ const scenario = (
   home: options.home ?? "build",
   peer: options.peer ?? "build",
   manager: options.manager ?? false,
+  worker: options.worker ?? !options.manager,
+  earlier: options.earlier,
   knownLimits: options.knownLimits ?? [],
   oldHomeInstruction: options.oldHomeInstruction ?? false,
 });
@@ -613,6 +632,64 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ),
   ),
+  ...SIGNALS.flatMap(([label, signal]) =>
+    (["switched-off", "second-crash"] as const).map((continuation) =>
+      scenario(`16-half-answer-ended/${label}/${continuation}`, (context) =>
+        halfAnswer(context, "linked", signal, continuation),
+      ),
+    ),
+  ),
+  ...(["late", "failed"] as const).map((start) =>
+    scenario(`17-flapping-link/both-build/${start}`, (context) =>
+      startOnFlappingLink(context, start),
+    ),
+  ),
+  // Only an older machine forgets a message it has stored.
+  scenario(
+    "17-flapping-link/peer-0.0.148/forgotten",
+    (context) => startOnFlappingLink(context, "forgotten"),
+    { peer: "0.0.148" },
+  ),
+  ...(["cp_thread_send", "cp_agent_message"] as const).flatMap((tool) =>
+    (["lost", "answer-lost"] as const).map((fate) =>
+      scenario(`18-twice-in-shutdown/${tool}/${fate}`, (context) =>
+        twiceInShutdown(context, tool, fate),
+      ),
+    ),
+  ),
+  ...(["manager", "worker"] as const).flatMap((sender) =>
+    (["asking", "sending"] as const).flatMap((step) =>
+      (["once", "twice"] as const).map((times) =>
+        scenario(
+          `19-home-out-of-reach/${sender}/${step}/${times}`,
+          (context) => homeOutOfReach(context, sender, step, times),
+          { manager: sender === "manager" },
+        ),
+      ),
+    ),
+  ),
+  ...(["home-agent", "linked-agent"] as const).flatMap((sender) => [
+    scenario(`20-between-agents/both-build/${sender}`, (context) => betweenAgents(context, sender)),
+    ...(["0.0.146", "0.0.148"] as const).flatMap((old) => [
+      scenario(
+        `20-between-agents/home-${old}/${sender}`,
+        (context) => betweenAgents(context, sender),
+        { home: old },
+      ),
+      scenario(
+        `20-between-agents/both-${old}/${sender}`,
+        (context) => betweenAgents(context, sender),
+        { home: old, peer: old },
+      ),
+    ]),
+  ]),
+  ...(["home", "linked"] as const).map((side) =>
+    scenario(`21-back-to-0.0.149/${side}`, (context) => goBack(context, side), {
+      manager: side === "linked",
+      worker: true,
+      earlier: "0.0.149",
+    }),
+  ),
   scenario("8-halted-retry/stop", (context) => haltDuringRetry(context, "stop")),
   scenario("8-halted-retry/approval", (context) => haltDuringRetry(context, "approval")),
   scenario("8-halted-retry/hold", (context) => haltDuringRetry(context, "hold")),
@@ -631,4 +708,5 @@ export const gradeReport = (
             : grade(message.outcome, knownLimits),
         ),
         ...(report.limits?.length ? (["known limit"] as const) : []),
+        ...(report.documented?.length ? (["documented behaviour"] as const) : []),
       ]);

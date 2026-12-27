@@ -55,6 +55,7 @@ export class FakeProvider {
   stallContinued = "";
   readonly stalled: Array<Stalled> = [];
   private record = "";
+  private folder = "";
   private readonly server = NodeNet.createServer((socket) => this.connect(socket));
 
   /** Starts listening and returns the launcher to configure as a server's Codex binary. */
@@ -62,13 +63,14 @@ export class FakeProvider {
     await new Promise<void>((resolve) => this.server.listen(0, "127.0.0.1", resolve));
     const address = this.server.address();
     const port = typeof address === "object" && address ? address.port : 0;
+    this.folder = folder;
     this.record = NodePath.join(folder, "turns.jsonl");
     const script = NodePath.join(import.meta.dirname, "fakeCodex.mjs");
     return (name) => {
       const launcher = NodePath.join(folder, `codex-${name}`);
       NodeFS.writeFileSync(
         launcher,
-        `#!/bin/sh\nexec '${process.execPath}' '${script}' ${port} ${name} "$@"\n`,
+        `#!/bin/sh\nexec '${process.execPath}' '${script}' ${port} ${name} '${this.refusal(name)}' "$@"\n`,
         { mode: 0o755 },
       );
       return launcher;
@@ -76,6 +78,12 @@ export class FakeProvider {
   }
   close() {
     this.server.close();
+  }
+
+  private refusal = (server: string) => NodePath.join(this.folder, `refuse-${server}`);
+  /** From now on this server's provider answers every new message with an error. */
+  refuseStarts(server: string) {
+    NodeFS.writeFileSync(this.refusal(server), "");
   }
 
   private connect(socket: NodeNet.Socket) {
