@@ -35,6 +35,7 @@ import {
   ProjectId,
   type ProviderAuthState,
   ProviderDriverKind,
+  PreviewTabId,
   ProviderInstanceId,
   type ProviderInstallState,
   ProviderSetupError,
@@ -584,6 +585,7 @@ const buildAppUnderTest = (options?: {
       ProviderSessionDirectory.ProviderSessionDirectory["Service"]
     >;
     terminalManager?: Partial<TerminalManager.TerminalManager["Service"]>;
+    previewManager?: Partial<PreviewManager.PreviewManager["Service"]>;
     orchestrationEngine?: Partial<OrchestrationEngine.OrchestrationEngineService["Service"]>;
     threadDeletionReactor?: Partial<ThreadDeletionReactor["Service"]>;
     analyticsService?: Partial<AnalyticsService.AnalyticsService["Service"]>;
@@ -1010,6 +1012,7 @@ const buildAppUnderTest = (options?: {
             subscribeEvents: Effect.flatMap(PubSub.unbounded<PreviewEvent>(), (pubsub) =>
               PubSub.subscribe(pubsub),
             ),
+            ...options?.layers?.previewManager,
           }),
           Layer.mock(PortScanner.PortDiscovery)({
             scan: () => Effect.succeed([]),
@@ -6366,6 +6369,117 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.isTrue(Option.isSome(firstStreamClosed));
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  const sharedBrowserCases = [
+    { name: "a shared browser", sharedBrowser: true },
+    { name: "a server without an owner", sharedBrowser: false },
+  ];
+  it.effect.each(sharedBrowserCases)(
+    "limits browser commands and page reports to the right sessions on $name",
+    ({ sharedBrowser }) =>
+      Effect.gen(function* () {
+        const reached: string[] = [];
+        const tabId = PreviewTabId.make("tab-shared");
+        const snapshot = {
+          threadId: defaultThreadId,
+          tabId,
+          navStatus: { _tag: "Idle" as const },
+          canGoBack: false,
+          canGoForward: false,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        };
+        const reach = <A>(name: string, value: A) =>
+          Effect.sync(() => {
+            reached.push(name);
+            return value;
+          });
+        yield* buildAppUnderTest({
+          layers: {
+            serverEnvironment: {
+              getDescriptor: Effect.succeed({
+                ...testEnvironmentDescriptor,
+                capabilities: {
+                  ...testEnvironmentDescriptor.capabilities,
+                  ...(sharedBrowser ? { sharedBrowser } : {}),
+                },
+              }),
+            },
+            previewManager: {
+              open: () => reach("open", snapshot),
+              navigate: () => reach("navigate", snapshot),
+              resize: () => reach("resize", snapshot),
+              refresh: () => reach("refresh", undefined),
+              close: () => reach("close", undefined),
+              reportStatus: () => reach("report", undefined),
+            },
+          },
+        });
+
+        const connect = Effect.fn(function* (accessToken: string) {
+          const response = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { authorization: `Bearer ${accessToken}` },
+          });
+          const { ticket } = (yield* response.json) as { readonly ticket: string };
+          return `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+        });
+        const { body: owner } = yield* exchangeAccessToken();
+        const pair = Effect.fn(function* (scopes: ReadonlyArray<string>) {
+          const response = yield* HttpClient.post("/api/auth/pairing-token", {
+            headers: { authorization: `Bearer ${owner.access_token ?? ""}` },
+            body: yield* HttpBody.json({ scopes }),
+          });
+          const { credential } = (yield* response.json) as { readonly credential: string };
+          const { body } = yield* exchangeAccessToken(credential, { scope: scopes.join(" ") });
+          return yield* connect(body.access_token ?? "");
+        });
+        const useEverything = (url: string) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) => {
+              const target = { threadId: defaultThreadId, tabId };
+              return Effect.all([
+                client[WS_METHODS.previewOpen]({ threadId: defaultThreadId }).pipe(Effect.result),
+                client[WS_METHODS.previewNavigate]({ ...target, url: "https://a.test/" }).pipe(
+                  Effect.result,
+                ),
+                client[WS_METHODS.previewResize]({ ...target, viewport: { _tag: "fill" } }).pipe(
+                  Effect.result,
+                ),
+                client[WS_METHODS.previewRefresh](target).pipe(Effect.result),
+                client[WS_METHODS.previewClose](target).pipe(Effect.result),
+                client[WS_METHODS.previewReportStatus]({
+                  ...target,
+                  navStatus: { _tag: "Idle" },
+                  canGoBack: false,
+                  canGoForward: false,
+                }).pipe(Effect.result),
+              ]);
+            }),
+          );
+        const commands = ["open", "navigate", "resize", "refresh", "close"];
+
+        yield* useEverything(yield* connect(owner.access_token ?? ""));
+        assert.deepEqual(reached.splice(0), [...commands, "report"]);
+
+        // Another person's app has full access but does not hold the real page.
+        yield* useEverything(
+          yield* pair(["orchestration:read", "orchestration:operate", "terminal:operate"]),
+        );
+        assert.deepEqual(reached.splice(0), sharedBrowser ? commands : [...commands, "report"]);
+
+        // A linked machine's access covers chats only.
+        const results = yield* useEverything(
+          yield* pair(["orchestration:read", "orchestration:operate"]),
+        );
+        assert.deepEqual(reached.splice(0), sharedBrowser ? [] : [...commands, "report"]);
+        for (const result of sharedBrowser ? results.slice(0, 5) : []) {
+          assertTrue(result._tag === "Failure");
+          assert.equal(result.failure._tag, "EnvironmentAuthorizationError");
+          if (result.failure._tag === "EnvironmentAuthorizationError") {
+            assert.equal(result.failure.requiredScope, "terminal:operate");
+          }
+        }
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
   it.effect("rejects websocket rpc handshake when session authentication is missing", () =>
