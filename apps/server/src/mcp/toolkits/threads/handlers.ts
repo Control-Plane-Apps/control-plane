@@ -143,6 +143,7 @@ import {
   releaseInstruction,
 } from "./instructionClaim.ts";
 import { makeInstructionLookup } from "./instructionLookup.ts";
+import { ServerShutdown } from "../../../serverShutdown.ts";
 import { type OpenSend, openSend, untrackedSend } from "./openSends.ts";
 import {
   PeerAmbiguousError,
@@ -396,6 +397,7 @@ const make = Effect.gen(function* () {
   };
   const instructionDenied = (reason: string) => checkReceipts(reason + " Nothing was sent.");
 
+  const shutdown = yield* ServerShutdown;
   const lookup =
     sql &&
     makeInstructionLookup(
@@ -433,6 +435,7 @@ const make = Effect.gen(function* () {
         engine,
         remote,
         (detail) => new ThreadSendFailedError({ detail, cause: new Error(detail) }),
+        shutdown,
         {
           sender: sender.id,
           turnId: sender.session?.activeTurnId ?? null,
@@ -1839,12 +1842,18 @@ const make = Effect.gen(function* () {
       );
       open.detach();
       yield* Effect.forkDetach(
-        send.pipe(
-          Effect.onExit((exit) => Deferred.done(outcome, exit)),
-          Effect.exit,
-          Effect.andThen(Effect.suspend(() => (cancelled ? report : Effect.void))),
-          Effect.ensuring(open.close),
-        ),
+        Effect.gen(function* () {
+          const exit = yield* Effect.exit(send);
+          // Before the answer: a start never reports a send whose caller got one.
+          const closed = !cancelled;
+          if (closed) yield* open.close;
+          yield* Deferred.done(outcome, exit);
+          if (!cancelled) return;
+          // Its caller is gone and the server is going, so the next start settles it.
+          if (!closed && open.shuttingDown()) return;
+          yield* report;
+          if (!closed) yield* open.close;
+        }),
       );
       return yield* Deferred.await(outcome).pipe(
         Effect.onInterrupt(() =>

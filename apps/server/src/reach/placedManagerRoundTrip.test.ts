@@ -48,6 +48,7 @@ import {
   RemoteAgentsLocalOnly,
   TEST_NOW,
 } from "../agentMachines/testFixtures.ts";
+import { ServerShutdown } from "../serverShutdown.ts";
 import { ServerConfig } from "../config.ts";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
@@ -5420,7 +5421,7 @@ const startHome = Effect.fn("startHome")(function* (dir: string, run: string) {
   return { engine, sql, store, query, link, tick, session, human, poll, tools, messages };
 });
 type Home = Effect.Success<ReturnType<typeof startHome>>;
-type HomeServices = Layer.Success<ReturnType<typeof server>> | Crypto.Crypto;
+type HomeServices = Layer.Success<ReturnType<typeof server>> | Crypto.Crypto | Scope.Scope;
 
 const WORDS = "Correct the total in part two";
 const tellWorker = (home: Home, worker: ThreadId, tool: "send" | "message") =>
@@ -5452,7 +5453,13 @@ const acrossKill = (
     const fs = yield* FileSystem.FileSystem;
     const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cut-send-" });
     const start = <A, E2, R2>(body: Effect.Effect<A, E2, R2>) =>
-      body.pipe(Effect.scoped, Effect.provide(Layer.fresh(server(dir, "home"))));
+      Effect.suspend(() =>
+        body.pipe(
+          Effect.scoped,
+          Effect.provide(Layer.fresh(server(dir, "home"))),
+          Effect.provideService(ServerShutdown, { begun: false }),
+        ),
+      );
     const worker = yield* start(
       Effect.gen(function* () {
         const createProject = yield* initializeHome(dir);
@@ -5767,33 +5774,38 @@ it.effect("an unreachable machine gives one notice that the message may have arr
   ),
 );
 
-/** Leaves a local send where the kill came: after its claim, or after its message. */
+/** A local send up to its claim, before its message is stored. */
+const claimLocal = (home: Home, worker: ThreadId, shutdown = { begun: false }) =>
+  openSend(
+    home.sql,
+    home.engine,
+    { get: home.store.get, settleCut: () => Effect.succeed("gone") },
+    (detail) => new PeerError({ kind: "rejected", detail }),
+    shutdown,
+    {
+      sender: coordinator,
+      turnId: TurnId.make("plan"),
+      target: worker,
+      label: "Writer",
+      text: WORDS,
+    },
+  ).pipe(
+    Effect.andThen(
+      claimInstruction(home.sql, home.engine, {
+        sender: coordinator,
+        target: worker,
+        active: TurnId.make("plan"),
+        parent: MessageId.make("first:human:1"),
+        text: WORDS,
+      }),
+    ),
+  );
+
+/** Leaves it there as a kill does: nothing closes its row. */
 const cutLocal = (home: Home, worker: ThreadId) =>
   Effect.gen(function* () {
     yield* home.tick;
-    yield* Scope.provide(
-      openSend(
-        home.sql,
-        home.engine,
-        { get: home.store.get, settleCut: () => Effect.succeed("gone") },
-        (detail) => new PeerError({ kind: "rejected", detail }),
-        {
-          sender: coordinator,
-          turnId: TurnId.make("plan"),
-          target: worker,
-          label: "Writer",
-          text: WORDS,
-        },
-      ),
-      yield* Scope.make(),
-    );
-    return yield* claimInstruction(home.sql, home.engine, {
-      sender: coordinator,
-      target: worker,
-      active: TurnId.make("plan"),
-      parent: MessageId.make("first:human:1"),
-      text: WORDS,
-    });
+    return yield* Scope.provide(claimLocal(home, worker), yield* Scope.make());
   });
 
 for (const state of ["working", "stopped"] as const)
@@ -5846,3 +5858,106 @@ it.effect("a claim from before this version is never reported", () =>
     }, Effect.orDie),
   ),
 );
+
+const settledOnce = Effect.fnUntraced(function* (home: Home, worker: ThreadId, told: number) {
+  yield* home.poll;
+  yield* home.session(worker, "peer", "fix");
+  yield* home.session(worker, "peer", null);
+  yield* home.session(coordinator, "home", null);
+  yield* home.poll;
+  expect(yield* reports(home)).toHaveLength(told);
+  expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(1 - told);
+}, Effect.orDie);
+
+for (const cut of ["before it left", "on its way"] as const)
+  it.effect(`a normal shutdown leaves a send for the next start (${cut})`, () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId, dead: Effect.Effect<never>) {
+        const shutdown = yield* ServerShutdown;
+        if (cut === "on its way") home.link.race.next = dead;
+        else home.link.silent.hang = Effect.never;
+        yield* Effect.forkScoped(tellWorker(home, worker, "send"));
+        for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+        expect(yield* openRows(home)).toHaveLength(1);
+        shutdown.begun = true;
+        yield* TestClock.adjust("3 seconds");
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* goOn(home, "continued");
+        yield* settledOnce(home, worker, cut === "on its way" ? 0 : 1);
+      }, Effect.orDie),
+      (home, worker) => settledOnce(home, worker, cut === "on its way" ? 0 : 1),
+    ),
+  );
+
+for (const end of ["answered", "refused"] as const)
+  it.effect(`a call that was ${end} leaves nothing for the start after a shutdown`, () =>
+    acrossKill(
+      "peer",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        const shutdown = yield* ServerShutdown;
+        if (end === "refused")
+          home.link.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted." }));
+        const answer = yield* tellWorker(home, worker, "send");
+        expect(answer === "sent").toBe(end === "answered");
+        expect(yield* openRows(home)).toEqual([]);
+        shutdown.begun = true;
+      }, Effect.orDie),
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        yield* goOn(home, "continued");
+        yield* home.poll;
+        yield* home.session(coordinator, "home", null);
+        yield* home.poll;
+        expect(yield* reports(home)).toHaveLength(0);
+        expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(
+          end === "answered" ? 1 : 0,
+        );
+      }, Effect.orDie),
+    ),
+  );
+
+for (const [end, told] of [
+  ["a shutdown ended", 1],
+  // The stop signal can reach the agent first. Its call then ends like a cancelled one.
+  ["its agent's end cut off just before a shutdown", 1],
+  ["was cancelled while the server ran", 0],
+] as const)
+  it.effect(`a call that ${end} between claim and hand-over is reported ${told} times`, () =>
+    acrossKill(
+      "home",
+      Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+        const shutdown = yield* ServerShutdown;
+        const claimed = yield* Deferred.make<void>();
+        const call = yield* Effect.forkScoped(
+          claimLocal(home, worker, shutdown).pipe(
+            Effect.andThen(Deferred.succeed(claimed, undefined)),
+            Effect.andThen(Effect.never),
+            Effect.scoped,
+          ),
+        );
+        yield* Deferred.await(claimed);
+        if (end === "a shutdown ended") shutdown.begun = true;
+        yield* Fiber.interrupt(call);
+        if (!told) {
+          yield* TestClock.adjust("3 seconds");
+          for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+        }
+        expect(yield* openRows(home)).toHaveLength(told);
+        shutdown.begun = true;
+        yield* TestClock.adjust("3 seconds");
+        for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+        expect(yield* openRows(home)).toHaveLength(told);
+      }, Effect.orDie),
+      ...[1, 2].map(() =>
+        Effect.fnUntraced(function* (home: Home, worker: ThreadId) {
+          yield* goOn(home, "continued");
+          yield* home.poll;
+          yield* home.session(coordinator, "home", null);
+          yield* home.poll;
+          expect(yield* reports(home)).toHaveLength(told);
+          expect(yield* home.messages(worker, "home", WORDS)).toHaveLength(0);
+        }, Effect.orDie),
+      ),
+    ),
+  );

@@ -15,9 +15,11 @@ import {
   type ThreadId,
   type TurnId,
 } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -47,6 +49,9 @@ const decodeEntry = Schema.decodeUnknownOption(QueueEntry);
 /** How long the words of a message that did arrive are refused once after a restart. */
 const REPEAT_WINDOW_MS = 60 * 60_000;
 
+/** How long after a cancel a shutdown may still turn out to be its cause. */
+const CANCEL_GRACE = "2 seconds";
+
 export interface OpenSend {
   /** Call it right before the message can be saved or sent under `messageId`. */
   readonly leaving: (
@@ -56,6 +61,8 @@ export interface OpenSend {
   /** Marks a send that goes on after its call, which then has to run `close` itself. */
   readonly detach: () => void;
   readonly close: Effect.Effect<void>;
+  /** While true, a send whose caller is gone stays open for the next start. */
+  readonly shuttingDown: () => boolean;
   /** The same words of a send that a crash cut off still go out, so this one must not. */
   readonly waits?: boolean;
 }
@@ -73,6 +80,7 @@ export const untrackedSend: OpenSend = {
   leaving: () => Effect.void,
   detach: () => {},
   close: Effect.void,
+  shuttingDown: () => false,
 };
 
 /** Frees what the send claimed, so its sender may say or answer the same again. */
@@ -185,6 +193,8 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
   engine: OrchestrationEngineShape,
   remote: CutSendLookup<E>,
   refuse: (detail: string) => F,
+  /** The server's own, from `ServerShutdown`. */
+  shutdown: { readonly begun: boolean },
   send: {
     readonly sender: ThreadId;
     readonly turnId: TurnId | null;
@@ -224,7 +234,19 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
         sql`INSERT INTO open_sends (send_id,sender_id,turn_id,target_id,target_label,text,created_at)
           VALUES (${sendId},${send.sender},${send.turnId},${send.target},${send.label},${text},
             ${DateTime.formatIso(now)})`,
-        () => Effect.suspend(() => (detached ? Effect.void : close)),
+        (_, exit) =>
+          Effect.suspend(() => {
+            if (detached) return Effect.void;
+            // A call that ended with an answer is over, whatever the server does.
+            if (Exit.isSuccess(exit) || !Cause.hasInterrupts(exit.cause)) return close;
+            if (shutdown.begun) return Effect.void;
+            // A stop signal can end the agent, and with it this call, before it gets here.
+            return Effect.sleep(CANCEL_GRACE).pipe(
+              Effect.andThen(Effect.suspend(() => (shutdown.begun ? Effect.void : close))),
+              Effect.forkDetach,
+              Effect.asVoid,
+            );
+          }),
       );
       // Only now: until here a crash still leaves the first attempt to report.
       for (const id of replaced) yield* removeSend(sql, id);
@@ -242,6 +264,7 @@ export const openSend = Effect.fn("openSend")(function* <E, F>(
       detached = true;
     },
     close,
+    shuttingDown: () => shutdown.begun,
   } satisfies OpenSend as OpenSend;
 });
 
