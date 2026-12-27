@@ -17,13 +17,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
+import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   toPersistenceDecodeError,
   toPersistenceSqlError,
   type ProjectionRepositoryError,
 } from "../persistence/Errors.ts";
-import { fromLatestCreation } from "./threadCreation.ts";
 
 export interface AgentLineageShape {
   /** The manager that created `threadId` with `cp_agent_create`, or null. */
@@ -31,6 +31,37 @@ export interface AgentLineageShape {
     threadId: ThreadId,
   ) => Effect.Effect<ThreadId | null, ProjectionRepositoryError>;
 }
+
+/**
+ * SQL for the sequence of a thread's latest creation, or NULL. A creation is a
+ * `thread.created` event or a moved thread's restored copy of one.
+ *
+ * Each branch names one event type, so idx_orch_events_stream_type goes straight
+ * to it. One condition covering both types walks the whole thread, which froze the
+ * server for seconds on a long one. The CROSS JOIN reads payloads only for rows that
+ * index found: in one step, misleading statistics can make SQLite walk the table.
+ *
+ * Restored events are read newest first and only after the latest `thread.created`,
+ * so an older unreadable payload is never parsed. Callers decide authority with this,
+ * and a parse error there denies it.
+ */
+export const latestCreationSequence = (sql: SqlClient.SqlClient, threadId: string | Fragment) => {
+  const created = sql`(
+    SELECT sequence FROM orchestration_events
+    WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}
+      AND event_type = 'thread.created'
+    ORDER BY sequence DESC LIMIT 1
+  )`;
+  return sql`coalesce((
+    SELECT restored.sequence FROM orchestration_events restored
+    CROSS JOIN orchestration_events event ON event.sequence = restored.sequence
+    WHERE restored.aggregate_kind = 'thread' AND restored.stream_id = ${threadId}
+      AND restored.event_type = 'thread.history-restored'
+      AND restored.sequence > coalesce(${created}, 0)
+      AND json_extract(event.payload_json, '$.event.type') = 'thread.created'
+    ORDER BY restored.sequence DESC LIMIT 1
+  ), ${created})`;
+};
 
 export const makeAgentLineage = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -43,7 +74,8 @@ export const makeAgentLineage = Effect.gen(function* () {
         SELECT CASE WHEN event_type = 'thread.history-restored'
                     THEN json_extract(payload_json, '$.event.payload.createdByThreadId')
                     ELSE json_extract(payload_json, '$.createdByThreadId') END AS "createdByThreadId"
-        ${fromLatestCreation(sql, threadId)}
+        FROM orchestration_events
+        WHERE sequence = ${latestCreationSequence(sql, threadId)}
       `,
   });
 

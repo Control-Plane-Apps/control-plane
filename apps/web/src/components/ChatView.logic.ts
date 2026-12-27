@@ -20,12 +20,8 @@ import {
   type ThreadLinkedPullRequest,
   type TurnId,
 } from "@cp/contracts";
-import { parseScopedThreadKey } from "@cp/client-runtime/environment";
 import { resolveAssetUrl } from "@cp/client-runtime/state/assets";
-import {
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@cp/client-runtime/state/runtime";
+import { squashAtomCommandFailure, type AtomCommandResult } from "@cp/client-runtime/state/runtime";
 import { videoMimeType } from "@cp/shared/video";
 import {
   appendCodexArtifactTemplateUsePrompt,
@@ -41,7 +37,12 @@ import {
   type TurnDiffSummary,
 } from "../types";
 import { useQueuedMessageStore, type QueuedComposerMessage } from "../queuedMessageStore";
-import { type ComposerImageAttachment, type DraftThreadState } from "../composerDraftStore";
+import {
+  composerDraftHasUserContent,
+  type ComposerImageAttachment,
+  type ComposerThreadDraftState,
+  type DraftThreadState,
+} from "../composerDraftStore";
 import * as Schema from "effect/Schema";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
@@ -365,15 +366,6 @@ export function resetHeldThreadTimeline(): void {
   lastReadyThreadKey = null;
 }
 
-export function threadKeysShareEnvironment(left: string | null, right: string | null): boolean {
-  if (left === null || right === null) {
-    return false;
-  }
-  const leftRef = parseScopedThreadKey(left);
-  const rightRef = parseScopedThreadKey(right);
-  return leftRef !== null && rightRef !== null && leftRef.environmentId === rightRef.environmentId;
-}
-
 /** True while we still paint another thread's last snapshot. */
 export function isPaintOnlyThreadTimeline(
   displayThreadKey: string | null,
@@ -384,12 +376,15 @@ export function isPaintOnlyThreadTimeline(
   );
 }
 
+/**
+ * What the chat paints for the open thread: its entries, or the ones it last
+ * showed while it loads. Never another thread's.
+ */
 export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input: {
   loading: boolean;
   activeThreadKey: string | null;
   nextEntries: T;
   rememberedForActive?: T | null;
-  lastReady?: HeldThreadTimeline<T> | null;
 }): { entries: T; displayThreadKey: string | null } {
   if (input.nextEntries.length > 0) {
     return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
@@ -401,17 +396,6 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
     return { entries: rememberedForActive, displayThreadKey: input.activeThreadKey };
   }
 
-  const lastReady = input.lastReady ?? peekHeldThreadTimeline<T>();
-  if (
-    input.loading &&
-    lastReady !== null &&
-    lastReady.threadKey !== null &&
-    lastReady.threadKey !== input.activeThreadKey &&
-    lastReady.entries.length > 0 &&
-    threadKeysShareEnvironment(lastReady.threadKey, input.activeThreadKey)
-  ) {
-    return { entries: lastReady.entries, displayThreadKey: lastReady.threadKey };
-  }
   return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
 }
 
@@ -450,6 +434,7 @@ export type ChatConnectionNotice =
  */
 export function resolveChatConnectionNotice(input: {
   readonly phase: EnvironmentConnectionPhase;
+  readonly signInEnded?: boolean;
   readonly machineLabel: string | null;
   readonly reconnectGraceElapsed: boolean;
 }): ChatConnectionNotice | null {
@@ -463,6 +448,7 @@ export function resolveChatConnectionNotice(input: {
         ? { kind: "reconnecting", text: "Reconnecting", machine }
         : null;
     case "error":
+      if (input.signInEnded) return { kind: "offline", text: "Your sign-in has ended" };
       return { kind: "unreachable", text: `Can’t reach ${machine}` };
     case "unsupported":
       return { kind: "offline", text: "Update Control Plane to connect" };
@@ -1513,6 +1499,64 @@ export function restorePlanFollowUpComposer(input: {
     prompt: input.snapshot.prompt,
     detectTrigger: true,
   });
+}
+
+/**
+ * Whether a failed send can go back without overwriting anything newer. `live`
+ * is the composer on screen, or null when that shows another thread by now and
+ * only the thread's stored draft counts.
+ */
+export function composerIsFree(
+  stored: ComposerThreadDraftState | null | undefined,
+  live: {
+    readonly prompt: string;
+    readonly images: ReadonlyArray<unknown>;
+    readonly files: ReadonlyArray<unknown>;
+    readonly terminalContexts: ReadonlyArray<unknown>;
+  } | null,
+): boolean {
+  if (live === null) return !composerDraftHasUserContent(stored);
+  return (
+    live.prompt.length === 0 &&
+    live.images.length === 0 &&
+    live.files.length === 0 &&
+    live.terminalContexts.length === 0 &&
+    (stored?.previewAnnotations.length ?? 0) === 0 &&
+    (stored?.reviewComments.length ?? 0) === 0
+  );
+}
+
+/**
+ * Gives a failed plan follow-up back to the thread it was sent from: into the
+ * composer when that is free, otherwise as a held row in the queue.
+ */
+export function returnFailedPlanFollowUp(
+  input: Parameters<typeof restorePlanFollowUpComposer>[0] & {
+    readonly threadKey: string | null | undefined;
+    readonly composerFree: boolean;
+    readonly composerMovedOn: boolean;
+    readonly submitted: QueuedComposerMessage;
+    /** Writes the composer on screen, beside the stored draft. */
+    readonly writeLive: (snapshot: PlanFollowUpComposerSnapshot) => void;
+  },
+): void {
+  const { snapshot } = input;
+  if (input.composerFree) {
+    if (!input.composerMovedOn) input.writeLive(snapshot);
+    restorePlanFollowUpComposer({
+      ...input,
+      resetCursor: input.composerMovedOn ? () => {} : input.resetCursor,
+    });
+    return;
+  }
+  // "Implement" carries nothing the user wrote, and the plan still offers it.
+  if (
+    snapshot.prompt.trim().length > 0 ||
+    snapshot.terminalContexts.length > 0 ||
+    snapshot.reviewComments.length > 0 ||
+    snapshot.previewAnnotations.length > 0
+  )
+    holdFailedFollowUp(input.threadKey, undefined, true, input.submitted);
 }
 
 // A retry can be scheduled while the previous optimistic update is still

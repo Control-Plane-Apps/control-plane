@@ -9,7 +9,7 @@ import {
   isAgentPushMessageId,
   isHiddenMessage,
   UserInputAttachmentAnswerPayload,
-  type ChatAttachment,
+  ChatAttachment,
   type OrchestrationEvent,
   type OrchestrationSessionStatus,
   ThreadId,
@@ -353,10 +353,14 @@ function retainProjectionProposedPlansAfterRevert(
 }
 
 const decodeQuestionAttachmentAnswer = Schema.decodeUnknownOption(UserInputAttachmentAnswerPayload);
+const decodeStoredAttachments = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(ChatAttachment)),
+);
+const decodeStoredPayload = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 function collectThreadAttachmentRelativePaths(
   threadId: string,
-  messages: ReadonlyArray<ProjectionThreadMessage>,
+  messages: ReadonlyArray<Pick<ProjectionThreadMessage, "attachments">>,
 ): Set<string> {
   const threadSegment = toSafeThreadAttachmentSegment(threadId);
   if (!threadSegment) {
@@ -377,6 +381,52 @@ function collectThreadAttachmentRelativePaths(
   }
   return relativePaths;
 }
+
+/**
+ * The files a thread still shows, in its messages and in its answers to questions. Every
+ * cleanup that removes the rest of a thread's files asks this. When it fails, nobody knows
+ * what the thread shows, so the caller must remove nothing and try again later.
+ */
+export const readKeptAttachmentPaths = Effect.fn("readKeptAttachmentPaths")(function* (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+) {
+  const messages = yield* sql<{ readonly attachments: string }>`
+    SELECT attachments_json AS attachments
+    FROM projection_thread_messages
+    WHERE thread_id = ${threadId} AND attachments_json IS NOT NULL
+  `;
+  const answers = yield* sql<{ readonly payload: string }>`
+    SELECT payload_json AS payload
+    FROM projection_thread_activities
+    WHERE thread_id = ${threadId} AND kind = 'user-input.answer-submitted'
+  `;
+  const kept = collectThreadAttachmentRelativePaths(
+    threadId,
+    yield* Effect.forEach(messages, (row) =>
+      Effect.map(decodeStoredAttachments(row.attachments), (attachments) => ({ attachments })),
+    ),
+  );
+  for (const row of answers) {
+    // An answer without files has another shape.
+    const answer = decodeQuestionAttachmentAnswer(yield* decodeStoredPayload(row.payload));
+    if (Option.isNone(answer)) continue;
+    for (const attachment of Object.values(answer.value.attachmentsByQuestionId).flat()) {
+      const relativePath = attachmentRelativePath(attachment);
+      if (relativePath) kept.add(relativePath);
+    }
+  }
+  return kept;
+});
+
+/**
+ * A Project move takes back a copy of a thread and removes the files it can prove it
+ * placed. Whatever else the thread has on disk was there before and stays.
+ */
+export const isMoveCleanupDeletion = (event: {
+  readonly commandId: string | null;
+  readonly historyImport: boolean;
+}): boolean => event.historyImport && (event.commandId ?? "").startsWith("cp-project-cleanup:");
 
 export const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function* (
   sideEffects: AttachmentSideEffects,
@@ -2167,8 +2217,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         if (
           event.type === "thread.history-restored" ||
           (event.type === "thread.deleted" &&
-            event.metadata.historyImport === true &&
-            event.commandId?.startsWith("cp-project-cleanup:"))
+            isMoveCleanupDeletion({
+              commandId: event.commandId,
+              historyImport: event.metadata.historyImport === true,
+            }))
         )
           return;
         if (
@@ -2194,23 +2246,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         // Later events in the same transaction can add attachment references.
         const prunedThreadRelativePaths = new Map<string, Set<string>>();
         for (const threadId of sideEffects.prunedThreadRelativePaths.keys()) {
-          const messages = yield* projectionThreadMessageRepository.listByThreadId({
-            threadId: ThreadId.make(threadId),
-          });
-          const retainedPaths = collectThreadAttachmentRelativePaths(threadId, messages);
-          const activities = yield* projectionThreadActivityRepository.listByThreadId({
-            threadId: ThreadId.make(threadId),
-          });
-          for (const activity of activities) {
-            if (activity.kind !== "user-input.answer-submitted") continue;
-            const payload = decodeQuestionAttachmentAnswer(activity.payload);
-            if (Option.isNone(payload)) continue;
-            for (const attachment of Object.values(payload.value.attachmentsByQuestionId).flat()) {
-              const relativePath = attachmentRelativePath(attachment);
-              if (relativePath) retainedPaths.add(relativePath);
-            }
-          }
-          prunedThreadRelativePaths.set(threadId, retainedPaths);
+          prunedThreadRelativePaths.set(threadId, yield* readKeptAttachmentPaths(sql, threadId));
         }
 
         yield* runAttachmentSideEffects({ deletedThreadIds, prunedThreadRelativePaths });

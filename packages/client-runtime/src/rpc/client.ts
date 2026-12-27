@@ -315,6 +315,17 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                 previousFailures = 0,
               ): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> => {
                 let consecutiveFailures = previousFailures;
+                const retrySubscription = (
+                  retryAfter: NonNullable<SubscriptionOptions<TTag>["retryExpectedFailureAfter"]>,
+                ): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> => {
+                  consecutiveFailures += 1;
+                  const delay =
+                    typeof retryAfter === "function" ? retryAfter(consecutiveFailures) : retryAfter;
+                  return Stream.fromEffect(Effect.sleep(delay)).pipe(
+                    Stream.drain,
+                    Stream.concat(Stream.suspend(() => subscribeToSession(consecutiveFailures))),
+                  );
+                };
                 return Stream.suspend(() =>
                   Stream.unwrap(
                     Effect.gen(function* () {
@@ -350,8 +361,16 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                       // A broker eviction interrupts just this remote stream,
                       // while its WebSocket session remains usable. Local
                       // cancellation still interrupts the subscription owner.
-                      if (options?.restartAfter !== undefined && Cause.hasInterruptsOnly(cause)) {
-                        return Stream.empty;
+                      // Closing an RPC client interrupts its streams too, and
+                      // that can land before the next session is published.
+                      // Failing here would end the subscription for good, so
+                      // retry or wait for that session instead.
+                      if (Cause.hasInterruptsOnly(cause)) {
+                        const retryAfter = options?.retryExpectedFailureAfter;
+                        if (options?.restartAfter !== undefined || retryAfter === undefined) {
+                          return Stream.empty;
+                        }
+                        return retrySubscription(retryAfter);
                       }
                       const hasOnlyExpectedFailures =
                         cause.reasons.length > 0 &&
@@ -383,17 +402,7 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                         if (retryAfter === undefined) {
                           return handled;
                         }
-                        consecutiveFailures += 1;
-                        const delay =
-                          typeof retryAfter === "function"
-                            ? retryAfter(consecutiveFailures)
-                            : retryAfter;
-                        return handled.pipe(
-                          Stream.concat(Stream.fromEffect(Effect.sleep(delay)).pipe(Stream.drain)),
-                          Stream.concat(
-                            Stream.suspend(() => subscribeToSession(consecutiveFailures)),
-                          ),
-                        );
+                        return handled.pipe(Stream.concat(retrySubscription(retryAfter)));
                       }
                       return Stream.failCause(cause);
                     }),

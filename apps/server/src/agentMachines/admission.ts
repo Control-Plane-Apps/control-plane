@@ -10,7 +10,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { Fragment } from "effect/unstable/sql/Statement";
 import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
-import { fromLatestCreation } from "../orchestration/threadCreation.ts";
+import { latestCreationSequence } from "../orchestration/agentLineage.ts";
 import { readOfferLoad } from "./offerLoad.ts";
 import {
   executionFor,
@@ -98,7 +98,8 @@ export const makeAdmission = Effect.gen(function* () {
                   THEN coalesce(json_extract(payload_json, '$.event.metadata'), '{}')
                   ELSE metadata_json
              END AS original
-      ${fromLatestCreation(sql, threadId)}
+      FROM orchestration_events
+      WHERE sequence = ${latestCreationSequence(sql, threadId)}
     `;
   const creation = Effect.fnUntraced(function* (threadId: string) {
     const [row] = yield* originalCreation(threadId);

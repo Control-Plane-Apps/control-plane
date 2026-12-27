@@ -2,7 +2,7 @@ import { RemoteManagerIdentity, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
-import { fromLatestCreation } from "../orchestration/threadCreation.ts";
+import { latestCreationSequence } from "../orchestration/agentLineage.ts";
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 
 const decodeIdentity = Schema.decodeUnknownOption(Schema.fromJsonString(RemoteManagerIdentity));
@@ -18,7 +18,8 @@ export const remoteManagerCreation = (sql: SqlClient.SqlClient, threadId: Thread
     }>`
       WITH creation AS (
         SELECT sequence, event_type, command_id, payload_json, metadata_json
-        ${fromLatestCreation(sql, threadId)}
+        FROM orchestration_events
+        WHERE sequence = ${latestCreationSequence(sql, threadId)}
       )
       SELECT json_extract(c.metadata_json, '$.remoteManager') AS identity,
         c.command_id AS "commandId", t.created_at AS "createdAt", t.project_id AS "projectId"

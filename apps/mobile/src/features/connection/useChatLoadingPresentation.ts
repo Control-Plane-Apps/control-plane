@@ -34,6 +34,7 @@ export function useChatLoadingPresentation(input: {
   readonly syncStatus: EnvironmentThreadStatus | undefined;
   readonly connectionPhase: EnvironmentConnectionPhase;
   readonly environmentLabel: string | null;
+  readonly signInEnded?: boolean;
 }): ChatLoadingPresentation {
   const syncOverdue = useHeldFor(
     input.syncStatus === "synchronizing",
@@ -52,5 +53,6 @@ export function useChatLoadingPresentation(input: {
     connectionPhase: input.connectionPhase,
     connectionVisible,
     environmentLabel: input.environmentLabel,
+    signInEnded: input.signInEnded ?? false,
   });
 }

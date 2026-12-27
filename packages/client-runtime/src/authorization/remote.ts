@@ -219,6 +219,20 @@ export const issueRemoteDpopWebSocketTicket = Effect.fn(
   );
 });
 
+/** The `/ws` address without any credential in it. */
+export const remoteWebSocketUrl = (input: {
+  readonly wsBaseUrl: string;
+  readonly clientMetadata?: AuthClientPresentationMetadata;
+  readonly connectionMethod?: ClientConnectionMethod;
+}): string => {
+  const url = new URL(input.wsBaseUrl);
+  if (url.pathname === "" || url.pathname === "/") {
+    url.pathname = "/ws";
+  }
+  appendClientConnectionParams(url, input.clientMetadata, input.connectionMethod);
+  return url.toString();
+};
+
 export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
   "clientRuntime.authorization.resolveRemoteWebSocketConnectionUrl",
 )(function* (input: {
