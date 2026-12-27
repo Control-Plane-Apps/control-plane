@@ -63,18 +63,20 @@ after 30 days.
 
 ### Paired devices stay signed in
 
-For a paired phone, desktop app, or browser, the stored session expiry decides
+For a paired phone or desktop app, the stored session expiry decides
 whether the session is valid, not the `exp` signed into its token. Use extends
 the stored expiry and the token never changes, so a device cannot lose its
 sign-in to a replacement it failed to save, and older app versions stay signed
-in too. Every other credential must satisfy both. Checking a paired device's
+in too. Every other credential must satisfy both. Checking such a device's
 signed `exp` anywhere signs it out 30 days after pairing.
 [Device sessions](../../apps/server/src/auth/deviceSession.ts) defines which
 sessions qualify.
 
-A browser still has to be paired again after 30 days: its cookie keeps the date
-set at pairing. A session check must not set a current cookie again. Its answer
-can arrive after the browser was paired again and put back the older sign-in.
+A browser has to be paired again after 30 days and use does not extend it: its
+cookie keeps the date set at pairing, so renewing the session would only help a
+copied cookie. Revoking a browser still closes its open sockets. A session check
+must not set a current cookie again. Its answer can arrive after the browser was
+paired again and put back the older sign-in.
 
 For five days after its stored expiry, an unrevoked device's next request
 renews it, so a phone that just missed its expiry does not need pairing again.

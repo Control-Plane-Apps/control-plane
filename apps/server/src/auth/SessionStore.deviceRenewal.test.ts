@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthStandardClientScopes, EnvironmentId } from "@cp/contracts";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -69,6 +70,15 @@ const storedLifetime = (sessionId: string) =>
 
 const days = (count: number) => Duration.toMillis(Duration.days(count));
 
+/** Leaves a browser as 0.0.149 did when it was last used on the given day. */
+const renewedByOldVersion = (sessionId: string, lastUsedOnDay: number) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    // The test clock starts at the epoch, and the browser was paired then.
+    const expiresAt = DateTime.formatIso(DateTime.makeUnsafe(days(lastUsedOnDay + 180)));
+    yield* sql`UPDATE auth_sessions SET expires_at = ${expiresAt} WHERE session_id = ${sessionId}`;
+  });
+
 /** Wraps the real repository, so a test can count renewals or step in just before one. */
 const layerWithExtend = (
   wrap: (
@@ -106,21 +116,74 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect("a paired browser and the startup link's administrator renew too", () =>
+  it.effect("a paired desktop app and the startup link's administrator renew too", () =>
     Effect.gen(function* () {
-      const browser = yield* pairPhone({
-        method: "browser-session-cookie",
-        client: { deviceType: "desktop" },
-      });
+      const desktop = yield* pairPhone({ client: { deviceType: "desktop" } });
       const administrator = yield* pairPhone({
         subject: "administrative-bootstrap",
         scopes: [...AuthStandardClientScopes, "access:read", "access:write", "relay:write"],
       });
       yield* TestClock.adjust(Duration.days(1));
-      for (const session of [browser, administrator]) yield* outcome(session.token);
+      for (const session of [desktop, administrator]) yield* outcome(session.token);
       yield* TestClock.adjust(Duration.days(100));
-      expect(yield* outcome(browser.token)).toEqual(browser.scopes);
+      expect(yield* outcome(desktop.token)).toEqual(desktop.scopes);
       expect(yield* outcome(administrator.token)).toEqual(administrator.scopes);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect.each(["one-time-token", "administrative-bootstrap"])(
+    "a browser paired through %s is refused after 30 days, however often it is used",
+    (subject) =>
+      Effect.gen(function* () {
+        const store = yield* SessionStore.SessionStore;
+        const browser = yield* pairPhone({ subject, method: "browser-session-cookie" });
+        for (let day = 1; day < 30; day += 1) {
+          yield* TestClock.adjust(Duration.days(1));
+          const session = yield* store.verify(browser.token);
+          expect(session.expiresAt!.epochMilliseconds).toBe(days(30));
+        }
+        expect(yield* storedLifetime(browser.sessionId)).toBe(days(30));
+        yield* TestClock.adjust(Duration.days(1));
+        expect(yield* outcome(browser.token)).toBe("SessionTokenExpiredError");
+        expect(yield* storedLifetime(browser.sessionId)).toBe(days(30));
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a browser renewed by 0.0.149 is refused after day 30 and can still be revoked", () =>
+    Effect.gen(function* () {
+      const store = yield* SessionStore.SessionStore;
+      const browser = yield* pairPhone({ method: "browser-session-cookie" });
+      yield* renewedByOldVersion(browser.sessionId, 20);
+      yield* TestClock.adjust(Duration.millis(days(30) - 1));
+      expect(yield* outcome(browser.token)).toEqual(browser.scopes);
+      const socket = yield* store.holdDeviceSession(browser.sessionId).pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.millis(1));
+      expect(yield* outcome(browser.token)).toBe("SessionTokenExpiredError");
+      expect(yield* storedLifetime(browser.sessionId)).toBe(days(200));
+
+      // It stays listed until its stored expiry, and a socket opened earlier stays up.
+      expect((yield* store.listActive()).map((session) => session.sessionId)).toEqual([
+        browser.sessionId,
+      ]);
+      yield* TestClock.adjust(Duration.minutes(1));
+      expect(socket.pollUnsafe()).toBeUndefined();
+      expect(yield* store.revoke(browser.sessionId)).toBe(true);
+      yield* Fiber.join(socket);
+      expect(yield* store.listActive()).toEqual([]);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a browser's open socket does not renew it and closes when it expires", () =>
+    Effect.gen(function* () {
+      const store = yield* SessionStore.SessionStore;
+      const browser = yield* pairPhone({ method: "browser-session-cookie" });
+      yield* TestClock.adjust(Duration.days(29));
+      const socket = yield* store.holdDeviceSession(browser.sessionId).pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.hours(23));
+      expect(yield* storedLifetime(browser.sessionId)).toBe(days(30));
+      expect(socket.pollUnsafe()).toBeUndefined();
+      yield* TestClock.adjust(Duration.hours(1));
+      yield* Fiber.join(socket);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -301,13 +364,18 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.effect.each(["revoke", "revokeAllExcept"] as const)(
-    "%s ends the open socket at once, without waiting for the next check",
-    (operation) =>
+  it.effect.each([
+    ["revoke", "bearer-access-token"],
+    ["revokeAllExcept", "bearer-access-token"],
+    ["revoke", "browser-session-cookie"],
+    ["revokeAllExcept", "browser-session-cookie"],
+  ] as const)(
+    "%s ends the open socket of a %s at once, without waiting for the next check",
+    ([operation, method]) =>
       Effect.gen(function* () {
         const store = yield* SessionStore.SessionStore;
-        const phone = yield* pairPhone();
-        const other = yield* pairPhone();
+        const phone = yield* pairPhone({ method });
+        const other = yield* pairPhone({ method });
         const ended = yield* Deferred.make<void>();
         yield* store
           .holdDeviceSession(phone.sessionId)
@@ -344,11 +412,11 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
   it.effect("a session check reports the renewed expiry", () =>
     Effect.gen(function* () {
       const store = yield* SessionStore.SessionStore;
-      const browser = yield* pairPhone({ method: "browser-session-cookie" });
+      const phone = yield* pairPhone();
       yield* TestClock.adjust(Duration.days(2));
-      const session = yield* store.verify(browser.token);
+      const session = yield* store.verify(phone.token);
       // 180 days from this use on day two, instead of 30 from pairing.
-      expect(session.expiresAt!.epochMilliseconds - browser.expiresAt.epochMilliseconds).toBe(
+      expect(session.expiresAt!.epochMilliseconds - phone.expiresAt.epochMilliseconds).toBe(
         days(152),
       );
     }).pipe(Effect.provide(layer)),
