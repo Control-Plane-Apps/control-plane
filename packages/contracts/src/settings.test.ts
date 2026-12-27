@@ -3,10 +3,13 @@ import * as Schema from "effect/Schema";
 
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import {
+  adoptClientFeatureDefaults,
   ClientSettingsSchema,
   ClientSettingsPatch,
   ClaudeSettings,
+  DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
+  statusModelDisabledReason,
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
@@ -237,9 +240,9 @@ describe("ClaudeSettings auto-compaction", () => {
 });
 
 describe("ClientSettings notifications", () => {
-  it("requires opt-in when existing settings omit notification preferences", () => {
-    expect(decodeClientSettings({}).notificationMode).toBe("off");
-    expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(false);
+  it("turns notifications on when existing settings omit notification preferences", () => {
+    expect(decodeClientSettings({}).notificationMode).toBe("notifications");
+    expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(true);
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("inAppNotificationsEnabled");
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationMode");
   });
@@ -416,11 +419,38 @@ describe("ClientSettings window capture", () => {
 });
 
 describe("ClientSettings proactive panels", () => {
-  it("is opt-in and accepts client-local updates", () => {
-    expect(decodeClientSettings({}).proactivePanelsEnabled).toBe(false);
-    expect(decodeClientSettingsPatch({ proactivePanelsEnabled: true }).proactivePanelsEnabled).toBe(
-      true,
+  it("is on by default and accepts client-local updates", () => {
+    expect(decodeClientSettings({}).proactivePanelsEnabled).toBe(true);
+    expect(
+      decodeClientSettingsPatch({ proactivePanelsEnabled: false }).proactivePanelsEnabled,
+    ).toBe(false);
+  });
+});
+
+describe("adoptClientFeatureDefaults", () => {
+  it("turns on features an older saved copy has at the old default, once", () => {
+    const migrated = adoptClientFeatureDefaults(
+      decodeClientSettings({
+        notificationMode: "off",
+        inAppNotificationsEnabled: false,
+        proactivePanelsEnabled: false,
+      }),
     );
+    expect(migrated.notificationMode).toBe("notifications");
+    expect(migrated.inAppNotificationsEnabled).toBe(true);
+    expect(migrated.proactivePanelsEnabled).toBe(true);
+    expect(migrated.featureDefaultsVersion).toBe(1);
+  });
+
+  it("keeps a sound choice and any off saved after the migration", () => {
+    expect(
+      adoptClientFeatureDefaults(decodeClientSettings({ notificationMode: "sound" }))
+        .notificationMode,
+    ).toBe("sound");
+    const later = decodeClientSettings(
+      encodeClientSettings({ ...DEFAULT_CLIENT_SETTINGS, inAppNotificationsEnabled: false }),
+    );
+    expect(adoptClientFeatureDefaults(later).inAppNotificationsEnabled).toBe(false);
   });
 });
 
@@ -446,6 +476,31 @@ describe("ClientSettings quit confirmation", () => {
 
   it("rejects legacy booleans at the patch boundary", () => {
     expect(() => decodeClientSettingsPatch({ confirmQuit: true })).toThrow();
+  });
+});
+
+describe("ClientSettings browser search engine and downloads folder", () => {
+  it("defaults to Google and the system Downloads folder", () => {
+    const settings = decodeClientSettings({});
+    expect(settings.browserSearchEngine).toBe("google");
+    expect(settings.browserDownloadsFolder).toBeNull();
+  });
+
+  it("accepts a supported engine and a folder path", () => {
+    const settings = decodeClientSettings({
+      browserSearchEngine: "duckduckgo",
+      browserDownloadsFolder: "/Users/me/Desktop",
+    });
+    expect(settings.browserSearchEngine).toBe("duckduckgo");
+    expect(settings.browserDownloadsFolder).toBe("/Users/me/Desktop");
+    expect(decodeClientSettingsPatch({ browserDownloadsFolder: null }).browserDownloadsFolder).toBe(
+      null,
+    );
+  });
+
+  it("rejects an unknown engine and an empty folder", () => {
+    expect(() => decodeClientSettings({ browserSearchEngine: "altavista" })).toThrow();
+    expect(() => decodeClientSettingsPatch({ browserDownloadsFolder: "" })).toThrow();
   });
 });
 
@@ -716,23 +771,23 @@ describe("ServerSettings.providerInstances (slice-2 invariant)", () => {
 });
 
 describe("provider enabled defaults", () => {
-  it("keeps Muse disabled until a configured instance opts in", () => {
+  it("enables Muse by default and keeps an instance the user turned off", () => {
     const muse = ProviderDriverKind.make("muse");
-    expect(decodeServerSettings({}).providers.muse.enabled).toBe(false);
-    expect(resolveProviderInstanceEnabled({ driver: muse, config: {} })).toBe(false);
-    expect(resolveProviderInstanceEnabled({ driver: muse, enabled: true, config: {} })).toBe(true);
+    expect(decodeServerSettings({}).providers.muse.enabled).toBe(true);
+    expect(resolveProviderInstanceEnabled({ driver: muse, config: {} })).toBe(true);
+    expect(resolveProviderInstanceEnabled({ driver: muse, enabled: false, config: {} })).toBe(
+      false,
+    );
     expect(
       resolveProviderInstanceEnabled({ driver: muse, enabled: true, config: { enabled: false } }),
     ).toBe(false);
   });
 
-  it("enables only the stable bindings by default", () => {
+  it("enables every built-in provider by default", () => {
     const decoded = decodeServerSettings({});
-    expect(decoded.providers.codex.enabled).toBe(true);
-    expect(decoded.providers.claudeAgent.enabled).toBe(true);
-    expect(decoded.providers.cursor.enabled).toBe(false);
-    expect(decoded.providers.grok.enabled).toBe(false);
-    expect(decoded.providers.opencode.enabled).toBe(false);
+    for (const provider of Object.values(decoded.providers)) {
+      expect(provider.enabled).toBe(true);
+    }
   });
 
   it("keeps Cursor enabled when an existing user explicitly opted in", () => {
@@ -753,7 +808,7 @@ describe("provider enabled defaults", () => {
     const grok = ProviderDriverKind.make("grok");
     const codex = ProviderDriverKind.make("codex");
     // No flags anywhere: driver default applies.
-    expect(resolveProviderInstanceEnabled({ driver: grok, config: {} })).toBe(false);
+    expect(resolveProviderInstanceEnabled({ driver: grok, config: {} })).toBe(true);
     expect(resolveProviderInstanceEnabled({ driver: codex, config: {} })).toBe(true);
     // Unknown fork drivers stay enabled.
     expect(
@@ -1024,4 +1079,11 @@ describe("ServerSettings.agentPlacement", () => {
       decodeServerSettingsPatch({ agentPlacement: { machines: { "env-mini": null } } }),
     ).toEqual({ agentPlacement: { machines: { "env-mini": null } } });
   });
+});
+
+it("limits the status tool restriction to Grok and Cursor drivers", () => {
+  for (const driver of ["grok", "cursor"])
+    expect(statusModelDisabledReason(ProviderDriverKind.make(driver))).toContain("tools");
+  for (const driver of ["codex", "claudeAgent", "opencode", "antigravity"])
+    expect(statusModelDisabledReason(ProviderDriverKind.make(driver))).toBeNull();
 });

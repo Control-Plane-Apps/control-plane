@@ -1,4 +1,4 @@
-import type { DeviceHubAccess } from "@t3tools/client-runtime/state/deviceHubAccess";
+import type { DeviceHubAccess } from "@cp/client-runtime/state/deviceHubAccess";
 import type {
   DeviceActionInput,
   DeviceDetail,
@@ -6,8 +6,8 @@ import type {
   DeviceSummary,
   DeviceTextSize,
   EnvironmentId,
-} from "@t3tools/contracts";
-import { ChevronDown, X } from "lucide-react";
+} from "@cp/contracts";
+import { ChevronDown, X } from "~/icons";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { Button } from "~/components/ui/button";

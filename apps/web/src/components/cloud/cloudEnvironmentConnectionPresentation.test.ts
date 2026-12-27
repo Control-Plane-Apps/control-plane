@@ -1,4 +1,4 @@
-import type { EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
+import type { EnvironmentConnectionPresentation } from "@cp/client-runtime/connection";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

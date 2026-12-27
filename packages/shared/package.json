@@ -1,8 +1,18 @@
 {
-  "name": "@t3tools/shared",
+  "name": "@cp/shared",
   "private": true,
   "type": "module",
   "exports": {
+    "./desktopServiceHealth": {
+      "types": "./src/desktopServiceHealth.ts",
+      "import": "./src/desktopServiceHealth.ts"
+    },
+    "./independentService": {
+      "types": "./src/independentService.ts",
+      "import": "./src/independentService.ts"
+    },
+    "./runtimeConfig": "./src/runtimeConfig.ts",
+    "./runtimeEnv": "./src/runtimeEnv.ts",
     "./claudeArtifact": {
       "types": "./src/claudeArtifact.ts",
       "import": "./src/claudeArtifact.ts"
@@ -18,6 +28,10 @@
     "./composerPullRequestMatches": {
       "types": "./src/composerPullRequestMatches.ts",
       "import": "./src/composerPullRequestMatches.ts"
+    },
+    "./chatGlyphs": {
+      "types": "./src/chatGlyphs.ts",
+      "import": "./src/chatGlyphs.ts"
     },
     "./projectFavicon": {
       "types": "./src/projectFavicon.ts",
@@ -78,6 +92,10 @@
     "./DrainableWorker": {
       "types": "./src/DrainableWorker.ts",
       "import": "./src/DrainableWorker.ts"
+    },
+    "./KeyedDrainableWorker": {
+      "types": "./src/KeyedDrainableWorker.ts",
+      "import": "./src/KeyedDrainableWorker.ts"
     },
     "./KeyedCoalescingWorker": {
       "types": "./src/KeyedCoalescingWorker.ts",
@@ -271,6 +289,14 @@
       "types": "./src/relayTracing.ts",
       "import": "./src/relayTracing.ts"
     },
+    "./browserAddress": {
+      "types": "./src/browserAddress.ts",
+      "import": "./src/browserAddress.ts"
+    },
+    "./browserBookmarks": {
+      "types": "./src/browserBookmarks.ts",
+      "import": "./src/browserBookmarks.ts"
+    },
     "./preview": {
       "types": "./src/preview.ts",
       "import": "./src/preview.ts"
@@ -323,6 +349,10 @@
       "types": "./src/devHome.ts",
       "import": "./src/devHome.ts"
     },
+    "./homeMigration": {
+      "types": "./src/homeMigration.ts",
+      "import": "./src/homeMigration.ts"
+    },
     "./home": {
       "types": "./src/home.ts",
       "import": "./src/home.ts"
@@ -342,6 +372,10 @@
     "./usageLimits": {
       "types": "./src/usageLimits.ts",
       "import": "./src/usageLimits.ts"
+    },
+    "./usageMeterPick": {
+      "types": "./src/usageMeterPick.ts",
+      "import": "./src/usageMeterPick.ts"
     },
     "./desktopAppControl": {
       "types": "./src/desktopAppControl.ts",
@@ -386,6 +420,10 @@
     "./noticeExcerpt": {
       "types": "./src/noticeExcerpt.ts",
       "import": "./src/noticeExcerpt.ts"
+    },
+    "./fleetResources": {
+      "types": "./src/fleetResources.ts",
+      "import": "./src/fleetResources.ts"
     }
   },
   "scripts": {
@@ -393,9 +431,9 @@
     "test": "vp test run"
   },
   "dependencies": {
+    "@cp/contracts": "workspace:*",
     "@noble/curves": "catalog:",
     "@noble/hashes": "catalog:",
-    "@t3tools/contracts": "workspace:*",
     "effect": "catalog:",
     "jose": "catalog:",
     "markdown-it": "^15.0.3",

@@ -5,7 +5,7 @@ import {
   isWindowsDrivePath,
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
-} from "@t3tools/shared/path";
+} from "@cp/shared/path";
 
 export { normalizeProjectPathForComparison, normalizeProjectPathForDispatch };
 
@@ -197,4 +197,5 @@ export function canNavigateUp(currentPath: string): boolean {
 export * from "./projectCommands.ts";
 export * from "./projectEntities.ts";
 export * from "./taskViews.ts";
+export * from "./taskProposalAnswers.ts";
 export * from "./taskProposals.ts";

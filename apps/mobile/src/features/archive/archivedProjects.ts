@@ -3,7 +3,7 @@ import {
   isRetiredAssistant,
   type EnvironmentId,
   type ProjectAssistant,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import type { ArchivedThreadSortOrder } from "./archivedThreadList";
 

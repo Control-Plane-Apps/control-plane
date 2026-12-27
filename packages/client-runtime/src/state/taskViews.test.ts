@@ -7,7 +7,7 @@ import {
   type ProjectStatus,
   type Task,
   type TaskIntent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import {

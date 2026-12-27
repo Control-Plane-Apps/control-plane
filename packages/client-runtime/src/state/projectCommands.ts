@@ -1,4 +1,4 @@
-import { type EnvironmentId, type ProjectReadFileResult, WS_METHODS } from "@t3tools/contracts";
+import { type EnvironmentId, type ProjectReadFileResult, WS_METHODS } from "@cp/contracts";
 import * as Crypto from "effect/Crypto";
 import { Atom } from "effect/unstable/reactivity";
 
@@ -17,12 +17,14 @@ import {
   type RespondToTaskProposalInput,
   type HandOffTaskInput,
   type SetTaskIntentInput,
+  type UndoAssistantTurnInput,
   createTask,
   updateTask,
   deleteTask,
   respondToTaskProposal,
   handOffTask,
   setTaskIntent,
+  undoAssistantTurn,
   type CreateProjectInput,
   type DeleteProjectInput,
   type ReorderProjectInput,
@@ -43,6 +45,7 @@ export type {
   RespondToTaskProposalInput,
   HandOffTaskInput,
   SetTaskIntentInput,
+  UndoAssistantTurnInput,
   CreateProjectInput,
   DeleteProjectInput,
   UpdateProjectInput,
@@ -103,6 +106,9 @@ export function createProjectEnvironmentAtoms<R, E>(
     ),
     handOffTask: taskCommand("handoff", (input: HandOffTaskInput) => handOffTask(input)),
     setTaskIntent: taskCommand("intent", (input: SetTaskIntentInput) => setTaskIntent(input)),
+    undoAssistantTurn: taskCommand("undo-turn", (input: UndoAssistantTurnInput) =>
+      undoAssistantTurn(input),
+    ),
     searchEntries: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:projects:search-entries",
       tag: WS_METHODS.projectsSearchEntries,

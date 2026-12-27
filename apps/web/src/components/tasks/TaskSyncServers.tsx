@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 
 import { cn } from "../../lib/utils";
 import { useTaskSync } from "../../state/taskSync";

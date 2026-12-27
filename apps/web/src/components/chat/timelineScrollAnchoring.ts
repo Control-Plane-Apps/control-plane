@@ -1,4 +1,5 @@
-import type { TurnId } from "@t3tools/contracts";
+import { restoredUi } from "../../desktopUiRefresh";
+import type { TurnId } from "@cp/contracts";
 
 // Match the titlebar fade inset so draft promotion preserves the first row's position.
 export const CHAT_TIMELINE_ANCHOR_OFFSET = 24;
@@ -107,11 +108,43 @@ export function getAnchoredTurnMetrics({
   };
 }
 
+export function followTimelineEnd(
+  viewport: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">,
+  state: { listen: (key: "totalSize" | "footerSize", callback: () => void) => () => void },
+  streaming: boolean,
+) {
+  let frame: number | null = null;
+  const pin = (instant: boolean) => {
+    const end = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    // Leave small streamed changes to Legend's smooth follow.
+    if (end - viewport.scrollTop > (instant ? 0 : viewport.clientHeight)) {
+      viewport.scrollTop = end;
+    }
+  };
+  let forcePin = true;
+  const schedule = () => {
+    if (frame !== null) return;
+    frame = requestAnimationFrame(() => {
+      frame = null;
+      pin(forcePin || !streaming);
+      forcePin = false;
+    });
+  };
+  pin(true);
+  const stopRows = state.listen("totalSize", schedule);
+  const stopFooter = state.listen("footerSize", () => {
+    forcePin = true;
+    schedule();
+  });
+  schedule();
+  return () => {
+    stopRows();
+    stopFooter();
+    if (frame !== null) cancelAnimationFrame(frame);
+  };
+}
+
 export interface RememberedTimelinePosition {
-  readonly rowId: string;
-  readonly offsetWithinRow: number;
-  readonly scrollOffset: number;
-  readonly atEnd: boolean;
   readonly disclosures?: {
     readonly turns: ReadonlySet<TurnId>;
     readonly workGroups: ReadonlySet<string>;
@@ -127,13 +160,45 @@ export interface RememberedTimelinePosition {
 // Scoped thread keys keep separate environments independent. Bound the session cache.
 const rememberedTimelinePositions = new Map<string, RememberedTimelinePosition>();
 
+export function captureTimelinePositions() {
+  return JSON.stringify([...rememberedTimelinePositions], (_key, value) =>
+    value instanceof Set
+      ? { setValues: [...value] }
+      : value instanceof Map
+        ? { mapEntries: [...value] }
+        : value,
+  );
+}
+
+export function restoreTimelinePositions(raw: string) {
+  const entries = JSON.parse(raw, (_key, value) =>
+    Array.isArray(value?.setValues)
+      ? new Set(value.setValues)
+      : Array.isArray(value?.mapEntries)
+        ? new Map(value.mapEntries)
+        : value,
+  ) as [string, RememberedTimelinePosition][];
+  for (const [key, position] of entries) rememberTimelinePosition(key, position);
+}
+
+if (restoredUi) {
+  try {
+    restoreTimelinePositions(restoredUi.positions);
+  } catch {
+    rememberedTimelinePositions.clear();
+  }
+}
+
 export function readTimelinePosition(threadKey: string) {
   return rememberedTimelinePositions.get(threadKey);
 }
 
 export function rememberTimelinePosition(threadKey: string, position: RememberedTimelinePosition) {
   rememberedTimelinePositions.delete(threadKey);
-  rememberedTimelinePositions.set(threadKey, position);
+  rememberedTimelinePositions.set(
+    threadKey,
+    position.disclosures ? { disclosures: position.disclosures } : {},
+  );
   if (rememberedTimelinePositions.size > 100) {
     const oldest = rememberedTimelinePositions.keys().next().value;
     if (oldest !== undefined) rememberedTimelinePositions.delete(oldest);

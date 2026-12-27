@@ -1,28 +1,34 @@
 import { cn } from "../../lib/utils";
-// These swatches mirror the fixed light and dark surfaces in foundations.css.
+
+/**
+ * Swatches for the color scheme thumbnails (Settings-Appearance.dc.html):
+ * the app's light and dark canvas, sidebar, bars, composer and send dot.
+ */
 export const WORKBENCH_PREVIEW = {
   light: {
-    canvas: "#f2f2f0",
-    sidebar: "#f7f7f5",
-    surface: "#ffffff",
-    accentSurface: "#ecece9",
-    messageSurface: "#efefec",
-    messageAction: "#1b1b19",
+    canvas: "#ffffff",
+    sidebar: "#f4f4f3",
+    bar: "#e7e7e5",
+    composer: "#ffffff",
+    sendDot: "#1b1b19",
   },
   dark: {
     canvas: "#0d0e0f",
     sidebar: "#161718",
-    surface: "#1c1d1f",
-    accentSurface: "#26272a",
-    messageSurface: "#26272a",
-    messageAction: "#ececeb",
+    bar: "#26272a",
+    composer: "#1c1d1f",
+    sendDot: "#ececeb",
   },
 };
 type ThemeCardPreviewColors = typeof WORKBENCH_PREVIEW.light;
 
-// A simple miniature of the app: sidebar, a short conversation, the
-// composer, and the orchestrator panel floating over the interface as an
-// island with horizontal agent rows.
+const LINE = "rgba(127,127,127,0.28)";
+
+/**
+ * A miniature of the app: a sidebar with three rows, a header pill, two lines
+ * of conversation and the composer with its send dot. Geometry is in
+ * percentages so the frame can be any size.
+ */
 function ThemeWireframePane({
   colors,
   clip,
@@ -30,103 +36,48 @@ function ThemeWireframePane({
   colors: ThemeCardPreviewColors;
   clip?: "left" | "right" | undefined;
 }) {
-  const line = "rgb(127 127 127 / 0.25)";
   return (
     <span
       className="absolute inset-0"
       style={
         clip === undefined
           ? undefined
-          : {
-              clipPath:
-                clip === "left"
-                  ? "polygon(0 0, calc(50% - 1px) 0, calc(50% - 1px) 100%, 0 100%)"
-                  : "polygon(calc(50% + 1px) 0, 100% 0, 100% 100%, calc(50% + 1px) 100%)",
-            }
+          : { clipPath: clip === "left" ? "inset(0 50% 0 0)" : "inset(0 0 0 50%)" }
       }
     >
-      <span className="absolute inset-0" style={{ backgroundColor: colors.canvas }} />
-      <span
-        className="absolute inset-y-0 left-0 w-[22%]"
-        style={{ backgroundColor: colors.sidebar, boxShadow: `inset -1px 0 0 ${line}` }}
-      />
-
-      {/* Sidebar: search, then thread rows */}
-      <span
-        className="absolute left-[3%] top-[8%] h-[8%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.surface, boxShadow: `inset 0 0 0 1px ${line}` }}
-      />
-      <span
-        className="absolute left-[3%] top-[22%] h-[7%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.accentSurface }}
-      />
-      <span
-        className="absolute left-[3%] top-[32%] h-[7%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.messageSurface, opacity: 0.7 }}
-      />
-      <span
-        className="absolute left-[3%] top-[42%] h-[7%] w-[16%] rounded-md"
-        style={{ backgroundColor: colors.messageSurface, opacity: 0.5 }}
-      />
-
-      {/* Conversation */}
-      <span
-        className="absolute right-[28%] top-[11%] h-[9%] w-[24%] rounded-lg"
-        style={{ backgroundColor: colors.messageSurface }}
-      />
-      <span
-        className="absolute left-[27%] top-[28%] h-[5%] w-[34%] rounded-sm"
-        style={{ backgroundColor: line }}
-      />
-      <span
-        className="absolute left-[27%] top-[38%] h-[5%] w-[26%] rounded-sm"
-        style={{ backgroundColor: line }}
-      />
-
-      {/* Composer */}
-      <span
-        className="absolute bottom-[8%] left-[26%] right-[6%] flex h-[15%] items-center justify-between rounded-md px-[2.5%]"
-        style={{
-          backgroundColor: colors.surface,
-          boxShadow: `inset 0 0 0 1px ${line}`,
-        }}
-      >
+      <span className="absolute inset-0" style={{ background: colors.canvas }} />
+      <span className="absolute inset-y-0 left-0 w-[26%]" style={{ background: colors.sidebar }} />
+      {[
+        { top: "12%", width: "17%" },
+        { top: "25%", width: "13%" },
+        { top: "38%", width: "15%" },
+      ].map((row) => (
         <span
-          className="block h-[26%] w-[34%] rounded-full"
-          style={{ backgroundColor: line, opacity: 0.7 }}
+          className="absolute left-[4%] h-[7%] rounded-[3px]"
+          key={row.top}
+          style={{ top: row.top, width: row.width, background: colors.bar }}
         />
-        <span
-          className="block aspect-square h-[58%] rounded-full"
-          style={{ backgroundColor: colors.messageAction }}
-        />
-      </span>
-
-      {/* Orchestrator island floating over the composer */}
+      ))}
       <span
-        className="absolute right-[5%] top-[8%] h-[46%] w-[20%] rounded-lg"
-        style={{
-          backgroundColor: colors.surface,
-          boxShadow: `inset 0 0 0 1px ${line}, 0 2px 5px rgb(0 0 0 / 0.14)`,
-        }}
-      >
-        {[0, 1, 2].map((row) => (
-          <span
-            className="absolute left-[11%] right-[11%] flex items-center gap-[5%]"
-            key={row}
-            style={{ top: `${10 + row * 30}%`, height: "20%" }}
-          >
-            <span
-              className="block aspect-square h-[26%] rounded-full"
-              style={{
-                backgroundColor:
-                  row === 0 ? "#34d399" : row === 1 ? colors.messageAction : "#fbbf24",
-                opacity: 0.55,
-              }}
-            />
-            <span className="block h-[30%] w-[52%] rounded-sm" style={{ backgroundColor: line }} />
-          </span>
-        ))}
-      </span>
+        className="absolute top-[14%] right-[8%] h-[12%] w-[26%] rounded-[5px]"
+        style={{ background: colors.bar }}
+      />
+      <span
+        className="absolute top-[36%] left-[34%] h-[5%] w-[42%] rounded-[2px]"
+        style={{ background: LINE }}
+      />
+      <span
+        className="absolute top-[47%] left-[34%] h-[5%] w-[30%] rounded-[2px]"
+        style={{ background: LINE }}
+      />
+      <span
+        className="absolute right-[8%] bottom-[12%] left-[34%] h-[18%] rounded-[6px]"
+        style={{ background: colors.composer, boxShadow: `inset 0 0 0 1px ${LINE}` }}
+      />
+      <span
+        className="absolute right-[11%] bottom-[17%] size-[7px] rounded-[4px]"
+        style={{ background: colors.sendDot }}
+      />
     </span>
   );
 }
@@ -135,18 +86,12 @@ export function ThemeWireframe({
   className,
   panes,
 }: {
-  /** Sizing (height) for the frame; the pane geometry is percentage based. */
+  /** Sizing and the outer ring; the pane geometry is percentage based. */
   className?: string;
   panes: ReadonlyArray<{ colors: ThemeCardPreviewColors; clip?: "left" | "right" }>;
 }) {
   return (
-    <span
-      aria-hidden
-      className={cn(
-        "relative block w-full overflow-hidden rounded-lg border border-border/60",
-        className,
-      )}
-    >
+    <span aria-hidden className={cn("relative block overflow-hidden", className)}>
       {panes.map((pane) => (
         <ThemeWireframePane clip={pane.clip} colors={pane.colors} key={pane.clip ?? "pane"} />
       ))}

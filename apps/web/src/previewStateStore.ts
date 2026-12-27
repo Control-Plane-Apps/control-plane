@@ -6,7 +6,7 @@
  * is the one place that must enumerate every live preview tab.
  */
 import { useAtomValue } from "@effect/atom-react";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey } from "@cp/client-runtime/environment";
 import {
   type DesktopPreviewColorScheme,
   type DesktopPreviewFavicon,
@@ -14,7 +14,7 @@ import {
   type PreviewListResult,
   type PreviewSessionSnapshot,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { Atom } from "effect/unstable/reactivity";
 
 import { PREVIEW_RECENT_URL_LIMIT } from "./components/preview/previewConstants";
@@ -65,10 +65,13 @@ const emptyPreviewStateAtom = Atom.make<ThreadPreviewState>(EMPTY_THREAD_PREVIEW
   Atom.withLabel("preview:empty-thread"),
 );
 
+const PREVIEW_THREAD_ATOM_LABEL_PREFIX = "preview:thread:";
+export const PREVIEW_STATE_IDLE_TTL_MS = 60_000;
+
 export const previewStateAtom = Atom.family((threadKey: string) =>
   Atom.make<ThreadPreviewState>(EMPTY_THREAD_PREVIEW_STATE).pipe(
-    Atom.keepAlive,
-    Atom.withLabel(`preview:thread:${threadKey}`),
+    Atom.setIdleTTL(PREVIEW_STATE_IDLE_TTL_MS),
+    Atom.withLabel(`${PREVIEW_THREAD_ATOM_LABEL_PREFIX}${threadKey}`),
   ),
 );
 
@@ -93,8 +96,6 @@ const activePreviewSessionsAtom = Atom.make((get) => {
   return byThreadKey;
 }).pipe(Atom.withLabel("preview:active-sessions"));
 
-const changedPreviewThreadKeys = new Set<string>();
-
 function syncActivePreviewThread(threadKey: string, state: ThreadPreviewState): void {
   const active = Object.keys(state.sessions).length > 0;
   appAtomRegistry.update(activePreviewThreadKeysAtom, (current) => {
@@ -118,7 +119,6 @@ function updateThreadPreviewState(
     return [nextState !== current, nextState];
   });
   if (!changed) return;
-  changedPreviewThreadKeys.add(threadKey);
   syncActivePreviewThread(threadKey, nextState);
 }
 
@@ -465,10 +465,15 @@ export function isPreviewSupportedInRuntime(): boolean {
 }
 
 export function resetPreviewStateForTests(): void {
-  for (const threadKey of changedPreviewThreadKeys) {
-    appAtomRegistry.set(previewStateAtom(threadKey), EMPTY_THREAD_PREVIEW_STATE);
+  const activeThreadAtoms: Array<Atom.Writable<ThreadPreviewState>> = [];
+  for (const node of appAtomRegistry.getNodes().values()) {
+    if (node.atom.label?.[0]?.startsWith(PREVIEW_THREAD_ATOM_LABEL_PREFIX)) {
+      activeThreadAtoms.push(node.atom as Atom.Writable<ThreadPreviewState>);
+    }
   }
-  changedPreviewThreadKeys.clear();
+  for (const atom of activeThreadAtoms) {
+    appAtomRegistry.set(atom, EMPTY_THREAD_PREVIEW_STATE);
+  }
   appAtomRegistry.set(activePreviewThreadKeysAtom, { keys: new Set<string>() });
 }
 

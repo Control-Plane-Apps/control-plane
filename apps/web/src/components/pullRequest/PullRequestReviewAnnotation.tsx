@@ -8,14 +8,14 @@ import type {
   PullRequestReviewThread,
   PullRequestThreadCommentsResult,
   PullRequestThreadComment,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   CheckCircle2Icon,
   CircleIcon,
   HammerIcon,
   MessageSquareIcon,
   Trash2Icon,
-} from "lucide-react";
+} from "~/icons";
 import { useRef, useState } from "react";
 
 import { formatRelativeTimeLabel } from "~/timestampFormat";

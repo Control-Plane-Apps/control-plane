@@ -146,3 +146,67 @@ describe("matchPeerProject and archived Projects", () => {
     ).toEqual({ kind: "matched", projectId: "live" });
   });
 });
+
+describe("duplicate Project identity", () => {
+  it("matches the coordinator workspace among distinct checkout and Project IDs", () => {
+    const root = "/Users/example/Projects/control-plane";
+    const coordinator = project("mini", home.title, root);
+    const checkout = project("code", home.title, "/Users/example/Code/control-plane");
+    const alternate = project("previous", home.title, "/Users/example/Code/control-plane-m1-home");
+    const live = project("live", home.title, root);
+    const peers = [checkout, alternate, live];
+    expect(matchPeerProject(coordinator, peers)).toEqual({ kind: "matched", projectId: "live" });
+    expect(
+      matchPeerProject(
+        { ...coordinator, ...withRepo(REPO) },
+        peers.map((peer) => ({ ...peer, ...withRepo(REPO) })),
+        true,
+      ),
+    ).toEqual({ kind: "matched", projectId: "live" });
+    expect(matchPeerProject(coordinator, [...peers, { ...live, id: "duplicate" }])).toEqual({
+      kind: "ambiguous",
+      count: 3,
+    });
+    expect(matchPeerProject(coordinator, [live, { ...checkout, id: coordinator.id }])).toEqual({
+      kind: "ambiguous",
+      count: 2,
+    });
+  });
+
+  it("uses a shared ID only among eligible twins, independent of list order", () => {
+    const other = project("other", home.title, "/srv/control-plane", withRepo(REPO));
+    const copy = { ...home, workspaceRoot: "/copy/control-plane" };
+    for (const candidates of [
+      [copy, other],
+      [other, copy],
+    ]) {
+      expect(matchPeerProject(home, candidates, true)).toEqual({
+        kind: "matched",
+        projectId: home.id,
+      });
+      expect(matchPeerProject(homeNoRepo, candidates)).toEqual({
+        kind: "matched",
+        projectId: home.id,
+      });
+    }
+    const retired = { ...home, assistant: { retiredAt: "2026-09-01T00:00:00.000Z" } };
+    expect(matchPeerProject(home, [retired, other])).toEqual({
+      kind: "matched",
+      projectId: other.id,
+    });
+    expect(matchPeerProject(homeNoRepo, [retired])).toEqual({ kind: "missing" });
+  });
+
+  it("a conflicting repository cannot win a title and folder tie by ID", () => {
+    const conflict = { ...home, ...withRepo("different") };
+    expect(
+      matchPeerProject(home, [
+        conflict,
+        { ...conflict, id: "other", workspaceRoot: "/srv/control-plane" },
+      ]),
+    ).toEqual({
+      kind: "ambiguous",
+      count: 2,
+    });
+  });
+});

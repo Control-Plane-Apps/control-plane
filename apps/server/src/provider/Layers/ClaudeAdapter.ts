@@ -25,9 +25,9 @@ import {
   type SDKUserMessage,
   type ModelUsage,
 } from "@anthropic-ai/claude-agent-sdk";
-import { fromLenientJson } from "@t3tools/shared/schemaJson";
-import { parseCliArgs } from "@t3tools/shared/cliArgs";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
+import { fromLenientJson } from "@cp/shared/schemaJson";
+import { parseCliArgs } from "@cp/shared/cliArgs";
+import { isWorkspaceImagePreviewPath } from "@cp/shared/filePreview";
 import {
   artifactToolNames,
   artifactToolLabel,
@@ -66,19 +66,19 @@ import {
   ThreadId,
   TurnId,
   type UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   applyClaudePromptEffortPrefix,
   getModelSelectionBooleanOptionValue,
   getModelSelectionStringOptionValue,
   getProviderOptionDescriptors,
   resolvePromptInjectedEffort,
-} from "@t3tools/shared/model";
+} from "@cp/shared/model";
 import {
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
   formatClaudeResumeCompactionQuestion,
-} from "@t3tools/shared/claudeCompaction";
-import { HostProcessIsExecutable } from "@t3tools/shared/hostProcess";
+} from "@cp/shared/claudeCompaction";
+import { HostProcessIsExecutable } from "@cp/shared/hostProcess";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -91,6 +91,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
@@ -104,6 +105,7 @@ import { discoverClaudeSkills, resolveClaudeConfigDirPath } from "../Drivers/Cla
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
+  bindClaudeAssignmentModel,
   type ClaudeModelCatalog,
   getClaudeCatalogModelCapabilities,
   isClaudeCatalogUltracodeEffort,
@@ -115,6 +117,12 @@ import {
   scopeClaudeModelCatalog,
 } from "../ClaudeModelCatalog.ts";
 import {
+  CLAUDE_CONVERSATION_MISSING,
+  CLAUDE_CONVERSATION_MISSING_DETAIL,
+  isMissingClaudeConversation,
+  UNKNOWN_CLAUDE_TURNS,
+} from "../claudeResume.ts";
+import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   ProviderAdapterSessionClosedError,
@@ -124,6 +132,7 @@ import {
 } from "../Errors.ts";
 import { type ClaudeAdapterShape } from "../Services/ClaudeAdapter.ts";
 import { spawnAndCollect } from "../providerSnapshot.ts";
+import { setBoundedMapEntry } from "./adapterMemoryBounds.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
 const decodeUnknownJsonStringExit = Schema.decodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
@@ -191,7 +200,7 @@ const conversationIndexForUuid = (
 // Native forks rewrite every UUID. getSessionMessages then rebuilds the
 // parentUuid chain, so system notices and compact metadata can change the
 // raw length without dropping retained user/assistant turns. Align those
-// conversation messages from the truncated end, then remap T3 turn starts.
+// conversation messages from the truncated end, then remap Control Plane turn starts.
 const remapClaudeForkTurnBoundaries = (
   messages: ReadonlyArray<ClaudeHistoryMessage>,
   forkMessages: ReadonlyArray<ClaudeHistoryMessage>,
@@ -251,10 +260,19 @@ function encodeJsonStringForDiagnostics(input: unknown): string | undefined {
   return Exit.isSuccess(result) ? result.value : undefined;
 }
 
+const firstParty = Schema.is(
+  Schema.Struct({ account: Schema.Struct({ apiProvider: Schema.Literal("firstParty") }) }),
+);
+
 type PromptQueueItem =
   | {
       readonly type: "message";
       readonly message: SDKUserMessage;
+      readonly handoff?: {
+        readonly ready: () => void;
+        readonly allowed: Promise<boolean>;
+        readonly commit: () => boolean;
+      };
     }
   | {
       readonly type: "terminate";
@@ -269,6 +287,9 @@ interface ClaudeResumeState {
 }
 
 interface ClaudeTurnState {
+  assigned?: { confirmed: boolean };
+  finishing?: boolean;
+  compacting?: boolean;
   readonly turnId: TurnId;
   readonly startedAt: string;
   /**
@@ -278,7 +299,6 @@ interface ClaudeTurnState {
    * steered instead (the queued message continues the same turn).
    */
   readonly synthetic?: boolean;
-  readonly items: Array<unknown>;
   readonly assistantTextBlocks: Map<number, AssistantTextBlockState>;
   readonly assistantTextBlockOrder: Array<AssistantTextBlockState>;
   readonly capturedProposedPlanKeys: Set<string>;
@@ -397,6 +417,41 @@ interface ClaudeTaskAgentState {
  * lifetime; oldest entries evict first.
  */
 const PENDING_TASK_MODEL_CAP = 64;
+const MAX_CLAUDE_TASKS = 256;
+const MAX_TASK_AGENTS = 256;
+const MAX_WORKFLOW_MEMBER_FINGERPRINTS = 512;
+
+function pruneClaudeTasks(tasks: Map<string, ClaudeTaskState>): void {
+  if (tasks.size <= MAX_CLAUDE_TASKS) {
+    return;
+  }
+  for (const [id, task] of tasks) {
+    if (tasks.size <= MAX_CLAUDE_TASKS) {
+      return;
+    }
+    if (task.status === "completed") {
+      tasks.delete(id);
+    }
+  }
+  for (const id of tasks.keys()) {
+    if (tasks.size <= MAX_CLAUDE_TASKS) {
+      return;
+    }
+    tasks.delete(id);
+  }
+}
+
+function pruneWorkflowMemberFingerprints(
+  fingerprints: Map<string, string>,
+  coordinatorId: string,
+): void {
+  const prefix = `${coordinatorId}:wf:`;
+  for (const key of fingerprints.keys()) {
+    if (key.startsWith(prefix)) {
+      fingerprints.delete(key);
+    }
+  }
+}
 
 /**
  * Buffers a subagent snapshot's authoritative model under its
@@ -424,6 +479,13 @@ interface ClaudeSessionContext {
   startInput: Parameters<ClaudeAdapterShape["startSession"]>[0];
   readonly turnStartMessageIds: Array<string | null>;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
+  readonly sends: Semaphore.Semaphore;
+  readonly querySessionId: string | undefined;
+  readonly expectedModel: ReturnType<typeof bindClaudeAssignmentModel> | undefined;
+  pinned: boolean;
+  conflictingModel?: string;
+  dispatchGeneration: number;
+  cancelPending?: (() => void) | undefined;
   readonly query: ClaudeQueryRuntime;
   readonly messages: AsyncIterable<SDKMessage>;
   streamFiber: Fiber.Fiber<void, Error> | undefined;
@@ -434,12 +496,10 @@ interface ClaudeSessionContext {
    * effort override inherit this. */
   currentEffort: string | undefined;
   resumeSessionId: string | undefined;
+  missingConversationReported?: boolean;
   readonly pendingApprovals: Map<ApprovalRequestId, PendingApproval>;
   readonly pendingUserInputs: Map<ApprovalRequestId, PendingUserInput>;
-  readonly turns: Array<{
-    id: TurnId;
-    items: Array<unknown>;
-  }>;
+  readonly turns: Array<TurnId>;
   readonly inFlightTools: Map<number, ToolInFlight>;
   readonly claudeTasks: Map<string, ClaudeTaskState>;
   readonly taskAgents: Map<string, ClaudeTaskAgentState>;
@@ -471,6 +531,7 @@ interface ClaudeSessionContext {
 }
 
 interface ClaudeQueryRuntime extends AsyncIterable<SDKMessage> {
+  readonly getContextUsage?: (options: { detail: "summary" }) => Promise<{ model: string }>;
   readonly initializationResult: () => Promise<unknown>;
   readonly setModel: (model?: string) => Promise<void>;
   readonly setPermissionMode: (mode: PermissionMode) => Promise<void>;
@@ -1214,6 +1275,7 @@ function applyClaudeTaskToolResult(
         blockedBy: new Set(readStringArray(task.blockedBy)),
       });
     }
+    pruneClaudeTasks(tasks);
     return tasks.size > 0;
   }
 
@@ -1230,6 +1292,7 @@ function applyClaudeTaskToolResult(
       status: normalizeClaudeTaskStatus(tool.input.status),
       blockedBy: new Set(readStringArray(tool.input.blockedBy)),
     });
+    pruneClaudeTasks(tasks);
     return true;
   }
 
@@ -1700,6 +1763,15 @@ const buildUserMessageEffect = Effect.fn("buildUserMessageEffect")(function* (
  */
 function isOverloadedResult(result: SDKResultMessage): boolean {
   return result.subtype === "success" && result.api_error_status === 529;
+}
+
+/**
+ * The running turn a user message started, if any. A turn Claude started on its
+ * own (a background task woke it) does not count: it can come and go while a
+ * message is being sent, and the message then ends it instead of steering it.
+ */
+function promptedTurn(context: ClaudeSessionContext): ClaudeTurnState | undefined {
+  return context.turnState?.synthetic ? undefined : context.turnState;
 }
 
 /**
@@ -2213,9 +2285,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
     return {
       threadId,
-      turns: context.turns.map((turn) => ({
-        id: turn.id,
-        items: [...turn.items],
+      turns: context.turns.map((id) => ({
+        id,
+        items: [],
       })),
     };
   });
@@ -2237,11 +2309,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       turnStartMessageIds: [...context.turnStartMessageIds],
     };
 
-    context.session = {
-      ...context.session,
-      resumeCursor,
-      updatedAt: yield* nowIso,
-    };
+    const updatedAt = yield* nowIso;
+    context.session = { ...context.session, resumeCursor, updatedAt };
   });
 
   const ensureAssistantTextBlock = Effect.fn("ensureAssistantTextBlock")(function* (
@@ -2314,10 +2383,15 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (!options?.force && !block.streamClosed) {
       return;
     }
+    // No yield after the check, so a caller that is interrupted or finishes late
+    // neither loses this text nor repeats it.
+    const deltaStamp = yield* makeEventStamp();
+    const stamp = yield* makeEventStamp();
+    if (block.completionEmitted) return;
+    block.completionEmitted = true;
 
     if (!block.emittedTextDelta && block.fallbackText.length > 0) {
-      const deltaStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
+      Queue.offerUnsafe(runtimeEventQueue, {
         type: "content.delta",
         eventId: deltaStamp.eventId,
         provider: PROVIDER,
@@ -2342,13 +2416,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
     }
 
-    block.completionEmitted = true;
     if (turnState.assistantTextBlocks.get(block.blockIndex) === block) {
       turnState.assistantTextBlocks.delete(block.blockIndex);
     }
 
-    const stamp = yield* makeEventStamp();
-    yield* offerRuntimeEvent({
+    Queue.offerUnsafe(runtimeEventQueue, {
       type: "item.completed",
       eventId: stamp.eventId,
       provider: PROVIDER,
@@ -2498,6 +2570,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
     const nextThreadId = message.session_id;
+    if (nextThreadId !== context.querySessionId) context.pinned = false;
     context.resumeSessionId = message.session_id;
     yield* updateResumeCursor(context);
 
@@ -2697,12 +2770,20 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
   });
 
+  /**
+   * Ends the running turn. A woken turn can be ended by its own result and by a
+   * new message at the same time, so only the first one to finish ends it.
+   */
   const completeTurn = Effect.fn("completeTurn")(function* (
     context: ClaudeSessionContext,
     status: ProviderRuntimeTurnStatus,
     errorMessage?: string,
     result?: SDKResultMessage,
   ) {
+    if (context.turnState) {
+      context.turnState.finishing = true;
+      if (!context.turnState.synthetic) context.cancelPending?.();
+    }
     const resultContextWindow = maxClaudeContextWindowFromModelUsage(result?.modelUsage);
     if (resultContextWindow !== undefined) {
       context.lastKnownContextWindow = resultContextWindow;
@@ -2714,7 +2795,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.lastKnownTotalProcessedTokens = accumulatedTotalProcessedTokens;
     }
 
-    // Avoid getContextUsage because its token-count fallback can make extra model requests.
+    // Full context usage can make token-count requests. Assignment checks use summary only.
     const resultUsageRecord =
       result?.usage && typeof result.usage === "object" && !Array.isArray(result.usage)
         ? (result.usage as Record<string, unknown>)
@@ -2808,7 +2889,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
     for (const [index, tool] of context.inFlightTools.entries()) {
       const toolStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
+      if (context.inFlightTools.get(index) !== tool) continue;
+      context.inFlightTools.delete(index);
+      Queue.offerUnsafe(runtimeEventQueue, {
         type: "item.completed",
         eventId: toolStamp.eventId,
         provider: PROVIDER,
@@ -2835,7 +2918,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           payload: result ?? { status },
         },
       });
-      context.inFlightTools.delete(index);
     }
     // Clear any remaining stale entries (e.g. from interrupted content blocks)
     context.inFlightTools.clear();
@@ -2848,18 +2930,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       });
     }
 
-    context.turns.push({
-      id: turnState.turnId,
-      items: [...turnState.items],
-    });
-
     yield* emitThreadTokenUsage(context, usageSnapshot, {
       rawMethod: "claude/result",
       rawPayload: result ?? { status },
     });
 
     const stamp = yield* makeEventStamp();
-    yield* offerRuntimeEvent({
+    // No yield from here until the turn is cleared, so this can neither end the
+    // turn twice nor clear a newer one.
+    if (context.turnState !== turnState) return;
+    context.turns.push(turnState.turnId);
+    if (!turnState.synthetic) context.dispatchGeneration++;
+    Queue.offerUnsafe(runtimeEventQueue, {
       type: "turn.completed",
       eventId: stamp.eventId,
       provider: PROVIDER,
@@ -2880,13 +2962,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       providerRefs: nativeProviderRefs(context),
     });
 
-    const updatedAt = yield* nowIso;
     context.turnState = undefined;
     context.session = {
       ...context.session,
       status: "ready",
       activeTurnId: undefined,
-      updatedAt,
+      updatedAt: stamp.createdAt,
       ...(status === "failed" && errorMessage ? { lastError: errorMessage } : {}),
     };
     yield* updateResumeCursor(context);
@@ -3218,10 +3299,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       return;
     }
 
-    if (context.turnState) {
-      context.turnState.items.push(message.message);
-    }
-
     for (const toolResult of toolResultBlocksFromUserMessage(message)) {
       const toolEntry = Array.from(context.inFlightTools.entries()).find(
         ([, tool]) => tool.itemId === toolResult.toolUseId,
@@ -3341,19 +3418,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : {}),
           };
           const existing = context.taskAgents.get(workflowTaskId);
-          context.taskAgents.set(workflowTaskId, {
-            taskId: workflowTaskId,
-            toolUseId: existing?.toolUseId ?? tool.itemId,
-            description: existing?.description,
-            subagentType: existing?.subagentType,
-            taskType: existing?.taskType ?? "local_workflow",
-            workflowName: existing?.workflowName,
-            skipTranscript: existing?.skipTranscript ?? false,
-            runHandles,
-            owningAgentId: existing?.owningAgentId,
-            model: existing?.model,
-            effort: existing?.effort,
-          });
+          setBoundedMapEntry(
+            context.taskAgents,
+            workflowTaskId,
+            {
+              taskId: workflowTaskId,
+              toolUseId: existing?.toolUseId ?? tool.itemId,
+              description: existing?.description,
+              subagentType: existing?.subagentType,
+              taskType: existing?.taskType ?? "local_workflow",
+              workflowName: existing?.workflowName,
+              skipTranscript: existing?.skipTranscript ?? false,
+              runHandles,
+              owningAgentId: existing?.owningAgentId,
+              model: existing?.model,
+              effort: existing?.effort,
+            },
+            MAX_TASK_AGENTS,
+            (id) => !context.liveTaskIds.has(id),
+          );
         }
       }
 
@@ -3414,52 +3497,55 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     // an active turn (e.g., background agent/subagent responses between user prompts).
     if (!context.turnState) {
       const turnId = TurnId.make(yield* randomUUIDv4);
-      const startedAt = yield* nowIso;
-      context.turnStartMessageIds.push(message.uuid);
-      context.turnState = {
-        turnId,
-        startedAt,
-        synthetic: true,
-        items: [],
-        assistantTextBlocks: new Map(),
-        assistantTextBlockOrder: [],
-        capturedProposedPlanKeys: new Set(),
-        latestAssistantUsage: undefined,
-        compactedSinceLatestAssistantUsage: false,
-        hasSubagents: false,
-        nextSyntheticAssistantBlockIndex: -1,
-        authenticationFailureMessage: undefined,
-        rejectedRateLimitTypes: new Set(),
-        latestAssistantRateLimited: false,
-        emittedThinkingText: false,
-        thinkingSnapshotIds: new Set(),
-      };
-      context.session = {
-        ...context.session,
-        status: "running",
-        activeTurnId: turnId,
-        updatedAt: startedAt,
-      };
-      yield* updateResumeCursor(context);
       const turnStartedStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "turn.started",
-        eventId: turnStartedStamp.eventId,
-        provider: PROVIDER,
-        createdAt: turnStartedStamp.createdAt,
-        threadId: context.session.threadId,
-        turnId,
-        payload: {},
-        providerRefs: {
-          ...nativeProviderRefs(context),
-          providerTurnId: turnId,
-        },
-        raw: {
-          source: "claude.sdk.message",
-          method: "claude/synthetic-turn-start",
+      const startedAt = turnStartedStamp.createdAt;
+      // A message can start its own turn while the lines above yield. This
+      // output then belongs to that turn. No yield between check and start.
+      if (!context.turnState) {
+        context.turnStartMessageIds.push(message.uuid);
+        context.turnState = {
+          turnId,
+          startedAt,
+          synthetic: true,
+          assistantTextBlocks: new Map(),
+          assistantTextBlockOrder: [],
+          capturedProposedPlanKeys: new Set(),
+          latestAssistantUsage: undefined,
+          compactedSinceLatestAssistantUsage: false,
+          hasSubagents: false,
+          nextSyntheticAssistantBlockIndex: -1,
+          authenticationFailureMessage: undefined,
+          rejectedRateLimitTypes: new Set(),
+          latestAssistantRateLimited: false,
+          emittedThinkingText: false,
+          thinkingSnapshotIds: new Set(),
+        };
+        context.session = {
+          ...context.session,
+          status: "running",
+          activeTurnId: turnId,
+          updatedAt: startedAt,
+        };
+        Queue.offerUnsafe(runtimeEventQueue, {
+          type: "turn.started",
+          eventId: turnStartedStamp.eventId,
+          provider: PROVIDER,
+          createdAt: turnStartedStamp.createdAt,
+          threadId: context.session.threadId,
+          turnId,
           payload: {},
-        },
-      });
+          providerRefs: {
+            ...nativeProviderRefs(context),
+            providerTurnId: turnId,
+          },
+          raw: {
+            source: "claude.sdk.message",
+            method: "claude/synthetic-turn-start",
+            payload: {},
+          },
+        });
+        yield* updateResumeCursor(context);
+      }
     }
 
     const content = message.message?.content;
@@ -3503,7 +3589,6 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           cwd: path.resolve(context.session.cwd ?? "."),
         });
       }
-      context.turnState.items.push(message.message);
       if (
         normalizeClaudeActiveTokenUsage(
           message.message.usage,
@@ -3534,7 +3619,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     if (turn && isResultForOtherTurn(message, turn)) {
       // Completing here would end the user's turn before its prompt runs. A
       // `/compact` would then compact with no turn open and leave the thread
-      // looking busy.
+      // looking busy. Output before this result was the other turn's, so it does
+      // not confirm this one.
+      if (turn.assigned) turn.assigned.confirmed = false;
       yield* Effect.logInfo("claude.turn.result-for-other-turn", {
         threadId: context.session.threadId,
         turnId: turn.turnId,
@@ -3548,7 +3635,22 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       (turn && (turn.rejectedRateLimitTypes.size > 0 || turn.latestAssistantRateLimited)
         ? "Claude usage limit reached. Send the message again once the limit resets."
         : undefined);
-    const { status, errorMessage } = resultOutcome(message, failureHint);
+    if (
+      turn?.assigned &&
+      (!turn.assigned.confirmed || !context.pinned || message.session_id !== context.querySessionId)
+    ) {
+      const reason =
+        (context.conflictingModel ? `Claude reported ${context.conflictingModel}. ` : "") +
+        "Claude did not confirm the assigned model and session after dispatch. Delivery may have occurred.";
+      yield* emitRuntimeError(context, reason);
+      yield* completeTurn(context, "failed", reason, message);
+      return;
+    }
+    const outcome = resultOutcome(message, failureHint);
+    const { status } = outcome;
+    const missing = status === "failed" && isMissingClaudeConversation(outcome.errorMessage);
+    const errorMessage = missing ? CLAUDE_CONVERSATION_MISSING_DETAIL : outcome.errorMessage;
+    if (missing) context.missingConversationReported = true;
 
     if (status === "failed") {
       yield* emitRuntimeError(context, errorMessage ?? "Claude turn failed.");
@@ -3599,7 +3701,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       if (context.workflowMemberFingerprints.get(memberTaskId) === fingerprint) {
         continue;
       }
-      context.workflowMemberFingerprints.set(memberTaskId, fingerprint);
+      setBoundedMapEntry(
+        context.workflowMemberFingerprints,
+        memberTaskId,
+        fingerprint,
+        MAX_WORKFLOW_MEMBER_FINGERPRINTS,
+      );
       const stamp = yield* makeEventStamp();
       yield* offerRuntimeEvent({
         ...base,
@@ -3680,19 +3787,26 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           },
         });
         return;
-      case "status":
+      case "status": {
+        const wasCompacting = context.turnState?.compacting;
+        if (context.turnState) context.turnState.compacting = message.status === "compacting";
         yield* offerRuntimeEvent({
           ...base,
           type: "session.state.changed",
           payload: {
             state: message.status === "compacting" ? "waiting" : "running",
-            reason: `status:${message.status ?? "active"}`,
+            reason:
+              wasCompacting && !message.status
+                ? "status:compaction-ended"
+                : `status:${message.status ?? "active"}`,
             detail: message,
           },
         });
         return;
+      }
       case "compact_boundary": {
         if (context.turnState) {
+          context.turnState.compacting = false;
           context.turnState.latestAssistantUsage = undefined;
           context.turnState.compactedSinceLatestAssistantUsage = true;
         }
@@ -3801,19 +3915,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             : context.currentEffort);
         // Remember the agent identity so every later task.* payload for this
         // taskId is self-describing (identity must survive activity retention).
-        context.taskAgents.set(message.task_id, {
-          taskId: message.task_id,
-          toolUseId: message.tool_use_id,
-          description: message.description,
-          subagentType: message.subagent_type,
-          taskType: message.task_type,
-          workflowName: message.workflow_name,
-          skipTranscript: message.skip_transcript === true,
-          runHandles: context.taskAgents.get(message.task_id)?.runHandles,
-          owningAgentId,
-          model,
-          effort,
-        });
+        setBoundedMapEntry(
+          context.taskAgents,
+          message.task_id,
+          {
+            taskId: message.task_id,
+            toolUseId: message.tool_use_id,
+            description: message.description,
+            subagentType: message.subagent_type,
+            taskType: message.task_type,
+            workflowName: message.workflow_name,
+            skipTranscript: message.skip_transcript === true,
+            runHandles: context.taskAgents.get(message.task_id)?.runHandles,
+            owningAgentId,
+            model,
+            effort,
+          },
+          MAX_TASK_AGENTS,
+          (id) => !context.liveTaskIds.has(id),
+        );
         context.liveTaskIds.add(message.task_id);
         yield* offerRuntimeEvent({
           ...base,
@@ -3877,6 +3997,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           patch.status !== undefined ? CLAUDE_TASK_PATCH_STATUS[patch.status] : undefined;
         if (status === "completed" || status === "failed" || status === "cancelled") {
           context.liveTaskIds.delete(message.task_id);
+          pruneWorkflowMemberFingerprints(context.workflowMemberFingerprints, message.task_id);
         }
         const endedAt =
           typeof patch.end_time === "number" && Number.isFinite(patch.end_time)
@@ -3901,6 +4022,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
       case "task_notification": {
         context.liveTaskIds.delete(message.task_id);
+        const linkage = taskLinkageFor(context.taskAgents, message.task_id);
+        context.taskAgents.delete(message.task_id);
+        pruneWorkflowMemberFingerprints(context.workflowMemberFingerprints, message.task_id);
         yield* emitThreadTokenUsage(
           context,
           normalizeClaudeTaskProgressTokenUsage(message.usage, context),
@@ -3920,7 +4044,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(message.usage ? { usage: message.usage } : {}),
             ...(typedUsage ? { typedUsage } : {}),
             ...(message.output_file ? { outputFile: message.output_file } : {}),
-            ...taskLinkageFor(context.taskAgents, message.task_id),
+            ...linkage,
           },
         });
         return;
@@ -3994,7 +4118,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         // by a different model.
         yield* emitRuntimeWarning(context, message.content, message);
         return;
-      // Inner protocol/UX details with no T3 surface today — consumed
+      // These protocol details have no Control Plane UI. Consume them
       // deliberately so they don't masquerade as unknown-subtype warnings.
       // `background_tasks_changed` is a roster snapshot ({tasks: [...]}); the
       // task_* lifecycle events carry the authoritative per-agent data and
@@ -4200,10 +4324,42 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     message: SDKMessage,
   ) {
+    // Only main-loop assistant output proves the actual turn model. Usage
+    // aggregates may include tools and subagents using unrelated models.
+    const assigned = context.turnState?.assigned;
+    const acceptsReport = (model: string | undefined) => {
+      if (context.expectedModel?.acceptsReport(model)) return true;
+      if (context.pinned && model) context.conflictingModel ??= model;
+      return false;
+    };
+    if (
+      message.type === "system" &&
+      (message.subtype === "model_refusal_fallback" ||
+        (message.subtype === "init" && !acceptsReport(message.model)))
+    )
+      context.pinned = false;
+    if (message.type === "assistant" && !message.parent_tool_use_id) {
+      if (!acceptsReport(message.message.model) || message.session_id !== context.querySessionId) {
+        context.pinned = false;
+      } else if (assigned) assigned.confirmed = true;
+    }
+    if (
+      assigned &&
+      hasDurableClaudeSessionId(message) &&
+      message.session_id &&
+      message.session_id !== context.querySessionId
+    )
+      context.pinned = false;
     yield* logNativeSdkMessage(context, message);
+    // A conflicting response must not redirect the next resume. Still consume
+    // the terminal result so the uncertain turn ends without a retry.
+    if (assigned && !context.pinned) {
+      if (message.type === "result") yield* handleResultMessage(context, message);
+      return;
+    }
     yield* ensureThreadId(context, message);
 
-    // Wire-only command bookkeeping has no user-facing T3 lifecycle.
+    // Wire-only command bookkeeping has no user-facing Control Plane lifecycle.
     if (sdkMessageType(message) === "command_lifecycle") {
       return;
     }
@@ -4230,9 +4386,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       case "rate_limit_event":
         yield* handleSdkTelemetryMessage(context, message);
         return;
-      // Composer prompt suggestions have no T3 surface; consumed deliberately.
+      // Composer prompt suggestions have no Control Plane surface; consumed deliberately.
       // `conversation_reset` announces a CLI-side conversation id swap
-      // (e.g. /clear); T3 keeps its own thread identity and resume cursor.
+      // (e.g. /clear); Control Plane keeps its own thread identity and resume cursor.
       case "prompt_suggestion":
       case "conversation_reset":
         return;
@@ -4284,6 +4440,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     context: ClaudeSessionContext,
     exit: Exit.Exit<void, ProviderAdapterProcessError>,
   ) {
+    context.pinned = false;
+    context.cancelPending?.();
     if (context.stopped) {
       return;
     }
@@ -4297,12 +4455,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const failures = exit.cause.reasons.flatMap((reason) =>
           Cause.isFailReason(reason) ? [reason.error] : [],
         );
-        const message = failures[0]?.detail ?? "Claude runtime stream failed.";
-        yield* emitRuntimeError(context, message, {
-          failureCount: failures.length,
-          failureTags: failures.map((failure) => failure._tag),
-        });
-        yield* completeTurn(context, "failed", message);
+        const missing = isMissingClaudeConversation(failures[0]?.cause);
+        const message = missing
+          ? CLAUDE_CONVERSATION_MISSING_DETAIL
+          : (failures[0]?.detail ?? "Claude runtime stream failed.");
+        // The CLI's result already reported this. The exit that follows is the same failure.
+        if (!missing || !context.missingConversationReported) {
+          yield* emitRuntimeError(context, message, {
+            failureCount: failures.length,
+            failureTags: failures.map((failure) => failure._tag),
+          });
+          yield* completeTurn(context, "failed", message);
+        }
       }
     } else if (context.turnState) {
       yield* completeTurn(context, "interrupted", "Claude runtime stream ended.");
@@ -4315,10 +4479,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
 
   const stopSessionInternal = Effect.fn("stopSessionInternal")(function* (
     context: ClaudeSessionContext,
-    options?: { readonly emitExitEvent?: boolean },
+    options?: { readonly emitExitEvent?: boolean; readonly reason?: "rotation" | undefined },
   ) {
     if (context.stopped) return;
 
+    context.pinned = false;
+    context.cancelPending?.();
     // Schedule process termination before any cleanup that can wait on the
     // provider. The SDK closes stdin, then escalates from SIGTERM to SIGKILL.
     yield* Effect.try({
@@ -4412,10 +4578,18 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         payload: {
           reason: "Session stopped",
           exitKind: "graceful",
+          ...(options?.reason === "rotation" ? { forRotation: true as const } : {}),
         },
         providerRefs: {},
       });
     }
+
+    context.claudeTasks.clear();
+    context.taskAgents.clear();
+    context.workflowMemberFingerprints.clear();
+    context.pendingTaskModels.clear();
+    context.inFlightTools.clear();
+    context.turns.length = 0;
 
     if (sessions.get(context.session.threadId) === context) {
       sessions.delete(context.session.threadId);
@@ -4497,14 +4671,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       const runPromise = Effect.runPromiseWith(runtimeContext);
 
       const promptQueue = yield* Queue.unbounded<PromptQueueItem>();
-      const prompt = Stream.fromQueue(promptQueue).pipe(
+      const items = Stream.fromQueue(promptQueue).pipe(
         Stream.filter((item) => item.type === "message"),
-        Stream.map((item) => item.message),
         Stream.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause) ? Stream.empty : Stream.failCause(cause),
         ),
         Stream.toAsyncIterable,
       );
+
+      const prompt: AsyncIterable<SDKUserMessage> = {
+        async *[Symbol.asyncIterator]() {
+          for await (const item of items) {
+            // The output pump remains free to process SDK control replies.
+            // No await or additional stream buffer between commit and yield.
+            if (item.handoff) {
+              item.handoff.ready();
+              if (!(await item.handoff.allowed) || !item.handoff.commit()) continue;
+            }
+            yield item.message;
+          }
+        },
+      };
 
       const pendingApprovals = new Map<ApprovalRequestId, PendingApproval>();
       const pendingUserInputs = new Map<ApprovalRequestId, PendingUserInput>();
@@ -4674,7 +4861,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           return { behavior: "cancelled" as const };
         }
 
-        // The question copy lives in @t3tools/shared/claudeCompaction because
+        // The question copy lives in @cp/shared/claudeCompaction because
         // the web client recognizes this exact text (and the "never" answer)
         // to mirror a permanent dismissal.
         const question = formatClaudeResumeCompactionQuestion({
@@ -4934,9 +5121,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         : undefined;
       const caps = getClaudeCatalogModelCapabilities(modelCatalog, modelSelection?.model);
       const descriptors = getProviderOptionDescriptors({ caps });
-      const apiModelId = modelSelection
-        ? resolveClaudeCatalogApiModelId(modelCatalog, modelSelection)
+      const expectedModel = modelSelection
+        ? bindClaudeAssignmentModel(modelCatalog, modelSelection)
         : undefined;
+      const apiModelId = expectedModel?.apiModelId;
       const initialContextWindow = selectedClaudeContextWindow(modelCatalog, modelSelection);
       const rawEffort = getModelSelectionStringOptionValue(modelSelection, "effort");
       const effort =
@@ -4969,7 +5157,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         auto: "auto",
         "full-access": "bypassPermissions",
       };
-      // A permission launch arg is folded into the mode T3 sends rather than
+      // A permission launch arg is folded into the mode Control Plane sends rather than
       // passed through: the CLI resolves both inputs together, so argv order
       // never let the user's flag win.
       const permissionMode =
@@ -5107,115 +5295,154 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         "claude.query.path_to_executable": claudeBinaryPath,
       });
 
-      const resumeFailure = () =>
-        new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "claude.account.resume",
-          detail: "Claude could not resume on the selected account.",
-        });
+      const resumeFailure = (cause?: unknown) =>
+        isMissingClaudeConversation(cause)
+          ? new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: CLAUDE_CONVERSATION_MISSING,
+              detail: CLAUDE_CONVERSATION_MISSING_DETAIL,
+            })
+          : new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "claude.account.resume",
+              detail: "Claude could not confirm the saved conversation. Send the message again.",
+            });
       if (input.verifyClaudeResume && !existingResumeSessionId) return yield* resumeFailure();
-      const queryRuntime = yield* Effect.try({
-        try: () => createQuery({ prompt, options: queryOptions }),
-        catch: (cause) =>
-          input.verifyClaudeResume
-            ? resumeFailure()
-            : new ProviderAdapterProcessError({
-                provider: PROVIDER,
-                threadId,
-                detail: "Failed to start Claude runtime session.",
-                cause,
-              }),
-      });
-      let messages: AsyncIterable<SDKMessage> = queryRuntime;
-      if (input.verifyClaudeResume) {
-        // The CLI loads the resumed conversation before replying to initialize.
-        messages = yield* Effect.tryPromise(async () => {
-          const iterator = queryRuntime[Symbol.asyncIterator]();
-          const initialized = queryRuntime.initializationResult().then(() => "ready" as const);
-          const buffered: SDKMessage[] = [];
-          let pending = iterator.next();
-          while (true) {
-            const item = await Promise.race([pending, initialized]);
-            if (item === "ready") break;
-            if (item.done || (item.value.type === "result" && item.value.is_error))
-              throw resumeFailure();
-            buffered.push(item.value);
-            pending = iterator.next();
+      // Nothing else knows about the process until it is registered, so a stop
+      // may only interrupt the resume check, which closes it.
+      const context = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const queryRuntime = yield* Effect.try({
+            try: () => createQuery({ prompt, options: queryOptions }),
+            catch: (cause) =>
+              input.verifyClaudeResume
+                ? resumeFailure()
+                : new ProviderAdapterProcessError({
+                    provider: PROVIDER,
+                    threadId,
+                    detail: "Failed to start Claude runtime session.",
+                    cause,
+                  }),
+          });
+          let messages: AsyncIterable<SDKMessage> = queryRuntime;
+          if (input.verifyClaudeResume) {
+            // The CLI loads the resumed conversation before replying to initialize.
+            const verifyResume = async () => {
+              const iterator = queryRuntime[Symbol.asyncIterator]();
+              const initialized = queryRuntime.initializationResult().then(() => "ready" as const);
+              const buffered: SDKMessage[] = [];
+              let pending = iterator.next();
+              while (true) {
+                const item = await Promise.race([pending, initialized]);
+                if (item === "ready") break;
+                if (item.done) throw new Error("Claude exited before resuming.");
+                if (item.value.type === "result" && item.value.is_error)
+                  throw new Error(resultErrorsText(item.value));
+                buffered.push(item.value);
+                pending = iterator.next();
+              }
+              return (async function* () {
+                yield* buffered;
+                const first = await pending;
+                if (first.done) return;
+                yield first.value;
+                yield* { [Symbol.asyncIterator]: () => iterator };
+              })();
+            };
+            messages = yield* restore(
+              Effect.tryPromise({ try: verifyResume, catch: resumeFailure }).pipe(
+                Effect.timeout("30 seconds"),
+              ),
+            ).pipe(
+              Effect.onError(() => Effect.sync(() => queryRuntime.close())),
+              Effect.catchTag("TimeoutError", () => Effect.fail(resumeFailure())),
+            );
           }
-          return (async function* () {
-            yield* buffered;
-            const first = await pending;
-            if (first.done) return;
-            yield first.value;
-            yield* { [Symbol.asyncIterator]: () => iterator };
-          })();
-        }).pipe(
-          Effect.timeout("30 seconds"),
-          Effect.onError(() => Effect.sync(() => queryRuntime.close())),
-          Effect.mapError(resumeFailure),
-        );
-      }
 
-      const session: ProviderSession = {
-        threadId,
-        provider: PROVIDER,
-        providerInstanceId: boundInstanceId,
-        status: "ready",
-        runtimeMode: input.runtimeMode,
-        ...(input.cwd ? { cwd: input.cwd } : {}),
-        ...(modelSelection?.model ? { model: modelSelection.model } : {}),
-        ...(threadId ? { threadId } : {}),
-        resumeCursor: {
-          ...(account ? { claudeAccountId: account.id } : {}),
-          ...(threadId ? { threadId } : {}),
-          ...(sessionId ? { resume: sessionId } : {}),
-          ...(resumeState?.resumeSessionAt ? { resumeSessionAt: resumeState.resumeSessionAt } : {}),
-          turnCount: resumeState?.turnCount ?? 0,
-          ...(resumeState?.turnStartMessageIds
-            ? { turnStartMessageIds: resumeState.turnStartMessageIds }
-            : {}),
-        },
-        createdAt: startedAt,
-        updatedAt: startedAt,
-      };
+          const session: ProviderSession = {
+            threadId,
+            provider: PROVIDER,
+            providerInstanceId: boundInstanceId,
+            status: "ready",
+            runtimeMode: input.runtimeMode,
+            ...(input.cwd ? { cwd: input.cwd } : {}),
+            ...(modelSelection?.model ? { model: modelSelection.model } : {}),
+            ...(threadId ? { threadId } : {}),
+            resumeCursor: {
+              ...(account ? { claudeAccountId: account.id } : {}),
+              ...(threadId ? { threadId } : {}),
+              ...(sessionId ? { resume: sessionId } : {}),
+              ...(resumeState?.resumeSessionAt
+                ? { resumeSessionAt: resumeState.resumeSessionAt }
+                : {}),
+              turnCount: resumeState?.turnCount ?? 0,
+              ...(resumeState?.turnStartMessageIds
+                ? { turnStartMessageIds: resumeState.turnStartMessageIds }
+                : {}),
+            },
+            createdAt: startedAt,
+            updatedAt: startedAt,
+          };
 
-      const context: ClaudeSessionContext = {
-        session,
-        startInput: input,
-        accountSettings,
-        accountEnvironment,
-        turnStartMessageIds: resumeState?.turnStartMessageIds
-          ? [...resumeState.turnStartMessageIds]
-          : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
-        promptQueue,
-        query: queryRuntime,
-        messages,
-        streamFiber: undefined,
-        startedAt,
-        basePermissionMode: permissionMode,
-        currentApiModelId: apiModelId,
-        currentEffort: effectiveEffort ?? undefined,
-        resumeSessionId: sessionId,
-        pendingApprovals,
-        pendingUserInputs,
-        turns: [],
-        inFlightTools,
-        claudeTasks,
-        taskAgents,
-        pendingTaskModels,
-        workflowMemberFingerprints,
-        liveTaskIds,
-        turnState: undefined,
-        lastKnownContextWindow: initialContextWindow,
-        lastKnownTokenUsage: undefined,
-        lastKnownTotalProcessedTokens: undefined,
-        lastAssistantUuid: resumeState?.resumeSessionAt,
-        lastThreadStartedId: undefined,
-        announcedUsageLimits: undefined,
-        stopped: false,
-      };
-      yield* Ref.set(contextRef, context);
-      sessions.set(threadId, context);
+          const context: ClaudeSessionContext = {
+            session,
+            startInput: input,
+            accountSettings,
+            accountEnvironment,
+            turnStartMessageIds: resumeState?.turnStartMessageIds
+              ? [...resumeState.turnStartMessageIds]
+              : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
+            promptQueue,
+            sends: Semaphore.makeUnsafe(1),
+            dispatchGeneration: 0,
+            querySessionId: sessionId,
+            expectedModel,
+            pinned:
+              !!apiModelId &&
+              !!sessionId &&
+              !queryOptions.fallbackModel &&
+              !Object.keys(extraArgs).some((key) =>
+                [
+                  "fallback-model",
+                  "model",
+                  "session-id",
+                  "resume",
+                  "continue",
+                  "fork-session",
+                ].includes(key),
+              ),
+            query: queryRuntime,
+            messages,
+            streamFiber: undefined,
+            startedAt,
+            basePermissionMode: permissionMode,
+            currentApiModelId: apiModelId,
+            currentEffort: effectiveEffort ?? undefined,
+            resumeSessionId: sessionId,
+            pendingApprovals,
+            pendingUserInputs,
+            turns: [],
+            inFlightTools,
+            claudeTasks,
+            taskAgents,
+            pendingTaskModels,
+            workflowMemberFingerprints,
+            liveTaskIds,
+            turnState: undefined,
+            lastKnownContextWindow: initialContextWindow,
+            lastKnownTokenUsage: undefined,
+            lastKnownTotalProcessedTokens: undefined,
+            lastAssistantUuid: resumeState?.resumeSessionAt,
+            lastThreadStartedId: undefined,
+            announcedUsageLimits: undefined,
+            stopped: false,
+          };
+          yield* Ref.set(contextRef, context);
+          sessions.set(threadId, context);
+          return context;
+        }),
+      );
+      const { session } = context;
 
       const sessionStartedStamp = yield* makeEventStamp();
       yield* offerRuntimeEvent({
@@ -5291,8 +5518,96 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
   );
 
-  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(function* (input) {
-    const context = yield* requireSession(input.threadId);
+  // Each start (including a resume of the same UUID) creates a distinct
+  // context. Never transfer readback between generations or across switches.
+  const confirmedModel = Effect.fn("claude.confirmedModel")(function* (threadId: ThreadId) {
+    const context = sessions.get(threadId);
+    if (context?.conflictingModel) return yield* refused(context.conflictingModel);
+    if (!context || !context.pinned || !context.query.getContextUsage) return undefined;
+    const { query, querySessionId, dispatchGeneration, expectedModel } = context;
+    const turnState = promptedTurn(context);
+    if (!expectedModel) return undefined;
+    const isCurrent = () =>
+      sessions.get(threadId) === context &&
+      context.query === query &&
+      context.pinned &&
+      !context.stopped &&
+      promptedTurn(context) === turnState &&
+      !turnState?.finishing &&
+      context.dispatchGeneration === dispatchGeneration &&
+      context.session.provider === PROVIDER &&
+      context.session.providerInstanceId === boundInstanceId &&
+      context.session.threadId === threadId &&
+      context.resumeSessionId === querySessionId &&
+      context.currentApiModelId === expectedModel.apiModelId;
+    if (!isCurrent()) return undefined;
+    const model = yield* Effect.tryPromise(async () => {
+      if (!firstParty(await query.initializationResult()) || !isCurrent()) return undefined;
+      return (await query.getContextUsage?.({ detail: "summary" }))?.model;
+    }).pipe(
+      Effect.timeout("10 seconds"),
+      Effect.catch(() => Effect.succeed(undefined)),
+    );
+    if (!model || !isCurrent()) return undefined;
+    if (!expectedModel.acceptsReport(model)) return yield* refused(model);
+    return {
+      model: expectedModel.slug,
+      acceptsSelection: expectedModel.acceptsSelection,
+      isCurrent,
+      instanceId: boundInstanceId,
+    };
+  });
+
+  const refused = (reported?: string) =>
+    new ProviderAdapterValidationError({
+      provider: PROVIDER,
+      operation: "sendTurn",
+      modelRefusedBeforeSend: true,
+      issue:
+        (reported ? `Claude reported ${reported}. ` : "") +
+        "Claude could not verify the assigned model, session or ownership. No work was sent.",
+    });
+
+  const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(
+    function* (input, beforeDispatch, requiredModel) {
+      const context = yield* requireSession(input.threadId);
+      return yield* context.sends.withPermit(
+        sendLocked(
+          context,
+          promptedTurn(context),
+          context.dispatchGeneration,
+          input,
+          beforeDispatch,
+          requiredModel,
+        ),
+      );
+    },
+  );
+
+  const sendLocked = Effect.fn("claude.sendLocked")(function* (
+    context: ClaudeSessionContext,
+    originalTurn: ClaudeTurnState | undefined,
+    generation: number,
+    input: ProviderSendTurnInput,
+    beforeDispatch?: Effect.Effect<boolean>,
+    requiredModel?: string,
+  ) {
+    if (
+      sessions.get(input.threadId) !== context ||
+      context.stopped ||
+      ((requiredModel !== undefined || beforeDispatch) &&
+        (promptedTurn(context) !== originalTurn || context.dispatchGeneration !== generation))
+    )
+      return yield* refused();
+    if (
+      requiredModel !== undefined &&
+      (!context.expectedModel?.acceptsSelection(requiredModel) ||
+        !context.pinned ||
+        (input.modelSelection &&
+          (input.modelSelection.instanceId !== boundInstanceId ||
+            !context.expectedModel.acceptsSelection(input.modelSelection.model))))
+    )
+      return yield* refused(context.conflictingModel);
     const modelCatalog = yield* modelCatalogEffect;
     const selectedModel =
       input.modelSelection !== undefined && input.modelSelection.instanceId === boundInstanceId
@@ -5302,23 +5617,27 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ? { ...selectedModel, model: resolveClaudeModelSlug(modelCatalog, selectedModel.model) }
       : undefined;
     if (modelSelection) {
+      if (
+        (requiredModel || context.turnState?.assigned) &&
+        resolveClaudeCatalogApiModelId(modelCatalog, modelSelection) !==
+          context.expectedModel?.apiModelId
+      )
+        return yield* refused();
       context.startInput = { ...context.startInput, modelSelection };
     }
 
     // A sendTurn while a real turn is running is a steer: the message is
     // queued into the live SDK agent loop and the work continues as the same
-    // turn — no synthetic turn boundary. Stale synthetic turns (from
-    // background agent responses between user prompts) are auto-closed
-    // instead, so they don't block the user's next turn.
-    const steeringTurnState =
-      context.turnState && context.turnState.synthetic !== true ? context.turnState : null;
-    if (context.turnState && steeringTurnState === null) {
-      yield* completeTurn(context, "completed");
-    }
+    // turn, with no synthetic turn boundary. Synthetic turns (from background
+    // agent responses between user prompts) are auto-closed instead, so they
+    // don't block the user's next turn. That waits until this message is
+    // ready to go, because one can still start during the preparation below.
+    const steeringTurnState = promptedTurn(context) ?? null;
 
     if (modelSelection?.model) {
       const apiModelId = resolveClaudeCatalogApiModelId(modelCatalog, modelSelection);
       if (context.currentApiModelId !== apiModelId) {
+        context.pinned = false;
         yield* Effect.tryPromise({
           try: () => context.query.setModel(apiModelId),
           catch: (cause) => toRequestError(input.threadId, "turn/setModel", cause),
@@ -5356,45 +5675,54 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     const turnId = steeringTurnState?.turnId ?? TurnId.make(yield* randomUUIDv4);
+    let startStamp = yield* makeEventStamp();
+    // Repeat until no synthetic turn is left. The stamp is renewed so this turn
+    // never predates the one it ended. A steer skips this: if a synthetic turn is
+    // running, the turn it was meant for is over and it is refused.
+    const endSyntheticTurn = Effect.gen(function* () {
+      if (context.turnState?.synthetic) yield* completeTurn(context, "completed");
+      startStamp = yield* makeEventStamp();
+    });
+    let start: (() => void) | undefined;
+
     if (steeringTurnState === null) {
-      const turnState: ClaudeTurnState = {
-        turnId,
-        startedAt: yield* nowIso,
-        items: [],
-        assistantTextBlocks: new Map(),
-        assistantTextBlockOrder: [],
-        capturedProposedPlanKeys: new Set(),
-        latestAssistantUsage: undefined,
-        compactedSinceLatestAssistantUsage: false,
-        hasSubagents: false,
-        nextSyntheticAssistantBlockIndex: -1,
-        authenticationFailureMessage: undefined,
-        rejectedRateLimitTypes: new Set(),
-        latestAssistantRateLimited: false,
-        emittedThinkingText: false,
-        thinkingSnapshotIds: new Set(),
-      };
+      start = () => {
+        const { eventId, createdAt } = startStamp;
+        context.turnState = {
+          turnId,
+          startedAt: createdAt,
+          assistantTextBlocks: new Map(),
+          assistantTextBlockOrder: [],
+          capturedProposedPlanKeys: new Set(),
+          latestAssistantUsage: undefined,
+          compactedSinceLatestAssistantUsage: false,
+          hasSubagents: false,
+          nextSyntheticAssistantBlockIndex: -1,
+          authenticationFailureMessage: undefined,
+          rejectedRateLimitTypes: new Set(),
+          latestAssistantRateLimited: false,
+          emittedThinkingText: false,
+          thinkingSnapshotIds: new Set(),
+        };
+        context.turnStartMessageIds.push(turnId);
+        context.session = {
+          ...context.session,
+          status: "running",
+          activeTurnId: turnId,
+          updatedAt: createdAt,
+        };
 
-      const updatedAt = yield* nowIso;
-      context.turnState = turnState;
-      context.session = {
-        ...context.session,
-        status: "running",
-        activeTurnId: turnId,
-        updatedAt,
+        Queue.offerUnsafe(runtimeEventQueue, {
+          type: "turn.started",
+          eventId,
+          provider: PROVIDER,
+          createdAt,
+          threadId: context.session.threadId,
+          turnId,
+          payload: modelSelection?.model ? { model: modelSelection.model } : {},
+          providerRefs: {},
+        });
       };
-
-      const turnStartedStamp = yield* makeEventStamp();
-      yield* offerRuntimeEvent({
-        type: "turn.started",
-        eventId: turnStartedStamp.eventId,
-        provider: PROVIDER,
-        createdAt: turnStartedStamp.createdAt,
-        threadId: context.session.threadId,
-        turnId,
-        payload: modelSelection?.model ? { model: modelSelection.model } : {},
-        providerRefs: {},
-      });
     }
 
     // Re-scan on every send: skills are added and switched off mid-session,
@@ -5422,15 +5750,108 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ),
     });
 
-    if (steeringTurnState === null) context.turnStartMessageIds.push(turnId);
+    if (steeringTurnState === null) {
+      do yield* endSyntheticTurn;
+      while (context.turnState?.synthetic);
+    }
+    // An ordinary send must not yield between these checks and start().
+    if (
+      sessions.get(input.threadId) !== context ||
+      context.stopped ||
+      (steeringTurnState &&
+        (steeringTurnState.finishing || context.turnState !== steeringTurnState)) ||
+      ((beforeDispatch || requiredModel) && context.dispatchGeneration !== generation)
+    )
+      return yield* refused();
+    const outgoing =
+      steeringTurnState === null
+        ? { ...message, uuid: turnId as NonNullable<SDKUserMessage["uuid"]> }
+        : message;
+    if (requiredModel !== undefined || beforeDispatch) {
+      const proof = requiredModel ? yield* confirmedModel(input.threadId) : undefined;
+      if (requiredModel && !proof) return yield* refused();
+      const ready = Promise.withResolvers<void>();
+      const allowed = Promise.withResolvers<boolean>();
+      const delivered = Promise.withResolvers<void>();
+      let pending = true;
+      let committed = false;
+      let refusal: ProviderAdapterValidationError | undefined;
+      const cancel = () => {
+        pending = false;
+        ready.resolve();
+        allowed.resolve(false);
+        delivered.resolve();
+      };
+      const commit = () => {
+        if (
+          !pending ||
+          sessions.get(input.threadId) !== context ||
+          context.stopped ||
+          context.dispatchGeneration !== generation ||
+          steeringTurnState?.finishing ||
+          (proof && !proof.isCurrent()) ||
+          (context.turnState ?? null) !== steeringTurnState
+        ) {
+          cancel();
+          return false;
+        }
+        pending = false;
+        committed = true;
+        context.dispatchGeneration++;
+        start?.();
+        if (proof && context.turnState) context.turnState.assigned = { confirmed: false };
+        delivered.resolve();
+        return true;
+      };
+
+      // The sender owns the permit and runs control requests. The input
+      // iterator signals demand without taking the permit or driving output.
+      context.cancelPending = cancel;
+      yield* Effect.gen(function* () {
+        if (
+          !Queue.offerUnsafe(context.promptQueue, {
+            type: "message",
+            message: proof ? { ...outgoing, session_id: context.querySessionId! } : outgoing,
+            handoff: { ready: ready.resolve, allowed: allowed.promise, commit },
+          })
+        )
+          return;
+        yield* Effect.promise(() => ready.promise);
+        if (!pending || (proof && (!proof.isCurrent() || !(yield* confirmedModel(input.threadId)))))
+          return;
+        if (beforeDispatch && !(yield* beforeDispatch)) return;
+        // commit() refuses if another one starts before Claude takes the message.
+        if (steeringTurnState === null) {
+          do yield* endSyntheticTurn;
+          while (context.turnState?.synthetic);
+        }
+        allowed.resolve(true);
+        yield* Effect.promise(() => delivered.promise);
+      }).pipe(
+        Effect.raceFirst(Effect.promise(() => delivered.promise)),
+        Effect.timeout("30 seconds"),
+        Effect.catch((error) =>
+          Effect.sync(() => {
+            if (error._tag === "ProviderAdapterValidationError") refusal = error;
+          }),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            cancel();
+            context.cancelPending = undefined;
+          }),
+        ),
+      );
+      // A timeout racing a completed handoff must never produce a refusal.
+      if (!committed) return yield* refusal ?? refused();
+    } else {
+      context.dispatchGeneration++;
+      start?.();
+      yield* Queue.offer(context.promptQueue, { type: "message", message: outgoing }).pipe(
+        Effect.mapError((cause) => toRequestError(input.threadId, "turn/start", cause)),
+      );
+    }
     yield* updateResumeCursor(context);
-    yield* Queue.offer(context.promptQueue, {
-      type: "message",
-      message:
-        steeringTurnState === null
-          ? { ...message, uuid: turnId as NonNullable<SDKUserMessage["uuid"]> }
-          : message,
-    }).pipe(Effect.mapError((cause) => toRequestError(input.threadId, "turn/start", cause)));
 
     return {
       threadId: context.session.threadId,
@@ -5468,6 +5889,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           issue: "numTurns must be an integer >= 1.",
         });
       }
+      const boundaryUnavailable = new ProviderAdapterRequestError({
+        provider: PROVIDER,
+        method: "thread/rollback",
+        detail:
+          "The exact Claude turn boundary is unavailable, possibly after compaction or recovery of older history. Start a new thread instead.",
+      });
+      if (context.turnStartMessageIds.includes(UNKNOWN_CLAUDE_TURNS))
+        return yield* boundaryUnavailable;
       if (
         context.turnStartMessageIds.length > 0 &&
         context.turnStartMessageIds.every((id) => id !== null) &&
@@ -5560,7 +5989,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       }
       const boundaries = [...context.turnStartMessageIds];
       // Older cursors did not record native boundaries. Infer them only when
-      // their T3 turn count agrees; steers must never be treated as extra turns.
+      // their Control Plane turn count agrees; steers must never be treated as extra turns.
       if (
         boundaries.every((id): boolean => id === null) &&
         boundaries.length === turnStarts.length
@@ -5579,12 +6008,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         boundaries.some((id) => id === null) ||
         (retainedCount > 0 && firstRemoved < 1)
       ) {
-        return yield* new ProviderAdapterRequestError({
-          provider: PROVIDER,
-          method: "thread/rollback",
-          detail:
-            "The exact Claude turn boundary is unavailable, possibly after compaction or recovery of older history. Start a new thread instead.",
-        });
+        return yield* boundaryUnavailable;
       }
       const rollbackAt = retainedCount > 0 ? messages[firstRemoved - 1]?.uuid : undefined;
       const retainedTurns = context.turns.slice(0, Math.max(0, context.turns.length - numTurns));
@@ -5675,9 +6099,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
   });
 
   const stopSession: ClaudeAdapterShape["stopSession"] = Effect.fn("stopSession")(
-    function* (threadId) {
+    function* (threadId, reason) {
       const context = yield* requireSession(threadId);
       yield* stopSessionInternal(context, {
+        reason,
         emitExitEvent: true,
       });
     },
@@ -5732,6 +6157,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     },
     compaction: { type: "slash-command", command: "/compact" },
     startSession,
+    confirmedModel,
     sendTurn,
     interruptTurn,
     readThread,

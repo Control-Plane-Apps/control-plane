@@ -1,3 +1,5 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { SqlitePersistenceMemory } from "./persistence/Layers/Sqlite.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type OrchestrationCommand,
@@ -7,10 +9,11 @@ import {
   type ProviderSendTurnInput,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -37,16 +40,18 @@ const makeThread = (
   activeTurnId: TurnId | null = null,
   archivedAt: string | null = null,
   deletedAt: string | null = null,
+  providerName: "codex" | "antigravity" = "codex",
 ) => ({
   id: ThreadId.make(id),
+  createdAt: updatedAt,
   archivedAt,
   deletedAt,
   interactionMode: "default" as const,
   session: {
     threadId: ThreadId.make(id),
     status,
-    providerName: "codex" as const,
-    providerInstanceId,
+    providerName,
+    providerInstanceId: ProviderInstanceId.make(providerName),
     runtimeMode: "full-access" as const,
     activeTurnId,
     lastError: null,
@@ -67,18 +72,24 @@ const makeProviderService = (liveThreadIds: ReadonlyArray<ThreadId> = []) =>
     getCapabilities: () => Effect.die("unused"),
     assertConversationRollbackSupported: () => Effect.die("unused"),
     getInstanceInfo: () => Effect.die("unused"),
+    isSessionBusy: () => Effect.succeed(false),
+    stopIdleSession: () => Effect.die("unused"),
     rollbackConversation: () => Effect.die("unused"),
     uploadFeedback: () => Effect.die("unused"),
     streamEvents: Stream.empty,
   }) satisfies ProviderService.ProviderService["Service"];
 
-const queryWithThreads = (threads: ReadonlyArray<ReturnType<typeof makeThread>>) =>
+const queryWithThreads = (
+  threads: ReadonlyArray<ReturnType<typeof makeThread>>,
+  snapshotSequence = 0,
+) =>
   ({
     getUserInputActivity: () => Effect.die("unused"),
-    getCommandReadModel: () => Effect.succeed({ threads } as never),
+    getCommandReadModel: () => Effect.succeed({ threads, snapshotSequence } as never),
   }) as unknown as ProjectionSnapshotQuery.ProjectionSnapshotQuery["Service"];
 
-const runReconciliation = (input: {
+const reconcileWithSql = (input: {
+  readonly snapshotSequence?: number;
   readonly threads: ReadonlyArray<ReturnType<typeof makeThread>>;
   readonly continueAfterRestart?: boolean;
   readonly liveThreadIds?: ReadonlyArray<ThreadId>;
@@ -89,7 +100,7 @@ const runReconciliation = (input: {
   ServerRuntimeStartup.reconcileProviderSessions.pipe(
     Effect.provideService(
       ProjectionSnapshotQuery.ProjectionSnapshotQuery,
-      queryWithThreads(input.threads),
+      queryWithThreads(input.threads, input.snapshotSequence),
     ),
     Effect.provideService(
       ProviderService.ProviderService,
@@ -100,7 +111,10 @@ const runReconciliation = (input: {
       readEvents: () => Stream.empty,
       readThreadEvents: () => Stream.empty,
       getThreadReplayStats: () => Effect.die("unused thread replay stats"),
-      dispatch: input.dispatch,
+      dispatch: (command, options) =>
+        options?.restartPreparation
+          ? options.restartPreparation.persist.pipe(Effect.andThen(() => input.dispatch(command)))
+          : input.dispatch(command),
       streamDomainEvents: Stream.empty,
       subscribeDomainEvents: Effect.succeed(Stream.empty),
       latestSequence: Effect.succeed(0),
@@ -113,6 +127,11 @@ const runReconciliation = (input: {
         NodeServices.layer,
       ),
     ),
+  );
+
+const runReconciliation = (input: Parameters<typeof reconcileWithSql>[0]) =>
+  Layer.build(SqlitePersistenceMemory).pipe(
+    Effect.flatMap((context) => reconcileWithSql(input).pipe(Effect.provide(context))),
   );
 
 it.effect("marks active running sessions that have persisted resume state", () => {
@@ -250,7 +269,7 @@ it.effect.each(
           }),
       };
 
-      yield* runReconciliation({
+      yield* reconcileWithSql({
         threads: [codex, fallback],
         continueAfterRestart: recovery === "opt-in restart",
         providerService,
@@ -274,7 +293,7 @@ it.effect.each(
                   payload.continueAfterServerUpdate === null
                 );
               }).length;
-              return clearedCount === 1;
+              return clearedCount === 2;
             }).pipe(
               Effect.flatMap((firstMarkerCleared) =>
                 firstMarkerCleared ? Deferred.succeed(continuationCleared, undefined) : Effect.void,
@@ -298,6 +317,17 @@ it.effect.each(
       );
       yield* Deferred.await(continuationSent);
       yield* Deferred.await(continuationCleared);
+      const sql = yield* SqlClient.SqlClient;
+      const receipts =
+        yield* sql`SELECT thread_id, previous_turn, resumed_turn FROM provider_restart_lineage
+        WHERE thread_created_at=${updatedAt} ORDER BY thread_id`;
+      assert.deepStrictEqual(
+        receipts.map((row) => [row.thread_id, row.previous_turn, row.resumed_turn]),
+        [
+          [codex.id, codex.session.activeTurnId, "continued-" + codex.id],
+          [fallback.id, fallbackContinuationTurnId, "continued-" + fallback.id],
+        ],
+      );
 
       assert.deepStrictEqual(
         sends.toSorted((left, right) =>
@@ -363,7 +393,7 @@ it.effect.each(
         }),
         true,
       );
-    }),
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
 
 it.effect("does not continue archived or deleted marked sessions", () => {
@@ -723,7 +753,9 @@ it.effect("does not fail startup when the live provider session inventory cannot
       subscribeDomainEvents: Effect.succeed(Stream.empty),
       latestSequence: Effect.succeed(0),
     }),
-    Effect.provide(Layer.mergeAll(NodeServices.layer, ServerSettings.layerTest())),
+    Effect.provide(
+      Layer.mergeAll(NodeServices.layer, ServerSettings.layerTest(), SqlitePersistenceMemory),
+    ),
     Effect.tap(() => Effect.sync(() => assert.equal(queried, false))),
   );
 });
@@ -999,3 +1031,190 @@ it.effect("settles failed opt-in recovery without retrying the provider turn", (
     });
   }),
 );
+
+for (const scenario of [
+  "assigned restart",
+  "assigned Neon restart",
+  "broken assignment lineage",
+  "concurrent",
+  "lost response",
+  "receipt before cleanup",
+  "stop before dispatch",
+  "persisted stop before claim",
+] as const) {
+  it.effect("restart attempt: " + scenario, () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const previous = TurnId.make("previous");
+      const neon = scenario === "assigned Neon restart";
+      const thread = makeThread(
+        "restart",
+        "running",
+        previous,
+        null,
+        null,
+        neon ? "antigravity" : "codex",
+      );
+      const recovering = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+      const attempted = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const cleared = yield* Deferred.make<void>();
+      let sends = 0;
+      const requiredModel = neon ? "gemini-4-neon-high" : "claude-opus-5-6";
+      let binding: ProviderSessionDirectory.ProviderRuntimeBinding = {
+        threadId: thread.id,
+        provider: ProviderDriverKind.make(thread.session.providerName),
+        providerInstanceId: thread.session.providerInstanceId,
+        status: "running",
+        resumeCursor: neon
+          ? { schemaVersion: 1, sessionId: "native-neon" }
+          : { threadId: thread.id },
+        runtimePayload: { activeTurnId: previous },
+      };
+      const assigned =
+        neon || scenario === "assigned restart" || scenario === "broken assignment lineage";
+      if (assigned) {
+        yield* sql`INSERT INTO projection_threads
+          (thread_id,project_id,title,model_selection_json,runtime_mode,created_at,updated_at)
+          VALUES (${thread.id},'project','Worker','{}','full-access',${updatedAt},${updatedAt})`;
+        yield* sql`INSERT INTO projection_thread_messages
+          (message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+          VALUES ('cp-agent-message:work',${thread.id},'user','work',0,${updatedAt},${updatedAt},
+            json_object('kind','agent','requiredModel',${requiredModel}))`;
+        yield* sql`INSERT INTO projection_turns
+          (thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+          VALUES (${thread.id},'root','cp-agent-message:work','interrupted',${updatedAt},'[]'),
+            (${thread.id},${previous},NULL,'running',${updatedAt},'[]')`;
+        yield* sql`INSERT INTO orchestration_events
+          (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+          VALUES (1,'start','thread',${thread.id},1,'thread.turn-start-requested',${updatedAt},
+            'client','{"messageId":"cp-agent-message:work"}','{}')`;
+        yield* sql`INSERT INTO provider_restart_attempts VALUES (${thread.id},${updatedAt},'root')`;
+        if (neon || scenario === "assigned restart")
+          yield* sql`INSERT INTO provider_restart_lineage VALUES (${thread.id},${updatedAt},'root',${previous})`;
+      }
+      let guard: Parameters<ProviderService.ProviderService["Service"]["sendTurn"]>[1];
+      const run = reconcileWithSql({
+        snapshotSequence: assigned || scenario === "persisted stop before claim" ? 1 : 0,
+        threads: [thread],
+        continueAfterRestart: true,
+        providerService: {
+          ...makeProviderService(),
+          getCapabilities: () =>
+            Effect.withFiber((fiber) => Deferred.succeed(recovering, fiber)).pipe(
+              Effect.as({
+                sessionModelSwitch: "in-session" as const,
+                promptlessTurnContinuation: !neon,
+              }),
+            ),
+          sendTurn: (input, options) =>
+            Effect.gen(function* () {
+              if (neon) assert.isTrue(Boolean(input.input) && !input.continuation);
+              guard = options;
+              sends++;
+              yield* Deferred.succeed(attempted, undefined);
+              yield* Deferred.await(release);
+              return { threadId: input.threadId, turnId: TurnId.make("resumed") };
+            }),
+        },
+        directory: {
+          getBinding: () => Effect.sync(() => Option.some(binding)),
+          upsert: (next) =>
+            Effect.gen(function* () {
+              binding = next;
+              if (sends) yield* Deferred.succeed(cleared, undefined);
+            }),
+          listBindings: () => Effect.succeed([]),
+          recordImportedTranscript: () => Effect.die("unused"),
+          getProvider: () => Effect.die("unused"),
+          listThreadIds: () => Effect.die("unused"),
+        },
+        dispatch: (command) =>
+          Effect.sync(() => {
+            if (command.type === "thread.session.set") {
+              thread.session.status = command.session.status;
+              thread.session.activeTurnId = command.session.activeTurnId;
+            }
+            return { sequence: 1 };
+          }),
+      });
+      if (assigned) {
+        yield* run;
+        const fiber = yield* Deferred.await(recovering);
+        if (neon || scenario === "assigned restart") {
+          yield* Deferred.await(attempted);
+          assert.equal(guard?.requiredModel, requiredModel);
+          assert.ok(guard?.phaseAuthorized);
+          assert.isTrue(yield* guard.phaseAuthorized);
+          yield* sql`UPDATE projection_threads SET pending_approval_count=1 WHERE thread_id=${thread.id}`;
+          assert.isFalse(yield* guard.phaseAuthorized);
+          yield* sql`UPDATE projection_threads SET pending_approval_count=0 WHERE thread_id=${thread.id}`;
+          yield* sql`INSERT INTO orchestration_events
+            (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+            VALUES (2,'stop','thread',${thread.id},2,'thread.turn-interrupt-requested',${updatedAt},
+              'client','{"turnId":"root"}','{}')`;
+          assert.isFalse(yield* guard.phaseAuthorized);
+          yield* Fiber.interrupt(fiber);
+        } else {
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.await(fiber);
+          assert.equal(sends, 0);
+        }
+        const receipts =
+          yield* sql`SELECT * FROM provider_restart_lineage WHERE previous_turn=${previous}`;
+        assert.equal(receipts.length, 0);
+        return;
+      }
+      if (scenario === "stop before dispatch" || scenario === "persisted stop before claim") {
+        // This fixture bypasses engine preparation so the atomic claim has
+        // to reject an already-projected Stop independently.
+        if (scenario === "persisted stop before claim") {
+          yield* sql`INSERT INTO orchestration_events
+            (sequence,event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+            VALUES (1,'stop','thread',${thread.id},1,'thread.session-stop-requested',${updatedAt},'client','{}','{}')`;
+        } else
+          yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at) VALUES (${thread.id},'stopped',${updatedAt})`;
+        yield* Deferred.succeed(release, undefined);
+        yield* run;
+        yield* Fiber.await(yield* Deferred.await(recovering));
+        assert.equal((yield* sql`SELECT * FROM provider_restart_attempts`).length, 0);
+        assert.equal(sends, 0);
+        return;
+      }
+      if (scenario === "receipt before cleanup") {
+        binding = {
+          ...binding,
+          status: "starting",
+          runtimePayload: {
+            continueAfterServerUpdate: previous,
+            continueAfterServerUpdatePrepared: true,
+          },
+        };
+        yield* sql`INSERT INTO provider_restart_attempts VALUES (${thread.id},${updatedAt},${previous})`;
+        yield* sql`INSERT INTO provider_restart_lineage VALUES (${thread.id},${updatedAt},${previous},'resumed')`;
+        yield* run;
+        assert.equal(sends, 0);
+        assert.deepInclude(binding.runtimePayload, { continueAfterServerUpdate: null });
+        return;
+      }
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* run;
+          yield* Deferred.await(attempted);
+          assert.equal((yield* sql`SELECT * FROM provider_restart_attempts`).length, 1);
+          if (scenario === "concurrent") {
+            yield* run;
+            yield* Deferred.succeed(release, undefined);
+            yield* Deferred.await(cleared);
+          }
+        }),
+      );
+      if (scenario === "lost response") yield* run;
+      assert.equal(sends, 1);
+      assert.equal(
+        (yield* sql`SELECT * FROM provider_restart_lineage`).length,
+        scenario === "concurrent" ? 1 : 0,
+      );
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+}

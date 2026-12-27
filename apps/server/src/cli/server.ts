@@ -1,6 +1,8 @@
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+import { ownDesktopService } from "../desktopService.ts";
 import * as NodeOS from "node:os";
 
-import { isLegacyDefaultHome, writeOwnerMarker } from "@t3tools/shared/home";
+import { isLegacyDefaultHome, writeOwnerMarker } from "@cp/shared/home";
 import * as Effect from "effect/Effect";
 import { Command, GlobalFlag } from "effect/unstable/cli";
 
@@ -32,19 +34,21 @@ export const runServerCommand = (
 ) =>
   Effect.gen(function* () {
     const logLevel = yield* GlobalFlag.LogLevel;
-    const config = yield* resolveServerConfig(flags, logLevel, options);
+    const resolved = yield* resolveServerConfig(flags, logLevel, options);
+    const platform = yield* HostProcessPlatform;
+    const config = yield* Effect.promise(() => ownDesktopService(resolved, platform));
     yield* markDefaultHomeOwner(config, NodeOS.homedir());
     return yield* runServer.pipe(Effect.provideService(ServerConfig, config));
   });
 
 export const startCommand = Command.make("start", { ...sharedServerCommandFlags }).pipe(
-  Command.withDescription("Run the T3 Code server."),
+  Command.withDescription("Run the Control Plane server."),
   Command.withHandler((flags) => runServerCommand(flags)),
 );
 
 export const serveCommand = Command.make("serve", { ...sharedServerCommandFlags }).pipe(
   Command.withDescription(
-    "Run the T3 Code server without opening a browser and print headless pairing details.",
+    "Run the Control Plane server without opening a browser and print headless pairing details.",
   ),
   Command.withHandler((flags) =>
     runServerCommand(flags, {

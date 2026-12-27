@@ -9,8 +9,8 @@ import * as Scope from "effect/Scope";
 
 import * as Electron from "electron";
 
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import { clerkFrontendApiHostnameFromPublishableKey } from "@cp/shared/relayAuth";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronProtocol from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -55,7 +55,7 @@ export class DesktopClerk extends Context.Service<
       ElectronApp.ElectronApp | ElectronWindow.ElectronWindow | Scope.Scope
     >;
   }
->()("@t3tools/desktop/app/DesktopClerk") {}
+>()("@cp/desktop/app/DesktopClerk") {}
 
 function resolveDesktopClerkFrontendApiHostname(
   publishableKey: string | undefined,

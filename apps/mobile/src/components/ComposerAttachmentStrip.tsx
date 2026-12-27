@@ -1,6 +1,6 @@
 import { SymbolView } from "../components/AppSymbol";
-import { imageMimeType } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+import { imageMimeType } from "@cp/shared/image";
+import { videoMimeType } from "@cp/shared/video";
 import { useEffect, useMemo, useState } from "react";
 import { Image, Pressable, ScrollView, View } from "react-native";
 
@@ -18,7 +18,7 @@ import { type MediaActionsSource } from "../lib/mediaActions";
 import { PresentationSource } from "./NativePresentation";
 import type { FilePreviewSource } from "./FilePreviewModal";
 import { isPdfFile } from "../lib/filePreview";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 import {
   retryComposerAttachmentUpload,
   useComposerAttachmentUploadState,
@@ -328,6 +328,12 @@ function ComposerVideoAttachment(props: {
   );
 }
 
+function composerAttachmentRemoveLabel(attachment: DraftComposerAttachment): string {
+  if (attachment.type === "image" || imageMimeType(attachment) !== null) return "Remove photo";
+  if (videoMimeType(attachment) !== null) return "Remove video";
+  return `Remove ${attachment.name}`;
+}
+
 /**
  * Attachment thumbnails used by the thread composer and the new-task draft screen.
  */
@@ -368,12 +374,17 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
               onPressDocument={props.onPressDocument}
             />
             <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={composerAttachmentRemoveLabel(attachment)}
               className="absolute h-[22px] w-[22px] items-center justify-center rounded-[11px] bg-black/55"
               style={{
                 top: removeButtonPlacement === "gutter" ? 0 : 4,
                 right: removeButtonPlacement === "gutter" ? 0 : 4,
               }}
-              hitSlop={6}
+              // 22pt button plus 11pt slop: about 44pt wide; the strip clips touches above it,
+              // so about 37pt tall.
+              hitSlop={11}
+              // Removes at once, with no confirmation.
               onPress={() => props.onRemove(attachment.id)}
             >
               <SymbolView

@@ -1,4 +1,4 @@
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+import { withRelayClientTracing } from "@cp/shared/relayTracing";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -32,12 +32,21 @@ import * as ConnectionWakeups from "./wakeups.ts";
 const RETRY_DELAYS_MS = [3_000, 4_000, 8_000, 16_000] as const;
 // A session that had been up long enough to count as stable usually dropped
 // because the network moved under it (a cellular handoff, a changed route),
-// so its first retry goes out almost at once. A session that flaps keeps the
-// normal ladder.
-const STABLE_SESSION_FIRST_RETRY_DELAY_MS = 500;
-const CONNECTION_ESTABLISHMENT_TIMEOUT = "15 seconds";
-const CONNECTION_PROBE_TIMEOUT = "15 seconds";
-const MOBILE_CONNECTION_PROBE_TIMEOUT = "3 seconds";
+// so its first retry goes out quickly. It still waits a moment so a server
+// that dropped sessions because it was overloaded is not hit again at once.
+// A session that flaps keeps the normal ladder.
+const STABLE_SESSION_FIRST_RETRY_DELAY_MS = 2_000;
+// Slow servers (a large first sync, a busy host) can take a while to finish
+// setup. Giving up early only restarts the same expensive work.
+const CONNECTION_ESTABLISHMENT_TIMEOUT = "30 seconds";
+const CONNECTION_PROBE_TIMEOUT = "25 seconds";
+// Mobile OSes routinely freeze sockets while backgrounded without delivering a
+// close event. A live socket answers a probe in well under 2 s even on poor
+// cellular; waiting longer stalls foreground resume on a dead transport.
+const MOBILE_CONNECTION_PROBE_TIMEOUT = "2 seconds";
+// A foreground wake on desktop or web skips the health check when the socket
+// has delivered a frame this recently: the transport is evidently alive.
+const WAKE_PROBE_RECENT_FRAME_MS = 10_000;
 const BACKOFF_RESET_AFTER_MS = 30_000;
 
 interface SupervisorIntent {
@@ -91,6 +100,8 @@ type EstablishmentEvent =
     }
   | { readonly _tag: "Interrupted"; readonly resetRetry: boolean }
   | { readonly _tag: "TimedOut" };
+
+type WakeProbeFailureKind = "none" | "desktop" | "mobile";
 
 function exitUnlessInterrupted<A, E, R>(
   effect: Effect.Effect<A, E, R>,
@@ -211,7 +222,7 @@ export class EnvironmentSupervisor extends Context.Service<
     readonly disconnect: Effect.Effect<void>;
     readonly retryNow: Effect.Effect<void>;
   }
->()("@t3tools/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
+>()("@cp/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
 export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   entry: ConnectionCatalogEntry,
@@ -241,9 +252,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const signals = yield* Queue.unbounded<SupervisorSignal>();
   const resetRetryState = yield* Ref.make(false);
   // Set when a foreground wake probe fails or times out: the user is actively
-  // returning to the app on a dead transport, so the follow-up reconnect skips
-  // the first backoff rung instead of sleeping.
-  const wakeProbeFailed = yield* Ref.make(false);
+  // returning to the app on a dead transport. Desktop keeps the short
+  // stable-session delay; mobile reconnects immediately once (without resetting
+  // the ladder, so repeated failures still back off).
+  const wakeProbeFailed = yield* Ref.make<WakeProbeFailureKind>("none");
+  // Set while a mobile wake probe is in flight so a dead socket that closes
+  // immediately upon probe write also gets the immediate reconnect fast-path.
+  const activeMobileWakeProbe = yield* Ref.make(false);
   const state = yield* SubscriptionRef.make<SupervisorConnectionState>(
     !initialIntent.desired
       ? availableState(initialIntent, 0)
@@ -406,7 +421,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           break;
         case "Wakeup":
           // Resume can arrive while an old handshake is stuck. Give fresh
-          // attempts a chance, but do not wait out the entire 15 s timeout.
+          // attempts a chance, but do not wait out the entire 30 s timeout.
           if (next.reason === "application-active-reconnect") return true;
           if (
             next.reason === "application-active-probe" ||
@@ -421,6 +436,13 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           break;
       }
     }
+  });
+
+  const receivedFrameRecently = Effect.fnUntraced(function* (session: RpcSession.RpcSession) {
+    if (session.lastInboundAt === undefined) return false;
+    const lastInboundAt = yield* session.lastInboundAt;
+    if (lastInboundAt === null) return false;
+    return (yield* Clock.currentTimeMillis) - lastInboundAt < WAKE_PROBE_RECENT_FRAME_MS;
   });
 
   const monitorConnectedLease = Effect.fnUntraced(function* (
@@ -449,16 +471,25 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             return true;
           }
           if (
+            next.reason === "application-active" &&
+            (yield* receivedFrameRecently(lease.session))
+          ) {
+            break;
+          }
+          if (
             next.reason === "application-active" ||
             next.reason === "application-active-probe" ||
             next.reason === "network-path-changed"
           ) {
+            const isMobileWakeProbe = next.reason !== "application-active";
+            if (isMobileWakeProbe) {
+              yield* Ref.set(activeMobileWakeProbe, true);
+            }
             const probe = yield* lease.session.probe.pipe(
               Effect.timeoutOrElse({
-                duration:
-                  next.reason !== "application-active"
-                    ? MOBILE_CONNECTION_PROBE_TIMEOUT
-                    : CONNECTION_PROBE_TIMEOUT,
+                duration: isMobileWakeProbe
+                  ? MOBILE_CONNECTION_PROBE_TIMEOUT
+                  : CONNECTION_PROBE_TIMEOUT,
                 orElse: () =>
                   Effect.fail(
                     new ConnectionTransientError({
@@ -479,8 +510,11 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                 ),
               );
               if (probeEvent._tag === "ProbeCompleted") {
+                if (isMobileWakeProbe) {
+                  yield* Ref.set(activeMobileWakeProbe, false);
+                }
                 if (Exit.isFailure(probeEvent.exit)) {
-                  yield* Ref.set(wakeProbeFailed, true);
+                  yield* Ref.set(wakeProbeFailed, isMobileWakeProbe ? "mobile" : "desktop");
                 }
                 yield* probeEvent.exit;
                 break;
@@ -488,16 +522,25 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               switch (probeEvent.signal._tag) {
                 case "DisconnectRequested":
                 case "RetryRequested":
+                  if (isMobileWakeProbe) {
+                    yield* Ref.set(activeMobileWakeProbe, false);
+                  }
                   yield* Fiber.interrupt(probe);
                   return false;
                 case "NetworkChanged":
                   if (probeEvent.signal.network === "offline") {
+                    if (isMobileWakeProbe) {
+                      yield* Ref.set(activeMobileWakeProbe, false);
+                    }
                     yield* Fiber.interrupt(probe);
                     return false;
                   }
                   break;
                 case "Wakeup":
                   if (probeEvent.signal.reason === "application-active-reconnect") {
+                    if (isMobileWakeProbe) {
+                      yield* Ref.set(activeMobileWakeProbe, false);
+                    }
                     yield* Fiber.interrupt(probe);
                     return true;
                   }
@@ -505,6 +548,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
                     probeEvent.signal.reason === "credentials-changed" &&
                     target._tag === "RelayConnectionTarget"
                   ) {
+                    if (isMobileWakeProbe) {
+                      yield* Ref.set(activeMobileWakeProbe, false);
+                    }
                     yield* Fiber.interrupt(probe);
                     return false;
                   }
@@ -713,14 +759,15 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       );
       // Consumed on every iteration so a stale marker can never leak into a
       // later, unrelated failure.
-      const failedWakeProbe = yield* Ref.getAndSet(wakeProbeFailed, false);
+      const failedWakeProbe = yield* Ref.getAndSet(wakeProbeFailed, "none");
+      const failedDuringMobileWakeProbe = yield* Ref.getAndSet(activeMobileWakeProbe, false);
+      const immediateMobileWakeReconnect =
+        failedWakeProbe === "mobile" || failedDuringMobileWakeProbe;
       const droppedStableSession = outcome.established && outcome.stable;
       if (outcome.established) {
         generation = nextGeneration;
-        if (outcome.stable) {
-          resetRetryLadder();
-          latestFailure = null;
-        }
+        latestFailure = null;
+        if (outcome.stable) resetRetryLadder();
       }
       if (outcome._tag === "Interrupted") {
         if (outcome.resetRetry) {
@@ -751,20 +798,26 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         continue;
       }
 
-      if (failedWakeProbe) {
-        // The wake probe found a dead transport while the user is returning to
-        // the app, so reconnect immediately instead of sleeping the first
-        // backoff rung. Only this first attempt skips the ladder; if it fails
-        // too, normal backoff resumes.
-        resetRetryLadder();
-        yield* setState(connectingState(yield* Ref.get(intent), generation, 1, error));
+      failureCount += 1;
+      // On mobile, a failed wake probe (or socket death while probing) means
+      // the OS silently dropped the backgrounded transport: reconnect right
+      // away once, while keeping failureCount so repeated failures back off.
+      if (immediateMobileWakeReconnect) {
+        pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
+          previousAttempt,
+          failureCount,
+          delayMs: 0,
+          reason: error.reason,
+        }));
         continue;
       }
-
-      failureCount += 1;
-      const delayMs = droppedStableSession
-        ? STABLE_SESSION_FIRST_RETRY_DELAY_MS
-        : retryDelayMs(failureCount - 1);
+      // A failed desktop wake probe means the user is returning to a dead
+      // transport, so retry after the short stable-session delay rather than
+      // the ladder rung. The ladder keeps counting so repeated failures back off.
+      const delayMs =
+        droppedStableSession || failedWakeProbe === "desktop"
+          ? Math.min(STABLE_SESSION_FIRST_RETRY_DELAY_MS, retryDelayMs(failureCount - 1))
+          : retryDelayMs(failureCount - 1);
       pendingRetry = Option.map(attemptSpan, (previousAttempt) => ({
         previousAttempt,
         failureCount,

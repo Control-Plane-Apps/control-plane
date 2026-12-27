@@ -1,22 +1,31 @@
 import {
   CommandId,
+  isProposedTask,
   ORCHESTRATION_WS_METHODS,
+  OrchestrationDispatchCommandError,
   type ClientOrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Crypto from "effect/Crypto";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
 import * as DateTime from "effect/DateTime";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
-import type { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   type EnvironmentRpcFailure,
   type EnvironmentRpcSuccess,
-  type EnvironmentRpcUnavailableError,
+  EnvironmentRpcUnavailableError,
+  isRpcClientError,
+  RECONNECT_REQUEST_GRACE_MS,
   request,
   subscribe,
 } from "../rpc/client.ts";
+import { SOCKET_LIVENESS_TIMEOUT_MS } from "../rpc/liveness.ts";
 
 type CommandType = ClientOrchestrationCommand["type"];
 type CommandOf<T extends CommandType> = Extract<ClientOrchestrationCommand, { readonly type: T }>;
@@ -43,6 +52,7 @@ export type DeleteTaskInput = CommandInput<"task.delete">;
 export type RespondToTaskProposalInput = CommandInput<"task.proposal.respond">;
 export type HandOffTaskInput = CommandInput<"task.handoff">;
 export type SetTaskIntentInput = CommandInput<"task.intent.set">;
+export type UndoAssistantTurnInput = CommandInput<"task.undo-turn">;
 export type CreateThreadInput = CommandInput<"thread.create">;
 export type DeleteThreadInput = CommandInput<"thread.delete">;
 export type ArchiveThreadInput = CommandInput<"thread.archive">;
@@ -168,7 +178,8 @@ function taskCommand<
     | "task.delete"
     | "task.proposal.respond"
     | "task.handoff"
-    | "task.intent.set",
+    | "task.intent.set"
+    | "task.undo-turn",
 >(type: T) {
   return Effect.fn(`EnvironmentCommands.${type}`)(function* (input: CommandInput<T>) {
     const metadata = yield* timestampedCommandMetadata(input);
@@ -180,6 +191,23 @@ function taskCommand<
     } as unknown as ClientOrchestrationCommand);
   }) as (input: CommandInput<T>) => CommandEffect;
 }
+
+/** The server's shell right now, waiting out a reconnect; none if it does not answer in time. */
+const readShell = Effect.fn("EnvironmentCommands.readShell")(function* (timeout: Duration.Input) {
+  // Right after a drop this can still reach the closed session, which interrupts it.
+  return yield* subscribe(
+    ORCHESTRATION_WS_METHODS.subscribeShell,
+    {},
+    { restartAfter: "250 millis" },
+  ).pipe(
+    Stream.filter((item) => item.kind === "snapshot"),
+    Stream.map((item) => item.snapshot),
+    Stream.runHead,
+    Effect.timeoutOption(timeout),
+    Effect.map(Option.flatten),
+    Effect.orElseSucceed(() => Option.none()),
+  );
+});
 
 /** The user's own task writes. Coordinators can only propose, through their MCP tool. */
 const dispatchTaskCreate = taskCommand("task.create");
@@ -196,18 +224,9 @@ export const createTask = Effect.fn("EnvironmentCommands.createTask")(function* 
     Effect.catch((failure) =>
       Effect.gen(function* () {
         // Task Sync may already have applied the task here, without a local create receipt.
-        const current = yield* subscribe(ORCHESTRATION_WS_METHODS.subscribeShell, {}).pipe(
-          Stream.filter((item) => item.kind === "snapshot"),
-          Stream.runHead,
-          Effect.timeoutOption("4 seconds"),
-          Effect.map(Option.flatten),
-          Effect.orElseSucceed(() => Option.none()),
-        );
-        if (
-          Option.isSome(current) &&
-          current.value.snapshot.tasks?.some((task) => task.id === input.taskId)
-        )
-          return { sequence: current.value.snapshot.snapshotSequence };
+        const current = yield* readShell("4 seconds");
+        if (Option.isSome(current) && current.value.tasks?.some((task) => task.id === input.taskId))
+          return { sequence: current.value.snapshotSequence };
         return yield* Effect.fail(failure);
       }),
     ),
@@ -215,9 +234,87 @@ export const createTask = Effect.fn("EnvironmentCommands.createTask")(function* 
 });
 export const updateTask = taskCommand("task.update");
 export const deleteTask = taskCommand("task.delete");
-export const respondToTaskProposal = taskCommand("task.proposal.respond");
+
+const isDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
+const isUnavailableError = Schema.is(EnvironmentRpcUnavailableError);
+const sendProposalAnswer = taskCommand("task.proposal.respond");
+
+/**
+ * How long one send of an answer may go without a response: waiting out a
+ * reconnect, then noticing that the new connection is dead too. Past that the
+ * server is connected but not answering. With one resend and a check of the
+ * task list after each, an answer settles in about 130 seconds at worst.
+ */
+const PROPOSAL_ANSWER_TIMEOUT_MS = RECONNECT_REQUEST_GRACE_MS + SOCKET_LIVENESS_TIMEOUT_MS;
+
+/**
+ * Adds or dismisses a proposed task. An answer that already took effect counts
+ * as done: its response can be lost with the connection, and a second tap is
+ * refused by the server because the proposal no longer waits. So a refused or
+ * unconfirmed answer is checked against the server's own task list, which works
+ * whatever the server's version. When that list cannot be read either, the
+ * failure says the answer may have gone through.
+ *
+ * A send that is never answered is ended, so later answers are not queued
+ * behind it. The server may still apply it, which is safe: a resend shares its
+ * command id, and only the first answer to a suggestion ever takes effect.
+ */
+export const respondToTaskProposal = Effect.fn("EnvironmentCommands.respondToTaskProposal")(
+  function* (input: RespondToTaskProposalInput) {
+    // Every send shares one command id, so the server applies it at most once.
+    const command = { ...input, ...(yield* timestampedCommandMetadata(input)) };
+    const unknown = new OrchestrationDispatchCommandError({
+      message: "This could not be confirmed, so it may have gone through. It is safe to try again.",
+    });
+    const answer = (resend: boolean): CommandEffect =>
+      sendProposalAnswer(command).pipe(
+        // Unconfirmed, the same as a session that closes mid-request.
+        Effect.timeoutOrElse({
+          duration: PROPOSAL_ANSWER_TIMEOUT_MS,
+          orElse: () => Effect.interrupt,
+        }),
+        Effect.catchCause((cause) =>
+          Effect.gen(function* () {
+            const error = Cause.squash(cause);
+            // The first send may have landed even when the second cannot go out.
+            if (!resend && isUnavailableError(error)) return yield* unknown;
+            // A session that closes mid-request fails it or interrupts it.
+            const unconfirmed = isRpcClientError(error) || Cause.hasInterruptsOnly(cause);
+            if (!unconfirmed && !isDispatchCommandError(error)) {
+              return yield* Effect.failCause(cause);
+            }
+            const shell = yield* readShell(RECONNECT_REQUEST_GRACE_MS);
+            if (Option.isSome(shell) && shell.value.tasks !== undefined) {
+              const { tasks, snapshotSequence: sequence } = shell.value;
+              const task = tasks.find((entry) => entry.id === input.taskId);
+              if (task === undefined) {
+                if (!input.accept) return { sequence };
+                return yield* new OrchestrationDispatchCommandError({
+                  message:
+                    "This suggestion was dismissed, withdrawn or deleted, so it was not added.",
+                });
+              }
+              if (!isProposedTask(task)) {
+                if (input.accept) return { sequence };
+                return yield* new OrchestrationDispatchCommandError({
+                  message:
+                    "This suggestion was already added to your tasks. Delete the task if you don't want it.",
+                });
+              }
+              if (!unconfirmed) return yield* Effect.failCause(cause);
+              if (resend) return yield* answer(false);
+            }
+            return yield* unknown;
+          }),
+        ),
+      );
+    return yield* answer(true);
+  },
+);
 export const handOffTask = taskCommand("task.handoff");
 export const setTaskIntent = taskCommand("task.intent.set");
+/** Undoes every task change the Assistant made in one turn of its thread. */
+export const undoAssistantTurn = taskCommand("task.undo-turn");
 
 export const deleteProject: (input: DeleteProjectInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.deleteProject",
@@ -402,16 +499,55 @@ export const setThreadInteractionMode: (input: SetThreadInteractionModeInput) =>
     });
   });
 
+const TURN_RESEND_DELAY_MS = 500;
+/** A reconnect over a slow link takes several round trips, so well past one request's own wait. */
+const TURN_RESEND_WINDOW_MS = 30_000;
+
+/**
+ * Sends a message. When the connection drops before the server answers, the
+ * same command goes out again on the next one: the server handles a command id
+ * once and answers a repeat with the first result, so it cannot arrive twice.
+ * A send that creates its thread is not repeated, since that is a separate step
+ * which would run again. A caller that names its own command id, like the
+ * phone's outbox, does its own retries.
+ */
 export const startThreadTurn: (input: StartThreadTurnInput) => CommandEffect = Effect.fn(
   "EnvironmentCommands.startThreadTurn",
 )(function* (input) {
   const metadata = yield* timestampedCommandMetadata(input);
-  return yield* dispatch({
+  const send = dispatch({
     ...input,
     type: "thread.turn.start",
     commandId: metadata.commandId,
     createdAt: metadata.createdAt,
   });
+  if (input.commandId !== undefined) return yield* send;
+  let giveUpAt: number | null = null;
+  const attempt: CommandEffect = send.pipe(
+    Effect.catchCause((cause) =>
+      Effect.gen(function* () {
+        const error = Cause.squash(cause);
+        // A session that closes mid-request fails it or interrupts it.
+        const unconfirmed = isRpcClientError(error) || Cause.hasInterruptsOnly(cause);
+        // Never sent at all, or refused at once: it was certainly not accepted.
+        if (!unconfirmed && giveUpAt === null) return yield* Effect.failCause(cause);
+        const now = yield* Clock.currentTimeMillis;
+        giveUpAt ??= input.bootstrap ? now : now + TURN_RESEND_WINDOW_MS;
+        // A refused repeat says nothing about the copy that was lost before it.
+        const refused = !unconfirmed && !isUnavailableError(error);
+        if (refused || now >= giveUpAt) {
+          const { target } = yield* EnvironmentSupervisor;
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId: target.environmentId,
+            message: `The connection to ${target.label} dropped, so this message may have been sent. Check the conversation before sending it again.`,
+          });
+        }
+        yield* Effect.sleep(TURN_RESEND_DELAY_MS);
+        return yield* attempt;
+      }),
+    ),
+  );
+  return yield* attempt;
 });
 
 export const interruptThreadTurn: (input: InterruptThreadTurnInput) => CommandEffect = Effect.fn(

@@ -6,7 +6,7 @@ import {
   EnvironmentId,
   FILL_PREVIEW_VIEWPORT,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { act, Profiler } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
@@ -208,6 +208,9 @@ vi.mock("./previewBridge", () => ({
   previewBridge: {
     navigate: mocks.navigate,
     pickElement: mocks.pickElement,
+    getBookmarks: () => Promise.resolve({ nodes: [] }),
+    setBookmarks: () => Promise.resolve(),
+    onGuestShortcut: () => () => {},
     pictureInPicture: {
       open: mocks.openPictureInPicture,
       close: mocks.closePictureInPicture,
@@ -219,18 +222,20 @@ vi.mock("./PreviewChromeRow", () => ({
   PreviewChromeRow: (props: {
     onSubmit: (url: string) => void;
     onPickElement?: () => void;
-    onPictureInPicture?: () => void;
-    pictureInPicture?: boolean;
     trailingActions?: {
-      props: { onNativePictureInPicture?: () => void };
+      props: {
+        onNativePictureInPicture?: () => void;
+        onFloat?: () => void;
+        floating?: boolean;
+      };
     };
   }) => {
     mocks.submittedUrl = props.onSubmit;
     mocks.toggleAnnotation = props.onPickElement ?? null;
-    mocks.togglePictureInPicture = props.onPictureInPicture ?? null;
+    mocks.togglePictureInPicture = props.trailingActions?.props.onFloat ?? null;
     mocks.toggleNativePictureInPicture =
       props.trailingActions?.props.onNativePictureInPicture ?? null;
-    mocks.pictureInPicturePressed = props.pictureInPicture ?? false;
+    mocks.pictureInPicturePressed = props.trailingActions?.props.floating ?? false;
     return null;
   },
 }));
@@ -434,6 +439,19 @@ describe("PreviewView navigation", () => {
         "http://localhost:3000/admin",
       );
     });
+  });
+
+  it("searches typed words with the default engine and keeps them out of history", async () => {
+    renderToStaticMarkup(<PreviewView threadRef={TEST_THREAD_REF} tabId="tab-1" visible />);
+
+    mocks.submittedUrl?.("boise weather");
+    await vi.waitFor(() =>
+      expect(mocks.navigate).toHaveBeenCalledWith(
+        TEST_RUNTIME_TAB_ID,
+        "https://www.google.com/search?q=boise%20weather",
+      ),
+    );
+    expect(mocks.recordVisitForThread).not.toHaveBeenCalled();
   });
 
   it("maps an empty-state localhost server onto the WSL host", async () => {

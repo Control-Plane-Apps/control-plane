@@ -7,7 +7,7 @@ import {
   MessageId,
   ThreadId,
   type AssistantCitation,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   assistantCitationsToPlainText,
   collectAssistantCitations,

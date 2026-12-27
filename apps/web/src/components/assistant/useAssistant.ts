@@ -1,13 +1,13 @@
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   findGlobalAssistantProject,
   withoutGlobalAssistant,
-} from "@t3tools/client-runtime/state/assistant-home";
+} from "@cp/client-runtime/state/assistant-home";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   type EnvironmentId,
@@ -15,7 +15,7 @@ import {
   type ProjectStatus,
   type RuntimeMode,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo, useState } from "react";
 

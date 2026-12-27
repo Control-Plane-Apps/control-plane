@@ -123,28 +123,37 @@ describe("resolveBrowserViewportLayout", () => {
     expect(
       resolveBrowserDeviceViewportLayout(
         { width: 1200, height: 900 },
-        { _tag: "freeform", width: 1180, height: 858 },
+        { _tag: "freeform", width: 1180, height: 830 },
       ),
     ).toEqual({
       canvasWidth: 1200,
       canvasHeight: 900,
       viewportX: 10,
-      viewportY: 32,
+      viewportY: 60,
       viewportWidth: 1180,
-      viewportHeight: 858,
+      viewportHeight: 830,
       viewportScale: 1,
       fillsPanel: false,
     });
   });
 
+  it("pins a smaller device page near the top instead of centering it", () => {
+    const layout = resolveBrowserDeviceViewportLayout(
+      { width: 680, height: 900 },
+      { _tag: "freeform", width: 402, height: 874 },
+    );
+    expect(layout.viewportY).toBe(60);
+    expect(layout.viewportX).toBe(10 + Math.round((660 - layout.viewportWidth) / 2));
+  });
+
   it("captures the available framed area when responsive mode is enabled", () => {
     expect(resolveResponsiveBrowserViewportSize({ width: 1200, height: 900 })).toEqual({
       width: 1180,
-      height: 858,
+      height: 830,
     });
     expect(resolveResponsiveBrowserViewportSize({ width: 1200, height: 900 }, 2)).toEqual({
       width: 590,
-      height: 429,
+      height: 415,
     });
   });
 

@@ -1,4 +1,4 @@
-import { CopyIcon, DownloadIcon, XIcon } from "lucide-react";
+import { CopyIcon, DownloadIcon, XIcon } from "~/icons";
 import { type ReactNode, useSyncExternalStore } from "react";
 import { Button } from "../ui/button";
 

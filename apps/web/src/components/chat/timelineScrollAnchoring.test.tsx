@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
+  followTimelineEnd,
   getAnchoredTurnMetrics,
   getRowBottom,
   readTimelinePosition,
@@ -174,18 +175,68 @@ describe("timeline scroll anchoring", () => {
   });
 });
 
-describe("remembered timeline positions", () => {
-  it("keeps reading positions and end-follow independent across threads and environments", () => {
-    const reading = { rowId: "message-4", offsetWithinRow: 32, scrollOffset: 932, atEnd: false };
-    const following = { rowId: "message-9", offsetWithinRow: 10, scrollOffset: 2010, atEnd: true };
-    rememberTimelinePosition("scroll-test-a:thread-1", reading);
-    rememberTimelinePosition("scroll-test-a:thread-2", following);
-    rememberTimelinePosition("scroll-test-b:thread-1", following);
-    expect(readTimelinePosition("scroll-test-a:thread-1")).toEqual(reading);
-    expect(readTimelinePosition("scroll-test-a:thread-2")).toEqual(following);
-    expect(readTimelinePosition("scroll-test-b:thread-1")).toEqual(following);
-    expect(readTimelinePosition("scroll-test-a:unvisited")).toBeUndefined();
-    rememberTimelinePosition("scroll-test-a:thread-1", following);
-    expect(readTimelinePosition("scroll-test-a:thread-1")).toEqual(following);
+describe("thread entry", () => {
+  it("retains disclosures independently of the previous reading offset", () => {
+    const position = {
+      disclosures: {
+        turns: new Set<never>(),
+        workGroups: new Set(["expanded"]),
+        spawnEntries: new Set<string>(),
+        reasoningMessages: new Set<string>(),
+        workGroupState: { scrollPositions: new Map(), expandedEntries: new Set<string>() },
+      },
+      atEnd: false,
+      scrollOffset: 932,
+    };
+    rememberTimelinePosition("a:thread", position);
+    expect(readTimelinePosition("a:thread")).toEqual({ disclosures: position.disclosures });
+    expect(readTimelinePosition("b:thread")).toBeUndefined();
+  });
+
+  it("pins a reused viewport through late measurements and cancels pending pins on navigation", () => {
+    const viewport = { scrollTop: 40, scrollHeight: 12000, clientHeight: 600 };
+    const frames = new Map<number, () => void>();
+    const listeners = new Map<string, () => void>();
+    const state = {
+      listen(key: string, callback: () => void) {
+        listeners.set(key, callback);
+        return () => listeners.delete(key);
+      },
+    };
+    const paint = () => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((callback) => callback());
+    };
+    vi.stubGlobal("requestAnimationFrame", (callback: () => void) => {
+      frames.set(1, callback);
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+    try {
+      const leave = followTimelineEnd(viewport, state, false);
+      expect(viewport.scrollTop).toBe(11400);
+      paint();
+      viewport.scrollHeight += 3200;
+      listeners.get("totalSize")?.();
+      paint();
+      expect(viewport.scrollTop).toBe(14600);
+      viewport.scrollHeight += 72;
+      listeners.get("footerSize")?.();
+      paint();
+      expect(viewport.scrollTop).toBe(14672);
+      listeners.get("totalSize")?.();
+      leave();
+      viewport.scrollTop = 8000;
+      paint();
+      expect(viewport.scrollTop).toBe(8000);
+      expect(listeners.size).toBe(0);
+      viewport.scrollHeight = 24000;
+      const stop = followTimelineEnd(viewport, state, true);
+      expect(viewport.scrollTop).toBe(23400);
+      stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

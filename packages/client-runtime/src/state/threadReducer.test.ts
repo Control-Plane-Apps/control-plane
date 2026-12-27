@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  quietMessageGroups,
+  quietPageState,
   CheckpointRef,
   CommandId,
   ComposerContextId,
@@ -10,8 +12,8 @@ import {
   ProviderInstanceId,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
-import type { OrchestrationThread } from "@t3tools/contracts";
+} from "@cp/contracts";
+import type { OrchestrationThread } from "@cp/contracts";
 
 import { applyThreadDetailEvent } from "./threadReducer.ts";
 
@@ -59,7 +61,7 @@ describe("applyThreadDetailEvent", () => {
         type: "project.created",
         payload: {
           projectId: ProjectId.make("project-1"),
-          title: "T3 Code",
+          title: "Control Plane",
           workspaceRoot: "/repo",
           repositoryIdentity: null,
           defaultModelSelection: null,
@@ -291,6 +293,68 @@ describe("applyThreadDetailEvent", () => {
   });
 
   describe("thread.meta-updated", () => {
+    it("retains a user steer after both turn markers leave the live page", () => {
+      const at = baseThread.updatedAt;
+      const turnId = TurnId.make("work");
+      const marker = {
+        id: "turn:work",
+        action: "Agent turn",
+        source: "Agent",
+        turnId,
+        threadId: "worker",
+        boardStatusId: "line",
+        at,
+      };
+      const next = {
+        revision: 0,
+        readRevision: 0,
+        decisions: [],
+        items: [],
+        activity: [],
+        history: [],
+        alertIds: [],
+        updatedAt: at,
+        activeCount: 0,
+      };
+      const result = applyThreadDetailEvent(
+        {
+          ...baseThread,
+          messages: [
+            {
+              id: MessageId.make("reply"),
+              turnId,
+              role: "assistant",
+              text: "Ready",
+              streaming: false,
+              createdAt: at,
+              updatedAt: at,
+            },
+          ],
+          quietThread: {
+            ...next,
+            activity: [marker, { id: "steer", action: "Direct steer", source: "User", at, turnId }],
+          },
+        },
+        {
+          ...baseEventFields,
+          sequence: 3,
+          occurredAt: at,
+          aggregateKind: "thread",
+          aggregateId: baseThread.id,
+          type: "thread.meta-updated",
+          payload: { threadId: baseThread.id, quietThread: next, updatedAt: at },
+        },
+      );
+      expect(result.kind).toBe("updated");
+      if (result.kind === "updated") {
+        const messages = result.thread.messages;
+        const quietThread = quietPageState(next, messages);
+        expect(quietThread.activity).toEqual([marker]);
+        expect(quietMessageGroups({ coordinator: true, quietThread, messages }).visible).toEqual(
+          messages,
+        );
+      }
+    });
     it.each(["f", null] as const)(
       "updates the active key to %s without activity",
       (activeOrderKey) => {
@@ -573,6 +637,29 @@ describe("applyThreadDetailEvent", () => {
       for (const [index, message] of messages.entries()) {
         if (message.id !== id) expect(result.thread.messages[index]).toBe(message);
       }
+    });
+
+    it("never shows a hidden Control Plane prompt", () => {
+      const result = applyThreadDetailEvent(baseThread, {
+        ...baseEventFields,
+        sequence: 6,
+        occurredAt: "2026-04-01T06:00:00.000Z",
+        aggregateKind: "thread",
+        aggregateId: ThreadId.make("thread-1"),
+        type: "thread.message-sent",
+        payload: {
+          threadId: ThreadId.make("thread-1"),
+          messageId: MessageId.make("cp-status:pulse:thread-1:1"),
+          role: "user",
+          text: "Control Plane progress check.",
+          source: { kind: "agent", threadTitle: "Control Plane", hidden: true },
+          turnId: null,
+          streaming: false,
+          createdAt: "2026-04-01T06:00:00.000Z",
+          updatedAt: "2026-04-01T06:00:00.000Z",
+        },
+      });
+      expect(result.kind).toBe("unchanged");
     });
 
     it("appends a new message", () => {
@@ -1696,6 +1783,134 @@ describe("applyThreadDetailEvent", () => {
         },
       } as any);
       expect(result.kind).toBe("unchanged");
+    });
+  });
+
+  describe("streaming allocation bounds", () => {
+    it("preserves latestTurn object identity across assistant streaming deltas", () => {
+      const turnId = TurnId.make("turn-stream");
+      const messageId = MessageId.make("msg-stream");
+      let thread: OrchestrationThread = {
+        ...baseThread,
+        session: {
+          threadId: ThreadId.make("thread-1"),
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: "2026-04-01T10:00:00.000Z",
+        },
+        latestTurn: {
+          turnId,
+          state: "running",
+          requestedAt: "2026-04-01T10:00:00.000Z",
+          startedAt: "2026-04-01T10:00:00.000Z",
+          completedAt: null,
+          assistantMessageId: messageId,
+        },
+        messages: [
+          {
+            id: MessageId.make("msg-older"),
+            role: "user",
+            text: "hi",
+            turnId,
+            streaming: false,
+            createdAt: "2026-04-01T10:00:00.000Z",
+            updatedAt: "2026-04-01T10:00:00.000Z",
+          },
+          {
+            id: messageId,
+            role: "assistant",
+            text: "Hel",
+            turnId,
+            streaming: true,
+            createdAt: "2026-04-01T10:00:00.000Z",
+            updatedAt: "2026-04-01T10:00:00.000Z",
+          },
+        ],
+      };
+      const initialLatestTurn = thread.latestTurn;
+      const result = applyThreadDetailEvent(thread, {
+        ...baseEventFields,
+        sequence: 20,
+        occurredAt: "2026-04-01T10:00:01.000Z",
+        aggregateKind: "thread",
+        aggregateId: ThreadId.make("thread-1"),
+        type: "thread.message-sent",
+        payload: {
+          threadId: ThreadId.make("thread-1"),
+          messageId,
+          role: "assistant",
+          text: "lo!",
+          turnId,
+          streaming: true,
+          createdAt: "2026-04-01T10:00:00.000Z",
+          updatedAt: "2026-04-01T10:00:01.000Z",
+        },
+      });
+      expect(result.kind).toBe("updated");
+      if (result.kind === "updated") {
+        expect(result.thread.latestTurn).toBe(initialLatestTurn);
+        expect(result.thread.messages[1]?.text).toBe("Hello!");
+      }
+    });
+
+    it("supersedes earlier context-window updates for the same turn on the fast path", () => {
+      const turn1 = TurnId.make("turn-1");
+      const turn2 = TurnId.make("turn-2");
+      let thread = baseThread;
+      const pushActivity = (
+        sequence: number,
+        id: string,
+        kind: string,
+        turnId: TurnId,
+        payload: Record<string, unknown>,
+      ) => {
+        const res = applyThreadDetailEvent(thread, {
+          ...baseEventFields,
+          sequence,
+          occurredAt: `2026-04-01T10:00:${String(sequence).padStart(2, "0")}.000Z`,
+          aggregateKind: "thread",
+          aggregateId: ThreadId.make("thread-1"),
+          type: "thread.activity-appended",
+          payload: {
+            threadId: ThreadId.make("thread-1"),
+            activity: {
+              id: EventId.make(id),
+              tone: "info",
+              kind,
+              summary: id,
+              payload,
+              turnId,
+              sequence,
+              createdAt: `2026-04-01T10:00:${String(sequence).padStart(2, "0")}.000Z`,
+            },
+          },
+        });
+        expect(res.kind).toBe("updated");
+        if (res.kind === "updated") thread = res.thread;
+      };
+
+      pushActivity(1, "cw-t1-a", "context-window.updated", turn1, {
+        usedTokens: 100,
+        maxTokens: 1000,
+      });
+      pushActivity(2, "tool-1", "file-edit", turn1, {});
+      pushActivity(3, "cw-t1-b", "context-window.updated", turn1, {
+        usedTokens: 200,
+        maxTokens: 1000,
+      });
+      pushActivity(4, "cw-t1-c", "context-window.updated", turn1, {
+        usedTokens: 300,
+        maxTokens: 1000,
+      });
+      pushActivity(5, "cw-t2-a", "context-window.updated", turn2, {
+        usedTokens: 400,
+        maxTokens: 1000,
+      });
+
+      expect(thread.activities.map((a) => a.id)).toEqual(["tool-1", "cw-t1-c", "cw-t2-a"]);
     });
   });
 });

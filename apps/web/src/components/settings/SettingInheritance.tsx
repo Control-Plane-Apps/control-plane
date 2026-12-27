@@ -2,8 +2,8 @@ import {
   DEFAULT_SERVER_SETTINGS,
   resolveEnvironmentMachineKind,
   type ServerSettings,
-} from "@t3tools/contracts";
-import { CheckIcon, LayersIcon } from "lucide-react";
+} from "@cp/contracts";
+import { CheckIcon, LayersIcon } from "~/icons";
 import * as Equal from "effect/Equal";
 
 import { cn } from "../../lib/utils";

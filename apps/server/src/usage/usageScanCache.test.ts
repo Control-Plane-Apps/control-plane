@@ -1,9 +1,15 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  USAGE_SCAN_CACHE_NDJSON_VERSION,
   decodeScanCache,
+  decodeScanCacheFilePayload,
+  decodeScanCacheLineMeta,
   dedupeWithinFile,
   encodeScanCache,
+  encodeScanCacheFileLine,
+  encodeScanCacheHeaderLine,
+  encodeScanCacheSourceLine,
   pruneScanCache,
   type CachedFile,
   type ScanCache,
@@ -185,6 +191,150 @@ describe("scan cache round trip", () => {
 
     const restored = decodeScanCache(JSON.parse(JSON.stringify(poisoned)));
     expect(restored.has("/a.jsonl")).toBe(false);
+  });
+});
+
+describe("v4 NDJSON scan cache line codecs", () => {
+  it("round-trips header, source, and file lines across all providers", () => {
+    expect(decodeScanCacheLineMeta(encodeScanCacheHeaderLine())).toEqual({
+      kind: "header",
+      version: USAGE_SCAN_CACHE_NDJSON_VERSION,
+    });
+    expect(
+      decodeScanCacheLineMeta(
+        encodeScanCacheSourceLine("claude\0/home/u/.claude/projects", {
+          dir: "/home/u/.claude/projects",
+          volumeId: "dev:123",
+        }),
+      ),
+    ).toEqual({
+      kind: "source",
+      id: "claude\0/home/u/.claude/projects",
+      source: { dir: "/home/u/.claude/projects", volumeId: "dev:123" },
+    });
+
+    const entries: Array<[string, CachedFile]> = [
+      [
+        "/claude.jsonl",
+        {
+          size: 512,
+          mtimeMs: 1_786_000_050_000,
+          provider: "claude",
+          records: [
+            record({ timestampMs: 1_786_000_000_000, dedupeKey: "msg_1:req_1" }),
+            record({
+              timestampMs: 1_786_000_012_000,
+              model: "claude-opus-5",
+              dedupeKey: "msg_2:req_2",
+            }),
+          ],
+          tailRecords: [record({ timestampMs: 1_786_000_020_000, dedupeKey: null })],
+          position: position(),
+        },
+      ],
+      [
+        "/codex.jsonl",
+        {
+          size: 256,
+          mtimeMs: 1_786_000_090_000,
+          provider: "codex",
+          records: [
+            record({
+              provider: "codex",
+              model: "gpt-5.2-codex",
+              timestampMs: 1_786_000_030_000,
+              dedupeKey: null,
+            }),
+          ],
+          tailRecords: [],
+          position: position({
+            codexState: {
+              model: "gpt-5.2-codex",
+              sessionId: "sess-1",
+              lastUsageSignature: '{"input_tokens":10}',
+              sawSessionMeta: true,
+              suppressingForkCopies: false,
+              forkCopyAnchorMs: 0,
+            },
+          }),
+        },
+      ],
+      [
+        "/grok/updates.jsonl",
+        {
+          size: 128,
+          mtimeMs: 1_786_000_100_000,
+          provider: "grok",
+          records: [],
+          tailRecords: [
+            record({
+              provider: "grok",
+              model: "grok-4.5-build",
+              timestampMs: 1_786_000_000_000.5,
+              reportedCostUsd: 0.42,
+              dedupeKey: "g:1",
+            }),
+          ],
+          position: position({ resumeOffset: 0, guardLength: 0, guardHash: 0 }),
+        },
+      ],
+      [
+        "/empty.jsonl",
+        {
+          size: 10,
+          mtimeMs: 1_786_000_110_000,
+          provider: "claude",
+          records: [],
+          tailRecords: [],
+          position: position({ resumeOffset: 10, guardLength: 10, guardHash: 7 }),
+        },
+      ],
+    ];
+
+    for (const [filePath, original] of entries) {
+      const encoded = encodeScanCacheFileLine(filePath, original);
+      const buf = Buffer.from(encoded.line, "utf8");
+      expect(buf.byteLength).toBe(encoded.lineByteLength);
+      expect(buf[encoded.tabByteOffset]).toBe(0x09);
+
+      const metaStr = buf.subarray(0, encoded.tabByteOffset).toString("utf8");
+      const payloadStr = buf.subarray(encoded.tabByteOffset + 1).toString("utf8");
+
+      const decodedMeta = decodeScanCacheLineMeta(metaStr);
+      expect(decodedMeta?.kind).toBe("file");
+      if (decodedMeta?.kind !== "file") continue;
+      expect(decodedMeta.meta).toEqual(encoded.meta);
+
+      const decodedEntry = decodeScanCacheFilePayload(decodedMeta.meta, payloadStr);
+      expect(decodedEntry).toEqual(original);
+    }
+  });
+
+  it("rejects malformed metadata and payloads", () => {
+    expect(decodeScanCacheLineMeta("not json")).toBeNull();
+    expect(decodeScanCacheLineMeta('{"k":"h","v":3}')).toEqual({ kind: "header", version: 3 });
+    // Inconsistent min/max vs recordCount
+    expect(
+      decodeScanCacheLineMeta(
+        JSON.stringify({ k: "f", p: "/a", pr: "claude", s: 1, m: 1, n: 0, min: 10, max: 10 }),
+      ),
+    ).toBeNull();
+    expect(
+      decodeScanCacheLineMeta(
+        JSON.stringify({ k: "f", p: "/a", pr: "claude", s: 1, m: 1, n: 2, min: 20, max: 10 }),
+      ),
+    ).toBeNull();
+
+    const encoded = encodeScanCacheFileLine("/a.jsonl", {
+      size: 10,
+      mtimeMs: 100,
+      provider: "claude",
+      records: [record()],
+      tailRecords: [],
+      position: position(),
+    });
+    expect(decodeScanCacheFilePayload(encoded.meta, "{not valid json")).toBeNull();
+    expect(decodeScanCacheFilePayload(encoded.meta, JSON.stringify({ o: "bad" }))).toBeNull();
   });
 });
 

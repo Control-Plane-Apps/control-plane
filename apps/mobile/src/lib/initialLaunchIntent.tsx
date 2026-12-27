@@ -2,6 +2,7 @@ import { createContext, useContext } from "react";
 import { extractAgentNotificationDeepLink } from "../features/agent-awareness/notificationPayload";
 import { notificationRequestData } from "../features/push/notificationRequestData";
 import { controlPlanePushData, routeForPushResponse } from "../features/push/notificationRouting";
+import { mobileScheme } from "./mobileScheme";
 import { shouldHandleAppLink } from "./appLinking";
 
 export type LaunchIntent = "pending" | "target" | "default" | "none";
@@ -23,7 +24,7 @@ interface LaunchNotificationResponse {
 
 /** An in-app path ("/threads/a/b") as a URL the navigator's linking config accepts. */
 function appUrl(path: string): string {
-  return `t3code:/${path.startsWith("/") ? path : `/${path}`}`;
+  return `${mobileScheme}:/${path.startsWith("/") ? path : `/${path}`}`;
 }
 
 /** Where a notification tap lands, or null when it has no screen of its own. */
@@ -50,7 +51,7 @@ export function resolveInitialLaunch(
   if (target !== null) return { url: appUrl(target), intent: "target" };
   return {
     url: assistant
-      ? `t3code://threads/${encodeURIComponent(assistant.environmentId)}/${encodeURIComponent(assistant.threadId)}`
+      ? `${mobileScheme}://threads/${encodeURIComponent(assistant.environmentId)}/${encodeURIComponent(assistant.threadId)}`
       : null,
     intent: "default",
   };
@@ -82,4 +83,41 @@ export function decideInitialLaunch(input: {
     return null;
   }
   return launch;
+}
+
+// Give a local read a short head start, never a network round trip. This
+// budget runs inside the existing launch cap and does not reset on route churn.
+export const LAUNCH_CACHE_BUDGET_MS = 250;
+
+export const LaunchFeedReady = createContext<
+  ((environmentId: string, threadId: string) => void) | null
+>(null);
+
+export function launchThread(url: string | null) {
+  const match = url?.match(
+    /^(?:controlplane|t3code)(?:-dev|-preview)?:\/\/threads\/([^/?#]+)\/([^/?#]+)\/?(?:[?#].*)?$/,
+  );
+  if (!match?.[1] || !match[2]) return null;
+  try {
+    const environmentId = decodeURIComponent(match[1]);
+    const threadId = decodeURIComponent(match[2]);
+    if ([environmentId, threadId].some((id) => !id || id.trim() !== id || id.includes("\u0000")))
+      return null;
+    return { environmentId, threadId };
+  } catch {
+    return null;
+  }
+}
+
+export function launchCachePending(input: {
+  readonly catalogPending: boolean;
+  readonly shellPending: boolean;
+  readonly hasShell: boolean;
+  readonly threadPending: boolean;
+  readonly expired: boolean;
+}) {
+  return (
+    !input.expired &&
+    (input.catalogPending || (!input.hasShell && input.shellPending) || input.threadPending)
+  );
 }

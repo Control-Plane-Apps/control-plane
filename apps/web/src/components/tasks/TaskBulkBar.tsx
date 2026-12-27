@@ -1,4 +1,4 @@
-import { XIcon } from "lucide-react";
+import { XIcon } from "~/icons";
 import type { ComponentProps } from "react";
 
 import { Button, buttonVariants } from "../ui/button";

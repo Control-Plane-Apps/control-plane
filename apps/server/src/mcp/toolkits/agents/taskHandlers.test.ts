@@ -15,7 +15,7 @@ import {
   type AssistantSettings,
   type OrchestrationCommand,
   type Task,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -41,6 +41,7 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import { setTaskAuthority } from "../../../reach/taskAuthority.ts";
 import {
   planTaskReorder,
@@ -198,6 +199,7 @@ const useAssistant = (patch: Partial<AssistantSettings>) => {
 };
 
 const TestLayer = AgentsToolkitHandlersLive.pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
   Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(
@@ -213,7 +215,7 @@ const TestLayer = AgentsToolkitHandlersLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-task-tools-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-task-tools-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),
@@ -1554,6 +1556,46 @@ describe("proposals: withdraw, edit, add and dismiss", () => {
         );
         expect(respond.tag).toBe("TaskAccessDeniedError");
         expect(respond.message).toMatch(/withdraw it with cp_task_delete/);
+      }),
+    ),
+  );
+
+  it.effect("answering a suggestion already added says so and leaves the one task as it is", () =>
+    run(
+      Effect.gen(function* () {
+        const proposed = yield* tools.propose(ACME_COORD, { title: "Confirm the copy" });
+        const answer = (accept: boolean) =>
+          dispatch({
+            type: "task.proposal.respond",
+            commandId: cid(),
+            taskId: proposed.task.id,
+            accept,
+            createdAt: SEEDED_AT,
+          });
+        yield* answer(true);
+        const added = yield* storedTask(proposed.task.id);
+        expect((yield* errorOf(answer(true))).message).toMatch(/already added/);
+        expect((yield* errorOf(answer(false))).message).toMatch(/already added/);
+        expect(yield* storedTask(proposed.task.id)).toEqual(added);
+      }),
+    ),
+  );
+
+  it.effect("adding a dismissed suggestion says it is gone and adds nothing", () =>
+    run(
+      Effect.gen(function* () {
+        const proposed = yield* tools.propose(ACME_COORD, { title: "Confirm the copy" });
+        const answer = (accept: boolean) =>
+          dispatch({
+            type: "task.proposal.respond",
+            commandId: cid(),
+            taskId: proposed.task.id,
+            accept,
+            createdAt: SEEDED_AT,
+          });
+        yield* answer(false);
+        expect((yield* errorOf(answer(true))).message).toMatch(/dismissed, withdrawn or deleted/);
+        expect(yield* storedTask(proposed.task.id)).toBeUndefined();
       }),
     ),
   );

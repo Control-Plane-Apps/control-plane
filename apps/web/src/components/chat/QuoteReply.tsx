@@ -1,4 +1,4 @@
-import { ReplyIcon } from "lucide-react";
+import { ReplyIcon } from "~/icons";
 import { memo } from "react";
 
 import { cn } from "~/lib/utils";

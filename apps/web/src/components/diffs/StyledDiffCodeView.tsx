@@ -277,6 +277,8 @@ type StyledDiffCodeViewProps<LAnnotation> = (
    * to restyle chrome the viewer owns — such as replacing its per-file line counts.
    */
   readonly unsafeCSSExtra?: string;
+  /** Unscaled row geometry for a surface whose CSS changes line or file header height. */
+  readonly rowMetrics?: { readonly lineHeight: number; readonly diffHeaderHeight: number };
 };
 
 /** The shared web CodeView surface: app styling and virtualized geometry stay paired here. */
@@ -285,6 +287,7 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
   viewerRef,
   className,
   unsafeCSSExtra,
+  rowMetrics,
   ...props
 }: StyledDiffCodeViewProps<LAnnotation>) {
   const scale = useClientSettings((settings) => workbenchTextScale(settings.fontSizeInterface));
@@ -306,8 +309,8 @@ export function StyledDiffCodeView<LAnnotation = undefined>({
             ? `${DIFF_VIEW_UNSAFE_CSS}\n${unsafeCSSExtra}`
             : DIFF_VIEW_UNSAFE_CSS,
           itemMetrics: {
-            lineHeight: 20 * scale,
-            diffHeaderHeight: 32 * scale,
+            lineHeight: (rowMetrics?.lineHeight ?? 20) * scale,
+            diffHeaderHeight: (rowMetrics?.diffHeaderHeight ?? 32) * scale,
             hunkSeparatorHeight: 24 * scale,
             // Pierre uses its general file spacing as a fallback in expanded-file layout paths.
             // Keep it zero alongside the explicit paddingTop or expanding the first file can

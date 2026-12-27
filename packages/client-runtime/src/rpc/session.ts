@@ -3,7 +3,7 @@ import {
   type ServerConfigStreamEvent,
   WsSubscribeServerConfigRpc,
   WS_METHODS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -24,6 +24,7 @@ import * as RpcClientError from "effect/unstable/rpc/RpcClientError";
 import * as RpcSerialization from "effect/unstable/rpc/RpcSerialization";
 import * as Socket from "effect/unstable/socket/Socket";
 
+import { makeSocketLiveness } from "./liveness.ts";
 import { makeWsRpcProtocolClient, type WsRpcProtocolClient } from "./protocol.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
 import type {
@@ -50,9 +51,20 @@ export interface RpcSession {
   readonly subscribeServerConfig: (
     input: ServerConfigSubscriptionInput,
   ) => ServerConfigSubscription;
+  /**
+   * Resolves once the server accepts the upgrade. A bearer upgrade that got no
+   * answer in time fails with reason "timeout", a refused one with "transport".
+   * The socket is closed before this fails. Test doubles can omit it.
+   */
+  readonly opened?: Effect.Effect<void, ConnectionAttemptError>;
   readonly ready: Effect.Effect<void, ConnectionAttemptError>;
   readonly probe: Effect.Effect<void, ConnectionAttemptError>;
   readonly closed: Effect.Effect<never, ConnectionAttemptError>;
+  /**
+   * Clock time of the last frame received on this session's socket, or null
+   * before it opens. Optional so test doubles can omit it.
+   */
+  readonly lastInboundAt?: Effect.Effect<number | null>;
 }
 
 export interface RpcSessionOptions {
@@ -69,7 +81,7 @@ export class RpcSessionFactory extends Context.Service<
       connection: PreparedConnection,
     ) => Effect.Effect<RpcSession, ConnectionAttemptError, Scope.Scope>;
   }
->()("@t3tools/client-runtime/rpc/session/RpcSessionFactory") {}
+>()("@cp/client-runtime/rpc/session/RpcSessionFactory") {}
 
 type InitialConfigError = Effect.Error<
   ReturnType<WsRpcProtocolClient[typeof WS_METHODS.serverGetConfig]>
@@ -172,6 +184,8 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
 
     const connected = yield* Deferred.make<void>();
     const disconnected = yield* Deferred.make<never, ConnectionTransientError>();
+    const upgrade = connection.socketUpgrade;
+    let upgradeTimedOut = false;
     const hooks = RpcClient.ConnectionHooks.of({
       onConnect: Deferred.succeed(connected, undefined).pipe(Effect.asVoid),
       onDisconnect: Deferred.isDone(connected).pipe(
@@ -179,7 +193,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
           Deferred.fail(
             disconnected,
             new ConnectionTransientErrorClass({
-              reason: "transport",
+              reason: upgradeTimedOut ? "timeout" : "transport",
               detail: `${
                 wasConnected
                   ? `${connection.label} disconnected.`
@@ -191,9 +205,36 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Effect.asVoid,
       ),
     });
-    const socketLayer = Socket.layerWebSocket(connection.socketUrl, {
+    const liveness = yield* Socket.makeWebSocket(connection.socketUrl, {
       openTimeout: SOCKET_OPEN_TIMEOUT,
-    }).pipe(Layer.provide(Layer.succeed(Socket.WebSocketConstructor, webSocketConstructor)));
+    }).pipe(
+      Effect.provideService(
+        Socket.WebSocketConstructor,
+        upgrade === undefined
+          ? webSocketConstructor
+          : (url) =>
+              webSocketConstructor(url, {
+                headers: { authorization: `Bearer ${upgrade.bearerToken}` },
+              }),
+      ),
+      Effect.map((socket) =>
+        upgrade === undefined
+          ? socket
+          : Socket.make({
+              reader: socket.reader.pipe(
+                Effect.tapError(({ reason }) =>
+                  Effect.sync(() => {
+                    upgradeTimedOut =
+                      reason._tag === "SocketOpenError" && reason.kind === "Timeout";
+                  }),
+                ),
+              ),
+              writer: socket.writer,
+            }),
+      ),
+      Effect.flatMap((socket) => makeSocketLiveness(socket)),
+    );
+    const socketLayer = Layer.succeed(Socket.Socket, liveness.socket);
     const protocolLayer = Layer.effect(
       RpcClient.Protocol,
       RpcClient.makeProtocolSocket({
@@ -384,6 +425,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       client: protocolClient,
       initialConfig,
       subscribeServerConfig,
+      opened: Effect.raceFirst(Deferred.await(connected), Deferred.await(disconnected)),
       ready: Deferred.await(connected).pipe(
         Effect.andThen(initialConfig),
         Effect.asVoid,
@@ -394,6 +436,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Deferred.await(disconnected),
         Deferred.await(configSubscriptionClosed),
       ),
+      lastInboundAt: liveness.lastInboundAt,
     } satisfies RpcSession;
   });
 

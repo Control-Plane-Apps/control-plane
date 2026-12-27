@@ -3,7 +3,7 @@ import type {
   DeviceServiceState,
   DeviceSummary,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   ChevronLeft,
   Home,
@@ -14,7 +14,7 @@ import {
   Smartphone,
   Square,
   X,
-} from "lucide-react";
+} from "~/icons";
 import { useEffect, useMemo, useState } from "react";
 
 import { usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";

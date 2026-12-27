@@ -1,4 +1,4 @@
-import { AuthSessionId, ThreadId, type AuthEnvironmentScope } from "@t3tools/contracts";
+import { AuthSessionId, ThreadId, type AuthEnvironmentScope } from "@cp/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -55,7 +55,7 @@ describe("persistence error correlation", () => {
         WHERE session_id = ${sessionId}
       `;
 
-      const decodeError = yield* Effect.flip(sessions.listActive({ now }));
+      const decodeError = yield* Effect.flip(sessions.listActive({ expiresAfter: now }));
       assert.instanceOf(decodeError, PersistenceErrors.PersistenceDecodeError);
       assert.deepStrictEqual(decodeError.correlation, { sessionId });
       assert.equal(

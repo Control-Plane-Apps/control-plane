@@ -1,4 +1,4 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
@@ -74,6 +74,7 @@ export class EnvironmentRegistry extends Context.Service<
     readonly start: Effect.Effect<void>;
     readonly register: (
       registration: ConnectionRegistration,
+      renameFrom?: ConnectionCatalogEntry,
     ) => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
     readonly registerPlatform: (registration: PrimaryConnectionRegistration) => Effect.Effect<void>;
     readonly reconcilePlatform: (
@@ -140,7 +141,7 @@ export class EnvironmentRegistry extends Context.Service<
       stream: Stream.Stream<A, E, R>,
     ) => Stream.Stream<A, E, Exclude<R, EnvironmentSupervisor.EnvironmentSupervisor>>;
   }
->()("@t3tools/client-runtime/connection/registry/EnvironmentRegistry") {}
+>()("@cp/client-runtime/connection/registry/EnvironmentRegistry") {}
 
 interface EnvironmentServiceScope {
   readonly entry: ConnectionCatalogEntry;
@@ -368,8 +369,11 @@ export const make = Effect.gen(function* () {
       Stream.fromEffect(SubscriptionRef.get(entries)),
       SubscriptionRef.changes(entries),
     ).pipe(
-      Stream.map((current) => Option.fromUndefinedOr(current.get(environmentId))),
-      Stream.changes,
+      // By reference: pairing the same machine again replaces its connection with
+      // an equal entry, and followers must move to the new one.
+      Stream.map((current) => current.get(environmentId)),
+      Stream.changesWith((previous, next) => previous === next),
+      Stream.map(Option.fromUndefinedOr),
       Stream.switchMap(
         Option.match({
           onNone: () => Stream.empty,
@@ -436,17 +440,23 @@ export const make = Effect.gen(function* () {
 
   const register = Effect.fn("EnvironmentRegistry.register")(function* (
     registration: ConnectionRegistration,
+    renameFrom?: ConnectionCatalogEntry,
   ) {
     const registered = connectionRegistrationCatalogEntry(registration);
     const environmentId = registered.target.environmentId;
     yield* withLeaseLock(
       environmentId,
       Effect.gen(function* () {
-        if ((yield* Ref.get(platformEnvironmentIds)).has(environmentId)) {
-          return;
-        }
-        // Editing a saved environment must preserve its disabled state.
+        const platformManaged = (yield* Ref.get(platformEnvironmentIds)).has(environmentId);
         const previous = (yield* SubscriptionRef.get(entries)).get(environmentId);
+        if (renameFrom !== undefined && (platformManaged || previous !== renameFrom)) {
+          return yield* new Persistence.ConnectionPersistenceError({
+            operation: "register-connection",
+            message: "The saved environment changed. Reopen Rename and try again.",
+          });
+        }
+        if (platformManaged) return;
+        // Editing a saved environment must preserve its disabled state.
         const entry: ConnectionCatalogEntry =
           previous === undefined
             ? registered
@@ -472,12 +482,25 @@ export const make = Effect.gen(function* () {
             ),
           );
         }
-        yield* registrations.register(registration);
+        yield* registrations.register(registration, renameFrom !== undefined);
         yield* Ref.update(persistedTargetsByEnvironment, (current) => {
           const next = new Map(current);
           next.set(environmentId, registration.target);
           return next;
         });
+        if (renameFrom !== undefined) {
+          // Like setEnabled, keep the current session and its streams alive.
+          const lease = (yield* SubscriptionRef.get(serviceScopes)).get(environmentId);
+          if (lease !== undefined) {
+            yield* SubscriptionRef.update(serviceScopes, (current) =>
+              new Map(current).set(environmentId, { ...lease, entry }),
+            );
+          }
+          yield* SubscriptionRef.update(entries, (current) =>
+            new Map(current).set(environmentId, entry),
+          );
+          return;
+        }
         yield* installEntryLocked(entry);
       }),
     );

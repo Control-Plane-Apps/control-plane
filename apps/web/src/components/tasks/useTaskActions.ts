@@ -9,14 +9,18 @@ import type {
   TaskLinks,
   TaskPatch,
   TaskRecurrence,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { useMemo } from "react";
+} from "@cp/client-runtime/state/runtime";
+import { useMemo, useSyncExternalStore } from "react";
 
-import type { HandoffDelivery } from "@t3tools/client-runtime/state/projects";
+import {
+  proposalAnswers,
+  type HandoffDelivery,
+  type PendingProposalAnswers,
+} from "@cp/client-runtime/state/projects";
 import { randomUUID } from "~/lib/utils";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -120,8 +124,10 @@ export function useTaskActions(environmentId: EnvironmentId | null) {
           }),
         ),
       respond: (task: Task, accept: boolean) =>
-        run(accept ? `Could not add ${task.title}` : `Could not dismiss ${task.title}`, (id) =>
-          respond({ environmentId: id, input: { taskId: task.id, accept } }),
+        proposalAnswers.run(task.id, accept, () =>
+          run(accept ? `Could not add ${task.title}` : `Could not dismiss ${task.title}`, (id) =>
+            respond({ environmentId: id, input: { taskId: task.id, accept } }),
+          ),
         ),
       handOff: (task: Task, handoff: TaskHandoff | null, delivery?: HandoffDelivery) =>
         run(`Could not hand off ${task.title}`, (id) =>
@@ -142,6 +148,11 @@ export function useTaskActions(environmentId: EnvironmentId | null) {
         ),
     };
   }, [create, environmentId, handOff, remove, respond, setIntent, update]);
+}
+
+/** The suggestions whose Add or Dismiss has not settled yet. */
+export function usePendingProposalAnswers(): PendingProposalAnswers {
+  return useSyncExternalStore(proposalAnswers.subscribe, proposalAnswers.getSnapshot);
 }
 
 export type TaskActions = ReturnType<typeof useTaskActions>;

@@ -1,5 +1,5 @@
 import type { ModelOption, ProviderGroup } from "../../lib/modelOptions";
-import type { ProviderInstanceId } from "@t3tools/contracts";
+import type { ProviderInstanceId } from "@cp/contracts";
 
 export type ModelFavorite = {
   readonly provider: ProviderInstanceId;
@@ -53,18 +53,6 @@ export function modelMatchesCatalogQuery(input: {
   ].some((value) => value.toLocaleLowerCase().includes(query));
 }
 
-/** Preserve staged provider options when the highlighted model is tapped again. */
-export function pendingModelAfterPress(input: {
-  readonly current: ModelOption | null;
-  readonly pressed: ModelOption;
-  readonly pressedIsApplied: boolean;
-}): ModelOption | null {
-  if (input.pressedIsApplied) {
-    return null;
-  }
-  return input.current?.key === input.pressed.key ? input.current : input.pressed;
-}
-
 /** A model can disappear while the picker is open. */
 export function canCommitPendingModel(
   pending: ModelOption,
@@ -76,16 +64,97 @@ export function canCommitPendingModel(
 }
 
 /**
- * Primary and selected providers start open; all other catalogs start closed.
- * A user's disclosure tap inverts that default until the picker is dismissed.
+ * Everyday harnesses the flat phone list always shows. Other catalogs
+ * (OpenRouter and friends, often hundreds of models) appear while searching,
+ * or when they hold the applied model or a favorite.
  */
-export function providerSectionIsCollapsed(input: {
-  readonly defaultExpanded: boolean;
-  readonly hasExpansionOverride: boolean;
-  readonly isNarrowed: boolean;
-}): boolean {
-  if (input.isNarrowed) {
-    return false;
+const PRIMARY_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
+  "claudeAgent",
+  "codex",
+  "antigravity",
+]);
+
+/** Phone rows drop the "Claude " brand prefix, as the composer chip does. */
+export function displayModelLabel(label: string): string {
+  return label.replace(/^Claude /i, "");
+}
+
+/**
+ * The flat model list of the phone Model sheet, matching web's picker
+ * (`deriveModelPickerList`, Phone-Model board). An empty search shows the
+ * favorites plus the applied model, so its check stays visible. With no
+ * favorite in reach it shows every current model of the everyday catalogs
+ * (legacy and unavailable ones hidden unless applied), so the list is never
+ * empty. Typing searches every model, favorites first. Rows whose short label
+ * repeats name their provider.
+ */
+export function phoneModelCatalog(input: {
+  readonly groups: ReadonlyArray<ProviderGroup>;
+  readonly appliedKey: string | null;
+  readonly favoriteKeys: ReadonlySet<string>;
+  readonly query: string;
+}): ReadonlyArray<{ readonly option: ModelOption; readonly showProvider: boolean }> {
+  const searching = input.query.trim().length > 0;
+  const hasFavorite =
+    !searching &&
+    input.groups.some((group) => group.models.some((model) => input.favoriteKeys.has(model.key)));
+  const seen = new Set<string>();
+  const models: ModelOption[] = [];
+  for (const group of input.groups) {
+    const groupVisible =
+      searching ||
+      group.models.some(
+        (model) =>
+          PRIMARY_PROVIDER_DRIVERS.has(model.providerDriver) || model.key === input.appliedKey,
+      );
+    for (const model of group.models) {
+      if (seen.has(model.key)) continue;
+      const applied = model.key === input.appliedKey;
+      const pinned = applied || input.favoriteKeys.has(model.key);
+      if (hasFavorite) {
+        if (!pinned) continue;
+      } else if (!searching) {
+        if (!groupVisible && !applied) continue;
+        if (!applied && (model.isLegacy || model.isUnavailable)) continue;
+      } else if (
+        !modelMatchesCatalogQuery({ model, providerLabel: group.providerLabel, query: input.query })
+      ) {
+        continue;
+      }
+      seen.add(model.key);
+      models.push(model);
+    }
   }
-  return input.defaultExpanded ? input.hasExpansionOverride : !input.hasExpansionOverride;
+  const ordered = searching ? favoritesFirst(models, input.favoriteKeys) : models;
+  const labelCounts = new Map<string, number>();
+  for (const model of ordered) {
+    const label = displayModelLabel(model.label);
+    labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  }
+  return ordered.map((option) => ({
+    option,
+    showProvider: (labelCounts.get(displayModelLabel(option.label)) ?? 0) > 1,
+  }));
+}
+
+/** Where the effort slider sits: the chosen stop, or the first when the value is not offered. */
+export function effortStopIndex(
+  choices: ReadonlyArray<{ readonly id: string }>,
+  value: string | undefined,
+): number {
+  const index = choices.findIndex((choice) => choice.id === value);
+  return index === -1 ? 0 : index;
+}
+
+/** The stop nearest a touch, for a track whose stops span `start` to `end`. */
+export function nearestEffortStop(input: {
+  readonly x: number;
+  readonly start: number;
+  readonly end: number;
+  readonly count: number;
+}): number {
+  if (input.count <= 1 || input.end <= input.start) return 0;
+  const step = (input.end - input.start) / (input.count - 1);
+  const index = Math.round((input.x - input.start) / step);
+  return Math.max(0, Math.min(input.count - 1, index));
 }

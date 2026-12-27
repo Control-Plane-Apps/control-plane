@@ -1,4 +1,4 @@
-import type { ClientSettings } from "@t3tools/contracts/settings";
+import type { ClientSettings } from "@cp/contracts/settings";
 import * as Option from "effect/Option";
 import { act } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -19,6 +19,8 @@ const state = vi.hoisted(() => ({
   sessionError: false,
   turnError: false,
   replyTo: null as string | null,
+  quietThread: undefined as unknown,
+  steered: false,
   coordinatorCompletedAt: undefined as string | null | undefined,
   add: vi.fn(
     (_toast: { title: string; description: string; actionProps: { onClick: () => void } }) =>
@@ -67,6 +69,7 @@ vi.mock("@effect/atom-react", () => ({
           : [
               {
                 id: "thread-coordinator",
+                quietThread: state.quietThread,
                 projectId: "project-1",
                 title: "Personal",
                 archivedAt: null,
@@ -75,6 +78,8 @@ vi.mock("@effect/atom-react", () => ({
                 session: null,
                 latestTurn: {
                   turnId: "turn-coordinator",
+                  quiet: !!state.quietThread && !state.steered,
+                  replyTo: state.steered ? "owner" : undefined,
                   assistantMessageId: "final",
                   state: state.coordinatorCompletedAt ? "completed" : "running",
                   completedAt: state.coordinatorCompletedAt,
@@ -148,6 +153,8 @@ beforeEach(() => {
     turnError: false,
     replyTo: null,
     coordinatorCompletedAt: undefined,
+    quietThread: undefined,
+    steered: false,
   });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("window", new EventTarget());
@@ -177,7 +184,8 @@ describe("thread notifications", () => {
     expect(state.notice).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Fix the login form",
-        projectName: "Personal",
+        body: "Finished",
+        countable: true,
         kind: "success",
       }),
     );
@@ -215,14 +223,17 @@ describe("thread notifications", () => {
     await render();
     await render();
     const failed = event === "sessionError" || event === "turnError";
-    const alert = failed ? state.add : state.notice;
+    const alert = state.notice;
     expect(alert).toHaveBeenCalledTimes(1);
     expect(alert).toHaveBeenLastCalledWith(
       expect.objectContaining(
-        failed ? { title } : { title: "Fix the login form", kind: "needs-you" },
+        failed
+          ? { title: "Fix the login form", body: "Failed", kind: "failed" }
+          : { title: "Fix the login form", kind: "needs-you" },
       ),
     );
-    expect(failed ? state.notice : state.add).not.toHaveBeenCalled();
+    // Failures use the sidebar card too, never a separate toast.
+    expect(state.add).not.toHaveBeenCalled();
     expect(state.sound).toHaveBeenCalledTimes(failed ? 1 : 0);
     expect(state.notification).not.toHaveBeenCalled();
 
@@ -238,6 +249,7 @@ describe("thread notifications", () => {
       body: `${title} · Personal`,
       tag: "env-1:thread-1",
       silent: true,
+      icon: "/app-icon-192.png",
     });
   });
 
@@ -267,6 +279,68 @@ describe("thread notifications", () => {
     state.active = { environmentId: "env-2", threadId: "thread-1" };
     await render();
     await complete();
+    expect(state.notice).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps 200 automated completions quiet and alerts once for a blocking revision", async () => {
+    state.coordinatorCompletedAt = null;
+    const quiet = {
+      revision: 0,
+      history: [],
+      readRevision: 0,
+      activity: [{ turnId: "turn-coordinator" }],
+      decisions: [],
+      items: [],
+      alertIds: [],
+    };
+    state.quietThread = quiet;
+    await render();
+    for (let i = 0; i < 200; i++) {
+      state.coordinatorCompletedAt = new Date(Date.UTC(2026, 11, 19, 0, i)).toISOString();
+      await render();
+    }
+    expect(state.notice).not.toHaveBeenCalled();
+    state.quietThread = {
+      ...quiet,
+      revision: 1,
+      alertIds: ["hold"],
+      items: [
+        {
+          id: "hold",
+          statusId: "hold",
+          projectId: "project-1",
+          kind: "blocking",
+          text: "Release on hold",
+          updatedAt: "2026-12-19T03:20:00Z",
+        },
+      ],
+    };
+    await render();
+    await render();
+    state.live = false;
+    await render();
+    state.live = true;
+    await render();
+    expect(state.notice).toHaveBeenCalledTimes(1);
+    expect(state.notice).toHaveBeenCalledWith(expect.objectContaining({ body: "Release on hold" }));
+  });
+
+  it("alerts once for a direct steer on an automated request with a reply target", async () => {
+    state.coordinatorCompletedAt = null;
+    state.quietThread = {
+      revision: 0,
+      history: [],
+      readRevision: 0,
+      activity: [],
+      decisions: [],
+      items: [],
+      alertIds: [],
+    };
+    await render();
+    state.steered = true;
+    state.coordinatorCompletedAt = "2026-12-20T00:00:00Z";
+    await render();
+    await render();
     expect(state.notice).toHaveBeenCalledTimes(1);
   });
 
@@ -358,7 +432,7 @@ describe("thread notifications", () => {
       await render();
       expect(state.notice).toHaveBeenCalledTimes(1);
       expect(state.notice).toHaveBeenLastCalledWith(
-        expect.objectContaining({ title: "New reply", projectName: "Personal", kind: "success" }),
+        expect.objectContaining({ title: "Personal", body: "New reply", kind: "success" }),
       );
     });
   });
@@ -373,6 +447,47 @@ describe("thread notifications", () => {
       body: "Personal",
       tag: "env-1:thread-1",
       silent: true,
+      icon: "/app-icon-192.png",
     });
   });
+
+  it("omits notification icon on macOS desktop so Notification Center uses the bundle icon without duplicating it", async () => {
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        desktopBridge: { getClientPlatform: () => "darwin" },
+      }),
+    );
+    state.mode = "notifications";
+    state.focused = false;
+    await render();
+    await complete();
+    expect(state.notification).toHaveBeenCalledWith("Fix the login form", {
+      body: "Personal",
+      tag: "env-1:thread-1",
+      silent: true,
+    });
+  });
+
+  it.each(["win32", "linux"] as const)(
+    "includes the Control Plane icon on %s desktop notifications",
+    async (platform) => {
+      vi.stubGlobal(
+        "window",
+        Object.assign(new EventTarget(), {
+          desktopBridge: { getClientPlatform: () => platform },
+        }),
+      );
+      state.mode = "notifications";
+      state.focused = false;
+      await render();
+      await complete();
+      expect(state.notification).toHaveBeenCalledWith("Fix the login form", {
+        body: "Personal",
+        tag: "env-1:thread-1",
+        silent: true,
+        icon: "/app-icon-192.png",
+      });
+    },
+  );
 });

@@ -20,18 +20,17 @@ import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
 import {
   GitCommandError,
-  T3_PROJECT_FILE_NAME,
   type ReviewDiffFileContentsInput,
   type ReviewDiffPreviewInput,
   type ReviewDiffFileStat,
   type ReviewDiffPreviewSource,
   type VcsRef,
-} from "@t3tools/contracts";
-import { dedupeRemoteBranchesWithLocalMatches, normalizeGitRemoteUrl } from "@t3tools/shared/git";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { compactTraceAttributes } from "@t3tools/shared/observability";
-import { decodeJsonResult } from "@t3tools/shared/schemaJson";
-import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
+} from "@cp/contracts";
+import { dedupeRemoteBranchesWithLocalMatches, normalizeGitRemoteUrl } from "@cp/shared/git";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+import { compactTraceAttributes } from "@cp/shared/observability";
+import { decodeJsonResult } from "@cp/shared/schemaJson";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
@@ -566,7 +565,7 @@ const createTrace2Monitor = Effect.fn("createTrace2Monitor")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const traceFilePath = yield* fs.makeTempFileScoped({
-    prefix: `t3code-git-trace2-${process.pid}-`,
+    prefix: `cp-git-trace2-${process.pid}-`,
     suffix: ".json",
   });
   const hookStartByChildKey = new Map<string, { hookName: string; startedAtMs: number }>();
@@ -826,6 +825,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const { worktreesDir } = yield* ServerConfig;
+  const projectFiles = yield* T3ProjectFileLoader.make;
   const crypto = yield* Crypto.Crypto;
 
   const executeRaw: GitVcsDriver.GitVcsDriver["Service"]["execute"] = Effect.fnUntraced(
@@ -2365,7 +2365,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ? indexValue.trim()
       : path.resolve(cwd, indexValue.trim());
     const tempIndexPath = yield* fileSystem.makeTempFileScoped({
-      prefix: `t3code-review-index-${process.pid}-`,
+      prefix: `cp-review-index-${process.pid}-`,
     });
     const indexExists = yield* fileSystem.exists(indexPath);
     if (indexExists) yield* fileSystem.copyFile(indexPath, tempIndexPath);
@@ -3107,22 +3107,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // `.git/modules`, but a first-ever clone needs the network, and failing to
     // populate a submodule must not roll back the caller's thread. Repos with
     // hundreds of nested submodules opt out or stop at the top level through
-    // t3.json, read from the checkout that was just created.
+    // the project config, read from the checkout that was just created.
     const hasSubmodules = yield* fileSystem
       .exists(path.join(worktreePath, ".gitmodules"))
       .pipe(Effect.orElseSucceed(() => false));
     const submoduleMode = hasSubmodules
-      ? yield* fileSystem.readFileString(path.join(worktreePath, T3_PROJECT_FILE_NAME)).pipe(
-          Effect.flatMap((contents) => {
-            const file = parseT3ProjectFile(contents);
-            return file === null
-              ? Effect.logWarning("t3.json is invalid; initializing submodules recursively", {
-                  worktreePath,
-                }).pipe(Effect.as("recursive" as const))
-              : Effect.succeed(file.worktreeSubmodules ?? "recursive");
-          }),
-          Effect.orElseSucceed(() => "recursive" as const),
-        )
+      ? (Option.getOrNull(yield* projectFiles.load(worktreePath))?.worktreeSubmodules ??
+        "recursive")
       : "none";
     if (hasSubmodules && submoduleMode === "none" && progress?.onSubmodulesDisabled) {
       yield* progress.onSubmodulesDisabled();

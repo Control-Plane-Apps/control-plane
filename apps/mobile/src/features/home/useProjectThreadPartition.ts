@@ -1,9 +1,9 @@
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { statusRemoteAgentOfflineAt } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/shell";
+import { statusRemoteAgentOfflineAt } from "@cp/contracts";
 import { useEffect, useMemo, useState } from "react";
 
 /** An outage crosses the grace period even when no new shell arrives. */

@@ -5,9 +5,9 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import { writeOwnerMarker } from "@t3tools/shared/home";
-import * as NetService from "@t3tools/shared/Net";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import { writeOwnerMarker } from "@cp/shared/home";
+import * as NetService from "@cp/shared/Net";
 import * as Crypto from "effect/Crypto";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
@@ -26,6 +26,8 @@ import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
+import * as DesktopBackendConfiguration from "../backend/DesktopBackendConfiguration.ts";
+import { discoverOwner } from "../backend/IndependentBackend.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
@@ -147,13 +149,16 @@ const fatalStartupCause = <E>(stage: string, cause: Cause.Cause<E>) =>
 
 export const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
   function* (): Effect.fn.Return<void, never, DesktopBackendPool.DesktopBackendPool> {
-    // Stop every backend in the pool with a timeout to guarantee the quit
-    // path makes progress even if a backend hangs during teardown.
+    // Detach from an independent owner on every UI exit, including ordinary quit.
     const pool = yield* DesktopBackendPool.DesktopBackendPool;
     const instances = yield* pool.list;
     yield* Effect.forEach(
       instances,
-      (instance) => instance.stop({ timeout: Duration.seconds(5) }),
+      (instance) =>
+        instance.stop({
+          timeout: Duration.seconds(5),
+          preserveOwner: true,
+        }),
       { concurrency: "unbounded" },
     );
   },
@@ -176,11 +181,26 @@ const bootstrap = Effect.gen(function* () {
     environment.isDevelopment &&
     !environment.staticRenderer &&
     Option.isSome(environment.devServerUrl);
+  const { independent } = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+  const service = settings.localEnvironmentEnabled ? independent : undefined;
   yield* electronProtocol.registerDesktopProtocol({
     scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
     ...(serveFromVite
       ? { targetOrigin: Option.getOrThrow(environment.devServerUrl) }
       : { assetDirectory: environment.clientAssetsDir }),
+    ...(environment.isPackaged && !environment.isDevelopment && environment.platform === "darwin"
+      ? {
+          ui: {
+            root: environment.path.join(environment.stateDir, "desktop-ui"),
+            version: environment.appVersion,
+            ...(independent
+              ? {
+                  serverVersion: () => independent.serverVersion?.() ?? null,
+                }
+              : {}),
+          },
+        }
+      : {}),
     clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
   });
   yield* installDesktopIpcHandlers();
@@ -205,7 +225,16 @@ const bootstrap = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
+  const owner = service ? yield* Effect.promise(() => discoverOwner(service.root)) : undefined;
+  if (
+    owner &&
+    Option.isSome(environment.configuredBackendPort) &&
+    environment.configuredBackendPort.value !== owner.port
+  )
+    return yield* Effect.die(Error("Configured port differs from the running desktop service"));
+  const backendPortSelection = yield* resolveDesktopBackendPort(
+    owner ? Option.some(owner.port) : environment.configuredBackendPort,
+  );
   const backendPort = backendPortSelection.port;
   yield* logBootstrapInfo(
     backendPortSelection.selectedByScan
@@ -282,7 +311,10 @@ const startup = Effect.gen(function* () {
     preReadyElectronOptions.linuxPasswordStoreCommandLine !== null;
   const linuxElectronOptions =
     environment.platform === "linux" && !hasCommandLinePasswordStore
-      ? DesktopPreReadyPlatform.resolveEarlyLinuxElectronOptionsFromProcess()
+      ? DesktopPreReadyPlatform.resolveEarlyLinuxElectronOptionsFromProcess(
+          undefined,
+          environment.desktopSettingsPath,
+        )
       : preReadyElectronOptions.linux;
   if (linuxElectronOptions !== null && !hasCommandLinePasswordStore) {
     if (
@@ -333,6 +365,7 @@ const startup = Effect.gen(function* () {
     });
   }
   yield* appIdentity.configure;
+  yield* Effect.forkScoped(appIdentity.refreshMacBundleRegistration);
   yield* applicationMenu.configure;
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;

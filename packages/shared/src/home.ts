@@ -25,7 +25,7 @@ const HOME_MIGRATION_FILE = "home-migration.json";
 const OWNER_MARKER_FILE = "cplane-owner";
 
 /** Explicit home variables, highest precedence first. Read only: nothing sets `CPLANE_HOME`. */
-export const HOME_ENV_NAMES = ["CPLANE_HOME", "T3CODE_HOME"] as const;
+export const HOME_ENV_NAMES = ["CPLANE_HOME", "CP_HOME", "T3CODE_HOME"] as const;
 type HomeEnv = { readonly [Name in (typeof HOME_ENV_NAMES)[number]]?: string | undefined };
 
 type JoinPath = (first: string, ...segments: string[]) => string;
@@ -59,6 +59,7 @@ export const CplaneOwnerMarker = Schema.Struct({
   version: Schema.String,
   at: Schema.String,
 });
+const decodeOwner = Schema.decodeUnknownOption(Schema.fromJsonString(CplaneOwnerMarker));
 const encodeCplaneOwnerMarker = Schema.encodeSync(Schema.fromJsonString(CplaneOwnerMarker));
 
 /** `dev` for a dev server or dev desktop, whose implicit state lives in `<home>/dev`. */
@@ -141,6 +142,44 @@ const decideHome = Effect.fn(function* (
     );
   });
 
+  const checkLink = Effect.fn(function* (target: string) {
+    if ((yield* reads.isSymbolicLink(target)) && !(yield* reads.exists(target))) {
+      return yield* Effect.die(new Error(`Cannot resolve home through dangling link ${target}.`));
+    }
+  });
+
+  // Until older readers can follow a move to .cp, never switch implicitly or
+  // start a second database alongside an independently owned .cp.
+  const checked = Effect.fn(function* (choice: HomeResolution) {
+    const dev = !choice.explicit && input.variant === "dev";
+    const base = choice.baseDir.replace(/^~(?=[/\\]|$)/, () => input.homeDirectory);
+    yield* checkLink(base);
+    const data = join(base, dev ? "dev" : "userdata");
+    yield* checkLink(data);
+    if (dev) return choice;
+
+    const cp = join(input.homeDirectory, ".cp");
+    const cpData = join(cp, "userdata");
+    const marker = join(cpData, OWNER_MARKER_FILE);
+    const selectsCp = withoutTrailingSeparators(join(base)) === cp;
+    if (!(yield* reads.exists(cp))) return choice;
+    const aliasesCp = yield* sameDirectory(base, cp);
+    if (choice.explicit && !aliasesCp) return choice;
+    const raw = (yield* reads.isSymbolicLink(marker))
+      ? undefined
+      : yield* reads.readFileString(marker).pipe(Effect.orElseSucceed(() => undefined));
+    if (raw === undefined || Option.isNone(decodeOwner(raw))) {
+      if (selectsCp || (aliasesCp && !(yield* reads.isSymbolicLink(cp)))) {
+        return yield* Effect.die(new Error(`Cannot verify Control Plane ownership of ${cp}.`));
+      }
+      return choice;
+    }
+    if (!(yield* sameDirectory(data, cpData))) {
+      return yield* Effect.die(new Error(`Conflicting Control Plane homes at ${base} and ${cp}.`));
+    }
+    return choice;
+  });
+
   // An unreadable or invalid record counts as absent: it cannot be trusted to
   // send this process anywhere but where it would go without one.
   const readRecord = reads.readFileString(recordPath).pipe(
@@ -178,13 +217,13 @@ const decideHome = Effect.fn(function* (
   for (const [label, value] of configured) {
     const baseDir = value?.trim();
     if (baseDir) {
-      return yield* followMove(baseDir, label, true);
+      return yield* checked(yield* followMove(baseDir, label, true));
     }
   }
 
   // Dev state is never moved, so M1 leaves the implicit dev home at `~/.t3/dev`.
   if (input.variant === "dev") {
-    return resolved(legacyHome, false);
+    return yield* checked(resolved(legacyHome, false));
   }
 
   // A symlinked home or userdata is the user's own layout: pinned, never moved.
@@ -192,14 +231,16 @@ const decideHome = Effect.fn(function* (
     (yield* reads.isSymbolicLink(legacyHome)) ||
     (yield* reads.isSymbolicLink(join(legacyHome, "userdata")))
   ) {
-    return yield* followMove(legacyHome, `Symlinked ${legacyHome}`, false);
+    return yield* checked(yield* followMove(legacyHome, `Symlinked ${legacyHome}`, false));
   }
 
   if (!(yield* reads.exists(join(home, "userdata")))) {
-    return resolved(legacyHome, false);
+    yield* checkLink(home);
+    yield* checkLink(join(home, "userdata"));
+    return yield* checked(resolved(legacyHome, false));
   }
   const record = yield* readRecord;
-  return resolved(record?.state === "rolled-back" ? record.from : home, false);
+  return yield* checked(resolved(record?.state === "rolled-back" ? record.from : home, false));
 });
 
 const warned = new Set<string>();
@@ -218,7 +259,7 @@ export const logHomeWarnings = (warnings: ReadonlyArray<string>) =>
 
 /**
  * The home for this process. Precedence: `--home-dir`, `CPLANE_HOME`,
- * `T3CODE_HOME` (used as given), then a symlinked `~/.t3` or `~/.t3/userdata`,
+ * `CP_HOME`, `T3CODE_HOME` (used as given), then a symlinked `~/.t3` or `~/.t3/userdata`,
  * then `~/.cplane` when its `userdata` exists (or the recorded `from` after a
  * rollback), then `~/.t3`. Any of the pinned homes that a completed move copied
  * redirects to `~/.cplane` with a warning. Explicit values come back trimmed

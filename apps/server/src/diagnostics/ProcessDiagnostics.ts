@@ -4,7 +4,7 @@ import type {
   ServerProcessDiagnosticsResult,
   ServerProcessSignal,
   ServerSignalProcessResult,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -95,6 +95,15 @@ export const make = Effect.fn("makeProcessDiagnostics")(function* () {
           signal: input.signal,
           signaled: false,
           message: Option.some("Refusing to signal the Control Plane server process."),
+        };
+      }
+      // pid 0 is our own process group, -1 is every process the user owns.
+      if (!Number.isSafeInteger(input.pid) || input.pid <= 1) {
+        return {
+          pid: input.pid,
+          signal: input.signal,
+          signaled: false,
+          message: Option.some(`Refusing to signal pid ${input.pid}.`),
         };
       }
       const current = yield* telemetry.refresh.pipe(Effect.option);

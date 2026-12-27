@@ -1,17 +1,29 @@
+/* The notice card at the bottom of the sidebar, above the Settings and Usage footer
+   (Toast-Desk-Side and Toast-Kinds boards). Older notices peek 6px above the front card. */
 .sidebar-notices {
   position: relative;
   flex: none;
 }
 .sidebar-notice {
-  position: absolute;
-  height: 44px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: var(--r-row, 8px);
+  position: relative;
+  box-sizing: border-box;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #ffffff;
+  color: var(--text);
+  box-shadow:
+    0 0 0 0.5px rgba(0, 0, 0, 0.07),
+    0 2px 8px rgba(0, 0, 0, 0.08);
   animation: notice-enter 200ms cubic-bezier(0.2, 0, 0, 1);
   transition:
     inset 200ms cubic-bezier(0.2, 0, 0, 1),
     opacity 150ms cubic-bezier(0.4, 0, 1, 1);
+}
+:root.dark .sidebar-notice {
+  background: #2a2a2b;
+  box-shadow:
+    0 0 0 0.5px rgba(255, 255, 255, 0.12),
+    0 4px 14px rgba(0, 0, 0, 0.4);
 }
 .sidebar-notice[data-depth="0"] {
   transition-duration: 150ms;
@@ -24,97 +36,103 @@
   pointer-events: none;
   animation: none;
 }
-.sidebar-notice:is(:hover, :focus-within) {
-  border-color: var(--border-strong);
-}
 .sidebar-notice-open {
   display: flex;
   width: 100%;
-  height: 100%;
-  padding: 0 10px 0 12px;
+  min-height: 50px;
+  box-sizing: border-box;
+  padding: 8px 11px 8px 9px;
   gap: 10px;
-  align-items: center;
+  align-items: flex-start;
   text-align: start;
   border-radius: inherit;
+  font-size: calc(13px * var(--ui-scale, 1));
+  line-height: 17px;
   cursor: pointer;
 }
-.sidebar-notice-dot {
-  width: 6px;
-  height: 6px;
-  flex: none;
-  border-radius: 50%;
-  background: var(--ok);
+.sidebar-notice-open:disabled {
+  cursor: default;
 }
-.sidebar-notice[data-kind="needs-you"] .sidebar-notice-dot {
-  background: var(--tile-amber-fg);
+.sidebar-notice-open:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+/* Confirmations carry no mark or body: a single 40px line. */
+.sidebar-notice[data-kind="info"] .sidebar-notice-open {
+  min-height: 40px;
+  padding: 10px 11px 10px 13px;
+}
+.sidebar-notice-mark {
+  flex: none;
+  display: flex;
+}
+.sidebar-notice-mark[data-one-line] {
+  padding-top: 7px;
 }
 .sidebar-notice-copy {
-  display: grid;
-  gap: 1px;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   flex: 1;
 }
-.sidebar-notice-copy > span {
+.sidebar-notice-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.sidebar-notice-title {
-  font-size: calc(13px * var(--ui-scale, 1));
-  line-height: 17px;
   font-weight: 500;
-  color: var(--text);
 }
-.sidebar-notice-meta,
-.sidebar-notice-age {
-  font-size: calc(12px * var(--ui-scale, 1));
-  line-height: 16px;
+.sidebar-notice-body {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
   color: var(--text-3);
 }
-.sidebar-notice-meta strong {
-  font-weight: 500;
-  color: var(--tile-amber-fg);
+.sidebar-notice[data-depth="0"]:is(:hover, :focus-within) .sidebar-notice-body {
+  display: block;
+  -webkit-line-clamp: unset;
 }
-.sidebar-notice-age {
-  align-self: start;
-  margin-top: 5px;
-  font-variant-numeric: tabular-nums;
+.sidebar-notice[data-kind="failed"] .sidebar-notice-body {
+  color: var(--bad-text);
 }
 .sidebar-notice-dismiss {
   position: absolute;
-  right: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 22px;
-  height: 22px;
+  top: 8px;
+  right: 11px;
+  width: 17px;
+  height: 17px;
   display: grid;
   place-items: center;
-  background: var(--hover);
   color: var(--text-3);
-  border-radius: 6px;
+  border-radius: 4px;
   opacity: 0;
   pointer-events: none;
   cursor: pointer;
+}
+.sidebar-notice-dismiss:hover {
+  color: var(--text);
 }
 .sidebar-notice:is(:hover, :focus-within) .sidebar-notice-dismiss {
   opacity: 1;
   pointer-events: auto;
 }
-.sidebar-notice:is(:hover, :focus-within) .sidebar-notice-age {
-  visibility: hidden;
-  min-width: 22px;
+.sidebar-notice:is(:hover, :focus-within) .sidebar-notice-title {
+  padding-inline-end: 25px;
 }
 .sidebar-notice[data-undo] .sidebar-notice-open {
-  padding-inline-end: 48px;
+  padding-inline-end: 56px;
 }
 .sidebar-notice-undo {
   position: absolute;
-  inset-inline-end: 6px;
-  top: 3px;
-  padding: 2px 4px;
-  border-radius: 4px;
-  font-size: calc(12px * var(--ui-scale, 1));
-  font-weight: 600;
+  inset-inline-end: 7px;
+  top: 7px;
+  height: 23px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-size: calc(13px * var(--ui-scale, 1));
+  font-weight: 500;
   color: var(--text);
   cursor: pointer;
 }
@@ -123,11 +141,6 @@
 }
 .sidebar-notice-undo:focus-visible {
   outline: 2px solid var(--ring);
-}
-.sidebar-notice[data-undo] .sidebar-notice-dismiss {
-  top: auto;
-  bottom: 0;
-  transform: none;
 }
 @keyframes notice-enter {
   from {

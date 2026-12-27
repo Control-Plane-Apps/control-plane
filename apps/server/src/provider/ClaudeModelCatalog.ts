@@ -4,15 +4,15 @@ import {
   type ModelSelection,
   ProviderDriverKind,
   type ServerProviderModel,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Option from "effect/Option";
 import {
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
   readCustomModelEntries,
-} from "@t3tools/shared/model";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+} from "@cp/shared/model";
+import { compareSemverVersions } from "@cp/shared/semver";
 
 import {
   type ClaudeCodeCompatibility,
@@ -247,6 +247,44 @@ export function resolveClaudeCatalogApiModelId(
     if (typeof value === "string" && suffixes[value]) return `${slug}${suffixes[value]}`;
   }
   return slug;
+}
+
+/** Capture the launch catalog. A later refresh must not change what this query can prove. */
+export function bindClaudeAssignmentModel(catalog: ClaudeModelCatalog, selection: ModelSelection) {
+  const apiModelId = resolveClaudeCatalogApiModelId(catalog, selection);
+  const entry = resolveClaudeCatalogModel(catalog, selection.model);
+  const slug = entry?.model.slug ?? selection.model;
+  const selections = new Set([slug]);
+  // An unknown dated ID or context suffix cannot attest to itself just because
+  // the same opaque string was supplied at launch.
+  const reports = new Set<string>();
+  if (entry || !/(?:-\d{8}|\[[^\]]+\])$/.test(apiModelId)) reports.add(apiModelId);
+  if (entry) {
+    for (const alias of entry.model.aliases ?? []) {
+      const owners = catalog.models.filter(
+        (candidate) => candidate.model.slug === alias || candidate.model.aliases?.includes(alias),
+      );
+      if (owners.length === 1 && owners[0] === entry) selections.add(alias);
+    }
+    // A bare report must resolve to the selected API ID without assuming any suffix.
+    const defaultId = resolveClaudeCatalogApiModelId(catalog, {
+      instanceId: selection.instanceId,
+      model: slug,
+    });
+    const suffix = Object.values(entry.runtime.modelSuffixes ?? {})
+      .flatMap((values) => Object.values(values))
+      .find((value) => slug + value === apiModelId);
+    for (const name of selections) {
+      if (apiModelId === slug || defaultId === apiModelId) reports.add(name);
+      if (suffix) reports.add(name + suffix);
+    }
+  }
+  return {
+    apiModelId,
+    slug,
+    acceptsSelection: (value: string) => selections.has(value) || value === apiModelId,
+    acceptsReport: (value: string | undefined) => !!value && reports.has(value),
+  };
 }
 
 export function resolveClaudeCatalogContextWindowTokens(

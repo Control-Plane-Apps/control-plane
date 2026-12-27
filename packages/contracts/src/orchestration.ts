@@ -1,8 +1,10 @@
+import { QuietThreadState, QuietEvidence } from "./quietThread.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Struct from "effect/Struct";
+import { AgentWorkloadEstimate } from "./agentPlacement.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { ProviderOptionSelections } from "./model.ts";
 import { RepositoryIdentity, ThreadEnvMode } from "./environment.ts";
@@ -33,7 +35,9 @@ import {
 } from "./assistants.ts";
 import {
   ProjectStatus,
+  StatusResponse,
   ProjectStatusChange,
+  ProjectStatusUpdate,
   ProjectStatusDeadlineOutcome,
   ProjectStatusId,
   StatusRemoteAgent,
@@ -631,12 +635,63 @@ export const OrchestrationMessageRole = Schema.Literals([
 ]);
 export type OrchestrationMessageRole = typeof OrchestrationMessageRole.Type;
 
+export const ManagerBacklogRequirements = Schema.Struct({
+  dependsOn: Schema.Array(TrimmedNonEmptyString),
+  capabilities: Schema.Array(Schema.Literals(["linux", "darwin", "win32", "arm64", "x64"])),
+  exclusiveWriter: Schema.optionalKey(TrimmedNonEmptyString),
+  nextPhase: AgentWorkloadEstimate,
+});
+
 /** Another thread or subagent sent this user-role message. The model still
  *  sees it as a user prompt; the UI renders it as a tool row. */
-export const OrchestrationAgentMessageSource = Schema.Struct({
+// Descriptive references only. Only the administrative approval path issues grants.
+export const AssignmentContext = Schema.Struct({
+  criteria: Schema.Array(TrimmedNonEmptyString),
+  dependencies: Schema.Array(TrimmedNonEmptyString),
+  approvalRefs: Schema.Array(TrimmedNonEmptyString),
+  nextAction: TrimmedNonEmptyString,
+});
+export type AssignmentContext = typeof AssignmentContext.Type;
+
+const ClientAgentMessageSource = Schema.Struct({
   kind: Schema.Literal("agent"),
   threadId: Schema.optional(ThreadId),
   threadTitle: Schema.optional(TrimmedNonEmptyString),
+  /** Original worker of a coordinator request delegated to its manager. */
+  handoffWorkerId: Schema.optionalKey(ThreadId),
+  /** Senders in this causal reply chain, ending with threadId. Absent on independent work. */
+  replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+  /** Binding for a fresh checkpoint read after delivery, never proof of an edit. */
+  linkedResult: Schema.optionalKey(
+    Schema.Struct({
+      machineId: TrimmedNonEmptyString,
+      projectId: ProjectId,
+      /** Legacy results omit this timestamp and cannot authorize a revision. */
+      peerCreatedAt: Schema.optionalKey(
+        IsoDateTime.check(
+          Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+          Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+        ),
+      ),
+      requestId: MessageId,
+      turnId: TurnId,
+      recipient: ThreadId,
+    }),
+  ),
+  /** The visible result ends with a question snapshot. Refresh it before sending to a provider. */
+  linkedQuestions: Schema.optionalKey(
+    Schema.Struct({
+      workerCreatedAt: IsoDateTime,
+      creator: ThreadId,
+      resultLength: PositiveInt,
+    }),
+  ),
+  /** A worker can clarify an authorized revision without losing its ancestors. */
+  revisionOf: Schema.optionalKey(TurnId),
+  /** A peer question about this specific live assignment, never a new assignment. */
+  clarificationOf: Schema.optionalKey(MessageId),
+  /** A linked clarification may only steer the exact turn that asked it. */
+  answerTurnId: Schema.optionalKey(TurnId),
   /** The thread this request's result goes to. Absent: nothing is sent back. */
   replyTo: Schema.optional(ThreadId),
   placementHome: Schema.optionalKey(
@@ -650,6 +705,21 @@ export const OrchestrationAgentMessageSource = Schema.Struct({
   placementContext: Schema.optionalKey(Schema.String),
   /** The Project schedule that sent this prompt; `threadTitle` is its name. */
   scheduleId: Schema.optional(TrimmedNonEmptyString),
+  backlog: Schema.optionalKey(ManagerBacklogRequirements),
+  requiredModel: Schema.optionalKey(TrimmedNonEmptyString),
+  assignmentContext: Schema.optionalKey(AssignmentContext),
+  assignmentVersion: Schema.optionalKey(PositiveInt),
+  assignmentFollowUp: Schema.optionalKey(Schema.Literal(true)),
+});
+export const OrchestrationAgentMessageSource = Schema.Struct({
+  ...ClientAgentMessageSource.fields,
+  /** Only server deliveries can mark a coordinator request as routine activity. */
+  quietOrigin: Schema.optionalKey(Schema.Literal(true)),
+  /**
+   * Control Plane's own prompt, set only by the server. The provider receives
+   * it, but no client shows it, counts it or restores it. Only the reply shows.
+   */
+  hidden: Schema.optionalKey(Schema.Literal(true)),
 });
 export type OrchestrationAgentMessageSource = typeof OrchestrationAgentMessageSource.Type;
 
@@ -660,6 +730,8 @@ export const OrchestrationMessageSource = Schema.Union([
 export type OrchestrationMessageSource = typeof OrchestrationMessageSource.Type;
 
 export const OrchestrationMessage = Schema.Struct({
+  quietEvidence: Schema.optionalKey(QuietEvidence),
+  quiet: Schema.optionalKey(Schema.Boolean),
   id: MessageId,
   role: OrchestrationMessageRole,
   text: Schema.String,
@@ -693,8 +765,17 @@ export function agentMessageToolLabel(
   source: OrchestrationMessageSource | undefined,
   status?: string,
 ): string {
-  const name = agentMessageDisplayName(source);
-  return status === "inProgress" ? `messaging ${name}` : `messaged ${name}`;
+  const title = source?.kind === "agent" ? source.threadTitle?.trim() : undefined;
+  // Icons board: "Messaged Site". An unnamed peer reads "an agent", never its id.
+  const name = title && !isOpaqueThreadId(title) ? title : "an agent";
+  return status === "inProgress" ? `Messaging ${name}` : `Messaged ${name}`;
+}
+
+/** A server prompt no client shows anywhere: chat, queue, history or counts. */
+export function isHiddenMessage(message: {
+  readonly source?: { readonly kind?: string; readonly hidden?: boolean } | undefined;
+}): boolean {
+  return message.source?.kind === "agent" && message.source.hidden === true;
 }
 
 export function isAgentOriginatedUserMessage(message: {
@@ -830,6 +911,7 @@ const OrchestrationLatestTurnState = Schema.Literals([
 export type OrchestrationLatestTurnState = typeof OrchestrationLatestTurnState.Type;
 
 export const OrchestrationLatestTurn = Schema.Struct({
+  quiet: Schema.optionalKey(Schema.Boolean),
   turnId: TurnId,
   state: OrchestrationLatestTurnState,
   requestedAt: IsoDateTime,
@@ -858,7 +940,7 @@ export type ThreadTitleRegeneration = typeof ThreadTitleRegeneration.Type;
 
 /**
  * Legacy single-PR link. Still emitted as the thread's derived current pull
- * request (see `@t3tools/shared/threadPullRequests`) so clients from before
+ * request (see `@cp/shared/threadPullRequests`) so clients from before
  * `pullRequests` keep working independently of their release schedule.
  */
 export const ThreadLinkedPullRequest = Schema.Struct({
@@ -944,6 +1026,7 @@ export const ThreadPullRequestLink = Schema.Struct({
 export type ThreadPullRequestLink = typeof ThreadPullRequestLink.Type;
 
 export const OrchestrationThread = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   id: ThreadId,
   projectId: ProjectId,
   title: TrimmedNonEmptyString,
@@ -1047,6 +1130,7 @@ const ThreadNoticePreview = Schema.Struct({
 });
 
 export const OrchestrationThreadShell = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   noticePreview: Schema.optional(ThreadNoticePreview),
   id: ThreadId,
   projectId: ProjectId,
@@ -1076,11 +1160,24 @@ export const OrchestrationThreadShell = Schema.Struct({
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
   snoozedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   pinnedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  /**
+   * The manager thread that created this agent, from thread.created. Clients
+   * nest agents under it. Optional so old servers and clients interop.
+   */
+  createdByThreadId: Schema.optional(Schema.NullOr(ThreadId)),
   pinOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   activeOrderKey: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   titleRegeneration: Schema.optional(Schema.NullOr(ThreadTitleRegeneration)),
   titleState: Schema.optional(Schema.NullOr(ThreadTitleState)),
   session: Schema.NullOr(OrchestrationSession),
+  /**
+   * "requested" once a Stop or interrupt is recorded after the latest turn start,
+   * even before the session shows it. "idle" when the session is not running and
+   * no one asked it to stop: it finished, sleeps, or its provider went down.
+   * Derived on read. Absent while it runs, when nothing recorded proves the
+   * reason, and from servers before 0.0.142: never assume sleep.
+   */
+  sessionStop: Schema.optional(Schema.Literals(["idle", "requested"])),
   latestUserMessageAt: Schema.NullOr(IsoDateTime),
   hasPendingApprovals: Schema.Boolean,
   hasPendingUserInput: Schema.Boolean,
@@ -1110,6 +1207,9 @@ export type OrchestrationThreadShell = typeof OrchestrationThreadShell.Type;
 
 export const OrchestrationShellSnapshot = Schema.Struct({
   projectPeerMessageLimits: Schema.optionalKey(Schema.Boolean),
+  projectRequiredModel: Schema.optionalKey(Schema.Boolean),
+  /** Servers advertising custom limits without this field accept at most 100 total. */
+  projectPeerMessageMaxTotal: Schema.optionalKey(PositiveInt),
   snapshotSequence: NonNegativeInt,
   projects: Schema.Array(OrchestrationProjectShell),
   threads: Schema.Array(OrchestrationThreadShell),
@@ -1121,6 +1221,17 @@ export const OrchestrationShellSnapshot = Schema.Struct({
 export type OrchestrationShellSnapshot = typeof OrchestrationShellSnapshot.Type;
 
 export const OrchestrationShellStreamEvent = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("project-status-changed"),
+    sequence: NonNegativeInt,
+    // Last delivered shell cursor. Coalescing legitimately skips event numbers.
+    baseSequence: NonNegativeInt,
+    projectId: ProjectId,
+    rows: Schema.Array(Schema.Struct({ index: NonNegativeInt, status: ProjectStatus })),
+    removed: Schema.Array(ProjectStatusId),
+    removedStatusVersion: Schema.optionalKey(IsoDateTime),
+    count: NonNegativeInt,
+  }),
   Schema.Struct({
     kind: Schema.Literal("project-upserted"),
     sequence: NonNegativeInt,
@@ -1192,6 +1303,7 @@ export const OrchestrationSubscribeShellInput = Schema.Struct({
    * snapshot or catch-up replay and before it begins emitting live events.
    */
   requestCompletionMarker: Schema.optionalKey(Schema.Boolean),
+  statusDeltas: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationSubscribeShellInput = typeof OrchestrationSubscribeShellInput.Type;
 
@@ -1233,6 +1345,10 @@ export type OrchestrationSubscribeThreadInput = typeof OrchestrationSubscribeThr
  * WebSocket fallback snapshot.
  */
 export const OrchestrationThreadDetailWindow = Schema.Struct({
+  decisionRequest: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Also answer for an archived thread. Older servers report it as not found. */
+  includeArchived: Schema.optionalKey(Schema.Boolean),
+  agentTurns: Schema.optionalKey(Schema.Boolean),
   turnLimit: Schema.optionalKey(PositiveInt),
   beforeCursor: Schema.optionalKey(TrimmedNonEmptyString),
 });
@@ -1246,6 +1362,21 @@ export type OrchestrationThreadDetailWindow = typeof OrchestrationThreadDetailWi
  * can be sequence-checked against live state before merging.
  */
 export const OrchestrationThreadDetailPage = Schema.Struct({
+  uncommittedDecision: Schema.optionalKey(TrimmedNonEmptyString),
+  /** Opt-in linked delivery evidence for agent requests visible on this page. */
+  agentTurns: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        requestId: MessageId,
+        turnId: TurnId,
+        state: OrchestrationLatestTurnState,
+        resumedTurnId: Schema.optionalKey(TurnId),
+        verifiedEdit: Schema.optionalKey(Schema.Literal(true)),
+        /** Older peers strip unknown command fields, so require explicit support. */
+        guardedAnswer: Schema.optionalKey(Schema.Literal(true)),
+      }),
+    ),
+  ),
   beforeCursor: Schema.NullOr(TrimmedNonEmptyString),
   hasMore: Schema.Boolean,
   snapshotSequence: NonNegativeInt,
@@ -1367,7 +1498,47 @@ const ThreadDeleteCommand = Schema.Struct({
   threadId: ThreadId,
 });
 
+// A lifecycle command may only narrow its target. The destination checks
+// these preconditions against the serialized command model before committing.
+const AgentLifecycleGuard = Schema.optionalKey(
+  Schema.Struct({
+    projectId: ProjectId,
+    createdAt: IsoDateTime,
+    oneOffOnly: Schema.Boolean,
+    localCaller: Schema.optionalKey(Schema.Struct({ id: ThreadId, createdAt: IsoDateTime })),
+  }),
+);
+
+export function quietRetryCommand(threadId: ThreadId, messageId: MessageId, createdAt: string) {
+  return {
+    type: "thread.quiet.retry" as const,
+    threadId,
+    messageId,
+    createdAt,
+    commandId: CommandId.make("quiet-retry:" + JSON.stringify([threadId, messageId])),
+  };
+}
+
+const QuietRetryCommand = Schema.Struct({
+  type: Schema.Literal("thread.quiet.retry"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  messageId: MessageId,
+  createdAt: IsoDateTime,
+});
+
+const QuietReadCommand = Schema.Struct({
+  type: Schema.Literal("thread.quiet.read"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  revision: NonNegativeInt,
+  createdAt: IsoDateTime,
+});
+
 const ThreadArchiveCommand = Schema.Struct({
+  /** Verify an earlier linked archive without issuing a new archive. */
+  archiveReceiptOnly: Schema.optionalKey(Schema.Literal(true)),
+  agentLifecycle: AgentLifecycleGuard,
   handoff: Schema.optional(
     Schema.Struct({
       waitId: TrimmedNonEmptyString,
@@ -1394,6 +1565,7 @@ const ThreadUnarchiveCommand = Schema.Struct({
 });
 
 const ThreadSettleCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.settle"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1552,6 +1724,7 @@ export type ThreadTurnStartBootstrap = typeof ThreadTurnStartBootstrap.Type;
 
 export const ThreadTurnStartCommand = Schema.Struct({
   type: Schema.Literal("thread.turn.start"),
+  quietRevision: Schema.optionalKey(NonNegativeInt),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1574,8 +1747,48 @@ export const ThreadTurnStartCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-const ClientThreadTurnStartCommand = Schema.Struct({
+// An explicit administrative client decision. Never decoded from message text,
+// tool arguments, history imports or ordinary server turn commands.
+export const LinkedWorkerGrant = Schema.Struct({
+  title: TrimmedNonEmptyString,
+  alternateDestinationIds: Schema.Array(TrimmedNonEmptyString),
+});
+export const ManagerPhaseScope = Schema.Struct({
+  version: PositiveInt,
+  criteria: Schema.Array(TrimmedNonEmptyString).check(Schema.isMinLength(1)),
+  nextAction: TrimmedNonEmptyString,
+  requestedModel: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export const ManagerPhaseReceipt = Schema.Struct({
+  requestId: TrimmedNonEmptyString,
+  scopeVersion: PositiveInt,
+  revision: NonNegativeInt,
+  state: Schema.Literals(["accepted", "working", "blocked", "verified", "not-needed"]),
+  evidence: TrimmedNonEmptyString.check(Schema.isMaxLength(4096)),
+});
+export type ManagerPhaseReceipt = typeof ManagerPhaseReceipt.Type;
+
+export const ManagerPhaseApproval = Schema.Struct({
+  scope: Schema.optionalKey(ManagerPhaseScope),
+  projectId: ProjectId,
+  assignmentId: TrimmedNonEmptyString,
+  phaseId: TrimmedNonEmptyString,
+  managerId: ThreadId,
+  destinationId: TrimmedNonEmptyString,
+  action: TrimmedNonEmptyString,
+  // Explicitly reserve a new linked one-off ID. Without alternates the destination stays pinned.
+  linkedWorker: Schema.optionalKey(LinkedWorkerGrant),
+  // Otherwise a local one-off already owned by this manager. A worker assignment
+  // may be ready immediately. Only its declared prerequisites are required.
+  nextWorkerId: Schema.optionalKey(ThreadId),
+  results: Schema.Array(Schema.Struct({ workerId: ThreadId, requestId: MessageId })),
+});
+export type ManagerPhaseApproval = typeof ManagerPhaseApproval.Type;
+
+export const ClientThreadTurnStartCommand = Schema.Struct({
+  managerPhaseApproval: Schema.optionalKey(ManagerPhaseApproval),
   type: Schema.Literal("thread.turn.start"),
+  quietRevision: Schema.optionalKey(NonNegativeInt),
   remotePeerLimits: Schema.optionalKey(PeerMessageLimits),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1586,7 +1799,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
     attachments: Schema.Array(Schema.Union([UploadChatAttachment, ChatAttachment])),
     context: Schema.optional(OrchestrationMessageContext),
     // Remote user provenance is minted only by the server after verifying the Assistant machine.
-    source: Schema.optional(OrchestrationAgentMessageSource),
+    source: Schema.optional(ClientAgentMessageSource),
   }),
   modelSelection: Schema.optional(ModelSelection),
   titleSeed: Schema.optional(TrimmedNonEmptyString),
@@ -1598,6 +1811,7 @@ const ClientThreadTurnStartCommand = Schema.Struct({
 });
 
 const ThreadTurnInterruptCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.turn.interrupt"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -1651,6 +1865,7 @@ const ThreadConversationRevertCommand = Schema.Struct({
 });
 
 const ThreadSessionStopCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   handoffWaitId: Schema.optionalKey(TrimmedNonEmptyString),
   type: Schema.Literal("thread.session.stop"),
   commandId: CommandId,
@@ -1779,6 +1994,19 @@ export const TaskIntentSetCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
+/**
+ * The user undoes every task change the Assistant made in one turn of its
+ * thread: each task goes back to its record before that turn. Tasks changed
+ * again since are left alone. Clients only.
+ */
+export const TaskUndoTurnCommand = Schema.Struct({
+  type: Schema.Literal("task.undo-turn"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  turnId: TurnId,
+  createdAt: IsoDateTime,
+});
+
 const DispatchableClientOrchestrationCommand = Schema.Union([
   TaskCreateCommand,
   TaskUpdateCommand,
@@ -1786,6 +2014,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   TaskProposalRespondCommand,
   TaskHandoffCommand,
   TaskIntentSetCommand,
+  TaskUndoTurnCommand,
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
   ProjectReorderCommand,
@@ -1794,6 +2023,8 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietRetryCommand,
+  QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadSettleCommand,
@@ -1828,6 +2059,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   TaskProposalRespondCommand,
   TaskHandoffCommand,
   TaskIntentSetCommand,
+  TaskUndoTurnCommand,
   ProjectCreateCommand,
   ProjectMetaUpdateCommand,
   ProjectReorderCommand,
@@ -1836,6 +2068,8 @@ export const ClientOrchestrationCommand = Schema.Union([
   ProjectStatusDismissCommand,
   ThreadCreateCommand,
   ThreadDeleteCommand,
+  QuietRetryCommand,
+  QuietReadCommand,
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadSettleCommand,
@@ -1954,6 +2188,7 @@ const ThreadHistoryImportCommand = Schema.Struct({
  */
 const ThreadMessageUserAppendCommand = Schema.Struct({
   type: Schema.Literal("thread.message.user.append"),
+  statusAnswers: Schema.optionalKey(Schema.Array(StatusResponse)),
   commandId: CommandId,
   threadId: ThreadId,
   message: Schema.Struct({
@@ -1989,6 +2224,7 @@ const ThreadTurnDiffCompleteCommand = Schema.Struct({
 });
 
 const ThreadActivityAppendCommand = Schema.Struct({
+  agentLifecycle: AgentLifecycleGuard,
   type: Schema.Literal("thread.activity.append"),
   commandId: CommandId,
   threadId: ThreadId,
@@ -2082,7 +2318,9 @@ const ProjectStatusSetCommand = Schema.Struct({
   type: Schema.Literal("project.status.set"),
   commandId: CommandId,
   projectId: ProjectId,
-  actorThreadId: ThreadId,
+  actorThreadId: Schema.optionalKey(ThreadId),
+  expectedRevision: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  actor: Schema.optionalKey(Schema.Literal("status-model")),
   /** The user's Assistant on a linked server; then `actorThreadId` is its thread there. */
   remoteActor: Schema.optional(ReachRemoteActor),
   change: ProjectStatusChange,
@@ -2097,8 +2335,26 @@ const ProjectStatusActionCommand = Schema.Struct({
   coordinatorThreadId: ThreadId,
   statusId: ProjectStatusId,
   version: IsoDateTime,
-  action: Schema.Literals(["done", "prepare-task", "task-added", "undo-done"]),
+  action: Schema.Literals([
+    "done",
+    "prepare-task",
+    "task-added",
+    "undo-done",
+    "next-deploy",
+    "everything-else",
+  ]),
   taskId: TaskId,
+  createdAt: IsoDateTime,
+});
+
+/** Server sweep only. A null version denotes a timed dismissal outside Next deploy. */
+const ProjectStatusExpireCommand = Schema.Struct({
+  type: Schema.Literal("project.status.expire"),
+  commandId: CommandId,
+  projectId: ProjectId,
+  statusId: ProjectStatusId,
+  updatedAt: IsoDateTime,
+  deployVersion: Schema.NullOr(TrimmedNonEmptyString),
   createdAt: IsoDateTime,
 });
 
@@ -2266,6 +2522,13 @@ const TaskSyncApplyCommand = Schema.Struct({
 
 const InternalOrchestrationCommand = Schema.Union([
   Schema.Struct({
+    type: Schema.Literal("thread.quiet.publish"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    quietThread: QuietThreadState,
+    createdAt: IsoDateTime,
+  }),
+  Schema.Struct({
     type: Schema.Literal("project.coordinator.restore"),
     commandId: CommandId,
     projectId: ProjectId,
@@ -2283,6 +2546,7 @@ const InternalOrchestrationCommand = Schema.Union([
   TaskAgentHandoffCommand,
   TaskSyncApplyCommand,
   ProjectStatusSetCommand,
+  ProjectStatusExpireCommand,
   ProjectStatusDeadlineCommand,
   ProjectStatusActionCommand,
   ProjectScheduleRecordCommand,
@@ -2411,6 +2675,7 @@ export const ProjectStatusUpdatedPayload = Schema.Struct({
   projectId: ProjectId,
   statusId: ProjectStatusId,
   status: Schema.NullOr(ProjectStatus),
+  update: Schema.optionalKey(ProjectStatusUpdate),
 });
 
 /** One task written or removed (`task: null`). */
@@ -2508,6 +2773,7 @@ export const ThreadPinReorderedPayload = Schema.Struct({
 });
 
 export const ThreadMetaUpdatedPayload = Schema.Struct({
+  quietThread: Schema.optionalKey(QuietThreadState),
   threadId: ThreadId,
   // Order updates use this existing event so older clients can ignore the
   // new field while continuing to decode the event stream.
@@ -2671,7 +2937,32 @@ export const OrchestrationClientOrigin = Schema.Struct({
 });
 export type OrchestrationClientOrigin = typeof OrchestrationClientOrigin.Type;
 
+export const RemoteManagerIdentity = Schema.Struct({
+  machineId: TrimmedNonEmptyString,
+  projectId: ProjectId,
+  creatorThreadId: ThreadId,
+});
+export type RemoteManagerIdentity = typeof RemoteManagerIdentity.Type;
+
 export const OrchestrationEventMetadata = Schema.Struct({
+  /** Server-stamped when the coordinator first links a row to a manager assignment. */
+  statusAssignment: Schema.optionalKey(
+    Schema.Struct({
+      coordinator: ThreadId,
+      manager: ThreadId,
+      assignment: MessageId,
+      machine: TrimmedNonEmptyString,
+      peerProject: ProjectId,
+      createdAt: IsoDateTime,
+      peerCreatedAt: IsoDateTime,
+    }),
+  ),
+  /** Authenticated local toolkit sender, never inferred from message contents. */
+  localAgentSender: Schema.optionalKey(ThreadId),
+  remoteManager: Schema.optionalKey(RemoteManagerIdentity),
+  // Admission only. This marker does not grant delegation or lifecycle authority.
+  agentExecutionRole: Schema.optionalKey(Schema.Literals(["standing", "manager", "worker"])),
+  agentEstimate: Schema.optionalKey(AgentWorkloadEstimate),
   providerTurnId: Schema.optional(TrimmedNonEmptyString),
   providerItemId: Schema.optional(ProviderItemId),
   adapterKey: Schema.optional(TrimmedNonEmptyString),
@@ -2975,6 +3266,7 @@ export const ProjectionPendingApprovalDecision = Schema.NullOr(ProviderApprovalD
 export type ProjectionPendingApprovalDecision = typeof ProjectionPendingApprovalDecision.Type;
 
 export const DispatchResult = Schema.Struct({
+  managerPhaseDecisionId: Schema.optionalKey(CommandId),
   sequence: NonNegativeInt,
 });
 export type DispatchResult = typeof DispatchResult.Type;

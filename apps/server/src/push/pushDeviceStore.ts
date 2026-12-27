@@ -6,7 +6,7 @@
  */
 import * as Schema from "effect/Schema";
 
-import { PushApsEnvironment, PushNotificationLevel } from "@t3tools/contracts";
+import { PushApsEnvironment, PushNotificationLevel } from "@cp/contracts";
 
 export const StoredPushDevice = Schema.Struct({
   deviceId: Schema.String,

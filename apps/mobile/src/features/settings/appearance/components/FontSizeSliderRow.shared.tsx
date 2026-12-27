@@ -1,5 +1,5 @@
 import * as Haptics from "expo-haptics";
-import { SymbolView } from "../../../../components/AppSymbol";
+import type { SymbolView } from "../../../../components/AppSymbol";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { View, type AccessibilityActionEvent } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
@@ -12,10 +12,14 @@ import Animated, {
 import type { ComponentProps } from "react";
 
 import { AppText as Text } from "../../../../components/AppText";
+import { cn } from "../../../../lib/cn";
+import { useSettingsRowIsLast } from "../../components/settingsRowPosition";
 
 type SymbolName = ComponentProps<typeof SymbolView>["name"];
 
-const THUMB_SIZE = 26;
+// Phone-Settings-Appearance: a 150pt inline track, 28pt white thumb, blue fill.
+const THUMB_SIZE = 28;
+const TRACK_WIDTH = 150;
 const TRACK_HEIGHT = 4;
 const SNAP_ANIMATION = { duration: 120 } as const;
 
@@ -26,15 +30,20 @@ function clampFraction(value: number): number {
 
 export function FontSizeSliderRow(props: {
   readonly disabled?: boolean;
-  readonly icon: SymbolName;
+  /** Android only; the iPhone row has no icon. */
+  readonly icon?: SymbolName;
   readonly label: string;
+  /** Spoken value, with its unit ("16 pt"). */
   readonly valueLabel: string;
+  /** Shown value; defaults to `valueLabel`. The iPhone row shows the bare number. */
+  readonly inlineValue?: string;
   readonly min: number;
   readonly max: number;
   readonly step: number;
   readonly value: number;
   readonly onChange: (value: number) => void;
 }) {
+  const last = useSettingsRowIsLast();
   const latest = useRef(props);
   latest.current = props;
 
@@ -133,26 +142,16 @@ export function FontSizeSliderRow(props: {
   };
 
   return (
-    <View className={disabled ? "gap-1 p-4 opacity-[0.45]" : "gap-1 p-4"}>
-      <View className="flex-row items-center gap-4">
-        <SymbolView
-          name={props.icon}
-          size={22}
-          tintColorClassName={"accent-icon"}
-          type="monochrome"
-          weight="regular"
-        />
-        <Text className="flex-1 text-lg text-foreground">{props.label}</Text>
-        <Text className="text-base font-t3-medium text-foreground-muted">{props.valueLabel}</Text>
-      </View>
-      <View className="flex-row items-center gap-3">
-        <SymbolView
-          name="textformat.size.smaller"
-          size={15}
-          tintColorClassName={"accent-icon-muted"}
-          type="monochrome"
-          weight="regular"
-        />
+    <View className={cn("h-[54px] flex-row items-center pl-4", disabled && "opacity-[0.45]")}>
+      <View
+        className={cn(
+          "min-w-0 flex-1 flex-row items-center gap-3 self-stretch pr-[14px]",
+          !last && "border-b border-separator",
+        )}
+      >
+        <Text className="min-w-0 flex-1 text-setting text-foreground" numberOfLines={1}>
+          {props.label}
+        </Text>
         <GestureDetector gesture={gesture}>
           <View
             accessible
@@ -164,26 +163,28 @@ export function FontSizeSliderRow(props: {
             accessibilityRole="adjustable"
             accessibilityState={{ disabled: Boolean(disabled) }}
             accessibilityValue={{ min, max, now: value, text: props.valueLabel }}
-            className="h-11 flex-1 justify-center"
+            className="h-11 justify-center"
+            style={{ width: TRACK_WIDTH }}
             onAccessibilityAction={handleAccessibilityAction}
             onLayout={(event) => {
               trackWidth.value = event.nativeEvent.layout.width;
             }}
           >
             <View
-              className="w-full rounded-full bg-secondary-border"
+              className="w-full rounded-full bg-settings-control-off"
               style={{ height: TRACK_HEIGHT }}
             >
               <Animated.View
-                className="absolute inset-y-0 left-0 rounded-full bg-primary"
+                className="absolute inset-y-0 left-0 rounded-full bg-settings-accent"
                 style={fillStyle}
               />
             </View>
             <Animated.View
-              className="absolute left-0 rounded-full border-border bg-primary-foreground"
+              className="absolute left-0 rounded-full bg-white"
               style={[
                 {
-                  borderWidth: 1,
+                  borderColor: "rgba(0,0,0,0.1)",
+                  borderWidth: 0.5,
                   height: THUMB_SIZE,
                   marginTop: -THUMB_SIZE / 2,
                   shadowColor: "#000000",
@@ -198,13 +199,13 @@ export function FontSizeSliderRow(props: {
             />
           </View>
         </GestureDetector>
-        <SymbolView
-          name="textformat.size.larger"
-          size={22}
-          tintColorClassName={"accent-icon-muted"}
-          type="monochrome"
-          weight="regular"
-        />
+        <Text
+          className="min-w-6 text-right text-setting text-foreground-muted"
+          numberOfLines={1}
+          style={{ fontVariant: ["tabular-nums"] }}
+        >
+          {props.inlineValue ?? props.valueLabel}
+        </Text>
       </View>
     </View>
   );

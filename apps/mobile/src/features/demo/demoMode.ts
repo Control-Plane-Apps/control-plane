@@ -6,13 +6,13 @@ import {
   type PlatformConnectionRegistration,
   PrimaryConnectionRegistration,
   PrimaryConnectionTarget,
-} from "@t3tools/client-runtime/connection";
-import { EnvironmentCacheStore, PlatformConnectionSource } from "@t3tools/client-runtime/platform";
-import { ShellSnapshotLoader, shellSnapshotLoaderLayer } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/connection";
+import { EnvironmentCacheStore, PlatformConnectionSource } from "@cp/client-runtime/platform";
+import { ShellSnapshotLoader, shellSnapshotLoaderLayer } from "@cp/client-runtime/state/shell";
 import {
   ThreadSnapshotLoader,
   threadSnapshotLoaderLayer,
-} from "@t3tools/client-runtime/state/threads";
+} from "@cp/client-runtime/state/threads";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";

@@ -182,7 +182,8 @@ are linked both ways; the answers are collected by the asking server, which only
 - Messages from another machine are labelled agent messages, never user instructions.
 - **Honest errors.** Only a transport failure reads as "offline". A machine that answered with an
   error (for example 413 for a body over the op's limit) is reported with what it said, and a
-  timeout says the machine may still finish what was asked.
+  timeout says the machine may still finish what was asked. "Nothing was sent" needs proof that
+  no connection was made (`NOT_SENT`). A message whose connection dropped later is uncertain.
 
 ## Loops and duplicates
 

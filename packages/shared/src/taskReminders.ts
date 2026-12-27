@@ -1,4 +1,4 @@
-import { isProposedTask, type Task } from "@t3tools/contracts";
+import { isProposedTask, type Task } from "@cp/contracts";
 
 /**
  * Fork-owned. Which task reminders are due: open tasks on `today` whose local

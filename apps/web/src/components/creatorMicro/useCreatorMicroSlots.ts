@@ -1,9 +1,9 @@
 // Fork-owned. Feeds the Creator Micro 2 the chats on Cmd+1..Cmd+6 and opens
 // the chat behind a pressed agent key.
 
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import type { ScopedThreadRef } from "@cp/contracts";
 import { useEffect, useMemo, useRef } from "react";
 
 import { useUiStateStore } from "../../uiStateStore";

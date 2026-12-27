@@ -1,7 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ServerSelfUpdateError, ThreadId } from "@t3tools/contracts";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { ServerSelfUpdateError, ThreadId } from "@cp/contracts";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -15,7 +15,7 @@ import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
-import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
+import { SERVICE_LAUNCHER_CAPABILITY, SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 
 interface HarnessOptions {
@@ -53,7 +53,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-self-update-test-" });
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-self-update-test-" });
   const order: string[] = [];
   const runner = ProcessRunner.ProcessRunner.of({
     run: (input) =>
@@ -74,6 +74,8 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
             stderrInvalidUtf8: false,
           };
         }
+        expect(input.args).toContain("--launcher-capability");
+        expect(input.args).toContain(SERVICE_LAUNCHER_CAPABILITY);
         order.push("preflight");
         const result =
           options.preflight === "blocked"
@@ -82,6 +84,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
                 status: "ready",
                 version: "1.1.0",
                 launcherProtocol: SERVICE_LAUNCHER_PROTOCOL,
+                readerCapability: SERVICE_LAUNCHER_CAPABILITY,
               };
         return {
           // @effect-diagnostics-next-line preferSchemaOverJson:off - fake child-process stdout.
@@ -402,6 +405,28 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         "local update required",
       );
     }),
+  );
+
+  it.effect(
+    "releases the update lock after a late handoff rejection so the same server can retry",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const { selfUpdate } = yield* makeHarness({
+          requestUpdate: ({ targetVersion }) =>
+            ++attempts === 1
+              ? Effect.fail(
+                  new ServiceLauncherClient.ServiceLauncherRejectedError({
+                    targetVersion,
+                    reason: "runtime changed",
+                  }),
+                )
+              : Effect.succeed("retry-id"),
+        });
+        const input = { targetVersion: "1.1.0" };
+        expect((yield* selfUpdate.update(input).pipe(Effect.flip)).reason).toBe("runtime changed");
+        expect((yield* selfUpdate.update(input)).updateId).toBe("retry-id");
+      }),
   );
 
   it.effect("allows only one update at a time", () =>

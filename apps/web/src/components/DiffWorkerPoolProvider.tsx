@@ -24,7 +24,17 @@ export class DiffWorkerError extends Schema.TaggedError<DiffWorkerError>()("Diff
   }
 }
 
-const DIFF_WORKER_IDLE_TTL_MS = 30_000;
+export const DIFF_WORKER_IDLE_TTL_MS = 15_000;
+// WorkerPoolManager applies totalASTLRUCacheSize to both fileCache and diffCache,
+// so 48 caps main-thread retention at 96 parsed HAST trees total (down from 480).
+export const DIFF_WORKER_AST_LRU_CACHE_SIZE = 48;
+
+export function resolveDiffWorkerPoolSize(hardwareConcurrency?: number): number {
+  const cores = Math.max(1, hardwareConcurrency || 4);
+  // Cap at 2 workers so each V8 worker isolate + Shiki grammar footprint stays bounded.
+  return Math.max(1, Math.min(2, Math.floor(cores / 4)));
+}
+
 let sharedWorkerPool:
   | {
       readonly pool: WorkerPoolManager;
@@ -46,7 +56,7 @@ function acquireDiffWorkerPool(themeName: DiffThemeName, poolSize: number) {
           }
         },
         poolSize,
-        totalASTLRUCacheSize: 240,
+        totalASTLRUCacheSize: DIFF_WORKER_AST_LRU_CACHE_SIZE,
       },
       {
         theme: themeName,
@@ -131,11 +141,13 @@ function DiffWorkerReady({ children }: { children?: ReactNode }) {
 export function DiffWorkerPoolProvider({ children }: { children?: ReactNode }) {
   const { resolvedTheme } = useTheme();
   const diffThemeName = resolveDiffThemeName(resolvedTheme);
-  const workerPoolSize = useMemo(() => {
-    const cores =
-      typeof navigator === "undefined" ? 4 : Math.max(1, navigator.hardwareConcurrency || 4);
-    return Math.max(2, Math.min(6, Math.floor(cores / 2)));
-  }, []);
+  const workerPoolSize = useMemo(
+    () =>
+      resolveDiffWorkerPoolSize(
+        typeof navigator === "undefined" ? 4 : navigator.hardwareConcurrency,
+      ),
+    [],
+  );
   const workerPool = useSyncExternalStore(
     useCallback(
       (onStoreChange) => {

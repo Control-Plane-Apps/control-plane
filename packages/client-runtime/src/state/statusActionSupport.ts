@@ -1,4 +1,4 @@
-import type { AssistantNeedsYouMachine, ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import type { AssistantNeedsYouMachine, ExecutionEnvironmentDescriptor } from "@cp/contracts";
 import { isTransportConnectionErrorMessage } from "../errors/transport.ts";
 
 /** RPC defects can be strings and decoded service failures carry a detail field. */

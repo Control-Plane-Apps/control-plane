@@ -1,7 +1,33 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { IsoDateTime, NonNegativeInt, PositiveInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+
+const positiveDemand = Schema.Int.check(Schema.isGreaterThan(0));
+export const AgentExecutionCapabilities = Schema.Struct({
+  worker: Schema.Boolean,
+  manager: Schema.Boolean,
+  standing: Schema.Boolean,
+});
+export type AgentExecutionCapabilities = typeof AgentExecutionCapabilities.Type;
+
+export const AgentWorkloadEstimate = Schema.Struct({
+  workload: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+  bytes: positiveDemand,
+  millicores: positiveDemand,
+});
+export type AgentWorkloadEstimate = typeof AgentWorkloadEstimate.Type;
+
+export function matchesAgentEstimate(
+  stored: AgentWorkloadEstimate | undefined,
+  supplied: AgentWorkloadEstimate,
+): boolean {
+  return (
+    stored?.workload === supplied.workload &&
+    stored.bytes === supplied.bytes &&
+    stored.millicores === supplied.millicores
+  );
+}
 
 // Fork-owned. Where a coordinator's new agents run. See
 // docs/internals/multi-machine-agents.md. Imports only baseSchemas so
@@ -104,7 +130,15 @@ export const CoordinatorCheckoutOption = Schema.Struct({
 });
 export type CoordinatorCheckoutOption = typeof CoordinatorCheckoutOption.Type;
 
+export const CoordinatorMoveProgress = Schema.Struct({
+  step: Schema.String,
+  completed: Schema.optionalKey(NonNegativeInt),
+  total: Schema.optionalKey(NonNegativeInt),
+});
+export type CoordinatorMoveProgress = typeof CoordinatorMoveProgress.Type;
+
 export const CoordinatorMoveInput = Schema.Struct({
+  progressId: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(100))),
   action: Schema.Literal("coordinatorMove"),
   projectId: TrimmedNonEmptyString,
   operation: Schema.Literals(["status", "options", "preflight", "move", "retry", "rollback"]),
@@ -117,6 +151,8 @@ export const CoordinatorMoveInput = Schema.Struct({
 export type CoordinatorMoveInput = typeof CoordinatorMoveInput.Type;
 
 export const CoordinatorMoveStatus = Schema.Struct({
+  supportsProgress: Schema.optionalKey(Schema.Boolean),
+  progress: Schema.optionalKey(CoordinatorMoveProgress),
   phase: Schema.String,
   ownerId: Schema.String,
   moveId: Schema.optionalKey(Schema.String),
@@ -132,9 +168,14 @@ export const CoordinatorMoveStatus = Schema.Struct({
 });
 export type CoordinatorMoveStatus = typeof CoordinatorMoveStatus.Type;
 
+// Both generations use protocol 1. Older readers require a completion time
+// and reject the released state, so only opt-in callers can receive both.
+const turnoverCapability = { supportsPendingTurnover: Schema.optionalKey(Schema.Boolean) };
+
 export const AgentMachinesInput = Schema.Union([
-  CoordinatorMoveInput,
+  Schema.Struct({ ...turnoverCapability, ...CoordinatorMoveInput.fields }),
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("link"),
     /** The pairing link created on the other machine. */
     pairingUrl: TrimmedNonEmptyString,
@@ -143,24 +184,33 @@ export const AgentMachinesInput = Schema.Union([
     /** Relinking: refuse a link that leads to any other machine than this one. */
     expectedId: Schema.optionalKey(AgentMachineId),
   }),
-  Schema.Struct({ action: Schema.Literal("unlink"), id: AgentMachineId }),
+  Schema.Struct({ ...turnoverCapability, action: Schema.Literal("unlink"), id: AgentMachineId }),
   /**
    * Has a linked machine link this one back, so an Assistant on either can
    * reach the other: this machine mints a pairing credential and the other
    * redeems it at `baseUrl`, this machine's address as the other reaches it.
    */
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("linkBack"),
     id: AgentMachineId,
     baseUrl: TrimmedNonEmptyString,
   }),
-  Schema.Struct({ action: Schema.Literal("check") }),
+  Schema.Struct({ ...turnoverCapability, action: Schema.Literal("check") }),
   Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("recoverHandoff"),
     threadId: TrimmedNonEmptyString,
     waitId: TrimmedNonEmptyString,
   }),
   Schema.Struct({
+    ...turnoverCapability,
+    action: Schema.Literal("dismiss"),
+    threadId: TrimmedNonEmptyString,
+    waitId: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("resume"),
     destinationId: Schema.optional(AgentMachineId),
     threadId: TrimmedNonEmptyString,
@@ -211,7 +261,85 @@ export type AgentMachinePairingInput = typeof AgentMachinePairingInput.Type;
 export const AgentMachinePairingResult = Schema.Struct({ pairingUrl: Schema.String });
 export type AgentMachinePairingResult = typeof AgentMachinePairingResult.Type;
 
+const JobText = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
+
+const ActivityTime = IsoDateTime.check(
+  Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/),
+  Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+);
+
+export const AgentMachineTurnover = Schema.Struct({
+  projectId: JobText,
+  assignmentId: JobText,
+  phaseId: JobText,
+  attempt: NonNegativeInt,
+  owner: JobText,
+  completedAt: Schema.optionalKey(ActivityTime),
+  state: Schema.Literals(["started", "waiting", "released", "unknown"]),
+  observedAt: Schema.optionalKey(ActivityTime),
+  expiresAt: Schema.optionalKey(ActivityTime),
+  releasedAt: Schema.optionalKey(ActivityTime),
+  startedAt: Schema.optionalKey(ActivityTime),
+  elapsedMs: Schema.optionalKey(NonNegativeInt),
+  reason: Schema.optionalKey(JobText),
+  duplicateReceipts: NonNegativeInt,
+  delayedReceipts: NonNegativeInt,
+});
+export type AgentMachineTurnover = typeof AgentMachineTurnover.Type;
+
+export const AgentCapacityWait = Schema.Struct({
+  projectId: JobText,
+  assignmentId: JobText,
+  phaseId: JobText,
+  measurement: JobText,
+  nextCheckAt: Schema.optionalKey(ActivityTime),
+});
+export type AgentCapacityWait = typeof AgentCapacityWait.Type;
+
+export const AgentMachineActivity = Schema.Struct({
+  capacityWaits: Schema.optionalKey(Schema.Array(AgentCapacityWait)),
+  reportedAt: ActivityTime,
+  turnover: Schema.optionalKey(Schema.Array(AgentMachineTurnover)),
+  agents: Schema.Array(
+    Schema.Struct({
+      projectId: Schema.String,
+      projectName: Schema.String,
+      peerProjectId: Schema.optionalKey(Schema.String),
+      threadId: Schema.String,
+      title: Schema.String,
+      role: Schema.Literals(["manager", "worker"]),
+    }),
+  ),
+  /** Omitted when the host cannot report supervised jobs. */
+  jobs: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        id: JobText,
+        ownerThreadId: JobText,
+        projectId: JobText,
+        peerProjectId: Schema.optionalKey(JobText),
+        title: JobText,
+      }),
+    ),
+  ),
+  availableBytes: Schema.optionalKey(NonNegativeInt),
+  totalMemoryBytes: Schema.optionalKey(NonNegativeInt),
+  reservedBytes: Schema.optionalKey(NonNegativeInt),
+  cpuCount: Schema.optionalKey(PositiveInt),
+  cpuUtilization: Schema.optionalKey(
+    Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+  ),
+  diskAvailableBytes: Schema.optionalKey(NonNegativeInt),
+  diskIoBytesPerSecond: Schema.optionalKey(NonNegativeInt),
+  memoryTight: Schema.optionalKey(Schema.Boolean),
+  resourcesSampledAt: Schema.optionalKey(NonNegativeInt),
+  reason: Schema.optionalKey(Schema.String),
+});
+export type AgentMachineActivity = typeof AgentMachineActivity.Type;
+
 export const AgentMachineStatus = Schema.Struct({
+  activity: Schema.optionalKey(AgentMachineActivity),
+  lastReportedAt: Schema.optionalKey(IsoDateTime),
   id: AgentMachineId,
   status: AgentMachineStatusKind,
   detail: Schema.optionalKey(Schema.String),

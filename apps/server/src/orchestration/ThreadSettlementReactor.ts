@@ -1,12 +1,14 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import * as Option from "effect/Option";
 import {
   CommandId,
   isAssistantSettlementExempt,
   type OrchestrationEvent,
   type ServerSettings as ServerSettingsValue,
   type ThreadId,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -14,7 +16,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Schedule from "effect/Schedule";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -24,6 +25,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as OrchestrationEngine from "./Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
+import { repeatOnSlots, type SweepStart } from "./sweepSchedule.ts";
 import { pullRequestMatchesProject, readSweepSnapshot } from "./ThreadPullRequestReactor.ts";
 import {
   isAutoSettlementCandidate,
@@ -34,7 +36,7 @@ import {
 export class ThreadSettlementReactor extends Context.Service<
   ThreadSettlementReactor,
   {
-    readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    readonly start: (options?: SweepStart) => Effect.Effect<void, never, Scope.Scope>;
     readonly drain: Effect.Effect<void>;
   }
 >()("t3/orchestration/ThreadSettlementReactor") {}
@@ -80,6 +82,7 @@ export function autoSettlementSettingsKey(settings: ServerSettingsValue): string
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -112,6 +115,8 @@ export const make = Effect.gen(function* () {
     // dispatch skips it for this snapshot instead of retrying through a lookup.
     const settleThread = Effect.fnUntraced(
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
+        // Most threads settle nothing and never wait, so give requests a turn per thread.
+        yield* Effect.yieldNow;
         const settings = resolveProjectSettings(
           yield* settingsService.getSettings,
           thread.projectId,
@@ -126,6 +131,15 @@ export const make = Effect.gen(function* () {
         });
         if (settledAt === null) {
           return thread;
+        }
+        if (Option.isSome(sql)) {
+          const active =
+            yield* sql.value`SELECT 1 FROM manager_phases q WHERE project_id=${thread.projectId}
+            AND (manager_id=${thread.id} OR next_worker_id=${thread.id})
+            AND stopped IS NULL AND receipt_state IS NOT NULL AND receipt_state!='verified'
+              AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r WHERE r.request_id=q.request_id
+                AND r.scope_version=q.scope_version AND r.revision=q.receipt_revision AND r.state='not-needed') LIMIT 1`;
+          if (active.length) return null;
         }
         const uuid = yield* crypto.randomUUIDv4;
         yield* engine.dispatch({
@@ -301,6 +315,7 @@ export const make = Effect.gen(function* () {
       groups.values(),
       (group) =>
         Effect.gen(function* () {
+          yield* Effect.yieldNow;
           const pullRequest = yield* pullRequestFor(group);
           if (pullRequest === undefined) return;
           yield* Effect.forEach(group, (thread) => settleThread(thread, pullRequest), {
@@ -359,17 +374,17 @@ export const make = Effect.gen(function* () {
 
   const start: ThreadSettlementReactor["Service"]["start"] = Effect.fn(
     "ThreadSettlementReactor.start",
-  )(function* () {
+  )(function* (options) {
     const settingsChanges = yield* settingsService.subscribeChanges;
     const mergedPullRequests = yield* pullRequests.subscribeMerges;
     const events = yield* engine.subscribeDomainEvents;
     const initialSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
     let lastSettlementSettings = autoSettlementSettingsKey(initialSettings);
     yield* forkParked(
-      Effect.gen(function* () {
-        yield* worker.enqueue(undefined);
-        yield* worker.drain;
-      }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
+      repeatOnSlots(worker.enqueue(undefined).pipe(Effect.andThen(worker.drain)), {
+        interval: "1 minute",
+        ...options,
+      }),
     );
     yield* forkParked(
       Stream.runForEach(settingsChanges, (settings) => {

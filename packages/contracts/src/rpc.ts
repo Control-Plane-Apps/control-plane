@@ -8,6 +8,13 @@ import {
   AssistantNeedsYouError,
   AssistantNeedsYouResult,
   AssistantNeedsYouReplyInput,
+  StatusHistoryInput,
+  StatusHistoryResult,
+  StatusSubmitInput,
+  StatusMoveInput,
+  StatusMoveResult,
+  StatusUpdatingInput,
+  StatusUpdatingResult,
   AssistantStatusActionInput,
   AssistantStatusActionResult,
   AssistantNeedsYouReplyResult,
@@ -277,6 +284,8 @@ import {
   ServerUpsertKeybindingResult,
 } from "./server.ts";
 import {
+  FleetResourcesInput,
+  FleetResourcesSnapshot,
   HostResourcesSnapshot,
   ResourceTelemetryHistory,
   ResourceTelemetryHistoryInput,
@@ -434,6 +443,7 @@ export const WS_METHODS = {
   serverGetTraceDiagnostics: "server.getTraceDiagnostics",
   serverGetProcessDiagnostics: "server.getProcessDiagnostics",
   serverGetHostResources: "server.getHostResources",
+  serverGetFleetResources: "server.getFleetResources",
   serverGetProcessResourceHistory: "server.getProcessResourceHistory",
   serverGetResourceTelemetryHistory: "server.getResourceTelemetryHistory",
   serverRetryResourceTelemetry: "server.retryResourceTelemetry",
@@ -445,6 +455,10 @@ export const WS_METHODS = {
   serverAssistantEnsure: "server.assistantEnsure",
   serverAssistantHome: "server.assistantHome",
   serverAssistantNeedsYou: "server.assistantNeedsYou",
+  serverStatusHistory: "server.statusHistory",
+  serverStatusMove: "server.statusMove",
+  serverStatusSubmit: "server.statusSubmit",
+  subscribeStatusUpdating: "subscribeStatusUpdating",
   serverAssistantStatusAction: "server.assistantStatusAction",
   serverAssistantNeedsYouReply: "server.assistantNeedsYouReply",
   serverReportClientActivity: "server.reportClientActivity",
@@ -557,7 +571,7 @@ const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProviders, 
      */
     instanceId: Schema.optional(ProviderInstanceId),
     cwd: Schema.optional(TrimmedNonEmptyString),
-    /** Explicit user request: bypass T3-owned caches and rediscover models.
+    /** Explicit user request: bypass Control Plane-owned caches and rediscover models.
      * Background status refreshes must not open agent sessions. */
     refreshModels: Schema.optional(Schema.Boolean),
   }),
@@ -685,8 +699,14 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 });
 
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({ waitProjects: Schema.optionalKey(Schema.Array(Schema.String)) }),
   success: HostResourcesSnapshot,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetFleetResourcesRpc = Rpc.make(WS_METHODS.serverGetFleetResources, {
+  payload: FleetResourcesInput,
+  success: FleetResourcesSnapshot,
   error: EnvironmentAuthorizationError,
 });
 
@@ -776,6 +796,27 @@ const WsServerAssistantNeedsYouRpc = Rpc.make(WS_METHODS.serverAssistantNeedsYou
   payload: Schema.Struct({}),
   success: AssistantNeedsYouResult,
   error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusHistoryRpc = Rpc.make(WS_METHODS.serverStatusHistory, {
+  payload: StatusHistoryInput,
+  success: StatusHistoryResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusMoveRpc = Rpc.make(WS_METHODS.serverStatusMove, {
+  payload: StatusMoveInput,
+  success: StatusMoveResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusSubmitRpc = Rpc.make(WS_METHODS.serverStatusSubmit, {
+  payload: StatusSubmitInput,
+  success: AssistantNeedsYouReplyResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+});
+const WsStatusUpdatingRpc = Rpc.make(WS_METHODS.subscribeStatusUpdating, {
+  payload: StatusUpdatingInput,
+  success: StatusUpdatingResult,
+  error: Schema.Union([EnvironmentAuthorizationError, AssistantNeedsYouError]),
+  stream: true,
 });
 const WsServerAssistantStatusActionRpc = Rpc.make(WS_METHODS.serverAssistantStatusAction, {
   payload: AssistantStatusActionInput,
@@ -1274,7 +1315,7 @@ const WsVcsInitRpc = Rpc.make(WS_METHODS.vcsInit, {
 
 /**
  * Ephemeral live diff preview for compact/mobile surfaces.
- * Not the persisted T3 Review model. Future review sessions should use
+ * Not the persisted Control Plane Review model. Future review sessions should use
  * review.open* + review.getSnapshot.
  */
 const WsReviewGetDiffPreviewRpc = Rpc.make(WS_METHODS.reviewGetDiffPreview, {
@@ -1596,6 +1637,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetTraceDiagnosticsRpc,
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetHostResourcesRpc,
+  WsServerGetFleetResourcesRpc,
   WsServerGetProcessResourceHistoryRpc,
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,
@@ -1610,6 +1652,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerAssistantHomeRpc,
   WsServerAssistantNeedsYouRpc,
   WsServerAssistantNeedsYouReplyRpc,
+  WsStatusHistoryRpc,
+  WsStatusMoveRpc,
+  WsStatusSubmitRpc,
+  WsStatusUpdatingRpc,
   WsServerAssistantStatusActionRpc,
   WsServerReportClientActivityRpc,
   WsServerReportHostPowerStateRpc,

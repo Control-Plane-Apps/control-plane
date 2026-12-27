@@ -25,8 +25,9 @@ import type {
   ProviderUploadFeedbackResult,
   MessageId,
   ThreadId,
+  TurnId,
   ProviderTurnStartResult,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Stream from "effect/Stream";
@@ -39,12 +40,14 @@ import type { ProviderInstanceRoutingInfo } from "./ProviderAdapterRegistry.ts";
  * ProviderServiceShape - Service API for provider session and turn orchestration.
  */
 export interface ProviderServiceShape {
+  readonly idleForDrain?: Effect.Effect<boolean, ProviderServiceError>;
   /**
    * Start a provider session.
    */
   readonly startSession: (
     threadId: ThreadId,
     input: ProviderSessionStartInput,
+    options?: { readonly fresh: true },
   ) => Effect.Effect<ProviderSession, ProviderServiceError>;
 
   /**
@@ -52,19 +55,29 @@ export interface ProviderServiceShape {
    */
   readonly sendTurn: (
     input: ProviderSendTurnInput,
+    options?: {
+      readonly requiredModel?: string;
+      readonly expectedTurnId?: TurnId;
+      readonly phaseAuthorized?: Effect.Effect<boolean>;
+    },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 
   readonly compactThread: (
     threadId: ThreadId,
     modelSelection?: ProviderSendTurnInput["modelSelection"],
     requestId?: MessageId,
+    phaseAuthorized?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
-   * Interrupt a running provider turn.
+   * Interrupt a running provider turn. While the agent is still starting there
+   * is no turn yet, so this cancels the start as `stopSession` does, and a turn
+   * that has not reached the agent is not sent. `olderTurn` marks an interrupt
+   * aimed at an earlier turn, which leaves both alone.
    */
   readonly interruptTurn: (
     input: ProviderInterruptTurnInput,
+    options?: { readonly olderTurn?: boolean },
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
@@ -82,11 +95,31 @@ export interface ProviderServiceShape {
   ) => Effect.Effect<void, ProviderServiceError>;
 
   /**
-   * Stop a provider session.
+   * Stop a provider session. A start in progress is canceled and fails with
+   * `stoppedWhileStarting`; either way no agent is left when this returns.
    */
   readonly stopSession: (
     input: ProviderStopSessionInput,
+    reason?: "rotation",
+    beforeDispatch?: Effect.Effect<boolean>,
   ) => Effect.Effect<void, ProviderServiceError>;
+
+  /**
+   * Whether the thread's agent is starting, resuming, being replaced or being
+   * sent a turn right now. A busy session is not idle, whatever its last
+   * recorded activity says.
+   */
+  readonly isSessionBusy: (threadId: ThreadId) => Effect.Effect<boolean>;
+
+  /**
+   * Stop a session nobody asked to stop. Unlike `stopSession` this never
+   * cancels work: it leaves a busy session alone, and one for which
+   * `stillIdle` no longer holds. Returns whether it stopped the session.
+   */
+  readonly stopIdleSession: (
+    threadId: ThreadId,
+    stillIdle: Effect.Effect<boolean, ProviderServiceError>,
+  ) => Effect.Effect<boolean, ProviderServiceError>;
 
   /**
    * List active provider sessions.

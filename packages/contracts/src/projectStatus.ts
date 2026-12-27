@@ -1,16 +1,22 @@
+import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { AgentPhase, REMOTE_AGENT_OUTAGE_GRACE_MS } from "./agentPhase.ts";
 import { TaskId } from "./taskId.ts";
 import { OrchestrationRemoteUserMessageSource } from "./remoteUserSource.ts";
 
-import { EnvironmentId, IsoDateTime, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  MessageId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
 
 // Fork-owned. A Project's Status board: one record per workstream, written by
 // the coordinator through `cp_status_set`. Imports only baseSchemas so
 // assistants.ts can embed it without a cycle.
 
-export const PROJECT_STATUS_LIMIT = 30;
 export const PROJECT_STATUS_TITLE_MAX = 60;
 /** Longest stored text for older records and expanded-only fields. */
 export const PROJECT_STATUS_LINE_MAX = 240;
@@ -69,6 +75,7 @@ const kindFields = {
   kind: Schema.optional(ProjectStatusKind),
   action: Schema.optional(TrimmedNonEmptyString),
   url: Schema.optional(TrimmedNonEmptyString),
+  signal: Schema.optional(Schema.Literals(["hold", "risk"])),
   waitingOn: Schema.optional(TrimmedNonEmptyString),
 };
 
@@ -81,13 +88,32 @@ const kindFields = {
 export const ProjectStatusDeadlineOutcome = Schema.Literals(["reminded", "accepted"]);
 export type ProjectStatusDeadlineOutcome = typeof ProjectStatusDeadlineOutcome.Type;
 
+export const ProjectStatusRank = Schema.Literals(["deploy", "irreversible", "normal"]);
+export const ProjectStatusOutcome = Schema.Struct({
+  label: TrimmedNonEmptyString,
+  complete: Schema.Boolean,
+});
+export const ProjectStatusUpdate = Schema.Struct({
+  text: TrimmedNonEmptyString,
+  at: IsoDateTime,
+  actor: Schema.Literals(["coordinator", "assistant", "status-model"]),
+});
+export type ProjectStatusUpdate = typeof ProjectStatusUpdate.Type;
+
 /**
  * A question for the user on the workstream it blocks. `openedAt` names this
  * version: any change to the question, recommendation, answer label or
  * deadline restamps it, which drops the user's opt-in and owes a fresh
  * deadline handling.
  */
+export const StatusResponse = Schema.Struct({
+  openedAt: IsoDateTime,
+  response: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
+});
+
 export const ProjectStatusDecision = Schema.Struct({
+  rank: Schema.optionalKey(ProjectStatusRank),
+  response: Schema.optionalKey(TrimmedNonEmptyString),
   question: TrimmedNonEmptyString,
   /** The full recommended action; what "go with the recommendation" sends. */
   recommendation: TrimmedNonEmptyString,
@@ -97,8 +123,10 @@ export const ProjectStatusDecision = Schema.Struct({
    * label and the full recommendation in the expanded detail.
    */
   answer: Schema.optional(TrimmedNonEmptyString),
+  secondAnswer: Schema.optional(TrimmedNonEmptyString),
   /** One or two sentences on why, shown when the row is expanded. */
   why: Schema.optional(TrimmedNonEmptyString),
+  blocking: Schema.optional(Schema.Boolean),
   deadline: Schema.optional(IsoDateTime),
   openedAt: IsoDateTime,
   /**
@@ -109,6 +137,10 @@ export const ProjectStatusDecision = Schema.Struct({
   autoAccept: Schema.optional(Schema.Struct({ openedAt: IsoDateTime, enabledAt: IsoDateTime })),
   /** The user replied to this workstream; its deadline no longer fires. */
   answeredAt: Schema.optional(IsoDateTime),
+  /** Bind delivery evidence to the exact answer, never an unrelated later turn. */
+  answerMessageId: Schema.optionalKey(MessageId),
+  heldAt: Schema.optionalKey(IsoDateTime),
+  confirmedAt: Schema.optionalKey(IsoDateTime),
   /** The verified Assistant machine that forwarded this user answer. */
   answerSource: Schema.optional(OrchestrationRemoteUserMessageSource),
   /**
@@ -135,6 +167,9 @@ export const StatusRemoteAgent = Schema.Struct({
   lastActivityAt: Schema.NullOr(IsoDateTime),
   endedAt: Schema.NullOr(IsoDateTime),
   unreachableSince: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  verificationRequired: Schema.optionalKey(Schema.Boolean),
+  /** The thread that placed this agent, so clients can nest it under its manager. */
+  createdByThreadId: Schema.optionalKey(ThreadId),
 });
 export type StatusRemoteAgent = typeof StatusRemoteAgent.Type;
 
@@ -142,23 +177,36 @@ export function statusRemoteAgentOfflineAt(agent: StatusRemoteAgent): number | n
   if (agent.state !== "open" && agent.state !== "pending") return null;
   const since =
     agent.unreachableSince ??
-    (agent.phase === "stale" ? (agent.lastActivityAt ?? agent.createdAt) : null);
+    (agent.phase === "stale" && !agent.verificationRequired
+      ? (agent.lastActivityAt ?? agent.createdAt)
+      : null);
   return since === null ? null : Date.parse(since) + REMOTE_AGENT_OUTAGE_GRACE_MS;
 }
 
-export function statusRemoteAgentLabel(agent: StatusRemoteAgent, nowMs = Date.now()): string {
+export function statusRemoteAgentLabel(
+  agent: StatusRemoteAgent,
+  nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe()),
+): string {
   const offlineAt = statusRemoteAgentOfflineAt(agent);
   const state =
     offlineAt !== null && nowMs >= offlineAt
       ? "machine unreachable"
-      : agent.state === "open"
-        ? agent.phase.replaceAll("_", " ")
-        : agent.state;
+      : agent.verificationRequired
+        ? "needs verification"
+        : agent.state === "open"
+          ? agent.phase.replaceAll("_", " ")
+          : agent.state;
   return `${agent.title} · ${state} · ${agent.machineLabel}`;
 }
 
 export const ProjectStatus = Schema.Struct({
   ...kindFields,
+  nextDeploy: Schema.optionalKey(Schema.Boolean),
+  deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
+  /** The coordinator chose `deployVersion`, so late work never moves it. */
+  deployVersionExplicit: Schema.optionalKey(Schema.Boolean),
+  outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+  questions: Schema.optionalKey(Schema.Array(ProjectStatusDecision)),
   scheduleId: Schema.optional(TrimmedNonEmptyString),
   kindSince: Schema.optional(IsoDateTime),
   id: ProjectStatusId,
@@ -181,8 +229,7 @@ export const ProjectStatus = Schema.Struct({
   doneAt: Schema.optional(IsoDateTime),
   updatedAt: IsoDateTime,
   /**
-   * The user checked this finished workstream off; the panel hides it. Only
-   * the user's `project.status.dismiss` sets it, only on a `done` record, and
+   * A manual or automatic dismissal hides this finished workstream, and
    * any coordinator write that moves the record off `done` clears it.
    */
   dismissedAt: Schema.optional(IsoDateTime),
@@ -195,6 +242,102 @@ export function statusKindOf(row: KindRow): ProjectStatusKind {
   if (row.state === "needs-you")
     return row.decision?.question && row.decision.recommendation ? "decide" : "your-move";
   return row.state === "working" ? "in-progress" : row.state;
+}
+
+/** Presentation only. A user action does not change the underlying stall state. */
+export function showsYourMoveAsStuck(row: KindRow): boolean {
+  return statusKindOf(row) === "your-move";
+}
+
+/** Keep internal delivery details out of prose, including older history and fallbacks. */
+export function isStatusProgress(text: string): boolean {
+  return (
+    !!text.trim() &&
+    !/^(?:waiting for )?(?:blocker resolution|investigation|work is blocked|blocked|on hold)[.!]?$/i.test(
+      text.trim(),
+    ) &&
+    !/(?:#\d+|\b(?:PR|pull request)\s*#?\d+|\b(?:assignment|assignmentId|thread ID|commit ID|phase ID|request ID|status-model|cp_status_set|OrchestrationEngine)\b)/i.test(
+      text,
+    ) &&
+    !/\b(?:cp-agent-message|cp-remote-send|scope(?:Version)?|phaseId|requestId|threadId|assignmentId|receipts?|handoffs?|worktrees?|refspec|memcap|sha(?:256)?|cgroup|mcp|rpc|payload|revisions?|verified phase|explicit acceptance|result awaiting verification)\b|\b[\da-f]{7,}\b|\bv?\d+\.\d+\.\d+\b|\b\d+\s*(?:\/|of)\s*\d+\b|\b\d+\s+(?:tests?|checks?|files?|passed|failed|workers?)\b|\b(?:phase|request|thread|assignment|agent)\s*(?:id|#|:|=)\s*\S+/i.test(
+      text,
+    ) &&
+    !/^(?:the team reported progress|work is (?:underway|in progress|blocked)|making progress|still working|no (?:new |confirmed )?progress|update pending|working on it|the team reported test results|a problem is holding up work)\b/i.test(
+      text.trim(),
+    )
+  );
+}
+/** A question's reason stays unless it holds an internal record. Versions, counts and everyday
+ * words such as "scope" or "receipts" are plain language here. */
+export function isStatusReason(text: string): boolean {
+  return (
+    !!text.trim() &&
+    !/#\d{2,}|\b(?:PR|pull request)\s*#?\d+|\bcp[-_][a-z]+[-_][\w-]+|\b(?:scopeVersion|phaseId|requestId|threadId|assignmentId|commandId|messageId)\b|\bscope\s+v\d+|\breceipts?\s*(?:[:=]|(?:id|revision)\b)|\b(?:phase|request|thread|assignment|agent|commit)\s+id\b/i.test(
+      text,
+    ) &&
+    // A commit or thread ID mixes digits and letters. A plain number or word does not.
+    !/\b(?=[a-f]*\d)(?=\d*[a-f])[\da-f]{7,}\b/i.test(text)
+  );
+}
+export function statusDecisionContext(detail: string | undefined, why: string | undefined) {
+  return [detail, why].filter((text): text is string => !!text && isStatusReason(text)).join(" ");
+}
+
+export function isExternalStatusWait(text: string) {
+  // Match the whole wait. A rejection, a fix or an internal review task still belongs on Status.
+  const target = text
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/^(?:(?:is |are )?(?:awaiting|waiting (?:for|on)|pending) )?(?:the )?/i, "")
+    .replace(/[.!]$/, "");
+  return (
+    /^(?:apple|next release|next deploy)$/i.test(target) ||
+    /^(?:apple(?:['’]s)?(?: app(?: store)?)?|app(?: store)?|external|google play|play store) (?:review|approval)$/i.test(
+      target,
+    ) ||
+    /^apple to (?:approve|review) (?:the )?(?:app|build|submission|update)$/i.test(target)
+  );
+}
+
+export function statusDisplayUpdates(
+  row: ProjectStatus,
+  history: readonly ProjectStatusUpdate[] = [],
+) {
+  const visible = history.filter((u) => isStatusProgress(u.text));
+  if (
+    row.kind === "your-move" &&
+    row.detail &&
+    row.detail !== row.action &&
+    isStatusProgress(row.detail)
+  ) {
+    return [
+      { text: row.detail, at: row.updatedAt },
+      ...visible.filter((u) => u.text !== row.detail),
+    ];
+  }
+  if (visible.length) return visible;
+  const text = [
+    row.detail,
+    row.summary,
+    row.waitingOn && "Waiting for " + row.waitingOn + ".",
+  ].find((value) => value && isStatusProgress(value));
+  return text ? [{ text, at: row.updatedAt }] : [];
+}
+
+export const statusMarkOrder = {
+  stuck: 0,
+  question: 1,
+  working: 2,
+  queued: 3,
+  done: 4,
+};
+export function statusMark(row: ProjectStatus, hasQuestions: boolean) {
+  if (hasQuestions) return "question";
+  // Legacy question batches lack a kind. A held or answered batch is not a user action.
+  if (!row.kind && row.state === "needs-you" && row.questions?.length) return "working";
+  const kind = statusKindOf(row);
+  if (kind === "done" || kind === "queued") return kind;
+  return showsYourMoveAsStuck(row) ? "stuck" : "working";
 }
 
 export function statusStateForKind(kind: ProjectStatusKind): ProjectStatusState {
@@ -230,9 +373,25 @@ export const ProjectStatusChange = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("upsert"),
     statusKind: Schema.optional(ProjectStatusKind),
+    update: Schema.optionalKey(TrimmedNonEmptyString),
+    nextDeploy: Schema.optionalKey(Schema.Boolean),
+    deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
+    outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+    questions: Schema.optionalKey(
+      Schema.Array(
+        Schema.Struct({
+          question: TrimmedNonEmptyString,
+          recommendation: TrimmedNonEmptyString,
+          answer: TrimmedNonEmptyString,
+          rank: Schema.optionalKey(ProjectStatusRank),
+        }),
+      ),
+    ),
+    rank: Schema.optionalKey(ProjectStatusRank),
     scheduleId: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     action: Schema.optional(TrimmedNonEmptyString),
     url: Schema.optional(Schema.String),
+    signal: Schema.optional(Schema.Literals(["hold", "risk", "clear"])),
     waitingOn: Schema.optional(TrimmedNonEmptyString),
     id: ProjectStatusId,
     title: Schema.optional(TrimmedNonEmptyString),
@@ -244,8 +403,13 @@ export const ProjectStatusChange = Schema.Union([
     question: Schema.optional(TrimmedNonEmptyString),
     recommendation: Schema.optional(TrimmedNonEmptyString),
     answer: Schema.optional(TrimmedNonEmptyString),
+    secondAnswer: Schema.optional(Schema.String),
+    confirmAnswer: Schema.optionalKey(
+      Schema.Struct({ messageId: MessageId, openedAt: IsoDateTime }),
+    ),
     /** Empty string removes it. */
     why: Schema.optional(Schema.String),
+    blocking: Schema.optional(Schema.Boolean),
     deadline: Schema.optional(Schema.NullOr(IsoDateTime)),
     pinned: Schema.optional(Schema.Boolean),
     clearDecision: Schema.optional(Schema.Boolean),
@@ -267,6 +431,10 @@ export function statusQuestionMessageId(
   return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:question:${questionId}`;
 }
 
+export function statusLineMessageId(projectId: string, statusId: string, id: string) {
+  return `${STATUS_MESSAGE_PREFIX}${projectId}:${statusId}:line:${id}`;
+}
+
 export function statusReminderMessageId(
   projectId: string,
   statusId: string,
@@ -280,6 +448,7 @@ export function isAutoAcceptArmed(decision: ProjectStatusDecision | undefined): 
   return (
     decision?.deadline !== undefined &&
     decision.autoAccept?.openedAt === decision.openedAt &&
+    decision.heldAt === undefined &&
     decision.answeredAt === undefined &&
     decision.deadlineHandled === undefined
   );

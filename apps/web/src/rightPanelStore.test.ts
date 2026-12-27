@@ -1,5 +1,5 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { type EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import { type EnvironmentId, ThreadId } from "@cp/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
@@ -102,6 +102,61 @@ describe("rightPanelStore", () => {
     },
   );
 
+  it("keeps a closed pull requests tab closed on revisits and after a restart", () => {
+    const store = useRightPanelStore.getState();
+    const pullRequests = { id: "pull-requests", kind: "pull-requests" } as const;
+    const reload = () => {
+      const persisted = JSON.parse(
+        JSON.stringify({ byThreadKey: useRightPanelStore.getState().byThreadKey }),
+      );
+      useRightPanelStore.setState({
+        ...migratePersistedRightPanelState(persisted),
+        userActionRevisionByThreadKey: {},
+      });
+    };
+    store.open(refA, "status");
+    store.setProactivePullRequestsKey(refA, "prs-1");
+    expect(store.openProactive(refA, pullRequests, store.getUserActionRevision(refA))).toBe(true);
+    store.closeSurface(refA, "pull-requests");
+    reload();
+
+    // The app already offered these pull requests, so a revisit does not try again.
+    expect(store.getProactivePullRequestsKey(refA)).toBe("prs-1");
+    // Even a newly linked pull request respects the close.
+    expect(store.openProactive(refA, pullRequests, store.getUserActionRevision(refA))).toBe(false);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA).surfaces.map(
+        (surface) => surface.id,
+      ),
+    ).toEqual(["status"]);
+
+    // The new tab sheet still opens it, and that lifts the dismissal.
+    store.open(refA, "pull-requests");
+    expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe(
+      "pull-requests",
+    );
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA)
+        .dismissedSurfaceIds ?? [],
+    ).not.toContain("pull-requests");
+  });
+
+  it("reads dismissals saved under the old device-only field", () => {
+    const restored = migratePersistedRightPanelState({
+      byThreadKey: {
+        [scopedThreadKey(refA)]: {
+          isOpen: false,
+          activeSurfaceId: null,
+          surfaces: [],
+          dismissedDeviceSurfaceIds: ["device:nucbox:emulator-5580"],
+        },
+      },
+    });
+    expect(restored.byThreadKey[scopedThreadKey(refA)]?.dismissedSurfaceIds).toEqual([
+      "device:nucbox:emulator-5580",
+    ]);
+  });
+
   const completedDiff = { id: "diff", kind: "diff" } as const;
   const linkedPullRequest = pullRequestSurface({
     projectId: "project-a",
@@ -191,20 +246,59 @@ describe("rightPanelStore", () => {
     expect(selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, refA)).toBe("diff");
   });
 
-  it("opens Overview and Status as singleton tabs that survive a restart", () => {
+  it("opens Summary as a singleton tab that survives a restart", () => {
     const store = useRightPanelStore.getState();
-    store.open(refA, "overview");
     store.open(refA, "status");
-    store.open(refA, "overview");
+    store.open(refA, "status");
     const state = selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA);
-    expect(state.surfaces.map((surface) => surface.id)).toEqual(["overview", "status"]);
-    expect(state.activeSurfaceId).toBe("overview");
+    expect(state.surfaces.map((surface) => surface.id)).toEqual(["status"]);
     const restored = migratePersistedRightPanelState({
       byThreadKey: useRightPanelStore.getState().byThreadKey,
     });
     expect(
       selectThreadRightPanelState(restored.byThreadKey, refA).surfaces.map((s) => s.kind),
-    ).toEqual(["overview", "status"]);
+    ).toEqual(["status"]);
+  });
+
+  it("turns a saved Overview tab into Summary", () => {
+    const restored = migratePersistedRightPanelState({
+      byThreadKey: {
+        [scopedThreadKey(refA)]: {
+          isOpen: true,
+          surfaces: [
+            { id: "diff", kind: "diff" },
+            { id: "overview", kind: "overview" },
+          ],
+          activeSurfaceId: "overview",
+        },
+      },
+    });
+    const state = selectThreadRightPanelState(restored.byThreadKey, refA);
+    expect(state.surfaces).toEqual([
+      { id: "diff", kind: "diff" },
+      { id: "status", kind: "status" },
+    ]);
+    expect(state.activeSurfaceId).toBe("status");
+    expect(state.isOpen).toBe(true);
+  });
+
+  it("keeps one Summary when Overview and Summary were both open", () => {
+    const restored = migratePersistedRightPanelState({
+      byThreadKey: {
+        [scopedThreadKey(refA)]: {
+          isOpen: true,
+          surfaces: [
+            { id: "overview", kind: "overview" },
+            { id: "files", kind: "files" },
+            { id: "status", kind: "status" },
+          ],
+          activeSurfaceId: "files",
+        },
+      },
+    });
+    const state = selectThreadRightPanelState(restored.byThreadKey, refA);
+    expect(state.surfaces.map((surface) => surface.id)).toEqual(["status", "files"]);
+    expect(state.activeSurfaceId).toBe("files");
   });
 
   it("keeps manual choices scoped to their thread and environment", () => {

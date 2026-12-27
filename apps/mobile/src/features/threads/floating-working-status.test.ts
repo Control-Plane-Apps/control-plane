@@ -15,7 +15,7 @@ const status = (
   });
 
 describe("connectionFloatingStatus", () => {
-  it("yields the pill to sync and working state once connected", () => {
+  it("yields the pill to sync and compaction state once connected", () => {
     expect(status("connected")).toBeNull();
   });
 

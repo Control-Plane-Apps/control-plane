@@ -1,4 +1,4 @@
-import type { TurnId } from "@t3tools/contracts";
+import type { TurnId } from "@cp/contracts";
 
 /** Where "show the original" goes: a painted row, a folded turn to open first, or nowhere. */
 export type QuoteJumpTarget =

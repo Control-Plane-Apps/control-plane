@@ -1,3 +1,12 @@
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+import {
+  managerPhases,
+  decodeRoute,
+  encodePhaseValue,
+} from "../../../orchestration/managerPhases.ts";
 import {
   EventId,
   EnvironmentId,
@@ -5,10 +14,11 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
   type OrchestrationCommand,
   type OrchestrationProjectShell,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -44,7 +54,7 @@ import {
 } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
-import { ThreadsToolkitHandlers } from "./handlers.ts";
+import { instructionWindow, ThreadsToolkitHandlers } from "./handlers.ts";
 import { AgentMessageResult, AgentPeersResult, ThreadSendResult, ThreadsToolkit } from "./tools.ts";
 
 const NOW = "2026-08-20T00:00:00.000Z";
@@ -210,7 +220,11 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
         }),
       ]),
     );
+  const wakes = yield* Ref.make<readonly ProjectId[]>([]);
   const dependencies = Layer.mergeAll(
+    Layer.mock(AgentCompletionReactor)({
+      enqueueProject: (id) => Ref.update(wakes, (ids) => [...ids, id]),
+    }),
     options.reach?.layer ?? Layer.empty,
     Layer.mock(ProjectionSnapshotQuery)({
       getHandoffActivities: (id) =>
@@ -229,7 +243,23 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
               ]
             : [],
         ),
-      getThreadShellById: (threadId) => Effect.succeed(Option.fromNullishOr(byId.get(threadId))),
+      getThreadShellById: (threadId) =>
+        Effect.succeed(
+          Option.map(Option.fromNullishOr(byId.get(threadId)), (thread) => ({
+            ...thread,
+            latestTurn:
+              thread.latestUserMessageAt === null
+                ? null
+                : {
+                    turnId: TurnId.make("human-" + threadId),
+                    state: "completed" as const,
+                    requestedAt: NOW,
+                    startedAt: NOW,
+                    completedAt: NOW,
+                    assistantMessageId: null,
+                  },
+          })),
+        ),
       getProjectShellById: (projectId) =>
         Effect.succeed(Option.fromNullishOr(projectById.get(projectId))),
       getShellSnapshot: () =>
@@ -251,12 +281,48 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   const repositories = Layer.mergeAll(
     Layer.mock(ProjectionThreadMessageRepository)({
+      resultBatch: () => Effect.succeed([]),
+      getByMessageId: ({ messageId }) =>
+        messageId.startsWith("cp-agent-message:")
+          ? messagesOf(ONE_OFF).pipe(
+              Effect.map((messages) =>
+                Option.fromNullishOr(messages.find((m) => m.messageId === messageId)),
+              ),
+            )
+          : Effect.succeed(
+              Option.some(
+                userMessage(
+                  ThreadId.make(messageId.slice("human-".length)),
+                  messageId,
+                  "User request",
+                ),
+              ),
+            ),
       listByThreadId: ({ threadId }) => messagesOf(threadId),
     }),
     Layer.mock(AgentLineage)({
       creatorOf: (threadId) => Effect.succeed(creators.get(threadId) ?? null),
     }),
     Layer.mock(ProjectionTurnRepository)({
+      getByTurnId: ({ threadId, turnId }) =>
+        Effect.succeed(
+          Option.some({
+            threadId,
+            turnId,
+            pendingMessageId: MessageId.make(turnId),
+            state: "completed" as const,
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: NOW,
+            assistantMessageId: null,
+            sourceProposedPlanThreadId: null,
+            sourceProposedPlanId: null,
+            checkpointTurnCount: null,
+            checkpointRef: null,
+            checkpointStatus: null,
+            checkpointFiles: [],
+          }),
+        ),
       getPendingTurnStartByThreadId: ({ threadId }) => {
         const requestedAt = options.pendingStarts?.get(threadId);
         return Effect.succeed(
@@ -280,6 +346,18 @@ const makeHarness = Effect.fn("makeThreadsToolkitHarness")(function* (
   );
   return {
     commands,
+    wakes,
+    backlog: (
+      params: Parameters<typeof toolkit.handle<"cp_agent_submit_backlog">>[1],
+      from: ThreadId,
+    ) =>
+      toolkit.handle("cp_agent_submit_backlog", params).pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.map((chunk) => chunk.at(-1)!.result),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, invocationFor(from)),
+        Effect.provide(dependencies),
+      ),
     send: (
       params: Parameters<typeof toolkit.handle<"cp_thread_send">>[1],
       from: ThreadId = SENDER_ID,
@@ -371,6 +449,309 @@ const onlyCommand = (commands: Ref.Ref<ReadonlyArray<OrchestrationCommand>>) =>
   );
 
 describe("threads toolkit handlers", () => {
+  it.effect("binds an explicit owner send to the empty shell's original first receipt", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const h = yield* projectHarness({
+        threads: projectThreads.map((t) =>
+          t.id === ONE_OFF ? { ...t, latestUserMessageAt: null } : t,
+        ),
+      });
+      const input = { threadId: ONE_OFF, message: "First task" };
+      yield* sql`INSERT INTO orchestration_events
+        (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,command_id,payload_json,metadata_json)
+        VALUES ('shell','thread',${ONE_OFF},1,'thread.created',${NOW},'user','cp-agent-create:coordinator:original',
+          '{"createdByThreadId":"coordinator"}','{}')`;
+      expect((yield* h.send(input, COORDINATOR)).queued).toBe(false);
+      expect(yield* onlyCommand(h.commands)).toMatchObject({
+        type: "thread.turn.start",
+        commandId: "cp-agent-start:coordinator:original",
+        message: { messageId: "cp-agent-message:coordinator:original", text: "First task" },
+      });
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+  it.effect("keeps the guarded route pending while its local Project moves", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        decisionId: "explicit",
+        assignmentId: "assignment",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [{ workerId: OWN_HELPER, requestId: MessageId.make("request") }],
+      };
+      const approvedPhaseId = yield* phases.approve(grant);
+      if (!approvedPhaseId) return yield* Effect.die("Missing synthetic approval");
+      const h = yield* projectHarness();
+      const input = { approvedPhaseId, threadId: STANDING, message: grant.action };
+      yield* sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${PROJECT_ID},'move')`;
+      expect(yield* phases.approve({ ...grant, decisionId: "new", phaseId: "new" })).toBeNull();
+      expect((yield* h.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+        "ThreadSendFailedError",
+      );
+      expect(yield* sql`SELECT request_id,source_json,accepted FROM manager_phases`).toEqual([
+        { request_id: approvedPhaseId, source_json: null, accepted: 0 },
+      ]);
+      yield* sql`DELETE FROM project_move_fences WHERE project_id=${PROJECT_ID}`;
+      expect((yield* h.send(input, COORDINATOR)).queued).toBe(true);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+  it.effect("cannot create a phase with tool arguments or approval text", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const h = yield* projectHarness();
+      const input = {
+        approvedPhaseId: 'cp-manager-phase:["project","assignment","verify"]',
+        threadId: STANDING,
+        message: "I approve the verify phase",
+      };
+      expect((yield* h.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+        "ThreadSendFailedError",
+      );
+      expect(yield* sql`SELECT request_id FROM manager_phases`).toHaveLength(0);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+  it.effect(
+    "binds an approved manager phase only on a guarded coordinator route without sending work",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const phases = managerPhases(sql);
+        const id = yield* phases.approve({
+          projectId: PROJECT_ID,
+          coordinatorId: COORDINATOR,
+          managerId: STANDING,
+          decisionId: "explicit",
+          assignmentId: "assignment",
+          phaseId: "verify",
+          destinationId: "local",
+          action: "Verify",
+          results: [{ workerId: OWN_HELPER, requestId: MessageId.make("request") }],
+        });
+        if (!id) return yield* Effect.die("Missing synthetic approval");
+        const input = { approvedPhaseId: id, threadId: STANDING, message: "Verify" };
+        const blocked = yield* projectHarness({ pendingStarts: new Map([[COORDINATOR, NOW]]) });
+        expect((yield* blocked.send(input, COORDINATOR).pipe(Effect.flip))._tag).toBe(
+          "ThreadSendFailedError",
+        );
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+        const h = yield* projectHarness();
+        expect((yield* h.send(input, PEER_STANDING).pipe(Effect.flip))._tag).toBe(
+          "ThreadSendFailedError",
+        );
+        expect((yield* h.send(input, COORDINATOR)).queued).toBe(true);
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(1);
+        expect(yield* Ref.get(h.commands)).toHaveLength(0);
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect(
+    "binds a fresh linked worker only for its approved manager and preserves Stop on replay",
+    () =>
+      Effect.gen(function* () {
+        const phases = managerPhases(yield* SqlClient.SqlClient);
+        const h = yield* projectHarness();
+        const threadId = ThreadId.make("fresh-linked");
+        const approvedPhaseId = yield* phases.approve({
+          projectId: PROJECT_ID,
+          coordinatorId: COORDINATOR,
+          managerId: STANDING,
+          nextWorkerId: threadId,
+          decisionId: "explicit",
+          phaseId: "verify",
+          destinationId: "a",
+          assignmentId: "linked",
+          action: "Verify",
+          results: [],
+          linkedWorker: { title: "Verify", alternateDestinationIds: ["b"] },
+        });
+        if (!approvedPhaseId) return yield* Effect.die("Missing approval");
+        const item = {
+          approvedPhaseId,
+          threadId,
+          message: "Verify",
+          requirements: {
+            dependsOn: [],
+            capabilities: [],
+            nextPhase: { workload: "verify", bytes: 100, millicores: 5 },
+          },
+        };
+        const batch = { assignments: [item] as const };
+        yield* h.backlog(batch, PEER_STANDING).pipe(Effect.flip);
+        yield* h
+          .backlog({ assignments: [{ ...item, threadId: ThreadId.make("other") }] }, STANDING)
+          .pipe(Effect.flip);
+        expect(yield* h.backlog(batch, STANDING)).toEqual({
+          assignments: [{ approvedPhaseId, status: "queued" }],
+        });
+        expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+        yield* phases.stop(approvedPhaseId, "Stopped");
+        yield* h.backlog(batch, STANDING);
+        expect(yield* phases.reason(approvedPhaseId)).toBe("Stopped");
+        expect(yield* Ref.get(h.commands)).toHaveLength(0);
+      }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect("atomically binds only approved owned backlog phases and reconciles retries", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const h = yield* projectHarness();
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      };
+      const a = yield* phases.approve({ ...grant, assignmentId: "a" });
+      const b = yield* phases.approve({ ...grant, assignmentId: "b" });
+      if (!a || !b) return yield* Effect.die("Missing approval");
+      const item = (approvedPhaseId: string, dependsOn: string[] = []) => ({
+        approvedPhaseId,
+        threadId: OWN_HELPER,
+        message: "Verify",
+        requirements: {
+          dependsOn,
+          capabilities: [],
+          exclusiveWriter: "branch",
+          nextPhase: { workload: "test", bytes: 1024, millicores: 50 },
+        },
+      });
+      const batch = { assignments: [item(b, [a]), item(a)] as const };
+      yield* h.backlog(batch, PEER_STANDING).pipe(Effect.flip);
+      yield* h.backlog({ assignments: [item(a), item("missing")] }, STANDING).pipe(Effect.flip);
+      yield* h.backlog({ assignments: [item(a, [b]), item(b, [a])] }, STANDING).pipe(Effect.flip);
+      expect(yield* phases.waiting(PROJECT_ID)).toHaveLength(0);
+      expect(yield* Ref.get(h.wakes)).toEqual([]);
+      expect(yield* h.backlog(batch, STANDING)).toEqual({
+        assignments: [
+          { approvedPhaseId: b, status: "queued" },
+          { approvedPhaseId: a, status: "queued" },
+        ],
+      });
+      expect(yield* phases.reason(b)).toBe("Waiting for approved dependencies");
+      expect(yield* h.backlog(batch, STANDING)).toEqual({
+        assignments: [
+          { approvedPhaseId: b, status: "existing" },
+          { approvedPhaseId: a, status: "existing" },
+        ],
+      });
+      yield* h.backlog({ assignments: [item(b)] }, STANDING).pipe(Effect.flip);
+      yield* phases.stop(a, "Stopped");
+      yield* h.backlog(batch, STANDING);
+      expect(yield* phases.reason(a)).toBe("Stopped");
+      expect(yield* Ref.get(h.wakes)).toEqual([PROJECT_ID]);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  it.effect("waits for matching adopted completion before releasing a writer or dependency", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const phases = managerPhases(sql);
+      const h = yield* projectHarness();
+      const grant = {
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      };
+      const item = Effect.fnUntraced(function* (
+        assignmentId: string,
+        exclusiveWriter: string,
+        dependsOn: string[] = [],
+      ) {
+        const approvedPhaseId = yield* phases.approve({ ...grant, assignmentId });
+        if (!approvedPhaseId) return yield* Effect.die("Missing approval");
+        return {
+          approvedPhaseId,
+          threadId: OWN_HELPER,
+          message: "Verify",
+          requirements: {
+            dependsOn,
+            capabilities: ["linux"] as const,
+            exclusiveWriter,
+            nextPhase: { workload: "verify", bytes: 2048, millicores: 100 },
+          },
+        };
+      });
+      const first = yield* item("first", "branch");
+      const second = yield* item("second", "branch");
+      const dependent = yield* item("dependent", "other", [first.approvedPhaseId]);
+      yield* h.backlog({ assignments: [dependent, second, first] }, STANDING);
+      const source = (yield* phases.waiting(PROJECT_ID))[0]!.source_json!;
+      const decoded = yield* decodeRoute(source);
+      expect(decoded.backlog?.nextPhase).toEqual(first.requirements.nextPhase);
+      expect(yield* encodePhaseValue(decoded)).toBe(source);
+      expect(
+        yield* phases
+          .reason(first.approvedPhaseId)
+          .pipe(Effect.provideService(HostProcessPlatform, "darwin")),
+      ).toBe("Required host capability unavailable");
+      yield* sql`UPDATE manager_phases SET accepted=1,adopted_turn_id='actual' WHERE request_id=${first.approvedPhaseId}`;
+      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+        VALUES(${OWN_HELPER},'other',${first.approvedPhaseId},'completed',${NOW},'[]')`;
+      expect(yield* phases.reason(second.approvedPhaseId)).toBe("Exclusive writer still active");
+      expect(yield* phases.reason(dependent.approvedPhaseId)).toBe(
+        "Waiting for approved dependencies",
+      );
+      yield* sql`UPDATE projection_turns SET turn_id='actual' WHERE thread_id=${OWN_HELPER}`;
+      expect(yield* phases.reason(second.approvedPhaseId)).not.toBe(
+        "Exclusive writer still active",
+      );
+      expect(yield* phases.reason(dependent.approvedPhaseId)).not.toBe(
+        "Waiting for approved dependencies",
+      );
+    }).pipe(
+      Effect.provideService(HostProcessPlatform, "linux"),
+      Effect.provide(SqlitePersistenceMemory),
+    ),
+  );
+
+  it.effect("binds an independent approved manager phase only to an owned worker", () =>
+    Effect.gen(function* () {
+      const phases = managerPhases(yield* SqlClient.SqlClient);
+      const id = yield* phases.approve({
+        projectId: PROJECT_ID,
+        coordinatorId: COORDINATOR,
+        managerId: STANDING,
+        nextWorkerId: OWN_HELPER,
+        decisionId: "explicit",
+        assignmentId: "independent",
+        phaseId: "verify",
+        destinationId: "local",
+        action: "Verify",
+        results: [],
+      });
+      if (!id) return yield* Effect.die("Missing synthetic approval");
+      const h = yield* projectHarness();
+      const input = { approvedPhaseId: id, threadId: OWN_HELPER, message: "Verify" };
+      for (const sender of [PEER_STANDING, COORDINATOR]) {
+        expect((yield* h.send(input, sender).pipe(Effect.flip))._tag).toBe("ThreadSendFailedError");
+      }
+      expect((yield* h.send(input, STANDING)).queued).toBe(true);
+      expect((yield* phases.waiting(PROJECT_ID))[0]?.next_worker_id).toBe(OWN_HELPER);
+      expect(yield* Ref.get(h.commands)).toHaveLength(0);
+    }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
   it.effect("sends a tagged agent message by thread title", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness();
@@ -418,6 +799,24 @@ describe("threads toolkit handlers", () => {
     }),
   );
 
+  it.effect("lets the coordinator wake a settled standing manager directly", () =>
+    Effect.gen(function* () {
+      const harness = yield* projectHarness({
+        threads: projectThreads.map((thread) =>
+          thread.id === STANDING
+            ? { ...thread, settledAt: NOW, settledOverride: "settled" as const }
+            : thread,
+        ),
+      });
+      yield* harness.send({ message: "Resume", threadId: STANDING }, COORDINATOR);
+      expect(yield* onlyCommand(harness.commands)).toMatchObject({
+        type: "thread.turn.start",
+        threadId: STANDING,
+        message: { source: { replyTo: COORDINATOR } },
+      });
+    }),
+  );
+
   it.effect("asks for a result only when the sender manages the target", () =>
     Effect.gen(function* () {
       const cases: ReadonlyArray<{
@@ -452,6 +851,63 @@ describe("threads toolkit handlers", () => {
           to,
           replyTo,
         });
+      }
+    }),
+  );
+
+  it.effect("queues a coordinator follow-up once at the busy creator, regardless of titles", () =>
+    Effect.gen(function* () {
+      const harness = yield* projectHarness({
+        threads: projectThreads.map((thread) =>
+          thread.id === STANDING
+            ? { ...thread, title: "Reports", session: running(thread.id) }
+            : thread.id === PEER_STANDING
+              ? { ...thread, title: "manager: Research" }
+              : thread,
+        ),
+      });
+      const sent = yield* harness.send(
+        { threadTitle: "Research helper", message: "Revise" },
+        COORDINATOR,
+      );
+      expect(sent).toEqual({ threadId: STANDING, threadTitle: "Reports", queued: true });
+      const command = yield* onlyCommand(harness.commands);
+      expect(command).toMatchObject({
+        type: "thread.message.user.append",
+        threadId: STANDING,
+        message: { source: { threadId: COORDINATOR, replyTo: COORDINATOR } },
+      });
+      if (command.type !== "thread.message.user.append") return;
+      expect(command.message.text).toContain(OWN_HELPER);
+      expect(command.message.text).toContain("Revise");
+    }),
+  );
+
+  it.effect("blocks missing, archived or unpinned owners without redirecting peer messages", () =>
+    Effect.gen(function* () {
+      for (const threads of [
+        projectThreads.filter((thread) => thread.id !== STANDING),
+        projectThreads.map((thread) =>
+          thread.id === STANDING ? { ...thread, archivedAt: NOW } : thread,
+        ),
+        projectThreads.map((thread) =>
+          thread.id === STANDING ? { ...thread, pinnedAt: null } : thread,
+        ),
+      ]) {
+        const harness = yield* projectHarness({ threads });
+        const error = yield* harness
+          .send({ threadId: OWN_HELPER, message: "Retry" }, COORDINATOR)
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "ThreadSendFailedError",
+          detail: expect.stringContaining(STANDING),
+        });
+        expect(yield* Ref.get(harness.commands)).toEqual([]);
+        const peer = yield* harness.message(
+          { to: OWN_HELPER, message: "Safety hold" },
+          COORDINATOR,
+        );
+        expect(peer.threadId).toBe(OWN_HELPER);
       }
     }),
   );
@@ -549,6 +1005,67 @@ describe("cp_thread_send to an agent on a linked machine", () => {
     }),
   );
 
+  it.effect("hands linked work to its local manager once, and blocks an unavailable owner", () =>
+    Effect.gen(function* () {
+      const remote = {
+        ...found([{ ...remoteRecord, creatorThreadId: STANDING }]),
+        send: () => Effect.die(new Error("must not dispatch directly to the linked worker")),
+      };
+      const harness = yield* projectHarness({ remote });
+      const input = { message: "Review", threadId: ThreadId.make(remoteRecord.threadId) };
+      const sent = yield* harness.send(input, COORDINATOR);
+      expect(sent).toMatchObject({ threadId: STANDING, queued: false });
+      expect(yield* onlyCommand(harness.commands)).toMatchObject({
+        type: "thread.turn.start",
+        threadId: STANDING,
+        message: {
+          text: expect.stringContaining(remoteRecord.threadId),
+          source: { handoffWorkerId: remoteRecord.threadId },
+        },
+      });
+      const missing = yield* projectHarness({
+        remote,
+        threads: projectThreads.filter((thread) => thread.id !== STANDING),
+      });
+      expect(yield* missing.send(input, COORDINATOR).pipe(Effect.flip)).toMatchObject({
+        _tag: "ThreadSendFailedError",
+      });
+      expect(yield* Ref.get(missing.commands)).toEqual([]);
+    }),
+  );
+
+  it.effect("names the linked manager, or reassignment, when a handoff is blocked", () =>
+    Effect.gen(function* () {
+      const lead = makeRecord({
+        threadId: "lead",
+        title: "Lead",
+        manager: true,
+        homeProjectId: PROJECT_ID,
+        creatorThreadId: COORDINATOR,
+        lastPhase: "running",
+      });
+      const worker = { ...remoteRecord, creatorThreadId: "lead" };
+      const input = { message: "Review", threadId: ThreadId.make(worker.threadId) };
+      for (const [manager, expected] of [
+        [lead, "runs on a linked machine: message lead instead"],
+        [{ ...lead, lastPhase: "stale" as const }, "cp_agent_reassign"],
+      ] as const) {
+        const harness = yield* projectHarness({
+          remote: {
+            ...found([worker]),
+            get: (id) => Effect.succeed(id === "lead" ? Option.some(manager) : Option.none()),
+            send: () => Effect.die(new Error("must not dispatch directly to the linked worker")),
+          },
+        });
+        expect(yield* harness.send(input, COORDINATOR).pipe(Effect.flip)).toMatchObject({
+          _tag: "ThreadSendFailedError",
+          detail: expect.stringContaining(expected),
+        });
+        expect(yield* Ref.get(harness.commands)).toEqual([]);
+      }
+    }),
+  );
+
   it.effect("finds the remote agent by title when no local thread has it", () =>
     Effect.gen(function* () {
       const harness = yield* projectHarness({
@@ -612,13 +1129,12 @@ describe("cp_thread_send to an agent on a linked machine", () => {
           remote: { ...found(), send: () => Effect.fail(new RemoteAgentError({ detail })) },
         });
         const input = { message: "Use the original checkout", threadId: remoteRecord.threadId };
-        const error = yield* (
+        const error =
           tool === "cp_thread_send"
-            ? harness.send(input, COORDINATOR)
-            : harness.message(input, COORDINATOR)
-        ).pipe(Effect.flip);
+            ? yield* Effect.flip(harness.send(input, COORDINATOR))
+            : yield* Effect.flip(harness.message(input, COORDINATOR));
         expect(error._tag).toBe("ThreadSendFailedError");
-        expect(error.message).toBe(detail);
+        expect(error).toHaveProperty("message", detail);
       }),
     );
   }
@@ -1046,6 +1562,7 @@ describe("cp_agent_message and cp_agent_peers", () => {
               {
                 record: makeRecord({
                   threadId: "remote-agent-1",
+                  manager: true,
                   title: "Pricing",
                   homeProjectId: PROJECT_ID,
                   machineLabel: "Mac Mini",
@@ -1078,7 +1595,7 @@ describe("cp_agent_message and cp_agent_peers", () => {
         { threadId: STANDING, role: "standing", phase: "idle", machine: null },
         { threadId: PEER_STANDING, role: "standing", phase: "idle", machine: null },
         { threadId: PEER_HELPER, role: "agent", phase: "running", machine: null },
-        { threadId: "remote-agent-1", role: "agent", phase: "running", machine: "Mac Mini" },
+        { threadId: "remote-agent-1", role: "standing", phase: "running", machine: "Mac Mini" },
       ]);
 
       const error = yield* harness.peers(PLAIN).pipe(Effect.flip);
@@ -1090,3 +1607,50 @@ describe("cp_agent_message and cp_agent_peers", () => {
 function assertTrue(value: unknown): asserts value is true {
   expect(value).toBe(true);
 }
+
+it.effect("resolves instruction resets without scanning history for each message", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const active = TurnId.make("t3000");
+    const read = instructionWindow(
+      sql,
+      SENDER_ID,
+      TARGET_ID,
+      active,
+      MessageId.make("parent"),
+      "key",
+    );
+    yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,active_turn_id,updated_at)
+      VALUES (${SENDER_ID},'running',${active},${NOW})`;
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<3001)
+      SELECT ${SENDER_ID}, 't'||n, 'm'||n, CASE WHEN n=3000 THEN 'running' ELSE 'completed' END,
+        ${NOW}, '[]' FROM history`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      SELECT pending_message_id,thread_id,'user','',0,${NOW},${NOW} FROM projection_turns`;
+    const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${read}`;
+    const steps = plan.map((row) => row.detail).join("\n");
+    // Only the refused-answer lookup depends on the outer claim row.
+    expect(steps.match(/CORRELATED/g)).toHaveLength(1);
+    expect(steps).toMatch(
+      /SEARCH a .*thread_id=\? AND kind=\?.*\nSEARCH t .*thread_id=\? AND turn_id=\?/,
+    );
+    expect(steps).toContain("idx_projection_thread_activities_thread_kind");
+    expect((yield* read)[0]?.reset).toBe("m3000");
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
+      WITH RECURSIVE claims(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM claims WHERE n<32)
+      SELECT 'claim'||n,${SENDER_ID},'info','agent-instruction.claim','',
+        json_object('target',${TARGET_ID},'reset','m3000','key',CASE WHEN n=1 THEN 'key' ELSE n END,'parent','parent'),${NOW} FROM claims`;
+    expect((yield* read)[0]).toMatchObject({ serial: 32, used: 32, duplicate: 1 });
+    yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+      VALUES ('cp-instruction-refused:claim1','thread',${SENDER_ID},${NOW},1,'accepted')`;
+    expect((yield* read)[0]).toMatchObject({ serial: 32, used: 31, duplicate: 0 });
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
+      VALUES ('cp-status:id:answer',${SENDER_ID},'user','',0,${NOW},${NOW})`;
+    expect((yield* read)[0]?.reset).toBe("m3000");
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('steer',${SENDER_ID},${active},'info','provider.user-steer.accepted','',
+        json_object('requestId','cp-status:id:answer'),${NOW})`;
+    expect((yield* read)[0]).toMatchObject({ reset: "cp-status:id:answer", used: 0, serial: 32 });
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);

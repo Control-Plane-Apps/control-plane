@@ -13,8 +13,25 @@ const repoEnv = loadRepoEnv();
 // bundle that already carries its own copy of the same libraries.
 const isMainProcessExternal = (id: string) =>
   id === "electron" || id.startsWith("electron/") || isDesktopRuntimeExternalDependency(id);
-const shouldLaunchElectronAfterPack = process.env.T3CODE_DESKTOP_DEV === "1";
+const shouldLaunchElectronAfterPack =
+  (process.env.CP_DESKTOP_DEV ?? process.env.T3CODE_DESKTOP_DEV) === "1";
+const uiPublicKey = repoEnv.T3CODE_DESKTOP_UI_PUBLIC_KEY?.trim() ?? "";
+if (
+  uiPublicKey &&
+  !/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(uiPublicKey)
+) {
+  throw new Error("Expected a desktop UI public key in SPKI PEM format");
+}
+const serviceUpgradeKey = repoEnv.CPLANE_SERVICE_UPGRADE_PUBLIC_KEY?.trim() ?? "";
+if (
+  serviceUpgradeKey &&
+  !/^-----BEGIN PUBLIC KEY-----[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/.test(serviceUpgradeKey)
+) {
+  throw new Error("Expected a desktop service upgrade public key in SPKI PEM format");
+}
 const publicConfigDefine = {
+  __CPLANE_SERVICE_UPGRADE_PUBLIC_KEY__: JSON.stringify(serviceUpgradeKey),
+  __T3CODE_DESKTOP_UI_PUBLIC_KEY__: JSON.stringify(uiPublicKey),
   __T3CODE_BUILD_CLERK_PUBLISHABLE_KEY__: JSON.stringify(
     repoEnv.T3CODE_CLERK_PUBLISHABLE_KEY?.trim() ?? "",
   ),
@@ -31,7 +48,7 @@ export default defineConfig({
       },
       dev: {
         command:
-          "node scripts/build-browser-secret.mjs && node scripts/build-preview-annotation-css.mjs && cross-env T3CODE_DESKTOP_DEV=1 vp pack --watch",
+          "node scripts/build-browser-secret.mjs && node scripts/build-preview-annotation-css.mjs && cross-env CP_DESKTOP_DEV=1 T3CODE_DESKTOP_DEV=1 vp pack --watch",
         dependsOn: ["t3#build"],
         cache: false,
       },

@@ -32,6 +32,21 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.equal(preference, "kwallet6");
   });
 
+  it("reads pre-ready settings from the prepared home even with an inherited override", () => {
+    const preference = resolveEarlyLinuxPasswordStorePreference({
+      env: { CP_HOME: "/other" },
+      homeDirectory: "/home/user",
+      preparedHome: { baseDir: "/home/user/.cp", explicit: false, warnings: [] },
+      joinPath,
+      ...noHomeLayout,
+      readFileString: (path) =>
+        path === "/home/user/.cp/userdata/desktop-settings.json"
+          ? '{"linuxPasswordStore":"kwallet6"}'
+          : "{}",
+    });
+    assert.equal(preference, "kwallet6");
+  });
+
   it("accepts JSONC in the early desktop settings file", () => {
     const preference = resolveEarlyLinuxPasswordStorePreference({
       env: { T3CODE_HOME: "/home/user/.t3-test" },
@@ -95,7 +110,7 @@ describe("DesktopEarlyElectronStartup", () => {
     assert.deepEqual(options, {
       isDevelopment: true,
       linuxWmClass: "t3code-dev",
-      linuxDesktopEntryName: "com.t3tools.T3Code.Development.desktop",
+      linuxDesktopEntryName: "com.lucive.ControlPlane.Development.desktop",
       passwordStore: "gnome-libsecret",
     });
   });

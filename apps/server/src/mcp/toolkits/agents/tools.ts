@@ -1,5 +1,8 @@
 import {
+  AssignmentContext,
+  AgentWorkloadEstimate,
   IsoDateTime,
+  MessageId,
   McpCapabilityUnavailableError,
   PROJECT_STATUS_ANSWER_MAX,
   PROJECT_STATUS_DETAIL_MAX,
@@ -11,6 +14,8 @@ import {
   ProjectStatus,
   ProjectId,
   ProjectStatusId,
+  ProjectStatusRank,
+  ProjectStatusOutcome,
   ProjectStatusKind,
   Task,
   TaskHorizon,
@@ -27,7 +32,7 @@ import {
   RuntimeMode,
   ThreadId,
   TrimmedNonEmptyString,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import * as Tool from "effect/unstable/ai/Tool";
 import * as Toolkit from "effect/unstable/ai/Toolkit";
@@ -51,10 +56,13 @@ const dependencies = [
 
 export class AgentsUnavailableError extends Schema.TaggedError<AgentsUnavailableError>()(
   "AgentsUnavailableError",
-  {},
+  { detail: Schema.optionalKey(Schema.String) },
 ) {
   override get message(): string {
-    return "Only an active Project's coordinator and its standing agents can manage agents.";
+    return (
+      this.detail ??
+      "Only an active Project's coordinator and its standing agents can manage agents."
+    );
   }
 }
 
@@ -64,15 +72,6 @@ export class StandingAgentNotAllowedError extends Schema.TaggedError<StandingAge
 ) {
   override get message(): string {
     return "A standing agent can start only one-off agents. Ask the coordinator for a standing one.";
-  }
-}
-
-export class ConcurrencyLimitError extends Schema.TaggedError<ConcurrencyLimitError>()(
-  "ConcurrencyLimitError",
-  { limit: Schema.Int, running: Schema.Int },
-) {
-  override get message(): string {
-    return `${this.running} agents are already running in this Project (limit ${this.limit}). Wait for one to finish, or stop one with cp_agent_stop.`;
   }
 }
 
@@ -123,15 +122,6 @@ export class NotYourAgentError extends Schema.TaggedError<NotYourAgentError>()(
   }
 }
 
-export class SettleCoordinatorOnlyError extends Schema.TaggedError<SettleCoordinatorOnlyError>()(
-  "SettleCoordinatorOnlyError",
-  {},
-) {
-  override get message(): string {
-    return "Only the Project's coordinator can settle agents.";
-  }
-}
-
 export class AgentBusyError extends Schema.TaggedError<AgentBusyError>()("AgentBusyError", {
   agent: Schema.String,
   phase: Schema.String,
@@ -143,7 +133,11 @@ export class AgentBusyError extends Schema.TaggedError<AgentBusyError>()("AgentB
 
 export class AgentToolFailedError extends Schema.TaggedError<AgentToolFailedError>()(
   "AgentToolFailedError",
-  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
+  {
+    detail: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+    unsent: Schema.optionalKey(Schema.Literal(true)),
+  },
 ) {
   override get message(): string {
     return this.detail;
@@ -154,13 +148,11 @@ export const AgentToolError = Schema.Union([
   McpCapabilityUnavailableError,
   AgentsUnavailableError,
   StandingAgentNotAllowedError,
-  ConcurrencyLimitError,
   UnknownModelError,
   ClientRequestIdConflictError,
   AgentNotFoundError,
   AgentAmbiguousError,
   NotYourAgentError,
-  SettleCoordinatorOnlyError,
   AgentBusyError,
   AgentToolFailedError,
 ]);
@@ -189,7 +181,7 @@ export class ScheduleTurnOnNotRequestedError extends Schema.TaggedError<Schedule
   {},
 ) {
   override get message(): string {
-    return "A schedule turns on only in a turn the user's own message started, and this turn was not clearly started by one: an agent or a schedule started it, or one of their messages arrived just before it. Ask the user, or they can turn it on in the Schedules panel.";
+    return "Nothing was saved. Only a turn started by the user's own message can turn a schedule on, and an agent result, peer message or schedule run started this one (or arrived just before the user's message). Leave enabled out to save it paused, then ask the user: they can turn it on in the Schedules panel, or ask you directly.";
   }
 }
 
@@ -256,11 +248,29 @@ const AgentRef = TrimmedNonEmptyString.annotate({
 export { AgentPhase };
 
 export const AgentCreateInput = Schema.Struct({
+  assignmentContext: Schema.optional(
+    AssignmentContext.annotate({
+      description:
+        "Optional scope for a new assignment or explicit follow-up. References are informational and grant no permission. Reuse unchanged on retry.",
+    }),
+  ),
+  estimate: Schema.optional(
+    AgentWorkloadEstimate.annotate({
+      description:
+        "Optional and ignored for capacity: placement and the launch check use only each machine's live consumption. Accepted for compatibility with older linked machines. Reuse on retry if you sent one.",
+    }),
+  ),
   title: TrimmedNonEmptyString.annotate({ description: "A short name for the agent." }),
   message: TrimmedNonEmptyString.annotate({ description: "The agent's first message: its task." }),
+  manager: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Coordinator only. Create a manager for one assignment on a verified development machine. This pins the manager automatically. Reuse manager: true on retry.",
+    }),
+  ),
   standing: Schema.optional(
     Schema.Boolean.annotate({
-      description: "Keep the agent as a reusable role instead of settling it after it reports.",
+      description: "Pin the agent as a reusable role that survives manual settlement.",
     }),
   ),
   model: Schema.optional(
@@ -281,7 +291,7 @@ export const AgentCreateInput = Schema.Struct({
   machine: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description:
-        'Run the agent on a linked machine (its name), or "local" for this one. Omit to follow the user\'s Agent machines setting, which also limits what you may choose. One-off agents only.',
+        'Run the agent on a linked machine (its name), or "local" for this one. Omit to follow the user\'s Agent machines setting, which also limits what you may choose. For workers and explicit managers. Other standing roles stay local.',
     }),
   ),
 });
@@ -384,13 +394,21 @@ export const AgentSettleInput = Schema.Struct({
   archive: Schema.optional(
     Schema.Boolean.annotate({ description: "Also archive the agent's thread." }),
   ),
+  dismiss: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Coordinator only, linked agents only: mark a stuck idle agent lost, like Dismiss in Settings, when its machine is gone or never reports it idle (a stale hold, Stop or phase). Refused while a request or result is outstanding or its machine reports it working.",
+    }),
+  ),
 });
 export type AgentSettleInput = typeof AgentSettleInput.Type;
 
 export const AgentSettleResult = Schema.Struct({
+  receiptReminder: Schema.optionalKey(Schema.String),
   threadId: ThreadId,
   settled: Schema.Literal(true),
   archived: Schema.Boolean,
+  dismissed: Schema.optional(Schema.Literal(true)),
   statusReminder: Schema.optional(
     Schema.String.annotate({
       description:
@@ -399,6 +417,21 @@ export const AgentSettleResult = Schema.Struct({
   ),
 });
 export type AgentSettleResult = typeof AgentSettleResult.Type;
+
+export const AgentReassignInput = Schema.Struct({
+  agent: AgentRef,
+  manager: TrimmedNonEmptyString.annotate({
+    description:
+      "The new manager: a standing agent in this Project, or an active manager on a linked machine (thread ID or exact title).",
+  }),
+});
+export type AgentReassignInput = typeof AgentReassignInput.Type;
+
+export const AgentReassignResult = Schema.Struct({
+  threadId: ThreadId,
+  manager: ThreadId,
+});
+export type AgentReassignResult = typeof AgentReassignResult.Type;
 
 const ScheduleRef = TrimmedNonEmptyString.annotate({
   description: "The schedule's id, from cp_schedule_list.",
@@ -410,11 +443,11 @@ const SchedulePrompt = TrimmedNonEmptyString.annotate({
   description: `The message each run sends, at most ${PROJECT_SCHEDULE_PROMPT_MAX} characters.`,
 });
 const ScheduleCron = TrimmedNonEmptyString.annotate({
-  description: `Five-field cron in the host's local time, at most every 15 minutes. "0 9 * * 1-5" is weekdays at 9:00.`,
+  description: `Five-field cron in the host's local time. "*/10 * * * *" is every 10 minutes. "0 9 * * 1-5" is weekdays at 9:00.`,
 });
 const ScheduleEnabled = Schema.Boolean.annotate({
   description:
-    "true turns the schedule on. Only when the user's own message explicitly asks to turn it on, and only in a turn that message started; it first runs at its next run time. false pauses it.",
+    "Leave it out when the user asked for this schedule: it starts on in a turn the user's own message started, and is saved paused in any other turn. false saves or pauses it (a draft, or the user asked to pause it). true turns a paused schedule on when the user asks; refused in a turn the user did not start. It first runs at its next run time, not now.",
 });
 const ScheduleNextRun = Schema.NullOr(IsoDateTime).annotate({
   description: "When it next runs. Null while paused.",
@@ -487,6 +520,7 @@ export const ScheduleUpdateResult = Schema.Struct({
   id: Schema.String,
   enabled: Schema.Boolean,
   nextRun: ScheduleNextRun,
+  note: Schema.optional(Schema.String),
 });
 export type ScheduleUpdateResult = typeof ScheduleUpdateResult.Type;
 
@@ -514,6 +548,21 @@ export const StatusListInput = Schema.Struct({
 export type StatusListInput = typeof StatusListInput.Type;
 
 export const StatusSetInput = Schema.Struct({
+  update: Schema.optionalKey(TrimmedNonEmptyString),
+  nextDeploy: Schema.optionalKey(Schema.Boolean),
+  deployVersion: Schema.optionalKey(TrimmedNonEmptyString),
+  outcomes: Schema.optionalKey(Schema.Array(ProjectStatusOutcome)),
+  rank: Schema.optionalKey(ProjectStatusRank),
+  questions: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        question: TrimmedNonEmptyString,
+        recommendation: TrimmedNonEmptyString,
+        answer: TrimmedNonEmptyString,
+        rank: Schema.optionalKey(ProjectStatusRank),
+      }),
+    ),
+  ),
   kind: Schema.optional(
     ProjectStatusKind.annotate({
       description:
@@ -521,11 +570,19 @@ export const StatusSetInput = Schema.Struct({
     }),
   ),
   action: Schema.optional(
-    TrimmedNonEmptyString.annotate({ description: "Your move: what the user needs to do." }),
+    TrimmedNonEmptyString.annotate({
+      description: "Exact action only the user can take. Explain what it unblocks in detail.",
+    }),
   ),
   url: Schema.optional(
     Schema.String.annotate({
       description: "Optional http(s) link for Your move. Empty removes it.",
+    }),
+  ),
+  signal: Schema.optional(
+    Schema.Literals(["hold", "risk", "clear"]).annotate({
+      description:
+        "Waiting only. Mark an explicit hold or risk, or clear it. Omit for routine waiting.",
     }),
   ),
   waitingOn: Schema.optional(
@@ -543,6 +600,7 @@ export const StatusSetInput = Schema.Struct({
     }),
   ),
   projectId: StatusProjectId,
+  clarification: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(600))),
   id: ProjectStatusId.annotate({
     description:
       'The workstream\'s stable id: 1-40 lowercase letters, digits or hyphens, such as "payouts". Reuse it for every update.',
@@ -583,6 +641,17 @@ export const StatusSetInput = Schema.Struct({
       description: `The full action you recommend, which is what you receive if the user goes with it. At most ${PROJECT_STATUS_LINE_MAX} characters.`,
     }),
   ),
+  confirmAnswer: Schema.optional(
+    Schema.Struct({ messageId: MessageId, openedAt: IsoDateTime }).annotate({
+      description:
+        "Acknowledge receipt of the exact decision answer from Status. Pass its answerMessageId and openedAt. This does not confirm completion of the work.",
+    }),
+  ),
+  secondAnswer: Schema.optional(
+    Schema.String.annotate({
+      description: "Optional second button. Its label is the exact reply. Empty removes it.",
+    }),
+  ),
   answer: Schema.optional(
     TrimmedNonEmptyString.annotate({
       description: `Your recommended answer written as its button label, such as "Amend first". At most ${PROJECT_STATUS_ANSWER_MAX} characters. Required whenever you ask or change a question.`,
@@ -591,6 +660,12 @@ export const StatusSetInput = Schema.Struct({
   why: Schema.optional(
     Schema.String.annotate({
       description: `One or two sentences on why you recommend it, shown when the row is expanded. At most ${PROJECT_STATUS_WHY_MAX} characters. Empty removes it.`,
+    }),
+  ),
+  blocking: Schema.optional(
+    Schema.Boolean.annotate({
+      description:
+        "Decisions only. Set true when work cannot proceed safely without an immediate answer. Other questions are grouped for up to 30 seconds.",
     }),
   ),
   deadline: Schema.optional(
@@ -1054,7 +1129,7 @@ export type TaskHandoffInput = typeof TaskHandoffInput.Type;
 
 const AgentCreateTool = Tool.make("cp_agent_create", {
   description:
-    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Only the coordinator settles a one-off agent with cp_agent_settle once its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
+    "Start an agent in this Project with a first message. Its final message comes back to you, and it stays available for follow-ups. Use cp_agent_settle when its work is complete and no follow-ups remain. It may run on another linked machine, per the user's settings.",
   parameters: AgentCreateInput,
   success: AgentCreateResult,
   failure: AgentToolError,
@@ -1093,7 +1168,8 @@ const AgentReadTool = Tool.make("cp_agent_read", {
   .annotate(Tool.OpenWorld, false);
 
 const AgentStopTool = Tool.make("cp_agent_stop", {
-  description: "Stop an agent. Its unfinished result is not sent to you.",
+  description:
+    "Stop an agent. Coordinators can stop any Project agent. Standing managers can stop only one-off agents they created. Its unfinished result is not sent to you.",
   parameters: AgentStopInput,
   success: AgentStopResult,
   failure: AgentToolError,
@@ -1107,13 +1183,27 @@ const AgentStopTool = Tool.make("cp_agent_stop", {
 
 const AgentSettleTool = Tool.make("cp_agent_settle", {
   description:
-    "Settle an idle agent you manage once its work is done, as the Settle button does. Fails while the agent is working. A settled agent stays readable, and a new message wakes it.",
+    "Settle an idle agent after receiving its result and handling follow-ups. Coordinators can settle any Project agent. Standing managers can settle only one-off agents they created. Pending work blocks settlement. A settled agent stays readable and keeps its standing role if pinned. A new cp_thread_send message from you wakes it, unless it was stopped.",
   parameters: AgentSettleInput,
   success: AgentSettleResult,
   failure: AgentToolError,
   dependencies,
 })
   .annotate(Tool.Title, "Settle an agent")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false);
+
+const AgentReassignTool = Tool.make("cp_agent_reassign", {
+  description:
+    "Coordinator only. Give a linked worker whose manager is stopped, settled or stuck to another manager. The new manager can then message, stop and settle it. Requests already sent keep their original reply route.",
+  parameters: AgentReassignInput,
+  success: AgentReassignResult,
+  failure: AgentToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Reassign an agent")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
@@ -1135,7 +1225,7 @@ const ScheduleListTool = Tool.make("cp_schedule_list", {
 
 const ScheduleCreateTool = Tool.make("cp_schedule_create", {
   description:
-    "Create a schedule that sends a prompt on a cadence, only when the user asks. It is saved paused unless the user asked to turn it on.",
+    "Create a schedule that sends a prompt on a cadence, only when the user asks. It starts on when the user's own message started this turn, and is saved paused otherwise or with enabled: false.",
   parameters: ScheduleCreateInput,
   success: ScheduleCreateResult,
   failure: ScheduleToolError,
@@ -1149,7 +1239,7 @@ const ScheduleCreateTool = Tool.make("cp_schedule_create", {
 
 const ScheduleUpdateTool = Tool.make("cp_schedule_update", {
   description:
-    "Change, pause or turn on a schedule. A new prompt, cron or target pauses it unless the same call passes enabled: true.",
+    "Change, pause or turn on a schedule, only when the user asks. A new prompt, cron or target keeps a running schedule on in a turn the user's own message started, and pauses it otherwise.",
   parameters: ScheduleUpdateInput,
   success: ScheduleUpdateResult,
   failure: ScheduleToolError,
@@ -1190,7 +1280,7 @@ const StatusListTool = Tool.make("cp_status_list", {
 
 const StatusSetTool = Tool.make("cp_status_set", {
   description:
-    "Create, update or remove one workstream on the Project's Status board, which the user reads to see where everything stands and what needs them. Always supply kind. Decide requires question, recommendation and answer; your-move requires action, waiting requires waitingOn. Omitted fields for the same kind keep their value. Updating a summary preserves the age of an open question or action. Use queued for one-off work. For work backed by an existing Project schedule, set scheduleId to its ID. Schedules shows that work and the board and Overview exclude it from all counts. Use in-progress while work is underway and link the running agent. Review stale entries after every write. Put a decision only the user can make on the workstream it blocks, with your recommendation; clear it once they answer. Set kind to done to hide finished work immediately and preserve it for cp_status_list with includeHidden. Use remove: true to explicitly remove an obsolete row. Only the owning Project's current top-level coordinator may create, edit, clear, replace or remove a decision row. Workers escalate to their assigned manager or otherwise to the coordinator. Managers escalate to the coordinator. The Assistant can pass projectId to edit other rows in reach. Pinned channels have no decision rights. It cannot check rows off or opt in to a recommendation for the user.",
+    "Correct a Status line, set outcomes or nextDeploy, or ask ranked questions. Supply id and kind. Set three to six real, verifiable outcomes for every workstream on both tabs and update each as evidence arrives. Use nextDeploy true for approved release work and false for unslated work. Only Next deploy requires the final outcomes Tested and In the build. deployVersion (x.y.z) selects a specific release. Track other work equally. Omit external waits like App Review. Write one or two plain sentences about what changed and what comes next, without IDs, versions, counts, receipts or jargon. For decide use question, recommendation and answer, or questions. Rank by deploy, irreversible, then normal. Only the top-level Project coordinator manages decisions. When an agent reports that only the user can unblock work, use your-move on that same line. Put the exact action in action and what it unblocks in detail. Include a working URL when available. For a required sign-in, name the agent's built-in browser and service. Never substitute an external login link for that browser. Restore in-progress when the agent confirms access. A clarification guides the status model privately. The model handles routine updates.",
   parameters: StatusSetInput,
   success: StatusSetResult,
   failure: StatusToolError,
@@ -1348,6 +1438,7 @@ export const AgentsToolkit = Toolkit.make(
   AgentReadTool,
   AgentStopTool,
   AgentSettleTool,
+  AgentReassignTool,
   ScheduleListTool,
   ScheduleCreateTool,
   ScheduleUpdateTool,

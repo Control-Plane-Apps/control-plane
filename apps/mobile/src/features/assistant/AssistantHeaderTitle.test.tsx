@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("react-native", () => ({ View: "div" }));
 vi.mock("../../components/AppText", () => ({ AppText: "span" }));
+vi.mock("../../lib/isIPhone", () => ({ isIPhone: false }));
 vi.mock("./AssistantMark", () => ({ AssistantMark: () => <i data-testid="mark" /> }));
 
 import { AssistantHeaderTitle } from "./AssistantHeaderTitle";

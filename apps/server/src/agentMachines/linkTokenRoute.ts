@@ -1,5 +1,7 @@
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { checkManagerProof, ManagerProof, MANAGER_PROOF_PATH } from "./remoteManager.ts";
 import { runningOnPreviousAccount } from "../claudePlans/running.ts";
-import { join } from "node:path";
+import * as Path from "effect/Path";
 import { ClaudePlanAssignment, CLAUDE_PLAN_PEER_PATH } from "../claudePlans/peer.ts";
 import { claudeAccountIdentity, probeClaudeAccounts } from "../claudePlans/accounts.ts";
 import { ClaudePlanChoiceStore } from "../claudePlans/choiceStore.ts";
@@ -30,6 +32,7 @@ import {
   linkSubjectHolder,
   isLinkTokenScopes,
   LINK_HOLDER_ID_PATTERN,
+  LINK_SCOPE_DENIED_HEADER,
   LINK_RENEW_ROUTE_PATH,
   LINK_RETIRE_ROUTE_PATH,
 } from "./linkToken.ts";
@@ -65,7 +68,12 @@ const authenticateLinkToken = Effect.gen(function* () {
     return { reject: HttpServerResponse.text("Unauthorized", { status: 401 }) } as const;
   }
   if (session.method !== "bearer-access-token" || !isLinkTokenScopes(session.scopes)) {
-    return { reject: HttpServerResponse.text("Forbidden", { status: 403 }) } as const;
+    return {
+      reject: HttpServerResponse.text("Forbidden", {
+        status: 403,
+        headers: { [LINK_SCOPE_DENIED_HEADER]: "1" },
+      }),
+    } as const;
   }
   return { auth, request, session } as const;
 });
@@ -127,8 +135,20 @@ const receivePlan = Effect.gen(function* () {
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
   const { instanceId, role, revision, identity } = body.value;
   const stateDir = (yield* ServerConfig).stateDir;
+  const choicesPath = (yield* Path.Path).join(stateDir, "claude-plan-choices.sqlite");
+  // Threads run on the global choice whichever legacy role this delivery names,
+  // so count the ones still on any other account.
+  const globalAccount = () =>
+    Effect.sync(() => {
+      const store = new ClaudePlanChoiceStore(choicesPath);
+      try {
+        return store.get(owner, instanceId).accountId;
+      } finally {
+        store.close();
+      }
+    });
   const appliedAccount = yield* Effect.sync(() => {
-    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(choicesPath);
     try {
       return store.appliedAccount(owner, self, instanceId, role, revision, identity);
     } finally {
@@ -139,7 +159,7 @@ const receivePlan = Effect.gen(function* () {
     return HttpServerResponse.jsonUnsafe({
       status: "switched",
       revision,
-      running: yield* runningOnPreviousAccount(instanceId, role, appliedAccount),
+      running: yield* runningOnPreviousAccount(instanceId, yield* globalAccount()),
     });
   const accounts =
     identity === null ? [] : yield* probeClaudeAccounts(settings, instanceId, stateDir);
@@ -147,7 +167,7 @@ const receivePlan = Effect.gen(function* () {
     (entry) => entry.email && claudeAccountIdentity(entry.email) === identity,
   );
   const result = yield* Effect.try(() => {
-    const store = new ClaudePlanChoiceStore(join(stateDir, "claude-plan-choices.sqlite"));
+    const store = new ClaudePlanChoiceStore(choicesPath);
     try {
       return store.receive(
         owner,
@@ -169,7 +189,7 @@ const receivePlan = Effect.gen(function* () {
         revision,
         running:
           result.value === "switched"
-            ? yield* runningOnPreviousAccount(instanceId, role, matches[0]?.id ?? null)
+            ? yield* runningOnPreviousAccount(instanceId, yield* globalAccount())
             : null,
       });
 }).pipe(
@@ -178,7 +198,23 @@ const receivePlan = Effect.gen(function* () {
   ),
 );
 
+const decodeManagerProof = Schema.decodeUnknownEffect(Schema.fromJsonString(ManagerProof));
+
+export const managerProof = Effect.gen(function* () {
+  const authenticated = yield* authenticateLinkToken;
+  if ("reject" in authenticated) return authenticated.reject;
+  const holder = linkSubjectHolder(authenticated.session.subject);
+  if (!holder) return HttpServerResponse.text("Forbidden", { status: 403 });
+  const proof = yield* decodeManagerProof(yield* authenticated.request.text);
+  const self = yield* (yield* ServerEnvironment).getEnvironmentId;
+  const verified = yield* checkManagerProof(yield* SqlClient.SqlClient, holder, self, proof);
+  return HttpServerResponse.jsonUnsafe({ verified }, { headers: { "cache-control": "no-store" } });
+}).pipe(
+  Effect.catchCause(() => Effect.succeed(HttpServerResponse.text("Unavailable", { status: 503 }))),
+);
+
 export const linkTokenRouteLayer = Layer.mergeAll(
+  HttpRouter.add("POST", MANAGER_PROOF_PATH, managerProof),
   HttpRouter.add("POST", CLAUDE_PLAN_PEER_PATH, receivePlan),
   HttpRouter.add("POST", LINK_RENEW_ROUTE_PATH, renew),
   HttpRouter.add("POST", LINK_RETIRE_ROUTE_PATH, retire),

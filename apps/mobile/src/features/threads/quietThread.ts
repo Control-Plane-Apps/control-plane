@@ -1,0 +1,240 @@
+import {
+  isCoordinatorPulse,
+  pulseSourceKeys,
+  type PulseSelection,
+  visibleCoordinatorItem,
+} from "@cp/client-runtime/state/coordinatorPulse";
+import {
+  latestQuietState,
+  quietPageState,
+  quietAssignmentState,
+  coordinatorAlerts,
+  quietLine,
+  quietMessageGroups,
+  quietRevisionText,
+  quietVersions,
+} from "@cp/contracts";
+import type { OrchestrationThread, QuietDecision, QuietThreadState } from "@cp/contracts";
+import type { NeedsYouItem } from "../assistant/useMobileNeedsYou";
+import { coordinatorActivityVisible } from "@cp/client-runtime/work-log/presentation";
+
+export function quietStateFor(
+  coordinatorId: string | undefined,
+  detail:
+    | (Pick<OrchestrationThread, "id" | "quietThread"> &
+        Partial<Pick<OrchestrationThread, "messages">>)
+    | null,
+  shell: Pick<OrchestrationThread, "id" | "quietThread"> | null,
+) {
+  if (!coordinatorId || shell?.id !== coordinatorId) return undefined;
+  const state = detail?.id === coordinatorId ? detail.quietThread : undefined;
+  const latest = latestQuietState(shell.quietThread, state);
+  return (
+    latest &&
+    quietAssignmentState(
+      state && detail?.messages ? quietPageState(latest, detail.messages) : latest,
+    )
+  );
+}
+
+// Only server-attributed work goes in the disclosure. A turn can include
+// a human intervention, so its id alone never authorizes hiding a message.
+export function quietConversation(
+  detail: Pick<OrchestrationThread, "messages" | "activities">,
+  state: QuietThreadState | undefined,
+  assistant = false,
+) {
+  if (!state) return detail;
+  const { visible, automated: turns } = quietMessageGroups({
+    quietThread: state,
+    messages: detail.messages,
+    coordinator: !assistant,
+  });
+  return {
+    messages: visible,
+    activities: detail.activities.filter((event) => {
+      if (assistant)
+        return !event.turnId || !turns.has(event.turnId) || event.kind === "context-compaction";
+      return coordinatorActivityVisible(event.kind, event.tone);
+    }),
+  };
+}
+
+export function cardForDecision(decision: QuietDecision, cards: readonly NeedsYouItem[]) {
+  const matches = cards.filter(
+    ({ projectId, status, environmentId, coordinatorThreadId, stale }) => {
+      const current = status.decision;
+      return (
+        !stale &&
+        (decision.environmentId === undefined || decision.environmentId === environmentId) &&
+        (decision.coordinatorThreadId === undefined ||
+          decision.coordinatorThreadId === coordinatorThreadId) &&
+        projectId === decision.projectId &&
+        current.openedAt === decision.version &&
+        status.id === decision.statusId &&
+        current.answeredAt === undefined &&
+        current.openedAt === decision.openedAt &&
+        current.question === decision.question &&
+        current.recommendation === decision.recommendation &&
+        current.answer === decision.answer &&
+        current.secondAnswer === decision.secondAnswer &&
+        current.why === decision.why &&
+        current.deadline === decision.deadline
+      );
+    },
+  );
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+// Never put a new hold behind "Show more", even with a full decision index.
+const urgent = new Set([
+  "risk",
+  "hold",
+  "failed",
+  "blocking",
+  "safety",
+  "release-hold",
+  "delayed",
+  "needs-input",
+]);
+export function visibleSummary(state: QuietThreadState, expanded: boolean, conversing: boolean) {
+  const decisionLimit = expanded ? state.decisions.length : Math.min(3, state.decisions.length);
+  const slots = conversing ? 0 : 3 - decisionLimit;
+  const items = expanded
+    ? state.items
+    : state.items.filter(
+        (item, index) => index < slots || urgent.has(item.kind) || item.id.startsWith("handoff:"),
+      );
+  return {
+    decisionLimit,
+    items,
+    hidden: state.items.length - items.length + state.decisions.length - decisionLimit,
+  };
+}
+
+export function quietMobileHistory(
+  state: QuietThreadState,
+  messages: OrchestrationThread["messages"],
+) {
+  const { visible } = quietMessageGroups({ quietThread: state, messages, coordinator: true });
+  return { updates: beforeNextMessage(visible, quietMobileUpdates(coordinatorAlerts(state))) };
+}
+
+/**
+ * Places each row before the first visible message (any role) created after
+ * it, so an update published between a direct message and the coordinator's
+ * reply reads above that reply. A message at the same instant stays first, and
+ * rows keep their input order. Rows after the last message form the tail.
+ */
+export function beforeNextMessage<T extends { createdAt: string }>(
+  messages: readonly { id: string; createdAt: string }[],
+  rows: readonly T[],
+) {
+  const before = new Map<string, T[]>();
+  const tail: T[] = [];
+  for (const row of rows) {
+    const next = messages.find((m) => m.createdAt > row.createdAt);
+    if (!next) {
+      tail.push(row);
+      continue;
+    }
+    const group = before.get(next.id) ?? [];
+    group.push(row);
+    before.set(next.id, group);
+  }
+  return { before, tail };
+}
+
+/**
+ * Each coordinator update becomes one row at the time it was published, so
+ * reading history never needs a footer. Unchanged repeats are skipped. The
+ * last non-pulse row carries the current Answer action, even when only
+ * decision metadata changed.
+ */
+export function quietMobileUpdates(state: QuietThreadState) {
+  // Keep progress separate so an unchanged open decision cannot mask a new update.
+  const snapshots = quietVersions({
+    ...state,
+    history: [...new Map(state.history.map((r) => [r.revision, r])).values()],
+  });
+  const visible = visibleCoordinatorItem(snapshots);
+  const versions = snapshots.map((version) => ({
+    ...version,
+    items: version.items.filter((item) => visible(item) && !isCoordinatorPulse(item)),
+  }));
+  const rows: {
+    id: string;
+    createdAt: string;
+    line: NonNullable<ReturnType<typeof quietLine>>;
+    detail: string;
+    reply?: PulseSelection;
+    decisions: readonly QuietDecision[];
+  }[] = [];
+  let previous: string | undefined;
+  let newest: NonNullable<ReturnType<typeof quietLine>> | undefined;
+  versions.forEach((version, index) => {
+    const line = quietLine(
+      {
+        ...state,
+        ...version,
+        activeCount: 0,
+        readRevision: version.revision - 1,
+        history: versions.slice(0, index),
+      },
+      false,
+      Date.parse(version.updatedAt),
+    );
+    if (!line) return;
+    // Unread shows on the scroll caret only, never as a dot on a row.
+    line.unread = false;
+    if (index === versions.length - 1) newest = line;
+    const detail = [
+      ...version.decisions.map((d) => d.question + "\n" + d.recommendation),
+      ...version.items.filter((i) => !i.id.startsWith("handoff:")).map((i) => quietRevisionText(i)),
+    ].join("\n\n");
+    const key = line.visibleText + "\n" + detail;
+    if (key === previous) return;
+    previous = key;
+    rows.push({
+      id: "quiet:update:" + version.revision,
+      createdAt: version.updatedAt,
+      line,
+      detail: detail === line.visibleText ? "" : detail,
+      decisions: [],
+    });
+  });
+  const last = rows.at(-1);
+  // The newest line points at the current decision version, so Answer matches its card.
+  if (last && newest) rows[rows.length - 1] = { ...last, line: newest, decisions: state.decisions };
+  const seen = new Set<string>();
+  let lastPublication: string | undefined;
+  for (const version of snapshots) {
+    for (const item of version.items) {
+      if (!isCoordinatorPulse(item) || !visible(item)) continue;
+      const publication = JSON.stringify([item.projectId, item.text, pulseSourceKeys(item)]);
+      const event = item.updatedAt + publication;
+      if (seen.has(event)) continue;
+      seen.add(event);
+      if (publication === lastPublication) continue;
+      lastPublication = publication;
+      const id = "quiet:" + item.id + ":" + version.revision;
+      const line = quietLine({
+        ...state,
+        items: [item],
+        decisions: [],
+        readRevision: state.revision - 1,
+      });
+      if (!line) continue;
+      line.unread = false;
+      rows.push({
+        id,
+        createdAt: item.updatedAt,
+        line,
+        detail: "",
+        reply: { item, revision: version.revision },
+        decisions: [],
+      });
+    }
+  }
+  return rows.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}

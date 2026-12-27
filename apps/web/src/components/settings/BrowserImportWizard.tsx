@@ -1,8 +1,8 @@
 import { PermissionChecklist, PermissionContinueButton } from "../permissions/PermissionChecklist";
 import { usePermissionStatus } from "../permissions/usePermissionStatus";
-import type { BrowserImportSource } from "@t3tools/contracts";
-import { BROWSER_IMPORT_FAILURE_COPY } from "@t3tools/contracts";
-import { ArrowDownIcon, ArrowRightIcon, CheckIcon, HardDriveIcon } from "lucide-react";
+import type { BrowserImportSource } from "@cp/contracts";
+import { BROWSER_IMPORT_FAILURE_COPY } from "@cp/contracts";
+import { ArrowDownIcon, ArrowRightIcon, CheckIcon, HardDriveIcon } from "~/icons";
 import { useRef, useState } from "react";
 
 import { cn, randomUUID } from "~/lib/utils";

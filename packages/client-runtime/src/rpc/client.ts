@@ -1,4 +1,4 @@
-import { ORCHESTRATION_WS_METHODS, WS_METHODS } from "@t3tools/contracts";
+import { ORCHESTRATION_WS_METHODS, WS_METHODS } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -32,7 +32,7 @@ export class EnvironmentRpcRequestObserver extends Context.Reference<{
   readonly observe: (
     request: EnvironmentRpcRequestObservation,
   ) => Effect.Effect<Effect.Effect<void>>;
-}>("@t3tools/client-runtime/rpc/EnvironmentRpcRequestObserver", {
+}>("@cp/client-runtime/rpc/EnvironmentRpcRequestObserver", {
   defaultValue: () => ({
     observe: () => Effect.succeed(Effect.void),
   }),
@@ -54,6 +54,7 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribePreviewEvents
   | typeof WS_METHODS.subscribeDiscoveredLocalServers
   | typeof WS_METHODS.subscribeDeviceState
+  | typeof WS_METHODS.subscribeStatusUpdating
   | typeof WS_METHODS.subscribeResourceTelemetry
   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
   | typeof WS_METHODS.previewAutomationConnect
@@ -83,7 +84,7 @@ export class EnvironmentRpcSubscriptionObserver extends Context.Reference<{
   readonly observe: (
     subscription: EnvironmentRpcSubscriptionObservation,
   ) => Effect.Effect<Effect.Effect<void>>;
-}>("@t3tools/client-runtime/rpc/EnvironmentRpcSubscriptionObserver", {
+}>("@cp/client-runtime/rpc/EnvironmentRpcSubscriptionObserver", {
   defaultValue: () => ({
     observe: () => Effect.succeed(Effect.void),
   }),
@@ -197,6 +198,15 @@ export const request = Effect.fn("EnvironmentRpc.request")(function* <
     "rpc.method": tag,
   });
   const session = yield* currentSession();
+  if (
+    tag === WS_METHODS.serverStatusHistory &&
+    !(yield* session.initialConfig.pipe(
+      Effect.map((config) => config.environment.capabilities.statusCard === true),
+      Effect.orElseSucceed(() => false),
+    ))
+  ) {
+    return { updates: [] } as EnvironmentRpcSuccess<TTag>;
+  }
   const observer = yield* EnvironmentRpcRequestObserver;
   const method = session.client[tag] as (
     input: EnvironmentRpcInput<TTag>,
@@ -232,6 +242,16 @@ export function runStream<TTag extends EnvironmentStreamCommandRpcTag>(
   );
 }
 
+/**
+ * Retry delay for durable subscriptions after an expected failure: 250 ms,
+ * doubling per consecutive failure, capped at 4 s. Fast enough to recover from
+ * a one-off error, slow enough not to hammer a server that keeps failing.
+ */
+export function expectedFailureRetryDelay(consecutiveFailures: number): Duration.Input {
+  const exponent = Math.max(0, Math.min(consecutiveFailures - 1, 4));
+  return Math.min(250 * 2 ** exponent, 4_000);
+}
+
 interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   /** Reports protocol or programming defects without changing their recovery policy. */
   readonly onDefect?: (
@@ -240,7 +260,14 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   readonly onExpectedFailure?: (
     cause: Cause.Cause<EnvironmentRpcStreamFailure<TTag>>,
   ) => Effect.Effect<void, never, never>;
-  readonly retryExpectedFailureAfter?: Duration.Input;
+  /**
+   * Delay before retrying after an expected failure. A function receives the
+   * number of consecutive failures on the current session (1 for the first)
+   * and can back off; the count resets once a retry delivers a value.
+   */
+  readonly retryExpectedFailureAfter?:
+    | Duration.Input
+    | ((consecutiveFailures: number) => Duration.Input);
   /** Reopen a terminated subscription on the current session without replaying requests. */
   readonly restartAfter?: Duration.Input;
   readonly resubscribe?: Stream.Stream<unknown, never, never>;
@@ -284,8 +311,22 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                 EnvironmentRpcStreamValue<TTag>,
                 EnvironmentRpcStreamFailure<TTag>
               >;
-              const subscribeToSession = (): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> =>
-                Stream.suspend(() =>
+              const subscribeToSession = (
+                previousFailures = 0,
+              ): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> => {
+                let consecutiveFailures = previousFailures;
+                const retrySubscription = (
+                  retryAfter: NonNullable<SubscriptionOptions<TTag>["retryExpectedFailureAfter"]>,
+                ): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> => {
+                  consecutiveFailures += 1;
+                  const delay =
+                    typeof retryAfter === "function" ? retryAfter(consecutiveFailures) : retryAfter;
+                  return Stream.fromEffect(Effect.sleep(delay)).pipe(
+                    Stream.drain,
+                    Stream.concat(Stream.suspend(() => subscribeToSession(consecutiveFailures))),
+                  );
+                };
+                return Stream.suspend(() =>
                   Stream.unwrap(
                     Effect.gen(function* () {
                       const input = yield* makeInput(session);
@@ -295,6 +336,11 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                         input,
                       });
                       return mapStream(session, method(input)).pipe(
+                        Stream.onFirst(() =>
+                          Effect.sync(() => {
+                            consecutiveFailures = 0;
+                          }),
+                        ),
                         Stream.ensuring(completeObservation),
                       );
                     }),
@@ -315,8 +361,16 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                       // A broker eviction interrupts just this remote stream,
                       // while its WebSocket session remains usable. Local
                       // cancellation still interrupts the subscription owner.
-                      if (options?.restartAfter !== undefined && Cause.hasInterruptsOnly(cause)) {
-                        return Stream.empty;
+                      // Closing an RPC client interrupts its streams too, and
+                      // that can land before the next session is published.
+                      // Failing here would end the subscription for good, so
+                      // retry or wait for that session instead.
+                      if (Cause.hasInterruptsOnly(cause)) {
+                        const retryAfter = options?.retryExpectedFailureAfter;
+                        if (options?.restartAfter !== undefined || retryAfter === undefined) {
+                          return Stream.empty;
+                        }
+                        return retrySubscription(retryAfter);
                       }
                       const hasOnlyExpectedFailures =
                         cause.reasons.length > 0 &&
@@ -344,22 +398,17 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                         const handled = Stream.fromEffect(options.onExpectedFailure(cause)).pipe(
                           Stream.drain,
                         );
-                        if (options.retryExpectedFailureAfter === undefined) {
+                        const retryAfter = options.retryExpectedFailureAfter;
+                        if (retryAfter === undefined) {
                           return handled;
                         }
-                        return handled.pipe(
-                          Stream.concat(
-                            Stream.fromEffect(Effect.sleep(options.retryExpectedFailureAfter)).pipe(
-                              Stream.drain,
-                            ),
-                          ),
-                          Stream.concat(subscribeToSession()),
-                        );
+                        return handled.pipe(Stream.concat(retrySubscription(retryAfter)));
                       }
                       return Stream.failCause(cause);
                     }),
                   ),
                 );
+              };
               const restartAfter = options?.restartAfter;
               if (restartAfter === undefined) return subscribeToSession();
               const restartSubscription = (): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> =>

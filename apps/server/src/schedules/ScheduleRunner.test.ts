@@ -6,7 +6,7 @@ import {
   ScheduleUnavailableError,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -48,7 +48,7 @@ const withTimersAsleep = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   );
 
 const test = <A, E>(name: string, body: Effect.Effect<A, E, ScheduleEngineServices>) =>
-  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("t3-schedule-runner-"))));
+  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("cp-schedule-runner-"))));
 
 const makeRunnerFixture = (zone = "UTC") =>
   Effect.gen(function* () {
@@ -115,7 +115,7 @@ describe("ScheduleRunner fires", () => {
             receipts: yield* fixture.receipts("cp-schedule"),
             runs: yield* fixture.runsOf(PROJECT),
           };
-        }).pipe(Effect.provide(makeScheduleEngineLayer(`t3-move-schedule-${role}-`)));
+        }).pipe(Effect.provide(makeScheduleEngineLayer(`cp-move-schedule-${role}-`)));
       const source = yield* runEnvironment("source");
       const destination = yield* runEnvironment("destination");
       assert.deepStrictEqual(source, { messages: [], receipts: [], runs: {} });
@@ -826,6 +826,42 @@ describe("ScheduleRunner outcomes", () => {
         outcome: "missed",
         reason: "rejected",
         threadId: COORDINATOR,
+      });
+    }),
+  );
+
+  test(
+    "lets the coordinator update Status in the turn a schedule started",
+    Effect.gen(function* () {
+      const f = yield* makeRunnerFixture();
+      yield* f.setSchedules(PROJECT, [{ id: "daily", cron: DAILY }]);
+      yield* f.withRunner((runner) => f.fireAt(runner, "2026-09-28T13:00:30.000Z"));
+      const messageId = MessageId.make(cronMessage(PROJECT, "daily"));
+      const createdAt = yield* f.now;
+      yield* f.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(`cp-start:${messageId}`),
+        threadId: COORDINATOR,
+        message: { messageId, role: "user", text: "Run daily.", attachments: [] },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt,
+      });
+      yield* f.setSession(COORDINATOR, "running", TurnId.make("turn-daily"));
+      yield* f.dispatch({
+        type: "project.status.set",
+        commandId: CommandId.make("test:scheduled-status"),
+        projectId: PROJECT,
+        actorThreadId: COORDINATOR,
+        change: {
+          kind: "upsert",
+          id: "daily",
+          title: "Daily check",
+          summary: "Checked this morning.",
+          statusKind: "in-progress",
+          state: "working",
+        },
+        createdAt,
       });
     }),
   );

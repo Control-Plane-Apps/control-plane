@@ -1,5 +1,5 @@
-import type { ClientConnectionMethod, EnvironmentId } from "@t3tools/contracts";
-import type { RelayProtectedError } from "@t3tools/contracts/relay";
+import type { ClientConnectionMethod, EnvironmentId } from "@cp/contracts";
+import type { RelayProtectedError } from "@cp/contracts/relay";
 import type { ManagedRelayClientError } from "../relay/managedRelay.ts";
 import { dpopFailureMessage, relayProtectedErrorMessage } from "../relay/errorPresentation.ts";
 import type { RemoteEnvironmentAuthError } from "../authorization/remote.ts";
@@ -21,6 +21,14 @@ export function credentialMissingError(connectionId: string): ConnectionBlockedE
   return new ConnectionBlockedError({
     reason: "authentication",
     detail: `Connection credential ${connectionId} is unavailable.`,
+  });
+}
+
+export function signInEndedError(traceId?: string): ConnectionBlockedError {
+  return new ConnectionBlockedError({
+    reason: "sign-in-ended",
+    detail: "This device's sign-in has ended. Pair it again to reconnect.",
+    ...(traceId === undefined ? {} : { traceId }),
   });
 }
 

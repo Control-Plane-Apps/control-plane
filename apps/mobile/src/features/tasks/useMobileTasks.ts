@@ -2,8 +2,8 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   getTaskWeekStartsOn,
   localTaskDate,
@@ -18,14 +18,18 @@ import {
   type TaskIntent,
   type TaskPatch,
   type TaskSyncStatus,
-} from "@t3tools/contracts";
-import { presentConnectionState } from "@t3tools/client-runtime/connection";
+} from "@cp/contracts";
+import { presentConnectionState } from "@cp/client-runtime/connection";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Alert, AppState } from "react-native";
 
-import type { HandoffDelivery } from "@t3tools/client-runtime/state/projects";
+import {
+  proposalAnswers,
+  type HandoffDelivery,
+  type PendingProposalAnswers,
+} from "@cp/client-runtime/state/projects";
 import { uuidv4 } from "../../lib/uuid";
 import { environmentCatalog } from "../../connection/catalog";
 import { useProjects, useServerConfigs } from "../../state/entities";
@@ -353,12 +357,17 @@ export function useTaskActions(
         handOff: (taskId, handoff, delivery) =>
           outcome((id) => sendHandOff(id, taskId, handoff, delivery)),
       };
-      return makeCloudTaskActions({
+      const actions = makeCloudTaskActions({
         cloud: cloudTaskStore(),
         mac: bridge,
         alert: (title, message) => Alert.alert(title, message),
         newId: () => uuidv4() as TaskId,
       });
+      return {
+        ...actions,
+        respond: (task: Pick<Task, "id" | "title">, accept: boolean) =>
+          proposalAnswers.run(task.id, accept, () => actions.respond(task, accept)),
+      };
     }
 
     const patch = (task: Pick<Task, "id" | "title">, value: TaskPatch, title?: string) =>
@@ -409,8 +418,10 @@ export function useTaskActions(
           }),
         ),
       respond: (task: Pick<Task, "id" | "title">, accept: boolean) =>
-        run(accept ? `Could not add ${task.title}` : `Could not dismiss ${task.title}`, (id) =>
-          respond({ environmentId: id, input: { taskId: task.id, accept } }),
+        proposalAnswers.run(task.id, accept, () =>
+          run(accept ? `Could not add ${task.title}` : `Could not dismiss ${task.title}`, (id) =>
+            respond({ environmentId: id, input: { taskId: task.id, accept } }),
+          ),
         ),
       handOff: (
         task: Pick<Task, "id" | "title">,
@@ -438,6 +449,11 @@ export function useTaskActions(
     source,
     update,
   ]);
+}
+
+/** The suggestions whose Add or Dismiss has not settled yet. */
+export function usePendingProposalAnswers(): PendingProposalAnswers {
+  return useSyncExternalStore(proposalAnswers.subscribe, proposalAnswers.getSnapshot);
 }
 
 export type TaskActions = ReturnType<typeof useTaskActions>;

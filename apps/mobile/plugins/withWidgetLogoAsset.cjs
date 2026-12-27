@@ -1,6 +1,6 @@
 "use strict";
 
-// Ships the Control Plane jet to the Live Activity / widget extension.
+// Ships the Control Plane mark to the Live Activity / widget extension.
 //
 // expo-widgets generates ExpoWidgetsTarget without a Resources build phase and
 // has no asset support, so this plugin (a) writes an SVG template image set into

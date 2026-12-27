@@ -6,14 +6,14 @@ import type {
   PullRequestChecksState,
   PullRequestMergeability,
   PullRequestState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   CircleCheckIcon,
   CircleDashedIcon,
   CircleDotIcon,
   CircleXIcon,
   UserCheckIcon,
-} from "lucide-react";
+} from "~/icons";
 import { Children, isValidElement, type ReactNode, useState } from "react";
 
 import { cn } from "~/lib/utils";

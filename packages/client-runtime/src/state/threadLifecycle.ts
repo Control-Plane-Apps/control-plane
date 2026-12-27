@@ -3,15 +3,20 @@ import type {
   OrchestrationShellSnapshot,
   OrchestrationThreadShell,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/unstable/reactivity";
 
 import type { AtomCommand } from "./runtime.ts";
 
+export const THREAD_LIFECYCLE_PENDING_IDLE_TTL_MS = 60_000;
+
 interface PendingThreadUpdate {
   readonly threadId: ThreadId;
-  readonly apply: (thread: OrchestrationThreadShell) => OrchestrationThreadShell;
+  readonly apply: (
+    thread: OrchestrationThreadShell,
+    snapshot: OrchestrationShellSnapshot,
+  ) => OrchestrationThreadShell;
   sequence?: number;
 }
 
@@ -21,7 +26,9 @@ export function createOptimisticThreadLifecycle(
   ) => Atom.Atom<OrchestrationShellSnapshot | null>,
 ) {
   const pendingAtom = Atom.family((_environmentId: EnvironmentId) =>
-    Atom.make<ReadonlyArray<PendingThreadUpdate>>([]).pipe(Atom.keepAlive),
+    Atom.make<ReadonlyArray<PendingThreadUpdate>>([]).pipe(
+      Atom.setIdleTTL(THREAD_LIFECYCLE_PENDING_IDLE_TTL_MS),
+    ),
   );
   const snapshotAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
@@ -40,7 +47,7 @@ export function createOptimisticThreadLifecycle(
         ...snapshot,
         threads: snapshot.threads.map((thread) =>
           (byThread.get(thread.id) ?? []).reduce(
-            (current, update) => update.apply(current),
+            (current, update) => update.apply(current, snapshot),
             thread,
           ),
         ),
@@ -59,6 +66,7 @@ export function createOptimisticThreadLifecycle(
       input: Input,
       now: string,
       accepted: boolean,
+      snapshot: OrchestrationShellSnapshot,
     ) => OrchestrationThreadShell,
   ): typeof command {
     return {
@@ -69,7 +77,8 @@ export function createOptimisticThreadLifecycle(
         const source = sourceSnapshotAtom(target.environmentId);
         const update: PendingThreadUpdate = {
           threadId: target.input.threadId,
-          apply: (thread) => apply(thread, target.input, now, update.sequence !== undefined),
+          apply: (thread, snapshot) =>
+            apply(thread, target.input, now, update.sequence !== undefined, snapshot),
         };
         const remove = () =>
           registry.update(pending, (current) => current.filter((item) => item !== update));

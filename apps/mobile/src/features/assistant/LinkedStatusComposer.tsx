@@ -1,4 +1,4 @@
-import { composerReplyLabel } from "@t3tools/contracts";
+import { composerReplyLabel } from "@cp/contracts";
 import { useRef, useState } from "react";
 import { KeyboardAvoidingView, Modal, Platform, Pressable, View } from "react-native";
 import { AppTextInput } from "../../components/AppText";
@@ -42,6 +42,7 @@ export function LinkedStatusComposer({
               placeholder="Ask anything"
               autoFocus
               multiline
+              editable={!sending}
               value={reply}
               onChangeText={setReply}
               className="max-h-48 min-h-16 px-3 py-2 text-base"

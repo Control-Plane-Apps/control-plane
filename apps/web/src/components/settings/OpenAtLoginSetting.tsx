@@ -1,4 +1,4 @@
-import type { DesktopOpenAtLoginState } from "@t3tools/contracts";
+import type { DesktopOpenAtLoginState } from "@cp/contracts";
 import { useCallback, useEffect, useState } from "react";
 
 import { Switch } from "../ui/switch";
@@ -58,7 +58,7 @@ export function OpenAtLoginSetting() {
       description={
         state.requiresApproval
           ? "Allow Control Plane in System Settings → General → Login Items to finish turning it on."
-          : "Start Control Plane when you log in, so Project schedules on this computer keep running."
+          : undefined
       }
       control={
         <Switch

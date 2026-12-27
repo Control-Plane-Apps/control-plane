@@ -15,7 +15,7 @@ import {
   ThreadId,
   TurnId,
   IsoDateTime,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
 import * as Struct from "effect/Struct";
@@ -87,9 +87,12 @@ export interface ProjectionThreadMessageRepositoryShape {
     message: AppendStreamingProjectionThreadMessage,
   ) => Effect.Effect<void, ProjectionRepositoryError>;
 
-  /**
-   * Read a projected thread message by id.
-   */
+  /** All result messages committed in the same delivery as this one. */
+  readonly resultBatch: (
+    input: GetProjectionThreadMessageInput,
+  ) => Effect.Effect<ReadonlyArray<ProjectionThreadMessage>, ProjectionRepositoryError>;
+
+  /** Read a projected thread message by id. */
   readonly getByMessageId: (
     input: GetProjectionThreadMessageInput,
   ) => Effect.Effect<Option.Option<ProjectionThreadMessage>, ProjectionRepositoryError>;

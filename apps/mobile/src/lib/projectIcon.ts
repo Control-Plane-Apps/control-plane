@@ -1,4 +1,4 @@
-import type { ProjectIconColor, ProjectIconOverride } from "@t3tools/contracts";
+import type { ProjectIconColor, ProjectIconOverride } from "@cp/contracts";
 
 import { lookupLucideIconNodes, type LucideIconNode } from "./lucideIcon";
 

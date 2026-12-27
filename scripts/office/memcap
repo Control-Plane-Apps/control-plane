@@ -1,0 +1,74 @@
+#!/bin/bash
+# memcap: run a command in a cgroup with a memory limit. Nothing else.
+#
+#   memcap <mem_gib> [wall_minutes] -- <command> [args...]
+#   memcap --scope-test
+#
+# Thin replacement for the Office PC memcap (Control Plane 0.0.129).
+# No admission, no reservation socket, never refuses work for capacity.
+# <mem_gib> may be fractional (".3", "12"). It becomes MemoryMax with
+# MemorySwapMax=0, so the kernel OOM-kills the command (exit 137) past it.
+# [wall_minutes] becomes RuntimeMaxSec, so the scope is stopped after that
+# many minutes. The command runs at nice 19. Leading admission or reservation
+# flags from the old tool (for example --probe, --reserve=X) are ignored.
+# The command's exit code passes through unchanged.
+set -u
+
+warn() { printf 'memcap: %s\n' "$*" >&2; }
+usage() { warn 'usage: memcap <mem_gib> [wall_minutes] -- <command> [args...]'; exit 2; }
+
+# Root runs a system scope, everyone else a user scope (matches the old
+# tool, which ran as the calling user and needed no sudo).
+scope=(systemd-run --scope --quiet --collect)
+if [ "$(id -u)" -ne 0 ]; then
+  scope+=(--user)
+  # Callers from control-plane-agent.service or wsl.exe may lack this.
+  : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+  export XDG_RUNTIME_DIR
+fi
+
+can_scope() {
+  command -v systemd-run >/dev/null 2>&1 || return 1
+  if [ "$(id -u)" -ne 0 ]; then
+    systemctl --user show --property=Version >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+if [ "${1:-}" = "--scope-test" ]; then
+  can_scope || { warn 'systemd scope unavailable'; exit 1; }
+  # shellcheck disable=SC2016  # expanded by the inner shell, on purpose
+  exec "${scope[@]}" -p MemoryMax=64M -p MemorySwapMax=0 -- /bin/sh -c \
+    'cg=$(sed -n "s/^0:://p" /proc/self/cgroup); echo "$cg $(cat "/sys/fs/cgroup$cg/memory.max")"'
+fi
+
+# Drop leading flags. The size is the first argument that is not a flag.
+while [ $# -gt 0 ] && [ "${1#--}" != "$1" ] && [ "$1" != "--" ]; do shift; done
+[ $# -ge 3 ] || usage
+gib=$1; shift
+minutes=
+if [ "$1" != "--" ]; then minutes=$1; shift; fi
+[ "${1:-}" = "--" ] || usage
+shift
+[ $# -ge 1 ] || usage
+
+bytes=$(awk -v g="$gib" 'BEGIN {
+  if (g !~ /^([0-9]+\.?[0-9]*|\.[0-9]+)$/ || g + 0 <= 0) exit 1
+  b = int(g * 1073741824); b -= b % 4096; if (b < 4096) b = 4096
+  printf "%d", b }') || { warn "bad memory size: $gib (GiB, for example 12 or .5)"; exit 2; }
+
+limits=(-p MemoryMax="$bytes" -p MemorySwapMax=0)
+if [ -n "$minutes" ]; then
+  seconds=$(awk -v m="$minutes" 'BEGIN {
+    if (m !~ /^([0-9]+\.?[0-9]*|\.[0-9]+)$/ || m + 0 <= 0) exit 1
+    s = int(m * 60 + 0.5); if (s < 1) s = 1; printf "%d", s }') || { warn "bad wall minutes: $minutes"; exit 2; }
+  limits+=(-p RuntimeMaxSec="$seconds")
+fi
+
+if ! can_scope; then
+  warn "systemd scope unavailable, running WITHOUT a ${gib} GiB memory limit"
+  [ -n "$minutes" ] && exec nice -n 19 timeout --signal=KILL "$seconds" "$@"
+  exec nice -n 19 "$@"
+fi
+
+exec "${scope[@]}" "${limits[@]}" -- nice -n 19 "$@"

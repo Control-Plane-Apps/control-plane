@@ -1,19 +1,18 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
+import { derivePhysicalProjectKey } from "@cp/client-runtime/state/project-grouping";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
-import { scheduleDeletionWarning } from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/runtime";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import type {
   EnvironmentId,
   ProjectAssistantPatch,
   ScopedProjectRef,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo } from "react";
 
@@ -126,20 +125,6 @@ export function useAssistantActions() {
         });
         useRightPanelStore.getState().open(threadRef, "schedules");
       },
-      /** The Project's server keeps a Status board; absent on older and upstream servers. */
-      canShowStatus: (environmentId: EnvironmentId): boolean =>
-        serverConfigs.get(environmentId)?.environment.capabilities.projectStatus === true,
-      /** Opens the Status panel beside the coordinator. */
-      openStatus: async (project: AssistantActionProject): Promise<void> => {
-        const coordinatorThreadId = project.assistant?.coordinatorThreadId;
-        if (coordinatorThreadId === undefined) return;
-        const threadRef = scopeThreadRef(project.environmentId, coordinatorThreadId);
-        await navigate({
-          to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(threadRef),
-        });
-        useRightPanelStore.getState().open(threadRef, "status");
-      },
       canOpenFolder: (environmentId: EnvironmentId): boolean =>
         serverConfigs.get(environmentId)?.availableEditors.includes("file-manager") === true,
       openFolder: async (project: AssistantActionProject): Promise<void> => {
@@ -153,22 +138,6 @@ export function useAssistantActions() {
         updateAssistant(projectRef, { archived: true }, "Failed to archive Project"),
       unarchive: (projectRef: ScopedProjectRef) =>
         updateAssistant(projectRef, { archived: false }, "Failed to unarchive Project"),
-      moveToTasks: async (project: AssistantActionProject): Promise<boolean> => {
-        const scheduleWarning = scheduleDeletionWarning(project.assistant);
-        const confirmed = await confirm(
-          [
-            `Move "${project.title}" to Tasks?`,
-            "It becomes a plain workspace: the coordinator and agents stay as ordinary threads, and the files stay on disk.",
-            ...(scheduleWarning === null ? [] : [scheduleWarning]),
-          ].join("\n"),
-        );
-        if (!confirmed) return false;
-        return updateAssistant(
-          scopeProjectRef(project.environmentId, project.id),
-          null,
-          "Failed to move Project to Tasks",
-        );
-      },
       requestDelete: (projectRef: ScopedProjectRef) => openDeleteProject(projectRef),
       /** Promote a Local agent; the old coordinator stays as a pinned agent. */
       setCoordinator: async (threadRef: ScopedThreadRef): Promise<boolean> => {
@@ -248,7 +217,6 @@ export function useAssistantProjectMenu() {
         buildAssistantProjectMenuItems({
           canOpenFolder: actions.canOpenFolder(project.environmentId),
           canSchedule: actions.canSchedule(project.environmentId),
-          canShowStatus: actions.canShowStatus(project.environmentId),
         }),
         input.position,
       );
@@ -264,17 +232,12 @@ export function useAssistantProjectMenu() {
         case "schedules":
           await actions.openSchedules(project);
           return;
-        case "status":
-          await actions.openStatus(project);
-          return;
+
         case "open-folder":
           await actions.openFolder(project);
           return;
         case "archive":
           await actions.archive(projectRef);
-          return;
-        case "move-to-tasks":
-          await actions.moveToTasks(project);
           return;
         case "delete":
           actions.requestDelete(projectRef);

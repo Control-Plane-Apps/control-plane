@@ -1,14 +1,15 @@
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
+import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
 
 /**
- * What the floating pill says. Connection, syncing, and working share one
+ * What the floating pill says. Connection, syncing, and session activity share one
  * element so the label swaps in place instead of one pill fading out for
- * another. The connection variant is tappable and triggers a reconnect.
+ * another. The connection variant is tappable and triggers a reconnect. There
+ * is no working variant: a running turn shows only its live row in the feed.
  */
 export type FloatingWorkingStatus =
-  | { readonly kind: "working"; readonly startedAt: string }
   | { readonly kind: "syncing"; readonly label: string }
-  | { readonly kind: "compacting" }
+  | { readonly kind: "session"; readonly label: NonNullable<SessionActivityLabel> }
   // A task whose thread the server has not created yet: the worktree may
   // still be checking out, so there is no turn to time.
   | { readonly kind: "preparing"; readonly label: string }
@@ -21,12 +22,14 @@ export type FloatingWorkingStatus =
 
 /**
  * The pill's connection variant, or null once the environment is connected and
- * the pill is free to report sync and working state instead.
+ * the pill is free to report sync and session state instead.
  */
 export function connectionFloatingStatus(input: {
   readonly connectionError: string | null;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly environmentLabel: string | null;
+  readonly signInEnded?: boolean;
+  /** Runs on tap: reconnects, or opens pairing when the sign-in ended. */
   readonly onReconnect: () => void;
 }): FloatingWorkingStatus | null {
   const environmentLabel = input.environmentLabel ?? "Environment";
@@ -54,6 +57,7 @@ export function connectionFloatingStatus(input: {
     case "unsupported":
       return unavailable("Client not supported");
     case "error":
+      if (input.signInEnded) return unavailable("Sign-in ended. Pair again");
       return unavailable(
         input.connectionError
           ? `Failed to connect to ${environmentLabel}: ${input.connectionError}`

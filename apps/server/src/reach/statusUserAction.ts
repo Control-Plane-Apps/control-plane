@@ -5,7 +5,7 @@ import {
   reconciledStatusAction,
   TaskId,
   type AssistantStatusActionInput,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";

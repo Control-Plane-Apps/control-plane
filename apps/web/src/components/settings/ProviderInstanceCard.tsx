@@ -4,6 +4,7 @@ import { Spinner } from "~/components/ui/spinner";
 
 import {
   ArrowUpCircleIcon,
+  ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
   LockIcon,
@@ -11,7 +12,7 @@ import {
   PlusIcon,
   Trash2Icon,
   XIcon,
-} from "lucide-react";
+} from "~/icons";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -24,13 +25,13 @@ import {
   type ProviderDriverKind,
   type ServerProvider,
   type ServerProviderModel,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   type CustomModelDefinition,
   readCustomModelEntries,
   toCustomModelSetting,
-} from "@t3tools/shared/model";
+} from "@cp/shared/model";
 import { cn } from "../../lib/utils";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { Badge } from "../ui/badge";
@@ -350,6 +351,8 @@ interface ProviderInstanceCardProps {
   readonly driverOption: DriverOption | undefined;
   readonly liveProvider: ServerProvider | undefined;
   readonly mode: "list" | "editor";
+  readonly accountChoice?: ReactNode;
+  readonly accountStatus?: string | undefined;
   readonly selected?: boolean | undefined;
   readonly onSelect?: (() => void) | undefined;
   readonly readOnly?: boolean | undefined;
@@ -383,7 +386,7 @@ interface ProviderInstanceCardProps {
 
 /**
  * Renders one provider instance as either a compact selectable list row or
- * the full editor shown beside that list. Both modes use the same enabled
+ * the expanded editor below it. Both modes use the same enabled
  * state and provider metadata.
  *
  * Behavior notes:
@@ -406,6 +409,8 @@ export function ProviderInstanceCard({
   driverOption,
   liveProvider,
   mode,
+  accountChoice,
+  accountStatus,
   selected = false,
   onSelect,
   readOnly = false,
@@ -582,70 +587,109 @@ export function ProviderInstanceCard({
       </>
     );
   if (mode === "list") {
+    // Settings-Providers.dc.html: a flat 66px row on the page hairline. A
+    // 22px brand icon, the name with a muted version, then one status line;
+    // the account pill, switch and chevron sit on the right. Only trouble
+    // states get a dot, and a disabled provider dims its icon alone.
+    const listIconNode = driverKind ? (
+      <ProviderInstanceIcon
+        driverKind={driverKind}
+        displayName={displayName}
+        className="size-[22px]"
+        iconClassName="size-[22px]"
+        badgeClassName="right-[-0.125rem] bottom-[-0.125rem] h-3 min-w-3 px-0.5 text-[7px]"
+      />
+    ) : FallbackIconComponent ? (
+      <FallbackIconComponent className="size-[22px]" aria-hidden />
+    ) : (
+      <span
+        className="inline-flex size-[22px] items-center justify-center text-[11px] font-semibold leading-none"
+        aria-hidden
+      >
+        {providerInstanceInitials(displayName)}
+      </span>
+    );
     return (
       <div
         data-slot="settings-row"
-        className={cn(
-          "group flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
-          selected ? "bg-muted/45" : "hover:bg-muted/25",
-        )}
+        data-selected={selected ? "" : undefined}
+        className="flex min-h-[66px] flex-wrap items-center gap-x-3.5 gap-y-2 py-3"
       >
-        <div
+        <span
           className={cn(
-            "pointer-events-none relative flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity",
-            !enabled && !selected && "opacity-60 group-hover:opacity-100",
+            "flex w-[22px] shrink-0 items-center justify-center self-start pt-px",
+            !enabled && "opacity-50",
           )}
         >
+          {listIconNode}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm leading-5 font-medium text-foreground">
+              {displayName}
+            </span>
+            {versionLabel ? (
+              <span className="max-w-24 shrink-0 truncate text-[13px] leading-5 font-normal text-settings-muted/75">
+                {versionLabel}
+              </span>
+            ) : null}
+            {String(instanceId) !== String(instance.driver) ? (
+              <code className="min-w-0 truncate rounded bg-settings-pill px-1 py-0.5 text-[10px] text-settings-muted">
+                {instanceId}
+              </code>
+            ) : null}
+            {versionAdvisory ? (
+              <span
+                role="img"
+                aria-label={`Update available: ${versionAdvisory.versions}`}
+                className="inline-flex shrink-0"
+              >
+                <ArrowUpCircleIcon className="size-3.5 text-warning" />
+              </span>
+            ) : null}
+          </div>
+          <div className="flex items-start gap-1.5 pt-px text-[13px] leading-[18px] text-settings-muted">
+            {statusDotNode ? (
+              <span className="flex h-[18px] shrink-0 items-center">{statusDotNode}</span>
+            ) : null}
+            <span className="line-clamp-2 [overflow-wrap:anywhere]">
+              {isAuthenticated && statusKey === "ready"
+                ? (accountStatus ?? "Signed in")
+                : summary.headline}
+              {needsAttention && summary.detail ? ` · ${summary.detail}` : null}
+            </span>
+          </div>
+        </div>
+        <div className="ml-auto flex min-w-0 shrink-0 items-center gap-3">
+          {accountChoice ? (
+            <div className="min-w-0 max-w-[18rem] empty:hidden">{accountChoice}</div>
+          ) : null}
+          {/* Base UI forwards a switch click to a sibling checkbox. Keep both inside the usage control. */}
+          <span data-provider-usage-control="" className="flex h-5 shrink-0 items-center">
+            <Switch
+              variant="settings"
+              checked={enabled}
+              disabled={readOnly}
+              onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
+              aria-label={`Enable ${displayName}`}
+            />
+          </span>
           <button
             type="button"
-            className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={cn(
+              "-mx-1 flex size-6 shrink-0 items-center justify-center rounded-md text-settings-muted outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+              selected && "text-foreground",
+            )}
             onClick={onSelect}
-            aria-label={`Select ${displayName}`}
-            aria-pressed={selected}
-          />
-          {titleIconNode}
-          <span className="min-w-0 flex-1">
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-sm font-medium text-foreground">{displayName}</span>
-              {String(instanceId) !== String(instance.driver) ? (
-                <code className="min-w-0 truncate rounded bg-muted/60 px-1 py-0.5 text-[10px] text-muted-foreground">
-                  {instanceId}
-                </code>
-              ) : null}
-              {versionLabel ? (
-                <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
-                  {versionLabel}
-                </code>
-              ) : null}
-              {versionAdvisory ? (
-                <span
-                  role="img"
-                  aria-label={`Update available: ${versionAdvisory.versions}`}
-                  className="inline-flex shrink-0"
-                >
-                  <ArrowUpCircleIcon className="size-3.5 text-warning" />
-                </span>
-              ) : null}
-            </span>
-            <span className="mt-0.5 flex items-start gap-1.5 text-[13px] leading-[1.45] text-muted-foreground/80">
-              {statusDotNode ? (
-                <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
-              ) : null}
-              <span className="line-clamp-2 [overflow-wrap:anywhere]">
-                {summary.headline}
-                {needsAttention && summary.detail ? ` · ${summary.detail}` : null}
-              </span>
-            </span>
-          </span>
+            aria-label={`${displayName} details`}
+            aria-expanded={selected}
+          >
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("size-4 motion-safe:transition-transform", selected && "rotate-90")}
+            />
+          </button>
         </div>
-        <span className="flex h-5 shrink-0 items-center">
-          <Switch
-            checked={enabled}
-            disabled={readOnly}
-            onCheckedChange={(checked) => updateEnabled(Boolean(checked))}
-            aria-label={`Enable ${displayName}`}
-          />
-        </span>
       </div>
     );
   }

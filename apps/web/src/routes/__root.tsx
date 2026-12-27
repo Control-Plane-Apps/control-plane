@@ -1,6 +1,8 @@
-import { type ServerLifecycleWelcomePayload } from "@t3tools/contracts";
-import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { desktopUiReceipts } from "../desktopUiRefresh";
+import { watchDesktopUi } from "../desktopUiOffer";
+import { type ServerLifecycleWelcomePayload } from "@cp/contracts";
+import { scopedProjectKey, scopeProjectRef } from "@cp/client-runtime/environment";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
 import {
   Outlet,
   Link,
@@ -10,7 +12,7 @@ import {
   useLocation,
   useRouter,
 } from "@tanstack/react-router";
-import { CheckIcon, CopyIcon } from "lucide-react";
+import { CheckIcon, CopyIcon } from "~/icons";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 import { APP_BASE_NAME, APP_DISPLAY_NAME, APP_STAGE_LABEL, APP_VERSION } from "../branding";
@@ -28,6 +30,7 @@ import { SnapShotCoordinator } from "../components/desktop/SnapShotCoordinator";
 import { DesktopAppActivationCoordinator } from "../components/desktop/DesktopAppActivationCoordinator";
 import { ProviderUpdateLaunchNotification } from "../components/ProviderUpdateLaunchNotification";
 import { ThreadNotificationCoordinator } from "../components/ThreadNotificationCoordinator";
+import { CoordinatorThreadWarmup } from "../components/CoordinatorThreadWarmup";
 import { AssistantPingToasts } from "../components/assistant/AssistantPingToasts";
 import { ProjectCloneToastCoordinator } from "../components/ProjectCloneToastCoordinator";
 import { SlowRpcRequestToastCoordinator } from "../components/SlowRpcRequestToastCoordinator";
@@ -52,11 +55,16 @@ import {
 import { useUiStateStore } from "../uiStateStore";
 import { syncBrowserChromeTheme } from "../hooks/useTheme";
 import { configureClientTracing } from "../observability/clientTracing";
-import { resolveInitialServerAuthGateState } from "../environments/primary";
+import {
+  PrimaryEnvironmentRequestError,
+  resolveInitialServerAuthGateState,
+} from "../environments/primary";
+import { recoverWhenServerAnswers } from "../environments/primary/startupRecovery";
 import { hasHostedPairingRequest, isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
 import { shellEnvironment } from "../state/shell";
 import { useAtomValue } from "@effect/atom-react";
+import * as Schema from "effect/Schema";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useEnvironments, usePrimaryEnvironment } from "../state/environments";
 import {
@@ -92,7 +100,7 @@ export const Route = createRootRoute({
       };
     }
 
-    const authGateState = await resolveInitialServerAuthGateState();
+    const authGateState = await desktopUiReceipts.loadAuth(resolveInitialServerAuthGateState);
     if (
       authGateState.status === "authenticated" &&
       getDesktopSnapShotBridge() &&
@@ -129,10 +137,17 @@ function RootRouteNotFoundView() {
 }
 
 function RootRouteView() {
+  useEffect(() => {
+    desktopUiReceipts.rendered();
+  }, []);
   useEffect(() => installDesktopPasteAsText(window.desktopBridge, window), []);
   const pathname = useLocation({ select: (location) => location.pathname });
   const { authGateState } = Route.useRouteContext();
   const primaryEnvironmentAuthenticated = authGateState.status === "authenticated";
+  useEffect(
+    () => watchDesktopUi(primaryEnvironmentAuthenticated),
+    [primaryEnvironmentAuthenticated],
+  );
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {
       syncBrowserChromeTheme();
@@ -205,6 +220,7 @@ function RootRouteView() {
           <SshPasswordPromptDialog />
           <SnapShotCoordinator />
           <ThreadNotificationCoordinator />
+          <CoordinatorThreadWarmup />
           <AssistantPingToasts />
           <ConfirmDialogHost />
           <AssistantDialogsHost />
@@ -296,8 +312,18 @@ function HostedStaticEnvironmentBootstrap() {
   return null;
 }
 
+const isPrimaryEnvironmentRequestError = Schema.is(PrimaryEnvironmentRequestError);
+
 function RootRouteErrorView({ error }: ErrorComponentProps) {
+  useEffect(() => {
+    // A committed backend error page waits for retry. The next auth attempt
+    // rearms the mount deadline when it settles, even if React then fails.
+    if (isPrimaryEnvironmentRequestError(error)) {
+      window.desktopUiUpdates?.waitingForAuth?.(true);
+    }
+  }, [error]);
   const router = useRouter();
+  useEffect(() => recoverWhenServerAnswers(error, () => void router.invalidate()), [error, router]);
   const message = errorMessage(error);
   // Router pathname rather than window.location: desktop uses hash history, where the window path is always "/".
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -505,6 +531,29 @@ function EventRouter() {
 
     setActiveEnvironmentId(serverConfig.environment.environmentId);
   }, [serverConfig]);
+
+  useEffect(() => {
+    if (
+      primaryEnvironment?.connection.phase !== "connected" ||
+      primaryEnvironment.environmentId !== serverConfig?.environment.environmentId ||
+      primaryEnvironment.environmentId !== serverWelcome?.environment.environmentId
+    )
+      return;
+    return window.desktopUiUpdates?.onEvidenceProbe?.(desktopUiReceipts.evidenceReady);
+  }, [
+    primaryEnvironment?.connection.phase,
+    primaryEnvironment?.environmentId,
+    serverConfig?.environment.environmentId,
+    serverWelcome?.environment.environmentId,
+  ]);
+
+  useEffect(() => {
+    desktopUiReceipts.authenticatedWelcome(
+      serverWelcome?.environment.environmentId,
+      serverConfig?.environment.environmentId,
+    );
+    return () => desktopUiReceipts.authenticatedWelcome(undefined, undefined);
+  }, [serverWelcome, serverConfig]);
 
   useEffect(() => {
     handleWelcome(serverWelcome);

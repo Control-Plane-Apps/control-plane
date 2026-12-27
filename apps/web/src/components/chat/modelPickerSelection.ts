@@ -2,8 +2,8 @@ import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type ProviderDriverKind,
   type ProviderInstanceId,
-} from "@t3tools/contracts";
-import { resolveSelectableModel } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { resolveSelectableModel } from "@cp/shared/model";
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
 import { providerModelKey, sortProviderModelItems } from "../../modelOrdering";
 import type { ModelEsque } from "./providerIconUtils";
@@ -35,6 +35,19 @@ export function shouldIncludeModelPickerOption(input: {
     return false;
   }
   if (isProviderInstancePickerReady(input.entry)) return true;
+  // A warning (for example Claude before its first status check, or when its
+  // auth could not be verified) leaves a built-in catalog usable. OpenCode and
+  // Antigravity list live catalogs, which are only trusted when ready.
+  if (
+    input.entry.enabled &&
+    input.entry.isAvailable &&
+    input.entry.status === "warning" &&
+    input.entry.driverKind !== "opencode" &&
+    input.entry.driverKind !== "antigravity" &&
+    input.option.isUnavailable !== true
+  ) {
+    return true;
+  }
   return (
     input.entry.enabled &&
     (input.entry.driverKind === "opencode" || input.entry.driverKind === "antigravity") &&

@@ -290,6 +290,8 @@ const SessionExitedPayload = Schema.Struct({
   reason: Schema.optional(TrimmedNonEmptyStringSchema),
   recoverable: Schema.optional(Schema.Boolean),
   exitKind: Schema.optional(RuntimeSessionExitKind),
+  // This physical session closed to replace it inside the same logical turn.
+  forRotation: Schema.optional(Schema.Literal(true)),
 });
 export type SessionExitedPayload = typeof SessionExitedPayload.Type;
 

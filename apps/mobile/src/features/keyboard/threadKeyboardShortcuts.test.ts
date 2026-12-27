@@ -1,5 +1,5 @@
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { threadJumpIndex, threadJumpTarget } from "./threadKeyboardShortcuts";

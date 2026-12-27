@@ -78,7 +78,7 @@ export type ServerSelfUpdateMethod = typeof ServerSelfUpdateMethod.Type;
 
 /** What update path a client should offer for a server: one of the RPC
     self-update methods above, or "desktop-managed" when the backend's
-    version belongs to the T3 Code desktop app supervising it — updating the
+    version belongs to the Control Plane desktop app supervising it. Updating the
     app on that machine is the only way to update the server. */
 export const ServerSelfUpdateCapability = Schema.Literals([
   "boot-service",
@@ -163,9 +163,14 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       Absent on older and upstream servers, so clients hide the Status panel. */
   projectStatus: Schema.optionalKey(Schema.Boolean),
   /** Supports versioned user actions on local and linked Project status boards. */
+  statusCard: Schema.optionalKey(Schema.Boolean),
+  statusLineReply: Schema.optionalKey(Schema.Boolean),
   assistantStatusActions: Schema.optionalKey(Schema.Boolean),
+  managerPhaseApprovals: Schema.optionalKey(Schema.Boolean),
   /** The relay accepts unversioned clarifying questions with a separate retry id. */
   assistantStatusQuestions: Schema.optionalKey(Schema.Boolean),
+  /** Supports verified manager placement on this peer. Absence means unsupported. */
+  remoteManagerV1: Schema.optionalKey(Schema.Boolean),
   /** Server stores personal Tasks (`tasks` on the shell snapshot). Absent on older
       and upstream servers, so clients hide Tasks. */
   tasks: Schema.optionalKey(Schema.Boolean),
@@ -214,6 +219,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       desktop servers whose app predates the remote trigger, where clients
       must keep telling the user to update the app on that machine. */
   claudePlanSelection: Schema.optionalKey(Schema.Boolean),
+  /** This server, as Claude plan owner, keeps one account for every thread.
+      It reports that choice under both legacy roles and applies a change
+      sent for either role to all threads. Absent on older owners, which keep
+      separate Assistant and Projects choices: clients that want one switch
+      there must also send the Assistant role (see client-runtime
+      `claudePlanFollowUpInput`). */
+  claudePlanGlobalChoice: Schema.optionalKey(Schema.Boolean),
   desktopAppUpdate: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
@@ -260,6 +272,8 @@ export type RepositoryIdentityLocator = typeof RepositoryIdentityLocator.Type;
 export const RepositoryIdentity = Schema.Struct({
   canonicalKey: TrimmedNonEmptyString,
   locator: RepositoryIdentityLocator,
+  /** Fetch identity for coordinator checkout verification. Never changes Project grouping. */
+  moveOriginKey: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   /** Repository browser URL resolved from the server's configured hosting account. */
   webUrl: Schema.optionalKey(TrimmedNonEmptyString),
   rootPath: Schema.optionalKey(TrimmedNonEmptyString),

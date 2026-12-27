@@ -1,14 +1,21 @@
+import { projectStatusUpdate, pruneStatusUpdates } from "../statusUpdates.ts";
+import { isProgressQuestion } from "../progressClarification.ts";
+import { isStaleUserInputFailure } from "../userInputFailure.ts";
+import { agentStopId, AGENT_STOP_PREFIX } from "../agentProtocol.ts";
 import {
   projectionEvent,
   ApprovalRequestId,
   isImportedAgentSessionMessageId,
+  isAgentPushMessageId,
+  isHiddenMessage,
   UserInputAttachmentAnswerPayload,
-  type ChatAttachment,
+  ChatAttachment,
   type OrchestrationEvent,
   type OrchestrationSessionStatus,
   ThreadId,
-} from "@t3tools/contracts";
-import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
+} from "@cp/contracts";
+import { compareDateTimeStrings } from "@cp/shared/dateTime";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -20,7 +27,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   legacyThreadPullRequestKey,
   threadPullRequestKeysEqual,
-} from "@t3tools/shared/threadPullRequests";
+} from "@cp/shared/threadPullRequests";
 
 import {
   PersistenceDecodeError,
@@ -32,6 +39,7 @@ import { ProjectionPendingApprovalRepository } from "../../persistence/Services/
 import { ProjectionProjectRepository } from "../../persistence/Services/ProjectionProjects.ts";
 import { withStatus } from "../statusDecider.ts";
 import { ProjectionStateRepository } from "../../persistence/Services/ProjectionState.ts";
+import { readPrunedThroughSequence } from "../../persistence/DatabaseRetentionState.ts";
 import { ProjectionThreadActivityRepository } from "../../persistence/Services/ProjectionThreadActivities.ts";
 import { type ProjectionThreadActivity } from "../../persistence/Services/ProjectionThreadActivities.ts";
 import {
@@ -205,10 +213,7 @@ function derivePendingUserInputCountFromActivities(
     if (
       activity.kind === "provider.user-input.respond.failed" &&
       detail !== null &&
-      (detail.includes("stale pending user-input request") ||
-        detail.includes("unknown pending user-input request") ||
-        detail.includes("unknown pending user input request") ||
-        detail.includes("unknown pending codex user input request"))
+      isStaleUserInputFailure(detail)
     ) {
       openRequestIds.delete(requestId);
     }
@@ -348,10 +353,14 @@ function retainProjectionProposedPlansAfterRevert(
 }
 
 const decodeQuestionAttachmentAnswer = Schema.decodeUnknownOption(UserInputAttachmentAnswerPayload);
+const decodeStoredAttachments = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(ChatAttachment)),
+);
+const decodeStoredPayload = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 function collectThreadAttachmentRelativePaths(
   threadId: string,
-  messages: ReadonlyArray<ProjectionThreadMessage>,
+  messages: ReadonlyArray<Pick<ProjectionThreadMessage, "attachments">>,
 ): Set<string> {
   const threadSegment = toSafeThreadAttachmentSegment(threadId);
   if (!threadSegment) {
@@ -373,7 +382,53 @@ function collectThreadAttachmentRelativePaths(
   return relativePaths;
 }
 
-const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function* (
+/**
+ * The files a thread still shows, in its messages and in its answers to questions. Every
+ * cleanup that removes the rest of a thread's files asks this. When it fails, nobody knows
+ * what the thread shows, so the caller must remove nothing and try again later.
+ */
+export const readKeptAttachmentPaths = Effect.fn("readKeptAttachmentPaths")(function* (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+) {
+  const messages = yield* sql<{ readonly attachments: string }>`
+    SELECT attachments_json AS attachments
+    FROM projection_thread_messages
+    WHERE thread_id = ${threadId} AND attachments_json IS NOT NULL
+  `;
+  const answers = yield* sql<{ readonly payload: string }>`
+    SELECT payload_json AS payload
+    FROM projection_thread_activities
+    WHERE thread_id = ${threadId} AND kind = 'user-input.answer-submitted'
+  `;
+  const kept = collectThreadAttachmentRelativePaths(
+    threadId,
+    yield* Effect.forEach(messages, (row) =>
+      Effect.map(decodeStoredAttachments(row.attachments), (attachments) => ({ attachments })),
+    ),
+  );
+  for (const row of answers) {
+    // An answer without files has another shape.
+    const answer = decodeQuestionAttachmentAnswer(yield* decodeStoredPayload(row.payload));
+    if (Option.isNone(answer)) continue;
+    for (const attachment of Object.values(answer.value.attachmentsByQuestionId).flat()) {
+      const relativePath = attachmentRelativePath(attachment);
+      if (relativePath) kept.add(relativePath);
+    }
+  }
+  return kept;
+});
+
+/**
+ * A Project move takes back a copy of a thread and removes the files it can prove it
+ * placed. Whatever else the thread has on disk was there before and stays.
+ */
+export const isMoveCleanupDeletion = (event: {
+  readonly commandId: string | null;
+  readonly historyImport: boolean;
+}): boolean => event.historyImport && (event.commandId ?? "").startsWith("cp-project-cleanup:");
+
+export const runAttachmentSideEffects = Effect.fn("runAttachmentSideEffects")(function* (
   sideEffects: AttachmentSideEffects,
 ) {
   const serverConfig = yield* Effect.service(ServerConfig);
@@ -614,6 +669,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isNone(existingRow) || assistant == null) {
             return;
           }
+          yield* projectStatusUpdate(sql, event.sequence, event.payload);
           // Keeps updated_at, so a status write never reorders the sidebar.
           yield* projectionProjectRepository.upsert({
             ...existingRow.value,
@@ -689,6 +745,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             snoozedUntil: null,
             snoozedAt: null,
             pinnedAt: null,
+            createdByThreadId: event.payload.createdByThreadId ?? null,
             pinOrderKey: null,
             activeOrderKey: null,
             titleRegenerationRequestId: null,
@@ -864,6 +921,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           }
           yield* projectionThreadRepository.upsert({
             ...existingRow.value,
+            ...(event.payload.quietThread ? { quietThread: event.payload.quietThread } : {}),
             ...(event.payload.title !== undefined ? { title: event.payload.title } : {}),
             ...(event.payload.activeOrderKey !== undefined
               ? { activeOrderKey: event.payload.activeOrderKey }
@@ -1069,6 +1127,8 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             latestUserMessageAt:
               event.payload.role === "user" &&
               !isImportedAgentSessionMessageId(event.payload.messageId) &&
+              !isProgressQuestion(event.payload.text) &&
+              !isHiddenMessage(event.payload) &&
               (previousLatest === null || event.payload.createdAt > previousLatest)
                 ? event.payload.createdAt
                 : previousLatest,
@@ -1459,6 +1519,48 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         }
 
         case "thread.activity-appended": {
+          // Steering reuses the running turn, so no turn.started will consume this request.
+          const { activity, threadId } = event.payload;
+          if (activity.kind === "provider.user-steer.accepted") {
+            if (!activity.turnId || !event.commandId?.startsWith("server:user-steer:")) return;
+            const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId({
+              threadId,
+            });
+            if (
+              Option.isNone(pending) ||
+              String(pending.value.messageId) !== extractActivityRequestId(activity.payload)
+            )
+              return;
+            // Sessions replay ahead of turns. Read the last session transition
+            // before this receipt, including restored history, never a later turn.
+            const [session] = yield* sql<{ status: string | null; activeTurnId: string | null }>`
+              SELECT json_extract(body,'$.session.status') AS status,
+                json_extract(body,'$.session.activeTurnId') AS "activeTurnId"
+              FROM (
+                SELECT CASE WHEN event_type='thread.history-restored'
+                  THEN json_extract(payload_json,'$.event.payload') ELSE payload_json END AS body
+                FROM orchestration_events
+                WHERE aggregate_kind='thread' AND stream_id=${threadId} AND sequence<${event.sequence}
+                  AND (event_type IN ('thread.created','thread.session-set')
+                    OR (event_type='thread.history-restored' AND json_extract(payload_json,'$.event.type')
+                      IN ('thread.created','thread.session-set')))
+                ORDER BY sequence DESC LIMIT 1
+              )`.pipe(
+              Effect.mapError(toPersistenceSqlError("ProjectionPipeline.steerSession:query")),
+            );
+            if (session?.status !== "running" || session.activeTurnId !== activity.turnId) return;
+            const message = yield* projectionThreadMessageRepository.getByMessageId({
+              messageId: pending.value.messageId,
+            });
+            if (
+              Option.isSome(message) &&
+              message.value.threadId === threadId &&
+              message.value.role === "user" &&
+              message.value.source?.kind !== "agent"
+            )
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId({ threadId });
+            return;
+          }
           if (event.payload.activity.kind === "context-compaction") {
             const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
               event.payload,
@@ -1473,7 +1575,14 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
             return;
           }
-          if (event.payload.activity.kind !== "provider.turn.start.failed") return;
+          if (
+            event.payload.activity.kind !== "provider.turn.start.failed" &&
+            !(
+              event.payload.activity.kind === "agent-send.dropped" &&
+              event.commandId?.startsWith("cp-stopped-start:")
+            )
+          )
+            return;
           const pendingTurnStart = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
             event.payload,
           );
@@ -1498,9 +1607,20 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
               event.payload.session.status === "stopped" ||
               event.payload.session.status === "interrupted"
             ) {
-              yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
-                threadId: event.payload.threadId,
-              });
+              // Ready may precede provider adoption. Keep only a request
+              // awaiting a result, and still settle earlier running turns.
+              const pending =
+                event.payload.session.status === "ready"
+                  ? yield* projectionTurnRepository.getPendingTurnStartByThreadId(event.payload)
+                  : Option.none();
+              if (
+                Option.isNone(pending) ||
+                (!pending.value.owesResult && !isAgentPushMessageId(pending.value.messageId))
+              ) {
+                yield* projectionTurnRepository.deletePendingTurnStartByThreadId({
+                  threadId: event.payload.threadId,
+                });
+              }
             }
             // Leaving the "running" session status is the turn-end signal:
             // settle still-running turns so their duration reflects the whole
@@ -1688,6 +1808,29 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
 
         case "thread.turn-interrupt-requested": {
           if (event.payload.turnId === undefined) {
+            const pending = yield* projectionTurnRepository.getPendingTurnStartByThreadId(
+              event.payload,
+            );
+            if (Option.isNone(pending)) return;
+            const { messageId } = pending.value;
+            // In stream order this is the result waiting for adoption when
+            // Stop committed. A later start owns a different pending slot.
+            if (isAgentPushMessageId(messageId)) {
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
+              return;
+            }
+            // Managed requests require the exact manager Stop id.
+            if (!event.commandId?.startsWith(AGENT_STOP_PREFIX)) return;
+            const message = yield* projectionThreadMessageRepository.getByMessageId({ messageId });
+            if (Option.isNone(message) || message.value.threadId !== event.payload.threadId) return;
+            const source = message.value.source;
+            if (
+              source?.kind === "agent" &&
+              source.replyTo &&
+              event.commandId === agentStopId(source.replyTo, event.payload.threadId, messageId)
+            ) {
+              yield* projectionTurnRepository.deletePendingTurnStartByThreadId(event.payload);
+            }
             return;
           }
           const existingTurn = yield* projectionTurnRepository.getByTurnId({
@@ -1759,7 +1902,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           if (Option.isSome(existingTurn)) {
             yield* projectionTurnRepository.upsertByTurnId({
               ...existingTurn.value,
-              assistantMessageId: event.payload.assistantMessageId,
+              // thread.message-sent records the actual reply. A checkpoint can
+              // carry only a guessed id that never became a message.
+              assistantMessageId:
+                existingTurn.value.assistantMessageId ?? event.payload.assistantMessageId,
               state:
                 turnStillRunning || existingTurn.value.state === "interrupted"
                   ? existingTurn.value.state
@@ -2071,8 +2217,10 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         if (
           event.type === "thread.history-restored" ||
           (event.type === "thread.deleted" &&
-            event.metadata.historyImport === true &&
-            event.commandId?.startsWith("cp-project-cleanup:"))
+            isMoveCleanupDeletion({
+              commandId: event.commandId,
+              historyImport: event.metadata.historyImport === true,
+            }))
         )
           return;
         if (
@@ -2098,23 +2246,7 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
         // Later events in the same transaction can add attachment references.
         const prunedThreadRelativePaths = new Map<string, Set<string>>();
         for (const threadId of sideEffects.prunedThreadRelativePaths.keys()) {
-          const messages = yield* projectionThreadMessageRepository.listByThreadId({
-            threadId: ThreadId.make(threadId),
-          });
-          const retainedPaths = collectThreadAttachmentRelativePaths(threadId, messages);
-          const activities = yield* projectionThreadActivityRepository.listByThreadId({
-            threadId: ThreadId.make(threadId),
-          });
-          for (const activity of activities) {
-            if (activity.kind !== "user-input.answer-submitted") continue;
-            const payload = decodeQuestionAttachmentAnswer(activity.payload);
-            if (Option.isNone(payload)) continue;
-            for (const attachment of Object.values(payload.value.attachmentsByQuestionId).flat()) {
-              const relativePath = attachmentRelativePath(attachment);
-              if (relativePath) retainedPaths.add(relativePath);
-            }
-          }
-          prunedThreadRelativePaths.set(threadId, retainedPaths);
+          prunedThreadRelativePaths.set(threadId, yield* readKeptAttachmentPaths(sql, threadId));
         }
 
         yield* runAttachmentSideEffects({ deletedThreadIds, prunedThreadRelativePaths });
@@ -2157,21 +2289,28 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     });
 
     const bootstrapProjector = (projector: ProjectorDefinition) =>
-      projectionStateRepository
-        .getByProjector({
+      Effect.gen(function* () {
+        const stateRow = yield* projectionStateRepository.getByProjector({
           projector: projector.name,
-        })
-        .pipe(
-          Effect.flatMap((stateRow) =>
-            Stream.runForEach(
-              eventStore.readFromSequence(
-                Option.isSome(stateRow) ? stateRow.value.lastAppliedSequence : 0,
-                Number.MAX_SAFE_INTEGER,
-              ),
-              (event) => runProjectorForEvent(projector, event),
-            ),
-          ),
+        });
+        const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+        const rawStartSequence = Option.isSome(stateRow) ? stateRow.value.lastAppliedSequence : 0;
+        const startSequence = Math.max(rawStartSequence, prunedThroughSequence);
+        if (startSequence > rawStartSequence) {
+          const updatedAt = Option.isSome(stateRow)
+            ? stateRow.value.updatedAt
+            : DateTime.formatIso(yield* DateTime.now);
+          yield* projectionStateRepository.upsert({
+            projector: projector.name,
+            lastAppliedSequence: startSequence,
+            updatedAt,
+          });
+        }
+        yield* Stream.runForEach(
+          eventStore.readFromSequence(startSequence, Number.MAX_SAFE_INTEGER),
+          (event) => runProjectorForEvent(projector, event),
         );
+      });
 
     // Several projection identities (messages, plans, activities, approvals) are global.
     // Check their owner in the same write transaction as replay, before an UPSERT
@@ -2257,13 +2396,20 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
     });
 
     const bootstrap: OrchestrationProjectionPipelineShape["bootstrap"] = Effect.gen(function* () {
+      yield* pruneStatusUpdates(sql);
       const cleanupProjector = "projection.attachment-cleanup";
       const states = yield* projectionStateRepository.listAll();
       const byProjector = new Map(states.map((state) => [state.projector, state]));
       const cleanupState = byProjector.get(cleanupProjector);
-      const cleanupStart = Math.min(
-        cleanupState?.lastAppliedSequence ?? 0,
-        ...projectors.map((projector) => byProjector.get(projector.name)?.lastAppliedSequence ?? 0),
+      const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+      const cleanupStart = Math.max(
+        prunedThroughSequence,
+        Math.min(
+          cleanupState?.lastAppliedSequence ?? 0,
+          ...projectors.map(
+            (projector) => byProjector.get(projector.name)?.lastAppliedSequence ?? 0,
+          ),
+        ),
       );
       // Persist this boundary before replay: a reset projector can encounter an old
       // revert, then fail after other projectors have committed past that event.

@@ -2,8 +2,8 @@ import {
   worktreeSetupStageLabel,
   type WorktreeSetupSnapshot,
   type WorktreeSetupStage,
-} from "@t3tools/contracts";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+} from "@cp/contracts";
+import { formatDuration } from "@cp/shared/orchestrationTiming";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -14,8 +14,8 @@ import {
   MinusIcon,
   TerminalIcon,
   XIcon,
-} from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+} from "~/icons";
+import { useEffect, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
@@ -55,7 +55,7 @@ function useNowWhile(active: boolean): number {
 }
 
 function StageIcon({ status }: { status: WorktreeSetupStage["status"] }) {
-  const className = "size-4 shrink-0 stroke-[1.8]";
+  const className = "size-4 shrink-0";
   switch (status) {
     case "done":
       return <CheckIcon aria-hidden className={className} />;
@@ -85,20 +85,6 @@ function stageRowClassName(status: WorktreeSetupStage["status"]): string {
     case "done":
       return "text-secondary-label";
   }
-}
-
-/** Same shimmer treatment as the live tool rows in the timeline. */
-function ShimmerOverlay({ children }: { children: ReactNode }) {
-  return (
-    <span
-      aria-hidden
-      className="live-activity-focus pointer-events-none absolute inset-y-0 select-none"
-    >
-      <span className="live-activity-focus-counter block">
-        <span className="live-activity-focus-aligned block text-foreground">{children}</span>
-      </span>
-    </span>
-  );
 }
 
 function headerLabel(snapshot: WorktreeSetupSnapshot): string {
@@ -147,10 +133,9 @@ function SetupHeaderRow({
       >
         <span
           ref={running ? observeVisibleAnimation : undefined}
-          className="relative min-w-0 shrink overflow-hidden whitespace-nowrap"
+          className={cn("min-w-0 shrink truncate", running && "text-shimmer")}
         >
-          <span className="block truncate">{text}</span>
-          {running ? <ShimmerOverlay>{text}</ShimmerOverlay> : null}
+          {text}
         </span>
         {snapshot.branch ? (
           <span className="truncate font-mono text-[0.78125rem] text-muted-foreground">
@@ -202,7 +187,11 @@ function StageRow({
       <span className="flex size-6 shrink-0 items-center justify-center text-icon-muted">
         <StageIcon status={stage.status} />
       </span>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
+      <span className="min-w-0 flex-1">
+        <span className={cn("block w-fit max-w-full truncate", running && "text-shimmer")}>
+          {label}
+        </span>
+      </span>
       {trailing ? (
         <span className="min-w-0 truncate text-xs text-muted-foreground tabular-nums">
           {trailing}
@@ -212,16 +201,6 @@ function StageRow({
         <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
           {formatDuration(elapsed)}
         </span>
-      ) : null}
-      {running ? (
-        <ShimmerOverlay>
-          <span className="flex min-h-6 items-center gap-1.5 px-0.5 py-0.5">
-            <span className="flex size-6 shrink-0 items-center justify-center">
-              <StageIcon status={stage.status} />
-            </span>
-            <span className="min-w-0 flex-1 truncate">{label}</span>
-          </span>
-        </ShimmerOverlay>
       ) : null}
     </div>
   );

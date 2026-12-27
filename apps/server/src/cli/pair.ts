@@ -1,12 +1,12 @@
 /**
- * `t3 pair` - mint a pairing token for an already-running server and print it
+ * `cplane pair` - mint a pairing token for an already-running server and print it
  * as a QR code, without restarting anything.
  *
  * Discovery reads the `server-runtime.json` a live server persists next to its
  * database, then confirms the process is actually answering by fetching its
  * public environment descriptor. Inside a linked git worktree the worktree's
  * own home (`.cplane` if it exists, else `.t3`) is checked first (matching
- * dev-runner precedence); otherwise the shared T3 home. `--tailscale`
+ * dev-runner precedence); otherwise the shared Control Plane home. `--tailscale`
  * publishes the server over Tailscale Serve HTTPS and pairs through the
  * tailnet URL instead.
  */
@@ -16,14 +16,14 @@ import {
   AuthStandardClientScopes,
   ExecutionEnvironmentDescriptor,
   PortSchema,
-} from "@t3tools/contracts";
-import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
+} from "@cp/contracts";
+import { resolveWorktreeT3Home } from "@cp/shared/devHome";
 import {
   buildTailscaleHttpsBaseUrl,
   DEFAULT_TAILSCALE_SERVE_PORT,
   ensureTailscaleServe,
   readTailscaleStatus,
-} from "@t3tools/tailscale";
+} from "@cp/tailscale";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -81,11 +81,11 @@ export class NoRunningServerError extends Schema.TaggedError<NoRunningServerErro
 ) {
   override get message(): string {
     return [
-      "No running T3 Code server found.",
+      "No running Control Plane server found.",
       ...this.checkedStatePaths.map((statePath) => `  checked ${statePath}`),
       hasCloudPublicConfig
-        ? "Start one with `npx t3 serve`, or connect this machine with T3 Connect: `npx t3 connect`."
-        : "Start one with `npx t3 serve`, or `npx t3 serve --tailscale-serve` to reach it over Tailscale.",
+        ? "Start one with `cplane serve` (or `npx t3 serve`), or connect this machine with T3 Connect: `cplane connect`."
+        : "Start one with `cplane serve` (or `npx t3 serve`), or `cplane serve --tailscale-serve` to reach it over Tailscale.",
     ].join("\n");
   }
 }
@@ -115,7 +115,7 @@ export class ServesOtherEnvironmentError extends Schema.TaggedError<ServesOtherE
   { servePort: Schema.Number },
 ) {
   override get message(): string {
-    return `Tailscale Serve on HTTPS port ${String(this.servePort)} already fronts a different T3 Code server. Pass --tailscale-serve-port to publish this one on another port.`;
+    return `Tailscale Serve on HTTPS port ${String(this.servePort)} already fronts a different Control Plane server. Pass --tailscale-serve-port to publish this one on another port.`;
   }
 }
 
@@ -133,7 +133,7 @@ export class ServePortOccupiedError extends Schema.TaggedError<ServePortOccupied
   { servePort: Schema.Number },
 ) {
   override get message(): string {
-    return `HTTPS port ${String(this.servePort)} on the tailnet already serves something that is not a T3 Code server. Pass --tailscale-serve-port to publish this one on another port.`;
+    return `HTTPS port ${String(this.servePort)} on the tailnet already serves something that is not a Control Plane server. Pass --tailscale-serve-port to publish this one on another port.`;
   }
 }
 
@@ -200,14 +200,14 @@ const formatPairOutput = (input: {
   ].join("\n");
 
 /**
- * Three outcomes, because they drive different decisions: a T3 descriptor
+ * Three outcomes, because they drive different decisions: a Control Plane descriptor
  * (pair with it), nothing answering (safe to configure Tailscale Serve), or
- * something answering that is not a T3 server (do NOT overwrite its mapping).
+ * something answering that is not a Control Plane server (do NOT overwrite its mapping).
  */
 type EnvironmentProbeResult =
   | { readonly _tag: "descriptor"; readonly descriptor: ExecutionEnvironmentDescriptor }
   | { readonly _tag: "unreachable" }
-  | { readonly _tag: "not-a-t3-server" };
+  | { readonly _tag: "not-a-control-plane-server" };
 
 const probeEnvironmentDescriptor = (
   baseUrl: string,
@@ -222,7 +222,7 @@ const probeEnvironmentDescriptor = (
     );
     // Bad-gateway family means a proxy (Tailscale Serve) answered for a
     // backend that is gone — a stale mapping, not a live occupant. Treating
-    // it as unreachable lets `t3 pair --tailscale` repair its own mapping
+    // it as unreachable lets `cplane pair --tailscale` repair its own mapping
     // after the server's port changed.
     if (response.status === 502 || response.status === 503 || response.status === 504) {
       return { _tag: "unreachable" } as const;
@@ -231,7 +231,7 @@ const probeEnvironmentDescriptor = (
     // some other service.
     const descriptor = yield* HttpClientResponse.filterStatusOk(response).pipe(
       Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
-      Effect.mapError(() => ({ _tag: "not-a-t3-server" }) as const),
+      Effect.mapError(() => ({ _tag: "not-a-control-plane-server" }) as const),
     );
     return { _tag: "descriptor", descriptor } as const;
   }).pipe(Effect.catch((outcome) => Effect.succeed(outcome)));
@@ -250,7 +250,7 @@ const discoverPairTarget = Effect.fn("pair.discoverPairTarget")(function* (
   const hasExplicitBaseDir = explicitBaseDir !== undefined && explicitBaseDir.trim().length > 0;
   if (!hasExplicitBaseDir) {
     // Same precedence as dev-runner: inside a linked worktree its own home
-    // outranks the shared one, so `t3 pair` in a worktree pairs with the dev
+    // outranks the shared one, so `cplane pair` in a worktree pairs with the dev
     // server under test rather than the daily-driver install.
     const worktreeHome = yield* resolveWorktreeT3Home(process.cwd());
     if (worktreeHome !== undefined) {
@@ -382,8 +382,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
     });
 
     // Only an unreachable port, or a mapping already fronting this exact
-    // environment, is safe to (re)configure. Any other responder — T3 or not
-    // — must not have its mapping silently replaced.
+    // environment, is safe to configure. Preserve all other mappings.
     const existing = yield* probeEnvironmentDescriptor(baseUrl);
     if (existing._tag === "descriptor") {
       if (existing.descriptor.environmentId !== input.target.descriptor.environmentId) {
@@ -398,7 +397,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
         return { baseUrl, notes };
       }
     }
-    if (existing._tag === "not-a-t3-server") {
+    if (existing._tag === "not-a-control-plane-server") {
       return yield* new ServePortOccupiedError({ servePort: input.servePort });
     }
 
@@ -447,13 +446,13 @@ const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
             // A link another machine redeems under Agent machines: read and operate only, renewable.
             scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
             subject: UNTAGGED_LINK_SUBJECT,
-            label: Option.getOrElse(input.label, () => "Machine link (t3 pair)"),
+            label: Option.getOrElse(input.label, () => "Machine link (cplane pair)"),
             ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
           }
         : {
             scopes: AuthStandardClientScopes,
             subject: "one-time-token",
-            label: Option.getOrElse(input.label, () => "t3 pair"),
+            label: Option.getOrElse(input.label, () => "cplane pair"),
             ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
           },
     );
@@ -509,7 +508,7 @@ export const pairCommand = Command.make("pair", {
   tailscaleServePort: tailscaleServePortFlag,
 }).pipe(
   Command.withDescription(
-    "Mint a pairing token for a running T3 Code server and print it as a QR code.",
+    "Mint a pairing token for a running Control Plane server and print it as a QR code.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {

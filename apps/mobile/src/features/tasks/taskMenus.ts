@@ -4,8 +4,8 @@ import {
   withTaskRecurrenceEnd,
   type TaskMoveTarget,
   type TaskRecurrenceEnd,
-} from "@t3tools/client-runtime/state/projects";
-import { addTaskDays, taskPeriodFor, taskWeekday, type TaskRecurrence } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import { addTaskDays, taskPeriodFor, taskWeekday, type TaskRecurrence } from "@cp/contracts";
 
 // Fork-owned. The same Remind and Repeat choices as the desktop task menus.
 

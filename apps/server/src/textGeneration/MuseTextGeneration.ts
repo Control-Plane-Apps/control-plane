@@ -1,3 +1,4 @@
+import { statusOutput } from "../orchestration/statusModel.ts";
 import {
   DEFAULT_TEXT_GENERATION_REASONING_EFFORT,
   MUSE_DEFAULT_MODEL,
@@ -5,10 +6,10 @@ import {
   type MuseSettings,
   type ServerProviderModel,
   TextGenerationError,
-} from "@t3tools/contracts";
-import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@t3tools/shared/git";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
-import { extractJsonObject } from "@t3tools/shared/schemaJson";
+} from "@cp/contracts";
+import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@cp/shared/git";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
+import { extractJsonObject } from "@cp/shared/schemaJson";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -239,7 +240,7 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     );
     const response = yield* Effect.gen(function* () {
       // Metadata requests already include their context and do not need checkout configuration.
-      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3code-muse-text-" });
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-muse-text-" });
       const host = yield* Effect.acquireRelease(
         createMuseSdkHostEffect(
           {
@@ -272,7 +273,7 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
           new TextGenerationError({
             operation,
             detail:
-              "Muse Code text generation failed. Check Muse login and availability on this T3 server host.",
+              "Muse Code text generation failed. Check Muse login and availability on this Control Plane server host.",
             cause,
           }),
       ),
@@ -345,6 +346,19 @@ export const makeMuseTextGeneration = Effect.fn("makeMuseTextGeneration")(functi
     generateCommitMessage,
     generatePrContent,
     generateBranchName,
+    openStatusProvider: Effect.succeed({
+      open: (input: TextGeneration.StatusInput) =>
+        Effect.succeed({
+          close: Effect.void,
+          generate: (prompt: string) =>
+            runMuseJson({
+              operation: "generateThreadTitle",
+              outputSchema: statusOutput,
+              modelSelection: input.modelSelection,
+              prompt: input.instructions + "\n" + prompt,
+            }).pipe(Effect.map(Schema.encodeSync(Schema.fromJsonString(statusOutput)))),
+        }),
+    }),
     generateThreadTitle,
   } satisfies TextGeneration.TextGeneration["Service"];
 });

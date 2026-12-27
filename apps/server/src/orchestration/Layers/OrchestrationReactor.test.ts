@@ -21,6 +21,7 @@ import { ScheduleHost } from "../../schedules/ScheduleHost.ts";
 import { ScheduleRunner } from "../../schedules/ScheduleRunner.ts";
 import { StatusDeadlineReactor } from "../StatusDeadlineReactor.ts";
 import { PushNotifier } from "../../push/PushNotifier.ts";
+import { DatabaseRetention } from "../../persistence/DatabaseRetention.ts";
 
 describe("OrchestrationReactor", () => {
   let runtime: ManagedRuntime.ManagedRuntime<OrchestrationReactor, never> | null = null;
@@ -135,6 +136,13 @@ describe("OrchestrationReactor", () => {
           }),
         ),
         Layer.provideMerge(
+          Layer.mock(DatabaseRetention)({
+            start: Effect.sync(() => {
+              started.push("database-retention");
+            }),
+          }),
+        ),
+        Layer.provideMerge(
           Layer.mock(ScheduleHost)({
             start: () => {
               started.push("schedule-host");
@@ -183,6 +191,7 @@ describe("OrchestrationReactor", () => {
       "pull-request-sync-reactor",
       "agent-awareness-relay",
       "storage-cleanup",
+      "database-retention",
     ]);
 
     await Effect.runPromise(Scope.close(scope, Exit.void));

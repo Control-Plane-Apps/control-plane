@@ -41,6 +41,21 @@ const makeEnvironment = (
   DesktopEnvironment.DesktopEnvironment.pipe(Effect.provide(makeEnvironmentLayer(overrides, env)));
 
 describe("DesktopEnvironment", () => {
+  it.effect("keeps the pre-ready home when the environment changes", () =>
+    Effect.gen(function* () {
+      const environment = yield* makeEnvironment(
+        {
+          preparedHome: { baseDir: "/home/test/.cp", explicit: false, warnings: [] },
+        },
+        { CP_HOME: "/other" },
+      );
+      assert.equal(
+        environment.desktopSettingsPath,
+        "/home/test/.cp/userdata/desktop-settings.json",
+      );
+    }),
+  );
+
   it.effect("derives state paths and development identity inside Effect", () =>
     Effect.gen(function* () {
       const environment = yield* makeEnvironment(
@@ -77,9 +92,12 @@ describe("DesktopEnvironment", () => {
       assert.equal(environment.serverRoot, "/repo");
       assert.equal(environment.backendEntryPath, "/repo/apps/server/dist/bin.mjs");
       assert.equal(environment.backendCwd, "/repo");
-      assert.equal(environment.appUserModelId, "com.t3tools.t3code.dev");
+      assert.equal(environment.appUserModelId, "com.lucive.controlplane.dev");
       assert.equal(environment.linuxWmClass, "t3code-dev");
-      assert.equal(environment.linuxDesktopEntryName, "com.t3tools.T3Code.Development.desktop");
+      assert.equal(
+        environment.linuxDesktopEntryName,
+        "com.lucive.ControlPlane.Development.desktop",
+      );
       assert.deepEqual(
         Option.map(environment.devServerUrl, (url) => url.href),
         Option.some("http://localhost:5173/"),
@@ -164,7 +182,7 @@ describe("DesktopEnvironment", () => {
         resourcesPath: "/tmp/.mount_t3code/resources",
       });
 
-      assert.equal(environment.linuxDesktopEntryName, "com.t3tools.T3Code.desktop");
+      assert.equal(environment.linuxDesktopEntryName, "com.lucive.ControlPlane.desktop");
     }),
   );
 
@@ -184,7 +202,7 @@ describe("DesktopEnvironment", () => {
   it.effect("follows CPLANE_HOME and an existing ~/.cplane, keeping dev state in ~/.t3", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-desktop-home-" });
+      const homeDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-desktop-home-" });
       yield* fs.makeDirectory(`${homeDirectory}/.cplane/userdata`, { recursive: true });
 
       const production = yield* makeEnvironment({ homeDirectory });

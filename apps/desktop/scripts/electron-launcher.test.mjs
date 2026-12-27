@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -5,6 +6,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "vite-plus/test";
 
 import {
+  isCachedMacIconCurrent,
   makeDevelopmentEnvironmentScript,
   makeDevelopmentLauncherScript,
   resolveElectronBinaryPath,
@@ -29,14 +31,20 @@ describe("electron development launcher", () => {
       environmentScript,
       "if [ -z \"${VITE_DEV_SERVER_URL:-}\" ]; then export VITE_DEV_SERVER_URL='http://127.0.0.1:8526'; fi",
     );
-    assert.include(
-      environmentScript,
-      "if [ -z \"${T3CODE_OTLP_PROTOCOL:-}\" ]; then export T3CODE_OTLP_PROTOCOL='http/protobuf'; fi",
-    );
-    assert.include(
-      environmentScript,
-      "if [ -z \"${T3CODE_DESKTOP_STATIC_RENDERER:-}\" ]; then export T3CODE_DESKTOP_STATIC_RENDERER='1'; fi",
-    );
+    if (NodeFS.existsSync("/bin/sh")) {
+      const run = (env) =>
+        NodeChildProcess.execFileSync(
+          "/bin/sh",
+          [
+            "-c",
+            environmentScript +
+              'printf "%s" "$CP_PORT/$T3CODE_PORT/$CP_OTLP_PROTOCOL/$T3CODE_DESKTOP_STATIC_RENDERER"',
+          ],
+          { env, encoding: "utf8" },
+        );
+      assert.equal(run({ T3CODE_PORT: "9999" }), "9999/9999/http/protobuf/1");
+      assert.equal(run({ CP_PORT: "8888", T3CODE_PORT: "9999" }), "8888/8888/http/protobuf/1");
+    }
     assert.notInclude(environmentScript, "\nexport VITE_DEV_SERVER_URL=");
   });
 
@@ -133,7 +141,7 @@ describe("electron development launcher", () => {
   });
 
   it("restores execute permissions on an unchanged launcher", () => {
-    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-launcher-"));
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-launcher-"));
     const launcherPath = NodePath.join(directory, "launcher");
     try {
       writeDevelopmentLauncherScript(launcherPath, "/runtime/Electron");
@@ -147,8 +155,42 @@ describe("electron development launcher", () => {
   });
 
   it("derives the launcher icon from the shared Control Plane asset", () => {
-    const { sourceIconPath, generatedIconPath } = resolveMacLauncherIconPaths("/runtime");
+    const { sourceIconPath, generatedIconPath, digestPath } =
+      resolveMacLauncherIconPaths("/runtime");
     assert.match(sourceIconPath, /assets[\\/]prod[\\/]black-macos-1024\.png$/);
     assert.equal(generatedIconPath, "/runtime/control-plane-icon.icns");
+    assert.equal(digestPath, "/runtime/control-plane-icon.sha256");
+  });
+
+  it("invalidates cached macOS icon by content hash even when source mtime is older", () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-launcher-icon-"));
+    const sourceIconPath = NodePath.join(directory, "source.png");
+    const generatedIconPath = NodePath.join(directory, "control-plane-icon.icns");
+    const digestPath = NodePath.join(directory, "control-plane-icon.sha256");
+    try {
+      NodeFS.writeFileSync(sourceIconPath, "old-logo-bytes");
+      NodeFS.writeFileSync(generatedIconPath, "cached-icns");
+      const first = isCachedMacIconCurrent({ sourceIconPath, generatedIconPath, digestPath });
+      assert.isFalse(first.current);
+
+      NodeFS.writeFileSync(digestPath, `${first.sourceIconSha256}\n`);
+      assert.isTrue(
+        isCachedMacIconCurrent({ sourceIconPath, generatedIconPath, digestPath }).current,
+      );
+
+      // Simulate git checkout replacing the icon with an older mtime than the cached .icns.
+      NodeFS.writeFileSync(sourceIconPath, "new-logo-bytes");
+      const olderTime = new Date(Date.now() - 60_000);
+      NodeFS.utimesSync(sourceIconPath, olderTime, olderTime);
+      const afterChange = isCachedMacIconCurrent({
+        sourceIconPath,
+        generatedIconPath,
+        digestPath,
+      });
+      assert.isFalse(afterChange.current);
+      assert.notEqual(afterChange.sourceIconSha256, first.sourceIconSha256);
+    } finally {
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+    }
   });
 });

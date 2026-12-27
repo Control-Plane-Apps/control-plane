@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { HostProcessEnvironment } from "@t3tools/shared/hostProcess";
+import { HostProcessEnvironment } from "@cp/shared/hostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -57,7 +57,7 @@ const helperLayer = (input: {
           ? Effect.fail(input.spawnError)
           : Effect.succeed(
               ChildProcessSpawner.makeHandle({
-                pid: ChildProcessSpawner.ProcessId(1),
+                pid: ChildProcessSpawner.ProcessId(99_999_999),
                 exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(input.exitCode ?? 0)),
                 isRunning: Effect.succeed(false),
                 kill: () => Effect.void,

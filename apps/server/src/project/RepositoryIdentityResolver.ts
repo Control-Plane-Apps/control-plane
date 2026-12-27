@@ -1,8 +1,8 @@
-import type { RepositoryIdentity, SourceControlProviderError } from "@t3tools/contracts";
+import type { RepositoryIdentity, SourceControlProviderError } from "@cp/contracts";
 import {
   detectSourceControlProviderFromGitRemoteUrl,
   normalizeGitRemoteUrl,
-} from "@t3tools/shared/git";
+} from "@cp/shared/git";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 
+import { moveOriginKey } from "./moveOriginKey.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
 const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
@@ -17,8 +18,9 @@ const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
 // from spawning git each time. Clone, publish, and PR discovery (after a turn
 // and before it saves links) resolve with `refresh: true`.
 const DEFAULT_POSITIVE_CACHE_TTL = Duration.minutes(15);
-// Short, so a folder that gains a repository or a remote shows up quickly.
-const DEFAULT_NEGATIVE_CACHE_TTL = Duration.minutes(1);
+// Long enough that non-git folders don't re-spawn git on every shell load or
+// sweep; clone/publish/PR discovery pass `refresh: true` to bust immediately.
+const DEFAULT_NEGATIVE_CACHE_TTL = Duration.minutes(10);
 
 export interface RepositoryIdentityResolverOptions {
   readonly cacheCapacity?: number;
@@ -136,8 +138,15 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
     return null;
   }
 
-  const remote = pickPrimaryRemote(parseRemoteFetchUrls(remoteResult.value.stdout));
-  return remote ? buildRepositoryIdentity({ ...remote, rootPath: cacheKey }) : null;
+  const remotes = parseRemoteFetchUrls(remoteResult.value.stdout);
+  const remote = pickPrimaryRemote(remotes);
+  if (!remote) return null;
+  const identity = buildRepositoryIdentity({ ...remote, rootPath: cacheKey });
+  const origin = remotes.get("origin");
+  if (remote.remoteName !== "upstream" || !origin) return identity;
+  // Never include a second raw URL (local paths and credentials may be present).
+  const key = moveOriginKey(origin);
+  return { ...identity, moveOriginKey: key };
 });
 
 export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (

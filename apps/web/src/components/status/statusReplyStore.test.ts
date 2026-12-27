@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, ThreadId, parseStatusReply } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, parseStatusReply } from "@cp/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {

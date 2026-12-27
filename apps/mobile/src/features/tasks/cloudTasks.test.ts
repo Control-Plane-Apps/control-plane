@@ -206,7 +206,7 @@ describe("phone week start", () => {
       }),
     );
     // Modules reset per test, so read the setting from the instance the store uses.
-    const { getTaskWeekStartsOn, setTaskWeekStartsOn } = await import("@t3tools/contracts");
+    const { getTaskWeekStartsOn, setTaskWeekStartsOn } = await import("@cp/contracts");
     setTaskWeekStartsOn(day === 0 ? 1 : 0);
     const { cloudTaskStore } = await import("./cloudTasks");
     cloudTaskStore();
@@ -386,7 +386,7 @@ describe("no rollover on the phone", () => {
     signedInDevice();
     const store = await launch();
     // The engine instance the store uses (same module registry as the launch).
-    const { TaskSyncEngine } = await import("@t3tools/shared/taskSync/engine");
+    const { TaskSyncEngine } = await import("@cp/shared/taskSync/engine");
     const roll = vi.spyOn(TaskSyncEngine.prototype, "rollExpiredCommitments");
     await store.recheck(0);
     await store.syncNow();

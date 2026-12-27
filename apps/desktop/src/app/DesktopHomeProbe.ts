@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Electron requires the work before `ready` to run synchronously, which the Effect FileSystem cannot do.
 import * as NodeFS from "node:fs";
 
-import type { HomeProbe } from "@t3tools/shared/home";
+import type { HomeProbe } from "@cp/shared/home";
 
 /**
  * Synchronous reads for the home and profile resolvers on the way to the Clerk

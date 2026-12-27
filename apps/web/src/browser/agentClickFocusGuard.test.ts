@@ -1,4 +1,4 @@
-import type { DesktopPreviewPointerEvent } from "@t3tools/contracts";
+import type { DesktopPreviewPointerEvent } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

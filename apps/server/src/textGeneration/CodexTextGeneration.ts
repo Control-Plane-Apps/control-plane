@@ -13,14 +13,19 @@ import {
   type ModelSelection,
   type ServerProviderModel,
   TextGenerationError,
-} from "@t3tools/contracts";
-import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@t3tools/shared/git";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+} from "@cp/contracts";
+import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@cp/shared/git";
+import { resolveSpawnCommand } from "@cp/shared/shell";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "../pathExpansion.ts";
 import { codexExecLaunchArgs, resolveCodexLaunchArgs } from "../provider/Layers/codexLaunchArgs.ts";
+import {
+  codexStatusPoolKey,
+  makeCodexCoordinatorAnswer,
+  makeCodexStatusProvider,
+} from "./CodexCoordinatorAnswer.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import {
   buildBranchNamePrompt,
@@ -35,7 +40,7 @@ import {
   sanitizeThreadTitle,
   toJsonSchemaObject,
 } from "./TextGenerationUtils.ts";
-import { codexModelFamily, getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import { codexModelFamily, getModelSelectionStringOptionValue } from "@cp/shared/model";
 import { getCodexServiceTierOptionValue } from "../codexModelOptions.ts";
 
 const CODEX_TIMEOUT_MS = 180_000;
@@ -418,6 +423,9 @@ export const makeCodexTextGeneration = Effect.fn("makeCodexTextGeneration")(func
     });
 
   return {
+    statusPoolKey: codexStatusPoolKey(codexConfig, resolvedEnvironment),
+    openStatusProvider: yield* makeCodexStatusProvider(codexConfig, resolvedEnvironment),
+    generateCoordinatorAnswer: yield* makeCodexCoordinatorAnswer(codexConfig, resolvedEnvironment),
     generateCommitMessage,
     generatePrContent,
     generateBranchName,

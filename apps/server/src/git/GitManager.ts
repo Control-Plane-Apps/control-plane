@@ -1,4 +1,3 @@
-import { claudePlanThreadRole } from "../claudePlans/threadRole.ts";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -35,13 +34,12 @@ import {
   SourceControlProviderError,
   type SourceControlProviderKind,
   type SourceControlWritingStyleSettings,
-  type ClaudePlanRole,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   hasProjectSettingsOverrides,
   resolveProjectSettings,
-} from "@t3tools/shared/projectSettings";
+} from "@cp/shared/projectSettings";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   detectSourceControlProviderFromGitRemoteUrl,
@@ -51,14 +49,14 @@ import {
   sanitizeBranchFragment,
   sanitizeFeatureBranchName,
   WORKTREE_BRANCH_PREFIX,
-} from "@t3tools/shared/git";
+} from "@cp/shared/git";
 import {
   getChangeRequestTerminologyForKind,
   isSshRemoteUrl,
   type ChangeRequestTerminology,
-} from "@t3tools/shared/sourceControl";
+} from "@cp/shared/sourceControl";
 
-import { GitManagerError, GitPullRequestMaterializationError } from "@t3tools/contracts";
+import { GitManagerError, GitPullRequestMaterializationError } from "@cp/contracts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import {
   conventionalCommitsTextGenerationPolicy,
@@ -69,11 +67,11 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as ProviderRegistry from "../provider/Services/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import type { GitManagerServiceError } from "@t3tools/contracts";
+import type { GitManagerServiceError } from "@cp/contracts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import { detectPrTemplate } from "../sourceControl/PrTemplateDetection.ts";
-import type { ChangeRequest } from "@t3tools/contracts";
+import type { ChangeRequest } from "@cp/contracts";
 
 export interface GitActionProgressReporter {
   readonly publish: (event: GitActionProgressEvent) => Effect.Effect<void, never>;
@@ -97,7 +95,6 @@ export type GitBranchPullRequest = NonNullable<VcsStatusResult["pr"]> & {
 };
 
 interface SourceControlTextGenerationSettings {
-  readonly claudePlanRole?: ClaudePlanRole | undefined;
   readonly modelSelection: ModelSelection;
   readonly style: SourceControlWritingStyleSettings;
 }
@@ -141,6 +138,9 @@ const MAX_PROGRESS_TEXT_LENGTH = 500;
 const SHORT_SHA_LENGTH = 7;
 const TOAST_DESCRIPTION_MAX = 72;
 const STATUS_RESULT_CACHE_TTL = Duration.seconds(1);
+const encodeBranchPullRequestKey = Schema.encodeSync(
+  Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String, Schema.Number])),
+);
 const STATUS_RESULT_CACHE_CAPACITY = 2_048;
 // Matches the automatic settlement sweep cadence so every background sweep
 // reads fresh branch state: an external merge settles within about a minute
@@ -1879,7 +1879,6 @@ export const make = Effect.gen(function* () {
           stagedPatch: limitContext(context.stagedPatch, 50_000),
           ...(input.includeBranch ? { includeBranch: true } : {}),
           ...(policy ? { policy } : {}),
-          claudePlanRole: input.settings.claudePlanRole,
           modelSelection: input.settings.modelSelection,
         })
         .pipe(Effect.map((result) => sanitizeCommitMessage(result)));
@@ -2071,13 +2070,12 @@ export const make = Effect.gen(function* () {
       diffPatch: limitContext(rangeContext.diffPatch, 60_000),
       ...(changeRequestTemplate ? { changeRequestTemplate } : {}),
       ...(policy ? { policy } : {}),
-      claudePlanRole: settings.claudePlanRole,
       modelSelection: settings.modelSelection,
     });
 
     const bodyFile = path.join(
       tempDir,
-      `t3code-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
+      `cp-pr-body-${process.pid}-${yield* randomUUIDv4(cwd)}.md`,
     );
     yield* fileSystem.writeFileString(bodyFile, generated.body).pipe(
       Effect.mapError(
@@ -2146,7 +2144,7 @@ export const make = Effect.gen(function* () {
     });
     return mergeGitStatusParts(local, remote);
   });
-  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
+  const branchPullRequestUncached: GitManager["Service"]["branchPullRequest"] = Effect.fn(
     "branchPullRequest",
   )(function* ({ cwd, branch }, options) {
     const cacheCwd = yield* normalizeStatusCacheKey(cwd);
@@ -2298,6 +2296,30 @@ export const make = Effect.gen(function* () {
       // The returned PR URL names the repository that actually owns it.
       repositoryKey: pullRequestRepositoryKey(latest.url),
     };
+  });
+  // PR discovery and automatic settlement both sweep every unsettled branch each
+  // minute, in the same second. Each lookup spawns several git processes before it
+  // reaches the PR cache, and spawn() runs on the event loop. Concurrent identical
+  // lookups share one run; a finished answer is never reused, so the identity check
+  // still runs on every later call.
+  const branchPullRequestMemo = yield* Cache.makeWith(
+    (key: string) => {
+      const [cwd, branch] = JSON.parse(key) as [string, string, number];
+      return branchPullRequestUncached({ cwd, branch });
+    },
+    {
+      capacity: STATUS_RESULT_CACHE_CAPACITY,
+      timeToLive: () => Duration.zero,
+    },
+  );
+  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
+    "branchPullRequest.shared",
+  )(function* ({ cwd, branch }, options) {
+    const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+    const key = encodeBranchPullRequestKey([cacheCwd, branch, prLookupEpoch(cacheCwd)]);
+    if (!options?.refresh) return yield* Cache.get(branchPullRequestMemo, key);
+    yield* Cache.invalidate(branchPullRequestMemo, key);
+    return yield* branchPullRequestUncached({ cwd, branch }, options);
   });
   const invalidateLocalStatus: GitManager["Service"]["invalidateLocalStatus"] = Effect.fn(
     "invalidateLocalStatus",
@@ -2700,17 +2722,12 @@ export const make = Effect.gen(function* () {
         let commitMessageForStep = input.commitMessage;
         let preResolvedCommitSuggestion: CommitAndBranchSuggestion | undefined = undefined;
 
-        const claudePlanRole = yield* claudePlanThreadRole(
-          Option.getOrUndefined(projectionQuery),
-          input.threadId,
-        );
         const textGenerationSettings = yield* projectSettingsFor(input).pipe(
           Effect.flatMap((settings) =>
             settings.sourceControlWriterModelSelection === null
               ? Effect.succeed({
                   modelSelection: settings.textGenerationModelSelection,
                   style: settings.sourceControlWritingStyle,
-                  claudePlanRole,
                 })
               : providerRegistry.getProviders.pipe(
                   Effect.map((providers) => ({
@@ -2719,7 +2736,6 @@ export const make = Effect.gen(function* () {
                       providers,
                     ),
                     style: settings.sourceControlWritingStyle,
-                    claudePlanRole,
                   })),
                 ),
           ),

@@ -8,11 +8,21 @@ export function scheduleConnectionStatus(show: () => void): () => void {
 
 export function startConnectionStatusGrace(input: {
   readonly pending: boolean;
-  readonly offline: boolean;
-  readonly active: boolean;
+  readonly immediate: boolean;
   readonly show: (visible: boolean) => void;
-}): () => void {
-  input.show(input.pending && input.offline);
-  if (!input.pending || input.offline || !input.active) return () => {};
-  return scheduleConnectionStatus(() => input.show(true));
+}) {
+  let active: boolean | undefined;
+  let cancel: (() => void) | undefined;
+  return {
+    setActive(next: boolean) {
+      if (active === next) return;
+      active = next;
+      cancel?.();
+      input.show(input.pending && input.immediate);
+      if (active && input.pending && !input.immediate) {
+        cancel = scheduleConnectionStatus(() => input.show(true));
+      }
+    },
+    dispose: () => cancel?.(),
+  };
 }

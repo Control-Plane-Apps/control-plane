@@ -12,6 +12,27 @@ afterEach(() => vi.unstubAllGlobals());
 describe("Workbench startup appearance", () => {
   it.each([
     { storage: {}, prefersDark: true, mode: "system", dark: true },
+    {
+      storage: {
+        "control-plane:theme-appearance-mode": "dark",
+        "paired:control-plane:theme-appearance-mode": "1",
+      },
+      prefersDark: false,
+      mode: "system",
+      dark: false,
+    },
+    {
+      storage: { "control-plane:theme-appearance-mode": "dark" },
+      prefersDark: false,
+      mode: "dark",
+      dark: true,
+    },
+    {
+      storage: { "control-plane:theme-appearance-mode": "mirror:dark" },
+      prefersDark: false,
+      mode: "system",
+      dark: false,
+    },
     { storage: { "t3code:theme": "dark" }, prefersDark: false, mode: "dark", dark: true },
     {
       storage: { "t3code:theme": "light", "t3code:theme-follow-system": "true" },

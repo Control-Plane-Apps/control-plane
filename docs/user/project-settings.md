@@ -48,18 +48,23 @@ The Workspace category, shown while a workspace is selected, holds the workspace
 checkouts and removal. On web and desktop, right-click a workspace in the sidebar and choose
 **Remove** for the same action. Actions belong to a workspace: editing them creates the workspace's
 own list on each selected environment, and reset returns to the environment's shared list. A
-workspace's `t3.json` actions can be imported there.
+workspace's `cp.json` actions can be imported there.
+
+Create `cp.json` at the repository root for new workspace settings. Existing `t3.json` files
+still work with the same [schema](https://t3.codes/schema/t3.json). Keep that name while older
+clients still need it. If both files exist, Control Plane uses only `cp.json`, even if invalid.
+Importing actions leaves both files unchanged.
 
 When the selected workspace is a [Project](./projects.md), the category holds Project settings
 instead: name, icon, folder, the default model for new agents, the shared instructions, a
 Schedules row that opens the Project's [schedules](./projects.md#schedules), Archive, Move to
 Tasks and Delete. The model is the Project's override of the environment default.
 
-For the checkout setting, a workspace's `t3.json` preference applies when the workspace has no override.
+For the checkout setting, a workspace's `cp.json` preference applies when the workspace has no override.
 Browser access changes apply when an agent session next starts.
 
 New worktrees initialize git submodules recursively. If that step is slow because the repository
-declares many nested submodules, set `"worktreeSubmodules"` in `t3.json` to `"top-level"` to stop
+declares many nested submodules, set `"worktreeSubmodules"` in `cp.json` to `"top-level"` to stop
 at the ones the repository declares itself, or `"none"` to leave them for a setup script.
 
 ## Storage cleanup
@@ -74,7 +79,7 @@ manually. Custom applies separate worktree rules to the selected workspace or ch
 captures and log retention remain machine-wide.
 
 Worktrees can be removed after a chosen number of inactive days, after merging, or when they
-have no commits beyond the default branch. Only T3-managed worktrees are eligible. Active
+have no commits beyond the default branch. Only worktrees managed by Control Plane are eligible. Active
 sessions, shared worktrees, uncommitted changes, and ignored files other than `node_modules`
 prevent removal. Branches and thread history stay; starting another turn recreates the checkout.
 Merge cleanup requires the commits to be included in the remote default branch, so squash merges
@@ -92,7 +97,7 @@ working. Current logs, message attachments, and browser profiles are kept.
 
 Select the workspace and open Workspace to choose an icon, emoji, monogram, or image. The choice applies to
 every checkout in the workspace group and appears on connected clients. Choose **Automatic** to let
-T3 Code detect an icon again.
+Control Plane detect an icon again.
 
 Choose **Monogram** in the icon picker to set one or two letters or numbers.
 
@@ -110,6 +115,6 @@ In Source Control, enable **Automatically pull** to keep the default-branch chec
 with its configured upstream. Choose an environment to set the default or a workspace to override it.
 On mobile, use **Settings → Source control** to change selected environment defaults or workspace overrides.
 
-T3 Code only pulls when it can fast-forward and the checkout has no changed files, untracked files,
+Control Plane only pulls when it can fast-forward and the checkout has no changed files, untracked files,
 or local commits. It skips checkouts on another branch or without an upstream. If a checkout has
 local work, resolve it yourself before automatic pulls can resume.

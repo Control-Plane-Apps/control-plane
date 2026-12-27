@@ -12,8 +12,8 @@
  *
  * @module systemdBackend
  */
-import type { ScheduleHostProblem } from "@t3tools/contracts";
-import { HostProcessHomeDirectory, HostProcessUserId } from "@t3tools/shared/hostProcess";
+import type { ScheduleHostProblem } from "@cp/contracts";
+import { HostProcessHomeDirectory, HostProcessUserId } from "@cp/shared/hostProcess";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";

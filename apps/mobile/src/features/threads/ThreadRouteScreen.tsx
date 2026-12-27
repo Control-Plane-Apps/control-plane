@@ -1,3 +1,13 @@
+import { StatusToggle } from "../status/PhoneStatusIcons";
+import type { NativeStackHeaderItem } from "@react-navigation/native-stack";
+import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
+import { phoneHeaderTarget, phoneBoard, statusHeaderItems } from "../status/phoneStatus.logic";
+import { coordinatorActivity, findAgentTitle } from "@cp/client-runtime/state/coordinator-activity";
+import { quietMobileHistory, cardForDecision } from "./quietThread";
+import { QuietThreadSummary, QuietInline, useQuietDeck } from "./QuietThreadSummary";
+import { useQuietClock, useQuietRetry } from "./useQuietRead";
+import { quietAutoDecision, quietReceiptLabel } from "@cp/contracts";
+import { useMinuteNow } from "../../lib/useMinuteNow";
 import { makeTurnCommandMetadata } from "../../lib/commandMetadata";
 import { enqueueThreadOutboxMessage } from "../../state/thread-outbox";
 import {
@@ -5,15 +15,25 @@ import {
   clearComposerDraftContent,
 } from "../../state/use-composer-drafts";
 import { useWorktreeSetup } from "./use-worktree-setup";
-import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
+import { worktreeSetupAgentStarted } from "@cp/client-runtime/worktree-setup";
 import { NativeStackScreenOptions } from "../../native/StackHeader";
 import {
+  CommonActions,
   StackActions,
   useFocusEffect,
   useNavigation,
   type StaticScreenProps,
 } from "@react-navigation/native";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { HeaderHeightContext } from "@react-navigation/elements";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import * as Option from "effect/Option";
 import {
   assistantThreadRole,
@@ -23,21 +43,18 @@ import {
   EnvironmentId,
   ThreadId,
   type ProjectScript,
-} from "@t3tools/contracts";
-import {
-  requestOlderThreadTurns,
-  threadHasOlderTurns,
-} from "@t3tools/client-runtime/state/threads";
+} from "@cp/contracts";
+import { requestOlderThreadTurns, threadHasOlderTurns } from "@cp/client-runtime/state/threads";
 import {
   projectScriptCwd,
   projectScriptRuntimeEnv,
   resolveProjectScripts,
-} from "@t3tools/shared/projectScripts";
-import { Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
+} from "@cp/shared/projectScripts";
+import { Pressable, Alert, Platform, ScrollView, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceState } from "../../state/workspace";
-import { remoteAgentConnectionHint } from "@t3tools/client-runtime/state/assistants";
-import { useProjects } from "../../state/entities";
+import { remoteAgentConnectionHint } from "@cp/client-runtime/state/assistants";
+import { readThreadShells, useProjects } from "../../state/entities";
 import { useEnvironmentShellState } from "../../state/shell";
 import { restoredNewTaskDraftKey } from "../../state/new-task-draft-key";
 import { clearPendingThreadCreationOutcome } from "../../state/pending-thread-creation";
@@ -56,7 +73,7 @@ import {
 import { AndroidWorkspaceSidebarButton } from "../layout/workspace-sidebar-toolbar";
 import { LoadingScreen } from "../../components/LoadingScreen";
 import { scopedThreadKey } from "../../lib/scopedEntities";
-import { sidebarThreadReadAt } from "@t3tools/client-runtime/state/thread-status";
+import { sidebarThreadReadAt } from "@cp/client-runtime/state/thread-status";
 import { markThreadVisited } from "../../state/thread-visits";
 import { isIPhone } from "../../lib/isIPhone";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
@@ -83,6 +100,13 @@ import { terminalDebugLog } from "../terminal/terminalDebugLog";
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { AssistantHeaderTitle } from "../assistant/AssistantHeaderTitle";
 import { useAssistantScreen } from "../assistant/useAssistantScreen";
+import { PHONE_TAB_BAR_COMPOSER_LIFT, PhoneTabBar, PhoneTopBand } from "../layout/PhoneTabBar";
+import {
+  coordinatorTitleMaxWidth,
+  isThreadHeaderBackVisible,
+  shouldShowProjectHeaderTitle,
+} from "../projects/projectPhoneChrome.logic";
+import { useProjectPhoneChrome } from "../projects/useProjectPhoneChrome";
 import {
   ThreadGitControls,
   useThreadGitCenterHeaderItems,
@@ -104,6 +128,7 @@ import {
   useRegisterWorkspaceInspector,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
+import { phoneMenuHeaderItem } from "../layout/phone-menu-header-item";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
 import {
   ThreadInspectorContentStack,
@@ -118,7 +143,6 @@ import {
 import { ReplyTitleProvider } from "./ComposerReplyBar";
 import { ThreadTasksFooter } from "../tasks/ThreadTaskAccessories";
 import { useThreadTaskProposalAccessory } from "../tasks/ThreadTaskProposals";
-import { ProjectStatusInspector } from "../status/ProjectStatusInspector";
 
 interface ThreadInspectorSelection {
   readonly routeThreadIdentity: string | null;
@@ -141,12 +165,18 @@ function firstRouteParam(value: string | string[] | undefined): string | null {
 }
 
 function OpeningThreadLoadingScreen() {
-  return <LoadingScreen message="Opening thread…" messagePlacement="above-spinner" />;
+  return <LoadingScreen message="Opening thread…" variant="chat" />;
 }
 
 type ThreadRouteScreenRouteProps = StaticScreenProps<{
   readonly environmentId: string;
   readonly threadId: string;
+  /** Set when the iPhone tab bar opens the Assistant, so the route snaps in like a tab. */
+  readonly tab?: "assistant";
+  /** Set when Home opens a Project coordinator on iPhone, hiding the back button on frame 1. */
+  readonly projectCoordinator?: boolean;
+  readonly decisionsOpen?: boolean;
+  readonly statusCard?: StatusCardTarget;
 }>;
 
 interface ThreadRouteScreenProps extends ThreadRouteScreenRouteProps {
@@ -210,7 +240,11 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
     return <OpeningThreadLoadingScreen />;
   }
 
-  if (routeConnectionState !== "connected" && !workspaceState.isLoadingConnections) {
+  if (
+    routeConnectionState !== "connected" &&
+    !workspaceState.isLoadingConnections &&
+    !(selectedThreadKey === routeThreadKey && Option.isSome(selectedThreadDetailState.data))
+  ) {
     for (const project of projects) {
       const agent = project.remoteAgents?.find(
         (placement) => placement.machineId === environmentId && placement.threadId === threadIdRaw,
@@ -260,9 +294,17 @@ export function ThreadRouteScreen(props: ThreadRouteScreenProps) {
   return (
     <ThreadUnavailableScreen
       actionLabel={
-        routeEnvironmentRuntime === null ? "Manage environments" : "Reconnect environment"
+        routeEnvironmentRuntime === null
+          ? "Manage environments"
+          : routeEnvironmentRuntime.signInEnded
+            ? "Pair again"
+            : "Reconnect environment"
       }
       onAction={() => {
+        if (routeEnvironmentRuntime?.signInEnded) {
+          navigation.navigate("ConnectionsNew");
+          return;
+        }
         if (routeEnvironmentRuntime !== null) {
           onReconnectEnvironment(environmentId);
           return;
@@ -281,7 +323,7 @@ function ThreadRouteContent(
     readonly selectedThreadDetailState: ReturnType<typeof useSelectedThreadDetailState>;
   },
 ) {
-  const { themeVariables } = useAppearancePreferences();
+  const { themeAppearance, themeVariables } = useAppearancePreferences();
   const headerColor = themeVariables["--color-header"];
   const {
     fileInspector,
@@ -356,16 +398,11 @@ function ThreadRouteContent(
     if (navigation.canGoBack()) navigation.goBack();
     else navigation.dispatch(StackActions.replace("Home"));
   }, [navigation]);
-  // Status opens beside the coordinator on iPad, full screen on phone. The
-  // inspector state is declared below, so the handler is read through a ref.
-  const openStatusRef = useRef<() => void>(() => undefined);
-  const handleOpenStatus = useCallback(() => openStatusRef.current(), []);
   const assistantHeader = useAssistantThreadHeader({
     project: selectedThreadProject,
     thread: selectedThread,
     isGitRepo: gitStatus.data?.isRepo ?? true,
     onProjectDeleted: leaveDeletedThread,
-    onOpenStatus: handleOpenStatus,
   });
   const { showGitControls } = assistantHeader;
   const assistantToolbarItems = useMemo(
@@ -378,25 +415,125 @@ function ThreadRouteContent(
   );
   // The cross-Project Assistant's coordinator reads as the Assistant screen.
   const assistantScreen = useAssistantScreen({
+    quiet: !!composer.quietThread,
     project: selectedThreadProject,
     threadId: selectedThread?.id ?? null,
+    // Ask cards match agent results against raw history. Only the feed is folded.
     detail: selectedThreadDetail,
     feed: composer.selectedThreadFeed,
   });
+  const quiet = composer.quietThread;
+  const quietHistory = useMemo(
+    () =>
+      quiet && selectedThreadDetail && selectedThreadProject?.assistant?.scope !== "global"
+        ? quietMobileHistory(quiet, selectedThreadDetail.messages)
+        : undefined,
+    [quiet, selectedThreadDetail, selectedThreadProject?.assistant?.scope],
+  );
+  const readingQuiet = useRef(false);
+  const markReadingQuiet = useCallback((open: boolean) => {
+    readingQuiet.current = open;
+  }, []);
+  const statusOpener = useRef<((target: StatusCardTarget) => void) | null>(null);
+  const openStatus = useCallback((target: StatusCardTarget) => {
+    if (statusOpener.current) statusOpener.current(target);
+    else Alert.alert("Status", "Wait for the conversation to load, then try again.");
+  }, []);
+  const statusTarget = useMemo(
+    () => params.statusCard ?? (params.decisionsOpen ? {} : undefined),
+    [params.statusCard, params.decisionsOpen],
+  );
+  const coordinatorBoard =
+    assistantTimeline?.role === "coordinator" && !assistantTimeline.globalAssistant;
+  const quietDeck = useQuietDeck(
+    selectedThreadProject,
+    routeThreadIdentity ?? "",
+    quiet,
+    coordinatorBoard ? openStatus : undefined,
+  );
+  const renderBeforeMessage = useMemo(
+    () =>
+      quiet && quietHistory?.updates.before.size && selectedThreadProject
+        ? (id: string) =>
+            quietHistory.updates.before.has(id) ? (
+              <QuietInline
+                key={id}
+                at={id}
+                project={selectedThreadProject}
+                history={quietHistory}
+                state={quiet}
+                deck={quietDeck}
+                reading={markReadingQuiet}
+                messages={selectedThreadDetail?.messages ?? []}
+              />
+            ) : null
+        : undefined,
+    [quiet, quietHistory, selectedThreadProject, selectedThreadDetail, quietDeck, markReadingQuiet],
+  );
+  const conversing =
+    composer.draftMessage.trim().length > 0 ||
+    (selectedThread?.session?.status === "running" &&
+      composer.conversation?.messages.at(-1)?.role === "user");
+  const retryQuietAnswer = useQuietRetry(
+    selectedThread
+      ? { environmentId: selectedThread.environmentId, threadId: selectedThread.id }
+      : null,
+  );
+  const quietNow = useQuietClock(quiet?.decisions, useMinuteNow());
+  const autoDecision = quietAutoDecision(
+    quiet,
+    selectedThreadProject?.assistant?.scope === "global",
+    quietNow,
+    composer.conversation?.messages.findLast(
+      (message) => message.role === "user" && !message.source,
+    )?.createdAt,
+  );
+  const hasSummary =
+    quiet &&
+    selectedThreadProject?.assistant?.scope === "global" &&
+    (quiet.items.length ||
+      quiet.activity.length ||
+      quiet.decisions.length ||
+      quiet.history.length ||
+      quiet.activeCount);
+  const assistantTab = assistantScreen?.showTabBar === true;
+  const headerHeight = useContext(HeaderHeightContext) ?? 0;
+  const projectChrome = useProjectPhoneChrome({
+    project: selectedThreadProject,
+    threadId: selectedThread?.id ?? null,
+  });
+  const statuses = selectedThreadProject?.assistant?.statuses;
+  const statusToggle = useMemo(() => {
+    if (!coordinatorBoard) return null;
+    const lines = phoneBoard(statuses ?? []);
+    return <StatusToggle lines={lines} toggle={() => openStatus(phoneHeaderTarget(lines))} />;
+  }, [coordinatorBoard, statuses, openStatus]);
+  const statusItem = useMemo<NativeStackHeaderItem | null>(() => {
+    if (!statusToggle || Platform.OS !== "ios") return null;
+    return {
+      type: "custom",
+      identifier: "project-status",
+      hidesSharedBackground: true,
+      element: statusToggle,
+    };
+  }, [statusToggle]);
   // A chat's task proposals draw inline, under the reply of the turn that made them.
   const phoneProject =
     Platform.OS === "ios" && !layout.usesSplitView ? selectedThreadProject : null;
   const safeAreaInsets = useSafeAreaInsets();
   const { width: windowWidth } = useWindowDimensions();
   const phoneCoordinator = isIPhone && assistantTimeline?.role === "coordinator";
-  // Reserve the wider toolbar on both sides so UIKit can center even a truncated title.
-  const hasStatusCount = assistantHeader.iosItems.some(
-    (item) => item.type === "custom" && item.identifier === "thread-right-status-count",
-  );
-  const titleSideInset =
-    Math.max(safeAreaInsets.left, safeAreaInsets.right) + (hasStatusCount ? 120 : 72);
+  const showProjectHeader = shouldShowProjectHeaderTitle({
+    isPhoneCoordinator: phoneCoordinator,
+    hasPhoneProject: phoneProject !== null,
+    hasAssistantScreen: assistantScreen !== null,
+  });
   const projectTitleMaxWidth = phoneCoordinator
-    ? Math.max(0, windowWidth - 2 * titleSideInset)
+    ? coordinatorTitleMaxWidth({
+        windowWidth,
+        safeAreaHorizontal: Math.max(safeAreaInsets.left, safeAreaInsets.right),
+        hasStatusCount: projectChrome !== null,
+      })
     : undefined;
   const projectHeader = useCallback(
     () =>
@@ -416,11 +553,11 @@ function ThreadRouteContent(
             projectIcon={phoneProject.projectIcon}
             workspaceRoot={phoneProject.workspaceRoot}
             faviconPath={phoneProject.faviconPath}
-            size={24}
+            size={22}
           />
           <AppText
             numberOfLines={1}
-            className="shrink font-t3-semibold text-[17px] text-foreground"
+            className="shrink font-t3-semibold text-[17px] leading-[22px] text-foreground"
           >
             {phoneProject.title}
           </AppText>
@@ -511,6 +648,26 @@ function ThreadRouteContent(
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeConnectionError = routeEnvironmentRuntime?.connectionError ?? null;
+  const signInEnded = routeEnvironmentRuntime?.signInEnded === true;
+  const progress = composer.turnProgress;
+  const coordinatorStepLive = quietHistory !== undefined && progress?.phase === "thinking";
+  const coordinatorStep = useMemo(
+    () =>
+      coordinatorStepLive && selectedThreadDetail
+        ? coordinatorActivity({
+            activities: selectedThreadDetail.activities,
+            turn: selectedThreadDetail.latestTurn,
+            sessionActivity: composer.sessionActivity,
+            agentTitle: (id) =>
+              findAgentTitle(
+                id,
+                readThreadShells(),
+                selectedThreadProject ? [selectedThreadProject] : [],
+              ),
+          })
+        : null,
+    [coordinatorStepLive, selectedThreadDetail, composer.sessionActivity, selectedThreadProject],
+  );
   const selectedThreadWithDraftSettings = useMemo(
     () =>
       selectedThread
@@ -543,8 +700,12 @@ function ThreadRouteContent(
     if (!environmentId) {
       return;
     }
+    if (signInEnded) {
+      navigation.navigate("ConnectionsNew");
+      return;
+    }
     onReconnectEnvironment(environmentId);
-  }, [environmentId, onReconnectEnvironment]);
+  }, [environmentId, navigation, onReconnectEnvironment, signInEnded]);
 
   /* ─── Git action progress (for overlay banner) ──────────────────── */
   const gitActionProgressTarget = useMemo(
@@ -570,22 +731,6 @@ function ThreadRouteContent(
     setInspectorSelection({ routeThreadIdentity, mode: "git" });
     showAuxiliaryPane("inspector");
   }, [fileInspector.supported, navigation, routeThreadIdentity, selectedThread, showAuxiliaryPane]);
-  openStatusRef.current = () => {
-    if (selectedThreadProject === null) return;
-    if (!fileInspector.supported) {
-      navigation.navigate("ProjectStatus", {
-        environmentId: String(selectedThreadProject.environmentId),
-        projectId: String(selectedThreadProject.id),
-      });
-      return;
-    }
-    if (inspectorMode === "status" && panes.auxiliaryPaneVisible) {
-      toggleAuxiliaryPane();
-      return;
-    }
-    setInspectorSelection({ routeThreadIdentity, mode: "status" });
-    showAuxiliaryPane("inspector");
-  };
   const handleOpenFilesInspector = useCallback(() => {
     if (selectedThread === null || selectedThreadCwd === null) {
       return;
@@ -681,17 +826,6 @@ function ThreadRouteContent(
       selectedThreadProject?.title,
     ],
   );
-  const StatusInspector = useCallback(
-    () =>
-      selectedThreadProject !== null ? (
-        <ProjectStatusInspector
-          project={selectedThreadProject}
-          headerInset={inspectorHeaderInset}
-          onClose={toggleAuxiliaryPane}
-        />
-      ) : null,
-    [inspectorHeaderInset, selectedThreadProject, toggleAuxiliaryPane],
-  );
   const RouteInspector = useCallback(
     () => props.renderInspector?.(inspectorHeaderInset),
     [inspectorHeaderInset, props.renderInspector],
@@ -704,14 +838,12 @@ function ThreadRouteContent(
           Git={showGitControls ? GitInspector : undefined}
           mode={inspectorMode}
           Route={props.renderInspector ? RouteInspector : undefined}
-          Status={StatusInspector}
         />
       ),
     [
       FilesInspector,
       GitInspector,
       RouteInspector,
-      StatusInspector,
       inspectorMode,
       props.renderInspector,
       showGitControls,
@@ -1131,15 +1263,55 @@ function ThreadRouteContent(
   const canGoBack = navigation.canGoBack();
   const compactHomeHeaderItems = useMemo<NativeHeaderItems>(
     () => [
-      withNativeGlassHeaderItem({
+      phoneMenuHeaderItem({
         accessibilityLabel: "Go to threads list",
-        icon: { name: "list.bullet", type: "sfSymbol" as const },
         identifier: "thread-left-home",
         onPress: () => navigation.dispatch(StackActions.replace("Home")),
-        type: "button" as const,
       }),
     ],
     [navigation],
+  );
+
+  const renderFeedFooter = useCallback<NonNullable<ThreadDetailScreenProps["feedFooter"]>>(
+    (scrollCaretVisible) => (
+      <>
+        {quiet && selectedThreadProject && quietHistory?.updates.tail.length ? (
+          // Project coordinators keep their history inline, never as a footer.
+          <QuietInline
+            key={routeThreadIdentity}
+            project={selectedThreadProject}
+            history={quietHistory}
+            state={quiet}
+            deck={quietDeck}
+            reading={markReadingQuiet}
+            messages={selectedThreadDetail?.messages ?? []}
+          />
+        ) : quiet && selectedThreadProject?.assistant?.scope === "global" ? (
+          <QuietThreadSummary
+            key={routeThreadIdentity}
+            owner={selectedThreadProject}
+            state={quiet}
+            messages={selectedThreadDetail?.messages ?? []}
+            deck={quietDeck}
+            scrollCaretVisible={scrollCaretVisible}
+            reading={markReadingQuiet}
+            conversing={conversing}
+          />
+        ) : null}
+        {selectedThread ? <ThreadTasksFooter threadId={selectedThread.id} /> : null}
+      </>
+    ),
+    [
+      quiet,
+      selectedThreadProject,
+      routeThreadIdentity,
+      quietHistory,
+      selectedThreadDetail?.messages,
+      quietDeck,
+      markReadingQuiet,
+      conversing,
+      selectedThread,
+    ],
   );
 
   if (!environmentId || !threadId) {
@@ -1186,11 +1358,19 @@ function ThreadRouteContent(
         }
       >
         <ReplyTitleProvider
+          receipts={quiet?.answerReceipts}
           threadTitle={selectedThread.title}
           environmentId={selectedThread.environmentId}
           statuses={selectedThreadProject?.assistant?.statuses}
         >
           <ThreadDetailScreen
+            statusOpener={statusOpener}
+            statusTarget={statusTarget}
+            consumeStatusTarget={() =>
+              navigation.dispatch(
+                CommonActions.setParams({ statusCard: undefined, decisionsOpen: false }),
+              )
+            }
             selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
             repository={selectedThreadProject?.repositoryIdentity ?? null}
             contentPresentation={contentPresentation}
@@ -1202,8 +1382,13 @@ function ThreadRouteContent(
             selectedThreadFeed={shownFeed}
             checkpoints={selectedThreadDetail?.checkpoints ?? []}
             proposedPlans={selectedThreadDetail?.proposedPlans ?? []}
-            activeWorkStartedAt={composer.activeWorkStartedAt}
-            isCompacting={composer.isCompacting}
+            activeWorkStartedAt={
+              quietHistory
+                ? (progress?.since ?? null)
+                : (composer.activeWorkStartedAt ?? progress?.since ?? null)
+            }
+            coordinatorActivity={progress?.activity ?? coordinatorStep}
+            sessionActivity={quietHistory ? null : composer.sessionActivity}
             creationState={creationState}
             setupWorkingStartedAt={
               composer.activeWorkStartedAt !== null &&
@@ -1243,10 +1428,82 @@ function ThreadRouteContent(
             threadSyncStatus={selectedThreadDetailState.status}
             loadEarlier={loadEarlierTurns}
             assistantTimeline={assistantTimeline}
-            feedListHeader={assistantScreen?.listHeader}
-            renderFeedEntryAccessory={renderFeedEntryAccessory}
+            savedAssistantChat={
+              assistantScreen !== null && (selectedThreadDetail?.messages.length ?? 0) > 0
+            }
+            feedListHeader={assistantScreen?.listHeader ?? (hasSummary ? <></> : null)}
+            renderBeforeMessage={renderBeforeMessage}
+            renderFeedEntryAccessory={
+              quiet?.answerReceipts?.length
+                ? (entry, markdown) => {
+                    const receipt = quietReceiptLabel(quiet.answerReceipts, entry.id);
+                    return (
+                      <>
+                        {receipt ? (
+                          <AppText
+                            accessibilityLiveRegion="polite"
+                            className={
+                              receipt.failed
+                                ? "text-right text-[12px] text-destructive"
+                                : "text-right text-[12px] text-foreground-muted"
+                            }
+                          >
+                            {receipt.text}
+                          </AppText>
+                        ) : null}
+                        {receipt?.retryable ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            className="min-h-11 justify-center self-end"
+                            onPress={() => retryQuietAnswer(entry.id)}
+                          >
+                            <AppText>Try again</AppText>
+                          </Pressable>
+                        ) : null}
+                        {renderFeedEntryAccessory?.(entry, markdown)}
+                      </>
+                    );
+                  }
+                : renderFeedEntryAccessory
+            }
             composerPlaceholder={assistantScreen?.composerPlaceholder}
-            feedFooter={<ThreadTasksFooter threadId={selectedThread.id} />}
+            replaceComposer={!!quietDeck.deck && !requests.activePendingApproval}
+            composerAccessory={quietDeck.deck ?? assistantScreen?.composerAccessory}
+            composerBottomLift={
+              assistantTab || projectChrome !== null ? PHONE_TAB_BAR_COMPOSER_LIFT : 0
+            }
+            quietDecisionContext={
+              quiet
+                ? {
+                    state: quiet,
+                    draftRevision: composer.draftQuietRevision,
+                    statuses: selectedThreadProject?.assistant?.statuses ?? [],
+                    auto:
+                      !coordinatorBoard &&
+                      autoDecision &&
+                      cardForDecision(autoDecision, quietDeck.decisions)
+                        ? {
+                            target: autoDecision,
+                            blocked: () => conversing || !!quietDeck.deck || readingQuiet.current,
+                            open: () =>
+                              quietDeck.open(
+                                autoDecision,
+                                quiet.decisions.indexOf(autoDecision) + 1,
+                                quiet.decisions.length,
+                              ),
+                          }
+                        : undefined,
+                  }
+                : undefined
+            }
+            quietRevision={quiet?.revision}
+            unreadRevision={
+              quiet && !conversing && quiet.readRevision < quiet.revision
+                ? quiet.revision
+                : undefined
+            }
+            quietUnread={!!quiet && quiet.readRevision < quiet.revision}
+            feedFooter={renderFeedFooter}
             environmentId={selectedThread.environmentId}
             projectWorkspaceRoot={selectedThreadProject?.workspaceRoot ?? null}
             threadCwd={selectedThreadCwd}
@@ -1264,6 +1521,7 @@ function ThreadRouteContent(
             serverConfig={serverConfig}
             onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
             onSendMessage={composer.onSendMessage}
+            signInEnded={signInEnded}
             onReconnectEnvironment={handleReconnectEnvironment}
             onUpdateThreadModelSelection={composer.onUpdateModelSelection}
             onUpdateThreadRuntimeMode={composer.onUpdateRuntimeMode}
@@ -1286,14 +1544,21 @@ function ThreadRouteContent(
         optionsVersion={[
           compactRightHeaderItems,
           projectTitleMaxWidth,
-          phoneProject?.title,
-          phoneProject?.mark,
-          phoneProject?.projectIcon,
-          phoneProject?.faviconPath,
+          showProjectHeader,
+          showProjectHeader ? phoneProject?.title : null,
+          showProjectHeader ? phoneProject?.mark : null,
+          showProjectHeader ? phoneProject?.projectIcon : null,
+          showProjectHeader ? phoneProject?.faviconPath : null,
           threadGitControlProps.projectScripts,
           showGitControls,
           assistantHeader.iosItems,
           assistantScreen?.iosRightItems ?? null,
+          assistantScreen?.iosLeftItems ?? null,
+          assistantTab,
+          projectChrome !== null,
+          projectChrome?.iosLeftItems ?? null,
+          statusItem,
+          themeAppearance,
         ]}
         options={{
           // Android draws its own in-flow header (AndroidScreenHeader below);
@@ -1302,7 +1567,7 @@ function ThreadRouteContent(
           headerTitle:
             assistantScreen !== null
               ? AssistantHeaderTitle
-              : phoneProject
+              : showProjectHeader
                 ? projectHeader
                 : selectedThread.title,
           // UIKit's editor style pins custom titles beside Back. Navigator centers them.
@@ -1318,17 +1583,29 @@ function ThreadRouteContent(
               }
             : undefined,
           title: selectedThread.title,
-          headerBackVisible: !layout.usesSplitView,
+          // The iPhone Assistant is a tab root (no back button, no swipe back).
+          // The iPhone Project coordinator hides the back chevron so the menu button
+          // stands alone on the left while keeping edge swipe back enabled.
+          headerBackVisible: isThreadHeaderBackVisible({
+            usesSplitView: layout.usesSplitView,
+            assistantTab,
+            hasProjectChrome: projectChrome !== null,
+          }),
+          ...(assistantTab ? { animation: "none" as const, gestureEnabled: false } : {}),
           // Compact uses the NATIVE back button when a previous route exists;
           // deep links / cold starts get an explicit Home button instead.
           // Split view always uses its custom left items.
           unstable_headerLeftItems:
             Platform.OS === "ios"
-              ? layout.usesSplitView
-                ? () => splitLeftHeaderItems
-                : canGoBack
-                  ? undefined
-                  : () => compactHomeHeaderItems
+              ? assistantScreen !== null && assistantScreen.iosLeftItems.length > 0
+                ? () => [...assistantScreen.iosLeftItems]
+                : projectChrome !== null
+                  ? () => [...projectChrome.iosLeftItems]
+                  : layout.usesSplitView
+                    ? () => splitLeftHeaderItems
+                    : canGoBack
+                      ? undefined
+                      : () => compactHomeHeaderItems
               : undefined,
           // Search lives in the persistent sidebar, so the split header keeps
           // the git controls on the RIGHT (no center items — center space is
@@ -1338,17 +1615,18 @@ function ThreadRouteContent(
               ? () => [...assistantScreen.iosRightItems]
               : Platform.OS === "ios"
                 ? () =>
-                    assistantHeader.compactProjectItems !== null
-                      ? [...compactRightHeaderItems, ...assistantHeader.iosItems]
-                      : [
-                          ...assistantHeader.iosItems,
-                          ...(layout.usesSplitView
-                            ? threadCenterHeaderItems
-                            : compactRightHeaderItems),
-                        ]
+                    statusHeaderItems<NativeStackHeaderItem | Record<string, unknown>>({
+                      compactCoordinator: projectChrome !== null,
+                      compactMenu: assistantHeader.compactProjectItems !== null,
+                      split: layout.usesSplitView,
+                      assistant: assistantHeader.iosItems,
+                      compact: compactRightHeaderItems,
+                      center: threadCenterHeaderItems,
+                      status: statusItem,
+                    })
                 : undefined,
           unstable_headerSubtitle:
-            assistantScreen !== null || phoneProject
+            assistantScreen !== null || showProjectHeader
               ? undefined
               : (assistantHeader.subtitle ?? undefined),
           contentStyle:
@@ -1362,18 +1640,21 @@ function ThreadRouteContent(
           subtitle={assistantScreen !== null ? "Today" : assistantHeader.subtitle}
           leading={<AndroidWorkspaceSidebarButton />}
           trailing={
-            fileInspector.supported && selectedThreadCwd !== null ? (
-              <AndroidHeaderIconButton
-                accessibilityLabel={
-                  inspectorMode !== null && panes.auxiliaryPaneVisible
-                    ? "Hide inspector"
-                    : "Show inspector"
-                }
-                icon="sidebar.right"
-                selected={inspectorMode !== null && panes.auxiliaryPaneVisible}
-                onPress={handleToggleInspector}
-              />
-            ) : null
+            <>
+              {fileInspector.supported && selectedThreadCwd !== null ? (
+                <AndroidHeaderIconButton
+                  accessibilityLabel={
+                    inspectorMode !== null && panes.auxiliaryPaneVisible
+                      ? "Hide inspector"
+                      : "Show inspector"
+                  }
+                  icon="sidebar.right"
+                  selected={inspectorMode !== null && panes.auxiliaryPaneVisible}
+                  onPress={handleToggleInspector}
+                />
+              ) : null}
+              {statusToggle}
+            </>
           }
           onBack={
             layout.usesSplitView
@@ -1399,6 +1680,14 @@ function ThreadRouteContent(
           !usesNativeHeaderGlass &&
           assistantHeader.compactProjectItems === null,
       )}
+      {assistantTab || projectChrome !== null ? <PhoneTopBand headerHeight={headerHeight} /> : null}
+      {assistantTab ? (
+        <PhoneTabBar current="assistant" />
+      ) : projectChrome !== null ? (
+        <PhoneTabBar current="main" onMainRoot={false} />
+      ) : null}
+      {assistantScreen?.menu}
+      {projectChrome?.menu}
     </>
   );
 }

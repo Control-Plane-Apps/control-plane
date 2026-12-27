@@ -23,7 +23,7 @@ import {
   type TaskHorizon,
   type TaskIntent,
   type TaskRecurrence,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export type TaskView = "today" | "week" | "month" | "year" | "upcoming" | "all";
 export type TaskBacklogFilter = "all" | "week" | "month" | "year" | "recurring" | "completed";

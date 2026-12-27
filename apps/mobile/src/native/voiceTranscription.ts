@@ -1,6 +1,6 @@
 import { Platform } from "react-native";
 
-import type { VoiceTranscriber } from "@t3tools/client-runtime/voice-input";
+import type { VoiceTranscriber } from "@cp/client-runtime/voice-input";
 
 export function getLocalVoiceTranscriber(): VoiceTranscriber | null {
   if (Platform.OS === "ios") {

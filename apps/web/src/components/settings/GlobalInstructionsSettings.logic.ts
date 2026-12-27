@@ -1,4 +1,4 @@
-import { GLOBAL_INSTRUCTIONS_CAP_CHARS } from "@t3tools/contracts";
+import { GLOBAL_INSTRUCTIONS_CAP_CHARS } from "@cp/contracts";
 
 export type GlobalInstructionsUsageTone = "normal" | "near" | "over";
 

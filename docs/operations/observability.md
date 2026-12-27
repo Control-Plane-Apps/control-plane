@@ -1,8 +1,8 @@
 # Observability
 
-> For maintainers. Using T3 Code? See [docs/user](../user/).
+> For maintainers. Using Control Plane? See [docs/user](../user/).
 
-T3 Code has one server-side observability model:
+Control Plane has one server-side observability model:
 
 - pretty logs go to stdout for humans
 - completed spans go to a local NDJSON trace file
@@ -155,7 +155,7 @@ Packaged desktop app:
 
 Launch the actual app executable from the same shell so the desktop app and embedded backend inherit `T3CODE_OTLP_*`.
 
-macOS app bundle example:
+For Control Plane on macOS, use `/Applications/Control Plane.app/Contents/MacOS/Control Plane` as the executable in the upstream example below.
 
 ```bash
 T3CODE_OTLP_TRACES_URL=http://localhost:4318/v1/traces \
@@ -374,6 +374,22 @@ If you need those later, add client-side instrumentation or a dedicated server f
 1. Search for slow top-level spans in the trace file or Tempo.
 2. Check child spans for sqlite, git, provider, or terminal work.
 3. Look at the matching duration metrics to see whether the slowness is systemic.
+
+### "Why did the whole server freeze?"
+
+Span durations cannot answer this alone: every request that waited for the main thread looks as slow
+as the work that held it.
+
+1. Search the log for `server froze for`. Every freeze over 2 seconds is there, with its length and
+   the work that probably caused it.
+2. For shorter stalls, find `mainThread.stall` records. They cover 250 ms and up, at most one every
+   ten seconds, and `skipped` counts the ones left out. When `workBefore` and `workAfter` match, that
+   work held the thread.
+3. Compare `cpuMs` with `stallMs`. Far less CPU than stall means a slow disk or a busy machine. A long
+   pause with almost no CPU and no statement running is logged as `mainThread.machinePause` instead:
+   the machine was asleep or too overloaded to run the server.
+4. `mainThread.summary`, every five minutes, shows how late the thread usually runs and how busy it
+   is.
 
 ### "Did this command take too long to acknowledge?"
 

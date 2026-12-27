@@ -1,4 +1,4 @@
-import { PROJECT_IMAGE_ICON_MAX_DATA_URL_LENGTH } from "@t3tools/contracts";
+import { PROJECT_IMAGE_ICON_MAX_DATA_URL_LENGTH } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

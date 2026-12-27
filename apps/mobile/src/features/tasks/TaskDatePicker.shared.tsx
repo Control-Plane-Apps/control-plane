@@ -1,5 +1,5 @@
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
-import { taskLocalDateOf } from "@t3tools/contracts";
+import { taskLocalDateOf } from "@cp/contracts";
 
 // Fork-owned. "Pick a date" for platforms without the SwiftUI calendar: the
 // system date dialog.

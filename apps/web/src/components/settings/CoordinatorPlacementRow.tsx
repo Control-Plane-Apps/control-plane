@@ -1,5 +1,5 @@
-import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { squashAtomCommandFailure } from "@cp/client-runtime/state/runtime";
+import type { EnvironmentId, ProjectId } from "@cp/contracts";
 import { useCallback } from "react";
 import { useEnvironment } from "~/state/environments";
 import { serverEnvironment } from "~/state/server";
@@ -50,7 +50,7 @@ export function CoordinatorPlacementRow({
             run={run}
           />
         ) : (
-          <span className="text-sm text-muted-foreground">
+          <span className="text-sm text-settings-muted">
             Connect to this environment to check placement.
           </span>
         )

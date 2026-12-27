@@ -14,7 +14,7 @@ import {
   type TaskId,
   type TaskPatch,
   type TaskRecurrence,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export interface LocalTaskInput {
   readonly id: TaskId;

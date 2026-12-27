@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 345.82 261.39" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, system-ui, sans-serif">
+  <rect x="0.5" y="0.5" width="344.82" height="260.39" rx="19.84" fill="rgb(255, 255, 255)" stroke="rgba(0, 0, 0, 0.09)"/>
+  <text x="17.29" y="28.23" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">Machines</text>
+  <text x="137.98" y="28.23" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">CPU</text>
+  <text x="195.91" y="28.23" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">Memory</text>
+  <text x="328.53" y="28.23" text-anchor="end" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">Disk free</text>
+  <text x="17.29" y="62.66" fill="rgb(27, 28, 31)" font-size="13.22" font-weight="500" font-variant-numeric="tabular-nums">MacBook Pro</text>
+  <text x="17.29" y="81.12" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">1 agent</text>
+  <text x="137.98" y="61.64" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">18%</text>
+  <rect x="137.98" y="70.18" width="49.78" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="137.98" y="70.18" width="8.93" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="195.91" y="61.64" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">52%</text>
+  <rect x="195.91" y="70.18" width="56.01" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="195.91" y="70.18" width="29.12" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="328.53" y="61.64" text-anchor="end" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">132 GB</text>
+  <text x="17.29" y="115.55" fill="rgb(27, 28, 31)" font-size="13.22" font-weight="500" font-variant-numeric="tabular-nums">Linux server</text>
+  <text x="17.29" y="134.01" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">2 agents</text>
+  <text x="137.98" y="114.53" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">34%</text>
+  <rect x="137.98" y="123.07" width="49.78" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="137.98" y="123.07" width="16.92" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="195.91" y="114.53" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">48%</text>
+  <rect x="195.91" y="123.07" width="56.01" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="195.91" y="123.07" width="26.89" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="328.53" y="114.53" text-anchor="end" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">267 GB</text>
+  <text x="17.29" y="168.44" fill="rgb(27, 28, 31)" font-size="13.22" font-weight="500" font-variant-numeric="tabular-nums">Mac mini</text>
+  <text x="17.29" y="186.9" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">4 agents</text>
+  <text x="137.98" y="167.43" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">46%</text>
+  <rect x="137.98" y="175.96" width="49.78" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="137.98" y="175.96" width="22.89" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="195.91" y="167.43" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">61%</text>
+  <rect x="195.91" y="175.96" width="56.01" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="195.91" y="175.96" width="34.15" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="328.53" y="167.43" text-anchor="end" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">576 GB</text>
+  <text x="17.29" y="221.34" fill="rgb(27, 28, 31)" font-size="13.22" font-weight="500" font-variant-numeric="tabular-nums">Office PC</text>
+  <text x="17.29" y="239.79" fill="rgb(142, 143, 144)" font-size="12.2" font-variant-numeric="tabular-nums">3 agents</text>
+  <text x="137.98" y="220.32" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">57%</text>
+  <rect x="137.98" y="228.85" width="49.78" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="137.98" y="228.85" width="28.35" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="195.91" y="220.32" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">70%</text>
+  <rect x="195.91" y="228.85" width="56.01" height="4.06" rx="2.03" fill="rgb(235, 235, 235)"/>
+  <rect x="195.91" y="228.85" width="39.2" height="4.06" rx="2.03" fill="rgb(142, 143, 144)"/>
+  <text x="328.53" y="220.32" text-anchor="end" fill="rgb(27, 28, 31)" font-size="13.22" font-variant-numeric="tabular-nums">387 GB</text>
+</svg>

@@ -5,8 +5,8 @@
 // pulsing working dot; everything else is solid. Ready (idle) is a dim white
 // so a key with a chat is visibly assigned; a key with no chat is off.
 
-import type { CreatorMicroSlot } from "@t3tools/contracts";
-import { THREAD_INDICATOR_STATUS_RGB } from "@t3tools/client-runtime/state/thread-status";
+import type { CreatorMicroSlot } from "@cp/contracts";
+import { THREAD_INDICATOR_STATUS_RGB } from "@cp/client-runtime/state/thread-status";
 
 import { Effect, KEY_OFF, type KeyLight } from "./CreatorMicroLighting.ts";
 

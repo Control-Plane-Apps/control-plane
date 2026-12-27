@@ -1,6 +1,6 @@
 // Fork-owned. Settings for the Work Louder Creator Micro 2 integration.
 
-import type { CreatorMicroState } from "@t3tools/contracts";
+import type { CreatorMicroState } from "@cp/contracts";
 import { useCallback, useEffect, useState } from "react";
 
 import { requestConfirmDialog } from "~/confirmDialog";

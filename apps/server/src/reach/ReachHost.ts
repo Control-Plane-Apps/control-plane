@@ -9,6 +9,8 @@
  *
  * @module ReachHost
  */
+import { makeStatusCard } from "./statusCard.ts";
+import { StatusHistoryInput, StatusMoveInput, StatusSubmitInput } from "@cp/contracts";
 import {
   AssistantStatusActionInput,
   assistantAskMessageText,
@@ -22,7 +24,7 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationShellSnapshot,
   type ReachRemoteActor,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -68,7 +70,7 @@ import { ProjectMoveStep } from "./projectMoveProtocol.ts";
 import { ProjectCoordinatorMove } from "./ProjectCoordinatorMove.ts";
 import { AssistantHome } from "./AssistantHome.ts";
 import { makeStatusUserAction } from "./statusUserAction.ts";
-import { makeStatusQuestionReply } from "./statusQuestionReply.ts";
+import { makeStatusAnswerHold, makeStatusQuestionReply } from "./statusQuestionReply.ts";
 import {
   AttachmentChunkInput,
   LegacyAttachmentInput,
@@ -92,6 +94,7 @@ import {
   ThreadFindInput,
   ThreadSendInput,
   StatusReplyInput,
+  StatusHoldInput,
   type AskResult,
   type DescribeResult,
   type OverviewResult,
@@ -124,7 +127,9 @@ export const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
   const turns = yield* ProjectionTurnRepository;
+  const card = yield* makeStatusCard;
   const statusAction = yield* makeStatusUserAction;
+  const holdAnswer = yield* makeStatusAnswerHold;
   const statusQuestionReply = yield* makeStatusQuestionReply;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const sql = yield* SqlClient.SqlClient;
@@ -175,6 +180,7 @@ export const make = Effect.gen(function* () {
     readonly text: string;
     readonly caller: ReachCaller;
     readonly replyTo?: string;
+    readonly replyPath?: ReadonlyArray<ThreadId>;
   }) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
@@ -203,6 +209,7 @@ export const make = Effect.gen(function* () {
               kind: "agent",
               threadId: ThreadId.make(input.caller.threadId),
               threadTitle: remoteSenderTitle(input.caller),
+              ...(input.replyPath ? { replyPath: input.replyPath } : {}),
               ...(input.replyTo !== undefined ? { replyTo: ThreadId.make(input.replyTo) } : {}),
             },
           },
@@ -229,7 +236,11 @@ export const make = Effect.gen(function* () {
       assistant:
         assistant?.assistant == null
           ? null
-          : { threadId: assistant.assistant.coordinatorThreadId, projectId: assistant.id },
+          : {
+              threadId: assistant.assistant.coordinatorThreadId,
+              projectId: assistant.id,
+              createdAt: assistant.createdAt,
+            },
     } satisfies DescribeResult;
   });
 
@@ -339,17 +350,18 @@ export const make = Effect.gen(function* () {
   const threadFind = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(ThreadFindInput)(request.input);
-      const snapshot = yield* shell;
       const ref = input.ref.trim();
+      if (ref) {
+        const exact = yield* snapshots
+          .getThreadShellById(ThreadId.make(ref))
+          .pipe(Effect.mapError(() => opFailed("Could not read the requested thread.")));
+        if (Option.isSome(exact) && exact.value.archivedAt == null)
+          return { matches: [{ threadId: exact.value.id, title: exact.value.title }] };
+      }
+      const snapshot = yield* shell;
       const live = snapshot.threads.filter(
         (thread) => thread.archivedAt == null && thread.settledAt == null,
       );
-      const byId = snapshot.threads.filter(
-        (thread) => thread.id === ref && thread.archivedAt == null,
-      );
-      if (byId.length > 0) {
-        return { matches: byId.map((thread) => ({ threadId: thread.id, title: thread.title })) };
-      }
       // "Assistant" names the user's Assistant here, whatever its thread is titled.
       if (ref.localeCompare("Assistant", undefined, { sensitivity: "accent" }) === 0) {
         const assistant = findGlobalAssistantProject(snapshot.projects)?.assistant;
@@ -373,10 +385,14 @@ export const make = Effect.gen(function* () {
   const threadSend = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(ThreadSendInput)(request.input);
+      if (input.replyPath && input.replyPath.at(-1) !== request.caller.threadId) {
+        return yield* opFailed("The reply path does not match its sender.");
+      }
       const threadId = ThreadId.make(input.threadId);
       return yield* hold({
         threadId,
         messageId: agentSendId(threadId, `remote:${request.requestId}`),
+        ...(input.replyPath ? { replyPath: input.replyPath } : {}),
         text: input.message,
         caller: request.caller,
       });
@@ -460,9 +476,11 @@ export const make = Effect.gen(function* () {
         return decode(ProjectMoveStep)(request.input).pipe(
           Effect.flatMap((input) => move.step(request.caller.environmentId, input)),
         );
+      case "agent.bindReturn":
       case "agent.routeCheck":
-        return checkWorkerRoute(reach, snapshots, request);
+        return checkWorkerRoute(reach, snapshots, request, sql);
       case "agent.peers":
+      case "agent.movedPeers":
       case "agent.peerRelay":
         return routePlacedPeer(sql, reach, placedPeers, request, remoteStore?.listForMove);
       case "describe":
@@ -497,7 +515,11 @@ export const make = Effect.gen(function* () {
         return statusSet(request);
       case "thread.find":
         return threadFind(request);
+      case "status.history":
+      case "status.move":
+      case "status.submit":
       case "status.action":
+      case "status.hold":
       case "status.reply":
         return Effect.gen(function* () {
           const assistant = yield* reach.findAssistant;
@@ -510,6 +532,19 @@ export const make = Effect.gen(function* () {
               "Only the machine running the Assistant may send a user answer.",
             );
           }
+          if (request.op === "status.history")
+            return yield* card.history(yield* decode(StatusHistoryInput)(request.input));
+          if (request.op === "status.move")
+            return yield* card.move(yield* decode(StatusMoveInput)(request.input));
+          if (request.op === "status.submit")
+            return yield* card.submit(yield* decode(StatusSubmitInput)(request.input), {
+              kind: "remote-user",
+              environmentId: assistant.value.machineId,
+              label: assistant.value.machineLabel,
+              threadId: ThreadId.make(assistant.value.threadId),
+            });
+          if (request.op === "status.hold")
+            return yield* holdAnswer(yield* decode(StatusHoldInput)(request.input));
           if (request.op === "status.action")
             return yield* statusAction(yield* decode(AssistantStatusActionInput)(request.input));
           const input = yield* decode(StatusReplyInput)(request.input);
@@ -629,6 +664,7 @@ export const make = Effect.gen(function* () {
       if (machine === undefined) {
         return yield* opFailed(
           `This machine has not linked ${request.caller.label} back, so it cannot confirm who is asking. On ${request.caller.label}, use Settings, Connections, Agent machines, Add machine with "Let that machine reach this one too" on, or "Let this machine reach ${request.caller.label}" on its row.`,
+          true,
         );
       }
       if (wasAccepted(machine.id, request.requestId, DateTime.toEpochMillis(yield* DateTime.now))) {
@@ -651,12 +687,16 @@ export const make = Effect.gen(function* () {
         .pipe(
           Effect.mapError((error) =>
             opFailed(
-              `Could not confirm with ${machine.label} that it sent this request, so nothing was done: ${error.detail}`,
+              `Could not confirm with ${machine.label} that it sent this request, so nothing was sent or done: ${error.detail}`,
+              true,
             ),
           ),
         );
       if (!answer.sent) {
-        return yield* opFailed(`${machine.label} did not send this request, so nothing was done.`);
+        return yield* opFailed(
+          `${machine.label} did not send this request, so nothing was done.`,
+          true,
+        );
       }
       // Spent only once confirmed: a link back that relinks first confirms again over the new link.
       const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
@@ -706,6 +746,7 @@ export const make = Effect.gen(function* () {
               error.message.length > 0
                 ? error.message
                 : "The operation failed on the linked machine.",
+            ...("unsent" in error && error.unsent === true ? { unsent: true as const } : {}),
           }),
         ),
         Effect.catchDefect((defect) =>

@@ -1,5 +1,5 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { EnvironmentId } from "@t3tools/contracts";
+import type { AssistantAskCard } from "@cp/client-runtime/state/assistant-home";
+import { EnvironmentId } from "@cp/contracts";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";
@@ -20,6 +20,10 @@ vi.mock("../../components/AppText", () => ({
   AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
 }));
 vi.mock("../../components/ProjectFavicon", () => ({ ProjectFavicon: () => null }));
+vi.mock("../../components/FoundationSurfaces", () => ({
+  PillButton: () => null,
+  RaisedCard: () => null,
+}));
 vi.mock("./NeedsYouList", () => ({ AssistantSectionHeader: () => null }));
 
 it("starts both single and fan-out asks folded, even with an answer", () => {
@@ -58,14 +62,9 @@ it("starts both single and fan-out asks folded, even with an answer", () => {
     />,
   );
   expect(html.match(/aria-expanded="false"/g)).toHaveLength(2);
-  for (const label of [
-    "Asked App",
-    "Waiting",
-    "Check build",
-    "Asked 2 coordinators",
-    "1 answered",
-    "Check clients",
-  ])
+  for (const label of ["Asked App", "Waiting", "Asked 2 coordinators", "1 answered"])
     expect(html).toContain(label);
+  // Folded, an ask is the one gray line; its question shows once opened.
+  expect(html).not.toContain("Check build");
   expect(markdown).not.toHaveBeenCalled();
 });

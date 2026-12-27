@@ -1,5 +1,5 @@
 // @effect-diagnostics globalDate:off - the engine under test takes a plain clock.
-import type { Task, TaskIntent, TaskSyncSubscription } from "@t3tools/contracts";
+import type { Task, TaskIntent, TaskSyncSubscription } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -671,6 +671,42 @@ describe("TaskSyncEngine", () => {
     expect(state().outbox.tasks.done?.status).toBe("completed");
     expect((await engine.status()).state).toBe("unavailable");
     expect(await setup(null).engine.onLocalTask("private", localTask("private"))).toBe(false);
+  });
+
+  it("starts a fresh sync only after the sync already in flight finishes", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1" });
+    const { engine, local } = setup(cloud);
+    await engine.verify("n@example.com", "123456");
+    await engine.onLocalTask("t1", { ...local.tasks[0]!, title: "Edited" });
+    let releasePush = () => {};
+    const pushGate = new Promise<void>((resolve) => {
+      releasePush = resolve;
+    });
+    let markPushStarted = () => {};
+    const pushStarted = new Promise<void>((resolve) => {
+      markPushStarted = resolve;
+    });
+    cloud.duringPush = async () => {
+      cloud.duringPush = null;
+      markPushStarted();
+      await pushGate;
+    };
+    const inFlight = engine.sync();
+    await pushStarted;
+    const pullsBeforeFresh = cloud.changeCalls;
+    let freshFinished = false;
+    const fresh = engine.syncFresh().then(() => {
+      freshFinished = true;
+    });
+    await engine.status();
+    expect(freshFinished).toBe(false);
+    expect(cloud.changeCalls).toBe(pullsBeforeFresh);
+    releasePush();
+    await Promise.all([inFlight, fresh]);
+    expect(freshFinished).toBe(true);
+    // The in-flight sync pulls once, then the fresh sync pulls again on its own.
+    expect(cloud.changeCalls).toBeGreaterThanOrEqual(pullsBeforeFresh + 2);
   });
 
   it("keeps a newer deletion of the same task through an in-flight push echo", async () => {

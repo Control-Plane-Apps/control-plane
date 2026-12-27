@@ -1,23 +1,31 @@
 import {
   DEFAULT_PEER_MESSAGE_LIMITS,
   MAX_PEER_MESSAGES,
+  MAX_PEER_MESSAGES_PER_SENDER,
   type PeerMessageLimits,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useId, useState } from "react";
-import { Button } from "../ui/button";
-import { Input } from "../ui/input";
+import { SettingsNumberInput, SettingsTextButton } from "./SettingsControls";
+
+const LEGACY_MAX_TOTAL = 100;
 
 function fields(value: PeerMessageLimits = DEFAULT_PEER_MESSAGE_LIMITS) {
   return { total: String(value.total), perSender: String(value.perSender) };
 }
 
 export function ProjectPeerLimits({
+  maxTotal = LEGACY_MAX_TOTAL,
   value,
   save,
 }: {
+  maxTotal: number | undefined;
   value: PeerMessageLimits | undefined;
   save: (next: PeerMessageLimits | null) => Promise<boolean>;
 }) {
+  const maxima = {
+    total: Math.min(maxTotal, MAX_PEER_MESSAGES),
+    perSender: MAX_PEER_MESSAGES_PER_SENDER,
+  };
   const errorId = useId();
   const [draft, setDraft] = useState(() => fields(value));
   const [saving, setSaving] = useState(false);
@@ -26,10 +34,11 @@ export function ProjectPeerLimits({
   const changed = draft.total !== current.total || draft.perSender !== current.perSender;
   const total = Number(draft.total);
   const perSender = Number(draft.perSender);
-  const invalid = Object.values(draft).some(
-    (text) => !/^\d+$/.test(text) || Number(text) < 1 || Number(text) > MAX_PEER_MESSAGES,
-  )
-    ? `Enter whole numbers from 1 to ${MAX_PEER_MESSAGES}.`
+  const invalid = (["total", "perSender"] as const).some((key) => {
+    const text = draft[key];
+    return !/^\d+$/.test(text) || Number(text) < 1 || Number(text) > maxima[key];
+  })
+    ? `Enter whole numbers from 1 to ${maxima.total} total and 1 to ${maxima.perSender} per sender.`
     : perSender > total
       ? "Per sender cannot exceed the total."
       : null;
@@ -47,28 +56,45 @@ export function ProjectPeerLimits({
       setSaving(false);
     }
   }
+  const submitIfValid = () => {
+    if (!invalid && changed) void commit({ total, perSender });
+  };
+  // Settings-Project: "Total" and "Per sender" muted labels inline with 48px
+  // number pills. Saves on Enter or when focus leaves both fields.
   return (
     <form
-      className="flex flex-col gap-1.5"
+      className="flex flex-col items-end gap-1.5"
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (!invalid && changed) void commit({ total, perSender });
+        submitIfValid();
+      }}
+      onBlur={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        submitIfValid();
       }}
     >
-      <div className="flex flex-wrap items-end gap-2">
+      <div className="flex flex-wrap items-center justify-end gap-2.5">
+        {value || changed ? (
+          <SettingsTextButton
+            type="button"
+            disabled={saving || (!value && !changed)}
+            onClick={() => void commit(null)}
+          >
+            Reset
+          </SettingsTextButton>
+        ) : null}
         {(["total", "perSender"] as const).map((key) => (
-          <label key={key} className="flex flex-col gap-1 text-xs">
-            {key === "total" ? "Total" : "Per sender"}
-            <Input
+          <label key={key} className="flex items-center gap-2.5">
+            <span className="text-[13px] text-settings-muted">
+              {key === "total" ? "Total" : "Per sender"}
+            </span>
+            <SettingsNumberInput
               nativeInput
-              type="number"
-              inputMode="numeric"
+              width="narrow"
+              aria-label={key === "total" ? "Total" : "Per sender"}
               min={1}
-              max={MAX_PEER_MESSAGES}
-              step={1}
-              size="sm"
-              className="w-20"
+              max={maxima[key]}
               disabled={saving}
               value={draft[key]}
               aria-invalid={!!invalid}
@@ -77,24 +103,22 @@ export function ProjectPeerLimits({
                 setDraft({ ...draft, [key]: event.currentTarget.value });
                 setFailed(false);
               }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  submitIfValid();
+                }
+              }}
             />
           </label>
         ))}
-        <Button size="sm" type="submit" disabled={saving || !!invalid || !changed}>
-          Save
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          type="button"
-          disabled={saving || (!value && !changed)}
-          onClick={() => void commit(null)}
-        >
-          Reset
-        </Button>
       </div>
       {error && (
-        <p id={errorId} role="alert" className="text-xs text-destructive">
+        <p
+          id={errorId}
+          role="alert"
+          className="max-w-80 text-right text-[13px] leading-[18px] text-destructive"
+        >
           {error}
         </p>
       )}

@@ -42,3 +42,45 @@ it("requires matching staged, unstaged and untracked bytes in a prepared checkou
     await NodeFSP.rm(base, { recursive: true, force: true });
   }
 });
+
+it("rejects a stale or ambiguous fork origin even when upstream and HEAD stay fixed", async () => {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cp-fork-"));
+  const git = (...args: string[]) => NodeChildProcess.execFileSync("git", args, { cwd: root });
+  const remoteUrl = "https://github.com/example/parent.git";
+  const proof = () =>
+    workspaceFingerprint(
+      root,
+      {
+        canonicalKey: "github.com/example/parent",
+        moveOriginKey: "github.com/example/fork",
+        locator: { source: "git-remote", remoteName: "upstream", remoteUrl },
+      },
+      false,
+      false,
+      true,
+    );
+  try {
+    git("init", "-q", "-b", "main");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "initial",
+    );
+    git("remote", "add", "upstream", remoteUrl);
+    git("remote", "add", "origin", "git@github.com:example/fork.git");
+    expect((await proof()).branch).toBe("main");
+    git("remote", "set-url", "--add", "origin", "https://github.com/other/fork.git");
+    await expect(proof()).rejects.toThrow("origin");
+    git("remote", "remove", "origin");
+    await expect(proof()).rejects.toThrow("origin");
+    git("remote", "add", "origin", "https://github.com/other/fork.git");
+    await expect(proof()).rejects.toThrow("origin");
+  } finally {
+    await NodeFSP.rm(root, { recursive: true, force: true });
+  }
+});

@@ -6,7 +6,7 @@ import {
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadStreamItem,
   type ThreadId as ThreadIdType,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -23,18 +23,19 @@ import { connectionProjectionPhase } from "../connection/model.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
-import { subscribeDynamic } from "../rpc/client.ts";
+import { expectedFailureRetryDelay, subscribeDynamic } from "../rpc/client.ts";
 import { ThreadSnapshotLoader, type ThreadSnapshotWindow } from "./threadSnapshotHttp.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { applyThreadDetailEvent } from "./threadReducer.ts";
-import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
-import { followStreamInEnvironment } from "./runtime.ts";
+import { MAX_INACTIVE_THREAD_SNAPSHOTS, THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
+import { createEnvironmentCommand, followStreamInEnvironment } from "./runtime.ts";
 import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadPageState,
   type EnvironmentThreadState,
   type EnvironmentThreadStatus,
 } from "./threadState.ts";
+import { saveMissingThreadCopies } from "./threadWarmup.ts";
 
 function statusWithoutLiveData(data: Option.Option<OrchestrationThread>): EnvironmentThreadStatus {
   return Option.isSome(data) ? "cached" : "empty";
@@ -59,6 +60,46 @@ function pageStateFromSnapshot(
         hasMore: page.hasMore,
         loadingOlder: false,
       });
+}
+
+function mergeOlderPageIntoThread(
+  loaded: OrchestrationThread,
+  older: OrchestrationThread,
+): OrchestrationThread {
+  const mergeById = <T extends { readonly id: string }>(
+    olderRows: ReadonlyArray<T>,
+    loadedRows: ReadonlyArray<T>,
+  ): ReadonlyArray<T> => {
+    const seen = new Set(loadedRows.map((row) => row.id));
+    return [...olderRows.filter((row) => !seen.has(row.id)), ...loadedRows];
+  };
+  const seenCheckpoints = new Set(loaded.checkpoints.map((row) => row.turnId));
+  return {
+    // Thread metadata stays the loaded (newer) snapshot's; only the
+    // windowed collections gain rows from the older page.
+    ...loaded,
+    messages: mergeById(older.messages, loaded.messages),
+    activities: mergeById(older.activities, loaded.activities),
+    proposedPlans: mergeById(older.proposedPlans, loaded.proposedPlans),
+    checkpoints: [
+      ...older.checkpoints.filter((row) => !seenCheckpoints.has(row.turnId)),
+      ...loaded.checkpoints,
+    ],
+  };
+}
+
+interface StagedThreadCatchUp {
+  readonly data: Option.Option<OrchestrationThread>;
+  readonly page: Option.Option<EnvironmentThreadPageState> | "keep";
+  readonly sequence: number;
+  /** Saved with its own page: a newer cursor would skip the turns in between. */
+  readonly persistable:
+    | {
+        readonly thread: OrchestrationThread;
+        readonly sequence: number;
+        readonly page: Option.Option<EnvironmentThreadPageState>;
+      }
+    | undefined;
 }
 
 interface ThreadOlderTurnRequestRegistry {
@@ -102,7 +143,7 @@ const defaultOlderTurnRequestRegistry = makeThreadOlderTurnRequestRegistry();
  * the apps get working wiring without providing anything.
  */
 class ThreadOlderTurnRequests extends Context.Reference<ThreadOlderTurnRequestRegistry>(
-  "@t3tools/client-runtime/state/threads/ThreadOlderTurnRequests",
+  "@cp/client-runtime/state/threads/ThreadOlderTurnRequests",
   { defaultValue: () => defaultOlderTurnRequestRegistry },
 ) {}
 
@@ -126,6 +167,11 @@ function formatThreadError(cause: Cause.Cause<unknown>): string {
     : "Could not synchronize the thread.";
 }
 
+/**
+ * Whether live updates should write this thread to the cache. Streaming would
+ * otherwise rewrite the whole thread every debounce window, so a running turn
+ * is saved only when it is first loaded and when it is left.
+ */
 function shouldPersistThread(thread: OrchestrationThread): boolean {
   const status = thread.session?.status;
   return status !== "starting" && status !== "running";
@@ -160,9 +206,9 @@ function matchesThreadSnapshot(
 
 // A retained "live" state stays live: the cursor resume that follows only
 // replays what the thread missed, and on servers that send the completion
-// marker the first replayed event moves the status to "synchronizing" on its
-// own. Downgrading here would flash a sync label on every return to a
-// recently viewed thread.
+// marker catch-up items are staged in memory until the marker commits them
+// atomically as live. Downgrading here would flash a sync label on every
+// return to a recently viewed thread.
 function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
   return {
     ...value,
@@ -228,6 +274,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   };
   if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
   const awaitingCompletion = yield* Ref.make(false);
+  // While awaitingCompletion is true (before the server sends the terminal
+  // `synchronized` marker), stage catch-up snapshots/events in memory without
+  // publishing intermediate SubscriptionRef updates to UI subscribers.
+  const stagedCatchUp = yield* Ref.make<StagedThreadCatchUp | null>(null);
   // Bumped whenever loaded history may have been rewritten out from under an
   // in-flight older-page fetch (snapshot replacement, revert, deletion). A
   // page response captured under an older epoch is discarded, not merged.
@@ -312,53 +362,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     Effect.forkScoped,
   );
 
-  const setConnecting = SubscriptionRef.update(state, (current) =>
-    current.status === "deleted" || Option.isSome(current.error)
-      ? current
-      : {
-          ...current,
-          status: "synchronizing" as const,
-          error: Option.none(),
-        },
-  );
-  const setReady = SubscriptionRef.update(state, (current) =>
-    current.status === "live" || current.status === "deleted" || Option.isSome(current.error)
-      ? current
-      : {
-          ...current,
-          status: "synchronizing" as const,
-          error: Option.none(),
-        },
-  );
-  const setDisconnected = Effect.gen(function* () {
-    yield* Ref.set(awaitingCompletion, false);
-    // The capability belongs to the session that advertised it. During a
-    // reconnect, a new prepared connection can exist before the new session's
-    // config arrives; leaving the old value would let loadOlderTurns send
-    // window parameters to a server that may not accept them (review
-    // finding). makeSubscribeInput re-sets it from the next session's config.
-    yield* Ref.set(paginationSupported, false);
-    yield* Ref.set(reasoningMessagesSupported, false);
-    yield* SubscriptionRef.update(state, (current) => ({
-      ...current,
-      status: current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
-    }));
-  });
-  const setStreamError = (message: string) =>
-    Ref.set(awaitingCompletion, false).pipe(
-      Effect.andThen(
-        SubscriptionRef.update(state, (current) => ({
-          ...current,
-          status:
-            current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
-          error: Option.some(message),
-        })),
-      ),
-    );
-
   const offerThreadPersistence = Effect.fn("EnvironmentThreadState.offerThreadPersistence")(
-    function* (thread: OrchestrationThread, snapshotSequence: number) {
-      const currentPage = yield* SubscriptionRef.get(state).pipe(Effect.map((value) => value.page));
+    function* (
+      thread: OrchestrationThread,
+      snapshotSequence: number,
+      currentPage: Option.Option<EnvironmentThreadPageState>,
+    ) {
       yield* Queue.offer(persistence, {
         snapshotSequence,
         thread,
@@ -379,35 +388,101 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     },
   );
 
-  const setThread = Effect.fn("EnvironmentThreadState.setThread")(function* (
-    thread: OrchestrationThread,
-    // "keep" preserves the current page state (live events touch only loaded
-    // recent turns); a snapshot or merged page passes its own page state.
-    page: Option.Option<EnvironmentThreadPageState> | "keep",
-  ) {
-    const waiting = yield* Ref.get(awaitingCompletion);
-    yield* SubscriptionRef.update(state, (current) => ({
-      data: Option.some(thread),
-      // Buffered values from the failed attempt can still arrive after its error.
-      status: Option.isSome(current.error)
-        ? ("cached" as const)
-        : waiting
-          ? ("synchronizing" as const)
-          : ("live" as const),
-      error: current.error,
-      page: page === "keep" ? current.page : page,
-    }));
-    // Active threads can update many times per second and retain large tool
-    // payloads. The server remains the source of truth while a turn is active;
-    // persist once it settles so cache encoding stays off the streaming path.
-    if (shouldPersistThread(thread)) {
-      const snapshotSequence = yield* SubscriptionRef.get(lastSequence);
-      yield* offerThreadPersistence(thread, snapshotSequence);
-    }
+  const flushStagedLocked = Effect.fn("EnvironmentThreadState.flushStagedLocked")(
+    function* (options: {
+      readonly mode: "disconnected" | "error" | "keep";
+      readonly error?: string;
+    }) {
+      const staged = yield* Ref.get(stagedCatchUp);
+      yield* Ref.set(stagedCatchUp, null);
+      yield* Ref.set(awaitingCompletion, false);
+      if (staged === null) {
+        if (options.mode === "disconnected") {
+          yield* SubscriptionRef.update(state, (current) => ({
+            ...current,
+            status:
+              current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
+          }));
+        } else if (options.mode === "error") {
+          yield* SubscriptionRef.update(state, (current) => ({
+            ...current,
+            status:
+              current.status === "deleted" ? current.status : statusWithoutLiveData(current.data),
+            error: Option.some(options.error!),
+          }));
+        }
+        return;
+      }
+      const committedState = yield* SubscriptionRef.get(state);
+      const contentChanged = staged.data !== committedState.data || staged.page !== "keep";
+      yield* SubscriptionRef.update(state, (current) => {
+        if (current.status === "deleted") return current;
+        const nextData = Option.isSome(staged.data) ? staged.data : current.data;
+        const nextPage = staged.page === "keep" ? current.page : staged.page;
+        const nextError = options.mode === "error" ? Option.some(options.error!) : current.error;
+        const nextStatus =
+          options.mode === "disconnected" || options.mode === "error"
+            ? statusWithoutLiveData(nextData)
+            : current.status;
+        return {
+          ...current,
+          data: nextData,
+          page: nextPage,
+          status: nextStatus,
+          error: nextError,
+        };
+      });
+      yield* SubscriptionRef.set(lastSequence, staged.sequence);
+      if (contentChanged && Option.isSome(staged.data)) {
+        const finalPage = (yield* SubscriptionRef.get(state)).page;
+        if (shouldPersistThread(staged.data.value)) {
+          yield* offerThreadPersistence(staged.data.value, staged.sequence, finalPage);
+        } else if (staged.persistable !== undefined) {
+          yield* offerThreadPersistence(
+            staged.persistable.thread,
+            staged.persistable.sequence,
+            staged.persistable.page,
+          );
+        }
+      }
+      yield* remember;
+    },
+  );
+
+  const setConnecting = SubscriptionRef.update(state, (current) =>
+    current.status === "deleted" || Option.isSome(current.error)
+      ? current
+      : {
+          ...current,
+          status: "synchronizing" as const,
+          error: Option.none(),
+        },
+  );
+  const setReady = SubscriptionRef.update(state, (current) =>
+    current.status === "live" || current.status === "deleted" || Option.isSome(current.error)
+      ? current
+      : {
+          ...current,
+          status: "synchronizing" as const,
+          error: Option.none(),
+        },
+  );
+  const setDisconnected = Effect.gen(function* () {
+    // The capability belongs to the session that advertised it. During a
+    // reconnect, a new prepared connection can exist before the new session's
+    // config arrives; leaving the old value would let loadOlderTurns send
+    // window parameters to a server that may not accept them (review
+    // finding). makeSubscribeInput re-sets it from the next session's config.
+    yield* Ref.set(paginationSupported, false);
+    yield* Ref.set(reasoningMessagesSupported, false);
+    yield* applyLock.withPermits(1)(flushStagedLocked({ mode: "disconnected" }));
   });
+  const setStreamError = (message: string) =>
+    applyLock.withPermits(1)(flushStagedLocked({ mode: "error", error: message }));
 
   const setDeleted = Effect.fn("EnvironmentThreadState.setDeleted")(function* () {
     yield* Ref.set(awaitingCompletion, false);
+    yield* Ref.set(stagedCatchUp, null);
     yield* Ref.update(historyEpoch, (epoch) => epoch + 1);
     yield* SubscriptionRef.set(state, {
       data: Option.none(),
@@ -430,148 +505,271 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     );
   });
 
-  // Body of applyItem, running under applyLock.
-  const applyItemLocked = Effect.fn("EnvironmentThreadState.applyItemLocked")(function* (
-    item: OrchestrationThreadStreamItem,
+  // Seeds an empty (cold-cache) thread immediately from the initial HTTP
+  // snapshot so the UI can paint right away while the WS subscription catches
+  // up in memory.
+  const seedHttpSnapshot = Effect.fn("EnvironmentThreadState.seedHttpSnapshot")(function* (
+    snapshot: OrchestrationThreadDetailSnapshot,
   ) {
-    if (item.kind === "synchronized") {
-      yield* Ref.set(awaitingCompletion, false);
-      yield* SubscriptionRef.update(state, (current) =>
-        Option.isSome(current.data) && current.status !== "deleted" && Option.isNone(current.error)
-          ? { ...current, status: "live" as const, resumePending: false, error: Option.none() }
-          : current,
-      );
-      return;
-    }
-
-    if (item.kind === "snapshot") {
-      // A fresh snapshot replaces all loaded history, including older
-      // pages: a turn reverted while disconnected would otherwise survive
-      // in the preserved history with no event left to remove it. The
-      // epoch bump discards any older-page fetch racing this snapshot.
-      yield* Ref.update(historyEpoch, (epoch) => epoch + 1);
-      // A parked response must not clear loadingOlder on a request started
-      // from the replacement snapshot's cursor.
-      yield* Ref.set(pendingOlderPage, null);
-      yield* SubscriptionRef.set(lastSequence, item.snapshot.snapshotSequence);
-      yield* setThread(item.snapshot.thread, pageStateFromSnapshot(item.snapshot.page));
-      return;
-    }
-
-    const sequence = yield* SubscriptionRef.get(lastSequence);
-    if (item.event.sequence <= sequence) {
-      return;
-    }
-    yield* SubscriptionRef.set(lastSequence, item.event.sequence);
-
-    const current = yield* SubscriptionRef.get(state);
-    if (Option.isNone(current.data)) {
-      if (item.event.type === "thread.deleted") {
-        yield* setDeleted();
-      }
-      return;
-    }
-    if (item.event.type === "thread.reverted") {
-      // A revert rewrites loaded history (whole turns disappear), so an
-      // older-page fetch in flight may straddle the removed range; the epoch
-      // bump discards it. The stored page cursor stays valid: cursors are an
-      // (anchor, turnId) keyset derived from event content, which survives
-      // the revert projector's row rewrite, so no refresh is needed — the
-      // revert reducer's turn filtering fully handles loaded history.
-      yield* Ref.update(historyEpoch, (epoch) => epoch + 1);
-    }
-    const result = applyThreadDetailEvent(current.data.value, item.event);
-    if (result.kind === "updated") {
-      yield* setThread(result.thread, "keep");
-    } else if (result.kind === "deleted") {
-      yield* setDeleted();
-    }
-    // The event may have advanced the live state past a parked page's
-    // watermark; merge it as soon as that happens.
-    yield* tryMergePendingOlderPage();
-  });
-
-  // Merges a parked older page once the live state has caught up to the
-  // page's thread watermark, or discards it if history was rewritten
-  // (epoch advanced) while it waited. Must run under applyLock.
-  const tryMergePendingOlderPage = Effect.fn("EnvironmentThreadState.tryMergePendingOlderPage")(
-    function* () {
-      const pending = yield* Ref.get(pendingOlderPage);
-      if (pending === null) {
-        return;
-      }
-      const epochNow = yield* Ref.get(historyEpoch);
-      if (epochNow !== pending.epoch) {
+    yield* applyLock.withPermits(1)(
+      Effect.gen(function* () {
+        const waiting = yield* Ref.get(awaitingCompletion);
+        const page = pageStateFromSnapshot(snapshot.page);
+        yield* Ref.update(historyEpoch, (epoch) => epoch + 1);
         yield* Ref.set(pendingOlderPage, null);
-        yield* SubscriptionRef.update(state, (value) => ({
-          ...value,
-          page: Option.map(value.page, (existing) => ({ ...existing, loadingOlder: false })),
+        yield* Ref.set(stagedCatchUp, null);
+        yield* SubscriptionRef.update(state, (current) => ({
+          data: Option.some(snapshot.thread),
+          status: Option.isSome(current.error)
+            ? ("cached" as const)
+            : waiting
+              ? ("synchronizing" as const)
+              : ("live" as const),
+          error: current.error,
+          page,
         }));
-        return;
-      }
-      const watermark = pending.snapshot.page?.threadSequence;
-      const loadedSequence = yield* SubscriptionRef.get(lastSequence);
-      if (watermark !== undefined && watermark > loadedSequence) {
-        return;
-      }
-      yield* Ref.set(pendingOlderPage, null);
-      yield* mergeOlderPage(pending.snapshot);
-    },
-  );
-
-  const applyItem = Effect.fn("EnvironmentThreadState.applyItem")(function* (
-    item: OrchestrationThreadStreamItem,
-  ) {
-    yield* applyLock.withPermits(1)(applyItemLocked(item).pipe(Effect.andThen(remember)));
+        yield* SubscriptionRef.set(lastSequence, snapshot.snapshotSequence);
+        // Also while a turn runs: a busy thread may not settle for hours, and
+        // without a saved copy its next open waits on the server.
+        yield* offerThreadPersistence(snapshot.thread, snapshot.snapshotSequence, page);
+        yield* remember;
+      }),
+    );
   });
 
+  // Stage catch-up snapshots/events in memory while awaitingCompletion is true
+  // and commit the final caught-up thread + `live` status in one atomic
+  // SubscriptionRef write when `synchronized` arrives. Live batches also apply
+  // in a single SubscriptionRef write per transport chunk.
   const applyItems = Effect.fn("EnvironmentThreadState.applyItems")(function* (
     items: ReadonlyArray<OrchestrationThreadStreamItem>,
   ) {
     yield* applyLock.withPermits(1)(
       Effect.gen(function* () {
-        const current = yield* SubscriptionRef.get(state);
-        if (
-          Option.isNone(current.data) ||
-          (yield* Ref.get(pendingOlderPage)) !== null ||
-          items.some(
-            (item) =>
-              item.kind === "snapshot" ||
-              (item.kind === "event" &&
-                (item.event.type === "thread.reverted" || item.event.type === "thread.deleted")),
-          )
-        ) {
-          for (const item of items) {
-            yield* applyItemLocked(item);
-            yield* remember;
+        const committedState = yield* SubscriptionRef.get(state);
+        const committedSequence = yield* SubscriptionRef.get(lastSequence);
+        const existingStaged = yield* Ref.get(stagedCatchUp);
+        let waiting = yield* Ref.get(awaitingCompletion);
+        let data = existingStaged !== null ? existingStaged.data : committedState.data;
+        let page: Option.Option<EnvironmentThreadPageState> | "keep" =
+          existingStaged !== null ? existingStaged.page : "keep";
+        let sequence = existingStaged !== null ? existingStaged.sequence : committedSequence;
+        // Retain the last settled state even if the next turn starts before
+        // this catch-up/batch publishes. Its cursor must describe that settled content.
+        let persistable = existingStaged?.persistable;
+        let sawSynchronized = false;
+        let deleted = false;
+
+        for (let index = 0; index < items.length; index++) {
+          const item = items[index]!;
+          if (item.kind === "synchronized") {
+            waiting = false;
+            sawSynchronized = true;
+            continue;
+          }
+          if (item.kind === "snapshot") {
+            // A fresh snapshot replaces all loaded history, including older
+            // pages: a turn reverted while disconnected would otherwise survive
+            // in the preserved history with no event left to remove it. The
+            // epoch bump discards any older-page fetch racing this snapshot.
+            yield* Ref.update(historyEpoch, (epoch) => epoch + 1);
+            // A parked response must not clear loadingOlder on a request started
+            // from the replacement snapshot's cursor.
+            yield* Ref.set(pendingOlderPage, null);
+            sequence = item.snapshot.snapshotSequence;
+            data = Option.some(item.snapshot.thread);
+            page = pageStateFromSnapshot(item.snapshot.page);
+            deleted = false;
+            persistable = { thread: item.snapshot.thread, sequence, page };
+            continue;
+          }
+
+          if (item.event.sequence <= sequence) {
+            continue;
+          }
+          let event = item.event;
+          sequence = event.sequence;
+
+          if (Option.isNone(data)) {
+            if (event.type === "thread.deleted") {
+              deleted = true;
+              waiting = false;
+              page = Option.none();
+              persistable = undefined;
+              yield* Ref.set(pendingOlderPage, null);
+            }
+            continue;
+          }
+
+          if (event.type === "thread.reverted") {
+            // A revert rewrites loaded history (whole turns disappear), so an
+            // older-page fetch in flight may straddle the removed range; the epoch
+            // bump discards it. The stored page cursor stays valid: cursors are an
+            // (anchor, turnId) keyset derived from event content, which survives
+            // the revert projector's row rewrite, so no refresh is needed; the
+            // revert reducer's turn filtering fully handles loaded history.
+            yield* Ref.update(historyEpoch, (epoch) => epoch + 1);
+          }
+
+          // Coalesce consecutive streaming message deltas for the same message
+          // inside a single stream chunk so bursts allocate one message + array
+          // instead of N intermediate thread graphs. Skip coalescing across a
+          // parked older page's watermark so the page merges at the exact cursor.
+          const pendingBefore = yield* Ref.get(pendingOlderPage);
+          const pendingWatermark = pendingBefore?.snapshot.page?.threadSequence;
+          if (
+            event.type === "thread.message-sent" &&
+            event.payload.streaming &&
+            (pendingBefore === null ||
+              (pendingWatermark !== undefined && sequence < pendingWatermark))
+          ) {
+            let mergedText = event.payload.text;
+            let lastMerged = event;
+            let nextIndex = index + 1;
+            while (nextIndex < items.length) {
+              const nextItem = items[nextIndex]!;
+              if (
+                nextItem.kind !== "event" ||
+                nextItem.event.sequence <= sequence ||
+                (pendingWatermark !== undefined && nextItem.event.sequence >= pendingWatermark) ||
+                nextItem.event.type !== "thread.message-sent" ||
+                !nextItem.event.payload.streaming ||
+                nextItem.event.payload.messageId !== event.payload.messageId ||
+                nextItem.event.payload.role !== event.payload.role ||
+                nextItem.event.payload.turnId !== event.payload.turnId
+              ) {
+                break;
+              }
+              sequence = nextItem.event.sequence;
+              mergedText += nextItem.event.payload.text;
+              lastMerged = nextItem.event;
+              nextIndex += 1;
+            }
+            if (nextIndex > index + 1) {
+              event = {
+                ...lastMerged,
+                payload: {
+                  ...lastMerged.payload,
+                  text: mergedText,
+                  createdAt: event.payload.createdAt,
+                },
+              };
+              index = nextIndex - 1;
+            }
+          }
+
+          const result = applyThreadDetailEvent(data.value, event);
+          if (result.kind === "updated") {
+            data = Option.some(result.thread);
+            if (shouldPersistThread(result.thread)) {
+              persistable = {
+                thread: result.thread,
+                sequence,
+                page: page === "keep" ? committedState.page : page,
+              };
+            }
+          } else if (result.kind === "deleted") {
+            deleted = true;
+            waiting = false;
+            data = Option.none();
+            page = Option.none();
+            persistable = undefined;
+            yield* Ref.set(pendingOlderPage, null);
+            continue;
+          }
+
+          // The event may have advanced the working state past a parked page's
+          // watermark (or rewritten its epoch via revert); resolve it now so
+          // subsequent events in the same batch see the merged history.
+          const pending = yield* Ref.get(pendingOlderPage);
+          if (pending !== null) {
+            const epochNow = yield* Ref.get(historyEpoch);
+            if (epochNow !== pending.epoch) {
+              yield* Ref.set(pendingOlderPage, null);
+              const basePage = page === "keep" ? committedState.page : page;
+              page = Option.map(basePage, (existing) => ({ ...existing, loadingOlder: false }));
+            } else {
+              const watermark = pending.snapshot.page?.threadSequence;
+              if (watermark === undefined || watermark <= sequence) {
+                yield* Ref.set(pendingOlderPage, null);
+                if (Option.isSome(data)) {
+                  const merged = mergeOlderPageIntoThread(data.value, pending.snapshot.thread);
+                  data = Option.some(merged);
+                  page = pageStateFromSnapshot(pending.snapshot.page);
+                  if (shouldPersistThread(merged)) {
+                    persistable = { thread: merged, sequence, page };
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (deleted) {
+          yield* Ref.set(stagedCatchUp, null);
+          yield* SubscriptionRef.set(lastSequence, sequence);
+          yield* setDeleted();
+          return;
+        }
+
+        if (waiting) {
+          yield* Ref.set(awaitingCompletion, true);
+          if (
+            existingStaged !== null ||
+            data !== committedState.data ||
+            page !== "keep" ||
+            sequence !== committedSequence
+          ) {
+            yield* Ref.set(stagedCatchUp, {
+              data,
+              page,
+              sequence,
+              persistable,
+            });
           }
           return;
         }
 
-        let thread = current.data.value;
-        let sequence = yield* SubscriptionRef.get(lastSequence);
-        let synchronized = false;
-        // Retain the last settled state even if the next turn starts before
-        // this batch publishes. Its cursor must describe that settled content.
-        let persistable: { thread: OrchestrationThread; sequence: number } | undefined;
-        for (const item of items) {
-          if (item.kind === "synchronized") {
-            synchronized = true;
-          } else if (item.kind === "event" && item.event.sequence > sequence) {
-            sequence = item.event.sequence;
-            const result = applyThreadDetailEvent(thread, item.event);
-            if (result.kind === "updated") {
-              thread = result.thread;
-              if (shouldPersistThread(thread)) persistable = { thread, sequence };
-            }
+        yield* Ref.set(awaitingCompletion, false);
+        yield* Ref.set(stagedCatchUp, null);
+        const contentChanged = data !== committedState.data || page !== "keep";
+        const shouldFlipLive =
+          sawSynchronized &&
+          Option.isSome(data) &&
+          committedState.status !== "deleted" &&
+          Option.isNone(committedState.error);
+
+        if (contentChanged || shouldFlipLive) {
+          yield* SubscriptionRef.update(state, (current) => {
+            if (current.status === "deleted") return current;
+            if (Option.isNone(data)) return current;
+            const hasError = Option.isSome(current.error);
+            const nextPage = page === "keep" ? current.page : page;
+            return {
+              data,
+              // Buffered values from the failed attempt can still arrive after its error.
+              status: hasError ? ("cached" as const) : ("live" as const),
+              ...(sawSynchronized && !hasError ? { resumePending: false } : {}),
+              error: current.error,
+              page: nextPage,
+            };
+          });
+        }
+        if (sequence !== committedSequence) {
+          yield* SubscriptionRef.set(lastSequence, sequence);
+        }
+        if (contentChanged && Option.isSome(data)) {
+          const finalPage = (yield* SubscriptionRef.get(state)).page;
+          if (shouldPersistThread(data.value)) {
+            yield* offerThreadPersistence(data.value, sequence, finalPage);
+          } else if (persistable !== undefined) {
+            yield* offerThreadPersistence(
+              persistable.thread,
+              persistable.sequence,
+              persistable.page,
+            );
           }
         }
-        yield* SubscriptionRef.set(lastSequence, sequence);
-        if (thread !== current.data.value) yield* setThread(thread, "keep");
-        if (persistable !== undefined && !shouldPersistThread(thread)) {
-          yield* offerThreadPersistence(persistable.thread, persistable.sequence);
-        }
-        if (synchronized) yield* applyItemLocked({ kind: "synchronized" });
         yield* remember;
       }),
     );
@@ -592,28 +790,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       if (Option.isNone(value.data)) {
         return value;
       }
-      const loaded = value.data.value;
-      const older = snapshot.thread;
-      const mergeById = <T extends { readonly id: string }>(
-        olderRows: ReadonlyArray<T>,
-        loadedRows: ReadonlyArray<T>,
-      ): ReadonlyArray<T> => {
-        const seen = new Set(loadedRows.map((row) => row.id));
-        return [...olderRows.filter((row) => !seen.has(row.id)), ...loadedRows];
-      };
-      const seenCheckpoints = new Set(loaded.checkpoints.map((row) => row.turnId));
-      merged = {
-        // Thread metadata stays the loaded (newer) snapshot's; only the
-        // windowed collections gain rows from the older page.
-        ...loaded,
-        messages: mergeById(older.messages, loaded.messages),
-        activities: mergeById(older.activities, loaded.activities),
-        proposedPlans: mergeById(older.proposedPlans, loaded.proposedPlans),
-        checkpoints: [
-          ...older.checkpoints.filter((row) => !seenCheckpoints.has(row.turnId)),
-          ...loaded.checkpoints,
-        ],
-      };
+      merged = mergeOlderPageIntoThread(value.data.value, snapshot.thread);
       return {
         ...value,
         data: Option.some(merged),
@@ -671,7 +848,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     yield* applyLock.withPermits(1)(
       Effect.gen(function* () {
         const epochNow = yield* Ref.get(historyEpoch);
-        const loadedSequence = yield* SubscriptionRef.get(lastSequence);
+        const staged = yield* Ref.get(stagedCatchUp);
+        const loadedSequence =
+          staged !== null ? staged.sequence : yield* SubscriptionRef.get(lastSequence);
         // A page carrying a sequence older than the loaded state was read
         // from a projection behind what we render; merging it could
         // resurrect turns a newer snapshot or revert already removed.
@@ -686,6 +865,12 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             ...value,
             page: Option.map(value.page, (existing) => ({ ...existing, loadingOlder: false })),
           }));
+          if (staged !== null && staged.page !== "keep") {
+            yield* Ref.set(stagedCatchUp, {
+              ...staged,
+              page: Option.map(staged.page, (existing) => ({ ...existing, loadingOlder: false })),
+            });
+          }
           return;
         }
         // A page read AHEAD of the live state may include content (e.g.
@@ -701,6 +886,19 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           yield* Ref.set(pendingOlderPage, {
             snapshot: response.value,
             epoch: epochNow,
+          });
+          return;
+        }
+        if (staged !== null && Option.isSome(staged.data)) {
+          const merged = mergeOlderPageIntoThread(staged.data.value, response.value.thread);
+          const mergedPage = pageStateFromSnapshot(response.value.page);
+          yield* Ref.set(stagedCatchUp, {
+            ...staged,
+            data: Option.some(merged),
+            page: mergedPage,
+            persistable: shouldPersistThread(merged)
+              ? { thread: merged, sequence: staged.sequence, page: mergedPage }
+              : staged.persistable,
           });
           return;
         }
@@ -749,6 +947,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
     subscribeDynamic(
       ORCHESTRATION_WS_METHODS.subscribeThread,
       Effect.fn("EnvironmentThreadState.makeSubscribeInput")(function* (session) {
+        yield* applyLock.withPermits(1)(flushStagedLocked({ mode: "keep" }));
         const config = yield* session.initialConfig.pipe(
           Effect.orElseSucceed(
             () =>
@@ -815,7 +1014,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
             supportsReasoningMessages,
           );
           if (Option.isSome(httpSnapshot)) {
-            yield* applyItem({ kind: "snapshot", snapshot: httpSnapshot.value });
+            yield* seedHttpSnapshot(httpSnapshot.value);
             current = yield* SubscriptionRef.get(state);
           }
         }
@@ -847,14 +1046,10 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       {
         onDefect: () => setStreamError("Could not synchronize the thread."),
         onExpectedFailure: (cause) => setStreamError(formatThreadError(cause)),
-        retryExpectedFailureAfter: "250 millis",
+        retryExpectedFailureAfter: expectedFailureRetryDelay,
         resubscribe: foregroundResubscriptions,
       },
-    ).pipe(
-      Stream.runForEachArray((items) =>
-        items.length === 1 ? applyItem(items[0]!) : applyItems(items),
-      ),
-    ),
+    ).pipe(Stream.runForEachArray(applyItems)),
   );
 
   // Expose loadOlderTurns to UI actions through the request registry.
@@ -876,28 +1071,54 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   yield* Effect.addFinalizer(() => Effect.sync(deregister));
 
   yield* Effect.addFinalizer(() =>
-    Effect.suspend(() => {
+    Effect.gen(function* () {
+      const staged = yield* Ref.get(stagedCatchUp);
+      if (staged !== null && Option.isSome(staged.data)) {
+        const current = yield* SubscriptionRef.get(state);
+        if (current.status !== "deleted") {
+          const nextPage = staged.page === "keep" ? current.page : staged.page;
+          const nextState: EnvironmentThreadState = {
+            ...current,
+            data: staged.data,
+            page: nextPage,
+            status: statusWithoutLiveData(staged.data),
+          };
+          committed = {
+            state: nextState,
+            sequence: staged.sequence,
+            persisted:
+              committed.persisted &&
+              matchesThreadSnapshot(
+                committed,
+                Option.getOrNull(staged.data),
+                staged.sequence,
+                Option.getOrUndefined(nextPage),
+              ),
+          };
+          if (resumeCache?.owner === owner) resumeCache.snapshot = committed;
+        }
+      }
       const { state: current, sequence: snapshotSequence } = committed;
-      return Option.match(current.data, {
+      yield* Option.match(current.data, {
         onNone: () => Effect.void,
+        // A running turn is saved here too, once, as the thread is left. The
+        // cursor describes exactly this content, so reopening replays the rest.
         onSome: (thread) =>
-          shouldPersistThread(thread)
-            ? persist({
-                snapshotSequence,
-                thread,
-                ...Option.match(current.page, {
-                  onNone: () => ({}),
-                  onSome: (page) =>
-                    ({
-                      page: {
-                        beforeCursor: page.beforeCursor,
-                        hasMore: page.hasMore,
-                        snapshotSequence,
-                      },
-                    }) as const,
-                }),
-              })
-            : Effect.void,
+          persist({
+            snapshotSequence,
+            thread,
+            ...Option.match(current.page, {
+              onNone: () => ({}),
+              onSome: (page) =>
+                ({
+                  page: {
+                    beforeCursor: page.beforeCursor,
+                    hasMore: page.hasMore,
+                    snapshotSequence,
+                  },
+                }) as const,
+            }),
+          }),
       });
     }),
   );
@@ -924,13 +1145,38 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     E
   >,
 ) {
+  // Bound the number of inactive thread snapshots retained per registry so
+  // rapid thread switching evicts oldest snapshots immediately instead of
+  // holding every visited thread graph until THREAD_SNAPSHOT_IDLE_TTL_MS.
+  const inactiveResumesByRegistry = new WeakMap<
+    AtomRegistry.AtomRegistry,
+    Map<string, ThreadResumeCache>
+  >();
+  const getInactiveResumes = (registry: AtomRegistry.AtomRegistry) => {
+    let map = inactiveResumesByRegistry.get(registry);
+    if (map === undefined) {
+      map = new Map<string, ThreadResumeCache>();
+      inactiveResumesByRegistry.set(registry, map);
+    }
+    return map;
+  };
+
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
-    Atom.make((): ThreadResumeCache => ({
-      snapshot: undefined,
-      owner: undefined,
-    })).pipe(
+    Atom.make((get): ThreadResumeCache => {
+      const cache: ThreadResumeCache = {
+        snapshot: undefined,
+        owner: undefined,
+      };
+      const registry = get.registry;
+      get.addFinalizer(() => {
+        inactiveResumesByRegistry.get(registry)?.delete(key);
+        cache.snapshot = undefined;
+        cache.owner = undefined;
+      });
+      return cache;
+    }).pipe(
       Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
       Atom.withLabel(`environment-thread-resume:${key}`),
     ),
@@ -941,8 +1187,24 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     return runtime
       .atom(
         (get) => {
+          const registry = get.registry;
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          inactiveResumesByRegistry.get(registry)?.delete(key);
+          get.addFinalizer(() => {
+            if (resume.snapshot === undefined) return;
+            const inactive = getInactiveResumes(registry);
+            inactive.delete(key);
+            inactive.set(key, resume);
+            while (inactive.size > MAX_INACTIVE_THREAD_SNAPSHOTS) {
+              const oldest = inactive.entries().next().value;
+              if (oldest === undefined) break;
+              const [oldestKey, oldestResume] = oldest;
+              inactive.delete(oldestKey);
+              oldestResume.snapshot = undefined;
+              oldestResume.owner = undefined;
+            }
+          });
           const live = threadStateChanges(environmentId, threadId, resume);
           return resume.snapshot === undefined
             ? live
@@ -956,6 +1218,20 @@ export function createEnvironmentThreadStateAtoms<R, E>(
   });
 
   return {
+    /** Background only. See threadWarmup.ts. */
+    saveMissingCopies: createEnvironmentCommand(runtime, {
+      label: "environment-thread:save-missing-copies",
+      execute: (
+        input: { readonly threadIds: ReadonlyArray<ThreadIdType> },
+        _registry,
+        environmentId,
+      ) =>
+        saveMissingThreadCopies({
+          environmentId,
+          threadIds: input.threadIds,
+          turnLimit: INITIAL_THREAD_USER_TURN_LIMIT,
+        }),
+    }),
     // Reading the resume cache never mounts the live atom or opens a subscription.
     peekThread(
       registry: AtomRegistry.AtomRegistry,
@@ -982,3 +1258,4 @@ export * from "./threadDetail.ts";
 export * from "./threadReducer.ts";
 export * from "./threadShell.ts";
 export * from "./threadState.ts";
+export * from "./threadWarmup.ts";

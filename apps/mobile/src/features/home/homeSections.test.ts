@@ -1,10 +1,10 @@
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
-import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
+import { derivePhysicalProjectKey } from "@cp/client-runtime/state/project-grouping";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/state/shell";
+import { threadSearchMatchKey } from "@cp/client-runtime/state/thread-search";
 import {
   CommandId,
   EnvironmentId,
@@ -13,7 +13,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type ServerConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { commandPaletteThreadRows } from "../keyboard/commandPaletteItems";
@@ -268,6 +268,23 @@ describe("buildHomeSections partition", () => {
       });
       expect(settled[0]?.threads.map((t) => t.id)).toEqual([finished.threadId]);
     }
+  });
+
+  it("moves a settled manager out of Home and restores the standing row on wake", () => {
+    const manager = thread("manager", personal.id, { pinnedAt: NOW });
+    const home = (row: EnvironmentThreadShell) =>
+      input({
+        projects: [personal],
+        threads: [row],
+        expandedAssistantKeys: new Set([personalKey]),
+      });
+    const parked = home({ ...manager, ...settled });
+    expect(trace(buildHomeSections(parked).items)).not.toContain("agent:manager");
+    const groups = buildSettledProjectGroups({ assistants: parked.partition.assistants, now: NOW });
+    expect(groups[0]?.threads[0]).toMatchObject({ id: manager.id, pinnedAt: NOW });
+    expect(buildHomeSections(home(manager)).items).toContainEqual(
+      expect.objectContaining({ type: "agent", standing: true }),
+    );
   });
 
   it("finds settled local and placed agents in search and Settled while keeping them off the default list", () => {

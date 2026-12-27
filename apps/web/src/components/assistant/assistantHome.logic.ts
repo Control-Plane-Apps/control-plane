@@ -1,4 +1,4 @@
-import type { AssistantHomeMachine, AssistantHomeStatus } from "@t3tools/contracts";
+import type { AssistantHomeMachine, AssistantHomeStatus } from "@cp/contracts";
 
 // Fork-owned. Pure helpers for Settings, Assistant, "Runs on" and the reach
 // picker's Projects on linked machines.

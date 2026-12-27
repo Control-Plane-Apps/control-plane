@@ -1,7 +1,8 @@
+import { runtimeChildPatch } from "@cp/shared/runtimeEnv";
 import * as NodeOS from "node:os";
 
-import { HOME_ENV_NAMES } from "@t3tools/shared/home";
-import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
+import { HOME_ENV_NAMES } from "@cp/shared/home";
+import { parsePersistedServerObservabilitySettings } from "@cp/shared/serverSettings";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -13,6 +14,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
+import { independentLaunch, type ServiceLaunch } from "./IndependentBackend.ts";
 import serverPackageJson from "../../../server/package.json" with { type: "json" };
 
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
@@ -41,6 +43,7 @@ export class DesktopBackendConfiguration extends Context.Service<
     // primary's port/host/exposure from DesktopServerExposure. Can fail
     // with PlatformError because bootstrap token generation now uses
     // crypto.randomBytes under the hood (post Effect 4 migration).
+    readonly independent?: ServiceLaunch | undefined;
     readonly resolvePrimary: Effect.Effect<
       DesktopBackendManager.DesktopBackendStartConfig,
       PlatformError.PlatformError
@@ -63,7 +66,7 @@ export class DesktopBackendConfiguration extends Context.Service<
     // backend that actually resolved to Windows.
     readonly resolvePrimaryLabel: Effect.Effect<string>;
   }
->()("@t3tools/desktop/backend/DesktopBackendConfiguration") {}
+>()("@cp/desktop/backend/DesktopBackendConfiguration") {}
 
 interface BackendObservabilitySettings {
   readonly otlpTracesUrl: Option.Option<string>;
@@ -97,6 +100,7 @@ const WSL_FORWARDED_ENV_NAMES = [
   "ANTHROPIC_API_KEY",
   "T3CODE_OTLP_HEADERS",
   "T3CODE_OTLP_PROTOCOL",
+  "CP_OTLP_PROTOCOL",
 ] as const;
 
 const WSL_SERVER_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -107,7 +111,12 @@ const nodeBinDirOf = (nodePath: string): string => {
 };
 
 const backendChildEnvPatch = (): Record<string, string | undefined> =>
-  Object.fromEntries(DESKTOP_BACKEND_ENV_NAMES.map((name) => [name, undefined]));
+  Object.fromEntries(
+    DESKTOP_BACKEND_ENV_NAMES.flatMap((name) => [
+      [name, undefined],
+      [name.replace("T3CODE_", "CP_"), undefined],
+    ]),
+  );
 
 const getWslEnvEntryName = (entry: string): string => {
   const slashIndex = entry.indexOf("/");
@@ -533,8 +542,26 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       entryPath: environment.backendEntryPath,
       cwd: environment.backendCwd,
       env: {
+        ...runtimeChildPatch(process.env),
         ...backendChildEnvPatch(),
+        // Bootstrap homes are implicit. An explicit dev home must keep userdata
+        // instead of dev, using the absolute path resolved before changing cwd.
+        CP_HOME:
+          environment.isDevelopment && environment.explicitHome ? environment.baseDir : undefined,
+        CPLANE_HOME: undefined,
+        T3CODE_HOME: undefined,
         ELECTRON_RUN_AS_NODE: "1",
+        // Same libuv pool size as the service launcher gives the server, which
+        // drops it from its own env (see apps/server/src/threadPoolEnv.ts).
+        ...(process.env.UV_THREADPOOL_SIZE === undefined
+          ? { UV_THREADPOOL_SIZE: "16", CPLANE_LAUNCHER_UV_THREADPOOL_SIZE: "1" }
+          : {}),
+        CPLANE_INDEPENDENT_AGENT_SERVICE: undefined,
+        CPLANE_DESKTOP_RUNTIME_VERSION: undefined,
+        CPLANE_DESKTOP_WRITER_ROOT:
+          environment.platform === "darwin" && environment.isPackaged && !environment.isDevelopment
+            ? environment.baseDir
+            : undefined,
         // The bootstrap carries the schedule backend; a value inherited from a
         // shell would still reach every terminal and agent through this env.
         CPLANE_SCHEDULES_BACKEND: undefined,
@@ -673,8 +700,9 @@ const resolveWslStartConfig = Effect.fn("desktop.backendConfiguration.resolveWsl
   const distroArgs = distroForConfig ? ["-d", distroForConfig] : [];
   const forwardedEnv: Record<string, string> = {};
   const forwardedEnvNames: string[] = [];
+  const runtimeEnv = runtimeChildPatch(process.env);
   for (const name of WSL_FORWARDED_ENV_NAMES) {
-    const value = process.env[name];
+    const value = runtimeEnv[name] ?? process.env[name];
     if (value !== undefined && value.length > 0) {
       forwardedEnv[name] = value;
       forwardedEnvNames.push(name);
@@ -875,6 +903,7 @@ export const make = Effect.gen(function* () {
   });
 
   return DesktopBackendConfiguration.of({
+    independent: independentLaunch(environment),
     resolvePrimary: Effect.gen(function* () {
       const { useWsl, wslRequested } = yield* describePrimary;
       if (useWsl) {

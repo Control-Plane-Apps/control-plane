@@ -1,7 +1,7 @@
 /**
  * The sidebar thread search field opens above the pinned navigation rows.
  */
-import { SearchIcon, XIcon } from "lucide-react";
+import { SearchIcon, XIcon } from "~/icons";
 import {
   type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,

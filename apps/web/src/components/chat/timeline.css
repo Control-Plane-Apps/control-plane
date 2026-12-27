@@ -38,7 +38,17 @@
 }
 
 [data-timeline-root] .chat-markdown a:not(.chat-markdown-file-link) {
-  color: var(--agent-text);
+  color: var(--link);
+  text-decoration: none;
+}
+
+[data-timeline-root] .chat-markdown a:not(.chat-markdown-file-link):hover {
+  color: var(--link-hover);
+}
+
+/* The board's message column (708) sits 28px inside the composer (736). */
+[data-timeline-root] {
+  max-width: calc(var(--msg-width) - 28px * var(--ui-scale));
 }
 
 [data-timeline-root] .chat-markdown :not(pre) > code {
@@ -102,4 +112,37 @@
   background: var(--surface-3);
   color: var(--text-2);
   font-size: 0.71875rem;
+}
+
+/* Loading-Flow: lines that stand in for messages while a thread loads. */
+.chat-loading-line {
+  background: var(--skeleton, color-mix(in srgb, var(--text) 8%, transparent));
+}
+
+/* Scroll caret above the composer. */
+.chat-scroll-caret {
+  border: 1px solid var(--hairline);
+  background: var(--composer);
+  box-shadow: var(--shadow-composer);
+}
+
+.chat-scroll-caret:hover {
+  background: color-mix(in srgb, var(--composer) 94%, var(--text));
+}
+
+.chat-scroll-caret:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.chat-scroll-caret-dot {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid var(--composer);
+  border-radius: 999px;
+  background: var(--dot-done);
 }

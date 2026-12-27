@@ -1,5 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { DesktopUpdateState } from "@t3tools/contracts";
+import type { DesktopUpdateState } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -29,6 +29,10 @@ export interface UpdatesHarnessOptions {
   readonly setDisableDifferentialDownload?: Effect.Effect<void>;
   readonly downloadUpdate?: Effect.Effect<void>;
   readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
+  readonly independentReady?: boolean;
+  readonly primary?: DesktopBackendPool.DesktopBackendInstance;
+  readonly localEnvironmentEnabled?: boolean;
+  readonly barrier?: (action: "reserve" | "commit" | "release", code: string) => Promise<unknown>;
   readonly stopBackend?: Effect.Effect<void>;
   readonly startBackend?: Effect.Effect<void>;
   readonly env?: Record<string, string | undefined>;
@@ -106,7 +110,24 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
 
   const windowLayer = Layer.succeed(ElectronWindow.ElectronWindow, {
     create: () => Effect.die("unexpected BrowserWindow creation"),
-    main: Effect.succeed(Option.none()),
+    main: Effect.succeed(
+      options.independentReady === undefined
+        ? Option.none()
+        : Option.some({
+            webContents: {
+              executeJavaScript: async (code: string) => {
+                const action = code.includes("reserve(")
+                  ? "reserve"
+                  : code.includes("commit(")
+                    ? "commit"
+                    : "release";
+                installSteps.push(action);
+                if (options.barrier) return options.barrier(action, code);
+                return action === "reserve" && !options.independentReady ? "busy" : true;
+              },
+            },
+          } as unknown as Electron.BrowserWindow),
+    ),
     currentMainOrFirst: Effect.succeed(Option.none()),
     focusedMainOrFirst: Effect.succeed(Option.none()),
     setMain: () => Effect.void,
@@ -129,6 +150,13 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     start: Effect.sync(() => {
       installSteps.push("startBackend");
     }).pipe(Effect.andThen(options.startBackend ?? Effect.void)),
+    ...(options.independentReady === undefined
+      ? {}
+      : {
+          prepareForUpdate: Effect.sync(() => {
+            installSteps.push("detach");
+          }),
+        }),
     stop: () => options.stopBackend ?? Effect.void,
     currentConfig: Effect.succeed(Option.none()),
     snapshot: Effect.succeed({
@@ -140,7 +168,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     }),
     waitForReady: () => Effect.succeed(true),
   };
-  const backendLayer = DesktopBackendPool.layerTest([stubBackendInstance]);
+  const backendLayer = DesktopBackendPool.layerTest([options.primary ?? stubBackendInstance]);
 
   const environmentLayer = DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
@@ -201,7 +229,12 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
           applyWslWindowsFallback: Effect.die("unexpected WSL Windows fallback"),
           applyWslWindowsFallbackInMemory: Effect.die("unexpected WSL Windows fallback"),
         } satisfies DesktopAppSettings.DesktopAppSettings["Service"])
-      : DesktopAppSettings.layer;
+      : options.localEnvironmentEnabled === undefined
+        ? DesktopAppSettings.layer
+        : DesktopAppSettings.layerTest({
+            ...testSettings,
+            localEnvironmentEnabled: options.localEnvironmentEnabled,
+          });
 
   const layer = DesktopUpdates.layer.pipe(
     Layer.provideMerge(updaterLayer),
@@ -227,7 +260,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     quitAndInstalls: () => quitAndInstallCount,
     installSteps,
     downloadCount: () => downloadCount,
-    feedUrls: () => feedUrls,
+    feedUrls: (): ElectronUpdater.ElectronUpdaterFeedUrl[] => feedUrls,
     fullChangelog: () => fullChangelog,
     listenerCount: () =>
       Array.from(listeners.values()).reduce(

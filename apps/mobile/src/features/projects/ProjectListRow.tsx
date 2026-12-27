@@ -1,16 +1,17 @@
 import {
   SIDEBAR_TITLE_LABEL,
   type SidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
-import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { projectNeedsYouCount } from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/thread-status";
+import type { SidebarRollupStatus } from "@cp/client-runtime/state/assistant-lists";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { projectNeedsYouCount } from "@cp/client-runtime/state/projects";
 import { memo } from "react";
 import { Platform, Pressable, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
 import { ControlPillMenu } from "../../components/ControlPill";
+import { StatusDot } from "../../components/FoundationSurfaces";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { RowPressable } from "../../components/RowPressable";
 import { cn } from "../../lib/cn";
@@ -108,7 +109,11 @@ export const ProjectListRow = memo(function ProjectListRow(props: {
                 workspaceRoot={project.workspaceRoot}
               />
               <HomeStateTitle project title={project.title} state={props.titleState} />
-              {props.showWorkingDot && <HomeWorkingDot />}
+              {props.showWorkingDot ? (
+                <HomeWorkingDot />
+              ) : props.titleState === "finished" ? (
+                <StatusDot state="done" />
+              ) : null}
             </View>
           </RowPressable>
         </ControlPillMenu>

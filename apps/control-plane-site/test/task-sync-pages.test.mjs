@@ -20,6 +20,6 @@ for (const page of pages) {
     NodeAssert.match(html, /<main id="main" class="document">/);
     NodeAssert.doesNotMatch(html, /<script(?![^>]*\ssrc=)[^>]*>/);
     NodeAssert.equal(/name="robots" content="noindex"/.test(html), page.noindex);
-    NodeAssert.doesNotMatch(html, /—/);
+    NodeAssert.doesNotMatch(html, /[\u2013\u2014]/);
   });
 }

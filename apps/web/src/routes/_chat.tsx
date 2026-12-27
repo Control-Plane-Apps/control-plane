@@ -100,7 +100,9 @@ function ChatRouteGlobalShortcuts() {
         command === "preview.focusUrl" ||
         command === "preview.zoomIn" ||
         command === "preview.zoomOut" ||
-        command === "preview.resetZoom"
+        command === "preview.resetZoom" ||
+        command === "preview.bookmark" ||
+        command === "preview.bookmarks"
       ) {
         event.preventDefault();
         event.stopPropagation();
@@ -113,7 +115,11 @@ function ChatRouteGlobalShortcuts() {
                 ? "zoom-in"
                 : command === "preview.zoomOut"
                   ? "zoom-out"
-                  : "reset-zoom";
+                  : command === "preview.resetZoom"
+                    ? "reset-zoom"
+                    : command === "preview.bookmark"
+                      ? "bookmark"
+                      : "bookmarks";
         dispatchPreviewAction(action);
       }
     };

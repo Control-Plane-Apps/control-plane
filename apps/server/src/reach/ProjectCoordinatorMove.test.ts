@@ -16,7 +16,7 @@ import {
   ServerProvider,
   type OrchestrationCommand,
   type OrchestrationShellSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -58,7 +58,24 @@ import { ProjectMoveStep } from "./projectMoveProtocol.ts";
 const decodeProvider = Schema.decodeUnknownSync(ServerProvider);
 const decodeStep = Schema.decodeUnknownEffect(ProjectMoveStep);
 
-it("recovers a non-Git coordinator move using the selected registered checkout and returns destination writes", async () => {
+it(
+  "recovers a non-Git coordinator move using the selected registered checkout and returns destination writes",
+  () => exerciseMove("recovery"),
+  120000,
+);
+it(
+  "preserves manager phase history on refusal, interrupted staging and reverse races",
+  () => exerciseMove("phases"),
+  120000,
+);
+
+it(
+  "refuses legacy phase conflicts on both sides of a resumed stage",
+  () => exerciseMove("legacy"),
+  120000,
+);
+
+async function exerciseMove(scenario: "recovery" | "phases" | "legacy") {
   const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "project-move-pair-"));
   const sourceRoot = NodePath.join(root, "coordinator-workspace"),
     verifyRoot = NodePath.join(root, "registered-checkout"),
@@ -87,6 +104,9 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
   let send: (peerId: string, input: ProjectMoveStep) => Promise<unknown>;
   const completions: Extract<ProjectMoveStep, { action: "finishRollback" }>[] = [];
   let interruptFinish = false;
+  let legacyDestination = false;
+  const uploads: number[] = [];
+  const originSteps: ProjectMoveStep["action"][] = [];
   let beforeReverse: (() => Promise<unknown>) | undefined;
   let shell: () => Promise<OrchestrationShellSnapshot>;
   let drop: ProjectMoveStep["action"] | null = null;
@@ -173,6 +193,10 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
   const peerStep = (peerId: string, input: ProjectMoveStep) =>
     dest.runPromise(Effect.flatMap(ProjectCoordinatorMove, (s) => s.step(peerId, input)));
   send = async (peerId, input) => {
+    if (input.action === "preflight" && legacyDestination)
+      return { phase: "ready", digest: "legacy", checkoutSelectionVerified: true };
+    if (peerId === "origin" && input.action !== "poll") originSteps.push(input.action);
+    if (input.action === "upload") uploads.push(input.chunk.offset);
     if (input.action === "finishRollback") completions.push(input);
     if (input.action === "finishRollback" && interruptFinish) {
       interruptFinish = false;
@@ -232,8 +256,8 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     source = boot("origin", sourceRoot);
     dest = boot("destination", targetRoot);
   };
-  const restoreState = (moveId: string) =>
-    dest.runPromise(
+  const restoreState = (moveId: string, runtime = dest, projectId = targetId) =>
+    runtime.runPromise(
       Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const [state] = yield* sql<{
@@ -246,7 +270,7 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
       SELECT r.phase, f.move_id AS fence, r.digest, r.return_bundle IS NOT NULL AS returned,
         (SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events) AS sequence
       FROM project_move_receipts r LEFT JOIN project_move_fences f USING(project_id)
-      WHERE r.project_id=${targetId} AND r.move_id=${moveId}`;
+      WHERE r.project_id=${projectId} AND r.move_id=${moveId}`;
         return state;
       }),
     );
@@ -274,6 +298,8 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     for (const repo of [targetRoot, populatedRoot, wrongRoot])
       git(root, "clone", "--local", verifyRoot, repo);
     git(verifyRoot, "remote", "add", "origin", "https://example.invalid/demo/project.git");
+    // The source fork tracks upstream, while the destination only has origin.
+    git(verifyRoot, "remote", "add", "upstream", "https://example.invalid/parent/project.git");
     git(targetRoot, "remote", "set-url", "origin", "https://example.invalid/demo/project.git");
     git(populatedRoot, "remote", "set-url", "origin", "https://example.invalid/demo/project.git");
     git(wrongRoot, "remote", "set-url", "origin", "https://example.invalid/demo/other.git");
@@ -361,6 +387,24 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         },
       }),
     );
+    // Exercise multi-page cleanup and recovery with more than one retirement batch.
+    for (let i = 0; i < 129; i++) {
+      await source.runPromise(
+        command({
+          type: "thread.create",
+          threadId: ThreadId.make("synthetic-worker-" + i),
+          projectId: sourceId,
+          commandId: cid(),
+          title: "Worker " + i,
+          modelSelection: model,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: at,
+        }),
+      );
+    }
     const untouchedThread = ThreadId.make("already-running-here");
     await dest.runPromise(
       command({
@@ -390,6 +434,109 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         },
       }),
     );
+    if (scenario !== "recovery") {
+      const addPhase = (runtime: typeof source, id: ProjectId, accepted: number) =>
+        runtime.runPromise(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`INSERT INTO manager_phases
+            (request_id, project_id, manager_id, coordinator_id, assignment_id, phase_id,
+             decision_id, destination_id, action, results_json, approved_sequence, source_json,
+             hold, stopped, blocker, accepted, next_worker_id, trigger_worker_id, trigger_request_id,
+             trigger_turn_id, trigger_completed_at, trigger_sequence, adopted_at, adopted_turn_id, adopted_sequence)
+            VALUES (${"request-" + id}, ${id}, 'manager', ${threadId}, 'assignment', 'phase',
+             'decision', 'office', 'work', '[]', 17, '{"kind":"agent"}',
+             ${accepted ? null : "hold"}, ${accepted ? null : "stop"}, 'reason', ${accepted},
+             'child', 'previous', 'request', 'turn', ${at}, 23,
+             ${accepted ? at : null}, ${accepted ? "child-turn" : null}, ${accepted ? 31 : null})`,
+          ),
+        );
+      const phases = (runtime: typeof source) =>
+        runtime.runPromise(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`SELECT * FROM manager_phases ORDER BY request_id`,
+          ),
+        );
+      if (scenario === "legacy") {
+        approvalDigest = (await request("preflight")).coordinatorMove?.approvalDigest;
+        drop = "stage";
+        await expect(request("move")).rejects.toThrow("Lost acknowledgement");
+        // Reproduce receipts written before the insert guard existed, then
+        // exercise destination recovery followed by local source recovery.
+        for (const [runtime, id, accepted] of [
+          [dest, targetId, 1],
+          [source, sourceId, 0],
+        ] as const) {
+          await runtime.runPromise(
+            Effect.flatMap(
+              SqlClient.SqlClient,
+              (sql) => sql`DROP TRIGGER project_move_phase_insert`,
+            ),
+          );
+          await addPhase(runtime, id, accepted);
+          const original = await phases(runtime);
+          const state = await restoreState("synthetic-move", runtime, id);
+          expect(state?.fence).toBe("synthetic-move");
+          const sent = originSteps.length;
+          await expect(request("retry")).rejects.toThrow(/manager phase history/);
+          if (id === sourceId) expect(originSteps).toHaveLength(sent);
+          expect(await restoreState("synthetic-move", runtime, id)).toEqual(state);
+          expect(await phases(runtime)).toEqual(original);
+        }
+        return;
+      }
+      for (const [runtime, id, accepted] of [
+        [source, sourceId, 0],
+        [dest, targetId, 1],
+      ] as const) {
+        await addPhase(runtime, id, accepted);
+        const original = await phases(runtime);
+        await expect(request("preflight")).rejects.toThrow(/manager phase history/);
+        expect(await phases(runtime)).toEqual(original);
+        expect((await request("status")).coordinatorMove).toMatchObject({
+          ownerId: "local",
+          phase: "idle",
+        });
+        await runtime.runPromise(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`DELETE FROM manager_phases WHERE project_id=${id}`,
+          ),
+        );
+      }
+      const abort = "phase-abort";
+      approvalDigest = (await request("preflight", abort)).coordinatorMove?.approvalDigest;
+      drop = "stage";
+      await expect(request("move", abort)).rejects.toThrow("Lost acknowledgement");
+      await restart();
+      await expect(addPhase(source, sourceId, 0)).rejects.toThrow();
+      await expect(addPhase(dest, targetId, 1)).rejects.toThrow();
+      await addPhase(dest, populatedId, 1);
+      const unrelated = await phases(dest);
+      expect(unrelated).toHaveLength(1);
+      expect((await request("rollback", abort)).coordinatorMove?.phase).toBe("rolled-back");
+      expect(await restoreState(abort, source, sourceId)).toMatchObject({ fence: null });
+      expect(await phases(dest)).toEqual(unrelated);
+      await expectOriginalPermissions();
+
+      approvalDigest = (await request("preflight")).coordinatorMove?.approvalDigest;
+      expect((await request("move")).coordinatorMove?.phase).toBe("active");
+      beforeReverse = () => addPhase(dest, targetId, 1);
+      await expect(request("rollback")).rejects.toThrow(/manager phase history/);
+      const original = await phases(dest);
+      expect(original).toHaveLength(2);
+      await restart();
+      await expect(request("rollback")).rejects.toThrow(/manager phase history/);
+      expect((await request("status")).coordinatorMove).toMatchObject({
+        ownerId: "destination",
+        phase: "active",
+      });
+      expect(await restoreState("synthetic-move")).toMatchObject({ phase: "active", fence: null });
+      expect(await phases(dest)).toEqual(original);
+      expect(await phases(source)).toEqual([]);
+      return;
+    }
     const options = (
       await request("options", "synthetic-move", { sourceCheckoutProjectId: verificationId })
     ).coordinatorMove;
@@ -416,6 +563,9 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         destinationProjectId: targetId,
       }),
     ).rejects.toThrow();
+    legacyDestination = true;
+    await expect(request("preflight")).rejects.toThrow("Destination readiness");
+    legacyDestination = false;
     const reviewed = (await request("preflight")).coordinatorMove;
     expect(reviewed?.ready).toBe(true);
     await expect(request("move")).rejects.toThrow("proposal changed");
@@ -486,6 +636,35 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     expect(await memoryAt(targetRoot)).toBe("Synthetic memory");
     await expect(NodeFSP.stat(targetRole)).rejects.toMatchObject({ code: "ENOENT" });
     await assertVerificationPaused();
+    // Simulate an upgrade with both sides fenced on an inline v1 backup.
+    // Status remains readable. Neither side may advance or clean up the move.
+    const staged = await restoreState(abortId);
+    const swapBackup = (backup: string) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const [row] = yield* sql<{ backup: string }>`SELECT backup FROM project_move_receipts
+          WHERE move_id=${abortId}`;
+        yield* sql`UPDATE project_move_receipts SET backup=${backup} WHERE move_id=${abortId}`;
+        return row!.backup;
+      });
+    const legacy = JSON.stringify({ version: 1, threads: [], attachments: [], receipts: [] });
+    const sourceBackup = await source.runPromise(swapBackup(legacy));
+    const targetBackup = await dest.runPromise(swapBackup(legacy));
+    expect((await request("status")).coordinatorMove?.moveId).toBe(abortId);
+    for (const operation of ["retry", "rollback"] as const)
+      await expect(request(operation, abortId)).rejects.toThrow("original version");
+    await expect(
+      peerStep("origin", {
+        action: "reverse",
+        projectId: targetId,
+        peerProjectId: sourceId,
+        moveId: abortId,
+      }),
+    ).rejects.toThrow("original version");
+    expect(await restoreState(abortId)).toEqual(staged);
+    await assertVerificationPaused();
+    expect(await source.runPromise(swapBackup(sourceBackup))).toBe(legacy);
+    expect(await dest.runPromise(swapBackup(targetBackup))).toBe(legacy);
     // Fail the final receipt commit once. The stage was never active, so the
     // source has no returned digest to present when it resumes the cleanup.
     await dest.runPromise(
@@ -518,15 +697,26 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     await expectOriginalPermissions();
     await writeVerificationRef();
     approvalDigest = (await request("preflight")).coordinatorMove?.approvalDigest;
-    drop = "stage";
+    uploads.length = 0;
+    drop = "upload";
     await expect(request("move")).rejects.toThrow("Lost acknowledgement");
+    expect(uploads).toEqual([0]);
+    await restart();
+    await assertVerificationPaused();
+    drop = "stage";
+    await expect(request("retry")).rejects.toThrow("Lost acknowledgement");
+    expect(uploads.filter((offset) => offset === 0)).toHaveLength(1);
     await restart();
     await assertVerificationPaused();
     drop = "activate";
     await expect(request("retry")).rejects.toThrow("Lost acknowledgement");
     await restart();
     await assertVerificationPaused();
+    // No fresh activation is allowed or needed after a lost acknowledgement.
+    drop = "activate";
     expect((await request("retry")).coordinatorMove?.phase).toBe("active");
+    expect(drop).toBe("activate");
+    drop = null;
     await writeVerificationRef();
     expect(await memoryAt(targetRoot)).toBe("Synthetic memory");
     expect(await memoryAt(verifyRoot)).toBe(checkoutMemory);
@@ -810,6 +1000,12 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     const restoring = await restoreState("synthetic-move");
     expect(restoring).toMatchObject({ phase: "restoring", fence: "synthetic-move", returned: 1 });
     expect(restoring?.digest).toEqual(completions.at(-1)?.returnedDigest);
+    const callsBeforeDrift = completions.length;
+    await NodeFSP.writeFile(sourceMemory, "Independent change after recovery");
+    await expect(request("retry")).rejects.toThrow("Source recovery verification failed");
+    expect(completions).toHaveLength(callsBeforeDrift);
+    expect(await restoreState("synthetic-move")).toEqual(restoring);
+    await NodeFSP.writeFile(sourceMemory, "Destination memory");
     const finish = {
       action: "finishRollback" as const,
       projectId: targetId,
@@ -846,11 +1042,11 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     // A distinct origin reuses the checkout before the original source
     // receives its acknowledgement. Each origin has its own database and history.
     git(root, "clone", "--local", targetRoot, secondRoot);
-    // Git clones preserve the executable bit. The readiness fingerprint also
-    // compares ordinary permission bits and working bytes of the restored file.
+    // This Project lives in the Git root itself. Its own memory differs
+    // from the checkout's tracked default, but ordinary code must still match.
     const targetMemory = NodePath.join(targetRoot, "MEMORY.md");
     const secondMemory = NodePath.join(secondRoot, "MEMORY.md");
-    await NodeFSP.copyFile(targetMemory, secondMemory);
+    await NodeFSP.writeFile(secondMemory, "Repository root memory");
     await NodeFSP.chmod(secondMemory, (await NodeFSP.stat(targetMemory)).mode & 0o777);
 
     git(secondRoot, "remote", "set-url", "origin", "https://example.invalid/demo/project.git");
@@ -898,7 +1094,10 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
         message: { messageId: MessageId.make(text), text, attachments: [] },
       });
     await second.runPromise(appendToSecond("distinct-source-history"));
-    const secondRequest = (operation: "preflight" | "move", approved?: string) =>
+    const secondRequest = (
+      operation: "preflight" | "move" | "rollback" | "retry",
+      approved?: string,
+    ) =>
       second.runPromise(
         Effect.flatMap(ProjectCoordinatorMove, (service) =>
           service.manage({
@@ -912,12 +1111,17 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
           }),
         ),
       );
+    const extraCode = NodePath.join(secondRoot, "unexpected.ts");
+    await NodeFSP.writeFile(extraCode, "unrelated code");
+    await expect(secondRequest("preflight")).rejects.toThrow("workspace contents differ");
+    await NodeFSP.unlink(extraCode);
     const secondReview = await secondRequest("preflight");
     expect(secondReview.coordinatorMove?.ready).toBe(true);
     expect(
       (await secondRequest("move", secondReview.coordinatorMove?.approvalDigest)).coordinatorMove
         ?.phase,
     ).toBe("active");
+    expect(await memoryAt(targetRoot)).toBe("Repository root memory");
     await dest.runPromise(appendToSecond("before-old-ack"));
     const oldFinish = completions.at(-1)!;
     expect(oldFinish.returnedDigest).toBeTruthy();
@@ -931,7 +1135,57 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     await expect(peerStep("origin", { ...oldFinish, action: "reverse" })).rejects.toThrow(
       "superseded",
     );
+    // The old destination has acknowledged retirement, but the source can
+    // still lose its final transaction. Only the acknowledgement may repeat.
+    const sourceState = () => restoreState("synthetic-move", source, sourceId);
+    const pendingReceipt = await sourceState();
+    expect(pendingReceipt).toMatchObject({
+      phase: "finishing-rollback",
+      fence: "synthetic-move",
+      digest: oldFinish.returnedDigest,
+    });
+    const retired = await restoreState("synthetic-move");
+    expect(retired).toMatchObject({
+      phase: "rolled-back",
+      fence: null,
+      digest: oldFinish.returnedDigest,
+    });
+    await source.runPromise(
+      Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`
+          CREATE TRIGGER interrupt_source_commit BEFORE UPDATE OF phase ON project_move_receipts
+          WHEN OLD.move_id='synthetic-move' AND OLD.phase='finishing-rollback'
+            AND NEW.phase='rolled-back'
+          BEGIN SELECT RAISE(ABORT,'interrupted source commit'); END`,
+      ),
+    );
+    originSteps.length = 0;
+    await expect(request("retry")).rejects.toThrow();
+    expect(originSteps).toEqual(["finishRollback"]);
+    await restart();
+    expect(await sourceState()).toEqual(pendingReceipt);
+    expect(await restoreState("synthetic-move")).toEqual(retired);
+    await assertVerificationPaused();
+    await source.runPromise(
+      Effect.flatMap(SqlClient.SqlClient, (sql) => sql`DROP TRIGGER interrupt_source_commit`),
+    );
     expect((await request("retry")).coordinatorMove?.phase).toBe("rolled-back");
+    expect(originSteps).toEqual(["finishRollback", "finishRollback"]);
+    expect(completions.slice(-2)).toEqual([oldFinish, oldFinish]);
+    const committed = { ...pendingReceipt, phase: "rolled-back", fence: null };
+    expect(await sourceState()).toEqual(committed);
+    await restart();
+    originSteps.length = 0;
+    for (const operation of ["retry", "rollback"] as const) {
+      expect((await request(operation)).coordinatorMove).toMatchObject({
+        phase: "rolled-back",
+        ownerId: "local",
+      });
+    }
+    expect(originSteps).toEqual([]);
+    expect(await sourceState()).toEqual(committed);
+    expect(await restoreState("synthetic-move")).toEqual(retired);
     await writeVerificationRef();
     await dest.runPromise(appendToSecond("after-old-ack"));
     await expect(second.runPromise(appendToSecond("fenced-original"))).rejects.toThrow();
@@ -983,10 +1237,20 @@ it("recovers a non-Git coordinator move using the selected registered checkout a
     expect(
       (await shell()).projects.find((p) => p.id === targetId)?.assistant?.coordinatorThreadId,
     ).toBe(secondCoordinator);
+    await NodeFSP.writeFile(targetMemory, "Updated at the destination");
+    await NodeFSP.writeFile(extraCode, "unrelated change during move");
+    await expect(secondRequest("rollback")).rejects.toThrow("workspace contents differ");
+    expect(await memoryAt(secondRoot)).toBe("Repository root memory");
+    await NodeFSP.unlink(extraCode);
+    expect((await secondRequest("rollback")).coordinatorMove?.phase).toBe("rolled-back");
+    expect(await memoryAt(secondRoot)).toBe("Updated at the destination");
+    expect(await memoryAt(targetRoot)).toBe(checkoutMemory);
+    await expectOriginalPermissions();
+    await second.runPromise(appendToSecond("after-return"));
   } finally {
     await second.dispose();
     await source.dispose();
     await dest.dispose();
     await NodeFSP.rm(root, { recursive: true, force: true });
   }
-}, 60000);
+}

@@ -1,4 +1,4 @@
-import type { EnvironmentId, TaskSyncStatus } from "@t3tools/contracts";
+import type { EnvironmentId, TaskSyncStatus } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

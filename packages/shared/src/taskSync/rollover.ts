@@ -5,7 +5,7 @@
  * the engine writes them. Task rows are never touched, so a rollover cannot
  * clobber a concurrent edit to the task under whole-row last-writer-wins.
  */
-import { taskPeriodFor, type TaskHorizon } from "@t3tools/contracts";
+import { taskPeriodFor, type TaskHorizon } from "@cp/contracts";
 
 import type { WireMembershipFull, WirePeriodFull, WireTaskWithSeq } from "./cloudClient.ts";
 

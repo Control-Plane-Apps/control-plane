@@ -1,4 +1,4 @@
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@cp/contracts";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { clearAssistantRuntime, setAssistantRuntime } from "./assistantRuntime.ts";

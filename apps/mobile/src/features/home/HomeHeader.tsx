@@ -1,18 +1,25 @@
-import { claudePlanUsageText } from "@t3tools/client-runtime/claude-plans";
+import { claudePlanUsageText } from "@cp/client-runtime/claude-plans";
 import { useMobileClaudePlans } from "../claude-plans/useMobileClaudePlans";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 import type { MenuAction } from "@react-native-menu/menu";
 
 import { NativeStackScreenOptions } from "../../native/StackHeader";
-import { useCallback, useMemo } from "react";
+import { createElement, useCallback, useMemo, useState } from "react";
 import { Platform } from "react-native";
 
+import { OverlayPortal } from "../../components/OverlayPortal";
+import { isIPhone } from "../../lib/isIPhone";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
+import { withNativeGlassHeaderItem } from "../layout/native-glass-header-items";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import {
   createClearFilterHeaderItem,
   createHomeListHeaderItems,
 } from "../threads/sidebar-native-header-items";
+import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
+import { UsageCard, UsageRingButton, type UsageRingColors } from "../usage/UsageMeterButton";
+import { useMobileFleet } from "../usage/useMobileFleet";
+import { useMeterColors, useUsageRing } from "../usage/useUsageMeter";
 import { useWorkspaceConnectionStatus } from "./WorkspaceConnectionTitle";
 import { MaterialThreadListToolbar } from "./MaterialThreadListToolbar";
 import {
@@ -34,6 +41,8 @@ export function HomeHeader(props: {
   readonly onProjectChange: (projectKey: string | null) => void;
   readonly onOpenEnvironments: () => void;
   readonly onOpenSettings: () => void;
+  /** iPhone Main screen: the leading Usage button. */
+  readonly onOpenUsage?: () => void;
   /** Adds View Settled to the overflow menu. */
   readonly onOpenSettled?: () => void;
   readonly onStartNewTask: () => void;
@@ -168,18 +177,68 @@ function AndroidHomeHeader(props: HomeHeaderProps) {
   );
 }
 
+/** The iPhone header ring's state, read by the screen and drawn as a custom header item. */
+interface HomeUsageRing {
+  readonly label: string;
+  readonly remaining: number;
+  readonly out: boolean;
+  readonly colors: UsageRingColors;
+  readonly dark: boolean;
+  readonly expanded: boolean;
+  readonly onPress: () => void;
+}
+
 function IosHomeHeader(props: HomeHeaderProps) {
+  // Constant per device, so the hook order never changes.
+  return isIPhone && props.onOpenUsage ? (
+    <IphoneHomeHeader {...props} />
+  ) : (
+    <IosHomeHeaderView {...props} usageRing={null} />
+  );
+}
+
+/** iPhone Main screen: one usage ring, no number, for the provider used most this week (H2). */
+function IphoneHomeHeader(props: HomeHeaderProps) {
+  const { providers, pick, label } = useUsageRing();
+  const colors = useMeterColors();
+  const { themeAppearance } = useAppearancePreferences();
+  const [open, setOpen] = useState(false);
+  const fleet = useMobileFleet(open);
+  const usageRing: HomeUsageRing | null = pick
+    ? {
+        label: `${label}, Usage and Machines`,
+        remaining: pick.remainingPct,
+        out: pick.out,
+        colors: { track: colors.ringTrack, fill: colors.provider(pick.driver), out: colors.out },
+        dark: themeAppearance === "dark",
+        expanded: open,
+        onPress: () => setOpen(true),
+      }
+    : null;
+  return (
+    <>
+      <IosHomeHeaderView {...props} onOpenUsage={() => setOpen(true)} usageRing={usageRing} />
+      {open ? (
+        <OverlayPortal>
+          <UsageCard fleet={fleet} providers={providers} onClose={() => setOpen(false)} />
+        </OverlayPortal>
+      ) : null}
+    </>
+  );
+}
+
+function IosHomeHeaderView(props: HomeHeaderProps & { readonly usageRing: HomeUsageRing | null }) {
   const plans = useMobileClaudePlans();
-  const projectPlans = plans.accounts.map((account) => {
+  const claudePlans = plans.accounts.map((account) => {
     const details = plans.state?.accounts.find((entry) => entry.id === account.id);
     const description = details && claudePlanUsageText(details);
     return {
       type: "action" as const,
       label: account.label,
       ...(description ? { description } : {}),
-      ...(plans.state?.projects.accountId === account.id ? { state: "on" as const } : {}),
+      ...(plans.activeAccountId === account.id && !plans.split ? { state: "on" as const } : {}),
       disabled: plans.pending,
-      onPress: () => plans.choose("projects", account.id),
+      onPress: () => plans.choose(account.id),
     };
   });
   const connectionStatus = useWorkspaceConnectionStatus();
@@ -196,6 +255,8 @@ function IosHomeHeader(props: HomeHeaderProps) {
   useHardwareKeyboardCommand("focusSearch", focusSearch);
   const filterMenu = buildHomeListFilterMenu(props);
 
+  const usageRing = props.usageRing;
+  const usageRingElement = usageRing ? createElement(UsageRingButton, usageRing) : null;
   const backTitle = props.filterTitle ?? "";
   const showBack = props.onClearFilter !== undefined;
   const searchOpen = props.searchOpen === true;
@@ -203,13 +264,22 @@ function IosHomeHeader(props: HomeHeaderProps) {
   return (
     <NativeStackScreenOptions
       optionsVersion={[
-        projectPlans,
+        claudePlans,
         plans.state?.projects.revision,
+        plans.state?.assistant.revision,
         filterMenu.items,
         showBack,
         backTitle,
         searchOpen,
         connectionStatus?.label,
+        usageRing && {
+          label: usageRing.label,
+          remaining: usageRing.remaining,
+          out: usageRing.out,
+          colors: usageRing.colors,
+          dark: usageRing.dark,
+          expanded: usageRing.expanded,
+        },
       ]}
       options={{
         headerShown: !searchOpen,
@@ -220,10 +290,31 @@ function IosHomeHeader(props: HomeHeaderProps) {
         unstable_headerLeftItems: () =>
           showBack && props.onClearFilter
             ? [createClearFilterHeaderItem({ onPress: props.onClearFilter })]
-            : [],
+            : usageRing
+              ? [
+                  {
+                    type: "custom",
+                    identifier: "home-usage",
+                    hidesSharedBackground: true,
+                    element: usageRingElement,
+                  },
+                ]
+              : isIPhone && props.onOpenUsage
+                ? [
+                    withNativeGlassHeaderItem({
+                      type: "button",
+                      label: "",
+                      accessibilityLabel: "Usage and Machines",
+                      icon: { type: "sfSymbol", name: "gauge.with.dots.needle.33percent" },
+                      identifier: "home-usage",
+                      onPress: props.onOpenUsage,
+                    }),
+                  ]
+                : [],
         unstable_headerRightItems: () =>
+          // The iPhone Main screen searches from its bottom pill, so its header keeps More only.
           createHomeListHeaderItems({
-            projectPlans,
+            claudePlans,
             filterIcon: hasCustomListOptions
               ? "line.3.horizontal.decrease.circle.fill"
               : "line.3.horizontal.decrease",
@@ -231,7 +322,7 @@ function IosHomeHeader(props: HomeHeaderProps) {
             onFocusSearch: props.onStartSearch,
             onOpenSettings: props.onOpenSettings,
             ...(props.onOpenSettled ? { onOpenSettled: props.onOpenSettled } : {}),
-          }),
+          }).slice(0, isIPhone ? 1 : undefined),
       }}
     />
   );

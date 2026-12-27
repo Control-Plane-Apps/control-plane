@@ -1,4 +1,4 @@
-import { ReplyIcon, XIcon } from "lucide-react";
+import { ReplyIcon, XIcon } from "~/icons";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { Button } from "../ui/button";
 

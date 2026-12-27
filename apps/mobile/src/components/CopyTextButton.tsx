@@ -1,4 +1,4 @@
-import { SymbolView } from "../components/AppSymbol";
+import { AppGlyph } from "../components/AppSymbolGlyph";
 import { memo, useEffect, useRef, useState } from "react";
 import { Alert, Pressable, type ColorValue } from "react-native";
 
@@ -68,16 +68,13 @@ export const CopyTextButton = memo(function CopyTextButton(props: {
         opacity: pressed ? 0.52 : 1,
       })}
     >
-      <SymbolView
-        name={
-          copied
-            ? { ios: "checkmark", android: "check" }
-            : { ios: "doc.on.doc", android: "content_copy" }
-        }
-        size={props.iconSize ?? 13}
-        tintColor={copied ? (props.copiedTintColor ?? props.tintColor) : props.tintColor}
-        tintColorClassName={props.tintColor ? undefined : "accent-foreground"}
-        type="monochrome"
+      {/* Design Copy and Done glyphs; a 24 unit glyph draws a little inside its box. */}
+      <AppGlyph
+        name={copied ? "done" : "copy"}
+        size={(props.iconSize ?? 13) + 2}
+        {...(props.tintColor
+          ? { color: copied ? (props.copiedTintColor ?? props.tintColor) : props.tintColor }
+          : { colorClassName: "accent-foreground" })}
       />
     </Pressable>
   );

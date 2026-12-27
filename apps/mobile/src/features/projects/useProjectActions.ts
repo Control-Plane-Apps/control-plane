@@ -1,20 +1,18 @@
-import { isIPhone } from "../../lib/isIPhone";
-import { planDefaultModelOverridePatch } from "@t3tools/client-runtime/state/assistant-flows";
+import { planDefaultModelOverridePatch } from "@cp/client-runtime/state/assistant-flows";
 import {
   isAtomCommandInterrupted,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
-import { scheduleDeletionWarning } from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/runtime";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   isRunningAgent,
   type ModelSelection,
   type ProjectIconOverride,
   type ProjectMarkId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import { useMemo } from "react";
 import { Alert, Platform } from "react-native";
@@ -320,22 +318,6 @@ export function useProjectActions() {
       unarchive: (project: ProjectActionTarget) =>
         updateAssistant(project, { archived: false }, "Could not unarchive Project"),
 
-      moveToTasks: async (project: ProjectActionTarget): Promise<boolean> => {
-        const scheduleWarning = scheduleDeletionWarning(project.assistant);
-        const confirmed = await confirm({
-          title: `Move "${project.title}" to Tasks?`,
-          message: [
-            isIPhone
-              ? "The coordinator and agents remain available through thread search. The files stay on disk."
-              : "It becomes a plain workspace: the coordinator and agents stay as ordinary threads, and the files stay on disk.",
-            ...(scheduleWarning === null ? [] : [scheduleWarning]),
-          ].join(" "),
-          confirmText: "Move to Tasks",
-        });
-        if (!confirmed) return false;
-        return updateAssistant(project, null, "Could not move Project to Tasks");
-      },
-
       /**
        * Typed-name confirmation, then one force delete. Files on disk stay.
        * Resolves true once deleted, so a settings screen can pop.
@@ -450,8 +432,6 @@ export async function runProjectMenuAction(
       return actions.archive(project);
     case "unarchive":
       return actions.unarchive(project);
-    case "move-to-tasks":
-      return actions.moveToTasks(project);
     case "delete":
       return actions.requestDelete(project);
   }

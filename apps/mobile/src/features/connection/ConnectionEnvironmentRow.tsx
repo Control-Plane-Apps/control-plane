@@ -1,8 +1,8 @@
 import { ConnectionTraceId } from "./ConnectionTraceId";
 import { SymbolView } from "../../components/AppSymbol";
-import { connectionStatusText } from "@t3tools/client-runtime/connection";
-import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
-import { type EnvironmentId, resolveEnvironmentMachineKind } from "@t3tools/contracts";
+import { connectionStatusText } from "@cp/client-runtime/connection";
+import type { AtomCommandResult } from "@cp/client-runtime/state/runtime";
+import { type EnvironmentId, resolveEnvironmentMachineKind } from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/unstable/reactivity";
@@ -29,6 +29,7 @@ function connectionStatusLabel(environment: ConnectedEnvironmentSummary): string
     phase: environment.connectionState,
     error: environment.connectionError,
     traceId: environment.connectionErrorTraceId,
+    ...(environment.signInEnded ? { signInEnded: true as const } : {}),
   });
 }
 
@@ -37,6 +38,7 @@ export function ConnectionEnvironmentRow(props: {
   readonly expanded: boolean;
   readonly onToggle: () => void;
   readonly onReconnect: (environmentId: EnvironmentId) => void;
+  readonly onPairAgain: () => void;
   readonly onRemove: (environmentId: EnvironmentId) => void;
   readonly onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
   readonly onUpdate: (
@@ -147,6 +149,15 @@ export function ConnectionEnvironmentRow(props: {
           exiting={FadeOut.duration(150)}
           className="gap-3 px-4 pb-4"
         >
+          {enabled && props.environment.signInEnded ? (
+            <Pressable
+              accessibilityRole="button"
+              className="min-h-[42px] items-center justify-center rounded-[14px] bg-primary px-3.5 py-2.5 active:opacity-70"
+              onPress={props.onPairAgain}
+            >
+              <Text className="text-sm font-t3-bold text-primary-foreground">Pair again</Text>
+            </Pressable>
+          ) : null}
           {props.environment.isRelayManaged ? (
             <Text className="text-sm text-foreground-muted">
               Managed by T3 Connect. Tunnel details update automatically.

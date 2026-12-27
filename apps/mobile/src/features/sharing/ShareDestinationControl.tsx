@@ -1,6 +1,6 @@
 import { isPhoneTaskDestination } from "../../lib/phoneTaskDestination";
 import { useNavigation } from "@react-navigation/native";
-import { isGlobalAssistant } from "@t3tools/contracts";
+import { isGlobalAssistant } from "@cp/contracts";
 import { useRef, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

@@ -7,7 +7,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SymbolView, type AppSymbolName } from "../../components/AppSymbol";
 import { AppText as Text } from "../../components/AppText";
-import { cn } from "../../lib/cn";
+import { PillNotice } from "../../components/PillNotice";
 
 // Fork-owned. Small pieces shared by the Tasks and Status screens.
 
@@ -37,7 +37,6 @@ export interface TaskPalette {
   readonly done: string;
   readonly doneText: string;
   readonly queued: string;
-  readonly overdue: string;
   readonly warningSurface: string;
   readonly warningBorder: string;
   readonly warningText: string;
@@ -91,7 +90,6 @@ export function useTaskPalette(): TaskPalette {
     done: success,
     doneText: success,
     queued: tertiary,
-    overdue: primary,
     warningSurface,
     warningBorder,
     warningText,
@@ -119,7 +117,6 @@ export function TaskCheckbox(props: {
   readonly disabled?: boolean;
 }) {
   const palette = useTaskPalette();
-  const round = props.selecting === true;
   return (
     <Pressable
       accessibilityRole="checkbox"
@@ -133,9 +130,9 @@ export function TaskCheckbox(props: {
     >
       <View
         style={{
-          width: 22,
-          height: 22,
-          borderRadius: round ? 11 : 6,
+          width: 24,
+          height: 24,
+          borderRadius: 12,
           borderWidth: props.checked ? 0 : 1.5,
           borderStyle: props.proposed ? "dashed" : "solid",
           borderColor: props.proposed ? palette.dashed : palette.checkboxBorder,
@@ -200,24 +197,24 @@ export function TaskChip(props: {
   );
 }
 
+/**
+ * Parts-Spec section label: 15/20 regular grey with its count. `trailing`
+ * sits at the right edge (Upcoming's date). Tasks use no red anywhere.
+ */
 export function SectionLabel(props: {
   readonly children: ReactNode;
-  readonly tone?: "muted" | "warning";
+  readonly count?: number;
   readonly trailing?: ReactNode;
 }) {
-  const palette = useTaskPalette();
   return (
-    <View className="flex-row items-center gap-1.5 px-5 pt-5 pb-2">
-      <Text
-        className={cn(
-          "text-[13px] font-t3-medium",
-          props.tone !== "warning" && "text-foreground-muted",
-        )}
-        style={props.tone === "warning" ? { color: palette.warningText } : undefined}
-      >
+    <View className="flex-row items-center gap-1.5 px-5 pb-1">
+      <Text accessibilityRole="header" className="text-detail text-settings-section-title">
         {props.children}
       </Text>
-      {props.trailing}
+      {props.count !== undefined && props.count > 0 ? (
+        <Text className="text-detail tabular-nums text-foreground-muted">{props.count}</Text>
+      ) : null}
+      {props.trailing !== undefined ? <View className="ml-auto">{props.trailing}</View> : null}
     </View>
   );
 }
@@ -272,7 +269,6 @@ export function UndoBanner(props: {
   readonly bottomOffset?: number;
   readonly inline?: boolean;
 }) {
-  const palette = useTaskPalette();
   const insets = useSafeAreaInsets();
   if (props.notice === null) return null;
   const notice = props.notice;
@@ -284,58 +280,17 @@ export function UndoBanner(props: {
       pointerEvents="box-none"
       style={
         props.inline
-          ? undefined
+          ? { alignItems: "center" }
           : {
               position: "absolute",
-              left: 16,
-              right: 16,
+              left: 20,
+              right: 20,
               bottom: (props.bottomOffset ?? 0) + Math.max(insets.bottom, 12) + 8,
+              alignItems: "center",
             }
       }
     >
-      <View
-        accessibilityLiveRegion="polite"
-        style={{
-          backgroundColor: palette.accent,
-          borderRadius: 14,
-          minHeight: 48,
-          paddingLeft: 16,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 10,
-          shadowColor: palette.shadow,
-          shadowOpacity: 0.18,
-          shadowRadius: 12,
-          shadowOffset: { width: 0, height: 4 },
-        }}
-      >
-        <SymbolView
-          name={symbol("checkmark.circle")}
-          size={17}
-          tintColor={palette.accentForeground}
-          type="monochrome"
-        />
-        <Text
-          className="flex-1 text-[15px]"
-          style={{ color: palette.accentForeground }}
-          numberOfLines={1}
-        >
-          {notice.text}
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Undo"
-          onPress={() => {
-            notice.onUndo();
-            props.onDismiss();
-          }}
-          className="h-12 justify-center px-4"
-        >
-          <Text className="text-[15px] font-t3-bold" style={{ color: palette.accentForeground }}>
-            Undo
-          </Text>
-        </Pressable>
-      </View>
+      <PillNotice text={notice.text} onUndo={notice.onUndo} onDismiss={props.onDismiss} />
     </Animated.View>
   );
 }
@@ -379,7 +334,7 @@ export function NeedsYouPill(props: {
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={props.accessibilityLabel ?? `Status, ${props.count} need you`}
+      accessibilityLabel={props.accessibilityLabel ?? `Summary, ${props.count} need you`}
       onPress={props.onPress}
       hitSlop={8}
       style={({ pressed }) => ({

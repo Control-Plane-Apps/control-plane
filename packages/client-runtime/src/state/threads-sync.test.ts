@@ -10,7 +10,7 @@ import {
   type OrchestrationThread,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadStreamItem,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -693,7 +693,7 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
-  it.effect("does not persist active thread snapshots during streaming or teardown", () =>
+  it.effect("does not rewrite an unchanged active thread during streaming or teardown", () =>
     Effect.gen(function* () {
       const savedThreads = yield* Effect.scoped(
         Effect.gen(function* () {
@@ -715,6 +715,65 @@ describe("EnvironmentThreads", () => {
       );
 
       expect(yield* Ref.get(savedThreads)).toEqual([]);
+    }),
+  );
+
+  it.effect("saves a running thread when it loads and when it is left, not per update", () =>
+    Effect.gen(function* () {
+      const savedThreads = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({
+            httpSnapshot: Option.some({ snapshotSequence: 1, thread: ACTIVE_THREAD }),
+          });
+          yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+          yield* TestClock.adjust("1 second");
+          yield* Effect.yieldNow;
+          expect(yield* Ref.get(harness.savedThreads)).toEqual([
+            { snapshotSequence: 1, thread: ACTIVE_THREAD },
+          ]);
+
+          for (const sequence of [2, 3, 4]) {
+            yield* Queue.offer(harness.inputs, titleUpdated(`Title ${sequence}`, sequence));
+            yield* awaitThreadState(
+              harness.observed,
+              (value) =>
+                Option.isSome(value.data) && value.data.value.title === `Title ${sequence}`,
+            );
+            yield* TestClock.adjust("1 second");
+            yield* Effect.yieldNow;
+          }
+          expect(yield* Ref.get(harness.savedThreads)).toHaveLength(1);
+          return harness.savedThreads;
+        }),
+      );
+
+      const saved = yield* Ref.get(savedThreads);
+      expect(saved).toHaveLength(2);
+      expect(saved[1]?.snapshotSequence).toBe(4);
+      expect(saved[1]?.thread.title).toBe("Title 4");
+      expect(saved[1]?.thread.session?.status).toBe("running");
+    }),
+  );
+
+  it.effect("paints a saved running thread while the server never answers", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ cached: ACTIVE_THREAD, completionMarker: true });
+      // The socket accepts the subscription and then stays silent.
+      const painted = yield* awaitThreadState(harness.observed, (value) =>
+        Option.isSome(value.data),
+      );
+      expect(Option.getOrThrow(painted.data)).toEqual(ACTIVE_THREAD);
+      expect(painted.status).not.toBe("live");
+
+      yield* TestClock.adjust("2500 millis");
+      expect((yield* Ref.get(harness.latest)).status).not.toBe("live");
+      expect(yield* Ref.get(harness.loaderCalls)).toBe(0);
+      expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE);
+
+      yield* Queue.offer(harness.inputs, titleUpdated("Caught up", CACHED_SNAPSHOT_SEQUENCE + 1));
+      yield* Queue.offer(harness.inputs, synchronized());
+      const live = yield* awaitThreadState(harness.observed, (value) => value.status === "live");
+      expect(Option.getOrThrow(live.data).title).toBe("Caught up");
     }),
   );
 
@@ -923,7 +982,7 @@ describe("EnvironmentThreads", () => {
     }),
   );
 
-  it.effect("keeps replayed updates synchronizing until the completion marker arrives", () =>
+  it.effect("stages replayed updates in memory and commits them atomically on synchronized", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ cached: BASE_THREAD, completionMarker: true });
       yield* awaitThreadState(
@@ -931,19 +990,23 @@ describe("EnvironmentThreads", () => {
         (value) => value.status === "synchronizing" && Option.isSome(value.data),
       );
       expect(yield* Ref.get(harness.lastRequestCompletionMarker)).toBe(true);
+      const countBeforeReplay = yield* Ref.get(harness.stateChangeCount);
 
       yield* Queue.offer(
         harness.inputs,
-        titleUpdated("Caught-up title", CACHED_SNAPSHOT_SEQUENCE + 1),
+        titleUpdated("Intermediate title", CACHED_SNAPSHOT_SEQUENCE + 1),
       );
-      const catchingUp = yield* awaitThreadState(
-        harness.observed,
-        (value) =>
-          value.status === "synchronizing" &&
-          Option.isSome(value.data) &&
-          value.data.value.title === "Caught-up title",
+      yield* Queue.offer(
+        harness.inputs,
+        titleUpdated("Caught-up title", CACHED_SNAPSHOT_SEQUENCE + 2),
       );
-      expect(catchingUp.status).toBe("synchronizing");
+      for (let index = 0; index < 10; index += 1) {
+        yield* Effect.yieldNow;
+      }
+      expect(yield* Ref.get(harness.stateChangeCount)).toBe(countBeforeReplay);
+      const staged = yield* SubscriptionRef.get(harness.threadState);
+      expect(staged.status).toBe("synchronizing");
+      expect(Option.getOrThrow(staged.data).title).toBe(BASE_THREAD.title);
 
       yield* Queue.offer(harness.inputs, synchronized());
       const live = yield* awaitThreadState(
@@ -951,6 +1014,7 @@ describe("EnvironmentThreads", () => {
         (value) => value.status === "live" && Option.isSome(value.data),
       );
       expect(Option.getOrThrow(live.data).title).toBe("Caught-up title");
+      expect((yield* Ref.get(harness.stateChangeCount)) - countBeforeReplay).toBe(1);
     }),
   );
 
@@ -1097,17 +1161,16 @@ describe("EnvironmentThreads", () => {
       expect(Option.getOrThrow(live.data).title).toBe("Latest title");
 
       yield* Queue.offer(harness.wakeups, "application-active-probe");
-      for (let attempt = 0; attempt < 100; attempt += 1) {
-        if ((yield* Ref.get(harness.subscriptionCount)) >= 3) break;
+      for (let attempt = 0; attempt < 10; attempt += 1) {
         yield* Effect.yieldNow;
       }
-      expect(yield* Ref.get(harness.subscriptionCount)).toBe(3);
+      expect(yield* Ref.get(harness.subscriptionCount)).toBe(2);
 
       yield* Queue.offer(harness.wakeups, "application-active-reconnect");
       for (let attempt = 0; attempt < 10; attempt += 1) {
         yield* Effect.yieldNow;
       }
-      expect(yield* Ref.get(harness.subscriptionCount)).toBe(3);
+      expect(yield* Ref.get(harness.subscriptionCount)).toBe(2);
     }),
   );
 
@@ -1141,5 +1204,122 @@ describe("EnvironmentThreads", () => {
         expect(saved?.thread.session?.status).toBe("ready");
         expect(saved?.snapshotSequence).toBe(CACHED_SNAPSHOT_SEQUENCE + 1);
       }),
+  );
+
+  it.effect(
+    "commits multi-chunk catch-up events and trailing synchronized in one atomic update",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ cached: BASE_THREAD, completionMarker: true });
+        yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "synchronizing" && Option.isSome(value.data),
+        );
+        const countBeforeReplay = yield* Ref.get(harness.stateChangeCount);
+
+        // Offer 48 events across 3 separate chunks before synchronized arrives.
+        for (let chunk = 0; chunk < 3; chunk += 1) {
+          const items: OrchestrationThreadStreamItem[] = Array.from({ length: 16 }, (_, index) => {
+            const offset = chunk * 16 + index + 1;
+            return titleUpdated(`Title ${offset}`, CACHED_SNAPSHOT_SEQUENCE + offset);
+          });
+          yield* Queue.offerAll(harness.inputs, items);
+          for (let i = 0; i < 5; i += 1) {
+            yield* Effect.yieldNow;
+          }
+        }
+        // Zero intermediate SubscriptionRef emissions during catch-up.
+        expect(yield* Ref.get(harness.stateChangeCount)).toBe(countBeforeReplay);
+
+        // Final chunk includes one more event plus the terminal synchronized marker.
+        yield* Queue.offerAll(harness.inputs, [
+          titleUpdated("Title 49", CACHED_SNAPSHOT_SEQUENCE + 49),
+          synchronized(),
+        ]);
+        const live = yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "live" && Option.isSome(value.data),
+        );
+        expect(Option.getOrThrow(live.data).title).toBe("Title 49");
+        expect((yield* Ref.get(harness.stateChangeCount)) - countBeforeReplay).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "stages cold-start socket snapshot and catch-up events into one atomic commit on synchronized",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ completionMarker: true });
+        yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "synchronizing" && Option.isNone(value.data),
+        );
+        const countBeforeReplay = yield* Ref.get(harness.stateChangeCount);
+
+        yield* Queue.offer(harness.inputs, {
+          kind: "snapshot",
+          snapshot: {
+            snapshotSequence: CACHED_SNAPSHOT_SEQUENCE,
+            thread: BASE_THREAD,
+          },
+        });
+        yield* Queue.offer(
+          harness.inputs,
+          titleUpdated("Cold caught-up title", CACHED_SNAPSHOT_SEQUENCE + 1),
+        );
+        for (let index = 0; index < 10; index += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(yield* Ref.get(harness.stateChangeCount)).toBe(countBeforeReplay);
+        expect(Option.isNone((yield* SubscriptionRef.get(harness.threadState)).data)).toBe(true);
+
+        yield* Queue.offer(harness.inputs, synchronized());
+        const live = yield* awaitThreadState(
+          harness.observed,
+          (value) => value.status === "live" && Option.isSome(value.data),
+        );
+        expect(Option.getOrThrow(live.data).title).toBe("Cold caught-up title");
+        expect((yield* Ref.get(harness.stateChangeCount)) - countBeforeReplay).toBe(1);
+      }),
+  );
+
+  it.effect("flushes staged catch-up state on disconnect so replayed data is not lost", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ cached: BASE_THREAD, completionMarker: true });
+      yield* awaitThreadState(
+        harness.observed,
+        (value) => value.status === "synchronizing" && Option.isSome(value.data),
+      );
+
+      yield* Queue.offer(
+        harness.inputs,
+        titleUpdated("Staged before disconnect", CACHED_SNAPSHOT_SEQUENCE + 1),
+      );
+      for (let index = 0; index < 10; index += 1) {
+        yield* Effect.yieldNow;
+      }
+      expect(Option.getOrThrow((yield* SubscriptionRef.get(harness.threadState)).data).title).toBe(
+        BASE_THREAD.title,
+      );
+
+      yield* SubscriptionRef.set(harness.supervisorState, {
+        desired: false,
+        network: "online",
+        phase: "offline",
+        stage: null,
+        attempt: 0,
+        generation: 1,
+        lastFailure: null,
+        retryAt: null,
+      });
+      const cached = yield* awaitThreadState(
+        harness.observed,
+        (value) =>
+          value.status === "cached" &&
+          Option.isSome(value.data) &&
+          value.data.value.title === "Staged before disconnect",
+      );
+      expect(Option.getOrThrow(cached.data).title).toBe("Staged before disconnect");
+    }),
   );
 });

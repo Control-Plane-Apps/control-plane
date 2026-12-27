@@ -41,8 +41,8 @@ import {
   type TaskHandoff,
   type TaskHome,
   type TaskOrderKey,
-} from "@t3tools/contracts";
-import { planPinnedReorder } from "@t3tools/shared/pinOrderKey";
+} from "@cp/contracts";
+import { planPinnedReorder } from "@cp/shared/pinOrderKey";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";

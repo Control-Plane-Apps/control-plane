@@ -12,14 +12,14 @@ import {
   type ScheduleHostStatus,
   type SchedulesRunResult,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   describeCadence,
   newScheduleId,
   nextScheduleRuns,
   validateScheduleCron,
   wallClockAt,
-} from "@t3tools/shared/schedules";
+} from "@cp/shared/schedules";
 import * as Cron from "effect/Cron";
 import * as Result from "effect/Result";
 
@@ -433,7 +433,13 @@ export function resolveScheduleRowState(input: {
     case "target-missing":
       return row("pick-target", "Pick target", { attention });
     case "not-home":
-      return row("missed", "Skipped · your Assistant may run on another machine", { attention });
+      return row(
+        "missed",
+        run.machine === undefined
+          ? "Skipped · your Assistant may run on another machine"
+          : `Skipped · ${run.machine} also runs your Assistant`,
+        { attention },
+      );
     case undefined:
       return row("missed", `Missed ${at(run.slot)}`, { attention });
   }
@@ -1074,12 +1080,4 @@ export function scheduleRunNotice(
             : "It could not start.",
       };
   }
-}
-
-/** Move to Tasks deletes a Project's schedules; its confirmation says how many. */
-export function scheduleDeletionWarning(
-  assistant: Pick<ProjectAssistant, "schedules"> | null | undefined,
-): string | null {
-  const count = assistant?.schedules?.length ?? 0;
-  return count === 0 ? null : `${count} ${count === 1 ? "schedule" : "schedules"} will be deleted.`;
 }

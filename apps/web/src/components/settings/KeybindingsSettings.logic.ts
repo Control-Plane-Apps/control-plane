@@ -5,12 +5,12 @@ import {
   type KeybindingWhenNode,
   type ResolvedKeybindingRule,
   type ResolvedKeybindingsConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
   isRetiredThemeCommand,
   parseKeybindingWhenExpression,
-} from "@t3tools/shared/keybindings";
+} from "@cp/shared/keybindings";
 
 import { shortcutKeyFromEvent } from "../../keybindings";
 import { isMacPlatform } from "../../lib/utils";

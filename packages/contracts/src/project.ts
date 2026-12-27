@@ -234,6 +234,7 @@ export const ProjectFileOperation = Schema.Literals([
 export type ProjectFileOperation = typeof ProjectFileOperation.Type;
 
 type ProjectFileFailureContext = {
+  readonly targetMissing?: boolean;
   readonly cwd: string;
   readonly relativePath: string;
   readonly failure: ProjectFileFailure;
@@ -247,6 +248,7 @@ type ProjectFileFailureContext = {
 export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileError>()(
   "ProjectReadFileError",
   {
+    targetMissing: Schema.optional(Schema.Boolean),
     cwd: Schema.optional(TrimmedNonEmptyString),
     relativePath: Schema.optional(TrimmedNonEmptyString),
     failure: Schema.optional(ProjectFileFailure),

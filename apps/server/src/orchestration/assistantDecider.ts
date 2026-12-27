@@ -16,7 +16,7 @@ import {
   type OrchestrationThread,
   type ProjectAssistant,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -69,28 +69,46 @@ export function requireNotCoordinator(
     : Effect.void;
 }
 
-/** Settling would hide the coordinator and silently unpin a standing agent. */
-export function requireSettleable(
+/** A standing agent's pin grants its role, including management of its children. */
+export function resolveSettlementPinPolicy(
   readModel: OrchestrationReadModel,
-  threadId: ThreadId,
-  commandType: OrchestrationCommand["type"],
-): Effect.Effect<void, OrchestrationCommandInvariantError> {
-  const thread = findThread(readModel, threadId);
-  if (thread === undefined) return Effect.void;
+  thread: OrchestrationThread,
+  commandType: "thread.settle" | "thread.auto-settle",
+): Effect.Effect<"preserve" | "clear", OrchestrationCommandInvariantError> {
   const project = findThreadProject(readModel, thread);
-  if (assistantThreadRole(project, threadId) === "coordinator") {
+  if (assistantThreadRole(project, thread.id) === "coordinator") {
     return Effect.fail(invariant(commandType, "Coordinators do not settle."));
   }
-  if (isStandingAgent(project, thread)) {
-    return Effect.fail(invariant(commandType, "Standing agents do not settle. Unpin to settle."));
-  }
-  return Effect.void;
+  if (!isStandingAgent(project, thread)) return Effect.succeed("clear" as const);
+  return commandType === "thread.auto-settle"
+    ? Effect.fail(invariant(commandType, "Standing agents do not settle automatically."))
+    : Effect.succeed("preserve" as const);
+}
+
+/** Supplied only by the engine after rechecking the caller at dispatch. */
+export interface VerifiedManager {
+  readonly id: ThreadId;
+  readonly projectId: OrchestrationProject["id"];
+}
+
+function matchesManager(project: OrchestrationProject, id: ThreadId, manager: VerifiedManager) {
+  return (
+    manager.id === id &&
+    manager.projectId === project.id &&
+    project.deletedAt == null &&
+    project.assistant != null &&
+    project.assistant.scope !== "global" &&
+    project.assistant.archivedAt == null &&
+    project.assistant.retiredAt == null &&
+    project.assistant.coordinatorThreadId !== id
+  );
 }
 
 /** An agent's creator is a live thread of the same Project. */
 export function requireAgentCreator(
   readModel: OrchestrationReadModel,
   command: ThreadCreateCommand,
+  verifiedManager?: VerifiedManager,
 ): Effect.Effect<void, OrchestrationCommandInvariantError> {
   const creatorId = command.createdByThreadId;
   if (creatorId === undefined) return Effect.void;
@@ -99,6 +117,13 @@ export function requireAgentCreator(
     return Effect.fail(invariant(command.type, "Only a Project's threads can create agents."));
   }
   const creator = findThread(readModel, creatorId);
+  if (verifiedManager) {
+    return !creator &&
+      command.threadId !== creatorId &&
+      matchesManager(project, creatorId, verifiedManager)
+      ? Effect.void
+      : Effect.fail(invariant(command.type, "The placed manager cannot create this agent."));
+  }
   if (
     creator === undefined ||
     creator.projectId !== command.projectId ||
@@ -130,6 +155,7 @@ export function requireReplyTo(
     readonly source?: OrchestrationMessageSource | undefined;
   } | null,
   commandType: OrchestrationCommand["type"],
+  verifiedManager?: VerifiedManager,
 ): Effect.Effect<void, OrchestrationCommandInvariantError> {
   const replyTo = message?.source?.kind === "agent" ? message.source.replyTo : undefined;
   if (message === null || replyTo === undefined) return Effect.void;
@@ -142,6 +168,19 @@ export function requireReplyTo(
     return Effect.fail(invariant(commandType, "Only a Project's agents take requests."));
   }
   const recipient = findThread(readModel, replyTo);
+  if (verifiedManager) {
+    return recipient === undefined &&
+      matchesManager(project, replyTo, verifiedManager) &&
+      message.source?.kind === "agent" &&
+      message.source.threadId === replyTo &&
+      threadId !== replyTo &&
+      threadId !== project.assistant.coordinatorThreadId &&
+      target.pinnedAt == null &&
+      target.archivedAt == null &&
+      target.deletedAt == null
+      ? Effect.void
+      : Effect.fail(invariant(commandType, "The placed manager cannot request this result."));
+  }
   // The cross-Project Assistant asks coordinators; their answer goes back to it.
   const recipientProject =
     recipient === undefined ? undefined : findThreadProject(readModel, recipient);

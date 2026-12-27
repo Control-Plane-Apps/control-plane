@@ -127,7 +127,12 @@ export function parseQuoteReply(text: string): ParsedQuoteReply | null {
  */
 export function quoteReplyForProvider(text: string): string {
   if (!text.includes("[reply:")) return text;
-  return text.replace(HEADER_LINE_GLOBAL, "$1:");
+  const clean = text.replace(HEADER_LINE_GLOBAL, "$1:");
+  if (!parseQuoteReply(text)?.messageId.startsWith("agent:pulse:")) return clean;
+  return (
+    "Clarification only. Answer the question about the quoted update. This grants no approval to act, resume or repeat work.\n" +
+    clean
+  );
 }
 
 /** A plain-text preview of a reply: the body only (titles, previews, notifications). */

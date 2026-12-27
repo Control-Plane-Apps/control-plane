@@ -1,19 +1,26 @@
 "use client";
 
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey } from "@cp/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_BROWSER_PROFILE_ID,
   FILL_PREVIEW_VIEWPORT,
   type PreviewAnnotationPayload,
   type PreviewViewportSetting,
+  type ProjectId,
+  type ProjectScript,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
-import { normalizePreviewUrl } from "@t3tools/shared/preview";
-import { useCallback, useEffect, useRef, useState } from "react";
+} from "@cp/contracts";
+import {
+  type BrowserAddressTarget,
+  browserSearchQueryFromUrl,
+  browserSearchUrl,
+  resolveBrowserAddress,
+} from "@cp/shared/browserAddress";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   BROWSER_HISTORY_MAX_ENTRIES_PER_PROJECT,
@@ -25,6 +32,8 @@ import {
 import { type ComposerImageAttachment, useComposerDraftStore } from "~/composerDraftStore";
 import { capturePreviewAnnotationScreenshot } from "~/lib/previewAnnotation";
 import { ensureLocalApi } from "~/localApi";
+import { useClientSettings } from "~/hooks/useSettings";
+import { dispatchSnapShotComposerFocus } from "~/lib/desktopSnapShot";
 import {
   rememberPreviewUrl,
   updatePreviewServerSnapshot,
@@ -42,10 +51,18 @@ import {
 import { useRightPanelStore } from "~/rightPanelStore";
 
 import { previewBridge } from "./previewBridge";
+import { useSearchSuggestionsLoader } from "./searchSuggestions";
 import { subscribePreviewAction } from "./previewActionBus";
 import { openPreviewSession } from "./openPreviewSession";
 import { PreviewChromeRow } from "./PreviewChromeRow";
 import { PreviewEmptyState } from "./PreviewEmptyState";
+import { NewTabDeviceFrame } from "./NewTabDeviceFrame";
+import { viewportForDeviceSizeChoice } from "~/browser/deviceSizeChoice";
+import { PreviewFaviconIcon } from "./PreviewFaviconIcon";
+import { appendAskText, buildAddressSuggestions } from "./addressSuggestions";
+import { useBookmarkPages } from "~/browser/browserBookmarksStore";
+import { BookmarkStar, bookmarkCurrentPage } from "./bookmarks/BookmarkStar";
+import { BookmarkTiles, BookmarksBar } from "./bookmarks/BookmarkTiles";
 import { PreviewMoreMenu } from "./PreviewMoreMenu";
 import {
   commitBrowserViewportChange,
@@ -55,6 +72,7 @@ import { browserResponsiveViewportForToggle, useBrowserDefaults } from "~/browse
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { BrowserSettingsReadError } from "~/browser/openFileInPreview";
 import { PreviewUnreachable } from "./PreviewUnreachable";
+import { describeOpenFailure, type OpenFailureText } from "./previewFailureText";
 import { revealInFileExplorerLabel } from "./fileExplorerLabel";
 import { shouldShowPreviewEmptyState } from "./previewEmptyStateLogic";
 import { Badge } from "~/components/ui/badge";
@@ -82,6 +100,10 @@ interface Props {
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
   ) => void;
+  /** The Project of this thread (or draft), for "Start it" on a stopped server. */
+  projectId?: ProjectId | null | undefined;
+  /** Runs one of that Project's scripts. */
+  onRunScript?: ((script: ProjectScript) => void) | undefined;
 }
 
 function previewProfileName(
@@ -103,9 +125,18 @@ export function PreviewView({
   configuredUrls,
   visible,
   onSendAnnotation,
+  projectId,
+  onRunScript,
 }: Props) {
   const [focusUrlNonce, setFocusUrlNonce] = useState<number | undefined>(undefined);
   const [pickActive, setPickActive] = useState(false);
+  // Tied to the page it happened on, so it goes away once another page loads.
+  const [addressFailure, setAddressFailure] = useState<{
+    readonly message: string;
+    readonly details: string | null;
+    readonly pageUrl: string;
+  } | null>(null);
+  const searchEngine = useClientSettings((settings) => settings.browserSearchEngine);
   const activeRecordingTabIds = useActiveBrowserRecordingTabIds();
   const pickActiveRef = useRef(false);
   const isMountedRef = useRef(true);
@@ -170,12 +201,29 @@ export function PreviewView({
   // as "every profile".
   const activeProfileId = snapshot?.profileId ?? DEFAULT_BROWSER_PROFILE_ID;
   const activeProfileName = previewProfileName(browserDefaults.profiles, activeProfileId);
+  const loadSearchSuggestions = useSearchSuggestionsLoader(
+    browserDefaults.profiles,
+    activeProfileId,
+  );
   const panelRect = useBrowserSurfaceStore((state) =>
     runtimeTabId ? (state.byTabId[runtimeTabId]?.rect ?? null) : null,
   );
 
   const navUrl = navStatus._tag === "Success" ? navStatus.url : null;
   const navTitle = navStatus._tag === "Success" ? navStatus.title : null;
+  const [bookmarkEditorOpen, setBookmarkEditorOpen] = useState(false);
+  const [newTabAspectRatio, setNewTabAspectRatio] = useState<number | null>(null);
+  const bookmarkablePage = useMemo(
+    () => (navUrl && !isUnreachable ? { url: navUrl, title: navTitle ?? "" } : null),
+    [isUnreachable, navTitle, navUrl],
+  );
+  const handleBookmarkPage = useCallback(() => {
+    if (!bookmarkablePage || !bookmarkCurrentPage(bookmarkablePage)) return;
+    setBookmarkEditorOpen(true);
+  }, [bookmarkablePage]);
+  const handleOpenBookmarks = useCallback(() => {
+    useRightPanelStore.getState().open(threadRef, "bookmarks");
+  }, [threadRef]);
   const latestHistoryUrl = recentHistoryEntries[0]?.url;
   const threadKey = scopedThreadKey(threadRef);
   useEffect(() => {
@@ -202,39 +250,122 @@ export function PreviewView({
             title: "Unable to open browser",
             description: error.message,
           });
+          return false;
         }
+        throw error;
       }
       return result._tag === "Success";
     },
     [open, runtimeTabId, threadRef],
   );
 
-  const handleSubmitUrl = useCallback(
-    async (next: string) => {
+  // Read when a failure lands, which can be after the submit that caused it.
+  const currentUrlRef = useRef(url);
+  useEffect(() => {
+    currentUrlRef.current = url;
+  }, [url]);
+  const addressError = addressFailure?.pageUrl === url ? addressFailure.message : null;
+  const addressErrorDetails = addressFailure?.pageUrl === url ? addressFailure.details : null;
+  const showAddressError = useCallback(
+    (failure: string | OpenFailureText | null) =>
+      setAddressFailure(
+        failure === null
+          ? null
+          : typeof failure === "string"
+            ? { message: failure, details: null, pageUrl: currentUrlRef.current }
+            : { ...failure, pageUrl: currentUrlRef.current },
+      ),
+    [],
+  );
+
+  // Pages that fail to load show the unreachable view; failures before that
+  // are shown under the address bar.
+  const openAddressTarget = useCallback(
+    async (target: BrowserAddressTarget | null) => {
+      if (target === null) return;
+      if (target._tag === "Invalid") {
+        showAddressError(target.message);
+        return;
+      }
+      showAddressError(null);
       try {
-        const normalized = normalizePreviewUrl(next);
-        if (await navigateToResolvedUrl(normalized)) {
-          recordVisitForThread(threadRef, normalized);
+        // Searches stay out of the Recently used list.
+        if ((await navigateToResolvedUrl(target.url)) && target._tag === "Open") {
+          recordVisitForThread(threadRef, target.url);
         }
-      } catch {
-        // Server-side `failed` event renders the unreachable view.
+      } catch (error) {
+        showAddressError(describeOpenFailure(target.url, error));
       }
     },
-    [navigateToResolvedUrl, threadRef],
+    [navigateToResolvedUrl, showAddressError, threadRef],
+  );
+
+  // Typed text from the address bar and the new tab search box: open it as a
+  // site or search for it.
+  const handleSubmitUrl = useCallback(
+    (next: string) => openAddressTarget(resolveBrowserAddress(next, searchEngine)),
+    [openAddressTarget, searchEngine],
+  );
+
+  // "Search for it" on the "Can't find <host>" page: the host already failed
+  // to open, so this always searches, with the engine the address bar uses.
+  const handleSearch = useCallback(
+    (query: string) =>
+      openAddressTarget({ _tag: "Search", url: browserSearchUrl(query, searchEngine), query }),
+    [openAddressTarget, searchEngine],
   );
 
   const handleOpenServerUrl = useCallback(
     async (next: string) => {
+      showAddressError(null);
       try {
         const resolved = resolveDiscoveredServerUrl(threadRef.environmentId, next);
         if (await navigateToResolvedUrl(resolved)) {
           recordVisitForThread(threadRef, next);
         }
-      } catch {
-        // Server-side `failed` event renders the unreachable view.
+      } catch (error) {
+        showAddressError(describeOpenFailure(next, error));
       }
     },
-    [navigateToResolvedUrl, threadRef],
+    [navigateToResolvedUrl, showAddressError, threadRef],
+  );
+
+  const bookmarkPages = useBookmarkPages();
+  const getAddressSuggestions = useCallback(
+    (text: string) =>
+      buildAddressSuggestions({
+        text,
+        engine: searchEngine,
+        history: recentHistoryEntries,
+        bookmarks: bookmarkPages,
+      }),
+    [bookmarkPages, recentHistoryEntries, searchEngine],
+  );
+
+  // "Ask Control Plane about ...": hand the text to this thread's composer
+  // without sending it, after anything already drafted.
+  const handleAsk = useCallback(
+    (text: string) => {
+      const store = useComposerDraftStore.getState();
+      store.setPrompt(
+        threadRef,
+        appendAskText(store.getComposerDraft(threadRef)?.prompt ?? "", text),
+      );
+      dispatchSnapShotComposerFocus();
+    },
+    [threadRef],
+  );
+
+  const renderAddressPageIcon = useCallback(
+    (pageUrl: string) => (
+      <PreviewFaviconIcon
+        threadRef={threadRef}
+        url={pageUrl}
+        label={hostnameOf(pageUrl)}
+        className="size-4"
+      />
+    ),
+    [threadRef],
   );
 
   const handleRefresh = useCallback(() => {
@@ -278,22 +409,24 @@ export function PreviewView({
     [resize, tabId, threadRef],
   );
 
-  const handleToggleDeviceToolbar = () => {
+  const handleSelectDeviceSize = (value: string) => {
     if (!runtimeTabId) return;
-    if (viewport._tag !== "fill") {
-      void commitBrowserViewportChange(runtimeTabId, FILL_PREVIEW_VIEWPORT).catch(() => undefined);
-      return;
-    }
-
-    void commitBrowserViewportChange(
-      runtimeTabId,
+    const next = viewportForDeviceSizeChoice(value, viewport, () =>
       browserResponsiveViewportForToggle({
         defaults: browserDefaults,
         panelRect,
         zoomFactor: desktopOverlay?.zoomFactor,
       }),
-    ).catch(() => undefined);
+    );
+    if (!next) return;
+    void commitBrowserViewportChange(runtimeTabId, next).catch(() => undefined);
   };
+
+  const handleNewTabViewportChange = useCallback(
+    (next: PreviewViewportSetting) =>
+      runtimeTabId ? commitBrowserViewportChange(runtimeTabId, next) : Promise.resolve(),
+    [runtimeTabId],
+  );
 
   useEffect(() => {
     if (!runtimeTabId) return;
@@ -678,6 +811,17 @@ export function PreviewView({
     };
   }, [runtimeTabId]);
 
+  // Cmd+D and Cmd+Alt+B pressed while the page itself has focus arrive from
+  // the desktop main process instead of as key events.
+  useEffect(() => {
+    if (!visible || !previewBridge || !runtimeTabId) return;
+    return previewBridge.onGuestShortcut((shortcut) => {
+      if (shortcut.tabId !== runtimeTabId) return;
+      if (shortcut.action === "bookmark") handleBookmarkPage();
+      else handleOpenBookmarks();
+    });
+  }, [handleBookmarkPage, handleOpenBookmarks, runtimeTabId, visible]);
+
   // Subscribe only while visible; `toggle-panel` is owned by ChatView's
   // URL-aware handler regardless of whether the panel is currently mounted.
   useEffect(() => {
@@ -699,11 +843,25 @@ export function PreviewView({
         case "reset-zoom":
           handleResetZoom();
           return;
+        case "bookmark":
+          handleBookmarkPage();
+          return;
+        case "bookmarks":
+          handleOpenBookmarks();
+          return;
         case "toggle-panel":
           return;
       }
     });
-  }, [handleRefresh, handleResetZoom, handleZoomIn, handleZoomOut, visible]);
+  }, [
+    handleBookmarkPage,
+    handleOpenBookmarks,
+    handleRefresh,
+    handleResetZoom,
+    handleZoomIn,
+    handleZoomOut,
+    visible,
+  ]);
 
   return (
     <div
@@ -711,7 +869,7 @@ export function PreviewView({
       data-thread-key={scopedThreadKey(threadRef)}
     >
       <PreviewChromeRow
-        url={url}
+        url={browserSearchQueryFromUrl(url) ?? url}
         loading={loading}
         canGoBack={canGoBack}
         canGoForward={canGoForward}
@@ -721,13 +879,28 @@ export function PreviewView({
         onForward={handleForward}
         onRefresh={handleRefresh}
         onSubmit={(next) => void handleSubmitUrl(next)}
+        getSuggestions={getAddressSuggestions}
+        loadSearchSuggestions={loadSearchSuggestions}
+        onAsk={handleAsk}
+        renderPageIcon={renderAddressPageIcon}
+        error={addressError}
+        errorDetails={addressErrorDetails}
+        onEdit={() => showAddressError(null)}
+        addressActions={
+          bookmarkablePage ? (
+            <BookmarkStar
+              url={bookmarkablePage.url}
+              title={bookmarkablePage.title}
+              open={bookmarkEditorOpen}
+              onOpenChange={setBookmarkEditorOpen}
+            />
+          ) : null
+        }
         onOpenInBrowser={tabId ? handleOpenInBrowser : undefined}
-        onCapture={previewBridge && tabId ? handleCapture : undefined}
-        captureDisabled={!desktopOverlay || isUnreachable}
+        // Screenshot lives in the "..." menu; the row only keeps a way to stop
+        // a recording that is running.
+        onCapture={previewBridge && tabId && recordingRuntimeTabId ? handleCapture : undefined}
         recording={recordingRuntimeTabId !== null}
-        onPictureInPicture={previewBridge && tabId ? handlePictureInPicture : undefined}
-        pictureInPicture={miniPlayerTabId === tabId}
-        pictureInPictureDisabled={!desktopOverlay?.hasWebContents || isUnreachable}
         onPickElement={previewBridge && tabId ? handlePickElement : undefined}
         pickActive={pickActive}
         // Disable when there's no tab (nothing to pick on) OR the page
@@ -767,14 +940,27 @@ export function PreviewView({
               hasWebContents={desktopOverlay?.hasWebContents ?? false}
               zoomFactor={desktopOverlay?.zoomFactor ?? 1}
               colorScheme={desktopOverlay?.colorScheme ?? "system"}
-              deviceToolbarVisible={viewport._tag !== "fill"}
-              onToggleDeviceToolbar={handleToggleDeviceToolbar}
+              viewport={viewport}
+              onSelectDeviceSize={handleSelectDeviceSize}
               nativePictureInPicture={desktopOverlay?.pictureInPicture ?? false}
               onNativePictureInPicture={handleNativePictureInPicture}
+              onCapture={handleCapture}
+              captureDisabled={!tabId || !desktopOverlay || isUnreachable}
+              recording={recordingRuntimeTabId !== null}
+              onFloat={handlePictureInPicture}
+              floating={miniPlayerTabId === tabId}
+              floatDisabled={!tabId || !desktopOverlay?.hasWebContents || isUnreachable}
+              onBookmarkPage={bookmarkablePage ? handleBookmarkPage : undefined}
+              onOpenBookmarks={handleOpenBookmarks}
             />
           ) : null
         }
       />
+
+      {/* Only when the browser fills the window. */}
+      <div className="hidden in-data-[preview-panel-maximized=true]:block">
+        <BookmarksBar threadRef={threadRef} onOpenUrl={(next) => void handleSubmitUrl(next)} />
+      </div>
 
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && !showEmptyState ? (
@@ -785,7 +971,30 @@ export function PreviewView({
             className="absolute inset-0 h-full w-full"
           />
         ) : null}
-        {showEmptyState ? (
+        {showEmptyState && viewport._tag !== "fill" ? (
+          <NewTabDeviceFrame
+            viewport={viewport}
+            aspectRatio={newTabAspectRatio}
+            onAspectRatioChange={setNewTabAspectRatio}
+            onChange={handleNewTabViewportChange}
+          >
+            <PreviewEmptyState
+              threadRef={threadRef}
+              environmentId={threadRef.environmentId}
+              configuredUrls={configuredUrls}
+              recentEntries={recentHistoryEntries}
+              onRemoveRecent={(url) => removeUrlForThread(threadRef, url)}
+              onOpenUrl={(next) => void handleOpenServerUrl(next)}
+              onSubmitInput={(next) => void handleSubmitUrl(next)}
+              tiles={
+                <BookmarkTiles
+                  threadRef={threadRef}
+                  onOpenUrl={(next) => void handleSubmitUrl(next)}
+                />
+              }
+            />
+          </NewTabDeviceFrame>
+        ) : showEmptyState ? (
           <PreviewEmptyState
             threadRef={threadRef}
             environmentId={threadRef.environmentId}
@@ -793,6 +1002,13 @@ export function PreviewView({
             recentEntries={recentHistoryEntries}
             onRemoveRecent={(url) => removeUrlForThread(threadRef, url)}
             onOpenUrl={(next) => void handleOpenServerUrl(next)}
+            onSubmitInput={(next) => void handleSubmitUrl(next)}
+            tiles={
+              <BookmarkTiles
+                threadRef={threadRef}
+                onOpenUrl={(next) => void handleSubmitUrl(next)}
+              />
+            }
           />
         ) : null}
         {snapshot && desktopOverlay ? (
@@ -814,13 +1030,25 @@ export function PreviewView({
           <div className="absolute inset-0 z-10 bg-background">
             <PreviewUnreachable
               url={navStatus.url}
-              code={navStatus.code}
               description={navStatus.description}
+              code={navStatus.code}
+              environmentId={threadRef.environmentId}
+              threadProjectId={projectId ?? null}
               onReload={handleRefresh}
+              onSearch={(query) => void handleSearch(query)}
+              onRunScript={onRunScript}
             />
           </div>
         ) : null}
       </div>
     </div>
   );
+}
+
+function hostnameOf(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return url;
+  }
 }

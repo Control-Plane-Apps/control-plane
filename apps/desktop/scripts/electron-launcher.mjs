@@ -1,6 +1,7 @@
 // This file mostly exists because we want dev mode to say "Control Plane (Dev)" instead of "electron"
 
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
@@ -22,7 +23,7 @@ const APP_BUNDLE_ID = isDevelopment
 const APP_PROTOCOL_SCHEMES = isDevelopment
   ? ["controlplane-dev", "t3code-dev"]
   : ["controlplane", "t3code"];
-const LAUNCHER_VERSION = 22;
+const LAUNCHER_VERSION = 23;
 const productionMacIconPngPath = NodePath.join(repoRoot, "assets", "prod", "black-macos-1024.png");
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher script has no Effect runtime.
 const hostPlatform = NodeOS.platform();
@@ -105,19 +106,32 @@ function shellSingleQuote(value) {
 }
 
 export function makeDevelopmentEnvironmentScript(environment) {
+  // A live override under either name outranks the captured fallback.
+  const runtimeLines = [
+    "PORT",
+    "DESKTOP_STATIC_RENDERER",
+    "COMMIT_HASH",
+    "OTLP_TRACES_URL",
+    "OTLP_EXPORT_INTERVAL_MS",
+    "OTLP_PROTOCOL",
+  ].flatMap((key) => {
+    const name = `CP_${key}`;
+    const legacy = `T3CODE_${key}`;
+    const value = environment[name] ?? environment[legacy];
+    if (typeof value !== "string") return [];
+    return [
+      `export ${name}=\${${name}-\${${legacy}-${shellSingleQuote(value)}}}`,
+      `export ${legacy}="$${name}"`,
+    ];
+  });
   const envEntries = [
     ["VITE_DEV_SERVER_URL", environment.VITE_DEV_SERVER_URL],
-    ["T3CODE_PORT", environment.T3CODE_PORT],
     ["T3CODE_HOME", environment.T3CODE_HOME],
-    ["T3CODE_DESKTOP_STATIC_RENDERER", environment.T3CODE_DESKTOP_STATIC_RENDERER],
-    ["T3CODE_COMMIT_HASH", environment.T3CODE_COMMIT_HASH],
-    ["T3CODE_OTLP_TRACES_URL", environment.T3CODE_OTLP_TRACES_URL],
-    ["T3CODE_OTLP_EXPORT_INTERVAL_MS", environment.T3CODE_OTLP_EXPORT_INTERVAL_MS],
     ["T3CODE_OTLP_HEADERS", environment.T3CODE_OTLP_HEADERS],
-    ["T3CODE_OTLP_PROTOCOL", environment.T3CODE_OTLP_PROTOCOL],
     ["T3CODE_DESKTOP_APP_USER_MODEL_ID", APP_BUNDLE_ID],
   ].filter((entry) => typeof entry[1] === "string" && entry[1].trim().length > 0);
   return [
+    ...runtimeLines,
     ...envEntries.map(
       ([name, value]) =>
         `if [ -z "\${${name}:-}" ]; then export ${name}=${shellSingleQuote(value)}; fi`,
@@ -204,23 +218,36 @@ export function resolveMacLauncherIconPaths(runtimeDir) {
   return {
     sourceIconPath: productionMacIconPngPath,
     generatedIconPath: NodePath.posix.join(runtimeDir, "control-plane-icon.icns"),
+    digestPath: NodePath.posix.join(runtimeDir, "control-plane-icon.sha256"),
   };
 }
 
+export function isCachedMacIconCurrent({ sourceIconPath, generatedIconPath, digestPath }) {
+  const sourceIconSha256 = NodeCrypto.createHash("sha256")
+    .update(NodeFS.readFileSync(sourceIconPath))
+    .digest("hex");
+  const current =
+    NodeFS.existsSync(generatedIconPath) &&
+    NodeFS.existsSync(digestPath) &&
+    NodeFS.readFileSync(digestPath, "utf8").trim() === sourceIconSha256;
+  return { current, sourceIconSha256 };
+}
+
 function ensureMacIconIcns(runtimeDir) {
-  const { sourceIconPath, generatedIconPath } = resolveMacLauncherIconPaths(runtimeDir);
+  const { sourceIconPath, generatedIconPath, digestPath } = resolveMacLauncherIconPaths(runtimeDir);
   NodeFS.mkdirSync(runtimeDir, { recursive: true });
 
   if (!NodeFS.existsSync(sourceIconPath)) {
     throw new Error(`Desktop macOS icon source is missing at ${sourceIconPath}`);
   }
 
-  const sourceMtimeMs = NodeFS.statSync(sourceIconPath).mtimeMs;
-  if (
-    NodeFS.existsSync(generatedIconPath) &&
-    NodeFS.statSync(generatedIconPath).mtimeMs >= sourceMtimeMs
-  ) {
-    return generatedIconPath;
+  const { current, sourceIconSha256 } = isCachedMacIconCurrent({
+    sourceIconPath,
+    generatedIconPath,
+    digestPath,
+  });
+  if (current) {
+    return { iconPath: generatedIconPath, sourceIconSha256 };
   }
 
   const iconsetRoot = NodeFS.mkdtempSync(NodePath.join(runtimeDir, "dev-iconset-"));
@@ -250,7 +277,8 @@ function ensureMacIconIcns(runtimeDir) {
     }
 
     runChecked("iconutil", ["-c", "icns", iconsetDir, "-o", generatedIconPath]);
-    return generatedIconPath;
+    NodeFS.writeFileSync(digestPath, `${sourceIconSha256}\n`);
+    return { iconPath: generatedIconPath, sourceIconSha256 };
   } finally {
     NodeFS.rmSync(iconsetRoot, { recursive: true, force: true });
   }
@@ -345,7 +373,7 @@ function buildMacLauncher(electronBinaryPath) {
   const launcherBinaryPath = isDevelopment
     ? developmentPaths.launcherBinaryPath
     : runtimeElectronBinaryPath;
-  const iconPath = ensureMacIconIcns(runtimeDir);
+  const { iconPath, sourceIconSha256 } = ensureMacIconIcns(runtimeDir);
   const metadataPath = NodePath.join(runtimeDir, "metadata.json");
 
   NodeFS.mkdirSync(runtimeDir, { recursive: true });
@@ -354,7 +382,7 @@ function buildMacLauncher(electronBinaryPath) {
     launcherVersion: LAUNCHER_VERSION,
     sourceAppBundlePath,
     sourceAppMtimeMs: NodeFS.statSync(sourceAppBundlePath).mtimeMs,
-    iconMtimeMs: NodeFS.statSync(iconPath).mtimeMs,
+    sourceIconSha256,
     appBundleId: APP_BUNDLE_ID,
     appProtocolSchemes: APP_PROTOCOL_SCHEMES,
   };
@@ -397,7 +425,7 @@ function buildMacLauncher(electronBinaryPath) {
   if (isDevelopment) {
     // Keep Electron's native executable inside the branded bundle. Launching the
     // node_modules copy makes macOS associate the process (and Dock label) with
-    // Electron.app even though this bundle's Info.plist has the T3 Code name.
+    // Electron.app even though this bundle's Info.plist has the Control Plane name.
     // Its conventional executable name also keeps Electron's default-app runtime
     // in development mode instead of making app.isPackaged report true.
     writeDevelopmentEnvironmentScript();

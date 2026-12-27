@@ -4,7 +4,7 @@ import {
   PlusIcon,
   QrCodeIcon,
   TerminalIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import {
@@ -40,12 +40,12 @@ import {
   type DesktopWslState,
   type EnvironmentId,
   resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
-import { connectionStatusText } from "@t3tools/client-runtime/connection";
+} from "@cp/contracts";
+import { connectionStatusText } from "@cp/client-runtime/connection";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
@@ -69,6 +69,7 @@ import {
 import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
 import { OpenAtLoginSetting } from "./OpenAtLoginSetting";
 import { searchableSetting } from "./settingsSearch";
+import { RenameEnvironmentDialog } from "./RenameEnvironmentDialog";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import {
   EnvironmentRow,
@@ -149,6 +150,7 @@ import { useCloudLinkController } from "~/cloud/useCloudLinkController";
 import { authEnvironment } from "~/state/auth";
 import { environmentCatalog } from "~/connection/catalog";
 import {
+  renameEnvironment as renameEnvironmentAtom,
   connectPairing as connectPairingAtom,
   connectSshEnvironment as connectSshEnvironmentAtom,
 } from "~/connection/onboarding";
@@ -1435,6 +1437,7 @@ type SavedBackendListRowProps = {
   environment: EnvironmentPresentation;
   removingEnvironmentId: EnvironmentId | null;
   onSetEnabled: (environmentId: EnvironmentId, enabled: boolean) => void;
+  onPairAgain: () => void;
   onRemove: (environment: EnvironmentPresentation) => void;
 };
 
@@ -1464,6 +1467,7 @@ function savedBackendStatus(environment: EnvironmentPresentation): {
     case "unsupported":
       return { text: "Client not supported", tone: "muted" };
     case "error":
+      if (connection.signInEnded) return { text: "Sign-in ended", tone: "error" };
       return {
         text: connection.error ? `Connection failed: ${connection.error}` : "Connection failed",
         tone: "error",
@@ -1478,15 +1482,26 @@ function savedBackendStatus(environment: EnvironmentPresentation): {
 /**
  * One added machine in the Environments list. The switch is the main action;
  * the update icon appears only when that machine can take an update; the
- * row menu holds the icon override, trace ID, and removal.
+ * row menu holds rename, the icon override, trace ID, and removal.
  */
 function SavedBackendListRow({
   environment,
   removingEnvironmentId,
   onSetEnabled,
+  onPairAgain,
   onRemove,
 }: SavedBackendListRowProps) {
   const environmentId = environment.environmentId;
+  const { target, profile } = environment.entry;
+  const canRename =
+    window.desktopBridge !== undefined &&
+    target._tag === "BearerConnectionTarget" &&
+    Option.isSome(profile) &&
+    profile.value._tag === "BearerConnectionProfile" &&
+    profile.value.connectionId === target.connectionId &&
+    profile.value.environmentId === environmentId;
+  const [renameTarget, setRenameTarget] = useState<typeof target | null>(null);
+  const renameEnvironment = useAtomCommand(renameEnvironmentAtom, { reportFailure: false });
   const unsupported = environment.connection.phase === "unsupported";
   const enabled = environment.entry.enabled && !unsupported;
   const isConnected = environment.connection.phase === "connected";
@@ -1595,6 +1610,11 @@ function SavedBackendListRow({
         ) : null
       }
     >
+      {enabled && environment.connection.signInEnded ? (
+        <Button size="xs" variant="outline" onClick={onPairAgain}>
+          Pair again
+        </Button>
+      ) : null}
       {showUpdateAction ? (
         <ServerUpdateAction
           environmentId={environmentId}
@@ -1639,6 +1659,7 @@ function SavedBackendListRow({
           <EllipsisIcon className="size-3.5" />
         </MenuTrigger>
         <MenuPopup align="end" className="min-w-52">
+          {canRename ? <MenuItem onClick={() => setRenameTarget(target)}>Rename</MenuItem> : null}
           <EnvironmentIconMenu
             environmentId={environmentId}
             serverConfig={environment.serverConfig}
@@ -1652,6 +1673,23 @@ function SavedBackendListRow({
           </MenuItem>
         </MenuPopup>
       </Menu>
+      {renameTarget?._tag === "BearerConnectionTarget" ? (
+        <RenameEnvironmentDialog
+          label={renameTarget.label}
+          onClose={() => setRenameTarget(null)}
+          onSave={async (label) => {
+            const result = await renameEnvironment({
+              environmentId,
+              renameConnectionId: renameTarget.connectionId,
+              label,
+            });
+            if (result._tag !== "Failure") return null;
+            if (isAtomCommandInterrupted(result)) return "Rename interrupted. Try again.";
+            const error = squashAtomCommandFailure(result);
+            return error instanceof Error ? error.message : "Could not rename the environment.";
+          }}
+        />
+      ) : null}
     </EnvironmentRow>
   );
 }
@@ -3776,6 +3814,10 @@ export function ConnectionsSettings() {
             environment={environment}
             removingEnvironmentId={removingSavedEnvironmentId}
             onSetEnabled={handleSetSavedBackendEnabled}
+            onPairAgain={() => {
+              setSavedBackendMode("remote");
+              setAddBackendDialogOpen(true);
+            }}
             onRemove={handleRemoveSavedBackend}
           />
         ))}

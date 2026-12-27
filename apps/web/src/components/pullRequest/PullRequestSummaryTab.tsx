@@ -5,7 +5,7 @@ import type {
   PullRequestRef,
   PullRequestReviewThread,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   ArrowDownUpIcon,
   ChevronDownIcon,
@@ -13,7 +13,7 @@ import {
   HammerIcon,
   TagIcon,
   UsersIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useRef, useState, type ReactNode } from "react";
 
 import { useAtomCommand } from "~/state/use-atom-command";

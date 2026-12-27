@@ -4,10 +4,11 @@ import {
   AuthTokenExchangeGrantType,
   CommandId,
   MessageId,
+  ProjectId,
   ProviderInstanceId,
   ThreadId,
   type ClientOrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,11 +24,17 @@ import {
   AGENT_MACHINE_SCOPE,
   PEER_COMMAND_ALLOWLIST,
   PEER_REQUEST_TIMEOUT,
+  TURN_DISPATCH_TIMEOUT,
   PeerError,
   classifyPeerFailure,
+  NOT_SENT,
+  CREATE_REFUSED,
   dispatchPeerCommand,
   exchangePairingCredential,
   fetchPeerDescriptor,
+  fetchPeerReadiness,
+  fetchPeerHostResources,
+  freshPeerResources,
   fetchPeerShell,
   fetchPeerThread,
   isPeerCommand,
@@ -180,6 +187,21 @@ describe("classifyPeerFailure", () => {
     }
   });
 
+  it("proves a request was not sent only when no connection was made", () => {
+    const failed = (code: string) =>
+      classifyPeerFailure({
+        _tag: "HttpClientError",
+        reason: {
+          _tag: "TransportError",
+          cause: new TypeError("fetch failed", { cause: { code } }),
+        },
+      });
+    expect(failed("ECONNREFUSED")).toMatchObject({ kind: "unreachable", code: NOT_SENT });
+    // The other machine may already have acted before it dropped these.
+    expect(failed("ECONNRESET").code).toBeUndefined();
+    expect(failed("UND_ERR_SOCKET").code).toBeUndefined();
+  });
+
   it("passes a PeerError through unchanged", () => {
     const error = new PeerError({ kind: "wrong-environment", detail: "Different server." });
     expect(classifyPeerFailure(error)).toBe(error);
@@ -210,6 +232,7 @@ const bodyText = (request: HttpClientRequest.HttpClientRequest): string | null =
 /** A fake peer: each request is recorded and answered by `respond`. */
 const fakePeer = (
   respond: (request: Recorded) => { readonly status: number; readonly body: unknown },
+  delayMs = 0,
 ) => {
   const requests: Array<Recorded> = [];
   const layer = Layer.succeed(
@@ -231,7 +254,7 @@ const fakePeer = (
             headers: { "content-type": "application/json" },
           }),
         ),
-      );
+      ).pipe(Effect.delay(delayMs));
     }),
   );
   return { requests, layer };
@@ -414,6 +437,89 @@ const emptyShell = {
   updatedAt: "2026-09-29T12:00:00.000Z",
 };
 
+describe("fetchPeerHostResources", () => {
+  it("reports sampled free memory including zero and drops stale or future data", () => {
+    const sample = {
+      sampledAt: 100,
+      cpuCount: 8,
+      availableMemoryBytes: 0,
+      totalMemoryBytes: 1024,
+      cpuUtilization: null,
+    };
+    expect(freshPeerResources(sample, 101)).toEqual({
+      availableBytes: 0,
+      totalMemoryBytes: 1024,
+      cpuCount: 8,
+      resourcesSampledAt: 100,
+    });
+    expect(
+      freshPeerResources(
+        {
+          ...sample,
+          cpuUtilization: 0.42,
+          diskAvailableBytes: 120_000_000_000,
+          diskIoBytesPerSecond: 14_680_064,
+          memoryTight: true,
+        },
+        101,
+      ),
+    ).toEqual({
+      availableBytes: 0,
+      totalMemoryBytes: 1024,
+      cpuCount: 8,
+      cpuUtilization: 0.42,
+      diskAvailableBytes: 120_000_000_000,
+      diskIoBytesPerSecond: 14_680_064,
+      memoryTight: true,
+      resourcesSampledAt: 100,
+    });
+    const wait = {
+      projectId: "peer",
+      assignmentId: "job",
+      phaseId: "check",
+      measurement: "CPU busy",
+    };
+    const scoped = { ...sample, capacityWaits: [wait] };
+    const pair = { projectId: "home", peerProjectId: "peer" };
+    expect(freshPeerResources(scoped, 101, [pair])?.capacityWaits).toEqual([
+      { ...wait, projectId: "home" },
+    ]);
+    expect(freshPeerResources(scoped, 101, [])?.capacityWaits).toBeUndefined();
+    expect(freshPeerResources(scoped, 101, [pair, pair])?.capacityWaits).toBeUndefined();
+    expect(freshPeerResources(sample, 99)).toBeUndefined();
+    expect(freshPeerResources(sample, 60_101)).toBeUndefined();
+    expect(freshPeerResources({ ...sample, cpuCount: 0 }, 100)).toEqual({
+      availableBytes: 0,
+      totalMemoryBytes: 1024,
+      resourcesSampledAt: 100,
+    });
+  });
+
+  it.effect("keeps older peers without ticket support usable", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    return Effect.gen(function* () {
+      expect(yield* fetchPeerHostResources(BASE_URL, "token")).toBeUndefined();
+      expect(peer.requests.map((request) => request.url)).toEqual([
+        `${BASE_URL}/api/auth/websocket-ticket`,
+      ]);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("bounds an unresponsive resource probe independently of the shell", () =>
+    Effect.gen(function* () {
+      const fiber = yield* fetchPeerHostResources(BASE_URL, "token").pipe(
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.never),
+        ),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(fiber)).toBeUndefined();
+    }),
+  );
+});
+
 describe("fetchPeerShell", () => {
   it.effect("sends the bearer token to the shell route", () => {
     const peer = fakePeer(() => ({ status: 200, body: emptyShell }));
@@ -470,6 +576,188 @@ describe("fetchPeerShell", () => {
 });
 
 describe("dispatchPeerCommand", () => {
+  it.effect(
+    "allows discovery and both slow controller reads without retrying an ambiguous start",
+    () =>
+      Effect.gen(function* () {
+        const ready = fakePeer(
+          () => ({
+            status: 200,
+            body: {
+              checkout: true,
+              gh: true,
+              provider: true,
+              sentry: false,
+              readReplica: false,
+              eas: false,
+              vercel: false,
+              posthog: false,
+              mcp: true,
+            },
+          }),
+          4500,
+        );
+        const discovery = yield* fetchPeerReadiness(BASE_URL, "token", "project", "codex").pipe(
+          Effect.provide(ready.layer),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("5 seconds");
+        expect((yield* Fiber.join(discovery)).provider).toBe(true);
+        expect(ready.requests).toHaveLength(1);
+        for (const [id, delay] of [
+          ["cp-agent-message:home:first", 9000],
+          ["resume", 9000],
+          ["timeout", 20000],
+        ] as const) {
+          const peer = fakePeer(() => ({ status: 200, body: { sequence: 12 } }), delay);
+          const turn = {
+            type: "thread.turn.start",
+            threadId: ThreadId.make("agent"),
+            commandId: CommandId.make(id),
+            message: {
+              messageId: MessageId.make(id),
+              role: "user",
+              text: "start",
+              attachments: [],
+            },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            createdAt: "2026-09-29T12:00:00.000Z",
+          } satisfies PeerCommand;
+          const fiber = yield* dispatchPeerCommand(BASE_URL, "token", turn).pipe(
+            Effect.provide(peer.layer),
+            Effect.result,
+            Effect.forkChild,
+          );
+          yield* TestClock.adjust(Duration.sum(TURN_DISPATCH_TIMEOUT, Duration.millis(1)));
+          const result = yield* Fiber.join(fiber);
+          expect(result._tag === "Failure" ? result.failure.kind : "accepted").toBe(
+            id === "timeout" ? "timeout" : "accepted",
+          );
+          yield* TestClock.adjust("20 seconds");
+          expect(peer.requests).toHaveLength(1);
+          expect(decodeJson(peer.requests[0]!.body!)).toMatchObject({ commandId: id });
+        }
+      }),
+  );
+
+  it.effect("never retries a manager create as an ordinary create on an older peer", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    const manager = {
+      machineId: "home",
+      projectId: ProjectId.make("home-project"),
+      creatorThreadId: ThreadId.make("coordinator"),
+    };
+    const create = {
+      type: "thread.create",
+      commandId: CommandId.make("cp-agent-create:coordinator:1"),
+      threadId: ThreadId.make("agent"),
+      projectId: ProjectId.make("peer"),
+      title: "Review",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    return Effect.gen(function* () {
+      yield* failureOf(dispatchPeerCommand(BASE_URL, "token", create, undefined, manager));
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/remote-manager-create",
+      ]);
+      expect(decodeJson(peer.requests[0]!.body ?? "null")).toEqual({ command: create, manager });
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("launches a create with its first turn, or sends both plainly to an older peer", () => {
+    const create = {
+      type: "thread.create",
+      commandId: CommandId.make("cp-agent-create:coordinator:2"),
+      threadId: ThreadId.make("agent"),
+      projectId: ProjectId.make("peer"),
+      title: "Review",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    const turn = {
+      type: "thread.turn.start",
+      threadId: create.threadId,
+      commandId: CommandId.make("cp-agent-message:coordinator:2"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:coordinator:2"),
+        role: "user",
+        text: "start",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    const LAUNCH = BASE_URL + "/api/orchestration/admitted-agent-launch";
+    const launch = (layer: Layer.Layer<HttpClient.HttpClient>) =>
+      dispatchPeerCommand(BASE_URL, "token", turn, undefined, undefined, create).pipe(
+        Effect.provide(layer),
+      );
+    const refusal = (commandId: string) => ({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId,
+        threadId: create.threadId,
+        detail: "Not enough memory",
+      },
+    });
+    return Effect.gen(function* () {
+      // One request carries both commands.
+      const ok = fakePeer(() => ({ status: 200, body: { sequence: 2 } }));
+      yield* launch(ok.layer);
+      expect(ok.requests.map((r) => r.url)).toEqual([LAUNCH]);
+      expect(decodeJson(ok.requests[0]!.body ?? "null")).toEqual({ create, turn });
+      // A refusal naming the create proves nothing was created.
+      const refused = yield* Effect.flip(launch(fakePeer(() => refusal(create.commandId)).layer));
+      expect([refused.kind, refused.code]).toEqual(["deferred", CREATE_REFUSED]);
+      // A refusal naming anything else is not that proof.
+      const other = yield* Effect.flip(launch(fakePeer(() => refusal("other")).layer));
+      expect([other.kind, other.code]).toEqual(["unreachable", undefined]);
+      // An older peer answers 404: the plain create, then the first turn, once each.
+      const older = fakePeer((request) =>
+        request.url === LAUNCH ? { status: 404, body: {} } : { status: 200, body: { sequence: 3 } },
+      );
+      yield* launch(older.layer);
+      expect(older.requests.map((r) => r.url)).toEqual([
+        LAUNCH,
+        BASE_URL + "/api/orchestration/dispatch",
+        BASE_URL + "/api/orchestration/agent-start",
+      ]);
+    });
+  });
+
+  it.effect("never downgrades a guarded lifecycle command on an older peer", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    return Effect.gen(function* () {
+      yield* failureOf(
+        dispatchPeerCommand(BASE_URL, "token", {
+          type: "thread.settle",
+          commandId: CommandId.make("cp-remote-settle:test"),
+          threadId: ThreadId.make("agent"),
+          agentLifecycle: {
+            projectId: ProjectId.make("peer"),
+            createdAt: "2026-09-29T12:00:00.000Z",
+            oneOffOnly: true,
+          },
+        }),
+      );
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/agent-lifecycle",
+      ]);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("refuses a command outside the allowlist without any HTTP call", () => {
     const peer = fakePeer(() => ({ status: 200, body: { sequence: 1 } }));
     return Effect.gen(function* () {
@@ -502,6 +790,114 @@ describe("dispatchPeerCommand", () => {
       ]);
       expect(request.headers["authorization"]).toBe("Bearer session-token");
       expect(decodeJson(request.body ?? "null")).toEqual(stop);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("forwards the estimate but accepts a peer whatever it echoes", () => {
+    const estimate = { workload: "type check", bytes: 4096, millicores: 750 };
+    const readiness = {
+      checkout: true,
+      gh: true,
+      provider: true,
+      sentry: false,
+      readReplica: false,
+      eas: false,
+      vercel: false,
+      posthog: false,
+      mcp: true,
+    };
+    const capacity = {
+      environmentId: "peer",
+      expiresAt: 5000,
+      headroom: 2,
+      resources: {
+        available: { bytes: 8192, millicores: 3000 },
+        peak: { bytes: 4096, millicores: 750 },
+      },
+    };
+    const replies = [undefined, { ...estimate, bytes: 1 }, estimate];
+    const peer = fakePeer(() => ({
+      status: 200,
+      body: { ...readiness, capacity, estimate: replies.shift() },
+    }));
+    return Effect.gen(function* () {
+      const probe = fetchPeerReadiness(BASE_URL, "token", "project", "codex", "model", estimate);
+      expect(yield* probe).toMatchObject({ capacity });
+      expect(yield* probe).toMatchObject({ capacity });
+      expect(yield* probe).toMatchObject({ estimate, capacity });
+      expect(
+        decodeJson(new URL(peer.requests[0]!.url).searchParams.get("estimate") ?? "null"),
+      ).toEqual(estimate);
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("never downgrades an estimated first turn when the peer lacks its route", () => {
+    const peer = fakePeer(() => ({ status: 404, body: {} }));
+    const estimate = { workload: "review", bytes: 4096, millicores: 750 };
+    const command = {
+      type: "thread.turn.start",
+      commandId: CommandId.make("cp-agent-message:home:r"),
+      threadId: ThreadId.make("agent"),
+      message: {
+        messageId: MessageId.make("cp-agent-message:home:r"),
+        role: "user",
+        text: "test",
+        attachments: [],
+      },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      createdAt: "2026-09-29T12:00:00.000Z",
+    } satisfies PeerCommand;
+    return Effect.gen(function* () {
+      yield* failureOf(dispatchPeerCommand(BASE_URL, "token", command, estimate));
+      yield* failureOf(
+        dispatchPeerCommand(
+          BASE_URL,
+          "token",
+          { ...command, message: { ...command.message, messageId: MessageId.make("follow-up") } },
+          estimate,
+        ),
+      );
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/estimated-agent-start",
+      ]);
+      expect(decodeJson(peer.requests[0]!.body ?? "null")).toEqual({ command, estimate });
+    }).pipe(Effect.provide(peer.layer));
+  });
+
+  it.effect("uses the guarded first-turn route and keeps capacity deferrals retryable", () => {
+    const commandId = CommandId.make("cp-agent-message:home:request");
+    const threadId = ThreadId.make("agent");
+    const peer = fakePeer(() => ({
+      status: 409,
+      body: {
+        _tag: "EnvironmentCapacityDeferredError",
+        commandId,
+        threadId,
+        detail: "insufficient CPU after pending demand",
+      },
+    }));
+    return Effect.gen(function* () {
+      const error = yield* failureOf(
+        dispatchPeerCommand(BASE_URL, "token", {
+          type: "thread.turn.start",
+          commandId,
+          threadId,
+          message: {
+            messageId: MessageId.make(commandId),
+            role: "user",
+            text: "test",
+            attachments: [],
+          },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt: "2026-09-29T12:00:00.000Z",
+        }),
+      );
+      expect(error.kind).toBe("deferred");
+      expect(peer.requests.map((r) => r.url)).toEqual([
+        BASE_URL + "/api/orchestration/agent-start",
+      ]);
     }).pipe(Effect.provide(peer.layer));
   });
 
@@ -565,6 +961,34 @@ describe("dispatchPeerCommand", () => {
 });
 
 describe("fetchPeerThread", () => {
+  it.effect("requests an older linked result page with the opaque cursor intact", () => {
+    const peer = fakePeer(() => ({
+      status: 404,
+      body: {
+        _tag: "EnvironmentResourceNotFoundError",
+        code: "not_found",
+        reason: "thread_not_found",
+        traceId: "trace-5",
+      },
+    }));
+    return Effect.gen(function* () {
+      yield* fetchPeerThread(
+        BASE_URL,
+        "session-token",
+        "thread-9",
+        16,
+        "older+/=",
+        undefined,
+        true,
+      );
+      const params = new URL(peer.requests[0]!.url).searchParams;
+      expect(params.get("beforeCursor")).toBe("older+/=");
+      expect(params.get("agentTurns")).toBe("true");
+      expect(params.get("includeArchived")).toBe("true");
+      expect(params.get("turnLimit")).toBe("16");
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("is none when the peer has no such thread", () => {
     const peer = fakePeer(() => ({
       status: 404,
@@ -581,6 +1005,7 @@ describe("fetchPeerThread", () => {
       const url = new URL(peer.requests[0]!.url);
       expect(url.pathname).toBe("/api/orchestration/threads/thread-9");
       expect(url.searchParams.get("turnLimit")).toBe("3");
+      expect(url.searchParams.get("agentTurns")).toBe("true");
       expect(peer.requests[0]!.headers["authorization"]).toBe("Bearer session-token");
     }).pipe(Effect.provide(peer.layer));
   });

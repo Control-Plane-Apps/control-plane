@@ -3,20 +3,20 @@ import type {
   EnvironmentProject,
   EnvironmentThread,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   type EnvironmentThreadStatus,
   mergeEnvironmentThread,
-} from "@t3tools/client-runtime/state/threads";
+} from "@cp/client-runtime/state/threads";
 import type {
   ProjectAssistant,
   ScopedProjectRef,
   ScopedThreadRef,
   ServerConfig,
-} from "@t3tools/contracts";
-import type { EnvironmentId } from "@t3tools/contracts";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
-import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
+} from "@cp/contracts";
+import type { EnvironmentId } from "@cp/contracts";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
+import { arrayElementsEqual } from "@cp/client-runtime/state/entities";
 import { Atom } from "effect/unstable/reactivity";
 import { useEffect, useMemo, useState } from "react";
 import { appAtomRegistry } from "../rpc/atomRegistry";

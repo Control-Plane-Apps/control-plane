@@ -1,14 +1,14 @@
 import { isIPhone } from "../../lib/isIPhone";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   threadSearchMatchKey,
   type EnvironmentThreadSearchMatch,
-} from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/state/thread-search";
 import type { MenuAction } from "@react-native-menu/menu";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { LayoutChangeEvent, StyleProp, ViewStyle } from "react-native";
@@ -353,10 +353,8 @@ function ThreadNavigationSidebarPane(
       }),
     [filterIcon, filterMenu, props.onOpenSettings],
   );
-  // The sections always render once every environment's cached shell has
-  // landed (see useShellListReady), so the list is only empty before that or
-  // when a search matches nothing.
-  const listReady = useShellListReady(catalogState);
+  // On iPhone show the first cached rows while other environments catch up.
+  const listReady = useShellListReady(catalogState, isIPhone);
   const listEmpty = (
     <Text
       className={

@@ -1,19 +1,22 @@
 #!/usr/bin/env node
 
 // Renders the Android launcher, splash, and notification artwork, and the iOS splash
-// icon, from the Control Plane jet SVG.
+// icons, from the Control Plane mark SVGs.
 //
 // Android masks the central 72dp of a 108dp adaptive canvas, so the iOS tiles cannot be
-// used as a foreground: their square gets framed again. The launcher uses a
-// transparent foreground with the jet inside the safe zone, over the clay background
-// color set in apps/mobile/app.config.ts, matching the clay iOS tiles.
+// used as a foreground: their square gets framed again. The launcher uses a transparent
+// foreground with the color mark inside the safe zone, over the cream background color set
+// in apps/mobile/app.config.ts, matching the light iOS tile.
 //
 // The Android 12+ splash screen masks its icon to a circle covering the central two thirds
 // of a 288dp canvas, the same proportion the launcher crops, so the splash is the
 // foreground rendered at the full splash canvas.
 //
 // iOS draws its splash image unmasked over the splash background color, so the square iOS
-// tiles would show as a white box on the dark splash. It gets the transparent jet instead.
+// tiles would show as a box. It gets the transparent mark instead.
+//
+// The color mark is overlapping shapes, so painting it one flat color would merge them into
+// a blob. The themed icon and status bar icon use the separate one-color drawing.
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -34,17 +37,28 @@ const SPLASH_CANVAS = 1152;
 const IOS_SPLASH_CANVAS = 1024;
 // 24dp at xxxhdpi, the status bar icon size.
 const NOTIFICATION_CANVAS = 96;
-// The jet's bounds inside the 1024 viewBox of the mark SVGs.
-const JET = { x: 262, y: 151, width: 499, height: 721 };
-// Jet height as a fraction of the 108dp canvas. The iOS tiles draw the jet at 71% of the
-// tile; the launcher shows 72dp of 108dp, so 0.47 matches that framing and keeps the
-// jet's corners inside the 66dp guaranteed circle.
-const LAUNCHER_JET_FRACTION = 0.47;
-// The iOS tiles draw the jet at 71% of the tile, so the splash keeps the jet the size it
-// had when the splash showed the whole tile.
-const IOS_SPLASH_JET_FRACTION = 0.71;
-// Status bar icons are cropped by nothing, so the silhouette fills most of the canvas.
-const NOTIFICATION_JET_FRACTION = 0.92;
+
+const DARK_MARK_SVG = "assets/prod/control-plane-mark-dark.svg";
+const MONO_MARK_SVG = "assets/prod/control-plane-mark-mono.svg";
+
+interface Bounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+// The mark's bounds inside the 1024 viewBox of the color SVGs.
+const COLOR_BOUNDS: Bounds = { x: 102.4, y: 118.8, width: 819.2, height: 786.4 };
+// The mark's bounds inside the one-color SVG, which is drawn on a 24 unit grid.
+const MONO_BOUNDS: Bounds = { x: 2.2, y: 2.4, width: 20, height: 19.2 };
+
+// Mark width as a fraction of the 108dp canvas. Keeps the square left corners inside the
+// 66dp circle that every launcher shape is guaranteed to show.
+const LAUNCHER_MARK_FRACTION = 0.41;
+// Matches the mark's size inside the iOS tiles.
+const IOS_SPLASH_MARK_FRACTION = 0.62;
+// Status bar icons are cropped by nothing, so the mark fills most of the canvas.
+const NOTIFICATION_MARK_FRACTION = 0.92;
 const OUTPUT_DIRECTORY = "apps/mobile/assets";
 
 export class AndroidIconRenderError extends Schema.TaggedError<AndroidIconRenderError>()(
@@ -52,11 +66,16 @@ export class AndroidIconRenderError extends Schema.TaggedError<AndroidIconRender
   { layer: Schema.String, cause: Schema.Defect() },
 ) {}
 
-// Centers the jet on a transparent square canvas at the given height fraction.
-const jetSvg = (paths: ReadonlyArray<string>, size: number, fraction: number) => {
-  const scale = (size * fraction) / JET.height;
-  const tx = (size - JET.width * scale) / 2 - JET.x * scale;
-  const ty = (size - JET.height * scale) / 2 - JET.y * scale;
+interface Mark {
+  readonly paths: ReadonlyArray<string>;
+  readonly bounds: Bounds;
+}
+
+// Centers the mark on a transparent square canvas at the given width fraction.
+const markSvg = ({ paths, bounds }: Mark, size: number, fraction: number) => {
+  const scale = (size * fraction) / bounds.width;
+  const tx = (size - bounds.width * scale) / 2 - bounds.x * scale;
+  const ty = (size - bounds.height * scale) / 2 - bounds.y * scale;
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" fill="none"><g transform="translate(${tx.toFixed(3)} ${ty.toFixed(3)}) scale(${scale.toFixed(5)})">${paths.join("")}</g></svg>`;
 };
 
@@ -66,57 +85,44 @@ const rasterize = (layer: string, svg: string) =>
     catch: (cause) => new AndroidIconRenderError({ layer, cause }),
   });
 
-const readJetPaths = Effect.fn("androidIcons.readJetPaths")(function* (repositoryRoot: string) {
+const readPaths = Effect.fn("androidIcons.readPaths")(function* (
+  repositoryRoot: string,
+  relativePath: string,
+) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const svg = yield* fs.readFileString(
-    path.join(repositoryRoot, BRAND_ASSET_PATHS.productionMarkSvg),
-  );
+  const svg = yield* fs.readFileString(path.join(repositoryRoot, relativePath));
   return svg.match(/<path[^>]*\/>/g) ?? [];
 });
-
-// A flat white silhouette, for Android's monochrome themed icon and the status bar.
-const silhouette = (paths: ReadonlyArray<string>) =>
-  paths.map((path) => path.replace(/fill="[^"]*"/, 'fill="#FFFFFF"'));
 
 const exportAndroidIcons = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const repositoryRoot = path.resolve(import.meta.dirname, "..");
-  const paths = yield* readJetPaths(repositoryRoot);
-  const productionSilhouette = silhouette(paths);
-  const outputs: Array<readonly [string, Buffer]> = [
-    [
-      "android-icon-foreground-prod.png",
-      yield* rasterize(
-        "foreground",
-        jetSvg(productionSilhouette, ADAPTIVE_CANVAS, LAUNCHER_JET_FRACTION),
-      ),
-    ],
-    [
-      "android-splash-icon-prod.png",
-      yield* rasterize("android-splash", jetSvg(paths, SPLASH_CANVAS, LAUNCHER_JET_FRACTION)),
-    ],
-    [
-      "ios-splash-icon-prod.png",
-      yield* rasterize("ios-splash", jetSvg(paths, IOS_SPLASH_CANVAS, IOS_SPLASH_JET_FRACTION)),
-    ],
-    [
-      "android-icon-mark.png",
-      yield* rasterize(
-        "monochrome",
-        jetSvg(productionSilhouette, ADAPTIVE_CANVAS, LAUNCHER_JET_FRACTION),
-      ),
-    ],
-    [
-      "android-notification-icon.png",
-      yield* rasterize(
-        "notification",
-        jetSvg(productionSilhouette, NOTIFICATION_CANVAS, NOTIFICATION_JET_FRACTION),
-      ),
-    ],
+  const color: Mark = {
+    paths: yield* readPaths(repositoryRoot, BRAND_ASSET_PATHS.productionMarkSvg),
+    bounds: COLOR_BOUNDS,
+  };
+  const dark: Mark = {
+    paths: yield* readPaths(repositoryRoot, DARK_MARK_SVG),
+    bounds: COLOR_BOUNDS,
+  };
+  const monoPaths = yield* readPaths(repositoryRoot, MONO_MARK_SVG);
+  const mono: Mark = {
+    paths: monoPaths.map((markPath) => markPath.replace(/fill="[^"]*"/, 'fill="#FFFFFF"')),
+    bounds: MONO_BOUNDS,
+  };
+  const renditions: ReadonlyArray<readonly [string, Mark, number, number]> = [
+    ["android-icon-foreground-prod.png", color, ADAPTIVE_CANVAS, LAUNCHER_MARK_FRACTION],
+    ["android-splash-icon-prod.png", color, SPLASH_CANVAS, LAUNCHER_MARK_FRACTION],
+    ["android-splash-icon-dark-prod.png", dark, SPLASH_CANVAS, LAUNCHER_MARK_FRACTION],
+    ["ios-splash-icon-prod.png", color, IOS_SPLASH_CANVAS, IOS_SPLASH_MARK_FRACTION],
+    ["ios-splash-icon-dark-prod.png", dark, IOS_SPLASH_CANVAS, IOS_SPLASH_MARK_FRACTION],
+    ["android-icon-mark.png", mono, ADAPTIVE_CANVAS, LAUNCHER_MARK_FRACTION],
+    ["android-notification-icon.png", mono, NOTIFICATION_CANVAS, NOTIFICATION_MARK_FRACTION],
   ];
-  for (const [name, contents] of outputs) {
+  for (const [name, mark, size, fraction] of renditions) {
+    const contents = yield* rasterize(name, markSvg(mark, size, fraction));
     yield* fs.writeFile(path.join(repositoryRoot, OUTPUT_DIRECTORY, name), contents);
     yield* Console.log(`wrote ${OUTPUT_DIRECTORY}/${name}`);
   }

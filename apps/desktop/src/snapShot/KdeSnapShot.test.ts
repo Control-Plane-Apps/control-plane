@@ -90,7 +90,7 @@ it("installs offline at a stable path and verifies permissions using the install
   await setup.perform("install-kde-helper");
   const { executable, desktop } = kdeCapturePaths(paths);
   expect(await NodeFSP.readFile(executable, "utf8")).toBe("bundled executable");
-  expect((await NodeFSP.stat(executable)).mode & 0o777).toBe(0o755);
+  expect((await NodeFSP.stat(executable)).mode & 0o777).toBe(0o755 & ~process.umask());
   expect(await NodeFSP.readFile(desktop, "utf8")).toBe(kdeCaptureDesktopEntry(executable));
   expect(kdeCaptureDesktopEntry(executable)).toContain(`Exec="${executable}" check`);
   expect((await setup.state()).status).toBe("ready");
@@ -186,7 +186,7 @@ it("refuses symlink destinations and unrelated desktop entries", async () => {
   expect(await NodeFSP.readFile(paths.bundle, "utf8")).toBe("bundled executable");
 });
 
-it("captures with verified identity, cleans private files, and activates only the owning T3 PID/title", async () => {
+it("captures with verified identity, cleans private files, and activates only the owning Control Plane PID/title", async () => {
   await setup.perform("install-kde-helper");
   const capture = await captureKdeWindow(paths);
   expect(capture.png).toEqual(png);

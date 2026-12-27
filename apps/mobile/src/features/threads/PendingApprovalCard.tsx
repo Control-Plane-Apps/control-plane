@@ -2,7 +2,7 @@ import type {
   ApprovalRequestId,
   ProviderApprovalDecision,
   ProviderApprovalOption,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";

@@ -3,6 +3,7 @@ import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawne
 import * as KeyValueStore from "effect/unstable/persistence/KeyValueStore";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -15,8 +16,8 @@ import type {
   PullRequestReviewCapabilities,
   PullRequestReviewerCapabilities,
   SourceControlProviderKind,
-} from "@t3tools/contracts";
-import { PullRequestOperationError } from "@t3tools/contracts";
+} from "@cp/contracts";
+import { PullRequestOperationError } from "@cp/contracts";
 
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
@@ -205,12 +206,10 @@ function makeService(input: {
             input.resolveHandle ?? (() => Effect.die("Unexpected provider refinement")),
         }),
         Layer.mock(ProjectionSnapshotQuery.ProjectionSnapshotQuery)({
-          getProjectShells: (projectIds) =>
+          getProjectRepositories: (projectIds) =>
             Effect.succeed(
               input.projects.filter((project) => projectIds?.includes(project.id) ?? true),
             ),
-          getProjectShellById: (projectId) =>
-            Effect.succeed(Option.fromNullishOr(input.projects.find((p) => p.id === projectId))),
         }),
         SourceControlRateLimit.layer,
         // The real store over a database of its own, so the environment-kept marks are exercised
@@ -340,7 +339,7 @@ it.effect("reads nothing from a host with no implementation, but reports it", ()
     const listed: string[] = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({ id: "p2", title: "notes", workspaceRoot: "/b" }),
         project({
           id: "p3",
@@ -388,7 +387,7 @@ it.effect("asks for a whole page of a host, and for the reader's own size when g
     const limits: number[] = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -413,7 +412,7 @@ it.effect("says where each repository carries on, and from nothing it has run ou
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
       ],
       providers: [
@@ -442,7 +441,7 @@ it.effect("offers no continuation for a host that cannot be carried on from", ()
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -505,7 +504,7 @@ it.effect("reads only the repositories it was asked to carry on with", () =>
     const cursors: Array<unknown> = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
       ],
       providers: [
@@ -537,7 +536,7 @@ it.effect("keeps a row already sent at the boundary instant from arriving twice"
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -577,7 +576,7 @@ it.effect("keeps the earlier exclusions when a slice ends on the instant it bega
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -615,7 +614,7 @@ it.effect("refuses a continuation it did not issue, before asking any host anyth
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", { listChangeRequests: () => Effect.die("should not be read") }),
@@ -638,7 +637,7 @@ it.effect("calls a transient viewer failure a failed operation, not a signed-out
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -666,7 +665,7 @@ it.effect("reports an unusable host over a merely failing one", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({
           id: "p2",
           title: "on gitlab",
@@ -704,7 +703,7 @@ it.effect("lists every host that has an implementation", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({
           id: "p2",
           title: "on gitlab",
@@ -752,7 +751,7 @@ it.effect("narrows the listing to one host when asked", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({
           id: "p2",
           title: "on gitlab",
@@ -831,7 +830,7 @@ it.effect("keeps one host listed when another is not set up", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({
           id: "p2",
           title: "on gitlab",
@@ -875,7 +874,7 @@ it.effect("fails as unavailable only when no host can be read", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -899,10 +898,10 @@ it.effect("reads a repository once when several worktrees share it", () =>
     let calls = 0;
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({
           id: "p2",
-          title: "t3code worktree",
+          title: "cp worktree",
           workspaceRoot: "/b",
           repository: "PingDotGG/T3Code",
         }),
@@ -932,7 +931,7 @@ it.effect("keeps healthy repositories when one of them cannot be read", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({ id: "p2", title: "broken", workspaceRoot: "/b", repository: "pingdotgg/broken" }),
       ],
       providers: [
@@ -1637,7 +1636,7 @@ it.effect("flags a review request for the viewer but not on their own change req
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -1671,7 +1670,7 @@ it.effect("refuses a repository that does not belong to the requested project", 
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [fakeProvider("github")],
     });
@@ -2120,7 +2119,7 @@ it.effect("rejects an empty comment before reaching the host", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [fakeProvider("github", { comment: () => Effect.die("must not be called") })],
     });
@@ -2197,7 +2196,7 @@ it.effect("refuses line comments on a host that takes only a summary", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2240,7 +2239,7 @@ it.effect(
         projects: [
           project({
             id: "p1",
-            title: "t3code",
+            title: "cp",
             workspaceRoot: "/a",
             repository: "pingdotgg/t3code",
           }),
@@ -2275,7 +2274,7 @@ it.effect("refuses to resolve a conversation on a host that cannot", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2316,7 +2315,7 @@ it.effect("refuses to react on a host with no reactions", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2353,7 +2352,7 @@ it.effect("refuses to react on a host whose capabilities omit reactions entirely
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2394,7 +2393,7 @@ it.effect("passes a reaction through with its subject id on a host that has them
     } | null = null;
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2465,7 +2464,7 @@ it.effect("refuses an empty reply before it reaches the host", () =>
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", { replyToThread: () => Effect.die("must not be called") }),
@@ -2491,7 +2490,7 @@ it.effect("refuses a merge strategy the host does not offer", () =>
     let ranWith: string | null = null;
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2573,7 +2572,7 @@ it.effect("asks every host the reader's search, rather than filtering what came 
     };
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({
           id: "p2",
           title: "on gitlab",
@@ -2601,7 +2600,7 @@ it.effect("asks for no search when the reader has typed nothing", () =>
     const asked: Array<string | undefined> = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -2628,13 +2627,13 @@ it.effect("asks another checkout who is signed in when the first one cannot answ
         // two places to ask.
         project({
           id: "p1",
-          title: "t3code (stale worktree)",
+          title: "cp (stale worktree)",
           workspaceRoot: "/gone",
           repository: "pingdotgg/t3code",
         }),
         project({
           id: "p2",
-          title: "t3code",
+          title: "cp",
           workspaceRoot: "/healthy",
           repository: "pingdotgg/t3code",
         }),
@@ -3460,7 +3459,7 @@ it.effect("reads a host's repositories in one search, and files the rows back un
     const separately: string[] = [];
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
         project({
           id: "p3",
@@ -3521,7 +3520,7 @@ it.effect("carries every repository of a slice on from the oldest row in it", ()
   Effect.gen(function* () {
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
         project({ id: "p2", title: "web", workspaceRoot: "/b", repository: "acme/web" }),
         project({ id: "p3", title: "docs", workspaceRoot: "/c", repository: "acme/docs" }),
       ],
@@ -5127,7 +5126,7 @@ it.effect("keeps the diff cached across a file being ticked off", () =>
     let state: "viewed" | "dismissed" = "viewed";
     const service = yield* makeService({
       projects: [
-        project({ id: "p1", title: "t3code", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
+        project({ id: "p1", title: "cp", workspaceRoot: "/a", repository: "pingdotgg/t3code" }),
       ],
       providers: [
         fakeProvider("github", {
@@ -6607,5 +6606,151 @@ it.effect("keeps Azure continuation cursors separate for repositories with the s
     seen.length = 0;
     yield* service.list({ state: "open", cursors: { [key]: first.nextCursors[key]! } });
     assert.deepStrictEqual(seen, ["/org-b"]);
+  }),
+);
+
+it.effect("stops asking the host about a missing pull request for a while", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 404 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getChangeRequestSummary: () =>
+            Effect.suspend(() => {
+              reads += 1;
+              return Effect.fail(
+                new PullRequestProviderError({
+                  provider: "github",
+                  operation: "getChangeRequestSummary",
+                  reason: "failed",
+                  detail: "Pull request not found.",
+                  cause: { _tag: "GitHubPullRequestNotFoundError" },
+                }),
+              );
+            }),
+        }),
+      ],
+    });
+    const read = service.summary(reference, { recoverTransientFailure: false }).pipe(Effect.flip);
+    yield* read;
+    yield* read;
+    assert.strictEqual(reads, 1);
+    yield* TestClock.adjust("11 minutes");
+    yield* read;
+    assert.strictEqual(reads, 2);
+  }),
+);
+
+it.effect("keeps asking the host after an ordinary failure", () =>
+  Effect.gen(function* () {
+    let reads = 0;
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 504 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getChangeRequestSummary: () =>
+            Effect.suspend(() => {
+              reads += 1;
+              return Effect.fail(
+                new PullRequestProviderError({
+                  provider: "github",
+                  operation: "getChangeRequestSummary",
+                  reason: "failed",
+                  detail: "HTTP 504",
+                }),
+              );
+            }),
+        }),
+      ],
+    });
+    const read = service.summary(reference, { recoverTransientFailure: false }).pipe(Effect.flip);
+    yield* read;
+    yield* read;
+    assert.strictEqual(reads, 2);
+  }),
+);
+
+it.effect("caps diffCache and staleDiff at DIFF_CACHE_CAPACITY entries", () =>
+  Effect.gen(function* () {
+    let version = 1;
+    let diffCalls = 0;
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getDiff: ({ number }) =>
+            Effect.sync(() => {
+              diffCalls += 1;
+              return { patch: `v${version}-pr-${number}`, truncated: false, nextCursor: null };
+            }),
+        }),
+      ],
+    });
+
+    const total = PullRequestService.DIFF_CACHE_CAPACITY + 2;
+    for (let number = 1; number <= total; number += 1) {
+      const result = yield* service.diff({
+        projectId: "p1" as ProjectId,
+        repository: "acme/web",
+        number,
+      });
+      assert.strictEqual(result.patch, `v1-pr-${number}`);
+    }
+    assert.strictEqual(diffCalls, total);
+
+    version = 2;
+    // Most recent entry is still held in staleDiff and answers immediately with v1.
+    const recent = yield* service.diff({
+      projectId: "p1" as ProjectId,
+      repository: "acme/web",
+      number: total,
+    });
+    assert.strictEqual(recent.patch, `v1-pr-${total}`);
+
+    // Oldest entry (PR #1) was evicted once capacity exceeded DIFF_CACHE_CAPACITY and fetches v2.
+    const evicted = yield* service.diff({
+      projectId: "p1" as ProjectId,
+      repository: "acme/web",
+      number: 1,
+    });
+    assert.strictEqual(evicted.patch, "v2-pr-1");
+  }),
+);
+
+it.effect("evicts stale diffs from staleDiff and diffCache after DIFF_STALE_WINDOW", () =>
+  Effect.gen(function* () {
+    let version = 1;
+    let diffCalls = 0;
+    const reference = { projectId: "p1" as ProjectId, repository: "acme/web", number: 7 };
+    const service = yield* makeService({
+      projects: [project({ id: "p1", title: "web", workspaceRoot: "/a", repository: "acme/web" })],
+      providers: [
+        fakeProvider("github", {
+          getDiff: () =>
+            Effect.sync(() => {
+              diffCalls += 1;
+              return { patch: `v${version}-patch`, truncated: false, nextCursor: null };
+            }),
+        }),
+      ],
+    });
+
+    assert.strictEqual((yield* service.diff(reference)).patch, "v1-patch");
+    assert.strictEqual(diffCalls, 1);
+
+    // Advance past DIFF_STALE_WINDOW (10 minutes) without reading so the sweep fiber evicts it.
+    version = 2;
+    yield* TestClock.adjust(
+      Duration.sum(PullRequestService.DIFF_STALE_WINDOW, Duration.seconds(5)),
+    );
+    yield* Effect.yieldNow;
+    yield* Effect.yieldNow;
+
+    // Next read must fetch v2 directly instead of serving a stale v1 snapshot.
+    assert.strictEqual((yield* service.diff(reference)).patch, "v2-patch");
+    assert.strictEqual(diffCalls, 2);
   }),
 );

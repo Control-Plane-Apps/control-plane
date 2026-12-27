@@ -26,7 +26,7 @@ describe("mobile theme runtime variables", () => {
 
   it("keeps the dark frame distinct from the rounded settings body", () => {
     const variables = getMobileThemeRuntimeVariables("dark", "android");
-    expect(variables["--color-header"]).toBe("rgba(22, 23, 24, 1)");
+    expect(variables["--color-header"]).toBe("rgba(27, 27, 27, 1)");
     expect(variables["--color-header"]).not.toBe(
       themeColorWithAlpha(variables["--color-sheet-solid"], 1),
     );

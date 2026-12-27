@@ -1,8 +1,10 @@
+import * as Legacy from "./reach/status139.fixture.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "node:crypto";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import * as NodeUtil from "node:util";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 
 import {
   type DeviceServiceState,
@@ -46,14 +48,14 @@ import {
   EditorId,
   WorktreeSetupSnapshot,
   type WorktreeSetupStageId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   computeDpopAccessTokenHash,
   computeDpopJwkThumbprint,
   type DpopPublicJwk,
-} from "@t3tools/shared/dpop";
-import { RELAY_HEALTH_REQUEST_TYP, RELAY_MINT_REQUEST_TYP } from "@t3tools/shared/relayJwt";
-import * as RelayClient from "@t3tools/shared/relayClient";
+} from "@cp/shared/dpop";
+import { RELAY_HEALTH_REQUEST_TYP, RELAY_MINT_REQUEST_TYP } from "@cp/shared/relayJwt";
+import * as RelayClient from "@cp/shared/relayClient";
 import { assert, it } from "@effect/vitest";
 import { assertFailure, assertInclude, assertTrue } from "@effect/vitest/utils";
 import * as Clock from "effect/Clock";
@@ -85,10 +87,12 @@ import {
   HttpServer,
 } from "effect/unstable/http";
 import { OtlpSerialization, OtlpTracer } from "effect/unstable/observability";
-import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
+import { Rpc, RpcClient, RpcGroup, RpcSerialization } from "effect/unstable/rpc";
 import * as NetAddress from "effect/unstable/net/NetAddress";
 import * as Socket from "effect/unstable/socket/Socket";
 import { vi } from "vite-plus/test";
+
+const decodeLegacyBoard = Schema.decodeUnknownSync(Legacy.StatusListResult);
 
 const TEST_EPOCH = DateTime.makeUnsafe("1970-01-01T00:00:00.000Z");
 const SUCCESSFUL_GIT_EXECUTION = {
@@ -228,8 +232,8 @@ import {
   type TransferBudgetRun,
   transferBudgetViolations,
 } from "../integration/TransferBudgetReport.integration.ts";
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
-import { otlpSerializationLayer } from "@t3tools/shared/observability";
+import { symlinksSupported } from "@cp/shared/testing/symlinks";
+import { otlpSerializationLayer } from "@cp/shared/observability";
 
 const defaultProjectId = ProjectId.make("project-default");
 const defaultThreadId = ThreadId.make("thread-default");
@@ -534,6 +538,7 @@ const buildAppUnderTest = (options?: {
     antigravityInstallation?: Partial<AntigravityInstallation["Service"]>;
     serverSettings?: Partial<ServerSettings.ServerSettingsService["Service"]>;
     externalLauncher?: Partial<ExternalLauncher.ExternalLauncher["Service"]>;
+    remoteOpenTargets?: Partial<RemoteOpenTargets.RemoteOpenTargets["Service"]>;
     vcsDriver?: Partial<VcsDriver.VcsDriver["Service"]>;
     vcsDriverRegistry?: Partial<VcsDriverRegistry.VcsDriverRegistry["Service"]>;
     gitVcsDriver?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
@@ -575,7 +580,7 @@ const buildAppUnderTest = (options?: {
 }) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const tempBaseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-router-test-" });
+    const tempBaseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-router-test-" });
     const baseDir = options?.config?.baseDir ?? tempBaseDir;
     const devUrl = options?.config?.devUrl;
     const derivedPaths = yield* ServerConfig.deriveServerPaths(baseDir, devUrl);
@@ -863,6 +868,7 @@ const buildAppUnderTest = (options?: {
           }),
           Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({
             resolveTargets: () => Effect.succeed([]),
+            ...options?.layers?.remoteOpenTargets,
           }),
         ),
       ),
@@ -1732,7 +1738,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-router-gate-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-router-gate-" });
       yield* fileSystem.writeFileString(path.join(staticDir, "index.html"), "ready");
       const entered = yield* Deferred.make<void>();
       const ready = yield* Deferred.make<void>();
@@ -1765,7 +1771,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-router-static-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-router-static-" });
       const indexPath = path.join(staticDir, "index.html");
       yield* fileSystem.writeFileString(indexPath, "<html>router-static-ok</html>");
 
@@ -1781,7 +1787,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-static-cache-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-static-cache-" });
       const assetPath = path.join(staticDir, "app.js");
       yield* fileSystem.writeFileString(assetPath, 'export const build = "first";');
       yield* buildAppUnderTest({ config: { staticDir } });
@@ -1828,7 +1834,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-static-html-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-static-html-" });
       const indexPath = path.join(staticDir, "index.html");
       const modifiedAt = DateTime.toDateUtc(DateTime.makeUnsafe("1985-10-26T08:15:00.000Z"));
       yield* fileSystem.writeFileString(indexPath, "<html>old build</html>");
@@ -1868,7 +1874,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-static-hashes-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-static-hashes-" });
       yield* fileSystem.makeDirectory(path.join(staticDir, "assets"));
       yield* fileSystem.makeDirectory(path.join(staticDir, ".vite"));
       yield* fileSystem.writeFileString(
@@ -1952,7 +1958,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const staticDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-static-mutable-",
+          prefix: "cp-static-mutable-",
         });
         yield* fileSystem.makeDirectory(path.join(staticDir, "assets"));
         if (manifest.contents !== null) {
@@ -1986,7 +1992,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-static-replace-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-static-replace-" });
       const beforeOpenPath = path.join(staticDir, "before-open.txt");
       const afterOpenPath = path.join(staticDir, "after-open.txt");
       const afterOpenSnapshotPath = path.join(staticDir, "after-open-snapshot.txt");
@@ -2050,7 +2056,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-static-close-" });
+      const staticDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-static-close-" });
       const filePath = path.join(staticDir, "app.txt");
       const body = "file content\n".repeat(1024);
       yield* fileSystem.writeFileString(filePath, body);
@@ -2995,7 +3001,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       Effect.gen(function* () {
         const installedRelayClient = {
           status: "available" as const,
-          executablePath: "/tmp/t3/tools/cloudflared",
+          executablePath: "/tmp/cp/tools/cloudflared",
           source: "managed" as const,
           version: RelayClient.CLOUDFLARED_VERSION,
         };
@@ -4915,6 +4921,106 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  // A phone can open its socket with a ticket or with its own token.
+  it.effect.each(["a ticket", "its own token"])(
+    "closes a paired device's open socket, opened with %s, when it is revoked",
+    (route) =>
+      Effect.gen(function* () {
+        yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+        const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+        const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+          headers: { cookie: ownerCookie },
+          body: yield* HttpBody.json({}),
+        });
+        const { credential } = (yield* pairing.json) as { readonly credential: string };
+        const { body: access } = yield* exchangeAccessToken(credential, {
+          scope: AuthStandardClientScopes.join(" "),
+          clientMetadata: { label: "Test phone", deviceType: "mobile" },
+        });
+        const authorization = `Bearer ${access.access_token ?? ""}`;
+        let wsUrl = yield* getWsServerUrl("/ws", { authenticated: false });
+        if (route === "a ticket") {
+          const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+            headers: { authorization },
+          });
+          const { ticket } = (yield* ticketResponse.json) as { readonly ticket: string };
+          wsUrl = `${wsUrl}?wsTicket=${encodeURIComponent(ticket)}`;
+        }
+        const socket = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new NodeSocket.NodeWS.WebSocket(
+                wsUrl,
+                route === "a ticket" ? {} : { headers: { authorization } },
+              ),
+          ),
+          (open) => Effect.sync(() => open.close()),
+        );
+        const closed = yield* Effect.callback<void>((resume) => {
+          socket.addEventListener("close", () => resume(Effect.void), { once: true });
+        }).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* Effect.callback<void, Error>((resume) => {
+          socket.once("open", () => resume(Effect.void));
+          socket.once("error", (cause) => resume(Effect.fail(cause)));
+        });
+
+        const clientsResponse = yield* HttpClient.get("/api/auth/clients", {
+          headers: { cookie: ownerCookie },
+        });
+        const clients = (yield* clientsResponse.json) as ReadonlyArray<{
+          readonly sessionId: string;
+          readonly client: { readonly label?: string };
+        }>;
+        const phone = clients.find((entry) => entry.client.label === "Test phone");
+        const revoked = yield* HttpClient.post("/api/auth/clients/revoke", {
+          headers: { cookie: ownerCookie },
+          body: yield* HttpBody.json({ sessionId: phone?.sessionId }),
+        });
+        assert.equal(revoked.status, 200);
+        yield* Fiber.join(closed);
+
+        const refused = yield* HttpClient.post("/api/auth/websocket-ticket", {
+          headers: { authorization },
+        });
+        assert.equal(refused.status, 401);
+        const reopened = yield* Effect.callback<number | undefined>((resume) => {
+          const retry = new NodeSocket.NodeWS.WebSocket(wsUrl, { headers: { authorization } });
+          retry.once("unexpected-response", (_request, response) => {
+            resume(Effect.succeed(response.statusCode));
+            retry.terminate();
+          });
+          retry.on("error", () => resume(Effect.succeed(undefined)));
+        });
+        assert.equal(reopened, 401);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  // A late answer to an older check would put a browser that was just paired again back
+  // on its previous sign-in.
+  it.effect("a session check with a current cookie sets no cookie", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({}),
+      });
+      const { credential } = (yield* pairing.json) as { readonly credential: string };
+      const paired = yield* bootstrapBrowserSession(credential);
+      const cookie = (paired.cookie ?? "").split(";")[0]!;
+
+      const sessionUrl = yield* getHttpServerUrl("/api/auth/session");
+      const response = yield* fetchEffect(sessionUrl, { headers: { cookie } });
+      const body = yield* responseJsonEffect<{
+        readonly authenticated: boolean;
+        readonly sessionMethod: string;
+      }>(response);
+      assert.isTrue(body.authenticated);
+      assert.equal(body.sessionMethod, "browser-session-cookie");
+      assert.isUndefined(response.headers["set-cookie"]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("allows reusing the desktop bootstrap credential", () =>
     Effect.gen(function* () {
       // The desktop-bootstrap grant is delivered over trusted IPC at
@@ -5554,10 +5660,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const codexHome = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-agent-import-rpc-codex-",
+        prefix: "cp-agent-import-rpc-codex-",
       });
       const workspaceRoot = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "t3-agent-import-rpc-workspace-",
+        prefix: "cp-agent-import-rpc-workspace-",
       });
       const transcriptDirectory = path.join(codexHome, "sessions", "2026", "08", "31");
       const transcriptPath = path.join(transcriptDirectory, "rollout-skipped.jsonl");
@@ -5657,7 +5763,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       yield* buildAppUnderTest();
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-host-media-" });
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-host-media-" });
       const wsUrl = yield* getWsServerUrl("/ws");
       const threadId = ThreadId.make("thread-on-another-environment");
 
@@ -5695,7 +5801,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const wsUrl = yield* getWsServerUrl("/ws");
-      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-draft-media-" });
+      const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-draft-media-" });
       yield* fileSystem.writeFileString(path.join(directory, "note.html"), "<p>draft</p>");
 
       yield* Effect.scoped(
@@ -5948,7 +6054,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-auth-required-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-auth-required-" });
       yield* fs.writeFileString(
         path.join(workspaceDir, "needle-file.ts"),
         "export const needle = 1;",
@@ -6012,10 +6118,18 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             };
             const selected = yield* client[WS_METHODS.serverSetClaudePlan](choice);
             assert.equal(selected.undo.expectedRevision, choice.expectedRevision + 1);
-            assert.deepEqual(selected.state.assistant, state.assistant);
+            // One global choice: older clients read it under both roles.
+            assert.deepEqual(selected.state.assistant, selected.state.projects);
+            const legacy = yield* client[WS_METHODS.serverSetClaudePlan]({
+              ...selected.undo,
+              role: "assistant",
+              accountId: null,
+            });
+            assert.deepEqual(legacy.state.projects, legacy.state.assistant);
+            assert.equal(legacy.state.projects.revision, choice.expectedRevision + 2);
             const stale = yield* Effect.flip(client[WS_METHODS.serverSetClaudePlan](choice));
             assert.equal(stale._tag, "ClaudePlanError");
-            const undone = yield* client[WS_METHODS.serverSetClaudePlan](selected.undo);
+            const undone = yield* client[WS_METHODS.serverSetClaudePlan](legacy.undo);
             assert.equal(undone.state.projects.accountId, state.projects.accountId);
           }),
         ),
@@ -6047,7 +6161,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               {
                 providerInstances: {
                   [ProviderInstanceId.make("claudeAgent")]: {
-                    driver: "claudeAgent" as const,
+                    driver: ProviderDriverKind.make("claudeAgent"),
                     config: { accounts: [] },
                   },
                 },
@@ -6447,7 +6561,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
   );
 
   for (const mode of ["all", "targeted", "background"] as const) {
-    it.effect(`provider refresh invalidates T3 caches before probing (${mode})`, () => {
+    it.effect(`provider refresh invalidates CP caches before probing (${mode})`, () => {
       const driver = ProviderDriverKind.make("codex");
       const instanceIds = [ProviderInstanceId.make("codex"), ProviderInstanceId.make("codex_work")];
       const packageNames = ["@example/personal", "@example/work"];
@@ -6593,7 +6707,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
   it.effect("counts macOS reclaimable memory once and shares concurrent samples", () =>
     Effect.gen(function* () {
       const commandCalls = yield* Ref.make(0);
-      const hostResources = yield* HostResources.make().pipe(
+      const hostResources = yield* HostResources.make({
+        readDiskIoBytes: () => Effect.succeed(null),
+      }).pipe(
         Effect.provideService(HostProcessPlatform, "darwin"),
         Effect.provide(
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
@@ -6622,7 +6738,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const started = yield* Deferred.make<void>();
       const commandCalls = yield* Ref.make(0);
-      const hostResources = yield* HostResources.make().pipe(
+      const hostResources = yield* HostResources.make({
+        readDiskIoBytes: () => Effect.succeed(null),
+      }).pipe(
         Effect.provideService(HostProcessPlatform, "darwin"),
         Effect.provide(
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
@@ -7055,7 +7173,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-project-search-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-project-search-" });
       yield* fs.writeFileString(
         path.join(workspaceDir, "needle-file.ts"),
         "export const needle = 1;",
@@ -7084,7 +7202,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-project-files-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-project-files-" });
       yield* fs.makeDirectory(path.join(workspaceDir, "src"), { recursive: true });
       yield* fs.writeFileString(
         path.join(workspaceDir, "src", "index.ts"),
@@ -7121,7 +7239,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-ws-project-search-gitignored-",
+        prefix: "cp-ws-project-search-gitignored-",
       });
       yield* fs.writeFileString(path.join(workspaceDir, ".gitignore"), ".venv/\n");
       yield* fs.makeDirectory(path.join(workspaceDir, ".venv", "lib"), { recursive: true });
@@ -7178,10 +7296,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const workspaceDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-ws-workspace-errors-",
+        prefix: "cp-ws-workspace-errors-",
       });
       const outsideDir = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-ws-workspace-errors-outside-",
+        prefix: "cp-ws-workspace-errors-outside-",
       });
       const outsideFile = path.join(outsideDir, "outside.txt");
       yield* fs.writeFileString(outsideFile, "outside\n");
@@ -7205,6 +7323,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             list: client[WS_METHODS.projectsListEntries]({ cwd: invalidWorkspace }).pipe(
               Effect.result,
             ),
+            missing: client[WS_METHODS.projectsReadFile]({
+              cwd: workspaceDir,
+              relativePath: "cp.json",
+            }).pipe(Effect.result),
             read: client[WS_METHODS.projectsReadFile]({
               cwd: workspaceDir,
               relativePath: "linked-outside.txt",
@@ -7262,6 +7384,14 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(readError.cwd, workspaceDir);
       assert.equal(readError.relativePath, "linked-outside.txt");
       assert.equal(readError.failure, "resolved_path_outside_root");
+      assert.equal(readError.targetMissing, false);
+      if (
+        results.missing._tag !== "Failure" ||
+        results.missing.failure._tag !== "ProjectReadFileError"
+      ) {
+        assert.fail("Expected a missing project file");
+      }
+      assert.equal(results.missing.failure.targetMissing, true);
       assert.equal(readError.resolvedPath, resolvedOutsideFile);
       assert.isDefined(readError.cause);
 
@@ -7291,7 +7421,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const blockedRoot = yield* fs.makeTempDirectoryScoped({
-        prefix: "t3-ws-workspace-stat-error-",
+        prefix: "cp-ws-workspace-stat-error-",
       });
       const workspaceRoot = path.join(blockedRoot, "workspace");
       yield* fs.makeDirectory(workspaceRoot);
@@ -7321,7 +7451,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-project-write-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-project-write-" });
 
       yield* buildAppUnderTest();
 
@@ -7342,11 +7472,73 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect(
+    "rejects server-only Status commands at websocket dispatch before reaching the engine",
+    () =>
+      Effect.gen(function* () {
+        const dispatched: string[] = [];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  dispatched.push(command.type);
+                  return { sequence: dispatched.length };
+                }),
+            },
+          },
+        });
+        const wsUrl = yield* getWsServerUrl("/ws");
+        // A permissive test encoder makes the actual server decode each wire payload.
+        const tag = ORCHESTRATION_WS_METHODS.dispatchCommand;
+        yield* RpcClient.make(
+          RpcGroup.make(
+            Rpc.make(tag, {
+              payload: Schema.Unknown,
+              success: Schema.Unknown,
+              error: Schema.Unknown,
+            }),
+          ),
+        ).pipe(
+          Effect.flatMap((client) =>
+            Effect.gen(function* () {
+              for (const identity of [
+                {},
+                { actor: "status-model", expectedRevision: null },
+                { actorThreadId: "owner" },
+              ]) {
+                const result = yield* Effect.exit(
+                  client[tag]({
+                    type: "project.status.set",
+                    projectId: "acme",
+                    commandId: "client-write",
+                    createdAt: "2026-12-21T00:00:00.000Z",
+                    change: { kind: "upsert", id: "ship", title: "Ship", summary: "Ready" },
+                    ...identity,
+                  }),
+                );
+                assert.strictEqual(result._tag, "Failure");
+              }
+              assert.deepStrictEqual(dispatched, []);
+              yield* client[tag]({
+                type: "project.meta.update",
+                projectId: "acme",
+                commandId: "valid",
+                title: "Renamed",
+              });
+              assert.deepStrictEqual(dispatched, ["project.meta.update"]);
+            }),
+          ),
+          Effect.provide(wsRpcProtocolLayer(wsUrl)),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("creates a missing workspace root during websocket project.create dispatch", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const parentDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-project-create-" });
+      const parentDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-project-create-" });
       const missingWorkspaceRoot = path.join(parentDir, "nested", "new-project");
 
       yield* buildAppUnderTest();
@@ -7380,8 +7572,8 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const parentDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-project-clone-" });
-      const destinationPath = path.join(parentDir, "t3code");
+      const parentDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-project-clone-" });
+      const destinationPath = path.join(parentDir, "cp");
       const projectId = ProjectId.make("project-clone-1");
       const dispatched: Array<string> = [];
       const cloneGate = yield* Deferred.make<void>();
@@ -7428,9 +7620,9 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           Effect.gen(function* () {
             const started = yield* client[WS_METHODS.projectCloneStart]({
               projectId,
-              title: "t3code",
+              title: "cp",
               createdAt: "2026-01-01T00:00:00.000Z",
-              remoteUrl: "git@github.com:octocat/t3code.git",
+              remoteUrl: "git@github.com:octocat/cp.git",
               destinationPath,
             });
             assert.equal(started.cwd, destinationPath);
@@ -7703,7 +7895,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
   it.effect("routes websocket rpc projects.writeFile errors", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-project-write-" });
+      const workspaceDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-ws-project-write-" });
 
       yield* buildAppUnderTest();
 
@@ -8732,8 +8924,10 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               readThreadEvents: () => Stream.make(event, answer),
             },
             projectionSnapshotQuery: {
-              getThreadDetailSnapshot: () =>
+              getThreadDetailSnapshot: (_threadId, window) =>
                 Effect.gen(function* () {
+                  // None here shows below that the query's flag arrived.
+                  if (window?.includeArchived) return Option.none();
                   yield* PubSub.publishAll(liveEvents, [event, answer]);
                   return Option.some({
                     snapshotSequence: 1,
@@ -8760,6 +8954,13 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.equal(response.status, 200);
         assert.deepEqual(httpSnapshot.thread.messages, [{ ...message, role }]);
         assert.equal(httpSnapshot.page?.threadSequence, 2);
+        const archived = yield* fetchEffect(
+          yield* getHttpServerUrl(
+            `/api/orchestration/threads/${defaultThreadId}?turnLimit=1&includeArchived=true`,
+          ),
+          { headers: { cookie: yield* getAuthenticatedSessionCookieHeader() } },
+        );
+        assert.equal(archived.status, 404);
         const wsUrl = yield* getWsServerUrl("/ws");
         for (const afterSequence of [undefined, 1]) {
           const items = yield* Effect.scoped(
@@ -10156,6 +10357,93 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  it.effect("server.getConfig overlaps availableEditors and remoteOpenTargets discovery", () =>
+    Effect.gen(function* () {
+      const editorsStarted = yield* Deferred.make<void>();
+      const targetsStarted = yield* Deferred.make<void>();
+
+      yield* buildAppUnderTest({
+        layers: {
+          externalLauncher: {
+            resolveAvailableEditors: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(editorsStarted, undefined);
+                yield* Deferred.await(targetsStarted);
+                return ["vscode"] as const;
+              }),
+          },
+          remoteOpenTargets: {
+            resolveTargets: () =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(targetsStarted, undefined);
+                yield* Deferred.await(editorsStarted);
+                return [{ kind: "mdns" as const, host: "devbox.local" }];
+              }),
+          },
+        },
+      });
+
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const config = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) => client[WS_METHODS.serverGetConfig]({})),
+      ).pipe(Effect.timeout("2 seconds"));
+
+      assert.deepEqual(config.availableEditors, ["vscode"]);
+      assert.deepEqual(config.remoteOpenTargets, [{ kind: "mdns", host: "devbox.local" }]);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
+  );
+
+  it.effect(
+    "subscribeShell catch-up replay flushes without waiting for a coalescing timer window",
+    () =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread-fast-replay");
+        const now = "2026-01-01T00:00:00.000Z";
+        const event: OrchestrationEvent = {
+          sequence: 1,
+          eventId: EventId.make("event-fast-1"),
+          aggregateKind: "thread",
+          aggregateId: threadId,
+          occurredAt: now,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "thread.created",
+          payload: {} as never,
+        };
+
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              latestSequence: Effect.succeed(1),
+              // Emit across an async fiber yield so groupedWithin would arm its
+              // 50ms timer if it were still used on the bounded replay path.
+              readEvents: () => Stream.fromEffect(Effect.yieldNow.pipe(Effect.as(event))),
+            },
+            projectionSnapshotQuery: {
+              getThreadShellById: (id) =>
+                Effect.succeed(Option.some(makeDefaultOrchestrationThreadShell({ id }))),
+            },
+          },
+        });
+
+        const wsUrl = yield* getWsServerUrl("/ws");
+        const items = yield* Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+              afterSequence: 0,
+              requestCompletionMarker: true,
+            }).pipe(Stream.take(2), Stream.runCollect),
+          ),
+        );
+
+        const collected = Array.from(items);
+        assert.equal(collected[0]?.kind, "thread-upserted");
+        assert.equal(collected[1]?.kind, "synchronized");
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
   it.effect("subscribeShell coalesces live bursts after the synchronization marker", () =>
     Effect.gen(function* () {
       const busyThreadId = ThreadId.make("thread-live-busy");
@@ -10376,6 +10664,339 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.equal(first?.kind === "thread-upserted" ? first.thread.id : null, threadId);
       assert.equal(attempts, 2);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  const statusBatchFixture = () => {
+    const projectId = ProjectId.make("status-recovery");
+    const now = "2026-12-21T00:00:00.000Z";
+    const row = (id: string, summary: string) => ({
+      id,
+      title: id,
+      state: "working" as const,
+      summary,
+      updatedAt: now,
+    });
+    const a = row("first", "Updated first");
+    const b = row("second", "Updated second");
+    const project = {
+      id: projectId,
+      title: "Renamed",
+      workspaceRoot: "/tmp/recovery",
+      scripts: [],
+      defaultModelSelection: null,
+      createdAt: now,
+      updatedAt: now,
+      assistant: { coordinatorThreadId: ThreadId.make("owner"), statuses: [a, b] },
+    };
+    const event = (sequence: number, status: typeof a): OrchestrationEvent => ({
+      sequence,
+      eventId: EventId.make("status-" + sequence),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: now,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.status-updated",
+      payload: { projectId, statusId: status.id, status },
+    });
+    return { projectId, now, a, b, project, event };
+  };
+
+  for (const replay of [false, true]) {
+    it.effect(
+      `subscribeShell recovers a missed ${replay ? "replayed" : "live"} Status row before another delta`,
+      () =>
+        Effect.gen(function* () {
+          const { project, now, a, b, event } = statusBatchFixture();
+          const liveEvents = yield* PubSub.unbounded<OrchestrationEvent>();
+          const first = event(2, a);
+          const second = event(3, b);
+          let head = replay ? 2 : 1;
+          let attempts = 0;
+          const recovered = {
+            snapshotSequence: 2,
+            updatedAt: now,
+            threads: [],
+            projects: [
+              {
+                ...project,
+                assistant: { ...project.assistant, statuses: [a, { ...b, summary: "Pending" }] },
+              },
+            ],
+          };
+          yield* buildAppUnderTest({
+            layers: {
+              orchestrationEngine: {
+                latestSequence: Effect.sync(() => head),
+                streamDomainEvents: Stream.fromPubSub(liveEvents),
+                readEvents: (after) =>
+                  Stream.fromIterable(
+                    [first, second].filter((e) => e.sequence > after && e.sequence <= head),
+                  ),
+              },
+              projectionSnapshotQuery: {
+                getShellSnapshot: () => Effect.succeed(recovered),
+                getProjectShellById: () =>
+                  Effect.suspend(() => {
+                    attempts++;
+                    return attempts <= 2
+                      ? Effect.fail(
+                          new PersistenceSqlError({
+                            operation: "test.status",
+                            detail: "unavailable",
+                          }),
+                        )
+                      : Effect.succeed(Option.some(project));
+                  }),
+              },
+            },
+          });
+          const wsUrl = yield* getWsServerUrl("/ws");
+          const items = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+                afterSequence: 1,
+                statusDeltas: true,
+                requestCompletionMarker: true,
+              }).pipe(
+                Stream.tap((item) => {
+                  if (item.kind === "synchronized" && !replay)
+                    return PubSub.publish(liveEvents, first);
+                  if (item.kind === "snapshot") return PubSub.publish(liveEvents, second);
+                  return Effect.void;
+                }),
+                Stream.take(3),
+                Stream.runCollect,
+              ),
+            ),
+          );
+          const [reset, delta] = items.filter((item) => item.kind !== "synchronized");
+          assert.deepStrictEqual(reset, { kind: "snapshot", snapshot: recovered });
+          assert.equal(attempts, 3);
+          assert.deepStrictEqual(delta, {
+            kind: "project-status-changed",
+            projectId: project.id,
+            baseSequence: 2,
+            sequence: 3,
+            rows: [{ index: 1, status: b }],
+            removed: [],
+            count: 2,
+          });
+          head = 3;
+          const reconnect = yield* Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+                afterSequence: recovered.snapshotSequence,
+                statusDeltas: true,
+              }).pipe(Stream.runHead, Effect.map(Option.getOrThrow)),
+            ),
+          );
+          assert.deepStrictEqual(reconnect, delta);
+        }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
+    );
+  }
+
+  it.effect("subscribeShell cannot acknowledge an incomplete recovery snapshot", () =>
+    Effect.gen(function* () {
+      const { now, a, b, event } = statusBatchFixture();
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            latestSequence: Effect.succeed(3),
+            readEvents: () => Stream.make(event(2, a), event(3, b)),
+          },
+          projectionSnapshotQuery: {
+            getProjectShellById: () =>
+              Effect.fail(
+                new PersistenceSqlError({ operation: "test.status", detail: "unavailable" }),
+              ),
+            getShellSnapshot: () =>
+              Effect.succeed({ snapshotSequence: 2, updatedAt: now, projects: [], threads: [] }),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const error = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+            afterSequence: 1,
+            statusDeltas: true,
+            requestCompletionMarker: true,
+          }).pipe(Stream.runHead, Effect.flip),
+        ),
+      );
+      assert.equal(error._tag, "OrchestrationGetSnapshotError");
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect(
+    "subscribeShell coalesces distinct Status rows and preserves mixed project metadata",
+    () =>
+      Effect.gen(function* () {
+        const { projectId, project, now, a, b, event } = statusBatchFixture();
+        const metadata: OrchestrationEvent = {
+          ...event(2, a),
+          aggregateKind: "project",
+          aggregateId: projectId,
+          type: "project.meta-updated",
+          payload: { projectId, title: project.title, updatedAt: now },
+        };
+        const events = [metadata, event(3, b), event(4, a), event(5, b)];
+        yield* buildAppUnderTest({
+          layers: {
+            orchestrationEngine: {
+              latestSequence: Effect.succeed(5),
+              readEvents: (after) => Stream.fromIterable(events.filter((e) => e.sequence > after)),
+            },
+            projectionSnapshotQuery: {
+              getProjectShellById: () => Effect.succeed(Option.some(project)),
+            },
+          },
+        });
+        const wsUrl = yield* getWsServerUrl("/ws");
+        const read = (afterSequence: number) =>
+          Effect.scoped(
+            withWsRpcClient(wsUrl, (client) =>
+              client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+                afterSequence,
+                statusDeltas: true,
+                requestCompletionMarker: true,
+              }).pipe(Stream.take(2), Stream.runCollect),
+            ),
+          );
+        assert.deepStrictEqual(yield* read(2), [
+          {
+            kind: "project-status-changed",
+            sequence: 5,
+            baseSequence: 2,
+            projectId,
+            count: 2,
+            rows: [
+              { index: 0, status: a },
+              { index: 1, status: b },
+            ],
+            removed: [],
+          },
+          { kind: "synchronized" },
+        ]);
+        assert.deepStrictEqual(yield* read(1), [
+          { kind: "project-upserted", sequence: 5, project },
+          { kind: "synchronized" },
+        ]);
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("subscribeShell sends projected Status rows only to opted-in clients", () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("acme");
+      const now = "2026-12-21T00:00:00.000Z";
+      const statuses = Array.from({ length: 1000 }, (_, i) => ({
+        id: `row-${i}`,
+        title: `Row ${i}`,
+        state: "working" as const,
+        summary: "Started",
+        updatedAt: now,
+        nextDeploy: true,
+      }));
+      const project = {
+        id: projectId,
+        title: "Acme",
+        workspaceRoot: "/tmp/acme",
+        scripts: [],
+        defaultModelSelection: null,
+        createdAt: now,
+        updatedAt: now,
+        assistant: { coordinatorThreadId: ThreadId.make("owner"), statuses },
+      };
+      const changed = { ...statuses[40]!, summary: "Checked" };
+      const next = {
+        ...project,
+        assistant: { ...project.assistant, statuses: statuses.with(40, changed) },
+      };
+      const event: OrchestrationEvent = {
+        sequence: 2,
+        eventId: EventId.make("event-status"),
+        aggregateKind: "project",
+        aggregateId: projectId,
+        occurredAt: now,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.status-updated",
+        payload: { projectId, statusId: changed.id, status: changed },
+      };
+      const liveEvents = yield* PubSub.unbounded<OrchestrationEvent>();
+      yield* buildAppUnderTest({
+        layers: {
+          orchestrationEngine: {
+            streamDomainEvents: Stream.fromPubSub(liveEvents),
+            latestSequence: Effect.succeed(2),
+            readEvents: () => Stream.make(event),
+          },
+          projectionSnapshotQuery: {
+            getShellSnapshot: () =>
+              Effect.succeed({
+                snapshotSequence: 1,
+                projects: [project],
+                threads: [],
+                updatedAt: now,
+              }),
+            getProjectShellById: () => Effect.succeed(Option.some(next)),
+          },
+        },
+      });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const read = (input: { afterSequence?: number; statusDeltas?: boolean }) =>
+        Effect.scoped(
+          withWsRpcClient(wsUrl, (client) =>
+            client[ORCHESTRATION_WS_METHODS.subscribeShell](input).pipe(
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            ),
+          ),
+        );
+      const [initial, marker, live] = yield* Effect.scoped(
+        withWsRpcClient(wsUrl, (client) =>
+          client[ORCHESTRATION_WS_METHODS.subscribeShell]({
+            statusDeltas: true,
+            requestCompletionMarker: true,
+          }).pipe(
+            Stream.tap((item) =>
+              item.kind === "synchronized" ? PubSub.publish(liveEvents, event) : Effect.void,
+            ),
+            Stream.take(3),
+            Stream.runCollect,
+          ),
+        ),
+      );
+      assert.equal(marker?.kind, "synchronized");
+      const legacy = yield* read({ afterSequence: 1 });
+      const patch = yield* read({ afterSequence: 1, statusDeltas: true });
+      assert.deepStrictEqual(live, patch);
+      assert.ok(initial?.kind === "snapshot" && legacy.kind === "project-upserted");
+      for (const board of [initial.snapshot.projects[0], legacy.project]) {
+        const decoded = decodeLegacyBoard({ statuses: board?.assistant?.statuses });
+        assert.equal(decoded.statuses.length, 1000);
+        assert.equal(
+          decoded.statuses[40]?.summary,
+          board === legacy.project ? "Checked" : "Started",
+        );
+      }
+      assert.deepStrictEqual(patch, {
+        kind: "project-status-changed",
+        sequence: 2,
+        baseSequence: 1,
+        projectId,
+        count: 1000,
+        rows: [{ index: 40, status: changed }],
+        removed: [],
+      });
+      const bytes = (item: OrchestrationShellStreamItem) => Buffer.byteLength(JSON.stringify(item));
+      assert.ok(bytes(patch) < bytes(initial) / 100);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest), TestClock.withLive),
   );
 
   it.effect("subscribeShell coalescing still removes a project after a trailing update", () =>
@@ -10949,6 +11570,15 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
+  const bootstrapProjectQuery = {
+    getActiveProjectByWorkspaceRoot: (workspaceRoot: string) =>
+      Effect.succeed(
+        workspaceRoot === "/tmp/project"
+          ? Option.some({ ...makeDefaultOrchestrationReadModel().projects[0]!, workspaceRoot })
+          : Option.none(),
+      ),
+  };
+
   it.effect(
     "bootstraps first-send worktree turns on the server before dispatching turn start",
     () =>
@@ -10960,7 +11590,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             isRepo: true,
             hasPrimaryRemote: true,
             isDefaultRef: false,
-            refName: "t3code/bootstrap-refName",
+            refName: "cp/bootstrap-refName",
             hasWorkingTreeChanges: false,
             workingTree: {
               files: [],
@@ -11010,7 +11640,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               bootstrapGitOperations.push("create-worktree");
               return {
                 worktree: {
-                  refName: "t3code/bootstrap-refName",
+                  refName: "cp/bootstrap-refName",
                   path: "/tmp/bootstrap-worktree",
                 },
               };
@@ -11035,6 +11665,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         yield* buildAppUnderTest({
           layers: {
+            projectionSnapshotQuery: bootstrapProjectQuery,
             vcsDriver: {
               isInsideWorkTree: () => Effect.succeed(true),
             },
@@ -11094,7 +11725,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 prepareWorktree: {
                   projectCwd: "/tmp/project",
                   baseBranch: "main",
-                  branch: "t3code/bootstrap-refName",
+                  branch: "cp/bootstrap-refName",
                   startFromOrigin: true,
                 },
                 runSetupScript: true,
@@ -11134,7 +11765,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         assert.deepEqual(createWorktree.mock.calls[0]?.[0], {
           cwd: "/tmp/project",
           refName: fetchedOriginCommit,
-          newRefName: "t3code/bootstrap-refName",
+          newRefName: "cp/bootstrap-refName",
           baseRefName: "main",
           path: null,
         });
@@ -11239,7 +11870,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         (_: Parameters<GitVcsDriver.GitVcsDriver["Service"]["createWorktree"]>[0]) =>
           Effect.succeed({
             worktree: {
-              refName: "t3code/bootstrap-refName",
+              refName: "cp/bootstrap-refName",
               path: "/tmp/bootstrap-worktree",
             },
           }),
@@ -11247,6 +11878,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11300,7 +11932,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
                 startFromOrigin: true,
               },
             },
@@ -11326,7 +11958,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       assert.deepEqual(createWorktree.mock.calls[0]?.[0], {
         cwd: "/tmp/project",
         refName: "main",
-        newRefName: "t3code/bootstrap-refName",
+        newRefName: "cp/bootstrap-refName",
         baseRefName: "main",
         path: null,
       });
@@ -11349,6 +11981,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         yield* buildAppUnderTest({
           layers: {
+            projectionSnapshotQuery: bootstrapProjectQuery,
             vcsDriver: {
               isInsideWorkTree: () => Effect.succeed(isRepository),
             },
@@ -11485,7 +12118,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
               },
               runSetupScript: true,
             },
@@ -11524,6 +12157,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11578,7 +12212,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
               },
               runSetupScript: true,
             },
@@ -11609,7 +12243,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         (_: Parameters<GitVcsDriver.GitVcsDriver["Service"]["createWorktree"]>[0]) =>
           Effect.succeed({
             worktree: {
-              refName: "t3code/bootstrap-refName",
+              refName: "cp/bootstrap-refName",
               path: "/tmp/bootstrap-worktree",
             },
           }),
@@ -11632,6 +12266,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11684,7 +12319,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
               },
               runSetupScript: true,
             },
@@ -11727,7 +12362,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         (_: Parameters<GitVcsDriver.GitVcsDriver["Service"]["createWorktree"]>[0]) =>
           Effect.succeed({
             worktree: {
-              refName: "t3code/bootstrap-refName",
+              refName: "cp/bootstrap-refName",
               path: "/tmp/bootstrap-worktree",
             },
           }),
@@ -11752,6 +12387,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11820,7 +12456,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
               },
               runSetupScript: true,
             },
@@ -11898,6 +12534,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -11906,7 +12543,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
             createWorktree: () =>
               Effect.succeed({
                 worktree: {
-                  refName: "t3code/bootstrap-refName",
+                  refName: "cp/bootstrap-refName",
                   path: "/tmp/bootstrap-worktree",
                 },
               }),
@@ -11957,7 +12594,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
               },
               runSetupScript: true,
             },
@@ -12057,6 +12694,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       const config = yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -12127,7 +12765,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
                 prepareWorktree: {
                   projectCwd: "/tmp/project",
                   baseBranch: "main",
-                  branch: "t3code/bootstrap-refName",
+                  branch: "cp/bootstrap-refName",
                 },
                 runSetupScript: false,
               },
@@ -12282,6 +12920,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       yield* buildAppUnderTest({
         layers: {
+          projectionSnapshotQuery: bootstrapProjectQuery,
           vcsDriver: {
             isInsideWorkTree: () => Effect.succeed(true),
           },
@@ -12338,7 +12977,7 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               prepareWorktree: {
                 projectCwd: "/tmp/project",
                 baseBranch: "main",
-                branch: "t3code/bootstrap-refName",
+                branch: "cp/bootstrap-refName",
               },
               runSetupScript: false,
             },
@@ -12655,13 +13294,22 @@ it.live(
                     const finalThreadSequence = finalSequences.detail;
                     assert.isAbove(finalThreadSequence, decodedThread.snapshotSequence);
 
+                    const probeSqlStart = sqlCounter.count();
+                    const finalThreadShell = yield* harness.snapshotQuery
+                      .getThreadShellById(TRANSFER_THREAD_ID)
+                      .pipe(Effect.map(Option.getOrThrow));
+                    const probeSqlStatements = sqlCounter.count() - probeSqlStart;
+
                     const reachedFinalThreadEvent = (item: OrchestrationThreadStreamItem) =>
                       item.kind === "event" && item.event.sequence === finalThreadSequence;
                     // Shell items carry the sequence of the latest coalesced
-                    // event for the thread, so the last one lands at or past
-                    // the final thread event.
+                    // event for the thread, and unchanged-thread filtering may
+                    // suppress trailing upserts once an earlier batch has
+                    // already delivered the final projected thread shell.
                     const reachedFinalShellEvent = (item: OrchestrationShellStreamItem) =>
-                      item.kind === "thread-upserted" && item.sequence >= finalSequences.aggregate;
+                      item.kind === "thread-upserted" &&
+                      (item.sequence >= finalSequences.aggregate ||
+                        NodeUtil.isDeepStrictEqual(item.thread, finalThreadShell));
                     yield* collectQueueUntil(
                       threadItems,
                       reachedFinalThreadEvent,
@@ -12694,7 +13342,8 @@ it.live(
                       secondTurnStartTotals,
                       secondClient.recorder.totals(),
                     );
-                    const measuredTurnSqlStatements = sqlCounter.count() - turnStartSqlStatements;
+                    const measuredTurnSqlStatements =
+                      sqlCounter.count() - turnStartSqlStatements - probeSqlStatements;
 
                     // The second device drops and comes back with the cursors it
                     // held before the turn, one subscription at a time so the

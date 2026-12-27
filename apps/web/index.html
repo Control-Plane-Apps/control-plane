@@ -17,7 +17,11 @@
         try {
           const storage = window.localStorage;
           const theme = storage.getItem("t3code:theme");
-          const savedMode = storage.getItem("t3code:theme-appearance-mode");
+          const savedMode =
+            storage.getItem("t3code:theme-appearance-mode") ??
+            (storage.getItem("paired:control-plane:theme-appearance-mode") === null
+              ? storage.getItem("control-plane:theme-appearance-mode")
+              : null);
           if (isMode(savedMode)) {
             mode = savedMode;
           } else if (storage.getItem("t3code:theme-follow-system") !== "true") {

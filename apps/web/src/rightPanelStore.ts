@@ -7,13 +7,13 @@
  * terminal surfaces point at terminal session ids, file surfaces point at
  * workspace paths, and diff/files remain singleton surfaces.
  */
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   EnvironmentId,
   ThreadId,
   type ChatFileAttachment,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 
@@ -30,8 +30,10 @@ const RIGHT_PANEL_KINDS = [
   "pull-requests",
   "agents",
   "schedules",
+  "add-action",
+  "open-in",
   "status",
-  "overview",
+  "bookmarks",
 ] as const;
 export type RightPanelKind = (typeof RIGHT_PANEL_KINDS)[number];
 
@@ -91,17 +93,19 @@ export type RightPanelSurface =
   | { id: "agents"; kind: "agents" }
   /** A Project's schedules, opened beside its coordinator. */
   | { id: "schedules"; kind: "schedules" }
+  | { id: "add-action"; kind: "add-action" }
+  | { id: "open-in"; kind: "open-in" }
   /** A Project's Status board, opened beside its coordinator. */
   | { id: "status"; kind: "status" }
-  /** The Assistant's Needs you / Working on / Today overview. */
-  | { id: "overview"; kind: "overview" };
+  | { id: "bookmarks"; kind: "bookmarks" };
 
 const RIGHT_PANEL_STORAGE_KEY = "t3code:right-panel-state:v2";
 // v9 removed the "plan" surface kind (plans render inline in the transcript).
 // v10 keys pull-request surfaces by reference instead of a singleton tab.
 // v11 stops persisting the pull-request list's shared panel, so a restart opens the page fresh.
 // v12 adds the device surface.
-const RIGHT_PANEL_STORAGE_VERSION = 13;
+// v15 remembers dismissed pull-request tabs and the last proactively opened pull requests.
+const RIGHT_PANEL_STORAGE_VERSION = 15;
 
 /** A fixed workspace-level ref: each PR surface carries its own real environment. */
 export const PULL_REQUESTS_PANEL_REF = scopeThreadRef(
@@ -119,7 +123,10 @@ export interface ThreadRightPanelState {
   isOpen: boolean;
   activeSurfaceId: string | null;
   surfaces: RightPanelSurface[];
-  dismissedDeviceSurfaceIds?: string[];
+  /** Surfaces the user closed that the app opened for them: automatic opens skip these. */
+  dismissedSurfaceIds?: string[];
+  /** The linked pull requests the app last opened a panel for, so a revisit does not reopen it. */
+  proactivePullRequestsKey?: string;
 }
 
 interface RightPanelStoreState {
@@ -136,6 +143,9 @@ interface RightPanelStoreState {
     surface: Extract<RightPanelSurface, { kind: "diff" | "pull-request" | "pull-requests" }>,
     expectedUserActionRevision: number,
   ) => boolean;
+  /** The pull-request target the app already offered for this thread, kept across visits and restarts. */
+  getProactivePullRequestsKey: (ref: ScopedThreadRef) => string | null;
+  setProactivePullRequestsKey: (ref: ScopedThreadRef, key: string | null) => void;
   open: (
     ref: ScopedThreadRef,
     kind: Exclude<RightPanelKind, "file" | "terminal" | "pull-request">,
@@ -200,12 +210,16 @@ const singletonSurface = (
       return { id: "pull-requests", kind };
     case "agents":
       return { id: "agents", kind };
+    case "add-action":
+      return { id: "add-action", kind };
+    case "open-in":
+      return { id: "open-in", kind };
     case "schedules":
       return { id: "schedules", kind };
     case "status":
       return { id: "status", kind };
-    case "overview":
-      return { id: "overview", kind };
+    case "bookmarks":
+      return { id: "bookmarks", kind };
     case "device":
       return { id: "device", kind };
   }
@@ -287,6 +301,7 @@ const upsertSurface = (
   surface: RightPanelSurface,
   activate = true,
 ): ThreadRightPanelState => ({
+  ...current,
   isOpen: true,
   surfaces: current.surfaces.some((entry) => entry.id === surface.id)
     ? current.surfaces
@@ -305,7 +320,8 @@ const updateThread = (
     !next.isOpen &&
     next.activeSurfaceId === null &&
     next.surfaces.length === 0 &&
-    !next.dismissedDeviceSurfaceIds?.length
+    !next.dismissedSurfaceIds?.length &&
+    next.proactivePullRequestsKey === undefined
   ) {
     if (!(threadKey in byThreadKey)) return byThreadKey;
     const { [threadKey]: _removed, ...rest } = byThreadKey;
@@ -314,6 +330,24 @@ const updateThread = (
   if (next === current) return byThreadKey;
   return { ...byThreadKey, [threadKey]: next };
 };
+
+// Surfaces the app can open by itself. Closing one records a dismissal so the
+// app does not bring it back on a later visit or after a restart.
+const isAutomaticallyOpenedSurface = (surface: RightPanelSurface) =>
+  (surface.kind === "device" && surface.target !== undefined) ||
+  surface.kind === "pull-request" ||
+  surface.kind === "pull-requests";
+
+const withoutDismissal = (
+  current: ThreadRightPanelState,
+  surfaceId: string,
+): ThreadRightPanelState =>
+  current.dismissedSurfaceIds?.includes(surfaceId)
+    ? {
+        ...current,
+        dismissedSurfaceIds: current.dismissedSurfaceIds.filter((entry) => entry !== surfaceId),
+      }
+    : current;
 
 // Every store action is a user choice unless it goes through `automaticUpdate`.
 // Only `openProactive` and resource reconciliation are automatic, so a new
@@ -335,18 +369,14 @@ const userAction = (
     const next = updater(current);
     const removed = current.surfaces.filter(
       (surface) =>
-        surface.kind === "device" &&
-        surface.target &&
+        isAutomaticallyOpenedSurface(surface) &&
         !next.surfaces.some((entry) => entry.id === surface.id),
     );
     if (removed.length === 0) return next;
     return {
       ...next,
-      dismissedDeviceSurfaceIds: [
-        ...new Set([
-          ...(next.dismissedDeviceSurfaceIds ?? []),
-          ...removed.map((surface) => surface.id),
-        ]),
+      dismissedSurfaceIds: [
+        ...new Set([...(next.dismissedSurfaceIds ?? []), ...removed.map((surface) => surface.id)]),
       ],
     };
   }),
@@ -377,11 +407,14 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
             .map(([threadKey, threadState]) => {
               const validThreadState =
                 threadState && typeof threadState === "object" ? threadState : null;
-              const surfaces = Array.isArray(validThreadState?.surfaces)
+              const migratedSurfaces = Array.isArray(validThreadState?.surfaces)
                 ? validThreadState.surfaces.flatMap<RightPanelSurface>((surface) => {
                     // Dropped surface kind: plans now render inline in the
                     // transcript (v9).
                     if ((surface as { kind?: string }).kind === "plan") return [];
+                    // The Assistant's Overview became Summary (v14).
+                    if ((surface as { kind?: string }).kind === "overview")
+                      return [{ id: "status", kind: "status" }];
                     if (surface.kind === "file") {
                       const revealLine =
                         typeof surface.revealLine === "number" &&
@@ -449,7 +482,16 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                     ];
                   })
                 : [];
-              const rawActiveSurfaceId = validThreadState?.activeSurfaceId;
+              // An Overview tab next to Summary would now be a second Summary.
+              const surfaces = migratedSurfaces.filter(
+                (surface, index) =>
+                  migratedSurfaces.findIndex((entry) => entry.id === surface.id) === index,
+              );
+              const storedActiveSurfaceId = validThreadState?.activeSurfaceId;
+              const rawActiveSurfaceId =
+                (storedActiveSurfaceId as string | null | undefined) === "overview"
+                  ? "status"
+                  : storedActiveSurfaceId;
               const persistedActiveSurfaceId = surfaces.some(
                 (surface) => surface.id === rawActiveSurfaceId,
               )
@@ -469,19 +511,26 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
               // first survivor instead of rendering an open empty panel.
               const activeSurfaceId =
                 persistedActiveSurfaceId ?? (isOpen ? (surfaces[0]?.id ?? null) : null);
+              // v15 renamed dismissedDeviceSurfaceIds when pull-request tabs joined it.
+              const storedDismissals = validThreadState as {
+                dismissedSurfaceIds?: unknown;
+                dismissedDeviceSurfaceIds?: unknown;
+              } | null;
+              const dismissedSurfaceIds = [
+                storedDismissals?.dismissedSurfaceIds,
+                storedDismissals?.dismissedDeviceSurfaceIds,
+              ].flatMap((ids) =>
+                Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [],
+              );
               return [
                 threadKey,
                 {
                   isOpen,
                   surfaces,
                   activeSurfaceId,
-                  ...(Array.isArray(validThreadState?.dismissedDeviceSurfaceIds)
-                    ? {
-                        dismissedDeviceSurfaceIds:
-                          validThreadState.dismissedDeviceSurfaceIds.filter(
-                            (id): id is string => typeof id === "string",
-                          ),
-                      }
+                  ...(dismissedSurfaceIds.length > 0 ? { dismissedSurfaceIds } : {}),
+                  ...(typeof validThreadState?.proactivePullRequestsKey === "string"
+                    ? { proactivePullRequestsKey: validThreadState.proactivePullRequestsKey }
                     : {}),
                 },
               ];
@@ -516,11 +565,25 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           ) {
             return state;
           }
+          if (state.byThreadKey[threadKey]?.dismissedSurfaceIds?.includes(surface.id)) {
+            return state;
+          }
           opened = true;
           return automaticUpdate(state, threadKey, (current) => upsertSurface(current, surface));
         });
         return opened;
       },
+      getProactivePullRequestsKey: (ref) =>
+        get().byThreadKey[scopedThreadKey(ref)]?.proactivePullRequestsKey ?? null,
+      setProactivePullRequestsKey: (ref, key) =>
+        set((state) =>
+          automaticUpdate(state, scopedThreadKey(ref), (current) => {
+            if ((current.proactivePullRequestsKey ?? null) === key) return current;
+            if (key !== null) return { ...current, proactivePullRequestsKey: key };
+            const { proactivePullRequestsKey: _key, ...rest } = current;
+            return rest;
+          }),
+        ),
       open: (ref, kind) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
@@ -528,7 +591,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               const existing = current.surfaces.find((surface) => surface.kind === "preview");
               return upsertSurface(current, existing ?? browserSurface(null));
             }
-            return upsertSurface(current, singletonSurface(kind));
+            const surface = singletonSurface(kind);
+            return upsertSurface(withoutDismissal(current, surface.id), surface);
           }),
         ),
       openDevice: (ref, target, automatic = false) =>
@@ -536,20 +600,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
           (automatic ? automaticUpdate : userAction)(state, scopedThreadKey(ref), (current) => {
             const id =
               `device:${encodeURIComponent(target.hostId)}:${encodeURIComponent(target.deviceId)}` as const;
-            if (automatic && current.dismissedDeviceSurfaceIds?.includes(id)) return current;
+            if (automatic && current.dismissedSurfaceIds?.includes(id)) return current;
             const surface: RightPanelSurface = { id, kind: "device", target };
             const existing = current.surfaces.find((entry) => entry.id === id);
             const surfaces = existing
               ? current.surfaces.filter((entry) => entry.id !== "device")
               : current.surfaces.map((entry) => (entry.id === "device" ? surface : entry));
             return upsertSurface(
-              {
-                ...current,
-                surfaces,
-                dismissedDeviceSurfaceIds: (current.dismissedDeviceSurfaceIds ?? []).filter(
-                  (entry) => entry !== id,
-                ),
-              },
+              withoutDismissal({ ...current, surfaces }, id),
               existing ?? surface,
             );
           }),
@@ -579,7 +637,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
             const surface = pullRequestSurface(target);
-            const next = upsertSurface(current, surface);
+            const next = upsertSurface(withoutDismissal(current, surface.id), surface);
             return target.url
               ? {
                   ...next,
@@ -611,6 +669,7 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               (existing?.revealRequestId ?? 0) + 1,
             );
             return {
+              ...current,
               isOpen: true,
               activeSurfaceId: surface.id,
               surfaces: existing
@@ -859,7 +918,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               const existing = current.surfaces.find((surface) => surface.kind === "preview");
               return upsertSurface(current, existing ?? browserSurface(null));
             }
-            return upsertSurface(current, singletonSurface(kind));
+            const surface = singletonSurface(kind);
+            return upsertSurface(withoutDismissal(current, surface.id), surface);
           }),
         ),
       removeThread: (ref) =>

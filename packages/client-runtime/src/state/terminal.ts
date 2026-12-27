@@ -1,4 +1,4 @@
-import { type TerminalSummary, WS_METHODS } from "@t3tools/contracts";
+import { type TerminalSummary, WS_METHODS } from "@cp/contracts";
 import * as Stream from "effect/Stream";
 import { Atom } from "effect/unstable/reactivity";
 
@@ -15,6 +15,10 @@ import {
   applyTerminalMetadataStreamEvent,
   nextTerminalAttachSeedState,
 } from "./terminalSession.ts";
+
+// Release unmounted terminal attach streams and scrollback buffers promptly
+// instead of holding live WebSocket streams + buffers for the 5-minute default.
+export const TERMINAL_SUBSCRIPTION_IDLE_TTL_MS = 15_000;
 
 export function createTerminalEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -39,6 +43,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
   return {
     attach: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:attach",
+      idleTtlMs: TERMINAL_SUBSCRIPTION_IDLE_TTL_MS,
       subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.terminalAttach>) =>
         Stream.suspend(() =>
           subscribe(WS_METHODS.terminalAttach, input).pipe(
@@ -49,6 +54,7 @@ export function createTerminalEnvironmentAtoms<R, E>(
     events: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:events",
       tag: WS_METHODS.subscribeTerminalEvents,
+      idleTtlMs: TERMINAL_SUBSCRIPTION_IDLE_TTL_MS,
     }),
     metadata: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:terminal:metadata",

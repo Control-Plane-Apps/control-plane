@@ -1,3 +1,14 @@
+import { FetchHttpClient } from "effect/unstable/http";
+import packageJson from "../../package.json" with { type: "json" };
+import { requirePeerIdentity } from "../agentMachines/AgentMachineClient.ts";
+import { includesRelease, statusExpiry } from "./statusDecider.ts";
+import {
+  alreadyNotified,
+  currentHandoffs,
+  pendingInterruption,
+  recoveryWake,
+} from "./handoffRecovery.ts";
+
 /**
  * Handles a Status decision's deadline once it passes without a reply.
  * Fork-owned. (A user's `Re:` reply is recorded by the decider with the
@@ -12,13 +23,6 @@
  * new. The append is delivered like a schedule run: it starts a turn once the
  * coordinator is idle.
  *
- * The same sweep watches for stalled rows: a workstream that says `working`
- * while none of its agents has run for the server's `statusStallMinutes` (or,
- * with no agents linked, has not been updated for that long). Its coordinator
- * gets one nudge per stall, keyed by the row and when the stall began, so a
- * restart or a repeat sweep never sends it twice. Any write to the row, or an
- * agent running again, starts a new clock.
- *
  * @module StatusDeadlineReactor
  */
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -26,26 +30,25 @@ import { withProjectWriter } from "../reach/projectMoveFence.ts";
 import {
   CommandId,
   isAutoAcceptArmed,
+  statusKindSince,
   MessageId,
   type OrchestrationEvent,
   type ProjectAssistant,
   type ProjectId,
   type ProjectStatus,
   type ProjectStatusDeadlineOutcome,
-  type StatusAgentShell,
+  type OrchestrationThreadShell,
   remoteStatusAgentShell,
   type StatusStall,
   statusReminderMessageId,
-  statusKindSince,
-  statusKindOf,
   isStatusBoardVisible,
   statusReplyText,
-  statusStallMessageId,
   statusStallMinutesOf,
   statusStallOf,
   type ThreadId,
-} from "@t3tools/contracts";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+  isStatusAgentLive,
+} from "@cp/contracts";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -59,15 +62,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
-import {
-  makeStatusPlacements,
-  projectRemoteAgent,
-  withStatusPlacements,
-} from "../agentMachines/statusPlacements.ts";
-import { statusDecisionNudgeAt } from "./statusFreshness.ts";
+import { makeStatusPlacements } from "../agentMachines/statusPlacements.ts";
+import { remoteManagerChildIds } from "./statusManagerChildren.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as ProjectionSnapshotQuery from "./Services/ProjectionSnapshotQuery.ts";
+
 import {
   isOrchestrationCommandRejection,
   OrchestrationCommandIdConflictError,
@@ -225,9 +224,12 @@ function stallCandidates(rows: Parameters<typeof dueDeadlines>[0]) {
  */
 export function stalledStatuses(
   rows: Parameters<typeof dueDeadlines>[0],
-  shells: ReadonlyMap<string, StatusAgentShell | null>,
+  shells: ReadonlyMap<string, OrchestrationThreadShell | null>,
   nowMs: number,
   stallMinutes: number,
+  // Live children of linked managers, by manager thread id. An idle manager
+  // whose workers still run is not stalled.
+  children: ReadonlyMap<ThreadId, readonly ThreadId[]> = new Map(),
 ): { readonly stalled: StalledStatus[]; readonly nextAtMs: number | null } {
   const stalled: StalledStatus[] = [];
   let nextAtMs: number | null = null;
@@ -237,19 +239,34 @@ export function stalledStatuses(
     if (nextAtMs === null || at < nextAtMs) nextAtMs = at;
   };
   for (const entry of stallCandidates(rows)) {
-    const agents = (entry.status.agents ?? []).map((id) => {
+    const linked = entry.status.agents ?? [];
+    const shellOf = (id: string) => {
       const remote = entry.status.remoteAgents?.find((agent) => agent.threadId === id);
-      return remote ? remoteStatusAgentShell(remote, nowMs) : (shells.get(id) ?? null);
-    });
+      if (remote) return remoteStatusAgentShell(remote, nowMs);
+      const local = shells.get(id);
+      return local?.projectId === entry.projectId ? local : null;
+    };
+    const agents = linked.map(shellOf);
+    // Count verified children of linked managers in the same Project. Only
+    // open ones count; settled or lost children never revive a row.
+    const childIds = new Set(remoteManagerChildIds(linked, entry.status.remoteAgents));
+    for (const managerId of linked) {
+      for (const id of children.get(managerId) ?? []) childIds.add(id);
+    }
+    const childShells = [...childIds]
+      .filter((id) => !linked.includes(id))
+      .map(shellOf)
+      .filter(isStatusAgentLive);
+    const counted = childShells.length ? [...agents, ...childShells] : agents;
     // Bridge observations have no local thread event. Recheck even an already nudged stall.
     if (entry.status.remoteAgents?.length) later(nowMs + 60_000);
-    const stall = statusStallOf(entry.status, agents, nowMs, stallMinutes);
+    const stall = statusStallOf(entry.status, counted, nowMs, stallMinutes);
     if (stall !== null) {
       stalled.push({ ...entry, stall });
       continue;
     }
     // Not yet: find when it would be, assuming nothing changes.
-    const probe = statusStallOf(entry.status, agents, Number.MAX_SAFE_INTEGER, stallMinutes);
+    const probe = statusStallOf(entry.status, counted, Number.MAX_SAFE_INTEGER, stallMinutes);
     later(probe === null ? nowMs + stallMs : probe.sinceMs + stallMs);
   }
   return { stalled, nextAtMs };
@@ -274,12 +291,16 @@ export function statusStallText(status: ProjectStatus, stall: StatusStall): stri
   ].join("\n");
 }
 
+/** Every machine runs `target` or later. Null is a machine whose version could not be read. */
+export const fleetOnRelease = (target: string, versions: readonly (string | null)[]) =>
+  versions.every((version) => version !== null && includesRelease(version, target));
+
 export const make = Effect.gen(function* () {
-  const placements = yield* makeStatusPlacements;
+  const linkedOwners = yield* makeStatusPlacements;
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const sql = yield* SqlClient.SqlClient;
   const projects = yield* ProjectionProjectRepository;
-  const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+
   const settings = yield* ServerSettings.ServerSettingsService;
   // Nudges sent (or settled) this run, so a stall is dispatched once; the
   // message id dedupes across restarts.
@@ -288,6 +309,10 @@ export const make = Effect.gen(function* () {
   // projects table only once it has passed or a status write invalidated it.
   let nextAtMs: number | null = null;
   let dirty = true;
+  let nextRecovery = 0;
+  let nextDeployCheck = 0;
+
+  const changedOwners = new Set<ThreadId>();
   let lastPaused = new Set<string>();
 
   const logRejected =
@@ -377,7 +402,10 @@ export const make = Effect.gen(function* () {
   });
 
   /** One decision's failure never holds up another's. */
-  const isolated = <E, R>(entry: DueDeadline, effect: Effect.Effect<void, E, R>) =>
+  const isolated = <E, R>(
+    entry: { projectId: ProjectId; status: { id: string } },
+    effect: Effect.Effect<void, E, R>,
+  ) =>
     effect.pipe(
       Effect.catchCause((cause) => {
         if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause);
@@ -400,7 +428,12 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const sendNudge = (entry: DueDeadline, messageId: string, text: string, createdAt: string) => {
+  const sendNudge = (
+    entry: Pick<DueDeadline, "projectId" | "coordinatorThreadId"> & { status: { id: string } },
+    messageId: string,
+    text: string,
+    createdAt: string,
+  ) => {
     if (nudged.has(messageId)) return Effect.void;
     return engine
       .dispatch({
@@ -431,30 +464,6 @@ export const make = Effect.gen(function* () {
       );
   };
 
-  /** Each linked agent's shell, null for one that is gone. */
-  const agentShells = Effect.fn("StatusDeadlineReactor.agentShells")(function* (
-    rows: Parameters<typeof dueDeadlines>[0],
-  ) {
-    const ids = new Set<ThreadId>();
-    for (const entry of stallCandidates(rows)) {
-      for (const id of entry.status.agents ?? []) {
-        if (!entry.status.remoteAgents?.some((agent) => agent.threadId === id)) ids.add(id);
-      }
-    }
-    const shells = new Map<string, StatusAgentShell | null>();
-    yield* Effect.forEach(
-      ids,
-      (id) =>
-        snapshots.getThreadShellById(id).pipe(
-          Effect.map((shell) => shells.set(id, Option.getOrNull(shell))),
-          // An unreadable agent counts as gone for this sweep only.
-          Effect.catch(() => Effect.sync(() => shells.set(id, null))),
-        ),
-      { discard: true },
-    );
-    return shells;
-  });
-
   const sweepOnce = Effect.fn("StatusDeadlineReactor.sweep")(function* (force: boolean) {
     const nowMs = yield* Clock.currentTimeMillis;
     // Releasing a fence need not emit a Project event. New owners must still
@@ -464,6 +473,51 @@ export const make = Effect.gen(function* () {
     const ownersChanged =
       paused.size !== lastPaused.size || fences.some((row) => !lastPaused.has(row.project_id));
     lastPaused = paused;
+    // Receipt writes and linked settlement need not emit a local domain event.
+    const config = yield* settings.getSettings;
+    const stallMinutes = statusStallMinutesOf(config.statusStallMinutes);
+    // Status edits and routine progress receipts must not scan every assignment.
+    const all = force || ownersChanged || nowMs >= nextRecovery;
+    const changed = [...changedOwners];
+    changedOwners.clear();
+    const affected =
+      !all && changed.length
+        ? yield* sql<{
+            project: ProjectId;
+          }>`SELECT DISTINCT project_id AS project FROM projection_threads WHERE thread_id IN ${sql.in(changed)}`
+        : [];
+    const linked =
+      all || affected.length ? yield* linkedOwners.pipe(Effect.orElseSucceed(() => null)) : null;
+    const handoffs = all
+      ? yield* currentHandoffs(sql, linked)
+      : (yield* Effect.forEach(affected, ({ project }) =>
+          currentHandoffs(sql, linked, project),
+        )).flat();
+    if (all) {
+      nextRecovery = nowMs + 60_000;
+    }
+    for (const row of handoffs) {
+      const wake = recoveryWake(row, nowMs, stallMinutes);
+      if (!wake || nudged.has(wake.id) || (yield* pendingInterruption(sql, row))) continue;
+      if (yield* alreadyNotified(sql, wake.id)) {
+        nudged.add(wake.id);
+        continue;
+      }
+      const entry = {
+        projectId: row.project,
+        coordinatorThreadId: row.coordinator,
+        status: { id: row.assignment },
+      };
+      yield* isolated(
+        entry,
+        withProjectWriter(
+          sql,
+          row.project,
+          sendNudge(entry, wake.id, wake.text, DateTime.formatIso(yield* DateTime.now)),
+          "status",
+        ),
+      );
+    }
     if (!force && !dirty && !ownersChanged && (nextAtMs === null || nextAtMs > nowMs)) return;
     dirty = false;
     const rows = (yield* projects.listAll()).filter((row) => !paused.has(row.projectId));
@@ -483,74 +537,69 @@ export const make = Effect.gen(function* () {
         discard: true,
       },
     );
-    const stallMinutes = statusStallMinutesOf((yield* settings.getSettings).statusStallMinutes);
-    const records = stallCandidates(rows).some((entry) => entry.status.agents?.length)
-      ? yield* placements
-      : [];
-    const recordsByProject = Map.groupBy(records, (record) => record.homeProjectId);
-    const stallRows = records.length
-      ? rows.map((row) => {
-          if (!row.assistant?.statuses) return row;
-          const agents = recordsByProject.get(row.projectId)?.map(projectRemoteAgent) ?? [];
-          return {
-            ...row,
-            assistant: {
-              ...row.assistant,
-              statuses: row.assistant.statuses.map((status) =>
-                withStatusPlacements(status, agents),
+
+    nextAtMs = result.nextAtMs;
+    const schedule = (at: number) => {
+      nextAtMs = Math.min(nextAtMs ?? at, at);
+    };
+    const deploy: { projectId: ProjectId; status: ProjectStatus; version: string }[] = [];
+    const expire = (projectId: ProjectId, status: ProjectStatus, deployVersion: string | null) =>
+      isolated(
+        { projectId, status },
+        withProjectWriter(
+          sql,
+          projectId,
+          engine
+            .dispatch({
+              type: "project.status.expire",
+              commandId: CommandId.make(
+                `status-expire:${projectId}:${status.id}:${status.updatedAt}`,
               ),
-            },
-          };
-        })
-      : rows;
-    const stalls = stalledStatuses(stallRows, yield* agentShells(stallRows), nowMs, stallMinutes);
-    const createdAt = DateTime.formatIso(yield* DateTime.now);
-    yield* Effect.forEach(
-      stalls.stalled,
-      (entry) =>
-        isolated(
-          entry,
-          sendNudge(
-            entry,
-            statusStallMessageId(entry.receiptProjectId, entry.status.id, entry.stall.sinceMs),
-            statusStallText(entry.status, entry.stall),
-            createdAt,
-          ),
+              projectId,
+              statusId: status.id,
+              updatedAt: status.updatedAt,
+              deployVersion,
+              createdAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs)),
+            })
+            .pipe(Effect.asVoid),
+          "status",
         ),
-      { discard: true },
-    );
-    const aged = dueDeadlines(rows, nowMs, statusDecisionNudgeAt);
-    for (const entry of aged.due) {
-      const version = statusKindSince(entry.status);
-      const kind = statusKindOf(entry.status);
-      const id =
-        statusReminderMessageId(entry.receiptProjectId, entry.status.id, version) +
-        (kind === "your-move" ? ":action:age" : ":age");
-      if (nudged.has(id)) continue;
-      const sendIfStillOpen = Effect.gen(function* () {
-        const current = Option.getOrUndefined(
-          yield* projects.getById({ projectId: entry.projectId }),
-        )?.assistant?.statuses?.find((row) => row.id === entry.status.id);
-        if (
-          !current ||
-          statusKindOf(current) !== kind ||
-          statusKindSince(current) !== version ||
-          statusDecisionNudgeAt(current) === null
-        )
-          return;
-        yield* sendNudge(
-          entry,
-          id,
-          kind === "your-move"
-            ? `Status check: "${current.title}" has been waiting for the user to act for three days. Check whether the action is still needed and update the row.`
-            : `Status check: "${current.title}" has been waiting for a decision for three days. Review the question and update or remove the row if the work is complete. If the decision is still open, keep waiting for the user's answer.`,
-          createdAt,
-        );
-      });
-      yield* isolated(entry, withProjectWriter(sql, entry.projectId, sendIfStillOpen, "status"));
+      );
+    for (const { projectId, assistant, deletedAt } of rows) {
+      if (deletedAt || !assistant || assistant.archivedAt || assistant.retiredAt || assistant.scope)
+        continue;
+      for (const status of assistant.statuses ?? []) {
+        if (status.state !== "done" || status.dismissedAt || status.scheduleId) continue;
+        const target = statusExpiry(status, nowMs);
+        if (target === null) yield* expire(projectId, status, null);
+        else if (target && includesRelease(packageJson.version, target))
+          deploy.push({ projectId, status, version: target });
+        else if (!status.nextDeploy) schedule(Date.parse(statusKindSince(status)) + 86_400_000);
+      }
     }
-    const pending = [result.nextAtMs, stalls.nextAtMs, aged.nextAtMs].filter((at) => at !== null);
-    nextAtMs = pending.length ? Math.min(...pending) : null;
+    // Later release targets are reconsidered at startup after a local update.
+    if (!deploy.length) return;
+    if (!force && nowMs < nextDeployCheck) {
+      schedule(nextDeployCheck);
+      return;
+    }
+    nextDeployCheck = nowMs + 60_000;
+    schedule(nextDeployCheck);
+    const machines = config.agentPlacement.machines;
+    const versions = yield* Effect.forEach(
+      Object.entries(machines),
+      ([id, { baseUrl }]) =>
+        requirePeerIdentity(baseUrl, id).pipe(
+          Effect.map((d) => d.serverVersion),
+          Effect.provide(FetchHttpClient.layer),
+          Effect.orElseSucceed(() => null),
+        ),
+      { concurrency: 4 },
+    );
+    const current = (yield* settings.getSettings).agentPlacement.machines;
+    if (Object.entries(current).some(([id, m]) => machines[id]?.baseUrl !== m.baseUrl)) return;
+    for (const { projectId, status, version } of deploy)
+      if (fleetOnRelease(version, versions)) yield* expire(projectId, status, version);
   });
 
   const runSweep = (force: boolean) =>
@@ -576,8 +625,29 @@ export const make = Effect.gen(function* () {
         return worker.enqueue(false);
       // An agent starting or stopping moves a stall clock; the minute tick
       // picks it up, so frequent turn events never sweep on their own.
-      case "thread.session-set":
+      case "thread.activity-appended":
+        if (
+          event.payload.activity.kind !== "provider.turn.start.failed" &&
+          event.payload.activity.kind !== "agent.assignment.receipt"
+        )
+          return Effect.void;
+        if (
+          event.payload.activity.kind === "agent.assignment.receipt" &&
+          !(
+            typeof event.payload.activity.payload === "object" &&
+            event.payload.activity.payload &&
+            "state" in event.payload.activity.payload &&
+            event.payload.activity.payload.state === "blocked"
+          )
+        )
+          return Effect.void;
+        changedOwners.add(event.payload.threadId);
+        return worker.enqueue(false);
       case "thread.settled":
+        changedOwners.add(event.payload.threadId);
+        dirty = true;
+        return worker.enqueue(false);
+      case "thread.session-set":
       case "thread.archived":
       case "thread.deleted":
         dirty = true;

@@ -1,12 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
-import type { EnvironmentId, Task, TaskIntent } from "@t3tools/contracts";
+import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
+import { enabledEnvironmentIds } from "@cp/client-runtime/state/connections";
+import type { EnvironmentId, Task, TaskIntent } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/unstable/reactivity";
 import { useEffect, useState } from "react";
 
-import { localTaskDate } from "@t3tools/contracts";
+import { localTaskDate } from "@cp/contracts";
 import { environmentCatalog } from "../connection/catalog";
 import { useEnvironment } from "./environments";
 import { serverEnvironment } from "./server";

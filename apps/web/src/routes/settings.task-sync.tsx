@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 import { createFileRoute } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
 

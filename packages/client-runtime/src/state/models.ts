@@ -5,7 +5,7 @@ import type {
   OrchestrationThread,
   OrchestrationThreadShell,
   StatusRemoteAgent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export interface EnvironmentProject extends OrchestrationProjectShell {
   readonly environmentId: EnvironmentId;

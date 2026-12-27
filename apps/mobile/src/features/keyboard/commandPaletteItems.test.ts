@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/shell";
+import { EnvironmentId, ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
 
 import {
   buildCommandPaletteAssistantRows,
@@ -81,21 +81,21 @@ describe("buildCommandPaletteProjectRows", () => {
   const mini = EnvironmentId.make("mini");
   const local = {
     environmentId: mac,
-    title: "t3code",
-    workspaceRoot: "/Users/nick/Code/t3code",
+    title: "cp",
+    workspaceRoot: "/Users/nick/Code/cp",
   };
   const remote = {
     environmentId: mini,
-    title: "t3code",
-    workspaceRoot: "/Users/nick/t3code",
+    title: "cp",
+    workspaceRoot: "/Users/nick/cp",
   };
 
   it("lists one row per logical repo and keeps the current-machine checkout", () => {
     const [row] = buildCommandPaletteProjectRows({
       scopes: [
         {
-          key: "github.com/pingdotgg/t3code",
-          title: "t3code",
+          key: "github.com/example/cp",
+          title: "cp",
           representative: local,
           projects: [local, remote],
         },
@@ -107,16 +107,16 @@ describe("buildCommandPaletteProjectRows", () => {
       ]),
     });
 
-    expect(row?.title).toBe("t3code");
-    expect(row?.detail).toBe("/Users/nick/t3code");
+    expect(row?.title).toBe("cp");
+    expect(row?.detail).toBe("/Users/nick/cp");
     expect(row?.detail).not.toContain("Mac Mini");
     expect(row?.target).toBe(remote);
     expect(row?.searchTerms).toEqual(
       expect.arrayContaining([
         "MacBook Pro",
         "Mac Mini",
-        "/Users/nick/Code/t3code",
-        "/Users/nick/t3code",
+        "/Users/nick/Code/cp",
+        "/Users/nick/cp",
       ]),
     );
   });
@@ -265,7 +265,6 @@ describe("resolveContextualPaletteActions", () => {
   const contextFor = (
     activeProject: EnvironmentProject,
     active: EnvironmentThreadShell,
-    assistantsCapability = true,
     schedulesCapability = false,
   ) =>
     resolveContextualPaletteActions({
@@ -276,7 +275,6 @@ describe("resolveContextualPaletteActions", () => {
         threadId: active.id,
         worktreePath: active.worktreePath,
       }),
-      assistantsCapability,
       schedulesCapability,
     });
 
@@ -290,12 +288,11 @@ describe("resolveContextualPaletteActions", () => {
   });
 
   it("adds Project schedules inside a Project whose server stores them", () => {
-    const context = contextFor(personal, thread("sales", "Personal"), true, true);
+    const context = contextFor(personal, thread("sales", "Personal"), true);
     expect(keys(context.leading)).toEqual(["newThread", "projectSettings", "projectSchedules"]);
     expect(context.leading[2]).toMatchObject({ title: "Project schedules", detail: "Personal" });
-    expect(keys(contextFor(website, thread("fix-hero", "website"), true, true).leading)).toEqual([
+    expect(keys(contextFor(website, thread("fix-hero", "website"), true).leading)).toEqual([
       "newThread",
-      "convertToProject",
     ]);
   });
 
@@ -311,16 +308,10 @@ describe("resolveContextualPaletteActions", () => {
     expect(keys(worktree.thread)).toContain("review");
   });
 
-  it("offers a workspace thread New thread and Convert where Projects are supported", () => {
+  it("offers a workspace thread only New thread", () => {
     const context = contextFor(website, thread("fix-hero", "website"));
-    expect(context.leading.map((action) => action.title)).toEqual([
-      "New thread in website",
-      "Convert to Project…",
-    ]);
+    expect(context.leading.map((action) => action.title)).toEqual(["New thread in website"]);
     expect(keys(context.thread)).toEqual(["files", "terminal", "review", "copyThreadReference"]);
-    expect(keys(contextFor(website, thread("fix-hero", "website"), false).leading)).toEqual([
-      "newThread",
-    ]);
   });
 
   it("keeps the thread actions while the open thread's shell loads", () => {
@@ -328,7 +319,6 @@ describe("resolveContextualPaletteActions", () => {
       activeProject: null,
       hasActiveThread: true,
       chrome: resolvePaletteThreadChrome({ project: null, threadId: null, worktreePath: null }),
-      assistantsCapability: false,
       schedulesCapability: false,
     });
     expect(context.leading).toEqual([]);
@@ -338,7 +328,6 @@ describe("resolveContextualPaletteActions", () => {
         activeProject: null,
         hasActiveThread: false,
         chrome: { showPullRequestControls: true },
-        assistantsCapability: true,
         schedulesCapability: true,
       }).thread,
     ).toEqual([]);

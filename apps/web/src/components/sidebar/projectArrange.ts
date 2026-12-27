@@ -3,7 +3,7 @@ import {
   moveIdToTarget,
   planProjectOrderSeed,
   planProjectReorder,
-} from "@t3tools/client-runtime/state/project-order";
+} from "@cp/client-runtime/state/project-order";
 
 // Web glue for the synced order of Projects and Tasks folders. An "entry" is one row of a
 // list: a Project (one member) or a Tasks folder (one member per project it groups, possibly

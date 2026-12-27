@@ -1,6 +1,6 @@
 {
   "name": "t3",
-  "version": "0.0.118",
+  "version": "0.0.149",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -8,6 +8,7 @@
     "directory": "apps/server"
   },
   "bin": {
+    "cplane": "./dist/bin.mjs",
     "t3": "./dist/bin.mjs"
   },
   "files": [
@@ -38,12 +39,12 @@
     "yauzl": "^3.4.0"
   },
   "devDependencies": {
+    "@cp/contracts": "workspace:*",
+    "@cp/shared": "workspace:*",
+    "@cp/ssh": "workspace:*",
+    "@cp/tailscale": "workspace:*",
+    "@cp/web": "workspace:*",
     "@effect/vitest": "catalog:",
-    "@t3tools/contracts": "workspace:*",
-    "@t3tools/shared": "workspace:*",
-    "@t3tools/ssh": "workspace:*",
-    "@t3tools/tailscale": "workspace:*",
-    "@t3tools/web": "workspace:*",
     "@types/node": "catalog:",
     "@types/yauzl": "^3.4.0",
     "effect-acp": "workspace:*",

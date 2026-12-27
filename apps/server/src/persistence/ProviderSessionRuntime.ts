@@ -16,7 +16,7 @@ import {
   ProviderSessionRuntimeStatus,
   RuntimeMode,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   PersistenceDecodeError,

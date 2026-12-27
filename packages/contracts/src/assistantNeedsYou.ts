@@ -11,6 +11,8 @@ import {
 import { TaskId } from "./taskId.ts";
 import {
   ProjectStatus,
+  ProjectStatusUpdate,
+  StatusResponse,
   ProjectStatusDecision,
   ProjectStatusId,
   statusKindOf,
@@ -39,6 +41,7 @@ export const AssistantNeedsYouMachine = Schema.Struct({
   label: Schema.String,
   /** Source snapshot version, including empty boards, for comparing cached copies. */
   snapshotSequence: Schema.optional(NonNegativeInt),
+  statusCard: Schema.optionalKey(Schema.Boolean),
   statusActions: Schema.optionalKey(Schema.Boolean),
   statusQuestions: Schema.optionalKey(Schema.Boolean),
   state: Schema.Literals(["online", "offline", "error"]),
@@ -56,6 +59,7 @@ export const AssistantStatusBoard = Schema.Struct({
   agentTitles: Schema.optional(StatusAgentTitles),
   stale: Schema.Boolean,
   statuses: Schema.Array(ProjectStatus),
+  failedAnswerIds: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 export type AssistantStatusBoard = typeof AssistantStatusBoard.Type;
 
@@ -138,3 +142,45 @@ export class AssistantNeedsYouError extends Schema.TaggedError<AssistantNeedsYou
     return this.detail;
   }
 }
+
+const statusTarget = {
+  environmentId: EnvironmentId,
+  projectId: ProjectId,
+  statusId: ProjectStatusId,
+};
+export const StatusHistoryInput = Schema.Struct({
+  ...statusTarget,
+  before: Schema.optionalKey(NonNegativeInt),
+  limit: Schema.optionalKey(NonNegativeInt),
+});
+export type StatusHistoryInput = typeof StatusHistoryInput.Type;
+export const StatusHistoryResult = Schema.Struct({
+  updates: Schema.Array(ProjectStatusUpdate),
+  before: Schema.optionalKey(NonNegativeInt),
+});
+export type StatusHistoryResult = typeof StatusHistoryResult.Type;
+export const StatusMoveInput = Schema.Struct({
+  ...statusTarget,
+  nextDeploy: Schema.Boolean,
+  updatedAt: IsoDateTime,
+});
+export type StatusMoveInput = typeof StatusMoveInput.Type;
+export const StatusMoveResult = Schema.Struct({ moved: Schema.Boolean });
+export const StatusSubmitInput = Schema.Union([
+  Schema.Struct({
+    ...statusTarget,
+    coordinatorThreadId: ThreadId,
+    reply: Schema.Struct({
+      id: Schema.String.check(Schema.isUUID()),
+      text: TrimmedNonEmptyString.check(Schema.isMaxLength(20_000)),
+    }),
+  }),
+  Schema.Struct({
+    ...statusTarget,
+    coordinatorThreadId: ThreadId,
+    answers: Schema.Array(StatusResponse).check(Schema.isMinLength(1), Schema.isMaxLength(50)),
+  }),
+]);
+export type StatusSubmitInput = typeof StatusSubmitInput.Type;
+export const StatusUpdatingInput = Schema.Struct({ projectId: ProjectId });
+export const StatusUpdatingResult = Schema.Struct({ ids: Schema.Array(ProjectStatusId) });

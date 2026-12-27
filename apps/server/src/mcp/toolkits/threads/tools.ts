@@ -1,4 +1,12 @@
-import { McpCapabilityUnavailableError, ThreadId, TrimmedNonEmptyString } from "@t3tools/contracts";
+import { followUpPattern, resumeAssignment } from "../../../orchestration/agentProtocol.ts";
+import {
+  AssignmentContext,
+  ManagerBacklogRequirements,
+  ManagerPhaseReceipt,
+  McpCapabilityUnavailableError,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import * as Tool from "effect/unstable/ai/Tool";
 import * as Toolkit from "effect/unstable/ai/Toolkit";
@@ -67,6 +75,24 @@ export class ThreadSendFailedError extends Schema.TaggedError<ThreadSendFailedEr
 }
 
 export const ThreadSendInput = Schema.Struct({
+  assignmentContext: Schema.optional(
+    AssignmentContext.annotate({
+      description:
+        "Optional scope for a new assignment or explicit follow-up. References are informational and grant no permission. Reuse unchanged on retry.",
+    }),
+  ),
+  followUp: Schema.optional(
+    Schema.String.check(Schema.isPattern(followUpPattern)).annotate({
+      description:
+        "Use the exact managed threadId and include your follow-up content after a verified report. Report capacity-ready, review-ready, verification-ready or missing-field:fieldName (e.g. missing-field:firstMessageId). Never adds permission.",
+    }),
+  ),
+  approvedPhaseId: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Bind a previously approved manager phase by exact request id. Requires the approved message and exact local target thread id.",
+    }),
+  ),
   message: TrimmedNonEmptyString.annotate({
     description: "The text to send to the other thread. It is delivered as an agent message.",
   }),
@@ -88,15 +114,22 @@ export const ThreadSendResult = Schema.Struct({
   threadTitle: TrimmedNonEmptyString,
   /** The target was busy, so the message waits for its turn to end. */
   queued: Schema.Boolean,
+  dropped: Schema.optionalKey(
+    Schema.Array(Schema.String).annotate({
+      description:
+        "Older messages that were waiting for this agent when it was settled. This message replaced them, so they will not run. Send one again if it still applies.",
+    }),
+  ),
 });
 export type ThreadSendResult = typeof ThreadSendResult.Type;
 
 export class PeerMessagingUnavailableError extends Schema.TaggedError<PeerMessagingUnavailableError>()(
   "PeerMessagingUnavailableError",
-  {},
+  /** Set when the Project could not be checked, which proves nothing about it. */
+  { detail: Schema.optionalKey(Schema.String) },
 ) {
   override get message(): string {
-    return "Only threads in a Control Plane Project can message its agents.";
+    return this.detail ?? "Only threads in a Control Plane Project can message its agents.";
   }
 }
 
@@ -188,9 +221,35 @@ export const AgentMessageResult = Schema.Struct({
 });
 export type AgentMessageResult = typeof AgentMessageResult.Type;
 
-const SendThreadMessageTool = Tool.make("cp_thread_send", {
+export const BacklogItem = Schema.Struct({
+  approvedPhaseId: TrimmedNonEmptyString,
+  threadId: ThreadId,
+  message: TrimmedNonEmptyString,
+  requirements: ManagerBacklogRequirements,
+});
+const SubmitBacklogTool = Tool.make("cp_agent_submit_backlog", {
   description:
-    'Send a message to another Control Plane thread. The receiving thread sees this as a tool call named after this thread, not as a user prompt. Pass threadId or the exact thread title. To message another agent in your Project, prefer cp_agent_message. threadTitle "Assistant" reaches the user\'s Assistant even on a linked machine; the Assistant can also reach any thread on a linked machine.',
+    "Standing managers only. Queue a batch of approved local or linked worker phases. Linked workers require a fresh worker ID and authorized destinations from the approval. Use each exact approvedPhaseId as the stable assignment ID and in dependsOn, the approved target and message, required host platform or architecture, an optional shared writer key and the next phase incremental workload. Include all dependencies in the batch. Replay unchanged to reconcile. This never grants approval.",
+  parameters: Schema.Struct({ assignments: Schema.NonEmptyArray(BacklogItem) }),
+  success: Schema.Struct({
+    assignments: Schema.Array(
+      Schema.Struct({
+        approvedPhaseId: TrimmedNonEmptyString,
+        status: Schema.Literals(["queued", "existing"]),
+      }),
+    ),
+  }),
+  failure: ThreadSendToolError,
+  dependencies,
+})
+  .annotate(Tool.Title, "Submit approved worker backlog")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false);
+
+const SendThreadMessageTool = Tool.make("cp_thread_send", {
+  description: `Send a message to another Control Plane thread. The receiving thread sees this as a tool call named after this thread, not as a user prompt. Pass threadId or the exact thread title. Project coordinators can send distinct instructions to their own managers and direct agents in any active turn. Busy agents queue them. A new user message to the coordinator resets the 32-instruction limit per agent. Coordinator requests for managed workers go to their manager. Send follow-up content with the exact threadId and followUp for new evidence. To resume after a recovered wait without additional content use "${resumeAssignment}". Replies stay within the current assignment and grant no new permissions. Check receipts first. Never retry an uncertain send. threadTitle "Assistant" reaches the user's Assistant even on a linked machine; the Assistant can also reach any thread on a linked machine.`,
   parameters: ThreadSendInput,
   success: ThreadSendResult,
   failure: ThreadSendToolError,
@@ -230,7 +289,29 @@ export const AgentPeer = Schema.Struct({
 });
 export type AgentPeer = typeof AgentPeer.Type;
 
+export const PhaseEvidence = Schema.Array(
+  Schema.Struct({
+    requestId: Schema.String,
+    managerId: ThreadId,
+    targetId: ThreadId,
+    action: Schema.String,
+    blocker: Schema.String,
+    bound: Schema.Int,
+    assignmentId: Schema.String,
+    phaseId: Schema.String,
+    scopeVersion: Schema.Int,
+    scopeJson: Schema.NullOr(Schema.String),
+    dependenciesJson: Schema.String,
+    decisionId: Schema.NullOr(Schema.String),
+    receiptState: Schema.NullOr(Schema.String),
+    revision: Schema.Int,
+    evidence: Schema.NullOr(Schema.String),
+    hold: Schema.NullOr(Schema.String),
+    stopped: Schema.NullOr(Schema.String),
+  }),
+);
 export const AgentPeersResult = Schema.Struct({
+  managerPhases: Schema.optionalKey(PhaseEvidence),
   self: Schema.Struct({ threadId: ThreadId, title: Schema.String, role: AgentPeerRole }),
   peers: Schema.Array(AgentPeer),
 });
@@ -238,7 +319,7 @@ export type AgentPeersResult = typeof AgentPeersResult.Type;
 
 const AgentPeersTool = Tool.make("cp_agent_peers", {
   description:
-    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message.",
+    "List the active agents in your Control Plane Project (title, threadId, role, phase) so you can message them with cp_agent_message. Shows approved phases and receipt revisions to their owners. Use cp_agent_receipt for explicit acceptance and progress. Managers submit approved batches with cp_agent_submit_backlog or bind individual worker assignments and coordinators bind manager phases with cp_thread_send using approvedPhaseId, targetId as threadId and the exact action as message.",
   // No parameters: an empty struct serializes as `anyOf [object, array]`, which MCP rejects.
   success: AgentPeersResult,
   failure: Schema.Union([
@@ -266,7 +347,21 @@ const PeerReadTool = Tool.make("cp_agent_peer_read", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.OpenWorld, false);
 
+const AgentReceiptTool = Tool.make("cp_agent_receipt", {
+  description:
+    "Record an assignment or approved phase receipt without messaging peers or granting permission. Read cp_agent_peers first and use the exact requestId, scopeVersion and current revision. The assigned target explicitly accepts before working or reports a blocker. Only the assigning thread verifies completed results with evidence, including after settlement, or records not-needed with a cancellation, replacement or stand-down reason. Reconcile uncertain responses before continuing.",
+  parameters: ManagerPhaseReceipt,
+  success: Schema.Struct({ recorded: Schema.Boolean, reason: Schema.optionalKey(Schema.String) }),
+  failure: AgentMessageToolError,
+  dependencies,
+})
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.OpenWorld, false);
+
 export const ThreadsToolkit = Toolkit.make(
+  AgentReceiptTool,
+  SubmitBacklogTool,
   SendThreadMessageTool,
   AgentMessageTool,
   AgentPeersTool,

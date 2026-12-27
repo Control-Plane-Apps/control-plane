@@ -4,12 +4,13 @@ import {
   type OrchestrationShellSnapshot,
   type OrchestrationShellStreamItem,
   type ServerConfig,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
@@ -20,8 +21,7 @@ import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import * as ConnectionWakeups from "../connection/wakeups.ts";
 import { safeErrorLogAttributes } from "../errors/safeLog.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
-import { subscribeDynamic } from "../rpc/client.ts";
-import type { RpcSession } from "../rpc/session.ts";
+import { expectedFailureRetryDelay, subscribeDynamic } from "../rpc/client.ts";
 import { ShellSnapshotLoader } from "./shellSnapshotHttp.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
@@ -59,6 +59,11 @@ function shellStatusForSnapshot(
   return Option.isSome(snapshot) ? "cached" : "empty";
 }
 
+interface StagedShellCatchUp {
+  readonly snapshot: OrchestrationShellSnapshot;
+  readonly synchronizedSnapshot: boolean;
+}
+
 const SHELL_SYNCHRONIZATION_ERROR_MESSAGE = "Could not synchronize environment data.";
 
 export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")(function* () {
@@ -84,8 +89,17 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     error: Option.none(),
   });
   const awaitingCompletion = yield* Ref.make(false);
-  const lastAuthoritativeSession = yield* Ref.make<RpcSession | null>(null);
-  const activeSubscriptionSession = yield* Ref.make<RpcSession | null>(null);
+  const resetShell = yield* Queue.sliding<void>(1);
+  let needsSnapshot = false;
+  // While awaitingCompletion is true (before the server sends the terminal
+  // `synchronized` marker), stage catch-up snapshots/events in memory without
+  // publishing intermediate SubscriptionRef updates to UI subscribers.
+  const stagedCatchUp = yield* Ref.make<StagedShellCatchUp | null>(null);
+  const applyLock = yield* Semaphore.make(1);
+  // Set once this process holds shell data the server vouched for: a snapshot
+  // it sent, or a resume it confirmed with the completion marker. From then on
+  // the in-memory cursor is as good as the live stream that produced it.
+  const hasSynchronizedSnapshot = yield* Ref.make(false);
   const persistence = yield* Queue.sliding<OrchestrationShellSnapshot>(1);
 
   const persist = Effect.fn("EnvironmentShellState.persist")(function* (
@@ -109,14 +123,56 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     Effect.forkScoped,
   );
 
-  const setDisconnected = Ref.set(awaitingCompletion, false).pipe(
-    Effect.andThen(
-      SubscriptionRef.update(state, (current) => ({
-        ...current,
-        status: shellStatusForSnapshot(current.snapshot),
-      })),
-    ),
+  const flushStagedLocked = Effect.fn("EnvironmentShellState.flushStagedLocked")(
+    function* (options: {
+      readonly mode: "disconnected" | "error" | "synchronizing";
+      readonly error?: string;
+    }) {
+      const staged = yield* Ref.get(stagedCatchUp);
+      yield* Ref.set(stagedCatchUp, null);
+      yield* Ref.set(awaitingCompletion, false);
+      if (staged !== null && staged.synchronizedSnapshot) {
+        yield* Ref.set(hasSynchronizedSnapshot, true);
+      }
+      const initial = yield* SubscriptionRef.get(state);
+      const nextSnapshot = staged !== null ? Option.some(staged.snapshot) : initial.snapshot;
+      if (options.mode === "synchronizing") {
+        if (staged !== null && nextSnapshot !== initial.snapshot) {
+          yield* SubscriptionRef.set(state, {
+            ...initial,
+            snapshot: nextSnapshot,
+          });
+          yield* Queue.offer(persistence, staged.snapshot);
+        }
+        return;
+      }
+      if (options.mode === "disconnected") {
+        yield* SubscriptionRef.update(state, (current) => {
+          const snapshot = staged !== null ? Option.some(staged.snapshot) : current.snapshot;
+          return {
+            ...current,
+            snapshot,
+            status: shellStatusForSnapshot(snapshot),
+          };
+        });
+      } else {
+        yield* SubscriptionRef.update(state, (current) => {
+          const snapshot = staged !== null ? Option.some(staged.snapshot) : current.snapshot;
+          return {
+            ...current,
+            snapshot,
+            status: shellStatusForSnapshot(snapshot),
+            error: Option.some(options.error!),
+          };
+        });
+      }
+      if (staged !== null && nextSnapshot !== initial.snapshot) {
+        yield* Queue.offer(persistence, staged.snapshot);
+      }
+    },
   );
+
+  const setDisconnected = applyLock.withPermits(1)(flushStagedLocked({ mode: "disconnected" }));
   const setSynchronizing = SubscriptionRef.update(state, (current) => ({
     ...current,
     status: "synchronizing" as const,
@@ -132,69 +188,115 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         },
   );
   const setStreamError = (error: unknown) =>
-    Ref.set(awaitingCompletion, false).pipe(
-      Effect.andThen(Effect.logWarning("Could not synchronize the environment shell.")),
+    Effect.logWarning("Could not synchronize the environment shell.").pipe(
       Effect.annotateLogs({
         environmentId,
         ...safeErrorLogAttributes(error),
       }),
       Effect.andThen(
-        SubscriptionRef.update(state, (current) => ({
-          ...current,
-          status: shellStatusForSnapshot(current.snapshot),
-          error: Option.some(SHELL_SYNCHRONIZATION_ERROR_MESSAGE),
-        })),
+        applyLock.withPermits(1)(
+          flushStagedLocked({
+            mode: "error",
+            error: SHELL_SYNCHRONIZATION_ERROR_MESSAGE,
+          }),
+        ),
       ),
     );
 
-  // Apply each received batch with one state write. The RPC client's bounded
-  // buffer can split a server chunk, so a bulk action can still need several
-  // writes, but each write includes every event in that batch.
+  // Stage catch-up batches in memory while awaitingCompletion is true, then
+  // commit the final caught-up snapshot + `live` status in one atomic
+  // SubscriptionRef write when `synchronized` arrives. Live batches also apply
+  // with one state write per transport chunk.
   const applyItems = Effect.fn("EnvironmentShellState.applyItems")(function* (
     items: ReadonlyArray<OrchestrationShellStreamItem>,
   ) {
-    const initial = yield* SubscriptionRef.get(state);
-    let waiting = yield* Ref.get(awaitingCompletion);
-    let next = initial;
-    let receivedSnapshot = false;
-    for (const item of items) {
-      if (item.kind === "synchronized") {
-        waiting = false;
-        if (Option.isSome(next.snapshot)) {
-          next = { ...next, status: "live", error: Option.none() };
+    yield* applyLock.withPermits(1)(
+      Effect.gen(function* () {
+        const initial = yield* SubscriptionRef.get(state);
+        const existingStaged = yield* Ref.get(stagedCatchUp);
+        let waiting = yield* Ref.get(awaitingCompletion);
+        let workingSnapshot: Option.Option<OrchestrationShellSnapshot> =
+          existingStaged !== null ? Option.some(existingStaged.snapshot) : initial.snapshot;
+        let synchronizedSnapshot = existingStaged?.synchronizedSnapshot ?? false;
+        let sawSynchronized = false;
+
+        for (const item of items) {
+          if (needsSnapshot && item.kind !== "snapshot") continue;
+          if (item.kind === "snapshot") needsSnapshot = false;
+          if (item.kind === "synchronized") {
+            waiting = false;
+            sawSynchronized = true;
+            synchronizedSnapshot ||= Option.isSome(workingSnapshot);
+            continue;
+          }
+          const nextSnapshot =
+            item.kind === "snapshot"
+              ? item.snapshot
+              : Option.match(workingSnapshot, {
+                  onNone: () => null,
+                  onSome: (snapshot) =>
+                    item.sequence > snapshot.snapshotSequence
+                      ? applyShellStreamEvent(snapshot, item)
+                      : snapshot,
+                });
+          // An unapplied newer patch means the local base is missing or
+          // inconsistent. Switch the existing subscription to a fresh snapshot.
+          if (
+            item.kind === "project-status-changed" &&
+            (!nextSnapshot || nextSnapshot.snapshotSequence < item.sequence)
+          ) {
+            needsSnapshot = true;
+            yield* Ref.set(stagedCatchUp, null);
+            yield* Queue.offer(resetShell, undefined);
+            return;
+          }
+          if (nextSnapshot === null) continue;
+          synchronizedSnapshot ||= item.kind === "snapshot";
+          workingSnapshot = Option.some(nextSnapshot);
         }
-        continue;
-      }
-      const nextSnapshot =
-        item.kind === "snapshot"
-          ? item.snapshot
-          : Option.match(next.snapshot, {
-              onNone: () => null,
-              onSome: (snapshot) =>
-                item.sequence > snapshot.snapshotSequence
-                  ? applyShellStreamEvent(snapshot, item)
-                  : snapshot,
+
+        yield* Ref.set(awaitingCompletion, waiting);
+        if (waiting) {
+          if (
+            Option.isSome(workingSnapshot) &&
+            (existingStaged !== null ||
+              workingSnapshot !== initial.snapshot ||
+              synchronizedSnapshot)
+          ) {
+            yield* Ref.set(stagedCatchUp, {
+              snapshot: workingSnapshot.value,
+              synchronizedSnapshot,
             });
-      if (nextSnapshot === null) continue;
-      receivedSnapshot ||= item.kind === "snapshot";
-      next = {
-        snapshot: Option.some(nextSnapshot),
-        status: waiting ? "synchronizing" : "live",
-        error: Option.none(),
-      };
-    }
-    yield* Ref.set(awaitingCompletion, waiting);
-    if (next === initial) return;
-    yield* SubscriptionRef.set(state, next);
-    if (receivedSnapshot) {
-      const session = yield* Ref.get(activeSubscriptionSession);
-      if (session !== null) {
-        yield* Ref.set(lastAuthoritativeSession, session);
-      }
-    }
-    if (next.snapshot !== initial.snapshot && Option.isSome(next.snapshot)) {
-      yield* Queue.offer(persistence, next.snapshot.value);
-    }
+          }
+          return;
+        }
+
+        yield* Ref.set(stagedCatchUp, null);
+        if (synchronizedSnapshot) {
+          yield* Ref.set(hasSynchronizedSnapshot, true);
+        }
+        if (Option.isNone(workingSnapshot)) return;
+        const snapshotChanged = workingSnapshot !== initial.snapshot;
+        const statusChanged =
+          (sawSynchronized || snapshotChanged) &&
+          (initial.status !== "live" || Option.isSome(initial.error));
+        if (!snapshotChanged && !statusChanged) return;
+        yield* SubscriptionRef.set(state, {
+          snapshot: workingSnapshot,
+          status: "live",
+          error: Option.none(),
+        });
+        if (snapshotChanged) {
+          yield* Queue.offer(persistence, workingSnapshot.value);
+        }
+      }),
+    );
+  });
+
+  const getEffectiveSnapshot = Effect.gen(function* () {
+    const staged = yield* Ref.get(stagedCatchUp);
+    if (staged !== null) return Option.some(staged.snapshot);
+    return (yield* SubscriptionRef.get(state)).snapshot;
   });
 
   const foregroundResubscriptions = Option.match(wakeups, {
@@ -208,21 +310,28 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
     subscribeDynamic(
       ORCHESTRATION_WS_METHODS.subscribeShell,
       Effect.fn("EnvironmentShellState.makeSubscribeInput")(function* (session) {
-        yield* Ref.set(activeSubscriptionSession, session);
-        const supportsCompletionMarker = yield* session.initialConfig.pipe(
-          Effect.map((config) => config.shellResumeCompletionMarker === true),
-          Effect.orElseSucceed(() => false),
-        );
+        yield* applyLock.withPermits(1)(flushStagedLocked({ mode: "synchronizing" }));
+        const config = yield* session.initialConfig.pipe(Effect.orElseSucceed(() => null));
+        const supportsCompletionMarker = config?.shellResumeCompletionMarker === true;
+        const options = {
+          ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
+          ...(config?.shellStatusDeltas ? { statusDeltas: true as const } : {}),
+        };
         yield* Ref.set(awaitingCompletion, supportsCompletionMarker);
         yield* setSynchronizing;
 
-        // Foreground resubscriptions on the same live session can resume from
-        // the in-memory cursor. A new session reloads the authoritative HTTP
-        // snapshot so a valid cursor cannot preserve incomplete cached data.
-        const hasAuthoritativeSnapshot = (yield* Ref.get(lastAuthoritativeSession)) === session;
-        let canResume = hasAuthoritativeSnapshot;
-        let current = yield* SubscriptionRef.get(state);
-        if (!hasAuthoritativeSnapshot || Option.isNone(current.snapshot)) {
+        if (needsSnapshot) return options;
+        // Once this process has synchronized the shell, any later session
+        // (a reconnect or a foreground resubscribe) resumes from the in-memory
+        // cursor. The server replays the gap, or sends a fresh snapshot itself
+        // when the gap is too large, pruned, or ahead of its head. Only a cold
+        // start, holding nothing better than the disk cache, refreshes over HTTP.
+        let effectiveSnapshot = yield* getEffectiveSnapshot;
+        const canResumeInMemory =
+          (yield* Ref.get(hasSynchronizedSnapshot)) &&
+          Option.isSome(effectiveSnapshot) &&
+          effectiveSnapshot.value.snapshotSequence > 0;
+        if (!canResumeInMemory) {
           const prepared = yield* SubscriptionRef.get(supervisor.prepared).pipe(
             Effect.flatMap(
               Option.match({
@@ -240,15 +349,15 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           const httpSnapshot = yield* snapshotLoader.load(prepared);
           if (Option.isSome(httpSnapshot)) {
             yield* applyItems([{ kind: "snapshot", snapshot: httpSnapshot.value }]);
-            canResume = true;
-            current = yield* SubscriptionRef.get(state);
+            effectiveSnapshot = yield* getEffectiveSnapshot;
           }
         }
 
-        // If the authoritative refresh failed, omit the cached cursor so the
-        // socket fallback sends a complete snapshot for this new session.
-        if (!canResume || Option.isNone(current.snapshot)) {
-          return supportsCompletionMarker ? { requestCompletionMarker: true as const } : {};
+        // Keep the cursor even when the HTTP refresh failed or timed out: the
+        // server decides whether a replay is safe, and dropping the cursor would
+        // force a second full snapshot over the socket.
+        if (Option.isNone(effectiveSnapshot) || effectiveSnapshot.value.snapshotSequence <= 0) {
+          return options;
         }
         if (!supportsCompletionMarker) {
           // Without a completion marker there is no synchronized signal for a
@@ -260,14 +369,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
           }));
         }
         return {
-          afterSequence: current.snapshot.value.snapshotSequence,
-          ...(supportsCompletionMarker ? { requestCompletionMarker: true as const } : {}),
+          afterSequence: effectiveSnapshot.value.snapshotSequence,
+          ...options,
         };
       }),
       {
         onExpectedFailure: (cause) => setStreamError(Cause.squash(cause)),
-        retryExpectedFailureAfter: "250 millis",
-        resubscribe: foregroundResubscriptions,
+        retryExpectedFailureAfter: expectedFailureRetryDelay,
+        resubscribe: Stream.merge(foregroundResubscriptions, Stream.fromQueue(resetShell)),
       },
     ).pipe(Stream.runForEachArray(applyItems)),
   );
@@ -283,6 +392,14 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
       }
     }),
     Effect.forkScoped,
+  );
+  yield* Effect.addFinalizer(() =>
+    Effect.gen(function* () {
+      const staged = yield* Ref.get(stagedCatchUp);
+      if (staged !== null) {
+        yield* persist(staged.snapshot);
+      }
+    }),
   );
 
   return state;

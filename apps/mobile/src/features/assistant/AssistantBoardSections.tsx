@@ -1,6 +1,6 @@
 import { OverviewQuestionAction } from "./OverviewQuestionAction";
-import { statusKindSince, type AssistantStatusBoard } from "@t3tools/contracts";
-import { todayTasks } from "@t3tools/client-runtime/state/projects";
+import { statusKindSince, type AssistantStatusBoard } from "@cp/contracts";
+import { todayTasks } from "@cp/client-runtime/state/projects";
 import { useState } from "react";
 import { OverviewStatusDisclosure } from "./OverviewStatusDisclosure";
 import { Pressable, View } from "react-native";
@@ -61,7 +61,7 @@ function AssistantInputs({
   );
 }
 
-function MoveCard({
+export function MoveCard({
   move,
   now,
   onDone,
@@ -141,9 +141,6 @@ export function AssistantBoardSections({
           </Pressable>
         ))}
       </View>
-      {overview.remoteBoardsNotice ? (
-        <Text className="text-sm text-foreground-muted">{overview.remoteBoardsNotice}</Text>
-      ) : null}
       <AssistantInputs overview={overview} actions={actions} showEmpty={showEmpty} />
     </View>
   );

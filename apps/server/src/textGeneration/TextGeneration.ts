@@ -1,13 +1,9 @@
+import type { CoordinatorAnswerInput } from "./CoordinatorAnswer.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import type {
-  ClaudePlanRole,
-  ChatAttachment,
-  ModelSelection,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
-import { TextGenerationError } from "@t3tools/contracts";
+import type { ChatAttachment, ModelSelection, ProviderInstanceId } from "@cp/contracts";
+import { TextGenerationError } from "@cp/contracts";
 
 import * as ProviderInstanceRegistry from "../provider/Services/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "../provider/ProviderDriver.ts";
@@ -15,10 +11,24 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import type { TextGenerationPolicy } from "./TextGenerationPolicy.ts";
 
+export interface StatusInput {
+  readonly modelSelection: ModelSelection;
+  readonly prompt: string;
+  readonly instructions: string;
+}
+export interface StatusProvider {
+  readonly open: (input: StatusInput) => Effect.Effect<
+    {
+      readonly generate: (prompt: string) => Effect.Effect<string, unknown>;
+      readonly close: Effect.Effect<void, unknown>;
+    },
+    unknown,
+    import("effect/Scope").Scope
+  >;
+}
 export type TextGenerationProvider = "codex" | "claudeAgent" | "cursor" | "grok" | "opencode";
 
 export interface CommitMessageGenerationInput {
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   branch: string | null;
   stagedSummary: string;
@@ -38,7 +48,6 @@ export interface CommitMessageGenerationResult {
 }
 
 export interface PrContentGenerationInput {
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   baseBranch: string;
   headBranch: string;
@@ -57,7 +66,6 @@ export interface PrContentGenerationResult {
 }
 
 export interface BranchNameGenerationInput {
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   message: string;
   attachments?: ReadonlyArray<ChatAttachment> | undefined;
@@ -71,7 +79,6 @@ export interface BranchNameGenerationResult {
 
 export interface ThreadTitleGenerationInput {
   linkedContext?: string | undefined;
-  claudePlanRole?: ClaudePlanRole | undefined;
   cwd: string;
   message: string;
   /** Present when replacing an existing title from the current thread history. */
@@ -92,6 +99,17 @@ export interface ThreadTitleGenerationResult {
 export class TextGeneration extends Context.Service<
   TextGeneration,
   {
+    readonly statusPoolKey?: string | undefined;
+    readonly openStatusProvider?: Effect.Effect<
+      StatusProvider,
+      unknown,
+      import("effect/Scope").Scope
+    >;
+    /** Optional only on providers with a tool-free, independent generation path. */
+    readonly generateCoordinatorAnswer?: (
+      input: CoordinatorAnswerInput,
+    ) => Effect.Effect<string, TextGenerationError>;
+
     /**
      * Generate a commit message from staged change context.
      */
@@ -149,6 +167,20 @@ export const make = Effect.gen(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const sourceControl = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
   return TextGeneration.of({
+    generateCoordinatorAnswer: Effect.fnUntraced(function* (input: CoordinatorAnswerInput) {
+      const instance = yield* registry.getInstance(input.modelSelection.instanceId);
+      if (
+        !instance?.enabled ||
+        instance.instanceId !== input.modelSelection.instanceId ||
+        !instance.textGeneration.generateCoordinatorAnswer
+      ) {
+        return yield* new TextGenerationError({
+          operation: "generateCoordinatorAnswer",
+          detail: "The coordinator’s provider is unavailable or cannot answer without tools.",
+        });
+      }
+      return yield* instance.textGeneration.generateCoordinatorAnswer(input);
+    }),
     generateCommitMessage: (input) =>
       resolveInstance(registry, "generateCommitMessage", input.modelSelection.instanceId).pipe(
         Effect.flatMap((textGeneration) => textGeneration.generateCommitMessage(input)),

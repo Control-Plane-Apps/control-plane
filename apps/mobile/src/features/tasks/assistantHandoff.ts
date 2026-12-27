@@ -1,11 +1,11 @@
-import { sendDeliveredHandoff } from "@t3tools/client-runtime/state/projects";
+import { sendDeliveredHandoff } from "@cp/client-runtime/state/projects";
 import {
   projectSourceLabel,
   type ProjectSource,
   type Task,
   type TaskHandoff,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import type { TaskActions } from "./useMobileTasks";
 

@@ -2,6 +2,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fork ship script spawns vp/gh with inherited stdio.
 
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
+import * as NodeFS from "node:fs";
+import { releaseCli } from "./release-job.ts";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -21,6 +24,8 @@ import {
   resolveNextForkDesktopVersion,
 } from "./fork-desktop-version.ts";
 import { FORK_APP_BASE_NAME } from "./lib/fork-identity.ts";
+import { desktopAssets, github, publish } from "./lib/fork-publication.ts";
+import { withJournal } from "./lib/release-journal.ts";
 import { updateReleasePackageVersions } from "./update-release-package-versions.ts";
 
 const REPO_ROOT = NodePath.dirname(NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)));
@@ -59,6 +64,9 @@ export class ForkDesktopReleaseCommandError extends Schema.TaggedError<ForkDeskt
     return `\`${this.command}\` exited with code ${this.exitCode}.`;
   }
 }
+
+const isForkDesktopReleaseCommandError = Schema.is(ForkDesktopReleaseCommandError);
+const encodeReleaseScope = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export class ForkDesktopReleaseArtifactError extends Schema.TaggedError<ForkDesktopReleaseArtifactError>()(
   "ForkDesktopReleaseArtifactError",
@@ -129,7 +137,7 @@ const runInheritedCommand = (
         });
       }),
     catch: (cause) =>
-      cause instanceof ForkDesktopReleaseCommandError
+      isForkDesktopReleaseCommandError(cause)
         ? cause
         : new ForkDesktopReleaseCommandError({
             command: [command, ...args].join(" "),
@@ -168,7 +176,7 @@ const readCommandStdout = (command: string, args: readonly string[], cwd: string
         });
       }),
     catch: (cause) =>
-      cause instanceof ForkDesktopReleaseCommandError
+      isForkDesktopReleaseCommandError(cause)
         ? cause
         : new ForkDesktopReleaseCommandError({
             command: [command, ...args].join(" "),
@@ -186,22 +194,6 @@ const readPublishedReleaseTags = (repo: string, repoRoot: string) =>
     Effect.map((releases) => releases.map((release) => release.tagName)),
   );
 
-const releaseExists = (repo: string, tag: string, repoRoot: string) =>
-  Effect.tryPromise({
-    try: () =>
-      new Promise<boolean>((resolve, reject) => {
-        const child = NodeChildProcess.spawn("gh", ["release", "view", tag, "--repo", repo], {
-          cwd: repoRoot,
-          stdio: "ignore",
-        });
-        child.on("error", reject);
-        child.on("exit", (exitCode) => {
-          resolve(exitCode === 0);
-        });
-      }),
-    catch: () => false,
-  });
-
 const signedBuildEnv = (version: string): NodeJS.ProcessEnv => {
   const env = { ...process.env };
   env.T3CODE_DESKTOP_SIGNED = "true";
@@ -211,8 +203,10 @@ const signedBuildEnv = (version: string): NodeJS.ProcessEnv => {
   }
   delete env.VITE_HTTP_URL;
   delete env.VITE_WS_URL;
+  delete env.CP_SINGLE_ORIGIN_DEV;
   delete env.T3CODE_SINGLE_ORIGIN_DEV;
   delete env.CPLANE_HOME;
+  delete env.CP_HOME;
   delete env.T3CODE_HOME;
   delete env.T3CODE_DESKTOP_SKIP_BUILD;
   return env;
@@ -248,6 +242,14 @@ export const releaseForkDesktopCommand = Command.make(
   },
   ({ releaseVersion, repo, notes, bumpOnly, skipBuild, skipGithub }) =>
     Effect.gen(function* () {
+      if (!bumpOnly && !skipGithub) {
+        const version = Option.getOrUndefined(releaseVersion);
+        if (!skipBuild || !version || !/^\d+\.\d+\.\d+$/.test(version)) {
+          return yield* Effect.die(
+            "Prebuilt publication requires --release-version X.Y.Z --skip-build",
+          );
+        }
+      }
       const path = yield* Path.Path;
       const fs = yield* FileSystem.FileSystem;
       const repoRoot = REPO_ROOT;
@@ -290,50 +292,66 @@ export const releaseForkDesktopCommand = Command.make(
         return;
       }
 
-      const exists = yield* releaseExists(repo, nextVersion, repoRoot);
       const releaseNotes =
         Option.getOrUndefined(notes)?.trim() || `${FORK_APP_BASE_NAME} ${nextVersion}`;
       const targetSha = (yield* readCommandStdout("git", ["rev-parse", "HEAD"], repoRoot)).trim();
-      if (exists) {
-        yield* runInheritedCommand(
-          "gh",
-          ["release", "upload", nextVersion, "--repo", repo, "--clobber", ...artifacts],
-          process.env,
-          repoRoot,
-        );
-      } else {
-        yield* runInheritedCommand(
-          "gh",
-          [
-            "release",
-            "create",
-            nextVersion,
-            "--repo",
-            repo,
-            "--target",
-            targetSha,
-            "--title",
-            `${FORK_APP_BASE_NAME} ${nextVersion}`,
-            "--notes",
-            releaseNotes,
-            ...artifacts,
-          ],
-          process.env,
-          repoRoot,
-        );
-      }
+      yield* Effect.tryPromise(async () => {
+        const remote = github(repo);
+        const directory = path.join(NodeOS.homedir(), ".control-plane-releases", repo, nextVersion);
+        const assets = await desktopAssets(outputDir, nextVersion);
+        const scope = { version: nextVersion, commit: targetSha, notes: releaseNotes, assets };
+        await withJournal(directory, encodeReleaseScope(scope), async (journal) => {
+          const publication = {
+            ...scope,
+            directory: outputDir,
+            downloads: path.join(directory, "downloads"),
+          };
+          await publish(publication, journal, remote);
+          await publish(publication, journal, remote, true);
+        });
+      });
 
       yield* Console.log(`https://github.com/${repo}/releases/tag/${nextVersion}`);
     }),
 ).pipe(
   Command.withDescription(
-    "Bump the fork desktop patch version, sign an arm64 DMG, and publish a GitHub Release.",
+    "Prepare locally, publish a versioned prebuilt release with --skip-build, or supervise with --job DIRECTORY.",
   ),
 );
 
 if (import.meta.main) {
-  Command.run(releaseForkDesktopCommand, { version: "0.0.0" }).pipe(
-    Effect.provide(NodeServices.layer),
-    NodeRuntime.runMain,
-  );
+  const args = process.argv.slice(2);
+  if (
+    args.includes("--job") ||
+    (!args.includes("--skip-github") &&
+      !args.includes("--bump-only") &&
+      !args.includes("--skip-build"))
+  ) {
+    if (args.length && (args.length !== 2 || !["--job", "--release-version"].includes(args[0]!)))
+      throw Error("Use --job DIRECTORY with the approved release scope");
+    const version =
+      args[0] === "--release-version"
+        ? args[1]
+        : JSON.parse(
+            NodeFS.readFileSync(NodePath.join(REPO_ROOT, "apps/desktop/package.json"), "utf8"),
+          ).version;
+    if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error("Invalid desktop version");
+    const standard = NodePath.join(
+      NodeOS.homedir(),
+      ".control-plane-releases",
+      FORK_DESKTOP_UPDATE_REPOSITORY,
+      version,
+    );
+    const directory =
+      args[0] === "--job"
+        ? args[1]
+        : args.length
+          ? standard
+          : (process.env.CPLANE_RELEASE_JOB ?? standard);
+    await releaseCli("run", directory, true);
+  } else
+    Command.run(releaseForkDesktopCommand, { version: "0.0.0" }).pipe(
+      Effect.provide(NodeServices.layer),
+      NodeRuntime.runMain,
+    );
 }

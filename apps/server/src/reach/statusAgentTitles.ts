@@ -3,7 +3,7 @@ import {
   type OrchestrationThreadShell,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 /** Resolve only same-Project threads explicitly linked by visible rows. */
 export function statusAgentTitles(

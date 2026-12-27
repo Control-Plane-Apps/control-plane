@@ -1,13 +1,19 @@
+import {
+  clearReplyContext,
+  readReplyContext,
+  setQuoteReply,
+} from "../features/threads/replyContextStore";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
+  COMPOSER_CONTEXT_MAX_RECORDS,
   ComposerContextId,
   EnvironmentId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { onTestFinished, vi } from "vite-plus/test";
 
 const composerDraftFileMocks = vi.hoisted(() => {
@@ -113,6 +119,15 @@ const incomingShareStorageMocks = vi.hoisted(() => ({
   ),
 }));
 
+vi.mock("expo-image-manipulator", () => ({
+  SaveFormat: { JPEG: "jpeg" },
+  ImageManipulator: {
+    manipulate: () => ({
+      renderAsync: async () => ({ width: 1, height: 1, release: () => {} }),
+    }),
+  },
+}));
+
 vi.mock("expo-file-system", () => ({
   Directory: composerDraftFileMocks.Directory,
   File: composerDraftFileMocks.File,
@@ -129,7 +144,7 @@ vi.mock("../lib/uuid", () => ({ uuidv4: () => "uuid", randomHex: () => "0000" })
 vi.mock("./assets", () => ({ assetEnvironment: {} }));
 vi.mock("./attachments", () => ({ attachmentEnvironment: {} }));
 vi.mock("./session", () => ({ environmentSession: {} }));
-vi.mock("@t3tools/client-runtime/state/runtime", () => ({
+vi.mock("@cp/client-runtime/state/runtime", () => ({
   createEnvironmentRpcCommand: () => Symbol("rpc-command"),
   executeAtomQuery: () => {
     throw new Error("Unexpected network query in the inline read test");
@@ -153,8 +168,9 @@ import {
   composerStripAttachments,
   type DraftComposerAttachment,
 } from "../lib/composerImages";
+import { createComposerAttachmentUploadQueue } from "../lib/composerAttachmentUploadQueue";
 import { attachComposerMedia } from "./attach-composer-media";
-import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
+import { formatComposerContextReference } from "@cp/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
 import { threadOutboxManager } from "./thread-outbox";
 import {
@@ -187,12 +203,14 @@ import {
   releaseUnusedComposerAttachmentFiles,
   removeComposerDraftsForEnvironment,
   replaceComposerDraftAttachments,
+  resolveThreadComposerModelSelection,
   resetComposerDraftsLoadState,
   retainComposerAttachmentFileForPreview,
   restoreComposerDraftSnapshotState,
   restoreCloudComposerDrafts,
   retargetNewTaskDraft,
   setComposerDraftText,
+  switchQuietDraft,
   insertComposerDraftContext,
   insertComposerDraftText,
   rememberComposerDraftSelection,
@@ -539,11 +557,7 @@ describe("mobile composer drafts", () => {
     expect(reloaded.cloudDrafts.signedOut).toEqual({});
   });
 
-  it.each([
-    { name: "notes.txt", mimeType: "text/plain" },
-    { name: "document-photo.png", mimeType: "image/png" },
-    { name: "recording.mp4", mimeType: "video/mp4" },
-  ])(
+  it.each([{ name: "notes.txt", mimeType: "text/plain" }])(
     "removes $name after its last reference is deleted, while retaining native images",
     async ({ name, mimeType }) => {
       const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
@@ -590,6 +604,116 @@ describe("mobile composer drafts", () => {
       await cleanup.promise;
     },
   );
+
+  it("shows pasted and picked media only as thumbnails, with no inline chip", () => {
+    const key = "environment-1:media-without-chips";
+    const photo = {
+      id: "photo-1",
+      type: "image" as const,
+      name: "IMG_0001.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      fileUri: "file:///photo.png",
+      previewUri: "file:///photo.png",
+    };
+    const documentPhoto = {
+      id: "doc-photo",
+      type: "file" as const,
+      name: "scan.jpg",
+      mimeType: "image/jpeg",
+      sizeBytes: 4,
+      fileUri: "file:///scan.jpg",
+    };
+    const video = { ...documentPhoto, id: "clip", name: "clip.mov", mimeType: "video/quicktime" };
+    const notes = { ...documentPhoto, id: "notes", name: "notes.txt", mimeType: "text/plain" };
+    setComposerDraftText(key, "look at this");
+    const insertion = captureComposerDraftInsertion(key, { start: 5, end: 7 });
+
+    expect(
+      appendComposerDraftAttachments(key, [photo, documentPhoto, video], {
+        appendReference: true,
+        insertion,
+      }),
+    ).toBe(0);
+    // Typed text, including a selection the paste was made over, is left alone.
+    expect(getComposerDraftSnapshot(key)).toMatchObject({
+      text: "look at this",
+      attachments: [photo, documentPhoto, video],
+    });
+    expect(getComposerDraftSnapshot(key).context).toBeUndefined();
+
+    // A document still reads as its chip beside the media.
+    appendComposerDraftAttachments(key, [notes], { appendReference: true });
+    const draft = getComposerDraftSnapshot(key);
+    expect(draft.text).toBe("look at this [notes.txt](t3-context://v1/file/notes) ");
+    expect(draft.context?.records.map((record) => record.contextId)).toEqual(["notes"]);
+    expect(draft.attachments.map((attachment) => attachment.id)).toEqual([
+      "photo-1",
+      "doc-photo",
+      "clip",
+      "notes",
+    ]);
+  });
+
+  it("removes a draft photo immediately and keeps the text and other attachments", () => {
+    const key = "environment-1:remove-photo";
+    const photo = {
+      id: "photo-1",
+      type: "image" as const,
+      name: "IMG_0001.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      fileUri: "file:///photo.png",
+      previewUri: "file:///photo.png",
+    };
+    const notes = {
+      id: "notes",
+      type: "file" as const,
+      name: "notes.txt",
+      mimeType: "text/plain",
+      sizeBytes: 4,
+      fileUri: "file:///notes.txt",
+    };
+    setComposerDraftText(key, "keep me");
+    appendComposerDraftAttachments(key, [photo, notes], { appendReference: true });
+    const before = getComposerDraftSnapshot(key);
+
+    removeComposerDraftAttachment(key, photo.id);
+
+    const after = getComposerDraftSnapshot(key);
+    expect(after.text).toBe(before.text);
+    expect(after.context).toEqual(before.context);
+    expect(after.attachments).toEqual([notes]);
+  });
+
+  it("still accepts media when every context slot is taken", () => {
+    const key = "environment-1:full-context-media";
+    const records = Array.from({ length: COMPOSER_CONTEXT_MAX_RECORDS }, (_, index) => ({
+      version: 1 as const,
+      contextId: `ctx-${index}` as never,
+      kind: "skill" as const,
+      label: "Skill",
+      name: "skill",
+    }));
+    const text = records
+      .map((record) => `[Skill](t3-context://v1/skill/${record.contextId})`)
+      .join(" ");
+    appAtomRegistry.set(composerDraftsAtom, {
+      [key]: { text, context: { version: 1, records }, attachments: [] },
+    });
+    const photo = {
+      id: "photo-1",
+      type: "image" as const,
+      name: "IMG_0001.png",
+      mimeType: "image/png",
+      sizeBytes: 4,
+      fileUri: "file:///photo.png",
+      previewUri: "file:///photo.png",
+    };
+    expect(appendComposerDraftAttachments(key, [photo], { appendReference: true })).toBe(0);
+    expect(getComposerDraftSnapshot(key).attachments).toEqual([photo]);
+    expect(getComposerDraftSnapshot(key).text).toBe(text);
+  });
 
   it("rejects attachments atomically when no context slots remain", async () => {
     const outboxLoad = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
@@ -2117,6 +2241,8 @@ describe("mobile composer drafts", () => {
     const draftKey = "environment-1:thread-1";
     const draft: ComposerDraft = {
       text: "send this",
+      quietRevision: 7,
+      runtimeMode: "full-access",
       attachments: [],
       importedShareIds: ["share-1"],
       modelSelection: {
@@ -2131,13 +2257,102 @@ describe("mobile composer drafts", () => {
       },
     };
 
-    expect(clearComposerDraftContentState({ [draftKey]: draft }, draftKey)).toEqual({
-      [draftKey]: {
-        modelSelection: draft.modelSelection,
-        workspaceSelection: draft.workspaceSelection,
+    appAtomRegistry.set(composerDraftsAtom, { [draftKey]: draft });
+    clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
+    const retained = {
+      modelSelection: draft.modelSelection,
+      runtimeMode: draft.runtimeMode,
+      workspaceSelection: draft.workspaceSelection,
+      attachments: [],
+    };
+    expect(appAtomRegistry.get(composerDraftsAtom)[draftKey]).toStrictEqual({
+      ...retained,
+      text: "",
+    });
+
+    setComposerDraftText(draftKey, "yes to 1", 9);
+    setComposerDraftText(draftKey, "yes to 1 and 2", 10);
+    expect(getComposerDraftSnapshot(draftKey)).toMatchObject({
+      ...retained,
+      text: "yes to 1 and 2",
+      quietRevision: 9,
+    });
+  });
+
+  describe("thread composer model selection", () => {
+    const astra = { instanceId: ProviderInstanceId.make("codex"), model: "astra-6.3" };
+    const opus = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" };
+
+    it("shows another device's model once the server changes", () => {
+      // This device picked Astra while the server held Astra, then another
+      // device switched the thread to Opus and sent.
+      const draft: ComposerDraft = {
         text: "",
         attachments: [],
-      },
+        modelSelection: astra,
+        modelSelectionBaseline: astra,
+      };
+      expect(resolveThreadComposerModelSelection(draft, opus)).toEqual(opus);
+    });
+
+    it("keeps an unsent local change until the server changes", () => {
+      const draft: ComposerDraft = {
+        text: "",
+        attachments: [],
+        modelSelection: opus,
+        modelSelectionBaseline: astra,
+      };
+      expect(resolveThreadComposerModelSelection(draft, { ...astra })).toEqual(opus);
+      // Sending clears content but keeps the pick and its baseline, so a
+      // queued send still shows the pick until the server records it.
+      const draftKey = "environment-1:thread-1";
+      const cleared = clearComposerDraftContentState({ [draftKey]: draft }, draftKey)[draftKey];
+      expect(cleared?.modelSelectionBaseline).toEqual(astra);
+      expect(resolveThreadComposerModelSelection(cleared, astra)).toEqual(opus);
+      // The send lands: the server value wins from now on.
+      expect(resolveThreadComposerModelSelection(cleared, opus)).toEqual(opus);
+      expect(
+        resolveThreadComposerModelSelection(cleared, { ...astra, model: "astra-6.4" }),
+      ).toEqual({ ...astra, model: "astra-6.4" });
+    });
+
+    it("ignores a legacy pick saved without a baseline", () => {
+      const draft: ComposerDraft = { text: "", attachments: [], modelSelection: astra };
+      expect(resolveThreadComposerModelSelection(draft, opus)).toEqual(opus);
+      expect(resolveThreadComposerModelSelection(undefined, opus)).toEqual(opus);
+    });
+
+    it("persists the baseline through decode", () => {
+      const decoded = decodePersistedComposerState({
+        schemaVersion: 1,
+        drafts: {
+          "environment-1:thread-1": {
+            text: "",
+            attachments: [],
+            modelSelection: opus,
+            modelSelectionBaseline: astra,
+          },
+        },
+      });
+      expect(decoded.drafts["environment-1:thread-1"]?.modelSelectionBaseline).toEqual(astra);
+    });
+
+    it("drops the baseline with the model when a new task is sent", () => {
+      const draftKey = "new-task:environment-1:project-1";
+      expect(
+        clearComposerDraftContentState(
+          {
+            [draftKey]: {
+              text: "go",
+              attachments: [],
+              modelSelection: opus,
+              modelSelectionBaseline: astra,
+            },
+          },
+          draftKey,
+          { clearModelSelection: true },
+        ),
+      ).toEqual({});
     });
   });
 
@@ -2804,6 +3019,84 @@ it("previews image-only paste and keeps a pending camera photo on its originatin
   expect(getComposerDraftSnapshot(other)).toMatchObject({ text: "other draft", attachments: [] });
 });
 
+it("keeps rejected document paste out of the draft and preupload queue", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:denied-document";
+  const text = "Keep this text";
+  setComposerDraftText(key, text);
+  const actual =
+    await vi.importActual<typeof import("../lib/composerImages")>("../lib/composerImages");
+  vi.mocked(pickComposerMedia).mockImplementationOnce(actual.pickComposerMedia);
+  const error = await attachComposerMedia(
+    key,
+    { documents: { files: [], errors: ["Use Choose Files."], text, caret: 0 } },
+    1024,
+  );
+  expect(error).toContain("Choose Files");
+  const draft = getComposerDraftSnapshot(key);
+  expect(draft).toMatchObject({ text, attachments: [] });
+  const upload = vi.fn(async () => true);
+  const queue = createComposerAttachmentUploadQueue({ upload, onChange: () => {} });
+  try {
+    queue.sync(
+      draft.attachments.map((attachment) => ({
+        environmentId: EnvironmentId.make("env"),
+        attachment,
+      })),
+    );
+    expect(upload).not.toHaveBeenCalled();
+  } finally {
+    queue.dispose();
+  }
+});
+
+it("inserts a delayed document chip alongside later typing, retains the photo and removes only the PDF", async () => {
+  await waitForComposerDraftsLoaded();
+  const key = "env:pdf";
+  const photo = {
+    id: "photo",
+    type: "image" as const,
+    name: "photo.png",
+    mimeType: "image/png",
+    sizeBytes: 3,
+    previewUri: "data:image/png;base64,YWJj",
+    dataUrl: "data:image/png;base64,YWJj",
+  };
+  const file = {
+    id: "pdf",
+    type: "file" as const,
+    name: "Inspection.pdf",
+    mimeType: "application/pdf",
+    sizeBytes: 24,
+    fileUri: "file:///documents/t3-composer-attachments/abc-Inspection.pdf",
+  };
+  appendComposerDraftAttachments(key, [photo]);
+  setComposerDraftText(key, "Inspect this later");
+  vi.mocked(pickComposerMedia).mockResolvedValueOnce({ attachments: [file], error: null });
+  await attachComposerMedia(
+    key,
+    {
+      documents: {
+        text: "Inspect",
+        caret: 7,
+        errors: [],
+        files: [{ token: "token", name: file.name, mimeType: file.mimeType }],
+      },
+    },
+    1024,
+  );
+  const draft = getComposerDraftSnapshot(key);
+  expect(draft.text).toContain("Inspect this later");
+  expect(draft.text).not.toContain("file://");
+  expect(draft.context?.records).toContainEqual(expect.objectContaining({ attachmentId: "pdf" }));
+  expect(draft.attachments.map((item) => item.id)).toEqual(["photo", "pdf"]);
+  await flushComposerDrafts();
+  expect(composerDraftFileMocks.getDocument()).toContain(file.name);
+  removeComposerDraftAttachment(key, file.id);
+  expect(getComposerDraftSnapshot(key).attachments).toEqual([photo]);
+  expect(getComposerDraftSnapshot(key).text.trim()).toBe("Inspect this later");
+});
+
 it("discards late media after Send even when the next draft repeats the selected text", async () => {
   await waitForComposerDraftsLoaded();
   const key = "env:late-media";
@@ -2831,4 +3124,69 @@ it("discards late media after Send even when the next draft repeats the selected
   });
   await paste;
   expect(getComposerDraftSnapshot(key)).toMatchObject({ text, attachments: [] });
+});
+
+it("freezes the first quiet revision through edits and persistence until the draft is cleared", () => {
+  setComposerDraftText("thread", "yes to", 4);
+  setComposerDraftText("thread", "yes to 2", 5);
+  const saved = getComposerDraftSnapshot("thread");
+  const restored = decodePersistedComposerState({ schemaVersion: 1, drafts: { thread: saved } });
+  expect(restored.drafts.thread?.quietRevision).toBe(4);
+  setComposerDraftText("thread", "", 5);
+  setComposerDraftText("thread", "yes to 1", 6);
+  expect(getComposerDraftSnapshot("thread").quietRevision).toBe(6);
+});
+
+it("starts with the current decision order when an older blank draft retained settings", () => {
+  appAtomRegistry.set(composerDraftsAtom, {
+    thread: { text: "", attachments: [], quietRevision: 2, runtimeMode: "full-access" },
+  });
+  setComposerDraftText("thread", "yes to 1", 9);
+  expect(getComposerDraftSnapshot("thread")).toMatchObject({
+    runtimeMode: "full-access",
+    quietRevision: 9,
+  });
+});
+
+it("never promotes a draft started before the first decision until explicitly switched", () => {
+  setComposerDraftText("before", "yes to", 0);
+  setComposerDraftText("before", "yes to 1", 8);
+  expect(getComposerDraftSnapshot("before").quietRevision).toBe(0);
+  switchQuietDraft("before", 8);
+  expect(getComposerDraftSnapshot("before")).toMatchObject({ text: "yes to 1", quietRevision: 8 });
+});
+
+it("restores a grouped progress reply with its original draft after reload and cancels independently", () => {
+  const key = "env:owner";
+  const quote = {
+    messageId: "agent:pulse:4:2026-12-21T20:00:00Z:owner",
+    label: "coordinator update 4",
+    displayLabel: "Coordinator update 4",
+    text: "• Web passed. Review starts next.\n• Mobile waits for signing.",
+  };
+  setComposerDraftText(key, "Which build?", 4);
+  const file = {
+    type: "file" as const,
+    id: "notes",
+    name: "notes.txt",
+    mimeType: "text/plain",
+    sizeBytes: 10,
+    fileUri: "file:///notes.txt",
+  };
+  appendComposerDraftAttachments(key, [file], { appendReference: true });
+  setQuoteReply(key, quote);
+  const saved = getComposerDraftSnapshot(key);
+  const restored = decodePersistedComposerState(
+    JSON.parse(JSON.stringify({ schemaVersion: 1, drafts: { [key]: saved } })),
+  );
+  appAtomRegistry.set(composerDraftsAtom, restored.drafts);
+  setComposerDraftText(key, saved.text.replace("Which build?", "Which build passed?"), 6);
+  expect(readReplyContext(key)).toEqual({ kind: "quote", quote });
+  clearReplyContext(key);
+  expect(readReplyContext(key)).toBeNull();
+  expect(getComposerDraftSnapshot(key)).toMatchObject({
+    text: saved.text.replace("Which build?", "Which build passed?"),
+    attachments: [file],
+    quietRevision: 4,
+  });
 });

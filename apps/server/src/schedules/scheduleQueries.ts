@@ -8,7 +8,7 @@
  *
  * @module scheduleQueries
  */
-import { MessageId, SCHEDULE_MESSAGE_PREFIX, TurnId } from "@t3tools/contracts";
+import { MessageId, SCHEDULE_MESSAGE_PREFIX, TurnId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";

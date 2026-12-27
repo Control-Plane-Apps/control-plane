@@ -12,6 +12,7 @@ import {
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import { useWorkspaceState } from "../../state/workspace";
 import {
+  shouldShowWorkspaceStatusImmediately,
   workspaceConnectionStatusPresentation,
   type WorkspaceConnectionStatusPresentation,
 } from "./workspace-connection-status";
@@ -23,7 +24,7 @@ export function useWorkspaceConnectionStatus(): WorkspaceConnectionStatusPresent
   const presentation = workspaceConnectionStatusPresentation(state);
   const visible = useConnectionStatusVisible(
     presentation !== null,
-    state.networkStatus === "offline",
+    shouldShowWorkspaceStatusImmediately(state),
     environments.map((environment) => environment.environmentId).join(","),
   );
   return visible ? presentation : null;

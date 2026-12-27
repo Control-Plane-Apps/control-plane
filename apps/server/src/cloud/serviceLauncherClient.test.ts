@@ -1,9 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import { HostProcessEnvironment } from "@t3tools/shared/hostProcess";
+import { HostProcessEnvironment } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 
 import {
+  SERVICE_LAUNCHER_CAPABILITY,
   SERVICE_LAUNCHER_CONTEXT_ENV,
   SERVICE_LAUNCHER_PROTOCOL,
   type ServiceLauncherChildMessage,
@@ -48,6 +49,42 @@ const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
     Effect.provideService(HostProcessEnvironment, host.env),
   );
 
+it.effect("rejects invalid CP context instead of reviving the legacy launcher", () =>
+  Effect.gen(function* () {
+    const host = new FakeLauncherProcess({
+      protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
+      childVersion: "1.1.0",
+    });
+    host.env.CP_SERVICE_LAUNCHER_CONTEXT = "invalid";
+    expect((yield* Effect.flip(makeClient(host, "1.1.0"))).operation).toBe("decode-context");
+  }),
+);
+
+for (const protocol of [3, 4]) {
+  it.effect(
+    `refuses a trial under an unpatched protocol ${protocol} launcher before reporting prepared`,
+    () =>
+      Effect.gen(function* () {
+        const host = new FakeLauncherProcess({
+          protocol,
+          childVersion: "1.1.0",
+          update: {
+            id: "update-1",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: "/tmp/state.sqlite",
+            status: "pending",
+          },
+        });
+        expect((yield* makeClient(host, "1.1.0").pipe(Effect.flip)).operation).toBe(
+          "decode-context",
+        );
+        expect(host.sent).toEqual([]);
+      }),
+  );
+}
+
 it.effect("waits for the launcher to durably commit the trial update ID", () =>
   Effect.gen(function* () {
     const pending = {
@@ -59,6 +96,7 @@ it.effect("waits for the launcher to durably commit the trial update ID", () =>
     };
     const host = new FakeLauncherProcess({
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
       childVersion: "1.1.0",
       update: pending,
     });
@@ -82,6 +120,7 @@ it.effect("returns the launcher-generated ID only after update acceptance", () =
   Effect.gen(function* () {
     const host = new FakeLauncherProcess({
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
       childVersion: "1.0.0",
     });
     const client = yield* makeClient(host, "1.0.0");
@@ -102,6 +141,7 @@ it.effect("preserves a launcher rejection as a distinct error", () =>
   Effect.gen(function* () {
     const host = new FakeLauncherProcess({
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
       childVersion: "1.0.0",
     });
     const client = yield* makeClient(host, "1.0.0");
@@ -123,6 +163,7 @@ it.effect("rejects contradictory trial context instead of leaving activation clo
   Effect.gen(function* () {
     const host = new FakeLauncherProcess({
       protocol: SERVICE_LAUNCHER_PROTOCOL,
+      launcherCapability: SERVICE_LAUNCHER_CAPABILITY,
       childVersion: "1.1.0",
       update: {
         id: "update-1",

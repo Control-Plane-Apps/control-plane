@@ -7,7 +7,7 @@ import {
   type OrchestrationReadModel,
   type Task,
   type TaskHome,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { afterEach, assert, beforeEach, describe, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -17,7 +17,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
-import type { TaskSyncRolloverResult } from "@t3tools/shared/taskSync/engine";
+import type { TaskSyncRolloverResult } from "@cp/shared/taskSync/engine";
 
 import { ServerActivation } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";

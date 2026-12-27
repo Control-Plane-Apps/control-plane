@@ -10,12 +10,12 @@ import {
   type EnvironmentId,
   type EnvironmentMachineKind,
   resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { MoreVertical, PlusIcon } from "lucide-react";
+} from "@cp/client-runtime/state/runtime";
+import { MoreVertical, PlusIcon } from "~/icons";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
 import { useUpdateEnvironmentSettings } from "~/hooks/useSettings";
@@ -68,6 +68,7 @@ import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { loadPreferences } from "./LoadBalancingSettings";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { searchableSetting } from "./settingsSearch";
+import { MachineActivityView } from "./MachineActivityView";
 import { WaitingAgentsSettings } from "./WaitingAgentsSettings";
 
 /**
@@ -252,7 +253,12 @@ function AgentMachinesSection({
   const { id, title } = searchableSetting("agent-machines");
   return (
     <FoldedSettingsSection id={id} title={title} summary={summarizeAgentPlacement(placement)}>
-      <AgentMachinesBody environment={environment} placement={placement} update={update} />
+      <AgentMachinesBody
+        key={environment.environmentId}
+        environment={environment}
+        placement={placement}
+        update={update}
+      />
     </FoldedSettingsSection>
   );
 }
@@ -275,7 +281,7 @@ function checkedState(result: AgentMachinesResult): AgentMachinesCheckState {
   };
 }
 
-/** Mounts when the fold opens, so each opening checks the machines once. */
+/** Poll only while the machine settings for this environment are visible. */
 function AgentMachinesBody({
   environment,
   placement,
@@ -309,10 +315,13 @@ function AgentMachinesBody({
   });
   const selfAddress = useSelfAddress(environmentId, true);
 
-  // Starts in "checking"; the caller sets that phase for a manual refresh.
+  const hasMachines = Object.keys(placement.machines).length > 0;
+  const pendingCheck = useRef<number | null>(null);
   const requestCheck = useCallback(async () => {
     const generation = ++latestCheck.current;
+    pendingCheck.current = generation;
     const result = await agentMachines({ environmentId, input: { action: "check" } });
+    if (pendingCheck.current === generation) pendingCheck.current = null;
     if (generation !== latestCheck.current) return;
     if (result._tag === "Success") {
       setCheck(checkedState(result.value));
@@ -326,9 +335,19 @@ function AgentMachinesBody({
   }, [agentMachines, environmentId]);
 
   useEffect(() => {
-    // oxlint-disable-next-line react/set-state-in-effect -- The check RPC is the external system; its state lands only after the await.
-    void requestCheck();
-  }, [requestCheck]);
+    if (resumingId || unlinking || relinking) return;
+    const poll = () => {
+      if (!document.hidden && pendingCheck.current === null) void requestCheck();
+    };
+    poll();
+    if (!hasMachines) return;
+    const timer = window.setInterval(poll, 15_000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [hasMachines, requestCheck, resumingId, unlinking, relinking]);
 
   const refresh = () => {
     setCheck((previous) => ({ ...previous, phase: "checking" }));
@@ -384,6 +403,30 @@ function AgentMachinesBody({
         toastManager.add({
           type: "error",
           title: `Could not resume ${agent.title}`,
+          description: agentMachinesErrorMessage(squashAtomCommandFailure(result)),
+        });
+        await requestCheck();
+      }
+    } finally {
+      setResumingId(null);
+    }
+  };
+
+  const dismiss = async (agent: WaitingAgent) => {
+    if (resumingId !== null || check.phase !== "done") return;
+    setResumingId(agent.threadId);
+    try {
+      const result = await agentMachines({
+        environmentId,
+        input: { action: "dismiss", threadId: agent.threadId, waitId: agent.waitId },
+      });
+      if (result._tag === "Success") {
+        latestCheck.current++;
+        setCheck(checkedState(result.value));
+      } else if (!isAtomCommandInterrupted(result)) {
+        toastManager.add({
+          type: "error",
+          title: `Could not dismiss ${agent.title}`,
           description: agentMachinesErrorMessage(squashAtomCommandFailure(result)),
         });
         await requestCheck();
@@ -490,6 +533,7 @@ function AgentMachinesBody({
         check={check}
         resumingId={resumingId}
         onResume={(agent, id) => void resume(agent, id)}
+        onDismiss={(agent) => void dismiss(agent)}
         unlinking={unlinking}
         update={update}
         onRefresh={refresh}
@@ -548,6 +592,7 @@ export function AgentMachinesView({
   check,
   resumingId = null,
   onResume,
+  onDismiss,
   unlinking,
   update,
   onRefresh,
@@ -567,6 +612,7 @@ export function AgentMachinesView({
   readonly check: AgentMachinesCheckState;
   readonly resumingId?: string | null;
   readonly onResume?: (agent: WaitingAgent, destinationId?: string) => void;
+  readonly onDismiss?: (agent: WaitingAgent) => void;
   readonly unlinking: string | null;
   readonly update: (patch: AgentPlacementSettingsPatch | null) => void;
   readonly onRefresh: () => void;
@@ -611,12 +657,14 @@ export function AgentMachinesView({
           Could not check machines: {check.error}
         </p>
       ) : null}
+      <MachineActivityView machines={machines} placement={placement} check={check} />
       {check.waitingAgents?.length ? (
         <WaitingAgentsSettings
           agents={check.waitingAgents}
           fresh={check.phase === "done"}
           resumingId={resumingId}
           onResume={onResume}
+          onDismiss={onDismiss}
         />
       ) : null}
       <SettingLine label="Where new agents run">
@@ -677,7 +725,12 @@ export function AgentMachinesView({
           />
         </SettingLine>
       )}
-      <EnvironmentRow kind={localKind} label={environmentLabel} subtitle={localSubtitle}>
+      <EnvironmentRow
+        targetId={"agent-machines/" + LOCAL_AGENT_MACHINE}
+        kind={localKind}
+        label={environmentLabel}
+        subtitle={localSubtitle}
+      >
         <PreferenceSelect
           label={environmentLabel}
           value={placement.localPreference}
@@ -698,6 +751,7 @@ export function AgentMachinesView({
         return (
           <EnvironmentRow
             key={machine.id}
+            targetId={"agent-machines/" + machine.id}
             kind={machineKind(machine.id)}
             label={machine.label}
             dimmed={!machine.enabled}

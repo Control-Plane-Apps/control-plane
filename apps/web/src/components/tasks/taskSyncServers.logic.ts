@@ -1,4 +1,4 @@
-import type { EnvironmentId, TaskSyncStatus } from "@t3tools/contracts";
+import type { EnvironmentId, TaskSyncStatus } from "@cp/contracts";
 
 /** One connected server that keeps Tasks, as Settings > Task Sync lists it. */
 export interface TaskSyncServerRow {

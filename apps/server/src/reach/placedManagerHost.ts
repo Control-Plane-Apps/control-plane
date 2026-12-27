@@ -1,0 +1,537 @@
+import {
+  CommandId,
+  MessageId,
+  ProjectId,
+  type RemoteAgentRecord,
+  type OrchestrationThreadShell,
+} from "@cp/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { PeerError } from "../agentMachines/AgentMachineClient.ts";
+import { isActivePlacement, managerReport } from "../agentMachines/remoteAgentState.ts";
+import { AgentMachines } from "../agentMachines/AgentMachines.ts";
+import { couldNotCheck, RemoteAgents } from "../agentMachines/RemoteAgents.ts";
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { makeAgentHandlers } from "../mcp/toolkits/agents/handlers.ts";
+import {
+  AgentCreateLock,
+  PlacedManagerAuthority,
+  type ManagerAuthority,
+} from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import type { ManagerHandlers } from "../mcp/toolkits/agents/placedManagerClient.ts";
+import {
+  AgentsUnavailableError,
+  StandingAgentNotAllowedError,
+} from "../mcp/toolkits/agents/tools.ts";
+import { AgentLineage } from "../orchestration/agentLineage.ts";
+import { stricterRuntimeMode } from "../mcp/toolkits/agents/agentScope.ts";
+import {
+  completedAssignment,
+  recoveredDelivery,
+  reportedTurn,
+} from "../orchestration/managedContinuation.ts";
+import { haltDetail, sessionHalt } from "../orchestration/sessionStop.ts";
+import {
+  agentPushId,
+  answerPrefix,
+  assignmentAnswer,
+  resumeAssignment,
+  relayedReportId,
+  agentSendId,
+  isContinuation,
+  isFollowUp,
+} from "../orchestration/agentProtocol.ts";
+import { isDeliveryIdle } from "../orchestration/agentPushes.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
+import {
+  PlacedManagerRpc,
+  type PlacedManagerOperation,
+  type PlacedManagerRequest,
+} from "./placedManagerProtocol.ts";
+import { projectMoveFenceOwner } from "./projectMoveFence.ts";
+import { opFailed, type ReachRequest } from "./reachProtocol.ts";
+
+const isPeerError = Schema.is(PeerError);
+
+function matchesManagerPlacement(
+  input: PlacedManagerRequest,
+  machineId: string,
+  projectId: string,
+  record: RemoteAgentRecord | null,
+  thread: OrchestrationThreadShell | undefined,
+) {
+  return (
+    record?.manager === true &&
+    isActivePlacement(record) &&
+    record.homeProjectId === projectId &&
+    record.creatorThreadId === input.creatorThreadId &&
+    (record.placementOrigin?.projectId ?? projectId) === input.homeProjectId &&
+    record.threadId === input.threadId &&
+    record.machineId === machineId &&
+    record.peerProjectId === input.projectId &&
+    (record.peerCreatedAt ?? record.createdAt) === input.createdAt &&
+    thread?.id === input.threadId &&
+    thread.projectId === input.projectId &&
+    thread.createdAt === input.createdAt &&
+    thread.pinnedAt === thread.createdAt &&
+    thread.archivedAt === null &&
+    thread.settledAt === null
+  );
+}
+
+type Send = Extract<PlacedManagerOperation, { op: "send" }>["input"];
+
+/** Explicit dispatch keeps the other toolkit operations inaccessible from Reach. */
+const runManagerOperation = Effect.fn("PlacedManager.run")(function* (
+  handlers: ManagerHandlers,
+  operation: PlacedManagerOperation,
+  send: (input: Send) => Effect.Effect<unknown, Error>,
+) {
+  switch (operation.op) {
+    case "create":
+      if (
+        operation.input.standing === true ||
+        ("manager" in operation.input && operation.input.manager === true)
+      )
+        return yield* new StandingAgentNotAllowedError();
+      return yield* handlers.cp_agent_create(operation.input);
+    case "list":
+      return yield* handlers.cp_agent_list(operation.input);
+    case "read":
+      return yield* handlers.cp_agent_read(operation.input);
+    case "stop":
+      return yield* handlers.cp_agent_stop(operation.input);
+    case "settle":
+      return yield* handlers.cp_agent_settle(operation.input);
+    case "send":
+      return yield* send(operation.input);
+  }
+});
+
+export const makePlacedManagerRpc = Effect.gen(function* () {
+  const handlers = yield* makeAgentHandlers;
+  const machines = yield* AgentMachines;
+  const remote = yield* RemoteAgents;
+  const environment = yield* ServerEnvironment;
+  const sql = yield* SqlClient.SqlClient;
+  const snapshots = yield* ProjectionSnapshotQuery;
+  const engine = yield* OrchestrationEngineService;
+  const lineage = yield* AgentLineage;
+  const turns = yield* ProjectionTurnRepository;
+  const environmentId = yield* environment.getEnvironmentId;
+
+  return (request: ReachRequest, input: PlacedManagerRequest, projectId: string) => {
+    const check = Effect.gen(function* () {
+      const machineId = request.caller.environmentId;
+      const denied = new AgentsUnavailableError();
+      if (request.caller.threadId !== input.threadId) return yield* denied;
+      // Only retry the read. A lost response to the operation itself can follow a commit.
+      const shell = yield* machines.shell(machineId, { fresh: true }).pipe(
+        Effect.retry({
+          times: 1,
+          while: (error) => error.kind === "timeout" || error.kind === "unreachable",
+        }),
+      );
+      const workspace = shell.projects.find((p) => p.id === input.projectId);
+      if (!workspace || workspace.assistant != null) return yield* denied;
+      const thread = shell.threads.find((t) => t.id === input.threadId);
+      const project = Option.getOrNull(
+        yield* snapshots.getProjectShellById(ProjectId.make(projectId)),
+      );
+      const record = Option.getOrNull(yield* remote.get(input.threadId));
+      if (
+        !project?.assistant ||
+        project.assistant.archivedAt != null ||
+        project.assistant.retiredAt != null ||
+        project.assistant.scope === "global" ||
+        project.assistant.coordinatorThreadId === input.threadId ||
+        project.assistant.coordinatorThreadId !== input.creatorThreadId ||
+        !thread ||
+        !record ||
+        !matchesManagerPlacement(input, machineId, projectId, record, thread) ||
+        (yield* projectMoveFenceOwner(sql, projectId)) ||
+        Option.isSome(yield* snapshots.getThreadShellById(input.threadId))
+      )
+        return yield* denied;
+      return {
+        invocation: null,
+        machineId,
+        peerProjectId: thread.projectId,
+        role: "standing" as const,
+        environmentId,
+        project,
+        caller: {
+          id: thread.id,
+          projectId: project.id,
+          createdAt: thread.createdAt,
+          title: record.title,
+          runtimeMode: stricterRuntimeMode(thread.runtimeMode, record.runtimeMode),
+          modelSelection: thread.modelSelection,
+          pinnedAt: thread.pinnedAt,
+        },
+      };
+    }).pipe(
+      Effect.mapError(
+        (error) =>
+          new AgentsUnavailableError(
+            isPeerError(error)
+              ? {
+                  detail: `Could not verify the linked manager on ${request.caller.label}. ${error.detail} Nothing was sent. Try again once that machine answers.`,
+                }
+              : {},
+          ),
+      ),
+    );
+    const authority: ManagerAuthority = {
+      validate: check.pipe(
+        Effect.map((manager) => ({ ...manager, revalidate: Effect.asVoid(check) })),
+      ),
+    };
+
+    const send = Effect.fn("PlacedManager.send")(function* (target: Send) {
+      const { caller, project } = yield* authority.validate.pipe(
+        Effect.mapError((error) => opFailed(error.message, true)),
+      );
+      const denied = opFailed("Only a one-off agent you manage can receive this request.", true);
+      const attempt = (id: string) => (target.retryId ? `${id}:retry:${target.retryId}` : id);
+      const settledAlready = (title: string) =>
+        opFailed(
+          `"${title}" is settled. Send it a message with the new work to wake it. Nothing was sent.`,
+          true,
+        );
+      const notLatest = (title: string) =>
+        opFailed(
+          `This report is not the latest finished work of "${title}", or it is busy again. Read it with cp_agent_read before sending more. Nothing was sent.`,
+          true,
+        );
+      const nothingToResume = (title: string) =>
+        opFailed(
+          `"${title}" already finished that work, so there is nothing to continue. Send it a message with your answer or the new work. Nothing was sent.`,
+          true,
+        );
+      const awaiting = (title: string) =>
+        opFailed(
+          `"${title}" awaits approval or user input. Ask the user to answer it, then send this again. Nothing was sent.`,
+          true,
+        );
+      if (
+        target.threadId === caller.id ||
+        target.threadId === project.assistant?.coordinatorThreadId ||
+        target.replyPath.at(-1) !== caller.id
+      )
+        return yield* denied;
+      // A placed manager adopts a worker result as a remote send. Resolve
+      // its encoded ID against the home receipt, never the message text.
+      const repeated = target.replyPath.some(
+        (id, i) => id === caller.id && target.replyPath[i + 1] === target.threadId,
+      );
+      const observed = isFollowUp(target.message);
+      if (observed && !repeated) return yield* denied;
+      const manager = repeated ? Option.getOrNull(yield* remote.get(caller.id)) : null;
+      const prefix = agentPushId(target.threadId, "");
+      const flight = manager?.inFlight;
+      // A later report can have the same path. Do not adopt it for a delayed RPC.
+      if (target.adoptedMessageId && target.adoptedMessageId !== flight?.messageId)
+        return yield* denied;
+      const relay = flight && relayedReportId(caller.id, target.threadId, flight.messageId);
+      const report = relay ?? flight?.messageId;
+      const result = manager?.resultReceipts?.find(
+        (id) =>
+          id.startsWith(prefix) &&
+          report === `cp-remote-send:${caller.id}:result:${encodeURIComponent(id)}`,
+      );
+      const assignment = result?.slice(prefix.length);
+      const bound = !!manager && !!report && managerReport(manager, report) === target.threadId;
+      const answer = bound && target.message.startsWith(answerPrefix);
+      if (
+        relay &&
+        (!answer ||
+          !flight ||
+          !target.adoptedMessageId ||
+          !flight.baselineTurnId ||
+          target.replyPath.at(-2) !== input.creatorThreadId ||
+          target.replyPath.at(-3) !== caller.id ||
+          !manager?.peerReceipts?.some(
+            (r) =>
+              r.messageId === flight.messageId &&
+              r.senderThreadId === input.creatorThreadId &&
+              r.refusal === undefined &&
+              r.text.startsWith(answerPrefix),
+          ))
+      )
+        return yield* denied;
+      const managerRecovered =
+        manager?.inFlight != null && manager.recoveredRequestId === manager.inFlight.messageId;
+      const adopted = manager?.inFlight?.replyPath;
+      if (
+        repeated &&
+        (!adopted ||
+          adopted.length !== target.replyPath.length - 1 ||
+          !adopted.every((id, index) => id === target.replyPath[index]))
+      )
+        return yield* denied;
+      if (
+        repeated &&
+        ((!answer && !isContinuation(target.message)) ||
+          !assignment ||
+          !manager ||
+          !isActivePlacement(manager) ||
+          manager.queuedSends.length ||
+          flight?.noResult ||
+          flight?.answeredPeerMessageId ||
+          manager.inFlight?.replyTo !== input.creatorThreadId ||
+          target.replyPath.at(relay ? -4 : -2) !== target.threadId ||
+          target.replyPath.at(relay ? -5 : -3) !== caller.id)
+      )
+        return yield* denied;
+      // Without a recovered delivery, a bounded observation on a verified report
+      // is information only. Never turn it into a new assignment or a resume.
+      const observation =
+        observed && bound && !!target.adoptedMessageId && !relay && !managerRecovered;
+      const observationText = () =>
+        assignmentAnswer(target.message.slice(resumeAssignment.length).trim());
+      const record = Option.getOrNull(yield* remote.get(target.threadId));
+      const thread = Option.getOrNull(yield* snapshots.getThreadShellById(target.threadId));
+      if (record) {
+        if (
+          thread ||
+          record.homeProjectId !== project.id ||
+          record.creatorThreadId !== caller.id ||
+          record.manager ||
+          (record.state !== "open" && record.state !== "settled")
+        )
+          return yield* denied;
+        const shell = yield* machines
+          .shell(record.machineId, { fresh: true })
+          .pipe(
+            Effect.mapError((error) =>
+              opFailed(
+                couldNotCheck(
+                  record.title,
+                  `Could not reach ${record.machineLabel}: ${error.detail}`,
+                ),
+                true,
+              ),
+            ),
+          );
+        const worker = shell.threads.find(
+          (t) => t.id === record.threadId && t.projectId === record.peerProjectId,
+        );
+        const workspace = shell.projects.find((p) => p.id === record.peerProjectId);
+        if (
+          !worker ||
+          !workspace ||
+          worker.archivedAt ||
+          worker.pinnedAt ||
+          workspace.assistant?.coordinatorThreadId === worker.id ||
+          worker.createdAt !== (record.peerCreatedAt ?? record.createdAt)
+        )
+          return yield* denied;
+        const halt = sessionHalt(worker);
+        if (halt)
+          return yield* opFailed(
+            haltDetail(halt, record.title, record.machineLabel) + " Nothing was sent.",
+            true,
+          );
+        if (assignment && (worker.hasPendingApprovals || worker.hasPendingUserInput))
+          return yield* awaiting(record.title);
+        // An answer to a settled worker, or to one that moved on to later work,
+        // goes out as an ordinary message. Only the latest finished work has a
+        // revision to continue.
+        let ordinary = answer && worker.settledAt !== null;
+        if (assignment && worker.settledAt !== null && !answer)
+          return yield* settledAlready(record.title);
+        const inform = observation && record.recoveredRequestId !== assignment;
+        if (result && assignment) {
+          if (!answer && !inform && !managerRecovered && record.recoveredRequestId !== assignment)
+            return yield* nothingToResume(record.title);
+          const prior = manager?.resultPlacements?.[result];
+          if (
+            !prior ||
+            prior.threadId !== record.threadId ||
+            prior.machineId !== record.machineId ||
+            prior.peerProjectId !== record.peerProjectId ||
+            prior.createdAt !== record.createdAt ||
+            prior.peerCreatedAt !== worker.createdAt ||
+            !worker.latestTurn
+          )
+            return yield* notLatest(record.title);
+          const latest =
+            !ordinary &&
+            (yield* remote
+              .verifyRevision(
+                record,
+                {
+                  requestId: MessageId.make(assignment),
+                  turnId: worker.latestTurn.turnId,
+                  recipient: caller.id,
+                  machineId: record.machineId,
+                  projectId: worker.projectId,
+                  peerCreatedAt: worker.createdAt,
+                },
+                true,
+              )
+              .pipe(Effect.mapError((error) => opFailed(error.detail, true))));
+          if (!latest && !answer) return yield* notLatest(record.title);
+          ordinary = !latest;
+        }
+        const delivery = {
+          ...(target.assignmentContext && !answer && !inform
+            ? { assignmentContext: target.assignmentContext }
+            : {}),
+          text: inform ? observationText() : target.message,
+          sender: { id: caller.id, title: caller.title },
+          replyTo: caller.id,
+          replyPath: target.replyPath,
+          runtimeMode: record.runtimeMode,
+          receiptId: result ? attempt(result) : request.requestId,
+          ...(result && worker.latestTurn && !ordinary
+            ? { revisionOf: worker.latestTurn.turnId }
+            : {}),
+          managedOneOff: true,
+        };
+        const { queued } = yield* remote
+          .send(record, delivery)
+          .pipe(
+            Effect.mapError((error) =>
+              opFailed(error.detail, error.turnRefused === true || error.capacityDeferred === true),
+            ),
+          );
+        return { threadId: target.threadId, threadTitle: record.title, queued };
+      }
+      if (
+        !thread ||
+        thread.projectId !== project.id ||
+        thread.archivedAt ||
+        thread.pinnedAt ||
+        (yield* lineage.creatorOf(thread.id)) !== caller.id
+      )
+        return yield* denied;
+      const halt = sessionHalt(thread);
+      if (halt)
+        return yield* opFailed(haltDetail(halt, thread.title, null) + " Nothing was sent.", true);
+      if (assignment && (thread.hasPendingApprovals || thread.hasPendingUserInput))
+        return yield* awaiting(thread.title);
+      if (assignment && thread.settledAt !== null && !answer)
+        return yield* settledAlready(thread.title);
+      const createdAt = DateTime.formatIso(yield* DateTime.now);
+      const pending = Option.getOrNull(
+        yield* turns.getPendingTurnStartByThreadId({ threadId: thread.id }),
+      );
+      const idle =
+        isDeliveryIdle(thread.session, pending, createdAt) &&
+        !thread.hasPendingApprovals &&
+        !thread.hasPendingUserInput;
+      const recovered =
+        managerRecovered ||
+        (assignment && !answer && (yield* recoveredDelivery(sql, thread.id, assignment)));
+      const inform = observation && !recovered;
+      if (assignment && !answer && !inform && !recovered)
+        return yield* nothingToResume(thread.title);
+      if (
+        assignment &&
+        ((result && manager?.resultPlacements?.[result]) ||
+          // An answer is new content, so it can follow work the worker started since.
+          (answer
+            ? !(yield* reportedTurn(sql, caller.id, thread.id, assignment))
+            : pending ||
+              !idle ||
+              !(yield* completedAssignment(sql, caller.id, thread, assignment))))
+      )
+        return yield* notLatest(thread.title);
+      const queued = !!assignment || !idle;
+      const continuation = result ? attempt(`cp-managed-send:resume:${result}`) : undefined;
+      const id = queued
+        ? agentSendId(thread.id, continuation ? `managed-v2:${continuation}` : request.requestId)
+        : `agent-message:${thread.id}:${request.requestId}`;
+      const message = {
+        messageId: MessageId.make(id),
+        text: inform ? observationText() : target.message,
+        attachments: [],
+        source: {
+          kind: "agent" as const,
+          threadId: caller.id,
+          threadTitle: caller.title,
+          replyPath: target.replyPath,
+          ...(!answer && !inform
+            ? {
+                replyTo: caller.id,
+                assignmentFollowUp: true as const,
+                ...(target.assignmentContext
+                  ? { assignmentContext: target.assignmentContext }
+                  : {}),
+              }
+            : {}),
+        },
+      };
+      const base = {
+        commandId: CommandId.make(continuation ?? id),
+        threadId: thread.id,
+        createdAt,
+      };
+      const dispatch = engine
+        .dispatch(
+          queued
+            ? { ...base, type: "thread.message.user.append", message }
+            : {
+                ...base,
+                type: "thread.turn.start",
+                message: { ...message, role: "user" },
+                runtimeMode: thread.runtimeMode,
+                interactionMode: thread.interactionMode,
+              },
+        )
+        .pipe(
+          Effect.mapError((error) =>
+            opFailed(
+              error.message,
+              error._tag === "AgentCapacityDeferred" ||
+                error._tag === "OrchestrationCommandInvariantError",
+            ),
+          ),
+        );
+      if (answer || inform) {
+        yield* dispatch.pipe(
+          Effect.provideService(PlacedManagerAuthority, {
+            validate: authority.validate.pipe(
+              Effect.map((validated) => ({ ...validated, answerCommand: base.commandId })),
+            ),
+          }),
+        );
+      } else yield* dispatch;
+      return { threadId: thread.id, threadTitle: thread.title, queued };
+    });
+    return runManagerOperation(handlers, input.operation, send).pipe(
+      Effect.provideService(PlacedManagerAuthority, authority),
+      Effect.mapError((error) =>
+        opFailed(error.message, "unsent" in error && error.unsent === true),
+      ),
+    );
+  };
+});
+
+export const PlacedManagerRpcLive = Layer.effect(PlacedManagerRpc, makePlacedManagerRpc).pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      AgentLineage.layer,
+      ProjectionTurnRepositoryLive,
+      ProjectionThreadMessageRepositoryLive,
+      ProjectionProjectRepositoryLive,
+    ),
+  ),
+);
+
+export const AgentCreateLockLive = Layer.effect(
+  AgentCreateLock,
+  Semaphore.make(1).pipe(Effect.map((lock) => ({ lock, active: new Set<string>() }))),
+);

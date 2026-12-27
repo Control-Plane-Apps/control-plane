@@ -1,10 +1,11 @@
 import {
   desktopProfileDirs,
   type FileIdentity,
+  type HomeResolution,
   resolveHomeSync,
   selectDesktopProfileDir,
-} from "@t3tools/shared/home";
-import { fromLenientJson } from "@t3tools/shared/schemaJson";
+} from "@cp/shared/home";
+import { fromLenientJson } from "@cp/shared/schemaJson";
 import * as Schema from "effect/Schema";
 
 import {
@@ -17,6 +18,8 @@ import {
 import { resolveDesktopStateDir, type JoinPath } from "./DesktopStatePaths.ts";
 
 interface EarlyDesktopSettingsInput {
+  readonly settingsPath?: string | undefined;
+  readonly preparedHome?: HomeResolution | undefined;
   readonly env: NodeJS.ProcessEnv;
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
@@ -75,26 +78,32 @@ export function resolveDesktopChromiumUserDataPath(input: {
 // same home resolver synchronously.
 function resolveEarlyDesktopSettingsPath(input: EarlyDesktopSettingsInput): string {
   const isDevelopment = isDesktopDevelopmentEnvironment(input.env);
-  const home = resolveHomeSync(
-    {
-      homeDirectory: input.homeDirectory,
-      join: input.joinPath,
-      env: { CPLANE_HOME: input.env.CPLANE_HOME, T3CODE_HOME: input.env.T3CODE_HOME },
-      variant: isDevelopment ? "dev" : "userdata",
-    },
-    {
-      exists: input.pathExists,
-      isSymbolicLink: input.isSymbolicLink,
-      fileIdentity: input.fileIdentity,
-      readFileString: (path) => {
-        try {
-          return input.readFileString(path);
-        } catch {
-          return undefined;
-        }
+  const home =
+    input.preparedHome ??
+    resolveHomeSync(
+      {
+        homeDirectory: input.homeDirectory,
+        join: input.joinPath,
+        env: {
+          CP_HOME: input.env.CP_HOME,
+          CPLANE_HOME: input.env.CPLANE_HOME,
+          T3CODE_HOME: input.env.T3CODE_HOME,
+        },
+        variant: isDevelopment ? "dev" : "userdata",
       },
-    },
-  );
+      {
+        exists: input.pathExists,
+        isSymbolicLink: input.isSymbolicLink,
+        fileIdentity: input.fileIdentity,
+        readFileString: (path) => {
+          try {
+            return input.readFileString(path);
+          } catch {
+            return undefined;
+          }
+        },
+      },
+    );
   const stateDir = resolveDesktopStateDir({ home, isDevelopment, joinPath: input.joinPath });
   return input.joinPath(stateDir, "desktop-settings.json");
 }
@@ -102,7 +111,7 @@ function resolveEarlyDesktopSettingsPath(input: EarlyDesktopSettingsInput): stri
 export function resolveEarlyLinuxPasswordStorePreference(
   input: EarlyDesktopSettingsInput,
 ): LinuxPasswordStorePreference {
-  const settingsPath = resolveEarlyDesktopSettingsPath(input);
+  const settingsPath = input.settingsPath ?? resolveEarlyDesktopSettingsPath(input);
   try {
     const parsed = decodeEarlyDesktopSettingsJson(input.readFileString(settingsPath));
     return normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore);

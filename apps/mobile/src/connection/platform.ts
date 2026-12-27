@@ -5,15 +5,18 @@ import {
   PrimaryEnvironmentAuth,
   RelayDeviceIdentity,
   SshEnvironmentGateway,
-} from "@t3tools/client-runtime/platform";
+} from "@cp/client-runtime/platform";
 import {
   ConnectionBlockedError,
   ConnectionTransientError,
   Connectivity,
   Wakeups,
-} from "@t3tools/client-runtime/connection";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
-import { AuthStandardClientScopes } from "@t3tools/contracts";
+} from "@cp/client-runtime/connection";
+import {
+  awaitManagedRelaySessionReady,
+  managedRelayAccountChanges,
+} from "@cp/client-runtime/relay";
+import { AuthStandardClientScopes } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -161,11 +164,11 @@ const capabilitiesLayer = Layer.effectContext(
     return Context.make(
       CloudSession,
       CloudSession.of({
-        identity: Effect.sync(() =>
-          Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
+        identity: awaitManagedRelaySessionReady(appAtomRegistry).pipe(
+          Effect.map(Option.fromNullishOr),
         ),
         clerkToken: Effect.gen(function* () {
-          const session = appAtomRegistry.get(managedRelaySessionAtom);
+          const session = yield* awaitManagedRelaySessionReady(appAtomRegistry);
           if (session === null) {
             return yield* new ConnectionBlockedError({
               reason: "authentication",

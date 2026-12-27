@@ -4,10 +4,13 @@
  * Defines the provider-native session/protocol operations that `ProviderService`
  * routes to after resolving the target provider. Implementations should focus
  * on provider behavior only and avoid cross-provider orchestration concerns.
+ * When supplied, evaluate beforeDispatch after asynchronous preparation and
+ * fail on false before issuing the native operation. Keep it off the wire.
  *
  * @module ProviderAdapter
  */
 import type {
+  ProviderInstanceId,
   ApprovalRequestId,
   ProviderApprovalDecision,
   ProviderDriverKind,
@@ -21,7 +24,7 @@ import type {
   ThreadId,
   ProviderTurnStartResult,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type * as Effect from "effect/Effect";
 import type * as Stream from "effect/Stream";
 
@@ -38,6 +41,7 @@ export type ProviderCompaction<TError> =
       readonly start: (
         threadId: ThreadId,
         modelSelection?: ProviderSendTurnInput["modelSelection"],
+        beforeDispatch?: Effect.Effect<boolean>,
       ) => Effect.Effect<void, TError>;
     }
   | { readonly type: "slash-command"; readonly command: `/${string}` };
@@ -83,6 +87,8 @@ export interface ProviderAdapterShape<TError> {
    */
   readonly sendTurn: (
     input: ProviderSendTurnInput,
+    beforeDispatch?: Effect.Effect<boolean>,
+    requiredModel?: string,
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /** Omitted when this adapter does not support manual context compaction. */
@@ -114,12 +120,32 @@ export interface ProviderAdapterShape<TError> {
   /**
    * Stop one provider session.
    */
-  readonly stopSession: (threadId: ThreadId) => Effect.Effect<void, TError>;
+  readonly stopSession: (
+    threadId: ThreadId,
+    reason?: "rotation",
+    beforeDispatch?: Effect.Effect<boolean>,
+  ) => Effect.Effect<void, TError>;
 
   /**
    * List currently active provider sessions for this adapter.
    */
   readonly listSessions: () => Effect.Effect<ReadonlyArray<ProviderSession>>;
+
+  /** This instance verifies the assignment inside its serialized sendTurn, through native dispatch. */
+  readonly verifiesAssignedModelAtDispatch?: ProviderInstanceId;
+
+  /** Only a live provider acknowledgement qualifies. Never echo the requested selection. */
+  readonly confirmedModel?: (threadId: ThreadId) => Effect.Effect<
+    | string
+    | {
+        readonly model: string;
+        readonly instanceId: ProviderInstanceId;
+        readonly isCurrent: () => boolean;
+        readonly acceptsSelection?: (value: string) => boolean;
+      }
+    | undefined,
+    TError
+  >;
 
   /**
    * Check whether this adapter owns an active session id.

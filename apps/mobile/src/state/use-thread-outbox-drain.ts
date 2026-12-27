@@ -1,17 +1,18 @@
+import { finishDecisionDelivery } from "./decision-delivery";
 import { useAtomValue } from "@effect/atom-react";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/shell";
+import type { AtomCommandResult } from "@cp/client-runtime/state/runtime";
 import {
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type MessageId,
-} from "@t3tools/contracts";
-import { buildTemporaryWorktreeBranchName } from "@t3tools/shared/git";
+} from "@cp/contracts";
+import { buildTemporaryWorktreeBranchName } from "@cp/shared/git";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -193,6 +194,7 @@ export async function completeQueuedMessageDelivery(
   queuedMessage: QueuedThreadMessage,
   deliveryRevision: number,
 ): Promise<"removed" | "edited" | "failed"> {
+  finishDecisionDelivery(queuedMessage, true);
   try {
     await removeDeliveredCloudQueuedMessage(queuedMessage).catch((error) => {
       console.warn("[thread-outbox] could not update sign-out snapshot after delivery", {
@@ -390,6 +392,7 @@ export async function restoreRejectedQueuedMessage(
       stampRecoveryDraftProject(queuedMessage, draftKey);
       await mergeComposerDraftContent(draftKey, {
         text: queuedMessage.text,
+        quietRevision: queuedMessage.quietRevision,
         context: queuedMessage.context,
         attachments: queuedMessage.attachments,
       });
@@ -804,6 +807,9 @@ export function useThreadOutboxDrain(): void {
         input: {
           commandId: queuedMessage.commandId,
           threadId: queuedMessage.threadId,
+          ...(queuedMessage.quietRevision !== undefined
+            ? { quietRevision: queuedMessage.quietRevision }
+            : {}),
           message: {
             messageId: queuedMessage.messageId,
             role: "user",

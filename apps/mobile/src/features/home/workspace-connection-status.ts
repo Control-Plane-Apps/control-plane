@@ -22,6 +22,9 @@ function workspaceConnectionStatusLabel(state: WorkspaceState): string {
   // https://... timed out after 10000ms"). The title only names what is
   // unreachable; tapping it opens the environment list, which shows the detail.
   if (state.failedEnvironments.length === 1) {
+    if (state.failedEnvironments[0]!.signInEnded) {
+      return `${state.failedEnvironments[0]!.environmentLabel} needs pairing again`;
+    }
     return `${state.failedEnvironments[0]!.environmentLabel} unreachable`;
   }
   if (state.failedEnvironments.length > 1) {
@@ -52,4 +55,15 @@ export function workspaceConnectionStatusPresentation(
       state.connectionError === null &&
       (state.connectingEnvironments.length > 0 || state.hasPendingShellSnapshot),
   };
+}
+
+// Retrying environments carry their last error through backoff. Only blocked
+// connections need attention before the foreground grace period expires.
+export function shouldShowWorkspaceStatusImmediately(state: WorkspaceState): boolean {
+  return (
+    state.networkStatus === "offline" ||
+    state.failedEnvironments.some(
+      ({ connectionState }) => connectionState === "error" || connectionState === "unsupported",
+    )
+  );
 }

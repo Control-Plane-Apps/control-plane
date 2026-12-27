@@ -6,7 +6,7 @@ import { useAssistantDialogStore } from "./assistantDialogStore";
 const NewProjectDialog = lazy(() => import("./NewProjectDialog"));
 const DeleteProjectDialog = lazy(() => import("./DeleteProjectDialog"));
 
-/** Renders the open Project dialog (New Project, Convert, Delete). */
+/** Renders the open Project dialog (New Project, Delete). */
 export function AssistantDialogsHost() {
   const request = useAssistantDialogStore((state) => state.request);
   const close = useAssistantDialogStore((state) => state.close);
@@ -21,11 +21,7 @@ export function AssistantDialogsHost() {
         />
       ) : (
         <NewProjectDialog
-          key={
-            request.kind === "convert"
-              ? `convert:${request.projectRef.environmentId}:${request.projectRef.projectId}`
-              : `new:${request.environmentId ?? ""}`
-          }
+          key={`new:${request.environmentId ?? ""}`}
           request={request}
           onClose={close}
         />

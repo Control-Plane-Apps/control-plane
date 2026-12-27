@@ -1,10 +1,10 @@
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   type DesktopPendingSnapShot,
   EnvironmentId,
   ProjectId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
@@ -46,6 +46,7 @@ const projectRef = scopeProjectRef(environmentId, ProjectId.make("snap-shot-proj
 
 beforeEach(() => {
   storage.clear();
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 208, height: 112, close: vi.fn() }));
   vi.stubGlobal("localStorage", storage);
   useComposerDraftStore.setState({
     draftsByThreadKey: {},

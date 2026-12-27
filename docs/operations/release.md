@@ -1,8 +1,10 @@
 # Release Checklist
 
-> For maintainers. Using T3 Code? See [docs/user](../user/).
+> For maintainers. Using Control Plane? See [docs/user](../user/).
 
-This document covers the unified release workflow for stable and nightly desktop releases.
+For signed Control Plane Mac builds, follow the [fork release instructions](../../README.md).
+
+This document covers the upstream T3 Code release workflow for stable and nightly desktop releases.
 
 ## What the workflow does
 

@@ -1,4 +1,4 @@
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { create } from "zustand";
 import { useEffect, useMemo } from "react";
 

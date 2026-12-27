@@ -1,13 +1,8 @@
+import * as StatusModelReactor from "./orchestration/StatusModelReactor.ts";
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeHttp from "node:http";
 
-import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import {
-  EnvironmentHttpApi,
-  ProviderDriverKind,
-  type RepositoryIdentity,
-} from "@t3tools/contracts";
+import { EnvironmentHttpApi, ProviderDriverKind, type RepositoryIdentity } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -30,7 +25,7 @@ import {
   browserApiCorsLayer,
   httpCompressionLayer,
 } from "./http.ts";
-import { guardHttpResponseWriteErrors } from "./httpResponseErrorGuard.ts";
+import * as EnvironmentHttpServer from "./environmentHttpServer.ts";
 import { fixPath } from "./os-jank.ts";
 import { websocketRpcRouteLayer } from "./ws.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
@@ -79,6 +74,7 @@ import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
+import * as QuietThreadReactor from "./orchestration/QuietThreadReactor.ts";
 import { OrchestrationReactorLive } from "./orchestration/Layers/OrchestrationReactor.ts";
 import { RuntimeReceiptBusLive } from "./orchestration/Layers/RuntimeReceiptBus.ts";
 import { ProviderRuntimeIngestionLive } from "./orchestration/Layers/ProviderRuntimeIngestion.ts";
@@ -86,6 +82,8 @@ import { ProviderCommandReactorLive } from "./orchestration/Layers/ProviderComma
 import { CheckpointReactorLive } from "./orchestration/Layers/CheckpointReactor.ts";
 import { ThreadDeletionReactorLive } from "./orchestration/Layers/ThreadDeletionReactor.ts";
 import * as ThreadSettlementReactor from "./orchestration/ThreadSettlementReactor.ts";
+import { admissionLayer } from "./agentMachines/admission.ts";
+import { ManagerPhaseTurnoverLive } from "./orchestration/managerPhaseTurnover.ts";
 import { AgentMachineLinkRenewalLive, AgentMachinesLive } from "./agentMachines/AgentMachines.ts";
 import { RemoteAgentBridgeLive } from "./agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgentsLive } from "./agentMachines/RemoteAgents.ts";
@@ -96,6 +94,7 @@ import { TaskAuthorityLive } from "./reach/TaskAuthorityLive.ts";
 import { ProjectCoordinatorMoveLive } from "./reach/ProjectCoordinatorMove.ts";
 import { AssistantHomeLive } from "./reach/AssistantHome.ts";
 import { AssistantNeedsYouLive } from "./reach/AssistantNeedsYou.ts";
+import { PlacedManagerRpcLive, AgentCreateLockLive } from "./reach/placedManagerHost.ts";
 import { reachRouteLayer } from "./reach/route.ts";
 import { linkTokenRouteLayer } from "./agentMachines/linkTokenRoute.ts";
 import * as AgentCompletionReactor from "./orchestration/AgentCompletionReactor.ts";
@@ -109,6 +108,7 @@ import * as ScheduleService from "./schedules/ScheduleService.ts";
 import * as TaskSync from "./taskSync/TaskSyncService.ts";
 import { scheduleFireRouteLayer } from "./schedules/fireRoute.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import { DatabaseRetentionLive } from "./persistence/DatabaseRetention.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
 import * as ThreadPullRequestReactor from "./orchestration/ThreadPullRequestReactor.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
@@ -175,10 +175,10 @@ import {
   persistServerRuntimeState,
 } from "./serverRuntimeState.ts";
 import { orchestrationHttpApiLayer } from "./orchestration/http.ts";
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import * as NetService from "@t3tools/shared/Net";
-import * as RelayClient from "@t3tools/shared/relayClient";
-import { disableTailscaleServe, ensureTailscaleServe } from "@t3tools/tailscale";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import * as NetService from "@cp/shared/Net";
+import * as RelayClient from "@cp/shared/relayClient";
+import { disableTailscaleServe, ensureTailscaleServe } from "@cp/tailscale";
 import { forkParked, ServerActivation } from "./serverActivation.ts";
 
 // MCP handoff thread IDs include escaped provenance and can exceed find-my-way's
@@ -250,7 +250,7 @@ const RelayClientLive = Layer.unwrap(
 const HttpServerLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    return NodeHttpServer.layer(() => guardHttpResponseWriteErrors(NodeHttp.createServer()), {
+    return EnvironmentHttpServer.layer({
       host: config.host ?? "127.0.0.1",
       port: config.port,
       gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
@@ -269,6 +269,7 @@ const PlatformServicesLive = NodeServices.layer;
 
 const BaseReactorLayerLive = Layer.empty.pipe(
   Layer.provideMerge(OrchestrationReactorLive),
+  Layer.provideMerge(Layer.merge(QuietThreadReactor.layer, StatusModelReactor.layer)),
   Layer.provideMerge(ProviderRuntimeIngestionLive),
   Layer.provideMerge(ProviderCommandReactorLive),
   Layer.provideMerge(CheckpointReactorLive),
@@ -290,7 +291,11 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       MemoryLedgerSyncLive.pipe(Layer.provide(MemoryLedger.layer)),
     ).pipe(
       Layer.provideMerge(ReachLive),
-      Layer.provideMerge(AgentMachinesLive.pipe(Layer.provide(ServerSecretStore.layer))),
+      Layer.provideMerge(
+        AgentMachinesLive.pipe(
+          Layer.provide(Layer.mergeAll(ServerSecretStore.layer, ManagerPhaseTurnoverLive)),
+        ),
+      ),
     ),
   ),
   Layer.provideMerge(AgentCompletionReactor.layer),
@@ -306,13 +311,14 @@ const BaseReactorLayerLive = Layer.empty.pipe(
       ? AgentAwarenessRelay.layer.pipe(Layer.provide(ServerSecretStore.layer))
       : AgentAwarenessRelay.layerDisabled,
   ),
-  Layer.provideMerge(RuntimeReceiptBusLive),
 );
 
 // Pipe arity tops out at 20 steps; Task Sync rides one more. Commitment
 // rollover sits above it so it can read Task Sync's week start.
 const ReactorLayerLive = BaseReactorLayerLive.pipe(
+  Layer.provideMerge(RuntimeReceiptBusLive),
   Layer.provideMerge(PushNotifier.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+  Layer.provideMerge(DatabaseRetentionLive),
   Layer.provideMerge(TaskCommitmentRollover.layer),
   Layer.provideMerge(TaskSync.layer),
 );
@@ -552,7 +558,6 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(AntigravityInstallationRefreshLive),
   Layer.provideMerge(ProviderAuthServiceLive),
   // Core Services
-  Layer.provideMerge(ServerSettingsLayerLive),
   Layer.provideMerge(CheckpointingLayerLive),
   // `GitHubCli` is the registry's own instance, exposed because the asset route fetches
   // GitHub-hosted pull request media with the repository's credential.
@@ -562,6 +567,9 @@ const RuntimeCoreDependenciesLive = ReactorLayerLive.pipe(
   Layer.provideMerge(GitLayerLive),
   Layer.provideMerge(VcsLayerLive),
   Layer.provideMerge(ProviderRuntimeLayerLive),
+  // The snapshot query and command engine capture link settings at construction.
+  Layer.provideMerge(ServerSettingsLayerLive),
+  Layer.provideMerge(admissionLayer),
   Layer.provideMerge(Layer.mergeAll(TerminalLayerLive, PreviewLayerLive, DeviceLayerLive)),
   Layer.provideMerge(PersistenceLayerLive),
   // Both read a user-owned file out of the state directory and stream changes
@@ -645,8 +653,8 @@ export const makeRoutesLayer = Layer.mergeAll(
     assetRouteLayer,
     attachmentUploadRouteLayer,
     scheduleFireRouteLayer,
-    reachRouteLayer,
-    linkTokenRouteLayer,
+    reachRouteLayer.pipe(Layer.provide(PlacedManagerRpcLive)),
+    linkTokenRouteLayer.pipe(Layer.provide(PersistenceLayerLive)),
     pushDevicesRouteLayer,
     pushActionRouteLayer,
     deviceHubProxyRouteLayer,
@@ -655,6 +663,7 @@ export const makeRoutesLayer = Layer.mergeAll(
   ),
   McpHttpServer.layer.pipe(Layer.provide(McpSessionRegistry.layer)),
 ).pipe(
+  Layer.provide(AgentCreateLockLive),
   // Both transports consume the same service instance, so caches single-flight across clients
   // and mutations observed on WebSocket invalidate patches subsequently read over HTTP.
   Layer.provide(PullRequestServiceLive),
@@ -685,6 +694,7 @@ const makeServerLayer = Layer.unwrap(
         yield* HttpServer.HttpServer;
         const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
         yield* startup.markHttpListening;
+        config.markDesktopServiceReady?.();
       }),
     );
     const runtimeStateLayer = Layer.effectDiscard(

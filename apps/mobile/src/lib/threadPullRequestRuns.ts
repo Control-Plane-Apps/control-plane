@@ -1,11 +1,11 @@
-import { parseChangeRequestUrl, siblingPullRequestUrl } from "@t3tools/shared/changeRequestUrl";
+import { parseChangeRequestUrl, siblingPullRequestUrl } from "@cp/shared/changeRequestUrl";
 import {
   nativeMarkdownDocumentRuns,
   type NativeMarkdownTextRun,
-} from "@t3tools/mobile-markdown-text/markdown";
+} from "@cp/mobile-markdown-text/markdown";
 
 import type { MarkdownNode } from "react-native-nitro-markdown/headless";
-import type { SelectableMarkdownSkill } from "@t3tools/mobile-markdown-text/types";
+import type { SelectableMarkdownSkill } from "@cp/mobile-markdown-text/types";
 
 const supportedNodes = new Set<MarkdownNode["type"]>([
   "paragraph",

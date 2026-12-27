@@ -1,9 +1,10 @@
 import type { ReplyContext } from "./replyContextStore";
+import { MOBILE_RADII } from "../../lib/typography";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { useAtomValue } from "@effect/atom-react";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
-import { pastedTextDisposition, replaceTextSelection } from "@t3tools/client-runtime/text-paste";
+import { clampFileAttachmentUploadBytes } from "@cp/client-runtime/state/attachments";
+import { pastedTextDisposition, replaceTextSelection } from "@cp/client-runtime/text-paste";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
@@ -15,12 +16,12 @@ import {
   type RuntimeMode,
   type ServerConfig as T3ServerConfig,
   type UsageLimitsReport,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   collectProviderUsageLimits,
   hasProviderUsageLimits,
   isUsageLimitsCommand,
-} from "@t3tools/shared/usageLimits";
+} from "@cp/shared/usageLimits";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import {
   StackActions,
@@ -73,7 +74,7 @@ import {
 } from "../../state/use-composer-drafts";
 import type { ComposerDocumentAttachment } from "../../lib/composerContext";
 import { useProject } from "../../state/entities";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
 
 import { AppText as Text } from "../../components/AppText";
 import { ComposerAttachmentButton } from "../../components/ComposerAttachmentButton";
@@ -126,21 +127,15 @@ import {
   type NavigationWithFinishTransitioning,
 } from "./use-thread-settings-sheet-presentation";
 
-/**
- * Height of the collapsed composer (pill + vertical padding, excluding safe-area inset).
- * Exported so the parent can compute feed overlap / content insets.
- */
-export const COMPOSER_COLLAPSED_CHROME = 60;
+import { COMPOSER_COLLAPSED_TOP_PADDING, COMPOSER_EXPANDED_TOP_PADDING } from "./composerChrome";
 
-/**
- * Height of the expanded composer (card + toolbar + vertical padding, excluding safe-area inset).
- * Used by the parent to compute the larger feed bottom inset when the composer is focused.
- */
-export const COMPOSER_EXPANDED_CHROME = 156;
+export { COMPOSER_COLLAPSED_CHROME, COMPOSER_EXPANDED_CHROME } from "./composerChrome";
 
 export interface ThreadComposerProps {
   readonly approvalPanel?: ReactNode;
   readonly replyBar?: ReactNode;
+  /** Takes the resting iPhone pill's placeholder slot, e.g. the Reconnecting line. */
+  readonly placeholderAccessory?: ReactNode;
   readonly draftMessage: string;
   readonly draftAttachments: ReadonlyArray<DraftComposerAttachment>;
   readonly placeholder: string;
@@ -226,7 +221,6 @@ export function ComposerSurface(props: {
   readonly style: ViewStyle;
   /** Morphs between the compact and expanded composer layouts. */
   readonly animateLayout?: boolean;
-  readonly solid?: boolean;
 }) {
   const colors = useUniwindTheme();
   const targetBorderRadius =
@@ -250,9 +244,7 @@ export function ComposerSurface(props: {
   // clip leaves the glass and content at their final height on the first frame.
   return (
     <Animated.View
-      className={
-        Platform.OS === "android" ? undefined : "shadow-[0_6px_28px] shadow-adaptive-black-a15-a35"
-      }
+      className={Platform.OS === "android" ? undefined : "shadow-[0_6px_24px] shadow-card-shadow"}
       layout={layoutTransition}
       style={[
         animatedShapeStyle,
@@ -261,31 +253,24 @@ export function ComposerSurface(props: {
         },
       ]}
     >
-      {props.solid ? (
-        <View
-          pointerEvents="none"
-          className="absolute inset-0 rounded-[24px] border border-border bg-composer-surface"
-        />
-      ) : (
-        <AnimatedGlassSurface
-          chrome="none"
-          fallbackColor={
-            Platform.OS === "android" ? colors["--color-composer-surface"] : colors["--color-card"]
-          }
-          fallbackClassName={
-            Platform.OS === "android" ? "border border-composer-border" : "border border-border"
-          }
-          glassEffectStyle="regular"
-          // The composer is a passive material containing interactive controls.
-          // Keep native glass out of the interactive content's layout path.
-          pointerEvents="none"
-          tintColor="transparent"
-          layout={layoutTransition}
-          style={[{ position: "absolute", inset: 0 }, animatedShapeStyle]}
-        >
-          {null}
-        </AnimatedGlassSurface>
-      )}
+      <AnimatedGlassSurface
+        chrome="none"
+        fallbackColor={
+          Platform.OS === "android" ? colors["--color-composer-surface"] : colors["--color-card"]
+        }
+        fallbackClassName={
+          Platform.OS === "android" ? "border border-composer-border" : "border border-border"
+        }
+        glassEffectStyle="regular"
+        // The composer is a passive material containing interactive controls.
+        // Keep native glass out of the interactive content's layout path.
+        pointerEvents="none"
+        tintColor="transparent"
+        layout={layoutTransition}
+        style={[{ position: "absolute", inset: 0 }, animatedShapeStyle]}
+      >
+        {null}
+      </AnimatedGlassSurface>
       <Animated.View
         collapsable={false}
         layout={layoutTransition}
@@ -303,7 +288,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const composerPanel = materialTheme["--color-composer-panel"];
   const navigation = useNavigation<NativeStackNavigationProp<ReactNavigation.RootParamList>>();
   const foregroundColor = useUniwindTheme()["--color-foreground"];
-  const bodyText = useScaledTextRole("body");
+  const bodyText = useScaledTextRole("message");
   const fallbackInputRef = useRef<ComposerEditorHandle>(null);
   const inputRef = props.editorRef ?? fallbackInputRef;
   const routeFocused = useIsFocused();
@@ -451,11 +436,19 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
   const { height: windowHeight } = useWindowDimensions();
   const [contentHeight, setContentHeight] = useState(0);
   const phoneEditorHeight = Math.min(
-    Math.max(bodyText.lineHeight * 2, contentHeight),
+    Math.max(bodyText.lineHeight, contentHeight),
     bodyText.lineHeight * 7,
     windowHeight / 3,
   );
-  const showsToolbarLayout = phoneComposer || isExpanded;
+  // iPhone rests as a one-line pill and opens into the card while writing, holding a draft, or
+  // carrying a reply or approval that the fixed-height pill would clip.
+  const showsToolbarLayout =
+    isExpanded ||
+    (phoneComposer && (hasContent || props.replyBar != null || props.approvalPanel != null));
+  const phonePill = phoneComposer && !showsToolbarLayout;
+  const composerTopPadding = isExpanded
+    ? COMPOSER_EXPANDED_TOP_PADDING
+    : COMPOSER_COLLAPSED_TOP_PADDING;
   const showsCompactDictation = isVoiceInputPresented && !showsToolbarLayout;
   const isToolbarVisible = showsToolbarLayout || isVoiceInputPresented;
   const attachmentBlockReason = composerAttachmentUploadBlockReason({
@@ -683,9 +676,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
 
   return (
     <Animated.View
-      className="px-[12px]"
       style={{
-        paddingTop: isExpanded ? 8 : 6,
+        paddingHorizontal: phonePill ? 20 : 12,
+        paddingTop: composerTopPadding,
         paddingBottom: (props.bottomInset ?? 0) + (phoneComposer ? 0 : isExpanded ? 8 : 6),
         backgroundColor:
           Platform.OS === "android" ? themeColorWithAlpha(composerPanel, 1) : undefined,
@@ -694,14 +687,32 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
       {/* The backdrop gradient lives on a plain View: Reanimated's Animated.View
           silently drops experimental_backgroundImage on Android, which left this
           strip fully transparent and the feed text legible through the composer. */}
-      <View
-        className={
-          Platform.OS === "android"
-            ? "hidden"
-            : "absolute inset-0 bg-linear-to-b from-screen/0 via-screen/60 to-screen/90"
-        }
-        pointerEvents="none"
-      />
+      {phoneComposer ? (
+        // Board Scroll-Spec: nothing shows behind the composer or the tabs under it. Solid
+        // page color from the composer's middle to the bottom edge, with a 40pt fade that
+        // starts 16pt above the composer.
+        <>
+          <View
+            className="absolute inset-x-0 bg-linear-to-b from-screen/0 to-screen"
+            pointerEvents="none"
+            style={{ top: composerTopPadding - 16, height: 40 }}
+          />
+          <View
+            className="absolute inset-x-0 bottom-0 bg-screen"
+            pointerEvents="none"
+            style={{ top: composerTopPadding + 24 }}
+          />
+        </>
+      ) : (
+        <View
+          className={
+            Platform.OS === "android"
+              ? "hidden"
+              : "absolute inset-0 bg-linear-to-b from-screen/0 via-screen/95 to-screen"
+          }
+          pointerEvents="none"
+        />
+      )}
       <Animated.View
         className="relative w-full self-center"
         style={{ maxWidth: props.contentMaxWidth }}
@@ -727,23 +738,30 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
         ) : null}
 
         <ComposerSurface
-          solid={phoneComposer}
           style={
             showsToolbarLayout
               ? {
-                  borderRadius: phoneComposer ? 24 : 26,
-                  minHeight: phoneComposer ? 88 : 140,
+                  borderRadius: phoneComposer ? MOBILE_RADII.card : 26,
+                  minHeight: phoneComposer ? undefined : 140,
                   overflow: "hidden" as const,
-                  paddingBottom: phoneComposer ? 12 : 6,
-                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 12 : 14,
+                  paddingBottom: phoneComposer ? 10 : 6,
+                  paddingTop: props.approvalPanel || props.replyBar ? 0 : phoneComposer ? 15 : 14,
                 }
-              : {
-                  // Keep the numeric radius close to the expanded card so the
-                  // shape morph stays bounded while rendering as a capsule.
-                  borderRadius: 27,
-                  overflow: "hidden" as const,
-                  paddingVertical: 2,
-                }
+              : phonePill
+                ? {
+                    borderRadius: MOBILE_RADII.composer,
+                    height: MOBILE_RADII.composer * 2,
+                    justifyContent: "center" as const,
+                    overflow: "hidden" as const,
+                    paddingHorizontal: 4,
+                  }
+                : {
+                    // Keep the numeric radius close to the expanded card so the
+                    // shape morph stays bounded while rendering as a capsule.
+                    borderRadius: 27,
+                    overflow: "hidden" as const,
+                    paddingVertical: 2,
+                  }
           }
         >
           {props.replyBar}
@@ -791,7 +809,11 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             ) : null}
             <Animated.View
               className={showsToolbarLayout ? undefined : "min-w-0 flex-1 px-[4px]"}
-              style={showsToolbarLayout ? { paddingHorizontal: 14 } : undefined}
+              style={
+                showsToolbarLayout
+                  ? { paddingLeft: phoneComposer ? 18 : 14, paddingRight: phoneComposer ? 18 : 14 }
+                  : undefined
+              }
               layout={COMPOSER_LAYOUT_TRANSITION}
             >
               <ComposerEditor
@@ -819,6 +841,12 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 selection={composerMenu.selection}
                 onChangeText={props.onChangeDraftMessage}
                 onSelectionChange={composerMenu.onSelectionChange}
+                maxFilePasteBytes={
+                  props.serverConfig?.environment.capabilities.attachmentUploads
+                    ? props.serverConfig.environment.capabilities.fileAttachments?.maxUploadBytes
+                    : undefined
+                }
+                onPasteFiles={(documents) => void props.onPickDraftMedia({ documents })}
                 onPasteImages={(uris) => void props.onPickDraftMedia({ uris })}
                 onPasteText={(paste) => {
                   const insertPaste = () => {
@@ -890,7 +918,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   }
                   insertPaste();
                 }}
-                placeholder={props.placeholder}
+                // The native editor only aligns left; the resting pill centers its own placeholder.
+                placeholder={phonePill ? undefined : props.placeholder}
                 onFocus={handleFocus}
                 onBlur={handleBlur}
                 onSubmit={handleSend}
@@ -901,23 +930,37 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                 singleLineCentered={!showsToolbarLayout}
                 contentInsetVertical={showsToolbarLayout || Platform.OS === "android" ? 0 : 6}
                 style={
-                  phoneComposer
-                    ? { height: phoneEditorHeight }
-                    : showsToolbarLayout
-                      ? {
-                          minHeight: 72,
-                          maxHeight: 160,
-                          paddingVertical: 4,
-                        }
-                      : {
-                          height: 36,
-                        }
+                  phonePill
+                    ? { height: 36 }
+                    : phoneComposer
+                      ? { height: phoneEditorHeight }
+                      : showsToolbarLayout
+                        ? {
+                            minHeight: 72,
+                            maxHeight: 160,
+                            paddingVertical: 4,
+                          }
+                        : {
+                            height: 36,
+                          }
                 }
                 textStyle={{
                   ...bodyText,
                   color: foregroundColor,
                 }}
               />
+              {phonePill && props.draftMessage.length === 0 ? (
+                <View
+                  className="absolute inset-0 items-center justify-center"
+                  pointerEvents={props.placeholderAccessory ? "box-none" : "none"}
+                >
+                  {props.placeholderAccessory ?? (
+                    <Text className="text-placeholder" numberOfLines={1} style={bodyText}>
+                      {props.placeholder}
+                    </Text>
+                  )}
+                </View>
+              ) : null}
             </Animated.View>
             {!showsToolbarLayout && stripAttachments.length > 0 ? (
               <View className="flex-row gap-1 pl-1">
@@ -945,6 +988,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             {!showsToolbarLayout ? (
               <View className="flex-row items-center">
                 <ComposerDictationStartAction
+                  showUnavailable={phoneComposer}
                   state={voiceInput.state}
                   isAvailable={voiceInput.isAvailable}
                   onStart={voiceInput.start}
@@ -954,13 +998,15 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                   <ComposerActionButton
                     accessibilityLabel="Stop agent"
                     icon="stop.fill"
+                    size={phonePill ? 34 : undefined}
                     variant="primary"
                     onPress={props.onStopThread}
                   />
-                ) : (
+                ) : phonePill && !hasContent ? null : (
                   <ComposerActionButton
                     accessibilityLabel={sendBlockedReason ?? sendLabel}
                     icon="arrow.up"
+                    glyph="send"
                     variant="primary"
                     disabled={!canSend}
                     onPress={handleSend}
@@ -994,9 +1040,13 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
             >
               <ComposerToolbarRow
                 paddingBottom={0}
-                paddingHorizontal={phoneComposer ? 14 : 0}
+                paddingHorizontal={0}
                 paddingTop={0}
-                style={{ gap: 0 }}
+                style={{
+                  gap: 0,
+                  paddingLeft: phoneComposer ? 6 : 0,
+                  paddingRight: phoneComposer ? 7 : 0,
+                }}
               >
                 <ComposerDictationCancelAction
                   presentation={voicePresentation}
@@ -1023,12 +1073,9 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerInlineControl
                       accessibilityLabel="Model and reasoning settings"
                       emphasized
-                      chip={phoneComposer}
-                      label={
-                        phoneComposer && effortLabel
-                          ? `${modelLabel.replace(/^Claude /i, "")} · ${effortLabel}`
-                          : modelLabel
-                      }
+                      showChevron={!phoneComposer}
+                      label={phoneComposer ? modelLabel.replace(/^Claude /i, "") : modelLabel}
+                      detail={phoneComposer ? effortLabel : null}
                       onPress={openSettings}
                     />
                     {phoneComposer ? null : <View className="flex-1" />}
@@ -1048,6 +1095,7 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerActionButton
                       accessibilityLabel="Stop agent"
                       icon="stop.fill"
+                      size={phoneComposer ? 38 : undefined}
                       variant="primary"
                       onPress={props.onStopThread}
                     />
@@ -1055,6 +1103,8 @@ export const ThreadComposer = memo(function ThreadComposer(props: ThreadComposer
                     <ComposerActionButton
                       accessibilityLabel={sendBlockedReason ?? sendLabel}
                       icon="arrow.up"
+                      glyph="send"
+                      size={phoneComposer ? 38 : undefined}
                       variant="primary"
                       disabled={!canSend}
                       onPress={handleSend}

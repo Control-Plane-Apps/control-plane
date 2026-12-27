@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, usePreventRemove, type StaticScreenProps } from "@react-navigation/native";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { readFailureMeansMissing } from "@t3tools/client-runtime/state/assistant-flows";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
+import { readFailureMeansMissing } from "@cp/client-runtime/state/assistant-flows";
 import {
   executeAtomQuery,
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { EnvironmentId, ProjectId, type ProjectReadFileResult } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/runtime";
+import { EnvironmentId, ProjectId, type ProjectReadFileResult } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";

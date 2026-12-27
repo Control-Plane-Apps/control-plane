@@ -3,7 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import { reserveProjectReturn } from "./projectMoveReturnFence.ts";
 
 const [dbPath, projectId, moveId] = process.argv.slice(2);

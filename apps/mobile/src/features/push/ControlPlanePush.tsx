@@ -9,7 +9,7 @@ import {
   PUSH_CATEGORY_STATUS_QUESTION,
   PUSH_CATEGORY_TASK_REMINDER,
   type PushNotificationLevel,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import Constants from "expo-constants";
 import * as Notifications from "expo-notifications";
 import { AsyncResult } from "effect/unstable/reactivity";

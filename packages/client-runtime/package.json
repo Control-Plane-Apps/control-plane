@@ -1,8 +1,11 @@
 {
-  "name": "@t3tools/client-runtime",
+  "name": "@cp/client-runtime",
   "private": true,
   "type": "module",
   "exports": {
+    "./testing/s4-journey": {
+      "types": "./src/testing/s4Journey.ts"
+    },
     "./claude-plans": {
       "types": "./src/claudePlans.ts",
       "default": "./src/claudePlans.ts"
@@ -99,6 +102,10 @@
       "types": "./src/relay/index.ts",
       "default": "./src/relay/index.ts"
     },
+    "./state/coordinatorPulse": {
+      "types": "./src/state/coordinatorPulse.ts",
+      "default": "./src/state/coordinatorPulse.ts"
+    },
     "./state/statusActionSupport": {
       "types": "./src/state/statusActionSupport.ts",
       "default": "./src/state/statusActionSupport.ts"
@@ -159,6 +166,14 @@
       "types": "./src/state/preview.ts",
       "default": "./src/state/preview.ts"
     },
+    "./state/assistantSummary": {
+      "types": "./src/state/assistantSummary.ts",
+      "default": "./src/state/assistantSummary.ts"
+    },
+    "./state/projectSummary": {
+      "types": "./src/state/projectSummary.ts",
+      "default": "./src/state/projectSummary.ts"
+    },
     "./state/projects": {
       "types": "./src/state/projects.ts",
       "default": "./src/state/projects.ts"
@@ -190,6 +205,10 @@
     "./state/usage": {
       "types": "./src/state/usage.ts",
       "default": "./src/state/usage.ts"
+    },
+    "./state/fleet-resources": {
+      "types": "./src/state/fleetResources.ts",
+      "default": "./src/state/fleetResources.ts"
     },
     "./state/server": {
       "types": "./src/state/server.ts",
@@ -223,6 +242,18 @@
       "types": "./src/state/subagentRuntime.ts",
       "default": "./src/state/subagentRuntime.ts"
     },
+    "./state/coordinator-activity": {
+      "types": "./src/state/coordinatorActivity.ts",
+      "default": "./src/state/coordinatorActivity.ts"
+    },
+    "./state/turn-progress": {
+      "types": "./src/state/turnProgress.ts",
+      "default": "./src/state/turnProgress.ts"
+    },
+    "./state/session-activity": {
+      "types": "./src/state/sessionActivity.ts",
+      "default": "./src/state/sessionActivity.ts"
+    },
     "./state/thread-status": {
       "types": "./src/state/threadStatus.ts",
       "default": "./src/state/threadStatus.ts"
@@ -238,6 +269,10 @@
     "./state/assistant-flows": {
       "types": "./src/state/assistantFlows.ts",
       "default": "./src/state/assistantFlows.ts"
+    },
+    "./state/assistant-ask": {
+      "types": "./src/state/assistantAsk.ts",
+      "default": "./src/state/assistantAsk.ts"
     },
     "./state/assistant-home": {
       "types": "./src/state/assistantHome.ts",
@@ -305,8 +340,8 @@
     "test": "vp test run"
   },
   "dependencies": {
-    "@t3tools/contracts": "workspace:*",
-    "@t3tools/shared": "workspace:*",
+    "@cp/contracts": "workspace:*",
+    "@cp/shared": "workspace:*",
     "effect": "catalog:",
     "mdast-util-directive": "^3.1.0",
     "micromark-extension-directive": "^4.0.0",

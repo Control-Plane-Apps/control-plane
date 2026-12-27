@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
-import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@t3tools/contracts";
+import { ProjectId, ProviderInstanceId, ThreadId } from "@cp/contracts";
+import type { OrchestrationShellSnapshot, OrchestrationShellStreamEvent } from "@cp/contracts";
 
 import { applyShellStreamEvent } from "./shellReducer.ts";
 
@@ -179,9 +179,91 @@ describe("applyShellStreamEvent", () => {
     });
   });
 
+  it("preserves array references when removing absent project or thread ids", () => {
+    const snapshot: OrchestrationShellSnapshot = {
+      ...baseSnapshot,
+      projects: [stubProject],
+      threads: [stubThread],
+    };
+
+    const afterMissingProject = applyShellStreamEvent(snapshot, {
+      kind: "project-removed",
+      sequence: 7,
+      projectId: ProjectId.make("missing-project"),
+    });
+    expect(afterMissingProject.projects).toBe(snapshot.projects);
+    expect(afterMissingProject.snapshotSequence).toBe(7);
+
+    const afterMissingThread = applyShellStreamEvent(afterMissingProject, {
+      kind: "thread-removed",
+      sequence: 8,
+      threadId: ThreadId.make("missing-thread"),
+    });
+    expect(afterMissingThread.threads).toBe(snapshot.threads);
+    expect(afterMissingThread.snapshotSequence).toBe(8);
+  });
+
   it("returns original snapshot for unrecognized event kinds", () => {
     const unknownEvent = { kind: "unknown-future-event", sequence: 99 } as any;
     const next = applyShellStreamEvent(baseSnapshot, unknownEvent);
     expect(next).toBe(baseSnapshot);
   });
+});
+
+it("applies coalesced Status edits by final position and refuses gaps or stale replays", () => {
+  const row = (id: string) => ({
+    id,
+    title: id,
+    state: "working" as const,
+    summary: "Ready",
+    updatedAt: stubProject.updatedAt,
+  });
+  const untouched = row("keep");
+  const project = {
+    ...stubProject,
+    assistant: {
+      coordinatorThreadId: stubThread.id,
+      statuses: [row("move"), untouched, row("drop")],
+    },
+  };
+  const snapshot = {
+    ...baseSnapshot,
+    projects: [project, { ...stubProject, id: ProjectId.make("other") }],
+  };
+  const patch = {
+    kind: "project-status-changed",
+    sequence: 7,
+    baseSequence: 0,
+    projectId: project.id,
+    rows: [
+      { index: 1, status: row("add") },
+      { index: 2, status: { ...row("move"), summary: "Changed" } },
+    ],
+    removed: ["drop"],
+    count: 3,
+    removedStatusVersion: stubProject.updatedAt,
+  } as const;
+  const updated = applyShellStreamEvent(snapshot, patch);
+  expect(updated.projects[0]).toEqual({
+    ...project,
+    assistant: {
+      ...project.assistant,
+      statuses: [untouched, row("add"), patch.rows[1].status],
+      removedStatusVersion: stubProject.updatedAt,
+    },
+  });
+  expect(updated.projects[0]?.assistant?.statuses?.[0]).toBe(untouched);
+  expect(updated.projects[1]).toBe(snapshot.projects[1]);
+  expect(applyShellStreamEvent(updated, patch)).toBe(updated);
+  expect(applyShellStreamEvent(snapshot, { ...patch, baseSequence: 5 })).toBe(snapshot);
+  expect(applyShellStreamEvent(snapshot, { ...patch, count: 4 })).toBe(snapshot);
+  const empty = applyShellStreamEvent(updated, {
+    ...patch,
+    baseSequence: 7,
+    sequence: 9,
+    rows: [],
+    removed: ["keep", "move", "add"],
+    count: 0,
+  });
+  expect(empty.projects[0]?.assistant?.statuses).toBeUndefined();
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import { EnvironmentId, type ExecutionEnvironmentDescriptor } from "@cp/contracts";
 import { peerSupportsStatusActions, statusActionFailureMessage } from "./statusActionSupport.ts";
 
 describe("status action compatibility", () => {

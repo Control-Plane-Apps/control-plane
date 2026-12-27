@@ -5,7 +5,7 @@ import {
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
   WS_METHODS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -27,10 +27,12 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import * as ConnectionWakeups from "../connection/wakeups.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import {
   EnvironmentRpcRequestObserver,
+  expectedFailureRetryDelay,
   RECONNECT_REQUEST_GRACE_MS,
   reconnectGraceRemainingMs,
   request,
@@ -524,6 +526,73 @@ describe("environment RPC", () => {
     }),
   );
 
+  it("backs expected-failure retries off from 250 ms to a 4 s cap", () => {
+    expect([1, 2, 3, 4, 5, 6, 20].map(expectedFailureRetryDelay)).toEqual([
+      250, 500, 1_000, 2_000, 4_000, 4_000, 4_000,
+    ]);
+  });
+
+  it.effect("backs off repeated expected failures and resets after a delivered value", () =>
+    Effect.gen(function* () {
+      const startedAt: number[] = [];
+      const client = {
+        [WS_METHODS.subscribeTerminalEvents]: () =>
+          Stream.unwrap(
+            Effect.sync(() => {
+              startedAt.push(startedAt.length);
+              const attempt = startedAt.length;
+              // Attempts 1 to 3 fail, attempt 4 delivers a value then fails,
+              // and attempt 5 fails again.
+              if (attempt === 4) {
+                return Stream.concat(
+                  Stream.make({ type: "output" } as never),
+                  Stream.fail(new Error("dropped again")),
+                );
+              }
+              return attempt >= 6 ? Stream.never : Stream.fail(new Error("not ready"));
+            }),
+          ),
+      } as unknown as WsRpcProtocolClient;
+      const { activeSession, supervisor } = yield* makeHarness();
+      yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+      const fiber = yield* subscribe(
+        WS_METHODS.subscribeTerminalEvents,
+        {},
+        {
+          onExpectedFailure: () => Effect.void,
+          retryExpectedFailureAfter: expectedFailureRetryDelay,
+        },
+      ).pipe(
+        Stream.runDrain,
+        Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        Effect.forkChild,
+      );
+      const settle = Effect.gen(function* () {
+        for (let index = 0; index < 50; index += 1) yield* Effect.yieldNow;
+      });
+      const attemptsAfter = Effect.fn("attemptsAfter")(function* (millis: number) {
+        yield* TestClock.adjust(millis);
+        yield* settle;
+        return startedAt.length;
+      });
+
+      yield* settle;
+      expect(startedAt.length).toBe(1);
+      expect(yield* attemptsAfter(249)).toBe(1);
+      expect(yield* attemptsAfter(1)).toBe(2);
+      expect(yield* attemptsAfter(499)).toBe(2);
+      expect(yield* attemptsAfter(1)).toBe(3);
+      expect(yield* attemptsAfter(999)).toBe(3);
+      expect(yield* attemptsAfter(1)).toBe(4);
+      // Attempt 4 delivered a value, so its failure restarts at 250 ms.
+      expect(yield* attemptsAfter(249)).toBe(4);
+      expect(yield* attemptsAfter(1)).toBe(5);
+      expect(yield* attemptsAfter(499)).toBe(5);
+      expect(yield* attemptsAfter(1)).toBe(6);
+      yield* Fiber.interrupt(fiber);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("retries handled domain failures within the same session when configured", () =>
     Effect.gen(function* () {
       const domainError = new Error("thread not found yet");
@@ -793,4 +862,61 @@ describe("environment RPC", () => {
     expect(reconnectGraceRemainingMs({ phase: "connecting" }, 0)).toBe(0);
     expect(reconnectGraceRemainingMs({ phase: "blocked", sessionLostAt: 0 }, 0)).toBe(0);
   });
+
+  it.effect(
+    "skips resubscribe churn on application-active-probe while resubscribing on application-active and replacement sessions",
+    () =>
+      Effect.gen(function* () {
+        const subscriptions: string[] = [];
+        const wakeups = yield* Queue.unbounded<ConnectionWakeups.ConnectionWakeup>();
+        const makeClient = (label: string) =>
+          ({
+            [WS_METHODS.subscribeServerLifecycle]: () => {
+              subscriptions.push(label);
+              return Stream.never;
+            },
+          }) as unknown as WsRpcProtocolClient;
+        const { activeSession, supervisor } = yield* makeHarness();
+
+        const fiber = yield* subscribeDynamicWithSession(
+          WS_METHODS.subscribeServerLifecycle,
+          () => Effect.succeed({}),
+          {
+            resubscribe: Stream.fromQueue(wakeups).pipe(
+              Stream.filter(ConnectionWakeups.shouldResubscribeAfterWakeup),
+            ),
+          },
+        ).pipe(
+          Stream.runDrain,
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session(makeClient("first"))));
+        for (let attempt = 0; attempt < 100 && subscriptions.length < 1; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first"]);
+
+        yield* Queue.offer(wakeups, "application-active-probe");
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first"]);
+
+        yield* Queue.offer(wakeups, "application-active");
+        for (let attempt = 0; attempt < 100 && subscriptions.length < 2; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first", "first"]);
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session(makeClient("second"))));
+        for (let attempt = 0; attempt < 100 && subscriptions.length < 3; attempt += 1) {
+          yield* Effect.yieldNow;
+        }
+        expect(subscriptions).toEqual(["first", "first", "second"]);
+
+        yield* Fiber.interrupt(fiber);
+      }),
+  );
 });

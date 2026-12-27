@@ -1,7 +1,7 @@
 import {
   clampFileAttachmentUploadBytes,
   fileAttachmentTooLargeMessage,
-} from "@t3tools/client-runtime/state/attachments";
+} from "@cp/client-runtime/state/attachments";
 import {
   isProviderSendTurnSupportedImageMimeType,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -10,7 +10,7 @@ import {
   type EnvironmentId,
   type PastedTextAttachmentSource,
   type UploadChatImageAttachment,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { DocumentPickerResult } from "expo-document-picker";
 import { estimateBase64ByteSize } from "./base64";
 import {
@@ -18,8 +18,8 @@ import {
   isComposerAttachmentFileRetained,
   resolveOwnedComposerAttachmentFileUri,
 } from "./composerAttachmentFiles";
-import { imageMimeType } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+import { imageMimeType } from "@cp/shared/image";
+import { videoMimeType } from "@cp/shared/video";
 import { beginForegroundHandoff } from "./foreground-handoff";
 import { uuidv4 } from "./uuid";
 import { writeFileAtomically } from "./atomic-file";
@@ -80,7 +80,8 @@ export type DraftComposerAttachment = DraftComposerImageAttachment | DraftCompos
 
 /**
  * What the strip above the composer shows: media, and nothing else. A thumbnail is the only
- * way to see a picture or a video, so those always preview there. Everything else reads as
+ * way to see a picture or a video, so those always preview there and take no inline chip,
+ * which would show the same item twice (appendComposerDraftAttachments). Everything else reads as
  * its inline chip, which carries the name, the type and the size in the line of prose the
  * file belongs to — a square tile showing a generic document glyph says strictly less.
  *
@@ -413,22 +414,82 @@ export async function pickComposerImages(input: { readonly existingCount: number
   };
 }
 
+export interface ComposerDocumentPaste {
+  readonly files: ReadonlyArray<{
+    readonly token: string;
+    readonly name: string;
+    readonly mimeType: string;
+  }>;
+  readonly errors: ReadonlyArray<string>;
+  readonly text: string;
+  readonly caret: number;
+}
+
+/** A native paste transfers opaque cache tokens, never provider-controlled paths. */
+async function importPastedDocuments(
+  paste: ComposerDocumentPaste,
+  existingCount: number,
+  maxBytes?: number,
+) {
+  const { Directory, File, Paths } = await import("expo-file-system");
+  const directory = new Directory(Paths.cache, "t3-composer-documents");
+  const attachments: DraftComposerFileAttachment[] = [];
+  const errors = new Set(paste.errors);
+  for (const file of paste.files) {
+    if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(file.token)) {
+      errors.add("Invalid pasted file.");
+      continue;
+    }
+    const staged = new File(directory, file.token);
+    try {
+      if (!maxBytes) {
+        errors.add("File uploads are unavailable on this server.");
+      } else if (existingCount + attachments.length >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+        errors.add(`You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message.`);
+      } else {
+        attachments.push(
+          await createComposerFileAttachment({
+            uri: staged.uri,
+            name: file.name,
+            mimeType: file.mimeType,
+            sizeBytes: staged.size,
+            maxBytes: clampFileAttachmentUploadBytes(maxBytes),
+          }),
+        );
+      }
+    } catch {
+      errors.add(`Could not attach '${file.name}'. Check its size or try Files.`);
+    } finally {
+      try {
+        if (staged.exists) staged.delete();
+      } catch {
+        // Native paste also reaps interrupted copies.
+      }
+    }
+  }
+  return { attachments, error: [...errors].join("\n") || null };
+}
+
 export type ComposerMediaSource =
   | "library"
   | "camera"
   | "clipboard"
+  | { readonly documents: ComposerDocumentPaste }
   | { readonly uris: ReadonlyArray<string> };
 
-/** Videos use file uploads; omit maxVideoBytes for image-only destinations. */
+/** Documents and videos use file uploads; omit maxFileBytes for image-only destinations. */
 export async function pickComposerMedia(input: {
   readonly source?: ComposerMediaSource;
   readonly existingCount: number;
-  readonly maxVideoBytes?: number;
+  readonly maxFileBytes?: number;
 }): Promise<{
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly error: string | null;
 }> {
   const source = input.source ?? "library";
+  if (typeof source === "object" && "documents" in source) {
+    return importPastedDocuments(source.documents, input.existingCount, input.maxFileBytes);
+  }
   if (typeof source === "object") {
     // Process even at the cap to release the native pasteboard's temporary files.
     try {
@@ -445,7 +506,7 @@ export async function pickComposerMedia(input: {
             ? null
             : overflow
               ? `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} attachments per message.`
-              : "Some images could not be read. Try copying the image again or use Photo Library.",
+              : "Some images could not be read. Try copying the image again or use Photos.",
       };
     } catch {
       return { attachments: [], error: "Could not read the pasted images." };
@@ -479,7 +540,7 @@ export async function pickComposerMedia(input: {
     } catch {
       return {
         attachments: [],
-        error: "Could not paste the image. Allow Paste or choose a photo from Photo Library.",
+        error: "Could not paste the image. Allow Paste or choose a photo from Photos.",
       };
     }
   }
@@ -504,8 +565,7 @@ export async function pickComposerMedia(input: {
       if (!permission.granted) {
         return {
           attachments: [],
-          error:
-            "Allow camera access in Settings to take a photo, or choose one from Photo Library.",
+          error: "Allow camera access in Settings to take a photo, or choose one from Photos.",
         };
       }
       result = await imagePicker.launchCameraAsync({
@@ -515,7 +575,7 @@ export async function pickComposerMedia(input: {
       });
     } else {
       result = await imagePicker.launchImageLibraryAsync({
-        mediaTypes: input.maxVideoBytes === undefined ? ["images"] : ["images", "videos"],
+        mediaTypes: input.maxFileBytes === undefined ? ["images"] : ["images", "videos"],
         allowsMultipleSelection: true,
         selectionLimit: remainingSlots,
         // Bytes stay in the picker's file until we know how much of them we need. Asking for
@@ -531,7 +591,7 @@ export async function pickComposerMedia(input: {
       attachments: [],
       error:
         source === "camera"
-          ? "Could not open the camera. Try again or choose a photo from Photo Library."
+          ? "Could not open the camera. Try again or choose a photo from Photos."
           : error instanceof Error
             ? error.message
             : "Could not open the photo library.",
@@ -557,7 +617,7 @@ export async function pickComposerMedia(input: {
     }
     const mimeType = asset.mimeType?.toLowerCase();
     if (asset.type === "video" || mimeType?.startsWith("video/")) {
-      if (input.maxVideoBytes === undefined) {
+      if (input.maxFileBytes === undefined) {
         error = "Video attachments are unavailable here.";
         continue;
       }
@@ -570,7 +630,7 @@ export async function pickComposerMedia(input: {
             name: asset.fileName?.trim() || file.name || "video",
             mimeType: mimeType || file.type || "application/octet-stream",
             sizeBytes: asset.fileSize ?? null,
-            maxBytes: clampFileAttachmentUploadBytes(input.maxVideoBytes),
+            maxBytes: clampFileAttachmentUploadBytes(input.maxFileBytes),
           }),
         );
       } catch (cause) {

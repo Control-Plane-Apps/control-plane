@@ -1,8 +1,15 @@
-import type { PreviewAnnotationPayload } from "@t3tools/contracts";
+import { refreshIdle } from "./desktopUiRefresh";
+import { pendingDraftWork } from "./components/chat/pendingDraftWork";
+import type { PreviewAnnotationPayload } from "@cp/contracts";
+import { makeUpdateBarrier } from "./desktopUpdateBarrier";
 import { create } from "zustand";
 
 import type { ComposerSubmissionIntent } from "./composer-logic";
-import type { ComposerFileAttachment, ComposerImageAttachment } from "./composerDraftStore";
+import {
+  draftsReadyForRefresh,
+  type ComposerFileAttachment,
+  type ComposerImageAttachment,
+} from "./composerDraftStore";
 import type { TerminalContextDraft } from "./lib/terminalContext";
 import { randomUUID } from "./lib/utils";
 import type { ReviewCommentContext } from "./reviewCommentContext";
@@ -15,6 +22,7 @@ import type { ReviewCommentContext } from "./reviewCommentContext";
 export interface QueuedComposerMessage {
   id: string;
   prompt: string;
+  quietRevision?: number;
   images: ComposerImageAttachment[];
   files: ComposerFileAttachment[];
   terminalContexts: TerminalContextDraft[];
@@ -203,3 +211,24 @@ export function isQueuedMessageDue(input: {
 export function useQueuedMessages(threadKey: string): QueuedComposerMessage[] {
   return useQueuedMessageStore((state) => state.queuesByThreadKey[threadKey] ?? EMPTY_QUEUE);
 }
+
+export function retireConfirmedRetries(threadKey: string, messages: readonly { id: string }[]) {
+  const queue = useQueuedMessageStore.getState();
+  for (const entry of queue.queuesByThreadKey[threadKey] ?? []) {
+    if (!entry.holdUntilUserAction || !messages.some((message) => message.id === entry.id))
+      continue;
+    const removed = queue.remove(threadKey, entry.id);
+    for (const image of removed?.images ?? []) {
+      if (image.previewUrl.startsWith("blob:")) URL.revokeObjectURL(image.previewUrl);
+    }
+  }
+}
+export const desktopUpdateBarrier = makeUpdateBarrier(
+  () =>
+    !refreshIdle() ||
+    pendingDraftWork.hasAny() ||
+    !draftsReadyForRefresh() ||
+    Object.values(useQueuedMessageStore.getState().queuesByThreadKey).some(
+      (queue) => queue.length > 0,
+    ),
+);

@@ -1,4 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@cp/contracts";
+import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 const ConnectionTargetBase = {
@@ -22,6 +23,14 @@ export class BearerConnectionTarget extends Schema.TaggedClass<BearerConnectionT
     connectionId: Schema.String,
   },
 ) {}
+
+/**
+ * The id of a connection made by pairing. Other bearer connections, such as the
+ * desktop app's own local backends, sign themselves in and use their own ids.
+ */
+export function pairedConnectionId(environmentId: EnvironmentId): string {
+  return `bearer:${environmentId}`;
+}
 
 export class RelayConnectionTarget extends Schema.TaggedClass<RelayConnectionTarget>()(
   "RelayConnectionTarget",
@@ -69,6 +78,9 @@ export type ConnectionTransientReason = typeof ConnectionTransientReason.Type;
 
 export const ConnectionBlockedReason = Schema.Literals([
   "authentication",
+  // This device was paired, and that sign-in expired or was revoked. Only
+  // pairing again helps, so clients offer that instead of a retry.
+  "sign-in-ended",
   "configuration",
   "permission",
   "unsupported",
@@ -116,6 +128,17 @@ export type PreparedHttpAuthorization =
       readonly expiresAtEpochMs: number;
     };
 
+/**
+ * Opens the socket with the bearer credential in the upgrade's Authorization
+ * header, so the connection does not wait for a ticket. `ticketSocketUrl`
+ * issues a ticket instead. Use it once when the upgrade fails: a failed upgrade
+ * hides the server's reason, and the ticket request reports it.
+ */
+export interface BearerSocketUpgrade {
+  readonly bearerToken: string;
+  readonly ticketSocketUrl: Effect.Effect<string, ConnectionAttemptError>;
+}
+
 export interface PreparedConnection {
   readonly environmentId: EnvironmentId;
   readonly label: string;
@@ -123,6 +146,7 @@ export interface PreparedConnection {
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization | null;
   readonly target: ConnectionTarget;
+  readonly socketUpgrade?: BearerSocketUpgrade;
 }
 
 export type SupervisorConnectionPhase =

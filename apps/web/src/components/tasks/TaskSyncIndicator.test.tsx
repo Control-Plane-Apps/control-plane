@@ -1,6 +1,6 @@
 import { act, type ReactNode, type ComponentProps } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
-import type { TaskSyncStatus } from "@t3tools/contracts";
+import type { TaskSyncStatus } from "@cp/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 vi.mock("../ui/popover", async () => {

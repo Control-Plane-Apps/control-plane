@@ -1,4 +1,4 @@
-import type { AssistantPing } from "@t3tools/client-runtime/state/assistant-home";
+import type { AssistantPing } from "@cp/client-runtime/state/assistant-home";
 import * as Schema from "effect/Schema";
 
 import { useLocalStorage } from "~/hooks/useLocalStorage";

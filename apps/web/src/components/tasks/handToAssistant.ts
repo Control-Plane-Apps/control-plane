@@ -1,5 +1,5 @@
-import { sendDeliveredHandoff } from "@t3tools/client-runtime/state/projects";
-import { findGlobalAssistantProject, type Task } from "@t3tools/contracts";
+import { sendDeliveredHandoff } from "@cp/client-runtime/state/projects";
+import { findGlobalAssistantProject, type Task } from "@cp/contracts";
 import { useCallback } from "react";
 
 import { randomUUID } from "~/lib/utils";

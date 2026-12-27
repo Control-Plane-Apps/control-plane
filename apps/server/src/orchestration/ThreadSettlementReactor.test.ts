@@ -14,8 +14,8 @@ import {
   type PullRequestSummary,
   type ServerSettings,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
-import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
+} from "@cp/contracts";
+import { applyServerSettingsPatch } from "@cp/shared/serverSettings";
 import { assert, describe, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +41,7 @@ import {
 } from "../pullRequest/PullRequestService.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import { MAX_PER_TURN, makeTurnCounter } from "./eventLoopTurns.testHelper.ts";
 import { OrchestrationCommandInvariantError } from "./Errors.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import {
@@ -1408,6 +1409,70 @@ describe("ThreadSettlementReactor", () => {
     ),
   );
 
+  it.effect("lets waiting requests run between the threads it settles", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(
+            Array.from({ length: 400 }, (_, index) => makeThread(`thread-${index}`)),
+          ),
+          onDispatch: () => turns.count,
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* ThreadSettlementReactor.ThreadSettlementReactor;
+          yield* startHarness(reactor, fixture.activation, fixture.snapshotReads);
+          assert.strictEqual((yield* Ref.get(fixture.commands)).length, 400);
+          assert.isAtMost(turns.most(), MAX_PER_TURN);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("lets waiting requests run between pull requests that settle nothing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          // Resumed after their pull request merged, so each lookup ends without a decision.
+          snapshot: makeSnapshot(
+            Array.from({ length: 400 }, (_, index) =>
+              makeThread(`thread-${index}`, {
+                branch: `branch-${index}`,
+                latestUserMessageAt: "2026-08-28T11:00:00.000Z",
+                branchPullRequest: {
+                  projectId: PROJECT_ID,
+                  repository: "owner/repository",
+                  number: index + 1,
+                  url: `https://example.test/owner/repository/pull/${index + 1}`,
+                },
+              }),
+            ),
+          ),
+          pullRequestSummary: (input) =>
+            turns.count.pipe(
+              Effect.as(
+                makePullRequestSummary({
+                  ...input,
+                  state: "merged",
+                  updatedAt: "2026-08-27T00:00:00.000Z",
+                }),
+              ),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* ThreadSettlementReactor.ThreadSettlementReactor;
+          yield* startHarness(reactor, fixture.activation, fixture.snapshotReads);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 400);
+          assert.strictEqual((yield* Ref.get(fixture.commands)).length, 0);
+          assert.isAtMost(turns.most(), MAX_PER_TURN);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
   it.effect("carries the snapshot guard and survives a stale dispatch rejection", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2027,9 +2092,14 @@ describe("storage cleanup", () => {
           assert.strictEqual(yield* fs.exists(activeLog), true);
         }).pipe(
           Effect.provide(
-            ServerConfig.layerTest(process.cwd(), { prefix: "t3-storage-cleanup-" }).pipe(
-              Layer.provideMerge(NodeServices.layer),
-            ),
+            Layer.unwrap(
+              Effect.gen(function* () {
+                const fs = yield* FileSystem.FileSystem;
+                // Cleanup rejects symlinked roots. macOS can alias the system temp directory.
+                const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-storage-cleanup-" });
+                return ServerConfig.layerTest(process.cwd(), yield* fs.realPath(dir));
+              }),
+            ).pipe(Layer.provideMerge(NodeServices.layer)),
           ),
           Effect.scoped,
         ),

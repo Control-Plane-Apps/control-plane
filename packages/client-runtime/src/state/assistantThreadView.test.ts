@@ -1,4 +1,4 @@
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -69,7 +69,7 @@ describe("resolveAssistantThreadChrome", () => {
     const settle = (role: "coordinator" | "agent" | null, isStanding: boolean) =>
       resolveAssistantThreadChrome({ ...base, role, isStanding }).keybindingSettle;
     expect(settle("coordinator", false)).toBe(false);
-    expect(settle("agent", true)).toBe(false);
+    expect(settle("agent", true)).toBe(true);
     expect(settle("agent", false)).toBe(true);
     // A pinned thread in a plain workspace still settles.
     expect(settle(null, true)).toBe(true);

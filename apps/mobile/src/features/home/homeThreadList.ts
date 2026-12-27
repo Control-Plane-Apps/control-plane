@@ -1,19 +1,19 @@
-import { buildProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
-import { minProjectOrderKey } from "@t3tools/client-runtime/state/project-order";
+import { buildProjectGroups } from "@cp/client-runtime/state/project-grouping";
+import { minProjectOrderKey } from "@cp/client-runtime/state/project-order";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   getThreadSortTimestamp,
   toSortableTimestamp,
-} from "@t3tools/client-runtime/state/thread-sort";
+} from "@cp/client-runtime/state/thread-sort";
 import type {
   EnvironmentId,
   ScopedProjectRef,
   SidebarProjectGroupingMode,
   SidebarProjectSortOrder,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 

@@ -1,14 +1,10 @@
 "use client";
 
-import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
-import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
-import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
+import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
+import { threadPullRequestLinkMode } from "@cp/client-runtime/thread-pull-request-compatibility";
+import { visibleThreadPullRequests } from "@cp/shared/threadPullRequests";
 
-import {
-  scopedThreadKey,
-  scopeProjectRef,
-  scopeThreadRef,
-} from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   canCreateProjectInEnvironment,
   getCloneDestinationBrowsePath,
@@ -16,29 +12,28 @@ import {
   getCloneDirectoryName,
   getDefaultCloneUrl,
   normalizePastedCloneUrl,
-} from "@t3tools/client-runtime/operations/projects";
-import { connectionStatusText } from "@t3tools/client-runtime/connection";
-import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/operations/projects";
+import { connectionStatusText } from "@cp/client-runtime/connection";
+import { threadSearchMatchKey } from "@cp/client-runtime/state/thread-search";
 import {
   isRemoteAgentOffline,
   searchableAssistantAgents,
-} from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/assistants";
 import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
-import { resolveThreadReferenceCopyTarget } from "@t3tools/shared/threadReference";
+import { resolveThreadReferenceCopyTarget } from "@cp/shared/threadReference";
 import {
   canPreloadBrowsePath,
   createBrowseNavigationCoordinator,
   filterFilesystemBrowseEntries,
   getFilesystemBrowsePath,
-} from "@t3tools/client-runtime/state/filesystem";
+} from "@cp/client-runtime/state/filesystem";
 import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   projectSourceLabel,
-  countStatusesNeedingUser,
   type DesktopWslState,
   type EnvironmentId,
   type EnvironmentMachineKind,
@@ -49,7 +44,7 @@ import {
   type SourceControlRepositoryInfo,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import {
@@ -64,7 +59,6 @@ import {
   ListPlusIcon,
   ListTodoIcon,
   ClockIcon,
-  ListChecksIcon,
   CornerLeftUpIcon,
   FileSearchIcon,
   FolderIcon,
@@ -78,7 +72,7 @@ import {
   StarIcon,
   SunIcon,
   TextSearchIcon,
-} from "lucide-react";
+} from "~/icons";
 import {
   useCallback,
   useDeferredValue,
@@ -184,7 +178,7 @@ import { ProjectFavicon } from "./ProjectFavicon";
 import { AssistantMark } from "./assistant/AssistantMark";
 import { useOpenAssistant } from "./assistant/useAssistant";
 import { AssistantRollupBadge } from "./assistants/AssistantStatusDot";
-import { openConvertToProject, openNewProject } from "./assistants/assistantDialogStore";
+import { openNewProject } from "./assistants/assistantDialogStore";
 import { ProjectFilePicker } from "./files/ProjectFilePicker";
 import { openLinkPullRequestDialog } from "./pullRequest/LinkPullRequestDialog";
 import { ProjectContentSearchDialog } from "./search/ProjectContentSearchDialog";
@@ -193,6 +187,8 @@ import { ThreadCommandSubtitle } from "./ThreadCommandSubtitle";
 import { ThreadRowLeadingStatus, ThreadRowTrailingStatus } from "./ThreadStatusIndicators";
 import { primaryServerKeybindingsAtom, primaryServerProvidersAtom } from "../state/server";
 import { openTaskQuickAdd } from "./tasks/QuickAddDialog";
+import { useTasksAskStore } from "./tasks/askAssistantStore";
+import { useHasAssistant } from "./tasks/handToAssistant";
 import { deriveProviderInstanceEntries, type ProviderInstanceEntry } from "../providerInstances";
 import { resolveShortcutCommand, threadJumpIndexFromCommand } from "../keybindings";
 import { CommandDialog, CommandDialogPopup, CommandFooterAction } from "./ui/command";
@@ -652,6 +648,7 @@ function OpenCommandPaletteDialog(props: {
   const navigate = useNavigate();
   const { open: openAssistant } = useOpenAssistant();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const hasAssistantForTasks = useHasAssistant();
   const { clearOpenIntent, openIntent, openOverlayMode, setOpen } = props;
   const [query, setQuery] = useState(openIntent?.kind === "search" ? openIntent.query : "");
   const [linkedThreadSearch, setLinkedThreadSearch] = useState(
@@ -2015,6 +2012,21 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
+  if (hasAssistantForTasks) {
+    actionItems.push({
+      kind: "action",
+      value: "action:ask-assistant-tasks",
+      searchTerms: ["ask", "assistant", "tasks", "plan", "today", "what can wait"],
+      title: "Ask the Assistant about tasks",
+      icon: <AssistantMark className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        useTasksAskStore.getState().requestFocus();
+        if (!pathname.startsWith("/tasks/"))
+          await navigate({ to: "/tasks/$view", params: { view: "today" } });
+      },
+    });
+  }
+
   actionItems.push({
     kind: "action",
     value: "action:add-task",
@@ -2096,25 +2108,6 @@ function OpenCommandPaletteDialog(props: {
     });
     const { environmentId } = assistantProject;
     const { coordinatorThreadId } = contextualProject.assistant;
-    if (serverConfigs.get(environmentId)?.environment.capabilities.projectStatus === true) {
-      const needs = countStatusesNeedingUser(contextualProject.assistant.statuses);
-      actionItems.push({
-        kind: "action",
-        value: "action:project-status",
-        searchTerms: ["project", "status", "workstreams", "decisions", "needs you", "progress"],
-        title: needs > 0 ? `Project status (${needs} need you)` : "Project status",
-        description: assistantProject.title,
-        icon: <ListChecksIcon className={ITEM_ICON_CLASS} />,
-        run: async () => {
-          const threadRef = scopeThreadRef(environmentId, coordinatorThreadId);
-          await navigate({
-            to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(threadRef),
-          });
-          useRightPanelStore.getState().open(threadRef, "status");
-        },
-      });
-    }
     if (serverConfigs.get(environmentId)?.environment.capabilities.projectSchedules !== undefined) {
       actionItems.push({
         kind: "action",
@@ -2148,6 +2141,7 @@ function OpenCommandPaletteDialog(props: {
         "grouping",
         "checkout",
         "remove",
+        "cp.json",
         "t3.json",
       ],
       title: "Workspace settings",
@@ -2160,24 +2154,6 @@ function OpenCommandPaletteDialog(props: {
         });
       },
     });
-    if (
-      contextualProject !== null &&
-      serverConfigs.get(contextualProject.environmentId)?.environment.capabilities.assistants ===
-        true
-    ) {
-      const workspace = contextualProject;
-      actionItems.push({
-        kind: "action",
-        value: "action:convert-to-project",
-        searchTerms: ["convert", "project", "coordinator", "agents", "workspace"],
-        title: "Convert to Project…",
-        description: workspace.title,
-        icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
-        run: async () => {
-          openConvertToProject(scopeProjectRef(workspace.environmentId, workspace.id));
-        },
-      });
-    }
   }
 
   const projectItems: CommandPaletteActionItem[] = assistantPartition.assistants.map((entry) => {

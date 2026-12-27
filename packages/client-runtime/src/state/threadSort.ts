@@ -1,10 +1,10 @@
-import type { OrchestrationThreadShell, ProjectId } from "@t3tools/contracts";
-import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@t3tools/contracts/settings";
+import type { OrchestrationThreadShell, ProjectId } from "@cp/contracts";
+import type { SidebarProjectSortOrder, SidebarThreadSortOrder } from "@cp/contracts/settings";
 import {
   generateSpreadPinOrderKeys,
   pinOrderKeyBetween,
   planPinnedReorder,
-} from "@t3tools/shared/pinOrderKey";
+} from "@cp/shared/pinOrderKey";
 
 export interface ThreadSortInput {
   readonly createdAt: string;
@@ -166,7 +166,7 @@ export function getLatestThreadForProject<
 // thread's own server — neighbors, possibly living on other servers, are
 // never touched, and every client connected to the same servers converges
 // on the same order.
-// The key math and the reorder planner live in @t3tools/shared so the server
+// The key math and the reorder planner live in @cp/shared so the server
 // can place fresh pins and reorder tasks for the Assistant.
 export { generateSpreadPinOrderKeys, pinOrderKeyBetween, planPinnedReorder };
 

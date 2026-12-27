@@ -35,13 +35,13 @@ function compositeOver(overlay: string, background: string): string {
 }
 
 describe("mobile themes", () => {
-  it("uses the Workbench palette as the default", () => {
-    expect(readDefaultMobileThemeVariables("light")["--color-screen"]).toBe("#f2f2f0");
-    expect(readDefaultMobileThemeVariables("dark")["--color-screen"]).toBe("#0d0e0f");
-    expect(readDefaultMobileThemeVariables("light")["--color-primary"]).toBe("#1b1b19");
-    expect(readDefaultMobileThemeVariables("light")["--color-user-bubble"]).toBe("#efefec");
+  it("uses the ChatGPT look palette as the default", () => {
+    expect(readDefaultMobileThemeVariables("light")["--color-screen"]).toBe("#fcfcfc");
+    expect(readDefaultMobileThemeVariables("dark")["--color-screen"]).toBe("#0d0d0d");
+    expect(readDefaultMobileThemeVariables("light")["--color-primary"]).toBe("#0d0d0d");
+    expect(readDefaultMobileThemeVariables("light")["--color-user-bubble"]).toBe("#f2f2f2");
     expect(readDefaultMobileThemeVariables("light")["--color-user-bubble-foreground"]).toBe(
-      "#1b1b19",
+      "#0d0d0d",
     );
   });
 

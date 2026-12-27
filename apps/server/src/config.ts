@@ -6,6 +6,7 @@
  *
  * @module ServerConfig
  */
+import { HostProcessHostname } from "@cp/shared/hostProcess";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -17,7 +18,8 @@ import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
-import { OtlpProtocol } from "@t3tools/shared/observability";
+import type { DatabaseRetentionPolicy } from "./persistence/DatabaseRetentionPolicy.ts";
+import { OtlpProtocol } from "@cp/shared/observability";
 
 export const DEFAULT_PORT = 3773;
 
@@ -85,6 +87,9 @@ export class ServerConfig extends Context.Service<
     readonly devAllowedOrigins: ReadonlyArray<string>;
     readonly noBrowser: boolean;
     readonly startupPresentation: StartupPresentation;
+    readonly independentService?: boolean;
+    readonly markDesktopServiceReady?: () => void;
+    readonly registerDesktopGrant?: (callback: (credential: string) => void) => void;
     readonly desktopBootstrapToken: string | undefined;
     readonly desktopTelemetryFd?: number | undefined;
     readonly desktopTelemetryControlFd?: number | undefined;
@@ -93,6 +98,8 @@ export class ServerConfig extends Context.Service<
     readonly schedulesBackend?: "os" | "dry-run" | undefined;
     /** Fork: the desktop app's bundle id, for the schedule entry's label. */
     readonly appId?: string | undefined;
+    /** Database retention and compaction policy overrides (retention is on by default; T3CODE_DB_RETENTION_ENABLED=false opts out). */
+    readonly dbRetention?: DatabaseRetentionPolicy | undefined;
     readonly autoBootstrapProjectFromCwd: boolean;
     readonly logWebSocketEvents: boolean;
     readonly tailscaleServeEnabled: boolean;
@@ -226,7 +233,11 @@ const makeTest = Effect.fn("ServerConfig.makeTest")(function* (
 });
 
 export const layerTest = (cwd: string, baseDirOrPrefix: string | { readonly prefix: string }) =>
-  Layer.effect(ServerConfig, makeTest(cwd, baseDirOrPrefix));
+  Layer.merge(
+    Layer.effect(ServerConfig, makeTest(cwd, baseDirOrPrefix)),
+    // A temporary server must not discover a real Office controller from the test runner.
+    Layer.succeed(HostProcessHostname, "test.invalid"),
+  );
 
 export const resolveStaticDir = Effect.fn(function* () {
   const { join, resolve } = yield* Path.Path;

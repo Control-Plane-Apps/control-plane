@@ -1,16 +1,16 @@
 import { useMobileStatusOverview } from "./useMobileNeedsYou";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   DEFAULT_SERVER_SETTINGS,
   findGlobalAssistantProject,
   ThreadId,
   type EnvironmentId,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { useCallback, useMemo, useRef, useState } from "react";

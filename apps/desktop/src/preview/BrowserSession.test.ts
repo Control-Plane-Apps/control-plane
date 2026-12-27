@@ -12,6 +12,7 @@ const { fromPartition, sessions } = vi.hoisted(() => ({
     string,
     {
       readonly clearCache: ReturnType<typeof vi.fn>;
+      readonly clearCodeCaches?: ReturnType<typeof vi.fn>;
       readonly clearStorageData: ReturnType<typeof vi.fn>;
       readonly getUserAgent: ReturnType<typeof vi.fn<() => string>>;
       readonly setPermissionRequestHandler: ReturnType<typeof vi.fn>;
@@ -38,6 +39,7 @@ describe("BrowserSession", () => {
     fromPartition.mockImplementation((partition: string) => {
       const browserSession = {
         clearCache: vi.fn(() => Promise.resolve()),
+        clearCodeCaches: vi.fn(() => Promise.resolve()),
         clearStorageData: vi.fn(() => Promise.resolve()),
         getUserAgent: vi.fn(() => "Mozilla/5.0 Electron/41.5.0 t3code/0.0.27"),
         setPermissionRequestHandler: vi.fn(),
@@ -331,5 +333,99 @@ describe("BrowserSession", () => {
         assert.strictEqual(browserSession.clearCache.mock.calls.length, 1);
       }
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "evicts unused ephemeral sessions while leaving active ephemeral and persistent sessions intact",
+    () =>
+      Effect.gen(function* () {
+        const browserSessions = yield* BrowserSession.BrowserSession;
+        const persistentPartition = yield* browserSessions.getPartition("scope-auth", true);
+        const activeEphemeralPartition = yield* browserSessions.getPartition("scope-active", false);
+        const idleEphemeralPartition = yield* browserSessions.getPartition("scope-idle", false);
+
+        const persistentSession = yield* browserSessions.getSession("scope-auth", true);
+        const activeEphemeralSession = yield* browserSessions.getSession("scope-active", false);
+        yield* browserSessions.getSession("scope-idle", false);
+
+        const persistentMock = sessions.get(persistentPartition)!;
+        const activeEphemeralMock = sessions.get(activeEphemeralPartition)!;
+        const idleEphemeralMock = sessions.get(idleEphemeralPartition)!;
+
+        yield* browserSessions.releaseEphemeralSessions(
+          new Set([persistentSession, activeEphemeralSession]),
+        );
+
+        const trackedPartitions =
+          yield* BrowserSession.inspectBrowserSessionPartitions(browserSessions);
+        assert.deepEqual(
+          [...trackedPartitions].sort(),
+          [activeEphemeralPartition, persistentPartition].sort(),
+        );
+
+        // Idle ephemeral session is detached and cleared.
+        assert.strictEqual(idleEphemeralMock.clearCache.mock.calls.length, 1);
+        assert.strictEqual(idleEphemeralMock.clearCodeCaches?.mock.calls.length, 1);
+        assert.strictEqual(idleEphemeralMock.clearStorageData.mock.calls.length, 1);
+        assert.strictEqual(
+          idleEphemeralMock.setPermissionRequestHandler.mock.calls.at(-1)?.[0],
+          null,
+        );
+        assert.strictEqual(
+          idleEphemeralMock.setPermissionCheckHandler.mock.calls.at(-1)?.[0],
+          null,
+        );
+
+        // Active ephemeral session and persistent session (cookies/logins) are untouched.
+        assert.strictEqual(activeEphemeralMock.clearStorageData.mock.calls.length, 0);
+        assert.strictEqual(activeEphemeralMock.clearCache.mock.calls.length, 0);
+        assert.strictEqual(persistentMock.clearStorageData.mock.calls.length, 0);
+        assert.strictEqual(persistentMock.clearCache.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("clears HTTP and code caches without clearing persistent cookies or storage", () =>
+    Effect.gen(function* () {
+      const browserSessions = yield* BrowserSession.BrowserSession;
+      const persistentPartition = yield* browserSessions.getPartition("scope-login", true);
+      yield* browserSessions.getSession("scope-login", true);
+
+      yield* browserSessions.clearCache();
+
+      const persistentMock = sessions.get(persistentPartition)!;
+      assert.strictEqual(persistentMock.clearCache.mock.calls.length, 1);
+      assert.strictEqual(persistentMock.clearCodeCaches?.mock.calls.length, 1);
+      assert.strictEqual(persistentMock.clearStorageData.mock.calls.length, 0);
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect(
+    "releases ephemeral sessions and clears tracked refs on scope teardown without wiping persistent storage",
+    () =>
+      Effect.gen(function* () {
+        let persistentPartition = "";
+        let ephemeralPartition = "";
+        let serviceRef: BrowserSession.BrowserSession["Service"] | undefined;
+
+        yield* Effect.gen(function* () {
+          const browserSessions = yield* BrowserSession.BrowserSession;
+          serviceRef = browserSessions;
+          persistentPartition = yield* browserSessions.getPartition("scope-keep", true);
+          ephemeralPartition = yield* browserSessions.getPartition("scope-drop", false);
+          yield* browserSessions.getSession("scope-keep", true);
+          yield* browserSessions.getSession("scope-drop", false);
+        }).pipe(Effect.provide(layer), Effect.scoped);
+
+        assert.isDefined(serviceRef);
+        const remainingPartitions =
+          yield* BrowserSession.inspectBrowserSessionPartitions(serviceRef);
+        assert.deepEqual(remainingPartitions, []);
+
+        const persistentMock = sessions.get(persistentPartition)!;
+        const ephemeralMock = sessions.get(ephemeralPartition)!;
+        assert.strictEqual(ephemeralMock.clearStorageData.mock.calls.length, 1);
+        assert.strictEqual(ephemeralMock.clearCache.mock.calls.length, 1);
+        assert.strictEqual(persistentMock.clearStorageData.mock.calls.length, 0);
+      }),
   );
 });

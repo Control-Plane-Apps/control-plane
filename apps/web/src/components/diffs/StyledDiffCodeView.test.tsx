@@ -112,6 +112,7 @@ vi.mock("@pierre/diffs/react", async (importOriginal) => ({
   },
 }));
 
+import { DIFF_WORKER_IDLE_TTL_MS } from "../DiffWorkerPoolProvider";
 import { StyledDiffCodeView } from "./StyledDiffCodeView";
 import { useCodeViewFileReveal } from "./useCodeViewFileReveal";
 
@@ -176,7 +177,7 @@ describe("code-view worker lifecycle", () => {
     testState.heldResponses = [];
     testState.onInitializationHeld = undefined;
     vi.stubGlobal("window", {});
-    vi.stubGlobal("navigator", { hardwareConcurrency: 2 });
+    vi.stubGlobal("navigator", { hardwareConcurrency: 8 });
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) =>
@@ -258,7 +259,7 @@ describe("code-view worker lifecycle", () => {
     expect(pool.getStats().totalWorkers).toBe(2);
     expect(testState.terminations).toHaveLength(0);
     await act(async () => mounted.update(renderViews(0)));
-    await vi.advanceTimersByTimeAsync(29_999);
+    await vi.advanceTimersByTimeAsync(DIFF_WORKER_IDLE_TTL_MS - 1);
     expect(pool.getStats().totalWorkers).toBe(2);
     expect(testState.terminations).toHaveLength(0);
 
@@ -267,11 +268,11 @@ describe("code-view worker lifecycle", () => {
     expect(testState.workers).toHaveLength(2);
     expect(mounted.root.findAllByProps({ role: "status" })).toHaveLength(0);
     expect(pool.getFileResultCache(files[1]!)).toBeDefined();
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(DIFF_WORKER_IDLE_TTL_MS);
     expect(pool.getStats().totalWorkers).toBe(2);
 
     await act(async () => mounted.update(renderViews(0)));
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(DIFF_WORKER_IDLE_TTL_MS);
     await Promise.all(testState.terminations);
     expect(pool.getStats().totalWorkers).toBe(0);
     expect(testState.terminations).toHaveLength(2);
@@ -329,7 +330,7 @@ describe("code-view worker lifecycle", () => {
     expect(pool.getStats().totalWorkers).toBe(2);
     expect(testState.terminations).toHaveLength(0);
     await act(async () => renderer!.update(renderViews(0)));
-    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.advanceTimersByTimeAsync(DIFF_WORKER_IDLE_TTL_MS);
     await pending;
     await Promise.all(testState.terminations);
     await act(async () => {

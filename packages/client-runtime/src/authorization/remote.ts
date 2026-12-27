@@ -5,8 +5,8 @@ import {
   AuthTokenExchangeGrantType,
   type ClientConnectionMethod,
   type AuthEnvironmentScope,
-} from "@t3tools/contracts";
-import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
+} from "@cp/contracts";
+import { encodeOAuthScope } from "@cp/shared/oauthScope";
 import * as Effect from "effect/Effect";
 import { environmentEndpointUrl } from "../environment/endpoint.ts";
 import {
@@ -218,6 +218,20 @@ export const issueRemoteDpopWebSocketTicket = Effect.fn(
     }),
   );
 });
+
+/** The `/ws` address without any credential in it. */
+export const remoteWebSocketUrl = (input: {
+  readonly wsBaseUrl: string;
+  readonly clientMetadata?: AuthClientPresentationMetadata;
+  readonly connectionMethod?: ClientConnectionMethod;
+}): string => {
+  const url = new URL(input.wsBaseUrl);
+  if (url.pathname === "" || url.pathname === "/") {
+    url.pathname = "/ws";
+  }
+  appendClientConnectionParams(url, input.clientMetadata, input.connectionMethod);
+  return url.toString();
+};
 
 export const resolveRemoteWebSocketConnectionUrl = Effect.fn(
   "clientRuntime.authorization.resolveRemoteWebSocketConnectionUrl",

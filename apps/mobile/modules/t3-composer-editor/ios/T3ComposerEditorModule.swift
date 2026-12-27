@@ -93,6 +93,9 @@ public class T3ComposerEditorModule: Module {
       Prop("textPasteThresholdBytes") { (view: T3ComposerEditorView, threshold: Int) in
         view.setTextPasteThresholdBytes(threshold)
       }
+      Prop("maxFilePasteBytes") { (view: T3ComposerEditorView, limit: Int) in
+        view.maxFilePasteBytes = limit
+      }
       Prop("maxInputChars") { (view: T3ComposerEditorView, maxInputChars: Int) in
         view.setMaxInputChars(maxInputChars)
       }
@@ -104,6 +107,7 @@ public class T3ComposerEditorModule: Module {
         "onComposerBlur",
         "onComposerSubmit",
         "onComposerPasteImages",
+        "onComposerPasteFiles",
         "onComposerContextPress",
         "onComposerPasteContext",
         "onComposerPasteText",

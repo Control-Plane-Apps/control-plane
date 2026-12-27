@@ -1,4 +1,4 @@
-import type { AgentWorkspaceCheckpoint, AgentWorkspaceProbe } from "@t3tools/contracts";
+import type { AgentWorkspaceCheckpoint, AgentWorkspaceProbe } from "@cp/contracts";
 
 /** Only a named, clean checkout at a full commit is a resumable checkpoint. */
 export function cleanWorkspace(

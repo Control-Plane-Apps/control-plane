@@ -1,4 +1,4 @@
-import { assistantDecisionLabel } from "@t3tools/client-runtime/state/assistant-home";
+import { assistantDecisionLabel } from "@cp/client-runtime/state/assistant-home";
 import { ActivityIndicator, View } from "react-native";
 
 import { SymbolView } from "../../components/AppSymbol";

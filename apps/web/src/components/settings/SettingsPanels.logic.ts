@@ -1,3 +1,4 @@
+import { readPreference, writePreference } from "../../preferenceStorage";
 import type {
   BackgroundActivityProfile,
   BackgroundActivitySettings,
@@ -8,14 +9,14 @@ import type {
   ServerSettings,
   SidebarProjectGroupingMode,
   UnifiedSettings,
-} from "@t3tools/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+} from "@cp/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@cp/contracts/settings";
 import {
   getBackgroundActivityBaseProfile,
   normalizeBackgroundActivitySettings,
   normalizeServerBackgroundActivitySettings,
   resolveServerBackgroundActivitySettings,
-} from "@t3tools/shared/backgroundActivitySettings";
+} from "@cp/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 
@@ -35,7 +36,8 @@ const LAST_ENABLED_PROJECT_GROUPING_MODE_KEY = "t3code:last-enabled-project-grou
 
 export function readLastEnabledProjectGroupingMode(): SidebarProjectGroupingMode {
   try {
-    return localStorage.getItem(LAST_ENABLED_PROJECT_GROUPING_MODE_KEY) === "repository_path"
+    return readPreference(localStorage, LAST_ENABLED_PROJECT_GROUPING_MODE_KEY) ===
+      "repository_path"
       ? "repository_path"
       : "repository";
   } catch {
@@ -46,7 +48,7 @@ export function readLastEnabledProjectGroupingMode(): SidebarProjectGroupingMode
 export function rememberEnabledProjectGroupingMode(mode: SidebarProjectGroupingMode): void {
   if (mode === "separate") return;
   try {
-    localStorage.setItem(LAST_ENABLED_PROJECT_GROUPING_MODE_KEY, mode);
+    writePreference(localStorage, LAST_ENABLED_PROJECT_GROUPING_MODE_KEY, mode);
   } catch {
     // Storage can be unavailable in restricted browser contexts.
   }
@@ -115,6 +117,9 @@ export type BrowserDefaultSettings = Pick<
   | "browserRecordingFrameRate"
   | "browserLinkTarget"
   | "browserAutoShowFloatingPreview"
+  | "browserSearchEngine"
+  | "browserSearchSuggestions"
+  | "browserDownloadsFolder"
 >;
 
 /**
@@ -155,7 +160,16 @@ export function getChangedBrowserSettingLabels(settings: BrowserDefaultSettings)
       ? ["Recording frame rate"]
       : []),
     ...(settings.browserLinkTarget !== DEFAULT_UNIFIED_SETTINGS.browserLinkTarget
-      ? ["Open links in"]
+      ? ["Open links from chats in"]
+      : []),
+    ...(settings.browserSearchEngine !== DEFAULT_UNIFIED_SETTINGS.browserSearchEngine
+      ? ["Search with"]
+      : []),
+    ...(settings.browserSearchSuggestions !== DEFAULT_UNIFIED_SETTINGS.browserSearchSuggestions
+      ? ["Search suggestions"]
+      : []),
+    ...(settings.browserDownloadsFolder !== DEFAULT_UNIFIED_SETTINGS.browserDownloadsFolder
+      ? ["Save downloads to"]
       : []),
     ...(settings.browserAutoShowFloatingPreview !==
     DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview

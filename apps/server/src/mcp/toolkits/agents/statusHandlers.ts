@@ -1,3 +1,4 @@
+import { clarifyStatus } from "../../../orchestration/StatusModelReactor.ts";
 /**
  * The `cp_status_*` handlers, spread into the agents toolkit. Fork-owned.
  *
@@ -21,6 +22,9 @@ import {
   isStatusAgentLive,
   remoteStatusAgentShell,
   isStatusBoardVisible,
+  isStatusProgress,
+  isStatusReason,
+  isExternalStatusWait,
   withStatusKind,
   statusStateForKind,
   type OrchestrationAgentMessageSource,
@@ -33,25 +37,29 @@ import {
   statusStallOf,
   ThreadId,
   type ReachRemoteActor,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import type * as Toolkit from "effect/unstable/ai/Toolkit";
 
-import {
-  statusStaleReason,
-  STATUS_BOARD_SOFT_CAP,
-} from "../../../orchestration/statusFreshness.ts";
+import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
+import { makeStatusPlacements } from "../../../agentMachines/statusPlacements.ts";
+import { statusStaleReason } from "../../../orchestration/statusFreshness.ts";
 import {
   requestsStatusDecision,
   STATUS_DECISION_OWNER_ONLY,
 } from "../../../orchestration/statusDecider.ts";
 import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { OrchestrationCommandInvariantError } from "../../../orchestration/Errors.ts";
+import {
+  localManagerChildren,
+  remoteManagerChildIds,
+} from "../../../orchestration/statusManagerChildren.ts";
 import * as OrchestrationEngine from "../../../orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
@@ -142,6 +150,10 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
   if (!input.kind)
     return "A Status write requires kind: decide, your-move, in-progress, waiting, queued or done.";
   if (input.remove === true) return { kind: "remove", id: input.id };
+  if (input.kind === "waiting" && input.waitingOn && isExternalStatusWait(input.waitingOn))
+    return "Leave external waits off Status. Track the work the team can do next.";
+  if (input.kind === "waiting" && input.waitingOn && !isStatusProgress(input.waitingOn))
+    return "Name the specific obstacle, what it prevents and what will happen next.";
   const deadline =
     input.deadline === undefined
       ? undefined
@@ -151,22 +163,37 @@ export function statusChangeOf(input: StatusSetInput): ProjectStatusChange | str
   if (deadline != null && Number.isNaN(Date.parse(deadline))) {
     return `Deadline '${deadline}' is not an ISO date-time.`;
   }
+  const { update, detail, summary } = input;
+  // On a question, detail is part of the reason the user reads before answering.
+  const readableDetail = input.kind === "decide" ? isStatusReason : isStatusProgress;
   return {
     kind: "upsert",
     id: input.id,
     ...(input.title !== undefined ? { title: input.title } : {}),
+    ...(update && isStatusProgress(update) ? { update } : {}),
+    ...(input.deployVersion !== undefined ? { deployVersion: input.deployVersion } : {}),
+    ...(input.nextDeploy !== undefined ? { nextDeploy: input.nextDeploy } : {}),
+    ...(input.outcomes !== undefined ? { outcomes: input.outcomes } : {}),
+    ...(input.rank !== undefined ? { rank: input.rank } : {}),
+    ...(input.questions !== undefined ? { questions: input.questions } : {}),
     statusKind: input.kind,
     ...(input.scheduleId !== undefined ? { scheduleId: input.scheduleId?.trim() || null } : {}),
     state: statusStateForKind(input.kind),
     ...(input.action !== undefined ? { action: input.action } : {}),
     ...(input.url !== undefined ? { url: input.url } : {}),
+    ...(input.signal !== undefined ? { signal: input.signal } : {}),
     ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
-    ...(input.summary !== undefined ? { summary: input.summary } : {}),
-    ...(input.detail !== undefined ? { detail: input.detail } : {}),
+    ...(summary !== undefined
+      ? { summary: isStatusProgress(summary) ? summary : (input.title ?? input.kind) }
+      : {}),
+    ...(detail !== undefined && (!detail || readableDetail(detail)) ? { detail } : {}),
     ...(input.agents !== undefined ? { agents: input.agents.map((id) => ThreadId.make(id)) } : {}),
     ...(input.question !== undefined ? { question: input.question } : {}),
     ...(input.recommendation !== undefined ? { recommendation: input.recommendation } : {}),
+    ...(input.confirmAnswer ? { confirmAnswer: input.confirmAnswer } : {}),
+    ...(input.secondAnswer !== undefined ? { secondAnswer: input.secondAnswer } : {}),
     ...(input.answer !== undefined ? { answer: input.answer } : {}),
+    ...(input.blocking !== undefined ? { blocking: input.blocking } : {}),
     ...(input.why !== undefined ? { why: input.why } : {}),
     ...(deadline !== undefined
       ? {
@@ -197,8 +224,12 @@ export interface StatusWriter {
  * Assistant on a linked server.
  */
 export const makeStatusCore = Effect.gen(function* () {
+  const placements = yield* makeStatusPlacements;
+  const statusPeer = Option.getOrUndefined(yield* Effect.serviceOption(AgentMachines));
   const engine = yield* OrchestrationEngine.OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
+  // Optional: toolkits built without a database skip the local child lookup.
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
   const crypto = yield* Crypto.Crypto;
   const settings = yield* ServerSettings.ServerSettingsService;
 
@@ -208,14 +239,44 @@ export const makeStatusCore = Effect.gen(function* () {
   );
 
   /** Linked agents' shells; an unreadable one counts as gone. */
-  const agentShells = (status: ProjectStatus, nowMs: number) =>
+  const agentShells = (
+    projectId: ProjectId,
+    status: ProjectStatus,
+    nowMs: number,
+    placed: ReadonlySet<string>,
+  ) =>
     Effect.forEach(status.agents ?? [], (threadId) => {
       const remote = status.remoteAgents?.find((agent) => agent.threadId === threadId);
       if (remote) return Effect.succeed(remoteStatusAgentShell(remote, nowMs));
+      if (placed.has(threadId)) return Effect.succeed(null);
       return snapshots.getThreadShellById(threadId).pipe(
-        Effect.map(Option.getOrNull),
+        Effect.map((shell) =>
+          Option.isSome(shell) && shell.value.projectId === projectId ? shell.value : null,
+        ),
         Effect.orElseSucceed(() => null),
       );
+    });
+
+  /** Live children of the row's linked managers, verified in the same Project. */
+  const managerChildShells = (
+    projectId: ProjectId,
+    status: ProjectStatus,
+    nowMs: number,
+    placed: ReadonlySet<string>,
+  ) =>
+    Effect.gen(function* () {
+      const linked = status.agents ?? [];
+      if (linked.length === 0) return [];
+      const ids = new Set(remoteManagerChildIds(linked, status.remoteAgents));
+      const local = Option.isSome(sql)
+        ? yield* localManagerChildren(sql.value, linked)
+        : new Map<ThreadId, ThreadId[]>();
+      for (const list of local.values()) {
+        for (const id of list) if (!linked.includes(id)) ids.add(id);
+      }
+      if (ids.size === 0) return [];
+      const shells = yield* agentShells(projectId, { ...status, agents: [...ids] }, nowMs, placed);
+      return shells.filter(isStatusAgentLive);
     });
 
   /** Tells the owning coordinator once per window; best effort, never fails the edit. */
@@ -258,27 +319,39 @@ export const makeStatusCore = Effect.gen(function* () {
     );
 
   const inspectBoard = (
+    projectId: ProjectId,
     statuses: ReadonlyArray<ProjectStatus>,
     nowMs: number,
     includeHidden = false,
   ) =>
     Effect.gen(function* () {
       const minutes = yield* stallMinutes;
-      let visibleCount = 0;
       const scope = includeHidden ? statuses : statuses.filter(isStatusBoardVisible);
+      // A placement without proven ownership must not fall back to a local namesake.
+      const placed = new Set(
+        scope.some((row) => row.agents?.length)
+          ? (yield* placements.pipe(Effect.mapError(readFailed))).map((record) => record.threadId)
+          : [],
+      );
       return yield* Effect.forEach(sortProjectStatuses(scope), (raw) =>
         Effect.gen(function* () {
           const status = withStatusKind(raw);
           const hidden = !isStatusBoardVisible(status);
-          if (!hidden) visibleCount++;
-          const agents = hidden ? [] : yield* agentShells(status, nowMs);
-          const stale = statusStaleReason(
-            status,
-            agents,
-            nowMs,
-            visibleCount > STATUS_BOARD_SOFT_CAP,
-          );
-          const stall = hidden ? null : statusStallOf(status, agents, nowMs, minutes);
+          const agents = hidden ? [] : yield* agentShells(projectId, status, nowMs, placed);
+          const stale = statusStaleReason(status, agents, nowMs);
+          // An idle linked manager whose workers still run is not stalled. The
+          // returned agents stay the linked ones.
+          const children = hidden
+            ? []
+            : yield* managerChildShells(projectId, status, nowMs, placed);
+          const stall = hidden
+            ? null
+            : statusStallOf(
+                status,
+                children.length ? [...agents, ...children] : agents,
+                nowMs,
+                minutes,
+              );
           return { status, stale, stall, agents };
         }),
       );
@@ -291,6 +364,7 @@ export const makeStatusCore = Effect.gen(function* () {
     Effect.gen(function* () {
       const nowMs = Date.parse(DateTime.formatIso(yield* DateTime.now));
       const rows = (yield* inspectBoard(
+        projectId,
         yield* readStatuses(projectId),
         nowMs,
         input.includeHidden,
@@ -309,43 +383,66 @@ export const makeStatusCore = Effect.gen(function* () {
   const set = (writer: StatusWriter, input: StatusSetInput, commandKey?: string) =>
     Effect.gen(function* () {
       const { actorThreadId, projectId } = writer;
-      const change = statusChangeOf(input);
+      const previous =
+        input.summary && !isStatusProgress(input.summary)
+          ? (yield* readStatuses(projectId)).find((s) => s.id === input.id)
+          : undefined;
+      const change = statusChangeOf(previous ? { ...input, summary: previous.summary } : input);
       if (typeof change === "string") return yield* new AgentToolFailedError({ detail: change });
       const key = commandKey ?? (yield* crypto.randomUUIDv4.pipe(Effect.orDie));
       const createdAt = DateTime.formatIso(yield* DateTime.now);
       yield* engine
-        .dispatch({
-          type: "project.status.set",
-          commandId: CommandId.make(`mcp-status:${key}`),
-          projectId,
-          actorThreadId,
-          ...(writer.remoteActor !== undefined ? { remoteActor: writer.remoteActor } : {}),
-          change,
-          createdAt,
-        })
+        .dispatch(
+          {
+            type: "project.status.set",
+            commandId: CommandId.make(`mcp-status:${key}`),
+            projectId,
+            actorThreadId,
+            ...(writer.remoteActor !== undefined ? { remoteActor: writer.remoteActor } : {}),
+            change,
+            createdAt,
+          },
+          statusPeer ? { statusPeer } : undefined,
+        )
         .pipe(Effect.catchCause(changeFailed));
+      if (writer.note === null)
+        clarifyStatus(
+          projectId,
+          input.id,
+          `mcp-status:${key}`,
+          input.remove ? undefined : input.clarification,
+        );
       if (writer.note !== null) {
         yield* noteCoordinator(writer, writer.note, change, createdAt);
       }
       const statuses = yield* readStatuses(projectId);
-      const rows = yield* inspectBoard(statuses, Date.parse(createdAt));
+      const rows = yield* inspectBoard(projectId, statuses, Date.parse(createdAt));
       const saved = rows.find((row) => row.status.id === input.id);
-      const visibleCount = rows.length;
       const rawSaved = saved?.status ?? statuses.find((row) => row.id === input.id);
       const warning = saved && statusWriteWarning(saved.status, saved.agents, yield* stallMinutes);
       const stale = rows.flatMap(({ status, stale: reason }) =>
         reason === undefined ? [] : [{ id: status.id, title: status.title, reason }],
       );
+      const asking = input.kind === "decide";
+      const updates = [input.summary, input.update, asking ? undefined : input.detail];
+      const boardWarning = [
+        ...(updates.some((t) => t && !isStatusProgress(t))
+          ? [
+              "Rewrite the update in one or two plain sentences about what changed and what comes next. Omit internal identifiers, counts and receipts.",
+            ]
+          : []),
+        ...([input.why, asking ? input.detail : undefined].some((t) => t && !isStatusReason(t))
+          ? [
+              "The user cannot see the reason on this question. Rewrite it in plain words without commit, thread or receipt details.",
+            ]
+          : []),
+      ].join(" ");
       return {
         id: input.id,
         status: rawSaved ? withStatusKind(rawSaved) : null,
+        ...(boardWarning ? { boardWarning: "State saved. " + boardWarning } : {}),
         needsYou: countStatusesNeedingUser(statuses),
         stale: stale.slice(0, 8),
-        ...(visibleCount > STATUS_BOARD_SOFT_CAP
-          ? {
-              boardWarning: `Board has ${visibleCount} visible rows (soft cap ${STATUS_BOARD_SOFT_CAP}).`,
-            }
-          : {}),
         ...(stale.length > 8 ? { staleRemaining: stale.length - 8 } : {}),
         ...(warning !== undefined ? { warning } : {}),
       } satisfies StatusSetResult;
@@ -447,6 +544,15 @@ export const makeStatusHandlers = Effect.gen(function* () {
           if (input.kind === "decide" || requestsStatusDecision(change)) {
             return yield* new AgentToolFailedError({ detail: STATUS_DECISION_OWNER_ONLY });
           }
+          if (
+            input.deployVersion !== undefined ||
+            input.nextDeploy !== undefined ||
+            input.outcomes !== undefined
+          )
+            return yield* new AgentToolFailedError({
+              detail:
+                "Only the owning Project coordinator can set deployment membership or outcomes.",
+            });
           // Older hosts accept unrestricted status.set. Never retry with that op.
           const { assistant } = yield* settings.getSettings.pipe(Effect.mapError(readFailed));
           return yield* reach

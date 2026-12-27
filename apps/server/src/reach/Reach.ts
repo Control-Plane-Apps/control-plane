@@ -6,11 +6,11 @@
  *
  * @module Reach
  */
-import type { OrchestrationShellSnapshot } from "@t3tools/contracts";
+import type { OrchestrationShellSnapshot } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
-import type * as Duration from "effect/Duration";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
+import { NOT_SENT } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type MachineHealth } from "../agentMachines/AgentMachines.ts";
 import { writeFileStringAtomically } from "../atomicWrite.ts";
 import { noteSent, reachInputHash } from "./reachSent.ts";
@@ -42,6 +43,8 @@ export class ReachError extends Schema.TaggedError<ReachError>()("ReachError", {
   machineId: Schema.String,
   machineLabel: Schema.String,
   detail: Schema.String,
+  /** The machine proved that nothing was delivered. */
+  unsent: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
@@ -64,6 +67,7 @@ export interface ReachShape {
   /** Every linked machine. */
   readonly machines: Effect.Effect<ReadonlyArray<ReachMachine>>;
   readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
+  readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
   readonly healthOf: (machineId: string) => Effect.Effect<MachineHealth>;
@@ -139,7 +143,7 @@ export const unlinkedReach: ReachShape = {
 };
 
 /** A reference, so code and tests that never link a machine need not provide it. */
-export const Reach = Context.Reference<ReachShape>("t3/reach/Reach", {
+export const Reach = Context.Reference<ReachShape>("cp/reach/Reach", {
   defaultValue: () => unlinkedReach,
 });
 
@@ -192,14 +196,14 @@ export const make = Effect.gen(function* () {
     Effect.ignore,
   );
 
-  const self = Effect.gen(function* () {
-    const descriptor = yield* environment.getDescriptor;
-    return { environmentId: descriptor.environmentId as string, label: descriptor.label };
-  });
+  // The id and label never change while the server runs. The full descriptor also
+  // reads secrets and settings from disk, so calls must not rebuild it.
+  const descriptor = yield* environment.getDescriptor;
+  const me = { environmentId: descriptor.environmentId as string, label: descriptor.label };
+  const self = Effect.succeed(me);
 
   const call: ReachShape["call"] = (machine, op, input, caller, result, options) =>
     Effect.gen(function* () {
-      const me = yield* self;
       const requestId = (yield* crypto.randomUUIDv4.pipe(Effect.orDie)).replaceAll("-", "");
       noteSent(
         { requestId, op, inputHash: reachInputHash(input), receiver: machine.id },
@@ -216,7 +220,41 @@ export const make = Effect.gen(function* () {
         } satisfies ReachCaller,
         input,
       };
-      const raw = yield* agentMachines.reach(machine.id, body, options).pipe(
+      // A managed message may traverse a former home, then dispatch to
+      // the worker. Bound each outer hop beyond the inner admission checks.
+      const message = (value: unknown) =>
+        typeof value === "object" &&
+        value !== null &&
+        "action" in value &&
+        (value.action === "message" ||
+          (value.action === "manage" &&
+            "operation" in value &&
+            (value.operation as { readonly op?: unknown } | null)?.op === "send"));
+      const relay =
+        op === "agent.peerRelay" &&
+        typeof input === "object" &&
+        input !== null &&
+        "original" in input &&
+        typeof input.original === "object" &&
+        input.original !== null &&
+        "input" in input.original &&
+        message(input.original.input);
+      const seconds =
+        op === "thread.send"
+          ? 16
+          : relay
+            ? 20
+            : (op === "agent.peers" || op === "agent.movedPeers") && message(input)
+              ? 25
+              : undefined;
+      const budget =
+        seconds && !options?.timeout ? { ...options, timeout: Duration.seconds(seconds) } : options;
+      // Only a request that never left, or a refused token, proves nothing was sent.
+      // A connection that dropped later may have delivered it.
+      const uncertain = seconds
+        ? "It is unknown whether the message arrived. Check the agent with cp_agent_read before sending it again."
+        : "It may still finish what was asked.";
+      const raw = yield* agentMachines.reach(machine.id, body, budget).pipe(
         Effect.catch((error) =>
           Effect.gen(function* () {
             switch (error.kind) {
@@ -224,11 +262,15 @@ export const make = Effect.gen(function* () {
               case "unreachable": {
                 const health = yield* agentMachines.healthOf(machine.id);
                 const kind = error.kind === "unauthorized" ? "relink" : "offline";
+                const unsent = kind === "relink" || error.code === NOT_SENT;
                 return yield* new ReachError({
                   kind,
                   machineId: machine.id,
                   machineLabel: machine.label,
-                  detail: reachFailureDetail(machine.label, kind, health.lastSeenAt),
+                  detail: unsent
+                    ? reachFailureDetail(machine.label, kind, health.lastSeenAt)
+                    : `The connection to ${machine.label} dropped before it answered. ${uncertain}`,
+                  ...(unsent ? { unsent } : {}),
                 });
               }
               case "timeout":
@@ -236,7 +278,12 @@ export const make = Effect.gen(function* () {
                   kind: "timeout",
                   machineId: machine.id,
                   machineLabel: machine.label,
-                  detail: `${machine.label} did not answer in time. It may still finish what was asked.`,
+                  ...(error.code === NOT_SENT
+                    ? {
+                        detail: `${machine.label} did not answer in time. Nothing was sent; try again.`,
+                        unsent: true as const,
+                      }
+                    : { detail: `${machine.label} did not answer in time. ${uncertain}` }),
                 });
               default:
                 // It answered: say what it said, never that it is offline.
@@ -251,17 +298,18 @@ export const make = Effect.gen(function* () {
         ),
       );
       const response = decodeResponse(raw);
-      const refused = (detail: string) =>
+      const refused = (detail: string, unsent?: true) =>
         new ReachError({
           kind: "refused",
           machineId: machine.id,
           machineLabel: machine.label,
           detail,
+          ...(unsent ? { unsent } : {}),
         });
       if (Option.isNone(response)) {
         return yield* refused(`${machine.label} sent an answer this machine cannot read.`);
       }
-      if (!response.value.ok) return yield* refused(response.value.error);
+      if (!response.value.ok) return yield* refused(response.value.error, response.value.unsent);
       return yield* Schema.decodeUnknownEffect(result)(response.value.result).pipe(
         Effect.mapError(() => refused(`${machine.label} sent an answer this machine cannot read.`)),
       );
@@ -368,6 +416,7 @@ export const make = Effect.gen(function* () {
     locateThread,
     machines: agentMachines.linked,
     cachedShell: (id) => agentMachines.cachedShell?.(id),
+    statusCardFor: (id) => agentMachines.statusCardFor?.(id),
     statusActionsFor: (id) => agentMachines.statusActionsFor?.(id),
     statusQuestionsFor: (id) => agentMachines.statusQuestionsFor?.(id),
     healthOf: agentMachines.healthOf,

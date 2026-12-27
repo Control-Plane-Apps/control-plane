@@ -1,4 +1,5 @@
 import {
+  canManageAgent,
   CommandId,
   MessageId,
   ProjectId,
@@ -12,7 +13,7 @@ import {
   type OrchestrationSession,
   type OrchestrationThread,
   type ProjectAssistant,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -189,7 +190,7 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
     Effect.gen(function* () {
       let model = makeReadModel(coordinatorProject);
       for (const [index, patch] of [
-        { maxConcurrentAgents: 20, peerMessageLimits: { total: 40, perSender: 12 } },
+        { maxConcurrentAgents: 20, peerMessageLimits: { total: 1000, perSender: 100 } },
         { schedules: [] },
         { maxConcurrentAgents: 1 },
         { maxConcurrentAgents: null, peerMessageLimits: null },
@@ -199,10 +200,29 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
         model = yield* apply(model, events);
         const marker = model.projects.find((p) => p.id === PROJECT_ID)?.assistant;
         expect(marker?.peerMessageLimits).toEqual(
-          index === 3 ? undefined : { total: 40, perSender: 12 },
+          index === 3 ? undefined : { total: 1000, perSender: 100 },
         );
         expect(marker?.maxConcurrentAgents).toBe([20, 20, 1, undefined][index]);
         if (index === 3) expect(marker).not.toHaveProperty("maxConcurrentAgents");
+      }
+    }),
+  );
+
+  it.effect("rejects invalid peer limits before persisting a project update", () =>
+    Effect.gen(function* () {
+      for (const peerMessageLimits of [
+        { total: 1001, perSender: 100 },
+        { total: 1000, perSender: 101 },
+        { total: 1.5, perSender: 1 },
+        { total: 9, perSender: 1.5 },
+        { total: 9, perSender: 10 },
+        { total: 9, perSender: 0 },
+      ]) {
+        const error = yield* rejection(
+          makeReadModel(coordinatorProject),
+          setAssistant("cmd-invalid-limits", { peerMessageLimits }),
+        );
+        expect(error.message).toContain("Invalid peer message limits");
       }
     }),
   );
@@ -511,26 +531,95 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
       }),
     );
 
-    it.effect("rejects settling a standing agent but settles a pinned workspace thread", () =>
+    it.effect(
+      "preserves standing roles through explicit settlement and wake, never automatic settlement",
+      () =>
+        Effect.gen(function* () {
+          const settle: OrchestrationCommand = {
+            type: "thread.settle",
+            commandId: CommandId.make("cmd-settle"),
+            threadId: PINNED_AGENT,
+          };
+          const autoSettle: OrchestrationCommand = {
+            type: "thread.auto-settle",
+            commandId: CommandId.make("cmd-auto-settle"),
+            threadId: PINNED_AGENT,
+            snapshotSequence: 0,
+            settledAt: NOW,
+          };
+          const initial = makeReadModel({
+            ...coordinatorProject,
+            threads: [
+              makeThread(COORDINATOR),
+              makeThread(PINNED_AGENT, {
+                pinnedAt: NOW,
+                pinOrderKey: "g",
+                latestTurn: completedTurn,
+              }),
+              makeThread(AGENT),
+            ],
+          });
+          expect((yield* rejection(initial, autoSettle)).message).toContain("automatically");
+          const events = yield* decide(initial, settle);
+          expect(events.map((event) => event.type)).toEqual(["thread.settled"]);
+          const settled = yield* apply(initial, events);
+          expect(settled.threads[1]).toMatchObject({
+            pinnedAt: NOW,
+            pinOrderKey: "g",
+            settledOverride: "settled",
+            latestTurn: completedTurn,
+          });
+          expect(settled.threads[2]).toEqual(initial.threads[2]);
+          const wake = yield* decide(settled, {
+            type: "thread.turn.start",
+            commandId: CommandId.make("cmd-wake"),
+            threadId: PINNED_AGENT,
+            message: {
+              messageId: MessageId.make("wake"),
+              role: "user",
+              text: "Continue",
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: NOW,
+          });
+          const awake = yield* apply(settled, wake);
+          expect(awake.threads[1]).toMatchObject({
+            pinnedAt: NOW,
+            pinOrderKey: "g",
+            settledOverride: null,
+            settledAt: null,
+          });
+          expect(
+            canManageAgent(awake.projects[0]!, awake.threads[1]!, {
+              ...awake.threads[2]!,
+              createdByThreadId: PINNED_AGENT,
+            }),
+          ).toBe(true);
+          for (const command of [settle, autoSettle]) {
+            const plain = yield* decide(makeReadModel({}), command);
+            expect(plain.map((event) => event.type)).toEqual(["thread.settled", "thread.unpinned"]);
+          }
+        }),
+    );
+
+    it.effect("rejects busy standing agents without dropping the pin", () =>
       Effect.gen(function* () {
-        const settle: OrchestrationCommand = {
-          type: "thread.settle",
-          commandId: CommandId.make("cmd-settle"),
-          threadId: PINNED_AGENT,
-        };
-        const autoSettle: OrchestrationCommand = {
-          type: "thread.auto-settle",
-          commandId: CommandId.make("cmd-auto-settle"),
-          threadId: PINNED_AGENT,
-          snapshotSequence: 0,
-          settledAt: NOW,
-        };
-        for (const command of [settle, autoSettle]) {
-          const error = yield* rejection(makeReadModel(coordinatorProject), command);
-          expect(error.message).toContain("Unpin to settle");
-          const events = yield* decide(makeReadModel({}), command);
-          expect(events[0]?.type).toBe("thread.settled");
-        }
+        const manager = makeThread(PINNED_AGENT, {
+          pinnedAt: NOW,
+          session: session(PINNED_AGENT, "running"),
+        });
+        const error = yield* rejection(
+          makeReadModel({ ...coordinatorProject, threads: [manager] }),
+          {
+            type: "thread.settle",
+            commandId: CommandId.make("busy"),
+            threadId: PINNED_AGENT,
+          },
+        );
+        expect(error._tag).toBe("OrchestrationThreadSettleBlockedError");
+        expect(manager.pinnedAt).toBe(NOW);
       }),
     );
 
@@ -701,6 +790,31 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
       createdByThreadId,
     });
 
+    it.effect("accepts only the engine-verified placed creator in this Project", () =>
+      Effect.gen(function* () {
+        const id = ThreadId.make("linked-manager");
+        const readModel = makeReadModel(coordinatorProject);
+        const command = createAgent(id);
+        const verifiedManager = { id, projectId: PROJECT_ID };
+        yield* decideOrchestrationCommand({ readModel, command, verifiedManager });
+        yield* rejection(readModel, command);
+        yield* Effect.flip(
+          decideOrchestrationCommand({
+            readModel,
+            command,
+            verifiedManager: { id, projectId: OTHER_PROJECT_ID },
+          }),
+        );
+        yield* Effect.flip(
+          decideOrchestrationCommand({
+            readModel,
+            command: createAgent(PINNED_AGENT),
+            verifiedManager,
+          }),
+        );
+      }),
+    );
+
     it.effect("records the creator on thread.created", () =>
       Effect.gen(function* () {
         for (const creator of [COORDINATOR, PINNED_AGENT]) {
@@ -816,6 +930,25 @@ it.layer(NodeServices.layer)("assistant decider", (it) => {
       ["thread.turn.start", turnStart],
       ["thread.message.user.append", append],
     ] as const) {
+      it.effect(`${name} preserves the verified placed manager as the sole result recipient`, () =>
+        Effect.gen(function* () {
+          const id = ThreadId.make("linked-manager");
+          const verifiedManager = { id, projectId: PROJECT_ID };
+          const command = build(ONE_OFF, id);
+          yield* rejection(readModel, command);
+          yield* decideOrchestrationCommand({ readModel, command, verifiedManager });
+          for (const invalid of [
+            build(PINNED_AGENT, id),
+            build(COORDINATOR, id),
+            build(ONE_OFF, AGENT),
+          ]) {
+            yield* Effect.flip(
+              decideOrchestrationCommand({ readModel, command: invalid, verifiedManager }),
+            );
+          }
+        }),
+      );
+
       it.effect(`${name} accepts a request from another thread of the Project`, () =>
         Effect.gen(function* () {
           for (const [target, replyTo] of [

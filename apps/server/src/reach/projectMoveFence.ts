@@ -1,10 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off - compare the canonical roots owned by registered Projects.
+import { admit, drainingMessage } from "../serviceDrain.ts";
 import * as NodeChildProcess from "node:child_process";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { ProjectId } from "@t3tools/contracts";
+import { ProjectId } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -228,6 +229,23 @@ const projectWriters = (sql: SqlClient.SqlClient, projectId: string) =>
     );
   });
 
+// A completion probe is read-only. Never reconcile a writer or infer an
+// external outcome from a process exit while inspecting a linked wait.
+export const hasUnresolvedWorkerWrites = (
+  sql: SqlClient.SqlClient,
+  projectId: string,
+  threadId: string,
+) =>
+  Effect.gen(function* () {
+    if ((yield* projectWriters(sql, projectId)).length) return true;
+    const [project] = yield* sql<{ workspace_root: string }>`
+      SELECT workspace_root FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NULL
+    `;
+    if (!project) return true;
+    const check = terminalChecks.get(sql);
+    return check ? yield* check(new Set([threadId]), project.workspace_root) : false;
+  });
+
 // Operator-only recovery, intentionally absent from RPC. Stable operator evidence
 // records who checked the surviving peer, child processes and durable results.
 export const reconcileAbandonedProjectWriter = Effect.fn(
@@ -298,6 +316,36 @@ const reconcileProjectWriters = (sql: SqlClient.SqlClient, projectId: string) =>
     }
   });
 
+// Phase approvals and trigger/adoption sequences belong to the local event log.
+// Even a terminal row cannot be reconstructed from a portable Project archive.
+export const assertNoManagerPhases = (sql: SqlClient.SqlClient, projectId: string) =>
+  Effect.gen(function* () {
+    const [phase] = yield* sql`SELECT 1 FROM manager_phases WHERE project_id=${projectId} LIMIT 1`;
+    if (phase)
+      return yield* new ProjectMoveFenceError({
+        message: "This Project has manager phase history that cannot be transferred.",
+      });
+  });
+
+// Approval can write directly to SQLite outside the orchestration queue. Install
+// the guard in the fence transaction so it also covers other connections and restarts.
+export const guardManagerPhases = (sql: SqlClient.SqlClient, projectId: string) =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`CREATE TRIGGER IF NOT EXISTS project_move_phase_insert
+        BEFORE INSERT ON manager_phases
+        WHEN EXISTS (SELECT 1 FROM project_move_fences
+          WHERE project_id=NEW.project_id AND checkout_for_project IS NULL)
+        BEGIN SELECT RAISE(ABORT, 'Project move blocks manager phase approval'); END`;
+      yield* sql`CREATE TRIGGER IF NOT EXISTS project_move_phase_reassign
+        BEFORE UPDATE OF project_id ON manager_phases
+        WHEN EXISTS (SELECT 1 FROM project_move_fences
+          WHERE project_id=NEW.project_id AND checkout_for_project IS NULL)
+        BEGIN SELECT RAISE(ABORT, 'Project move blocks manager phase reassignment'); END`;
+      yield* assertNoManagerPhases(sql, projectId);
+    }),
+  );
+
 export const acquireProjectMoveFence = Effect.fn("projectMoveFence.acquire")(function* (
   projectId: string,
   moveId: string,
@@ -317,6 +365,7 @@ export const acquireProjectMoveFence = Effect.fn("projectMoveFence.acquire")(fun
           message: "Another move holds the Project fence.",
         });
       }
+      if (checkoutForProject === null) yield* guardManagerPhases(sql, projectId);
       yield* reconcileProjectWriters(sql, projectId);
       if (heldSchedules.get(sql)?.(projectId)) {
         return yield* new ProjectMoveFenceError({
@@ -414,21 +463,24 @@ export function acquireProjectWriter(
   kind: ProjectWriterKind,
   terminal?: { cwd: string; threadId: string; worktreePath: string | null },
 ) {
-  return sql.withTransaction(
-    Effect.gen(function* () {
-      const [writer] = yield* sql<{ operation_id: string }>`
+  return admit(
+    sql.withTransaction(
+      Effect.gen(function* () {
+        const [writer] = yield* sql<{ operation_id: string }>`
         INSERT INTO project_move_writers (project_id, operation_id, owner_pid, owner_host, owner_generation, kind, terminal_cwd, terminal_thread, terminal_worktree)
         VALUES (${projectId}, lower(hex(randomblob(16))), ${process.pid}, ${NodeOS.hostname()}, ${currentGeneration(yield* HostProcessPlatform)}, ${kind}, ${terminal?.cwd ?? null}, ${terminal?.threadId ?? null}, ${terminal?.worktreePath ?? null}) RETURNING operation_id
       `;
-      const owner = projectId === null ? null : yield* projectMoveFenceOwner(sql, projectId);
-      const permit = yield* ProjectMovePermitRef;
-      if (permit?.projectId === projectId ? owner !== permit.moveId : owner !== null) {
-        return yield* new ProjectMoveFenceError({
-          message: "This Project is paused for a coordinator move.",
-        });
-      }
-      return writer!.operation_id;
-    }),
+        const owner = projectId === null ? null : yield* projectMoveFenceOwner(sql, projectId);
+        const permit = yield* ProjectMovePermitRef;
+        if (permit?.projectId === projectId ? owner !== permit.moveId : owner !== null) {
+          return yield* new ProjectMoveFenceError({
+            message: "This Project is paused for a coordinator move.",
+          });
+        }
+        return writer!.operation_id;
+      }),
+    ),
+    () => new ProjectMoveFenceError({ message: drainingMessage }),
   );
 }
 

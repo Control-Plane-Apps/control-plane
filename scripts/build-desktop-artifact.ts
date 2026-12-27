@@ -13,10 +13,10 @@ import {
   type DirectoryRecord,
 } from "@electron/asar";
 
-import { fromYaml } from "@t3tools/shared/schemaYaml";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { clerkFrontendApiHostnameFromPublishableKey } from "@t3tools/shared/relayAuth";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { fromYaml } from "@cp/shared/schemaYaml";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
+import { clerkFrontendApiHostnameFromPublishableKey } from "@cp/shared/relayAuth";
+import { resolveSpawnCommand } from "@cp/shared/shell";
 import rootPackageJson from "../package.json" with { type: "json" };
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
 import gnomeCaptureBundle from "../apps/desktop/gnome-extension/bundle.json" with { type: "json" };
@@ -961,7 +961,7 @@ interface StagePackageJson {
 export const STAGE_INSTALL_ARGS = ["install", "--prod"] as const;
 export const DESKTOP_ELECTRON_LANGUAGES = ["en-US"] as const;
 export const DESKTOP_FILE_EXCLUSIONS = [
-  // T3 Code always passes the user's installed Claude executable to the SDK,
+  // Control Plane always passes the user's installed Claude executable to the SDK,
   // so the SDK's optional platform packages (each a ~200MB bundled executable)
   // are dead weight. The trailing dash keeps the SDK's own JS package.
   "!**/node_modules/@anthropic-ai/claude-agent-sdk-*/**/*",
@@ -1824,10 +1824,11 @@ export const signAndNotarizeMacDmgs = Effect.fn("signAndNotarizeMacDmgs")(functi
       ChildProcess.make("codesign", ["--sign", identity, "--timestamp", "--force", dmg]),
       { label: `codesign ${name}`, verbose: input.verbose },
     );
-    yield* runCommand(
+    const [elapsed] = yield* runCommand(
       ChildProcess.make("xcrun", ["notarytool", "submit", dmg, ...authArgs, "--wait"]),
       { label: `notarytool submit ${name}`, verbose: true },
-    );
+    ).pipe(Effect.timed);
+    yield* Effect.log(`[desktop-artifact] notary-ms=${Math.round(Duration.toMillis(elapsed))}`);
     yield* runCommand(ChildProcess.make("xcrun", ["stapler", "staple", dmg]), {
       label: `stapler staple ${name}`,
       verbose: input.verbose,
@@ -3064,6 +3065,11 @@ export const stageWindowsServerSidecar = Effect.fn("stageWindowsServerSidecar")(
   const serverStageDir = path.join(input.stageRoot, "server");
   yield* fs.makeDirectory(path.join(serverStageDir, "apps/server"), { recursive: true });
   yield* fs.copy(input.serverDistDir, path.join(serverStageDir, "apps/server/dist"));
+  // Builds before 0.0.128 staged Office capacity scripts here.
+  yield* fs.remove(path.join(serverStageDir, "apps/server/dist/linux-owner"), {
+    recursive: true,
+    force: true,
+  });
 
   const sidecarDependencies = {
     ...input.runtimeExternalDependencies,
@@ -3689,7 +3695,15 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   }
 
   yield* Effect.log("[desktop-artifact] Staging release app...");
-  yield* fs.copy(distDirs.desktopDist, path.join(stageAppDir, "apps/desktop/dist-electron"));
+  const stagedDesktopDist = path.join(stageAppDir, "apps/desktop/dist-electron");
+  yield* fs.copy(distDirs.desktopDist, stagedDesktopDist);
+  yield* runCommand(
+    ChildProcess.make(process.execPath, [
+      path.join(repoRoot, "apps/desktop/scripts/verify-preload-bundle.mjs"),
+      path.join(stagedDesktopDist, "preload.cjs"),
+    ]),
+    { label: "Verify staged desktop preload in the Electron sandbox", verbose: options.verbose },
+  );
   yield* fs.copy(distDirs.desktopResources, stageResourcesDir);
   if (options.platform === "linux") {
     const extensionDir = path.join(stageAppDir, "apps/desktop/gnome-extension");
@@ -3707,7 +3721,10 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   // On Windows the server tree ships in the server.asar sidecar instead of
   // app.asar (see stageWindowsServerSidecar), so the app stage omits it.
   if (options.platform !== "win") {
-    yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
+    const serverStage = path.join(stageAppDir, "apps/server/dist");
+    yield* fs.copy(distDirs.serverDist, serverStage);
+    // A prebuilt server can come from an older revision that staged Office capacity scripts.
+    yield* fs.remove(path.join(serverStage, "linux-owner"), { recursive: true, force: true });
   }
   yield* stageResourceMonitor({
     repoRoot,
@@ -3814,7 +3831,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
     t3codeCommitHash: commitHash,
     private: true,
     packageManager: rootPackageJson.packageManager,
-    description: "T3 Code desktop build",
+    description: `${FORK_APP_BASE_NAME} desktop build`,
     author: "T3 Tools",
     main: "apps/desktop/dist-electron/main.cjs",
     build: yield* createBuildConfig(
@@ -3946,7 +3963,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
   const builderArgs = [
     "exec",
     "--filter",
-    "@t3tools/desktop",
+    "@cp/desktop",
     "--",
     "electron-builder",
     "--projectDir",
@@ -3964,7 +3981,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
       shell: builderCommand.shell,
     }),
     {
-      label: `vp exec --filter @t3tools/desktop -- electron-builder --projectDir ${stageAppDir} ${platformConfig.cliFlag} --${options.arch} --publish never`,
+      label: `vp exec --filter @cp/desktop -- electron-builder --projectDir ${stageAppDir} ${platformConfig.cliFlag} --${options.arch} --publish never`,
       verbose: options.verbose,
     },
   );
@@ -4097,7 +4114,7 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
     Flag.optional,
   ),
 }).pipe(
-  Command.withDescription("Build a desktop artifact for T3 Code."),
+  Command.withDescription(`Build a desktop artifact for ${FORK_APP_BASE_NAME}.`),
   Command.withHandler((input) => Effect.flatMap(resolveBuildOptions(input), buildDesktopArtifact)),
 );
 

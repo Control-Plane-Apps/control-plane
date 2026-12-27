@@ -6,8 +6,8 @@ import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   type EnvironmentThreadState,
   createThreadEnvironmentAtoms,
-} from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/threads";
+import type { EnvironmentId, ThreadId } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
 
@@ -47,6 +47,8 @@ export function useEnvironmentThread(
     () => EMPTY_ENVIRONMENT_THREAD_STATE,
   ) as EnvironmentThreadState;
 }
+
+export const saveMissingThreadCopies = environmentThreads.saveMissingCopies;
 
 export function peekCachedThread(environmentId: EnvironmentId, threadId: ThreadId) {
   return environmentThreads.peekThread(appAtomRegistry, environmentId, threadId);

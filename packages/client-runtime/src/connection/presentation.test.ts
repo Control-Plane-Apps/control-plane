@@ -1,8 +1,9 @@
-import { EnvironmentId } from "@t3tools/contracts";
+import { EnvironmentId } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 
 import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
+import { signInEndedError } from "./errors.ts";
 import {
   BearerConnectionTarget,
   ConnectionBlockedError,
@@ -112,6 +113,31 @@ describe("connection presentation", () => {
       error: "Disconnected.",
       traceId: "trace-1",
     });
+  });
+
+  it("says a sign-in ended without calling it a connection failure", () => {
+    const connection = presentEnvironmentConnection(
+      supervisorState({
+        phase: "blocked",
+        attempt: 1,
+        lastFailure: signInEndedError("trace-1"),
+      }),
+    );
+    expect(connection).toMatchObject({ phase: "error", signInEnded: true, traceId: "trace-1" });
+    expect(connectionStatusText(connection)).toBe(
+      "This device's sign-in has ended. Pair it again to reconnect.",
+    );
+    expect(connectionStatusTitle(connection)).toBe("Sign-in ended");
+    expect(
+      presentEnvironmentConnection(
+        supervisorState({
+          phase: "connecting",
+          stage: "opening",
+          attempt: 1,
+          lastFailure: signInEndedError("trace-1"),
+        }),
+      ),
+    ).toEqual(connection);
   });
 
   it("preserves the latest failure while the next attempt is active", () => {

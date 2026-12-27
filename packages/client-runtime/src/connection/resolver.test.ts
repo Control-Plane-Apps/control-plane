@@ -2,13 +2,14 @@ import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
   type DesktopSshEnvironmentTarget,
-} from "@t3tools/contracts";
-import { RelayClientTracer } from "@t3tools/shared/relayTracing";
+} from "@cp/contracts";
+import { RelayClientTracer } from "@cp/shared/relayTracing";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import * as ConnectionResolver from "./resolver.ts";
@@ -25,6 +26,7 @@ import {
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
   BearerConnectionTarget,
+  ConnectionBlockedError,
   ConnectionTransientError,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
@@ -79,8 +81,10 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly authorizeBearer?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"];
   readonly authorizeDpop?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeDpop"];
   readonly primaryBearerToken?: string;
+  readonly primaryHasSession?: Effect.Effect<boolean>;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
   readonly descriptorProtocolVersion?: number | null | undefined;
+  readonly onDescriptorFetch?: (url: string) => void;
 }) => {
   const profiles = new Map(
     (options?.profiles ?? []).map((profile) => [profile.connectionId, profile]),
@@ -146,8 +150,9 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   });
 
   const dependencies = Layer.mergeAll(
-    remoteHttpClientLayer((() =>
-      Promise.resolve(
+    remoteHttpClientLayer(((input) => {
+      options?.onDescriptorFetch?.(String(input));
+      return Promise.resolve(
         Response.json({
           environmentId: ENVIRONMENT_ID,
           label: "Compatible environment",
@@ -160,7 +165,8 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
               : { orchestrationProtocolVersion: options.descriptorProtocolVersion }),
           capabilities: { repositoryIdentity: true },
         }),
-      )) satisfies typeof fetch),
+      );
+    }) satisfies typeof fetch),
     Layer.succeed(
       ConnectionProfileStore.ConnectionProfileStore,
       options?.profileStore ?? profileStore,
@@ -170,6 +176,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
       ClientCapabilities.PrimaryEnvironmentAuth,
       ClientCapabilities.PrimaryEnvironmentAuth.of({
         bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
+        ...(options?.primaryHasSession ? { hasSession: options.primaryHasSession } : {}),
       }),
     ),
     Layer.succeed(
@@ -309,6 +316,175 @@ describe("ConnectionResolver", () => {
         (yield* broker.prepare(catalogEntry(target, Option.some(profile)))).socketUrl,
       ).toContain("wsTicket=ticket");
       expect(yield* Ref.get(bearerInputs)).toEqual([{ token: "secret-bearer", method: "direct" }]);
+    }),
+  );
+
+  for (const [name, connectionId, reason, expected] of [
+    ["a paired device", `bearer:${ENVIRONMENT_ID}`, "authentication", "sign-in-ended"],
+    ["a desktop-local backend", "local:wsl", "authentication", "authentication"],
+    ["missing permission", `bearer:${ENVIRONMENT_ID}`, "permission", "permission"],
+  ] as const) {
+    it.effect(`reports a refused bearer token as ${expected} for ${name}`, () =>
+      Effect.gen(function* () {
+        const brokerLayer = yield* makeDependencies({
+          credentials: [[connectionId, new BearerConnectionCredential({ token: "old" })]],
+          authorizeBearer: () =>
+            Effect.fail(new ConnectionBlockedError({ reason, detail: "Refused", traceId: "t-1" })),
+        });
+        const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(brokerLayer),
+        );
+        const error = yield* Effect.flip(
+          broker.prepare(
+            catalogEntry(
+              new BearerConnectionTarget({
+                environmentId: ENVIRONMENT_ID,
+                label: "Mini",
+                connectionId,
+              }),
+              Option.some(
+                new BearerConnectionProfile({
+                  connectionId,
+                  environmentId: ENVIRONMENT_ID,
+                  label: "Mini",
+                  ...ENDPOINT,
+                }),
+              ),
+            ),
+          ),
+        );
+        expect(error).toMatchObject({ reason: expected, traceId: "t-1" });
+      }),
+    );
+  }
+
+  it.effect("checks the browser's sign-in only when reconnecting to the primary", () =>
+    Effect.gen(function* () {
+      const signedIn = yield* Ref.make(true);
+      const checks = yield* Ref.make(0);
+      const brokerLayer = yield* makeDependencies({
+        primaryHasSession: Ref.update(checks, (count) => count + 1).pipe(
+          Effect.andThen(Ref.get(signedIn)),
+        ),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+      const entry = catalogEntry(
+        new PrimaryConnectionTarget({
+          environmentId: ENVIRONMENT_ID,
+          label: "Primary",
+          httpBaseUrl: "http://127.0.0.1:3777",
+          wsBaseUrl: "ws://127.0.0.1:3777",
+        }),
+      );
+
+      yield* broker.prepare(entry);
+      expect(yield* Ref.get(checks)).toBe(0);
+      yield* broker.prepare(entry);
+      expect(yield* Ref.get(checks)).toBe(1);
+      yield* Ref.set(signedIn, false);
+      expect(yield* Effect.flip(broker.prepare(entry))).toMatchObject({ reason: "sign-in-ended" });
+    }),
+  );
+
+  // signInFallback.test.ts covers the same cases through the real driver and authorization.
+  for (const [error, expected] of [
+    [
+      new ConnectionBlockedError({ reason: "authentication", detail: "Refused", traceId: "t-1" }),
+      "sign-in-ended",
+    ],
+    [new ConnectionTransientError({ reason: "timeout", detail: "Timed out" }), "timeout"],
+    [new ConnectionTransientError({ reason: "network", detail: "No answer" }), "network"],
+    [
+      new ConnectionTransientError({ reason: "remote-unavailable", detail: "Answered 503" }),
+      "remote-unavailable",
+    ],
+  ] as const) {
+    it.effect(
+      `reports ${expected} when the ticket after a failed upgrade ends in ${error.reason}`,
+      () =>
+        Effect.gen(function* () {
+          const connectionId = `bearer:${ENVIRONMENT_ID}`;
+          const brokerLayer = yield* makeDependencies({
+            credentials: [[connectionId, new BearerConnectionCredential({ token: "old" })]],
+            authorizeBearer: (input) =>
+              Effect.succeed({
+                environmentId: input.expectedEnvironmentId,
+                label: "Mini",
+                httpBaseUrl: input.httpBaseUrl,
+                socketUrl: "wss://environment.example.test/ws",
+                httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
+                socketUpgrade: {
+                  bearerToken: input.bearerToken,
+                  ticketSocketUrl: Effect.fail(error),
+                },
+              }),
+          });
+          const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+            Effect.provide(brokerLayer),
+          );
+          const prepared = yield* broker.prepare(
+            catalogEntry(
+              new BearerConnectionTarget({
+                environmentId: ENVIRONMENT_ID,
+                label: "Mini",
+                connectionId,
+              }),
+              Option.some(
+                new BearerConnectionProfile({
+                  connectionId,
+                  environmentId: ENVIRONMENT_ID,
+                  label: "Mini",
+                  ...ENDPOINT,
+                }),
+              ),
+            ),
+          );
+          expect(yield* Effect.flip(prepared.socketUpgrade!.ticketSocketUrl)).toMatchObject({
+            reason: expected,
+          });
+        }),
+    );
+  }
+
+  it.effect("passes the bearer upgrade on with the protocol on both socket addresses", () =>
+    Effect.gen(function* () {
+      const target = new BearerConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        connectionId: "bearer-upgrade",
+        label: "Remote",
+      });
+      const profile = new BearerConnectionProfile({
+        connectionId: target.connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: target.label,
+        ...ENDPOINT,
+      });
+      const brokerLayer = yield* makeDependencies({
+        credentials: [
+          [target.connectionId, new BearerConnectionCredential({ token: "bearer-token" })],
+        ],
+        authorizeBearer: (input) => {
+          expect(input.allowSocketUpgrade).toBe(true);
+          return Effect.succeed({
+            environmentId: input.expectedEnvironmentId,
+            label: target.label,
+            httpBaseUrl: input.httpBaseUrl,
+            socketUrl: "wss://environment.example.test/ws",
+            httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
+            socketUpgrade: {
+              bearerToken: input.bearerToken,
+              ticketSocketUrl: Effect.succeed("wss://environment.example.test/ws?wsTicket=t"),
+            },
+          });
+        },
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+      const prepared = yield* broker.prepare(catalogEntry(target, Option.some(profile)));
+      const protocol = `orchestrationProtocol=${ORCHESTRATION_PROTOCOL_VERSION}`;
+      expect(prepared.socketUrl).toBe(`wss://environment.example.test/ws?${protocol}`);
+      expect(yield* prepared.socketUpgrade!.ticketSocketUrl).toBe(
+        `wss://environment.example.test/ws?wsTicket=t&${protocol}`,
+      );
     }),
   );
 
@@ -541,5 +717,131 @@ describe("ConnectionResolver", () => {
 
       expect(error).toBe(authorizationError);
     }),
+  );
+
+  it.effect("reuses a broker-supplied descriptor without fetching metadata a second time", () =>
+    Effect.gen(function* () {
+      const descriptorFetches: Array<string> = [];
+      const includeDescriptorFlags: Array<boolean | undefined> = [];
+      const target = new RelayConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Cloud",
+      });
+      const brokerLayer = yield* makeDependencies({
+        onDescriptorFetch: (url) => descriptorFetches.push(url),
+        authorizeDpop: (input) => {
+          includeDescriptorFlags.push(input.includeDescriptor);
+          return Effect.succeed({
+            environmentId: input.expectedEnvironmentId,
+            label: "Authorized relay environment",
+            httpBaseUrl: ENDPOINT.httpBaseUrl,
+            socketUrl: "wss://authorized.example.test/ws?wsTicket=dpop",
+            httpAuthorization: {
+              _tag: "Dpop" as const,
+              accessToken: "dpop-access-token",
+              expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+            },
+            ...(input.includeDescriptor
+              ? {
+                  descriptor: {
+                    environmentId: ENVIRONMENT_ID,
+                    label: "Authorized relay environment",
+                    platform: { os: "linux", arch: "x64" },
+                    serverVersion: "0.0.0-test",
+                    orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
+                    capabilities: { repositoryIdentity: true },
+                  },
+                }
+              : {}),
+          });
+        },
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+
+      const first = yield* broker.prepare(catalogEntry(target));
+      expect(first).not.toHaveProperty("descriptor");
+      expect(descriptorFetches).toEqual([]);
+      expect(includeDescriptorFlags).toEqual([true]);
+
+      // Within the 5-minute TTL, subsequent prepares skip descriptor fetching completely.
+      yield* TestClock.adjust("4 minutes");
+      yield* broker.prepare(catalogEntry(target));
+      expect(descriptorFetches).toEqual([]);
+      expect(includeDescriptorFlags).toEqual([true, undefined]);
+
+      // After the 5-minute TTL expires, the resolver requests a fresh descriptor again.
+      yield* TestClock.adjust("2 minutes");
+      yield* broker.prepare(catalogEntry(target));
+      expect(descriptorFetches).toEqual([]);
+      expect(includeDescriptorFlags).toEqual([true, undefined, true]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "re-fetches the descriptor when the endpoint httpBaseUrl changes within the cache TTL",
+    () =>
+      Effect.gen(function* () {
+        const descriptorFetches: Array<string> = [];
+        let httpBaseUrl = ENDPOINT.httpBaseUrl;
+        const target = new RelayConnectionTarget({
+          environmentId: ENVIRONMENT_ID,
+          label: "Cloud",
+        });
+        const brokerLayer = yield* makeDependencies({
+          onDescriptorFetch: (url) => descriptorFetches.push(url),
+          authorizeDpop: (input) =>
+            Effect.succeed({
+              environmentId: input.expectedEnvironmentId,
+              label: "Authorized relay environment",
+              httpBaseUrl,
+              socketUrl: "wss://authorized.example.test/ws?wsTicket=dpop",
+              httpAuthorization: {
+                _tag: "Dpop" as const,
+                accessToken: "dpop-access-token",
+                expiresAtEpochMs: Number.MAX_SAFE_INTEGER,
+              },
+            }),
+        });
+        const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(brokerLayer),
+        );
+
+        yield* broker.prepare(catalogEntry(target));
+        expect(descriptorFetches).toEqual([
+          "https://environment.example.test/.well-known/t3/environment",
+        ]);
+
+        httpBaseUrl = "https://rotated-environment.example.test";
+        yield* broker.prepare(catalogEntry(target));
+        expect(descriptorFetches).toEqual([
+          "https://environment.example.test/.well-known/t3/environment",
+          "https://rotated-environment.example.test/.well-known/t3/environment",
+        ]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("does not cache an incompatible descriptor across retries", () =>
+    Effect.gen(function* () {
+      const descriptorFetches: Array<string> = [];
+      const target = new PrimaryConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Primary",
+        httpBaseUrl: "http://127.0.0.1:3777",
+        wsBaseUrl: "ws://127.0.0.1:3777",
+      });
+      const brokerLayer = yield* makeDependencies({
+        descriptorProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION + 1,
+        onDescriptorFetch: (url) => descriptorFetches.push(url),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+
+      expect(yield* Effect.flip(broker.prepare(catalogEntry(target)))).toMatchObject({
+        reason: "unsupported",
+      });
+      expect(yield* Effect.flip(broker.prepare(catalogEntry(target)))).toMatchObject({
+        reason: "unsupported",
+      });
+      expect(descriptorFetches).toHaveLength(2);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 });

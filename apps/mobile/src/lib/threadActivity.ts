@@ -1,11 +1,16 @@
 import * as Option from "effect/Option";
-import { foldUserInputActivities } from "@t3tools/client-runtime/work-log/user-input";
+import { foldUserInputActivities } from "@cp/client-runtime/work-log/user-input";
 import * as Schema from "effect/Schema";
 import {
   requestKindFromRequestType,
   type PendingApproval,
-} from "@t3tools/client-runtime/pending-requests";
-import { UserInputAttachmentAnswerPayload, isToolLifecycleItemType } from "@t3tools/contracts";
+} from "@cp/client-runtime/pending-requests";
+import {
+  ASSISTANT_TASK_CHANGE_ACTIVITY_KIND,
+  ASSISTANT_TASK_UNDO_ACTIVITY_KIND,
+  UserInputAttachmentAnswerPayload,
+  isToolLifecycleItemType,
+} from "@cp/contracts";
 import type {
   OrchestrationLatestTurn,
   OrchestrationThread,
@@ -13,8 +18,9 @@ import type {
   ToolLifecycleItemType,
   TurnId,
   UserInputQuestion,
-} from "@t3tools/contracts";
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+} from "@cp/contracts";
+import type { CoordinatorActivity } from "@cp/client-runtime/state/coordinator-activity";
+import { formatDuration } from "@cp/shared/orchestrationTiming";
 import {
   commandDetailRepeatsCommand,
   extractCommandOutputText,
@@ -24,6 +30,7 @@ import {
   normalizeCompactToolLabel,
   omitSupersededLifecycleMarkers,
   resolveWorkEntryToolPresentation,
+  singleEntryUsesSummaryLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
@@ -31,15 +38,16 @@ import {
   workEntryIndicatesToolSuccess,
   workLogEntryIsToolLike,
   type ToolGroupSummaryKind,
+  type WorkEntryToolPresentation,
   type WorkLogToolLifecycleStatus,
-} from "@t3tools/client-runtime/work-log/presentation";
-import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
-import { commandProgramName } from "@t3tools/client-runtime/work-log/command-label";
+} from "@cp/client-runtime/work-log/presentation";
+import { extractToolActivityPresentation } from "@cp/client-runtime/work-log/tool-presentation";
+import { commandProgramName } from "@cp/client-runtime/work-log/command-label";
 
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 
-export type { PendingApproval, PendingUserInput } from "@t3tools/client-runtime/pending-requests";
+export type { PendingApproval, PendingUserInput } from "@cp/client-runtime/pending-requests";
 
 export interface PendingUserInputDraftAnswer {
   readonly selectedOptionValues?: ReadonlyArray<string>;
@@ -69,6 +77,7 @@ export interface ThreadFeedActivity {
     | "globe"
     | "hammer"
     | "message"
+    | "search"
     | "warning"
     | "wrench"
     | "zap";
@@ -93,9 +102,9 @@ export interface WorkLogEntry {
   changedFiles?: ReadonlyArray<string>;
   tone: "thinking" | "tool" | "info" | "error";
   toolTitle?: string;
-  toolSurface?: import("@t3tools/contracts").ToolActivitySurface;
-  toolIcon?: import("@t3tools/contracts").ToolActivityIcon;
-  toolSource?: import("@t3tools/contracts").ToolActivitySource;
+  toolSurface?: import("@cp/contracts").ToolActivitySurface;
+  toolIcon?: import("@cp/contracts").ToolActivityIcon;
+  toolSource?: import("@cp/contracts").ToolActivitySource;
   itemType?: ToolLifecycleItemType;
   requestKind?: PendingApproval["requestKind"];
   toolLifecycleStatus?: WorkLogToolLifecycleStatus;
@@ -171,12 +180,9 @@ export type ThreadFeedEntry =
       readonly toolSurface?: WorkLogEntry["toolSurface"];
       readonly toolIcon?: WorkLogEntry["toolIcon"];
       readonly summaryToolIcon?:
-        | "browser"
-        | "device"
-        | "t3-code"
-        | "pull-request"
-        | "message-circle"
-        | "brain";
+        | WorkEntryToolPresentation["icon"]
+        /** Thinking and Thought rows: text only, no icon. */
+        | "none";
       readonly hasFailure: boolean;
       readonly live: boolean;
       readonly shimmer: boolean;
@@ -200,6 +206,8 @@ export type ThreadFeedEntry =
       readonly id: string;
       readonly createdAt: string;
       readonly turnId: TurnId | null;
+      /** What a coordinator is doing, shown in place of "Thinking". */
+      readonly activity?: CoordinatorActivity | null;
     }
   | {
       /**
@@ -431,7 +439,7 @@ function isAgentTaskStartedActivity(activity: OrchestrationThreadActivity): bool
   return typeof payload?.taskId === "string" && payload.agentKind === "agent";
 }
 
-function deriveWorkLogEntries(
+export function deriveWorkLogEntries(
   activities: ReadonlyArray<OrchestrationThreadActivity>,
 ): DerivedWorkLogEntry[] {
   const ordered = Arr.sort(activities, activityOrder);
@@ -452,6 +460,15 @@ function deriveWorkLogEntries(
     if (activity.kind === "task.updated" && !isTerminalTaskUpdate(activity)) continue;
     if (activity.kind === "tool.progress") continue;
     if (activity.kind === "context-window.updated") continue;
+    if (
+      activity.kind === "session-rotation.started" ||
+      activity.kind === "context-compaction.started" ||
+      activity.kind === "context-compaction.ended"
+    )
+      continue;
+    // The Assistant's task log and its undo records feed the Tasks reply's Undo, not the chat.
+    if (activity.kind === ASSISTANT_TASK_CHANGE_ACTIVITY_KIND) continue;
+    if (activity.kind === ASSISTANT_TASK_UNDO_ACTIVITY_KIND) continue;
     if (activity.summary === "Checkpoint captured") continue;
     if (isNoContentRuntimeWarning(activity)) continue;
     if (isPlanBoundaryToolActivity(activity)) continue;
@@ -980,6 +997,8 @@ function workEntryIcon(entry: DerivedWorkLogEntry): ThreadFeedActivity["icon"] {
   }
   if (entry.sourceActivityKind === "runtime.warning") return "warning";
   if (entry.toolSurface) return entry.toolSurface;
+  // Grep with a `path` and `rg` commands are searches, not edits or commands.
+  if (toolGroupAction(entry) === "code-search") return "search";
   if (entry.requestKind === "command") return "command";
   if (entry.requestKind === "file-read") return "eye";
   if (entry.requestKind === "file-change") return "edit";
@@ -997,7 +1016,7 @@ function workEntryIcon(entry: DerivedWorkLogEntry): ThreadFeedActivity["icon"] {
   return "zap";
 }
 
-function buildWorkEntryExpandedBody(entry: WorkLogEntry): string | null {
+export function buildWorkEntryExpandedBody(entry: WorkLogEntry): string | null {
   if (entry.agentSpawn) return agentSpawnExpandedBody(entry.agentSpawn);
   const blocks: string[] = [];
   const visibleLabel = workEntryRowLabel(entry, true).trim();
@@ -1207,6 +1226,9 @@ function workEntryHeading(workEntry: WorkLogEntry): string {
 function singleToolCallLabel(activity: ThreadFeedActivity): string {
   const presentation = resolveWorkEntryToolPresentation(activity.workEntry, "completed");
   if (presentation) return presentation.displayName;
+  if (singleEntryUsesSummaryLabel(activity.workEntry)) {
+    return summarizeToolGroup([activity.workEntry]);
+  }
   const command = activity.workEntry.command?.trim();
   return command || activity.summary;
 }
@@ -1789,6 +1811,7 @@ export function deriveThreadFeedPresentation(
   expandedTurnIds: ReadonlySet<TurnId>,
   expandedWorkGroupIds: ReadonlySet<string> = new Set(),
   activeWorkStartedAt: string | null = null,
+  coordinatorActivity: CoordinatorActivity | null = null,
 ): ThreadFeedEntry[] {
   const sourceFeed = feed.filter(
     (entry) =>
@@ -1899,7 +1922,7 @@ export function deriveThreadFeedPresentation(
           row.turnId === unsettledTurnId),
     )
   ) {
-    result.push(thinkingRow(activeWorkStartedAt, unsettledTurnId));
+    result.push(thinkingRow(activeWorkStartedAt, unsettledTurnId, coordinatorActivity));
   }
   return result;
 }
@@ -1995,7 +2018,7 @@ function appendMixedActivityRun(
       : (toolSummary?.summary ?? `Thought${thoughtCount > 1 ? ` (×${thoughtCount})` : ""}`),
     summaryKind: toolSummary?.summaryKind ?? "other",
     ...(thinking || !toolSummary
-      ? { summaryToolIcon: "brain" as const }
+      ? { summaryToolIcon: "none" as const }
       : {
           ...(toolSummary.toolSurface ? { toolSurface: toolSummary.toolSurface } : {}),
           ...(toolSummary.toolIcon ? { toolIcon: toolSummary.toolIcon } : {}),
@@ -2059,9 +2082,23 @@ function groupConsecutiveReasoningMessages(
  */
 export const LIVE_ACTIVITY_ROW_ID = "live-activity-row";
 
-function thinkingRow(createdAt: string, turnId: TurnId | null) {
-  if (cachedThinkingRow?.createdAt !== createdAt || cachedThinkingRow.turnId !== turnId) {
-    cachedThinkingRow = { type: "thinking", id: LIVE_ACTIVITY_ROW_ID, createdAt, turnId };
+function thinkingRow(
+  createdAt: string,
+  turnId: TurnId | null,
+  activity: CoordinatorActivity | null,
+) {
+  if (
+    cachedThinkingRow?.createdAt !== createdAt ||
+    cachedThinkingRow.turnId !== turnId ||
+    cachedThinkingRow.activity !== activity
+  ) {
+    cachedThinkingRow = {
+      type: "thinking",
+      id: LIVE_ACTIVITY_ROW_ID,
+      createdAt,
+      turnId,
+      activity,
+    };
   }
   return cachedThinkingRow;
 }
@@ -2247,11 +2284,15 @@ function appendToolGroupRows(
     latestActivity.workEntry.toolSurface ??
     activities.findLast((activity) => activity.workEntry.toolSurface !== undefined)?.workEntry
       .toolSurface;
+  // Browser groups always draw the Browser glyph, never a page favicon.
   const groupToolIcon =
-    primarySourceIcon ??
-    latestActivity.workEntry.toolIcon ??
-    activities.findLast((activity) => activity.workEntry.toolIcon !== undefined)?.workEntry
-      .toolIcon;
+    groupToolSurface === "browser" ||
+    activities.every((activity) => toolGroupAction(activity.workEntry) === "browser")
+      ? undefined
+      : (primarySourceIcon ??
+        latestActivity.workEntry.toolIcon ??
+        activities.findLast((activity) => activity.workEntry.toolIcon !== undefined)?.workEntry
+          .toolIcon);
   const summaryToolIcon = live
     ? resolveWorkEntryToolPresentation(latestActivity.workEntry)?.icon
     : singleActivity !== null &&

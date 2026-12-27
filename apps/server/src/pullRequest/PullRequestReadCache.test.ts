@@ -1,6 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { PullRequestOperationError } from "@t3tools/contracts";
+import { PullRequestOperationError } from "@cp/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -16,7 +16,7 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
   it.effect("reuses files after restart and respects the original expiry", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-cache-" });
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-pr-cache-" });
       let reads = 0;
       const lookup = Effect.sync(() => String(++reads));
       const first = yield* cacheLayer(directory);
@@ -35,7 +35,7 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
   it.effect("clears in-flight reads before a new service can reuse them", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-cache-" });
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-pr-cache-" });
       const started = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
       const cache = yield* cacheLayer(directory);
@@ -64,7 +64,7 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
   it.effect("invalidates only the changed scope across restarts and coalesces its next reads", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-cache-" });
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-pr-cache-" });
       let reads = 0;
       const lookup = Effect.sync(() => String(++reads));
       const cache = yield* cacheLayer(directory);
@@ -129,7 +129,7 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
   it.effect("compacts expired scope records without discarding fresh PR data", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-cache-" });
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-pr-cache-" });
       const cache = yield* cacheLayer(directory);
       yield* cache.get("summary", Effect.succeed("old"), ["pr"]);
       yield* cache.invalidate("pr");
@@ -152,7 +152,7 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
   it.effect("does not persist failed GitHub reads", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pr-cache-" });
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "cp-pr-cache-" });
       const cache = yield* cacheLayer(directory);
       const error = new PullRequestOperationError({ operation: "summary", detail: "unavailable" });
       yield* cache.get("summary", Effect.fail(error)).pipe(Effect.flip);
@@ -239,6 +239,46 @@ it.layer(NodeServices.layer)("PR filesystem cache", (it) => {
         yield* Deferred.succeed(release, undefined);
         yield* Fiber.join(interrupt);
         assert.strictEqual(yield* cache.get("summary", Effect.succeed("fresh"), ["pr"]), "fresh");
+      }).pipe(Effect.provide(KeyValueStore.layerMemory)),
+  );
+
+  it.effect(
+    "caps in-memory entries at PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY and falls back to backing store",
+    () =>
+      Effect.gen(function* () {
+        const backing = yield* KeyValueStore.KeyValueStore;
+        let backingGets = 0;
+        const cache = yield* PullRequestReadCache.make.pipe(
+          Effect.provideService(KeyValueStore.KeyValueStore, {
+            ...backing,
+            get: (key) =>
+              Effect.sync(() => {
+                backingGets += 1;
+              }).pipe(Effect.andThen(backing.get(key))),
+          }),
+        );
+        const total = PullRequestReadCache.PULL_REQUEST_READ_CACHE_IN_MEMORY_CAPACITY + 4;
+        for (let index = 0; index < total; index += 1) {
+          assert.strictEqual(
+            yield* cache.get(`key-${index}`, Effect.succeed(`value-${index}`), ["scope-a"]),
+            `value-${index}`,
+          );
+        }
+
+        backingGets = 0;
+        // Newest entry stays warm in memory without touching the backing store.
+        assert.strictEqual(
+          yield* cache.get(`key-${total - 1}`, Effect.die("unexpected lookup"), ["scope-a"]),
+          `value-${total - 1}`,
+        );
+        assert.strictEqual(backingGets, 0);
+
+        // Oldest entry was evicted from memory and reloads from the backing store without running lookup.
+        assert.strictEqual(
+          yield* cache.get("key-0", Effect.die("unexpected lookup"), ["scope-a"]),
+          "value-0",
+        );
+        assert.isAbove(backingGets, 0);
       }).pipe(Effect.provide(KeyValueStore.layerMemory)),
   );
 });

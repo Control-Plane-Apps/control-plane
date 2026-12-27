@@ -1,11 +1,13 @@
-import { projectQuestionToolInput } from "@t3tools/shared/toolActivity";
-import type {
-  OrchestrationEvent,
-  OrchestrationThreadActivity,
-  OrchestrationThreadDetailSnapshot,
-} from "@t3tools/contracts";
-import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
-import { extractJsonObject } from "@t3tools/shared/schemaJson";
+import { projectQuestionToolInput } from "@cp/shared/toolActivity";
+import {
+  isHiddenMessage,
+  type OrchestrationCheckpointFile,
+  type OrchestrationEvent,
+  type OrchestrationThreadActivity,
+  type OrchestrationThreadDetailSnapshot,
+} from "@cp/contracts";
+import { isWorkspaceImagePreviewPath } from "@cp/shared/filePreview";
+import { extractJsonObject } from "@cp/shared/schemaJson";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -28,6 +30,118 @@ function pushChangedFile(target: string[], seen: Set<string>, value: unknown): v
   }
   seen.add(normalized);
   target.push(normalized);
+}
+
+/** A workspace diff alone can belong to another thread. Require a successful
+ * file edit on the same turn and an exact path in its non-empty diff. */
+export function hasCheckpointedEdit(
+  files: ReadonlyArray<OrchestrationCheckpointFile>,
+  payloads: ReadonlyArray<unknown>,
+  root: string | null | undefined,
+): boolean {
+  const changed = new Set(files.filter((f) => f.additions || f.deletions).map((f) => f.path));
+  if (!changed.size) return false;
+  const prefix = root ? root.replace(/\/+$/, "") + "/" : undefined;
+  const matches = (path: unknown) =>
+    typeof path === "string" &&
+    (changed.has(path) ||
+      (prefix !== undefined && path.startsWith(prefix) && changed.has(path.slice(prefix.length))));
+  return payloads.some((value) => {
+    const payload = asRecord(value);
+    if (payload?.itemType !== "file_change" || payload.status !== "completed") return false;
+    const data = asRecord(payload.data);
+    // Claude also closes unfinished tools on turn completion. Only a real
+    // successful result for the same tool use corroborates an Edit or Write.
+    if (data?.toolName !== undefined) {
+      const result = asRecord(data.result);
+      return (
+        (data.toolName === "Edit" || data.toolName === "Write") &&
+        typeof payload.toolCallId === "string" &&
+        payload.toolCallId.length > 0 &&
+        result?.type === "tool_result" &&
+        result.tool_use_id === payload.toolCallId &&
+        (result.is_error === false || result.is_error === undefined) &&
+        matches(asRecord(data.input)?.file_path)
+      );
+    }
+    // Never use projected data.files. It is a lossy display summary.
+    const item = asRecord(data?.item);
+    return (
+      item?.type === "fileChange" &&
+      item.status === "completed" &&
+      Array.isArray(item.changes) &&
+      item.changes.some((entry) => matches(asRecord(entry)?.path))
+    );
+  });
+}
+
+/**
+ * Retains only the minimal edit-corroboration fields read by
+ * `hasCheckpointedEdit` on completed `file_change` activities, while stripping
+ * file contents, diffs, and tool result bodies.
+ */
+function projectFileChangeEvidence(
+  payload: Record<string, unknown>,
+  data: Record<string, unknown>,
+): {
+  readonly input?: Record<string, unknown>;
+  readonly result?: Record<string, unknown>;
+  readonly item?: Record<string, unknown>;
+} {
+  if (payload.itemType !== "file_change" || payload.status !== "completed") {
+    return {};
+  }
+  if (data.toolName !== undefined) {
+    if (
+      (data.toolName !== "Edit" && data.toolName !== "Write") ||
+      typeof payload.toolCallId !== "string" ||
+      payload.toolCallId.length === 0
+    ) {
+      return {};
+    }
+    const result = asRecord(data.result);
+    const filePath = asRecord(data.input)?.file_path;
+    if (
+      result?.type !== "tool_result" ||
+      result.tool_use_id !== payload.toolCallId ||
+      (result.is_error !== false && result.is_error !== undefined) ||
+      typeof filePath !== "string" ||
+      filePath.length === 0
+    ) {
+      return {};
+    }
+    return {
+      input: { file_path: filePath },
+      result: {
+        type: "tool_result",
+        tool_use_id: result.tool_use_id,
+        ...(result.is_error === false ? { is_error: false } : {}),
+      },
+    };
+  }
+  const item = asRecord(data.item);
+  if (item?.type !== "fileChange" || item.status !== "completed" || !Array.isArray(item.changes)) {
+    return {};
+  }
+  const changes: Array<{ path: string }> = [];
+  const seen = new Set<string>();
+  for (const entry of item.changes) {
+    const path = asRecord(entry)?.path;
+    if (typeof path === "string" && path.length > 0 && !seen.has(path)) {
+      seen.add(path);
+      changes.push({ path });
+    }
+  }
+  if (changes.length === 0) {
+    return {};
+  }
+  return {
+    item: {
+      type: "fileChange",
+      status: "completed",
+      changes,
+    },
+  };
 }
 
 function collectChangedFiles(
@@ -189,9 +303,9 @@ function summarizeToolTextOutput(value: string): string | null {
 
 /**
  * Fields of an MCP tool-call item both clients render in the expanded
- * work-log row. Everything else — notably `result`, which carries the full
- * tool output and dominates wire size on MCP-heavy threads — is summarized
- * or dropped. Full payloads remain in persistence.
+ * work-log row. Everything else (notably `result`, which carries the full
+ * tool output and dominates storage and wire size on MCP-heavy threads) is
+ * summarized or dropped.
  */
 const MCP_ITEM_KEPT_FIELDS = [
   "type",
@@ -423,8 +537,31 @@ function projectAcpContent(value: unknown): Record<string, unknown> | undefined 
 }
 
 /**
- * Removes activity payload fields that no current client reads while retaining
- * the full payload in persistence and the event store.
+ * The two inputs a coordinator's live line needs from calls whose input is
+ * otherwise dropped: a command's own short description, and which agent a
+ * Control Plane call addresses. Claude files `cp_agent_*` under subagents, so
+ * those never take the MCP path that keeps the input. Projection runs again on
+ * stored payloads, so an existing hint passes through.
+ */
+function projectActivityHint(payload: Record<string, unknown>, data: Record<string, unknown>) {
+  const stored = asRecord(data.activityHint);
+  if (stored) return { activityHint: stored };
+  const input = asRecord(data.input);
+  if (!input) return {};
+  const short = (value: unknown) => asTrimmedString(value)?.slice(0, 200);
+  if (payload.itemType === "command_execution") {
+    const description = short(input.description);
+    return description ? { activityHint: { description } } : {};
+  }
+  if (typeof data.toolName !== "string" || !data.toolName.startsWith("mcp__cplane__cp_agent_"))
+    return {};
+  const agent = short(input.title ?? input.to ?? input.agent ?? input.threadId);
+  return agent ? { activityHint: { agent } } : {};
+}
+
+/**
+ * Removes activity payload fields that no current client or server reader needs,
+ * keeping display summaries and minimal file-change edit-corroboration evidence.
  */
 export function projectActivityPayload(
   activity: OrchestrationThreadActivity,
@@ -456,10 +593,16 @@ export function projectActivityPayload(
     };
   }
 
-  const projectedData: Record<string, unknown> = { ...questionInput };
+  const projectedData: Record<string, unknown> = {
+    ...questionInput,
+    ...projectActivityHint(payload, data),
+  };
+  const fileChangeEvidence = projectFileChangeEvidence(statusPayload, data);
   const item = projectCommandData(data);
-  if (item) {
-    projectedData.item = item;
+  const mergedItem =
+    item || fileChangeEvidence.item ? { ...item, ...fileChangeEvidence.item } : undefined;
+  if (mergedItem) {
+    projectedData.item = mergedItem;
   }
   const command = projectCommandValue(data);
   if (command !== undefined) {
@@ -468,6 +611,12 @@ export function projectActivityPayload(
   const imagePath = projectViewedImagePath(data);
   if (imagePath) {
     projectedData.imagePath = imagePath;
+  }
+  if (fileChangeEvidence.input && !("input" in projectedData)) {
+    projectedData.input = fileChangeEvidence.input;
+  }
+  if (fileChangeEvidence.result) {
+    projectedData.result = fileChangeEvidence.result;
   }
 
   const changedFiles: string[] = [];
@@ -647,22 +796,42 @@ function dropSupersededToolUpdatedActivities(
   });
 }
 
+const projectedActivityLists = new WeakSet<ReadonlyArray<OrchestrationThreadActivity>>();
+
+/**
+ * Mark an activity array whose elements have already passed through
+ * `projectActivityPayload` (e.g. `ProjectionSnapshotQuery.listProjectedThreadActivities`)
+ * so `projectThreadDetailSnapshot` does not run a redundant second projection pass.
+ */
+export function markActivitiesProjected(
+  activities: ReadonlyArray<OrchestrationThreadActivity>,
+): void {
+  projectedActivityLists.add(activities);
+}
+
 export function projectThreadDetailSnapshot(
   snapshot: OrchestrationThreadDetailSnapshot,
   reasoningMessages = true,
 ): OrchestrationThreadDetailSnapshot {
+  const filteredActivities = dropSupersededToolUpdatedActivities(
+    dropStaleContextWindowActivities(snapshot.thread.activities),
+  );
+  // Clients never receive Control Plane's hidden progress checks.
+  const messages = snapshot.thread.messages.some(isHiddenMessage)
+    ? snapshot.thread.messages.filter((message) => !isHiddenMessage(message))
+    : snapshot.thread.messages;
   return {
     ...snapshot,
     thread: {
       ...snapshot.thread,
       messages: reasoningMessages
-        ? snapshot.thread.messages
-        : snapshot.thread.messages.map((message) =>
+        ? messages
+        : messages.map((message) =>
             message.role === "reasoning" ? { ...message, role: "system" as const } : message,
           ),
-      activities: dropSupersededToolUpdatedActivities(
-        dropStaleContextWindowActivities(snapshot.thread.activities),
-      ).map(projectActivityPayload),
+      activities: projectedActivityLists.has(snapshot.thread.activities)
+        ? filteredActivities
+        : filteredActivities.map(projectActivityPayload),
     },
   };
 }

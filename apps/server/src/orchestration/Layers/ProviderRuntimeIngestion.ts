@@ -1,3 +1,4 @@
+import { runtime } from "../../serviceDrain.ts";
 import {
   ApprovalRequestId,
   CommandId,
@@ -17,7 +18,7 @@ import {
   type ProviderRuntimeEvent,
   type ResponseStreamingMode,
   RuntimeRequestId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -29,8 +30,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Stream from "effect/Stream";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
-import { formatTokens } from "@t3tools/shared/usageFormat";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
+import { formatTokens } from "@cp/shared/usageFormat";
 
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
 import { ProjectionTurnRepository } from "../../persistence/Services/ProjectionTurns.ts";
@@ -42,7 +43,11 @@ import { ProjectionThreadMessageRepository } from "../../persistence/Services/Pr
 import { ProjectionThreadMessageRepositoryLive } from "../../persistence/Layers/ProjectionThreadMessages.ts";
 import { ProjectionThreadProposedPlanRepository } from "../../persistence/Services/ProjectionThreadProposedPlans.ts";
 import { ProjectionThreadProposedPlanRepositoryLive } from "../../persistence/Layers/ProjectionThreadProposedPlans.ts";
-import { OrchestrationEngineService } from "../Services/OrchestrationEngine.ts";
+import { livePhaseDelivery, type PhaseDelivery } from "../managerPhaseDelivery.ts";
+import {
+  OrchestrationEngineService,
+  type OrchestrationEngineShape,
+} from "../Services/OrchestrationEngine.ts";
 import { ThreadBackgroundLivenessService } from "../ThreadBackgroundLiveness.ts";
 import { ThreadPlanProgressService } from "../ThreadPlanProgress.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -53,7 +58,7 @@ import {
 import { projectActivityPayload } from "../ActivityPayloadProjection.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { canReplaceThreadTitle } from "../threadTitles.ts";
 
 const providerTurnKey = (threadId: ThreadId, turnId: TurnId) => `${threadId}:${turnId}`;
@@ -119,12 +124,91 @@ const MAX_BUFFERED_ASSISTANT_CHARS = 24_000;
 // message several times a second while still showing the first paragraph
 // as soon as it is done.
 const MIN_ASSISTANT_DELIVERY_INTERVAL_MS = 400;
-const STRICT_PROVIDER_LIFECYCLE_GUARD = process.env.T3CODE_STRICT_PROVIDER_LIFECYCLE_GUARD !== "0";
+const STRICT_PROVIDER_LIFECYCLE_GUARD =
+  (process.env.CP_STRICT_PROVIDER_LIFECYCLE_GUARD ??
+    process.env.T3CODE_STRICT_PROVIDER_LIFECYCLE_GUARD) !== "0";
 
 type TurnStartRequestedDomainEvent = Extract<
   OrchestrationEvent,
   { type: "thread.turn-start-requested" }
 >;
+
+type PhaseOptions = NonNullable<Parameters<OrchestrationEngineShape["dispatch"]>[1]> & {
+  readonly metadata: { readonly phaseDelivery: PhaseDelivery };
+};
+
+export function makeLivePhaseRequests() {
+  const pending = new Map<ThreadId, TurnStartRequestedDomainEvent>();
+  const active = new Map<
+    ThreadId,
+    {
+      request: TurnStartRequestedDomainEvent;
+      start: Extract<ProviderRuntimeEvent, { type: "turn.started" }>;
+    }
+  >();
+  function clear(id: ThreadId) {
+    pending.delete(id);
+    active.delete(id);
+  }
+  return {
+    request(event: TurnStartRequestedDomainEvent) {
+      clear(event.payload.threadId);
+      if (!event.metadata.historyImport) pending.set(event.payload.threadId, event);
+    },
+    clear,
+    delivery(
+      event: ProviderRuntimeEvent,
+      pendingId: MessageId | undefined,
+      expected: TurnId | null | undefined,
+    ): PhaseOptions | undefined {
+      const id = event.threadId;
+      if (event.type === "turn.started") {
+        const request = pending.get(id);
+        if (
+          !request ||
+          !event.turnId ||
+          expected !== event.turnId ||
+          pendingId !== request.payload.messageId
+        )
+          return;
+        pending.delete(id);
+        const phaseDelivery = livePhaseDelivery(request, event);
+        if (!phaseDelivery) return;
+        active.set(id, { request, start: event });
+        return { metadata: { phaseDelivery } };
+      }
+      if (event.type === "turn.completed") {
+        const bound = active.get(id);
+        if (
+          !bound ||
+          !event.turnId ||
+          event.turnId !== expected ||
+          event.turnId !== bound.start.turnId ||
+          event.provider !== bound.start.provider ||
+          event.providerInstanceId !== bound.start.providerInstanceId
+        )
+          return;
+        clear(id);
+        if (event.payload.state !== "completed") return;
+        const phaseDelivery = livePhaseDelivery(bound.request, event);
+        if (phaseDelivery) return { metadata: { phaseDelivery } };
+      }
+      if (event.type === "turn.aborted" || event.type === "session.exited") clear(id);
+    },
+  };
+}
+
+type PhaseDomainEvent =
+  | TurnStartRequestedDomainEvent
+  | Extract<
+      OrchestrationEvent,
+      {
+        type:
+          | "thread.deleted"
+          | "thread.session-stop-requested"
+          | "thread.turn-interrupt-requested";
+      }
+    >;
 
 type ProviderDiffEvent = Extract<ProviderRuntimeEvent, { type: "turn.diff.updated" }>;
 
@@ -135,7 +219,7 @@ type RuntimeIngestionInput =
     }
   | {
       source: "domain";
-      event: TurnStartRequestedDomainEvent;
+      event: PhaseDomainEvent;
     }
   | {
       /** A diff whose workspace the diff worker confirmed is a Git repository. */
@@ -473,6 +557,38 @@ export function runtimeEventToActivities(
       ? { sequence: eventWithSequence.sessionSequence }
       : {};
   })();
+  // Keep live transitions separate from the success marker. Only the latter
+  // resets token accounting and satisfies a pending manual compaction.
+  const compaction = (
+    state: "compacting" | "failed" | "declined" | "ended" | "compacted",
+  ): OrchestrationThreadActivity[] => [
+    {
+      id: event.eventId,
+      createdAt: event.createdAt,
+      tone: "info",
+      kind:
+        state === "compacting"
+          ? "context-compaction.started"
+          : state === "compacted"
+            ? "context-compaction"
+            : state === "ended"
+              ? "context-compaction.ended"
+              : "context-compaction.failed",
+      summary:
+        state === "compacting"
+          ? "Compacting context…"
+          : state === "compacted"
+            ? "Context compacted"
+            : "Context compaction stopped",
+      payload: {
+        state,
+        ...(event.itemId ? { itemId: event.itemId } : {}),
+        ...(event.requestId ? { requestId: event.requestId } : {}),
+      },
+      turnId: toTurnId(event.turnId) ?? null,
+      ...maybeSequence,
+    },
+  ];
   switch (event.type) {
     case "request.opened": {
       if (event.payload.requestType === "tool_user_input") {
@@ -850,6 +966,11 @@ export function runtimeEventToActivities(
       ];
     }
 
+    case "session.state.changed":
+      if (event.provider !== "claudeAgent") return [];
+      if (event.payload.reason === "status:compacting") return compaction("compacting");
+      if (event.payload.reason === "status:compaction-ended") return compaction("ended");
+      return [];
     case "thread.state.changed": {
       if (event.payload.state !== "compacted") {
         return [];
@@ -901,24 +1022,46 @@ export function runtimeEventToActivities(
       ];
     }
 
-    case "item.updated": {
+    case "item.updated":
+    case "item.completed":
+    case "item.started": {
+      if (event.payload.itemType === "context_compaction") {
+        if (event.type === "item.started") return compaction("compacting");
+        if (event.type !== "item.completed") return [];
+        const { status } = event.payload;
+        if (status === "failed" || status === "declined") return compaction(status);
+        // Muse only sends the item. Codex and OpenCode emit a separate
+        // thread.state.changed with the canonical success and request id.
+        return event.provider === "muse" && status === "completed" ? compaction("compacted") : [];
+      }
       if (!isToolLifecycleItemType(event.payload.itemType)) {
         return [];
       }
-      // A streaming update's `data` carries the full tool output accumulated
-      // so far (adapters merge state forward), and a new activity is emitted
-      // per chunk, so persisting `data` verbatim writes O(N²) bytes per tool
-      // call into both the event store and the projection table. No reader
-      // needs it: ws.ts and http.ts apply `projectActivityPayload` before any
-      // payload reaches a client. Persist the projected form for non-terminal
-      // updates; `item.completed` below still persists the full payload.
+      const kind =
+        event.type === "item.updated"
+          ? ("tool.updated" as const)
+          : event.type === "item.completed"
+            ? ("tool.completed" as const)
+            : ("tool.started" as const);
+      const summary =
+        event.type === "item.updated"
+          ? (event.payload.title ?? "Tool updated")
+          : event.type === "item.completed"
+            ? (event.payload.title ?? "Tool")
+            : `${event.payload.title ?? "Tool"} started`;
+      // Raw tool payloads carry full file contents, diffs, command outputs,
+      // and MCP results. Persisting them verbatim writes multi-megabyte blobs
+      // into both the event store and the projection table, even though
+      // clients only ever receive `projectActivityPayload(...)` and the only
+      // server-side consumer (`hasCheckpointedEdit`) requires just the minimal
+      // file-change corroboration fields that `projectActivityPayload` keeps.
       return [
         projectActivityPayload({
           id: event.eventId,
           createdAt: event.createdAt,
           tone: "tool",
-          kind: "tool.updated",
-          summary: event.payload.title ?? "Tool updated",
+          kind,
+          summary,
           payload: {
             itemType: event.payload.itemType,
             ...(event.itemId !== undefined ? { toolCallId: event.itemId } : {}),
@@ -937,70 +1080,6 @@ export function runtimeEventToActivities(
           turnId: toTurnId(event.turnId) ?? null,
           ...maybeSequence,
         }),
-      ];
-    }
-
-    case "item.completed": {
-      if (!isToolLifecycleItemType(event.payload.itemType)) {
-        return [];
-      }
-      return [
-        {
-          id: event.eventId,
-          createdAt: event.createdAt,
-          tone: "tool",
-          kind: "tool.completed",
-          summary: event.payload.title ?? "Tool",
-          payload: {
-            itemType: event.payload.itemType,
-            ...(event.itemId !== undefined ? { toolCallId: event.itemId } : {}),
-            ...(event.payload.status ? { status: event.payload.status } : {}),
-            ...(event.payload.title ? { title: event.payload.title } : {}),
-            ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
-            ...(event.payload.toolSurface ? { toolSurface: event.payload.toolSurface } : {}),
-            ...(event.payload.toolIcon ? { toolIcon: event.payload.toolIcon } : {}),
-            ...(event.payload.toolSource ? { toolSource: event.payload.toolSource } : {}),
-            ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
-            ...(event.payload.agentId ? { agentId: event.payload.agentId } : {}),
-            ...(event.payload.parentToolUseId
-              ? { parentToolUseId: event.payload.parentToolUseId }
-              : {}),
-          },
-          turnId: toTurnId(event.turnId) ?? null,
-          ...maybeSequence,
-        },
-      ];
-    }
-
-    case "item.started": {
-      if (!isToolLifecycleItemType(event.payload.itemType)) {
-        return [];
-      }
-      return [
-        {
-          id: event.eventId,
-          createdAt: event.createdAt,
-          tone: "tool",
-          kind: "tool.started",
-          summary: `${event.payload.title ?? "Tool"} started`,
-          payload: {
-            itemType: event.payload.itemType,
-            ...(event.itemId !== undefined ? { toolCallId: event.itemId } : {}),
-            ...(event.payload.status ? { status: event.payload.status } : {}),
-            ...(event.payload.title ? { title: event.payload.title } : {}),
-            ...(event.payload.detail ? { detail: truncateDetail(event.payload.detail) } : {}),
-            ...(event.payload.toolSurface ? { toolSurface: event.payload.toolSurface } : {}),
-            ...(event.payload.toolIcon ? { toolIcon: event.payload.toolIcon } : {}),
-            ...(event.payload.toolSource ? { toolSource: event.payload.toolSource } : {}),
-            ...(event.payload.data !== undefined ? { data: event.payload.data } : {}),
-            ...(event.payload.agentId ? { agentId: event.payload.agentId } : {}),
-            ...(event.payload.parentToolUseId
-              ? { parentToolUseId: event.payload.parentToolUseId }
-              : {}),
-          },
-          turnId: toTurnId(event.turnId) ?? null,
-          ...maybeSequence,
-        },
       ];
     }
 
@@ -1696,20 +1775,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const getSourceProposedPlanReferenceForAcceptedTurnStart = Effect.fn(
-    "getSourceProposedPlanReferenceForAcceptedTurnStart",
-  )(function* (threadId: ThreadId, eventTurnId: TurnId | undefined) {
-    if (eventTurnId === undefined) {
-      return null;
-    }
-
-    const expectedTurnId = yield* getExpectedProviderTurnIdForThread(threadId);
-    if (!sameId(expectedTurnId, eventTurnId)) {
-      return null;
-    }
-
-    return yield* getSourceProposedPlanReferenceForPendingTurnStart(threadId);
-  });
+  const phaseRequests = makeLivePhaseRequests();
 
   const markSourceProposedPlanImplemented = Effect.fn("markSourceProposedPlanImplemented")(
     function* (
@@ -1752,6 +1818,14 @@ const make = Effect.gen(function* () {
 
   const processRuntimeEvent = (event: ProviderRuntimeEvent) =>
     Effect.gen(function* () {
+      // A rotation closes a physical session only. This event can arrive after
+      // the replacement (or the restored original cursor) adopted the turn.
+      if (
+        event.type === "session.exited" &&
+        event.payload?.exitKind === "graceful" &&
+        event.payload.forRotation
+      )
+        return;
       if (
         event.type === "content.delta" &&
         event.payload.streamKind !== "assistant_text" &&
@@ -1830,9 +1904,16 @@ const make = Effect.gen(function* () {
             return true;
         }
       })();
+      const expectedTurnId =
+        event.type === "turn.started" && shouldApplyThreadLifecycle && eventTurnId !== undefined
+          ? yield* getExpectedProviderTurnIdForThread(thread.id)
+          : activeTurnId;
       const acceptedTurnStartedSourcePlan =
-        event.type === "turn.started" && shouldApplyThreadLifecycle
-          ? yield* getSourceProposedPlanReferenceForAcceptedTurnStart(thread.id, eventTurnId)
+        event.type === "turn.started" &&
+        shouldApplyThreadLifecycle &&
+        eventTurnId !== undefined &&
+        sameId(expectedTurnId, eventTurnId)
+          ? yield* getSourceProposedPlanReferenceForPendingTurnStart(thread.id)
           : null;
 
       // Finalize the turn's buffered text before the session-set below ends it, so
@@ -1988,24 +2069,31 @@ const make = Effect.gen(function* () {
             );
           }
 
-          yield* orchestrationEngine.dispatch({
-            type: "thread.session.set",
-            commandId: yield* providerCommandId(event, "thread-session-set"),
-            threadId: thread.id,
-            session: {
+          yield* orchestrationEngine.dispatch(
+            {
+              type: "thread.session.set",
+              commandId: yield* providerCommandId(event, "thread-session-set"),
               threadId: thread.id,
-              status,
-              providerName: event.provider,
-              ...(event.providerInstanceId !== undefined
-                ? { providerInstanceId: event.providerInstanceId }
-                : {}),
-              runtimeMode: thread.session?.runtimeMode ?? "full-access",
-              activeTurnId: nextActiveTurnId,
-              lastError,
-              updatedAt: now,
+              session: {
+                threadId: thread.id,
+                status,
+                providerName: event.provider,
+                ...(event.providerInstanceId !== undefined
+                  ? { providerInstanceId: event.providerInstanceId }
+                  : {}),
+                runtimeMode: thread.session?.runtimeMode ?? "full-access",
+                activeTurnId: nextActiveTurnId,
+                lastError,
+                updatedAt: now,
+              },
+              createdAt: now,
             },
-            createdAt: now,
-          });
+            phaseRequests.delivery(
+              event,
+              Option.getOrUndefined(pendingTurnStart)?.messageId,
+              expectedTurnId,
+            ),
+          );
         }
       }
 
@@ -2575,6 +2663,18 @@ const make = Effect.gen(function* () {
         }
       }
 
+      // Native manual compaction may have a provider-only turn id while the
+      // pending command has no orchestration turn. Scope both edges together.
+      if (
+        activeTurnId === null &&
+        (activityEvent.provider === "codex" || activityEvent.provider === "opencode") &&
+        activityEvent.requestId &&
+        (isCompactedThreadState ||
+          (activityEvent.type === "item.started" &&
+            activityEvent.payload.itemType === "context_compaction"))
+      ) {
+        activityEvent = { ...activityEvent, turnId: undefined };
+      }
       const activities = runtimeEventToActivities(activityEvent, taskTitle);
       yield* Effect.forEach(activities, (activity) =>
         providerCommandId(event, "thread-activity-append").pipe(
@@ -2591,7 +2691,11 @@ const make = Effect.gen(function* () {
       ).pipe(Effect.asVoid);
     });
 
-  const processDomainEvent = (_event: TurnStartRequestedDomainEvent) => Effect.void;
+  const processDomainEvent = (event: PhaseDomainEvent) =>
+    Effect.sync(() => {
+      if (event.type === "thread.turn-start-requested") phaseRequests.request(event);
+      else phaseRequests.clear(event.payload.threadId);
+    });
 
   // Records a mid-turn placeholder checkpoint for a provider diff. Runs on the
   // lifecycle worker, after repository detection, so the running-turn check
@@ -2684,14 +2788,20 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       yield* forkParked(
         Stream.runForEach(providerService.streamEvents, (event) =>
-          event.type === "turn.diff.updated"
+          (event.type === "turn.diff.updated"
             ? diffWorker.enqueue(event)
-            : worker.enqueue({ source: "runtime", event }),
+            : worker.enqueue({ source: "runtime", event })
+          ).pipe(Effect.tap(() => Effect.sync(() => runtime.received(event)))),
         ),
       );
       yield* forkParked(
         Stream.runForEach(orchestrationEngine.streamDomainEvents, (event) => {
-          if (event.type !== "thread.turn-start-requested") {
+          if (
+            event.type !== "thread.turn-start-requested" &&
+            event.type !== "thread.deleted" &&
+            event.type !== "thread.session-stop-requested" &&
+            event.type !== "thread.turn-interrupt-requested"
+          ) {
             return Effect.void;
           }
           return worker.enqueue({ source: "domain", event });

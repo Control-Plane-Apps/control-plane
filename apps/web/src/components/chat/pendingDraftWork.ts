@@ -19,6 +19,10 @@ class PendingDraftWork {
     else this.counts.delete(draftKey);
   }
 
+  hasAny(): boolean {
+    return this.counts.size > 0;
+  }
+
   has(draftKey: string): boolean {
     return (this.counts.get(draftKey) ?? 0) > 0;
   }

@@ -1,14 +1,17 @@
 import type {
   DesktopBridge,
+  DesktopPreviewGuestShortcut,
   DesktopPreviewPointerEvent,
   DesktopPreviewRecordingFrame,
   DesktopPreviewTabState,
   DesktopSnapShotEvent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { exposeClerkBridge } from "@clerk/electron/preload";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
 import * as IpcChannels from "./ipc/channels.ts";
+import { installUiProbe } from "./preloadUiProbe.ts";
+import { createPreloadSyncCache } from "./preloadSyncCache.ts";
 
 const SNAP_SHOT_EVENT_TYPES = new Set([
   "requested",
@@ -61,14 +64,10 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
   return result as Awaited<ReturnType<DesktopBridge["ensureSshEnvironment"]>>;
 }
 
+const syncIpcCache = createPreloadSyncCache(ipcRenderer);
+
 contextBridge.exposeInMainWorld("desktopBridge", {
-  getAppBranding: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_APP_BRANDING_CHANNEL);
-    if (typeof result !== "object" || result === null) {
-      return null;
-    }
-    return result as ReturnType<DesktopBridge["getAppBranding"]>;
-  },
+  getAppBranding: () => syncIpcCache.getAppBranding(),
   getPathForFile: (file: File) => webUtils.getPathForFile(file),
   getClientPlatform: () => clientPlatform,
   setNotificationBadge: (badge) =>
@@ -78,23 +77,19 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.on(IpcChannels.SET_NOTIFICATION_BADGE_CHANNEL, handler);
     return () => ipcRenderer.removeListener(IpcChannels.SET_NOTIFICATION_BADGE_CHANNEL, handler);
   },
-  getSystemLocale: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_SYSTEM_LOCALE_CHANNEL);
-    return typeof result === "string" ? result : null;
-  },
-  getLocalEnvironmentBootstraps: () => {
-    const result = ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_BOOTSTRAPS_CHANNEL);
-    if (!Array.isArray(result)) {
-      return [];
-    }
-    return result as ReturnType<DesktopBridge["getLocalEnvironmentBootstraps"]>;
-  },
+  getSystemLocale: () => syncIpcCache.getSystemLocale(),
+  getLocalEnvironmentBootstraps: () => syncIpcCache.getLocalEnvironmentBootstraps(),
   getLocalEnvironmentBearerToken: () =>
     ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
-  getLocalEnvironmentEnabled: () =>
-    ipcRenderer.sendSync(IpcChannels.GET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL) !== false,
-  setLocalEnvironmentEnabled: (enabled) =>
-    ipcRenderer.invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled),
+  getLocalEnvironmentEnabled: () => syncIpcCache.getLocalEnvironmentEnabled(),
+  setLocalEnvironmentEnabled: (enabled) => {
+    syncIpcCache.invalidateLocalEnvironment();
+    return ipcRenderer
+      .invoke(IpcChannels.SET_LOCAL_ENVIRONMENT_ENABLED_CHANNEL, enabled)
+      .finally(() => {
+        syncIpcCache.invalidateLocalEnvironment();
+      });
+  },
   getOpenAtLogin: () => ipcRenderer.invoke(IpcChannels.GET_OPEN_AT_LOGIN_CHANNEL),
   setOpenAtLogin: (enabled) => ipcRenderer.invoke(IpcChannels.SET_OPEN_AT_LOGIN_CHANNEL, enabled),
   getClientSettings: () => ipcRenderer.invoke(IpcChannels.GET_CLIENT_SETTINGS_CHANNEL),
@@ -164,10 +159,24 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.SET_TAILSCALE_SERVE_ENABLED_CHANNEL, input),
   getAdvertisedEndpoints: () => ipcRenderer.invoke(IpcChannels.GET_ADVERTISED_ENDPOINTS_CHANNEL),
   getWslState: () => ipcRenderer.invoke(IpcChannels.GET_WSL_STATE_CHANNEL),
-  setWslBackendEnabled: (enabled) =>
-    ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled),
-  setWslDistro: (distro) => ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro),
-  setWslOnly: (enabled) => ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled),
+  setWslBackendEnabled: (enabled) => {
+    syncIpcCache.invalidateBootstraps();
+    return ipcRenderer.invoke(IpcChannels.SET_WSL_BACKEND_ENABLED_CHANNEL, enabled).finally(() => {
+      syncIpcCache.invalidateBootstraps();
+    });
+  },
+  setWslDistro: (distro) => {
+    syncIpcCache.invalidateBootstraps();
+    return ipcRenderer.invoke(IpcChannels.SET_WSL_DISTRO_CHANNEL, distro).finally(() => {
+      syncIpcCache.invalidateBootstraps();
+    });
+  },
+  setWslOnly: (enabled) => {
+    syncIpcCache.invalidateBootstraps();
+    return ipcRenderer.invoke(IpcChannels.SET_WSL_ONLY_CHANNEL, enabled).finally(() => {
+      syncIpcCache.invalidateBootstraps();
+    });
+  },
   pickFolder: (options) => ipcRenderer.invoke(IpcChannels.PICK_FOLDER_CHANNEL, options),
   pickProjectFavicon: (initialPath) =>
     ipcRenderer.invoke(IpcChannels.PICK_PROJECT_FAVICON_CHANNEL, initialPath),
@@ -339,10 +348,19 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     listBrowserImportSources: () => ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_SOURCES_CHANNEL),
     importBrowserCookies: (input) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_COOKIES_CHANNEL, input),
+    getBookmarks: () => ipcRenderer.invoke(IpcChannels.PREVIEW_GET_BOOKMARKS_CHANNEL),
+    setBookmarks: (bookmarks) =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_SET_BOOKMARKS_CHANNEL, bookmarks),
+    listBookmarkImportSources: () =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_BOOKMARK_IMPORT_SOURCES_CHANNEL),
+    importBookmarks: (input) =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_IMPORT_BOOKMARKS_CHANNEL, input),
     clearCookies: (environmentId, profileId) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_CLEAR_COOKIES_CHANNEL, { environmentId, profileId }),
     clearCache: (environmentId, profileId) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_CLEAR_CACHE_CHANNEL, { environmentId, profileId }),
+    getSearchSuggestions: (query) =>
+      ipcRenderer.invoke(IpcChannels.PREVIEW_SEARCH_SUGGESTIONS_CHANNEL, query),
     getPreviewConfig: (environmentId, profileId) =>
       ipcRenderer.invoke(IpcChannels.PREVIEW_GET_CONFIG_CHANNEL, { environmentId, profileId }),
     setAnnotationTheme: (theme) =>
@@ -423,5 +441,51 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       return () =>
         ipcRenderer.removeListener(IpcChannels.PREVIEW_POINTER_EVENT_CHANNEL, wrappedListener);
     },
+    onGuestShortcut: (listener) => {
+      const wrappedListener = (_event: Electron.IpcRendererEvent, shortcut: unknown) => {
+        if (typeof shortcut !== "object" || shortcut === null) return;
+        listener(shortcut as DesktopPreviewGuestShortcut);
+      };
+      ipcRenderer.on(IpcChannels.PREVIEW_GUEST_SHORTCUT_CHANNEL, wrappedListener);
+      return () =>
+        ipcRenderer.removeListener(IpcChannels.PREVIEW_GUEST_SHORTCUT_CHANNEL, wrappedListener);
+    },
   },
 } satisfies DesktopBridge);
+
+declare const __T3CODE_DESKTOP_UI_PUBLIC_KEY__: string;
+if (
+  typeof __T3CODE_DESKTOP_UI_PUBLIC_KEY__ !== "undefined" &&
+  __T3CODE_DESKTOP_UI_PUBLIC_KEY__ &&
+  clientPlatform === "darwin" &&
+  window.location.protocol === "t3code:"
+) {
+  const uiTicket = new URL(window.location.href).searchParams.get("__uiTicket");
+  contextBridge.exposeInMainWorld("desktopUiUpdates", {
+    onEvidenceProbe: installUiProbe(
+      ipcRenderer,
+      uiTicket,
+      () => !!document.getElementById("root")?.childElementCount,
+    ),
+    onStaged: (check: () => void) => {
+      const listener = () => check();
+      ipcRenderer.on(IpcChannels.UI_STAGED, listener);
+      return () => {
+        ipcRenderer.removeListener(IpcChannels.UI_STAGED, listener);
+      };
+    },
+    check: () => ipcRenderer.invoke(IpcChannels.UI_CHECK).catch(() => null),
+    activate: (revision: string | { recover: string }) =>
+      ipcRenderer.invoke(IpcChannels.UI_ACTIVATE, revision).catch(() => false),
+    waitingForAuth: (waiting: boolean) => {
+      if (uiTicket)
+        ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, waiting ? "auth-wait" : "auth-settled");
+    },
+    rendered: () => {
+      if (uiTicket) ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "rendered");
+    },
+    connected: () => {
+      if (uiTicket) ipcRenderer.send(IpcChannels.UI_HEALTH, uiTicket, "connected");
+    },
+  });
+}

@@ -11,7 +11,7 @@ import {
   type AuthEnvironmentScope,
   WS_METHODS,
   WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type * as RpcGroup from "effect/unstable/rpc/RpcGroup";
 
 type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
@@ -57,6 +57,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetTraceDiagnostics]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetProcessDiagnostics]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetHostResources]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverGetFleetResources]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetProcessResourceHistory]: AuthOrchestrationReadScope,
   [WS_METHODS.serverGetResourceTelemetryHistory]: AuthOrchestrationReadScope,
   [WS_METHODS.serverRetryResourceTelemetry]: AuthOrchestrationOperateScope,
@@ -67,6 +68,10 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverAgentMachinePairing]: AuthAccessWriteScope,
   [WS_METHODS.serverAssistantHome]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverAssistantNeedsYou]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverStatusHistory]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverStatusMove]: AuthOrchestrationOperateScope,
+  [WS_METHODS.serverStatusSubmit]: AuthOrchestrationOperateScope,
+  [WS_METHODS.subscribeStatusUpdating]: AuthOrchestrationReadScope,
   [WS_METHODS.serverAssistantStatusAction]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverAssistantNeedsYouReply]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverGlobalInstructions]: AuthOrchestrationOperateScope,

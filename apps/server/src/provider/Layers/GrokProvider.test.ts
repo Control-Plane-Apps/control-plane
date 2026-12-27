@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
-import { GrokSettings } from "@t3tools/contracts";
+import { GrokSettings } from "@cp/contracts";
 
 import {
   buildGrokModelCapabilities,
@@ -329,11 +329,11 @@ describe("buildInitialGrokProviderSnapshot", () => {
     }),
   );
 
-  it.effect("returns a disabled snapshot by default — Grok is opt-in", () =>
+  it.effect("returns an enabled snapshot by default", () =>
     Effect.gen(function* () {
       const snapshot = yield* buildInitialGrokProviderSnapshot(decodeGrokSettings({}));
-      expect(snapshot.enabled).toBe(false);
-      expect(snapshot.status).toBe("disabled");
+      expect(snapshot.enabled).toBe(true);
+      expect(snapshot.status).not.toBe("disabled");
     }),
   );
 
@@ -375,7 +375,7 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
       const snapshot = yield* Effect.scoped(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
-          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-grok-version-" });
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-grok-version-" });
           const grokPath = writeFakeCli({
             directory: dir,
             name: "grok",
@@ -406,7 +406,7 @@ it.layer(NodeServices.layer)("checkGrokProviderStatus", (it) => {
   const writeFakeGrokCli = (input: { readonly modelsOutput: string; readonly acp: boolean }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-grok-probe-" });
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-grok-probe-" });
       const mockAgentPath = NodePath.resolve(__dirname, "../../../scripts/acp-mock-agent.ts");
       return writeFakeCli({
         directory: dir,

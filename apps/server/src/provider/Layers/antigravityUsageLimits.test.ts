@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/unstable/http";
 import { readMatchedGeminiQuota } from "../antigravityQuotaCli.ts";
@@ -13,6 +14,7 @@ import {
 } from "./antigravityUsageLimits.ts";
 
 const CHECKED_AT = "2026-12-10T15:00:00.000Z";
+const encodeJsonString = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 function jsonResponse(
   request: Parameters<typeof HttpClientResponse.fromWeb>[0],
@@ -322,7 +324,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
           return Effect.die("unexpected HTTP call");
         });
         const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-apikey-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-apikey-" });
 
         const apiKeyReader = makeAntigravityUsageLimitsReader({
           profileDirectory: dir,
@@ -355,7 +357,7 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
           return Effect.die("unexpected HTTP call");
         });
         const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-missing-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-missing-" });
         const reader = makeAntigravityUsageLimitsReader({
           profileDirectory: dir,
           authMethod: "oauth-personal",
@@ -375,12 +377,12 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-cache-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-cache-" });
         const tokenPath = resolveAntigravityTokenPath(dir);
         yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
         yield* fs.writeFileString(
           tokenPath,
-          JSON.stringify({
+          yield* encodeJsonString({
             token_uri: "https://oauth2.googleapis.com/token",
             client_id: "test-client",
             client_secret: "test-secret",
@@ -515,12 +517,12 @@ it.layer(NodeServices.layer)("makeAntigravityUsageLimitsReader", (it) => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-limits-grant-" });
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-agy-limits-grant-" });
         const tokenPath = resolveAntigravityTokenPath(dir);
         yield* fs.makeDirectory(path.dirname(tokenPath), { recursive: true });
         yield* fs.writeFileString(
           tokenPath,
-          JSON.stringify({
+          yield* encodeJsonString({
             token_uri: "https://oauth2.googleapis.com/token",
             client_id: "secret-client-id",
             client_secret: "super-secret-value",

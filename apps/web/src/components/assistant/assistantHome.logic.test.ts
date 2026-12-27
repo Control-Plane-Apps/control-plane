@@ -1,4 +1,4 @@
-import type { AssistantHomeMachine, AssistantHomeStatus } from "@t3tools/contracts";
+import type { AssistantHomeMachine, AssistantHomeStatus } from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {

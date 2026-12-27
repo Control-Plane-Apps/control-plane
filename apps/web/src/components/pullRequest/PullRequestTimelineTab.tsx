@@ -5,14 +5,14 @@ import type {
   PullRequestDetailView,
   PullRequestRef,
   ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   ChevronDownIcon,
   ExternalLinkIcon,
   FileCode2Icon,
   GitCommitHorizontalIcon,
   MessageSquareIcon,
-} from "lucide-react";
+} from "~/icons";
 import { useState, type ReactNode } from "react";
 
 import { cn } from "~/lib/utils";

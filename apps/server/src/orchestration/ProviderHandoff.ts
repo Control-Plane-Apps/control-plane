@@ -1,3 +1,4 @@
+import { isProgressExchange } from "./progressClarification.ts";
 import {
   NonNegativeInt,
   PROVIDER_DISPLAY_NAMES,
@@ -6,9 +7,9 @@ import {
   type OrchestrationThreadActivity,
   type ProviderDriverKind,
   quoteReplyForProvider,
-} from "@t3tools/contracts";
-import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
-import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
+} from "@cp/contracts";
+import { assistantCitationsToPlainText } from "@cp/shared/assistantCitations";
+import { projectComposerContextForProvider } from "@cp/shared/composerContextReferences";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -110,13 +111,16 @@ export function providerHandoffBudget(messageText: string | undefined): number {
  */
 export function formatProviderHandoff(input: {
   readonly messages: ReadonlyArray<
-    Pick<OrchestrationMessage, "role" | "text" | "attachments" | "context">
+    Pick<OrchestrationMessage, "role" | "text" | "attachments" | "context"> & {
+      readonly id?: string;
+    }
   >;
   readonly fromLabel: string;
   readonly maxChars: number;
 }): string | undefined {
   const sections = input.messages.flatMap((message) => {
     if (message.role !== "user" && message.role !== "assistant") return [];
+    if (isProgressExchange(message)) return [];
     const text = (
       message.role === "user"
         ? projectComposerContextForProvider({

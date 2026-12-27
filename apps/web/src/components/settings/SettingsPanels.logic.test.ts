@@ -4,8 +4,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderInstanceConfig,
-} from "@t3tools/contracts";
-import { getBackgroundActivityPresetSettings } from "@t3tools/shared/backgroundActivitySettings";
+} from "@cp/contracts";
+import { getBackgroundActivityPresetSettings } from "@cp/shared/backgroundActivitySettings";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -270,13 +270,17 @@ describe("getChangedBrowserSettingLabels", () => {
         browserRecordingFrameRate: 60,
         browserLinkTarget: "app",
         browserAutoShowFloatingPreview: !DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview,
+        browserSearchEngine: "duckduckgo",
+        browserDownloadsFolder: "/Users/me/Desktop",
       }),
     ).toEqual([
       "Browser viewport",
       "Browser zoom",
       "Browser appearance",
       "Recording frame rate",
-      "Open links in",
+      "Open links from chats in",
+      "Search with",
+      "Save downloads to",
       "Floating preview",
     ]);
   });

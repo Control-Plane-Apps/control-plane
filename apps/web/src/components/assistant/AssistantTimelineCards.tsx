@@ -1,10 +1,11 @@
-import type { AssistantAskCard, AssistantPing } from "@t3tools/client-runtime/state/assistant-home";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { projectSourceLabel } from "@t3tools/contracts";
-import { ArrowRightIcon, BellIcon, ChevronRightIcon, CornerDownLeftIcon } from "lucide-react";
+import type { AssistantAskCard, AssistantPing } from "@cp/client-runtime/state/assistant-home";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
+import { projectSourceLabel } from "@cp/contracts";
+import { ArrowRightIcon, BellIcon, ChevronRightIcon, CornerDownLeftIcon } from "~/icons";
 import { createContext, use, useState } from "react";
 
 import { cn } from "~/lib/utils";
+import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import type { WorkLogEntry } from "../../session-logic";
 import ChatMarkdown from "../ChatMarkdown";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -62,7 +63,8 @@ function AskCard({ card, value }: { card: AssistantAskCard; value: AssistantTime
             Asked {onlyTargetLabel ?? `${count} coordinators`}
           </span>
           <span
-            className={cn("shrink-0 tabular-nums", card.answeredCount < count && "live-tool-shine")}
+            ref={card.answeredCount < count ? observeVisibleAnimation : undefined}
+            className={cn("shrink-0 tabular-nums", card.answeredCount < count && "text-shimmer")}
           >
             {card.answeredCount === 0 && count > 0 ? "Waiting" : `${card.answeredCount} answered`}
           </span>

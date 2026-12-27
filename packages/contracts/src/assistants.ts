@@ -76,6 +76,8 @@ export const ProjectScheduleRun = Schema.Struct({
   threadId: Schema.optional(ThreadId),
   /** Set only on `"failed"`. */
   turnId: Schema.optional(TurnId),
+  /** On a `"not-home"` skip: the linked machine that also runs the Assistant. */
+  machine: Schema.optional(Schema.String),
 });
 export type ProjectScheduleRun = typeof ProjectScheduleRun.Type;
 
@@ -99,9 +101,14 @@ export const MaxConcurrentAgents = Schema.Int.check(
 );
 
 export const DEFAULT_PEER_MESSAGE_LIMITS = { total: 6, perSender: 4 } as const;
-export const MAX_PEER_MESSAGES = 100;
-const PeerCount = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES }));
-export const PeerMessageLimits = Schema.Struct({ total: PeerCount, perSender: PeerCount }).check(
+export const MAX_PEER_MESSAGES = 1000;
+export const MAX_PEER_MESSAGES_PER_SENDER = 100;
+export const PeerMessageLimits = Schema.Struct({
+  total: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES })),
+  perSender: Schema.Int.check(
+    Schema.isBetween({ minimum: 1, maximum: MAX_PEER_MESSAGES_PER_SENDER }),
+  ),
+}).check(
   Schema.makeFilter(
     ({ total, perSender }) => perSender <= total || "Per sender cannot exceed the total.",
   ),
@@ -129,6 +136,8 @@ export const ProjectAssistant = Schema.Struct({
   schedulePrompts: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   /** Last run per schedule id. */
   scheduleRuns: Schema.optional(Schema.Record(Schema.String, ProjectScheduleRun)),
+  /** Prevent a recreated row from reusing a removed question's version. */
+  removedStatusVersion: Schema.optionalKey(IsoDateTime),
   /** The Status board, written by the coordinator. */
   statuses: Schema.optional(Schema.Array(ProjectStatus)),
 });
@@ -260,7 +269,7 @@ export function isRetiredAssistant(project: AssistantProjectLike | null | undefi
   return project?.assistant?.retiredAt != null;
 }
 
-/** A pinned agent: a reused role that never settles until it is unpinned. */
+/** A pinned agent: a reusable role that survives manual settlement. */
 export function isStandingAgent(
   project: AssistantProjectLike | null | undefined,
   thread: AssistantThreadLike,
@@ -271,7 +280,7 @@ export function isStandingAgent(
   );
 }
 
-/** Coordinators and standing agents never settle, manually or automatically. */
+/** Automatic settlement excludes coordinators and standing agents. */
 export function isAssistantSettlementExempt(
   project: AssistantProjectLike | null | undefined,
   thread: AssistantThreadLike,

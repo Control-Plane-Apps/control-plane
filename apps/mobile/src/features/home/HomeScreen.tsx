@@ -2,14 +2,15 @@ import { isIPhone } from "../../lib/isIPhone";
 import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   threadSearchMatchKey,
   type EnvironmentThreadSearchMatch,
-} from "@t3tools/client-runtime/state/thread-search";
-import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/thread-search";
+import { type EnvironmentId, type SidebarProjectGroupingMode } from "@cp/contracts";
 import { useFocusEffect } from "@react-navigation/native";
-import { useCallback, useMemo, useState } from "react";
+import { HeaderHeightContext } from "@react-navigation/elements";
+import { useCallback, useContext, useMemo, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -32,7 +33,17 @@ import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import type { HomeListFilterMenuEnvironment } from "./home-list-filter-menu";
 import { HomeSectionList } from "./HomeSectionList";
 import type { HomeProjectSortOrder } from "./homeThreadList";
-import { useHomeSections } from "./useHomeSections";
+import type { HomeThreadSelection } from "./home-thread-navigation";
+import { useHomeCapabilities, useHomeSections } from "./useHomeSections";
+import { HomeTileGrid } from "./HomeTileGrid";
+import { HOME_SEARCH_PILL_HEIGHT, HomeSearchPill } from "./HomeSearchPill";
+import {
+  PHONE_TAB_BAR_PILL_GAP,
+  PhoneBottomBand,
+  PhoneTabBar,
+  PhoneTopBand,
+  usePhoneTabBarInset,
+} from "../layout/PhoneTabBar";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import { useShellListReady } from "./shellListReady";
 
@@ -57,11 +68,13 @@ interface HomeScreenProps {
   readonly projectGroupingMode: SidebarProjectGroupingMode;
   readonly onSearchQueryChange: (query: string) => void;
   readonly onAddConnection: () => void;
-  readonly onSelectThread: (thread: Pick<EnvironmentThreadShell, "environmentId" | "id">) => void;
+  readonly onSelectThread: (thread: HomeThreadSelection) => void;
   readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
   readonly onNewThreadInProject: (project: EnvironmentProject) => void;
   readonly onNewAgent: (project: EnvironmentProject) => void;
   readonly onAddWorkspace: () => void;
+  /** iPhone: the bottom Search pill opens the search field. */
+  readonly onStartSearch?: () => void;
 }
 
 /**
@@ -203,6 +216,11 @@ export function HomeScreen(props: HomeScreenProps) {
       <AssistantHomeRow entry={assistantEntry} />
     ) : null;
   useThreadJumpShortcuts(model.sections.jumpThreads, props.onSelectThread);
+  const capabilities = useHomeCapabilities();
+  const tabBarInset = usePhoneTabBarInset();
+  const headerHeight = useContext(HeaderHeightContext) ?? 0;
+  // The iPhone's Main screen is tiles; the thread list returns while searching.
+  const showTiles = isIPhone && !props.searchOpen;
 
   // Cold launch reads the cached shell from disk a beat after the environments
   // register, so "Loading"/"Connecting" would flash before the cached threads
@@ -217,9 +235,8 @@ export function HomeScreen(props: HomeScreenProps) {
     props.environments.map((environment) => environment.environmentId).join(","),
   );
 
-  // One environment's cached shell can land a beat before another's; hold the
-  // list until all of them have read their caches so it paints once.
-  const shellListReady = useShellListReady(props.catalogState);
+  // iPhone can paint cached tiles while slower environments are still loading.
+  const shellListReady = useShellListReady(props.catalogState, isIPhone);
   const settlingCachedShells = props.catalogState.hasLoadedShellSnapshot && !shellListReady;
 
   const showComposer =
@@ -303,6 +320,45 @@ export function HomeScreen(props: HomeScreenProps) {
         detail={`No threads matching "${props.searchQuery}".`}
       />
     );
+
+  if (showTiles) {
+    return (
+      <View className="flex-1 bg-screen">
+        <HomeTileGrid
+          projects={props.projects}
+          threads={props.threads}
+          environmentId={props.selectedEnvironmentId}
+          scheduleEnvironmentIds={capabilities.schedules}
+          canCreateProject={capabilities.assistants.size > 0}
+          topInset={24}
+          bottomInset={tabBarInset + 72}
+          onOpenProject={(project) => {
+            const coordinatorThreadId = project.assistant?.coordinatorThreadId;
+            if (coordinatorThreadId !== undefined) {
+              props.onSelectThread({
+                environmentId: project.environmentId,
+                id: coordinatorThreadId,
+                projectCoordinator: true,
+              });
+            }
+          }}
+          onNewAgent={props.onNewAgent}
+        />
+        <PhoneTopBand headerHeight={headerHeight} />
+        <PhoneBottomBand
+          pillBottom={tabBarInset + PHONE_TAB_BAR_PILL_GAP}
+          pillHeight={HOME_SEARCH_PILL_HEIGHT}
+        />
+        {props.onStartSearch ? (
+          <HomeSearchPill
+            bottom={tabBarInset + PHONE_TAB_BAR_PILL_GAP}
+            onPress={props.onStartSearch}
+          />
+        ) : null}
+        <PhoneTabBar current="main" />
+      </View>
+    );
+  }
 
   if (Platform.OS === "android" && items.length === 0) {
     return (

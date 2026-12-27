@@ -9,7 +9,7 @@ import {
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateResult,
   WS_METHODS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
@@ -28,6 +28,7 @@ import { AsyncResult, Atom } from "effect/unstable/reactivity";
 import {
   createAtomCommandScheduler,
   createEnvironmentRpcCommand,
+  createEnvironmentSubscriptionAtomFamily,
   createEnvironmentQueryAtomFamily,
   createEnvironmentRpcQueryAtomFamily,
   createEnvironmentRpcSubscriptionAtomFamily,
@@ -251,7 +252,9 @@ export function nudgeReconnectDuringUpdateRestart(input: {
     Stream.filter(
       (state) =>
         state.phase === "backoff" ||
-        (state.phase === "blocked" && state.lastFailure?.reason === "authentication"),
+        (state.phase === "blocked" &&
+          (state.lastFailure?.reason === "authentication" ||
+            state.lastFailure?.reason === "sign-in-ended")),
     ),
     Stream.runForEach(() =>
       Effect.sleep(input.interval ?? Duration.seconds(1)).pipe(Effect.andThen(input.retryNow)),
@@ -1088,6 +1091,17 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
     }),
+    fleetResources: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:server:fleet-resources",
+      idleTtlMs: 0,
+      staleTimeMs: 5_000,
+      execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetFleetResources>) =>
+        request(WS_METHODS.serverGetFleetResources, input).pipe(Effect.timeout("8 seconds")),
+    }),
+    refreshFleetResources: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:fleet-resources-refresh",
+      tag: WS_METHODS.serverGetFleetResources,
+    }),
     processResourceHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:process-resource-history",
       tag: WS_METHODS.serverGetProcessResourceHistory,
@@ -1170,6 +1184,8 @@ export function createServerEnvironmentAtoms<R, E>(
     agentMachines: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:agent-machines",
       tag: WS_METHODS.serverAgentMachines,
+      execute: (input) =>
+        request(WS_METHODS.serverAgentMachines, { ...input, supportsPendingTurnover: true }),
     }),
     // Mints a one-time link on this environment so a machine whose link expired can relink in one click.
     agentMachinePairing: createEnvironmentRpcCommand(runtime, {
@@ -1201,6 +1217,46 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     // Shared by every Needs you consumer, including the sidebar badge.
     assistantNeedsYou,
+    statusHistory: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:status-history",
+      tag: WS_METHODS.serverStatusHistory,
+    }),
+    statusMove: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:status-move",
+      tag: WS_METHODS.serverStatusMove,
+    }),
+    statusSubmit: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:status-submit",
+      tag: WS_METHODS.serverStatusSubmit,
+    }),
+    statusUpdating: createEnvironmentSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:status-updating",
+      idleTtlMs: 0,
+      subscribe: (input: EnvironmentRpcInput<typeof WS_METHODS.subscribeStatusUpdating>) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const supervisor = yield* EnvironmentSupervisor;
+            const clear = Stream.make({ ids: [] as readonly string[] });
+            return SubscriptionRef.changes(supervisor.session).pipe(
+              Stream.switchMap(
+                Option.match({
+                  onNone: () => clear,
+                  onSome: (session: RpcSession) =>
+                    Stream.unwrap(
+                      session.initialConfig.pipe(
+                        Effect.map((config) =>
+                          config.environment.capabilities.statusCard === true
+                            ? session.client[WS_METHODS.subscribeStatusUpdating](input)
+                            : clear,
+                        ),
+                      ),
+                    ).pipe(Stream.catchCause(() => clear)),
+                }),
+              ),
+            );
+          }),
+        ),
+    }),
     assistantStatusAction: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:assistant-status-action",
       tag: WS_METHODS.serverAssistantStatusAction,

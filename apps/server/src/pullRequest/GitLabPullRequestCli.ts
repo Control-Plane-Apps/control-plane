@@ -18,7 +18,7 @@ import type {
   PullRequestReviewThread,
   PullRequestReviewVerdict,
   PullRequestReviewerCandidateList,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import * as GitLabCli from "../sourceControl/GitLabCli.ts";
 import {

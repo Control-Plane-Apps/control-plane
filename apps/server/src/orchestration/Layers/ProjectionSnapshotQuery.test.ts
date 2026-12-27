@@ -12,19 +12,26 @@ import {
   TurnId,
   ProviderInstanceId,
   OrchestrationMessageContext,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import * as NodeSqlite from "node:sqlite";
+import { ServerConfig, layerTest } from "../../config.ts";
+import { QuietThreadEngine } from "../../quietThreads/engine.ts";
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "./ProjectionPipeline.ts";
-import { OrchestrationProjectionSnapshotQueryLive } from "./ProjectionSnapshotQuery.ts";
+import {
+  OrchestrationProjectionSnapshotQueryLive,
+  quietTurnRows,
+} from "./ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
@@ -103,6 +110,9 @@ it.effect("reads project shells without loading threads or resolving excluded pr
 
 it.effect("bounds coordinator notice payloads across 50 Projects without N+1 shell reads", () => {
   const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+    Layer.provideMerge(
+      layerTest("/tmp", { prefix: "quiet-projection-" }).pipe(Layer.provide(NodeServices.layer)),
+    ),
     Layer.provide(ThreadBackgroundLiveness.layer),
     Layer.provide(ThreadPlanProgress.layer),
     Layer.provide(
@@ -153,8 +163,108 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     });
     const serialized = encodeJson(populated);
     assert.isBelow(Buffer.byteLength(serialized) - Buffer.byteLength(original), 20_000);
+    const quietThread = {
+      revision: 4,
+      readRevision: 3,
+      activeCount: 2,
+      activity: Array.from({ length: 200 }, (_, i) => ({
+        id: String(i),
+        at: now,
+        source: "Worker",
+        action: "Reported",
+      })),
+      history: [],
+      items: [],
+      decisions: [],
+      alertIds: [],
+      updatedAt: now,
+    };
+    yield* sql`UPDATE projection_threads SET quiet_thread_json=${encodeJson(quietThread)} WHERE thread_id='manager-1'`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at,source_json)
+      VALUES ('report','manager-1',NULL,'user','hi',0,${now},${now},json_object('kind','agent','threadId','agent-1','quietOrigin',json('true')))`;
+    yield* sql`UPDATE projection_turns SET pending_message_id='report' WHERE thread_id='manager-1'`;
+    const coordinator = (yield* snapshot).threads.find((t) => t.id === "manager-1");
+    assert.deepStrictEqual(coordinator?.quietThread, quietThread);
+    assert.isUndefined(coordinator?.noticePreview);
+    assert.isTrue(coordinator?.latestTurn?.quiet);
+    const db = new NodeSqlite.DatabaseSync((yield* ServerConfig).dbPath + ".quiet");
+    try {
+      new QuietThreadEngine(db, () => Date.parse(now)).sync("manager-1", {
+        activity: [
+          {
+            id: "turn:manager-turn-1",
+            turnId: "manager-turn-1",
+            action: "Agent turn",
+            at: now,
+            source: "Worker",
+            threadId: "agent-1",
+            boardStatusId: "board",
+          },
+          ...quietThread.activity,
+        ],
+      });
+    } finally {
+      db.close();
+    }
+    const detail = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
+    assert.strictEqual(
+      Option.getOrThrow(detail).thread.messages.find((m) => m.role === "assistant")?.quietEvidence
+        ?.activity?.boardStatusId,
+      "board",
+    );
+    assert.deepStrictEqual(Option.getOrUndefined(detail)?.thread.quietThread, quietThread);
+    assert.isTrue(
+      Option.getOrUndefined(detail)?.thread.messages.find((m) => m.role === "assistant")?.quiet,
+    );
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
+      VALUES ('steer','manager-1',NULL,'user','One more question',0,${now},${now})`;
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('accepted','manager-1','manager-turn-1','info','provider.user-steer.accepted','Received','{"requestId":"steer"}',${now})`;
+    const steered = (yield* snapshot).threads.find((t) => t.id === "manager-1");
+    assert.isFalse(steered?.latestTurn?.quiet);
+    assert.isDefined(steered?.noticePreview);
+    const page = yield* query.getThreadDetailSnapshot(ThreadId.make("manager-1"));
+    assert.isFalse(
+      Option.getOrThrow(page).thread.messages.find((m) => m.role === "assistant")?.quiet,
+    );
+    yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id='report'`;
+    assert.isDefined((yield* snapshot).threads.find((t) => t.id === "manager-1")?.noticePreview);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("looks up a page's quiet turns without scanning the thread", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const thread = ThreadId.make("coordinator");
+    const now = "2026-12-22T00:00:00.000Z";
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
+      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<500)
+      SELECT ${thread}, 't'||n, 'm'||n, 'completed', ${now}, '[]' FROM history`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at,source_json)
+      SELECT pending_message_id, thread_id, 'user', '', 0, ${now}, ${now}, CASE turn_id
+        WHEN 't2' THEN NULL
+        WHEN 't3' THEN json_object('kind','agent','quietOrigin',json('true'),'scheduleId','s')
+        WHEN 't4' THEN json_object('kind','agent')
+        ELSE json_object('kind','agent','quietOrigin',json('true')) END
+      FROM projection_turns`;
+    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+      VALUES ('steer',${thread},'t5','info','provider.user-steer.accepted','','{}',${now})`;
+    const read = quietTurnRows(sql, thread, ["t1", "t2", "t3", "t4", "t5", "missing"]);
+    const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${read}`;
+    const steps = plan.map((row) => row.detail).join("\n");
+    assert.match(
+      steps,
+      /^SCAN page .*\nSEARCH t .*\(thread_id=\? AND turn_id=\?\)\nSEARCH m .*message_id=\?/,
+    );
+    assert.deepStrictEqual(
+      (yield* read).map((row) => ({ ...row })),
+      [
+        { turnId: "t1", direct: 0 },
+        { turnId: "t5", direct: 1 },
+      ],
+    );
+  }).pipe(Effect.provide(SqlitePersistenceMemory)),
+);
 
 const projectionSnapshotLayer = it.layer(
   OrchestrationProjectionSnapshotQueryLive.pipe(
@@ -2762,6 +2872,125 @@ projectionSnapshotLayer("ProjectionSnapshotQuery windowed thread detail", (it) =
     }),
   );
 
+  it.effect(
+    "returns linked agent turn evidence only for visible requests on an opted-in page",
+    () =>
+      Effect.gen(function* () {
+        yield* seedFanOutThread();
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}'
+        WHERE message_id IN ('user-msg-1','user-msg-4','user-msg-straggler')`;
+        yield* sql`UPDATE projection_turns SET state='interrupted' WHERE turn_id='turn-5'`;
+        const query = yield* ProjectionSnapshotQuery;
+        const ordinary = yield* query.getThreadDetailSnapshot(threadW, { turnLimit: 2 });
+        assert.isTrue(Option.isSome(ordinary));
+        if (Option.isSome(ordinary)) assert.isFalse("agentTurns" in (ordinary.value.page ?? {}));
+        const decisionRequest = "cp-remote-send:" + threadW + ":decision";
+        const probe = query
+          .getThreadDetailSnapshot(threadW, { turnLimit: 2, agentTurns: true, decisionRequest })
+          .pipe(Effect.map(Option.getOrThrow));
+        assert.equal((yield* probe).page?.uncommittedDecision, decisionRequest);
+        yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
+          VALUES(${decisionRequest},'thread',${threadW},'2026-01-01',1,'accepted')`;
+        assert.isUndefined((yield* probe).page?.uncommittedDecision);
+        const linked = yield* query.getThreadDetailSnapshot(threadW, {
+          turnLimit: 2,
+          agentTurns: true,
+        });
+        assert.isTrue(Option.isSome(linked));
+        if (Option.isSome(linked))
+          assert.deepEqual(projectThreadDetailSnapshot(linked.value).page?.agentTurns, [
+            {
+              requestId: asMessageId("user-msg-4"),
+              turnId: asTurnId("turn-4"),
+              state: "completed",
+            },
+          ]);
+      }),
+  );
+
+  it.effect("exposes only an exact unprompted restart from the same thread incarnation", () =>
+    Effect.gen(function* () {
+      yield* seedFanOutThread();
+      const sql = yield* SqlClient.SqlClient;
+      const query = yield* ProjectionSnapshotQuery;
+      const read = () =>
+        query
+          .getThreadDetailSnapshot(threadW, { turnLimit: 3, agentTurns: true })
+          .pipe(
+            Effect.map(
+              (detail) =>
+                Option.getOrThrow(detail).page?.agentTurns?.find((t) => t.turnId === "turn-4")
+                  ?.resumedTurnId,
+            ),
+          );
+      yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}' WHERE message_id='user-msg-4'`;
+      yield* sql`INSERT INTO provider_restart_lineage SELECT thread_id,created_at,'turn-4','turn-5' FROM projection_threads WHERE thread_id=${threadW}`;
+      assert.isUndefined(yield* read());
+      yield* sql`UPDATE projection_turns SET pending_message_id=NULL WHERE turn_id='turn-5'`;
+      assert.equal(yield* read(), "turn-5");
+      yield* sql`UPDATE provider_restart_lineage SET thread_created_at='other'`;
+      assert.isUndefined(yield* read());
+    }),
+  );
+
+  it.effect(
+    "proves a linked edit only from an exact raw successful tool result and ready checkpoint",
+    () =>
+      Effect.gen(function* () {
+        yield* seedFanOutThread();
+        const sql = yield* SqlClient.SqlClient;
+        const query = yield* ProjectionSnapshotQuery;
+        yield* sql`UPDATE projection_thread_messages SET source_json='{"kind":"agent","threadId":"caller"}' WHERE message_id='user-msg-4'`;
+        yield* sql`UPDATE projection_turns SET checkpoint_ref='refs/checkpoints/4', checkpoint_turn_count=4,
+        checkpoint_status='ready', checkpoint_files_json='[{"path":"src/a.ts","kind":"modified","additions":2,"deletions":0}]'
+        WHERE turn_id='turn-4'`;
+        const read = () =>
+          query
+            .getThreadDetailSnapshot(threadW, { turnLimit: 2, agentTurns: true })
+            .pipe(
+              Effect.map(
+                (snapshot) =>
+                  Option.getOrThrow(snapshot).page?.agentTurns?.[0]?.verifiedEdit === true,
+              ),
+            );
+        const call = (
+          name: string,
+          path: string,
+          result?: string,
+        ) => sql`UPDATE projection_thread_activities
+        SET payload_json=json_object('itemType','file_change','status','completed','toolCallId','tool-1',
+          'data',json_object('toolName',${name},'input',json_object('file_path',${path}), 'result',json(${result ?? "null"})))
+        WHERE activity_id='turn-4-activity'`;
+        const success = '{"type":"tool_result","tool_use_id":"tool-1","is_error":false}';
+        for (const name of ["Edit", "Write"]) {
+          yield* call(name, "/tmp/project-w/src/a.ts", success);
+          assert.isTrue(yield* read());
+        }
+        for (const result of [
+          undefined,
+          '{"type":"tool_result","tool_use_id":"tool-2"}',
+          '{"type":"tool_result","tool_use_id":"tool-1","is_error":true}',
+          '{"type":"other","tool_use_id":"tool-1"}',
+        ]) {
+          yield* call("Edit", "src/a.ts", result);
+          assert.isFalse(yield* read());
+        }
+        yield* call("Read", "src/a.ts", success);
+        assert.isFalse(yield* read());
+        yield* call("Edit", "/tmp/other/src/a.ts", success);
+        assert.isFalse(yield* read());
+        yield* sql`UPDATE projection_thread_activities SET payload_json='{"itemType":"file_change","status":"completed","data":{"files":[{"path":"src/a.ts"}]}}'
+        WHERE activity_id='turn-4-activity'`;
+        assert.isFalse(yield* read());
+        yield* sql`UPDATE projection_thread_activities SET payload_json='{"itemType":"file_change","status":"completed","data":{"item":{"type":"fileChange","status":"completed","changes":[{"path":"src/a.ts"}]}}}'
+        WHERE activity_id='turn-4-activity'`;
+        assert.isTrue(yield* read());
+        yield* sql`UPDATE projection_turns SET checkpoint_status='missing' WHERE turn_id='turn-4'`;
+        assert.isFalse(yield* read());
+      }),
+  );
+
   it.effect("windows to the last N user-anchored turns with subagent turns riding along", () =>
     Effect.gen(function* () {
       yield* seedFanOutThread();
@@ -3813,4 +4042,270 @@ projectionSnapshotLayer("ProjectionSnapshotQuery activities by kind", (it) => {
       assert.deepEqual(yield* query.listActivitiesByKind("nope"), []);
     }),
   );
+
+  it.effect(
+    "strips proposed plan markdown and omits deleted-thread plans in getCommandReadModel while preserving getSnapshot",
+    () =>
+      Effect.gen(function* () {
+        const snapshotQuery = yield* ProjectionSnapshotQuery;
+        const sql = yield* SqlClient.SqlClient;
+
+        yield* sql`DELETE FROM projection_thread_proposed_plans`;
+        yield* sql`DELETE FROM projection_threads`;
+        yield* sql`DELETE FROM projection_projects`;
+
+        const ts = "2026-05-10T00:00:00.000Z";
+        yield* sql`
+          INSERT INTO projection_projects (
+            project_id,
+            title,
+            workspace_root,
+            default_model_selection_json,
+            scripts_json,
+            created_at,
+            updated_at,
+            deleted_at
+          )
+          VALUES (
+            'project-plans',
+            'Project Plans',
+            '/tmp/project-plans',
+            '{"provider":"codex","model":"gpt-5-codex"}',
+            '[]',
+            ${ts},
+            ${ts},
+            NULL
+          )
+        `;
+
+        yield* sql`
+          INSERT INTO projection_threads (
+            thread_id,
+            project_id,
+            title,
+            model_selection_json,
+            runtime_mode,
+            interaction_mode,
+            branch,
+            worktree_path,
+            latest_turn_id,
+            latest_user_message_at,
+            pending_approval_count,
+            pending_user_input_count,
+            has_actionable_proposed_plan,
+            created_at,
+            updated_at,
+            archived_at,
+            deleted_at
+          )
+          VALUES
+            (
+              'thread-plan-active',
+              'project-plans',
+              'Active Thread',
+              '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access',
+              'default',
+              NULL,
+              NULL,
+              NULL,
+              NULL,
+              0,
+              0,
+              1,
+              ${ts},
+              ${ts},
+              NULL,
+              NULL
+            ),
+            (
+              'thread-plan-archived',
+              'project-plans',
+              'Archived Thread',
+              '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access',
+              'default',
+              NULL,
+              NULL,
+              NULL,
+              NULL,
+              0,
+              0,
+              1,
+              ${ts},
+              ${ts},
+              ${ts},
+              NULL
+            ),
+            (
+              'thread-plan-deleted',
+              'project-plans',
+              'Deleted Thread',
+              '{"provider":"codex","model":"gpt-5-codex"}',
+              'full-access',
+              'default',
+              NULL,
+              NULL,
+              NULL,
+              NULL,
+              0,
+              0,
+              0,
+              ${ts},
+              ${ts},
+              NULL,
+              ${ts}
+            )
+        `;
+
+        yield* sql`
+          INSERT INTO projection_thread_proposed_plans (
+            plan_id,
+            thread_id,
+            turn_id,
+            plan_markdown,
+            implemented_at,
+            implementation_thread_id,
+            created_at,
+            updated_at
+          )
+          VALUES
+            ('plan-active', 'thread-plan-active', 'turn-1', '# Active Plan Full Markdown', NULL, NULL, ${ts}, ${ts}),
+            ('plan-archived', 'thread-plan-archived', 'turn-2', '# Archived Plan Full Markdown', NULL, NULL, ${ts}, ${ts}),
+            ('plan-deleted', 'thread-plan-deleted', 'turn-3', '# Deleted Plan Full Markdown', NULL, NULL, ${ts}, ${ts})
+        `;
+
+        const commandReadModel = yield* snapshotQuery.getCommandReadModel();
+        const activeCmd = commandReadModel.threads.find((t) => t.id === "thread-plan-active");
+        const archivedCmd = commandReadModel.threads.find((t) => t.id === "thread-plan-archived");
+        const deletedCmd = commandReadModel.threads.find((t) => t.id === "thread-plan-deleted");
+
+        assert.equal(activeCmd?.proposedPlans.length, 1);
+        assert.equal(activeCmd?.proposedPlans[0]?.id, "plan-active");
+        assert.equal(activeCmd?.proposedPlans[0]?.planMarkdown, "");
+
+        assert.equal(archivedCmd?.proposedPlans.length, 1);
+        assert.equal(archivedCmd?.proposedPlans[0]?.id, "plan-archived");
+        assert.equal(archivedCmd?.proposedPlans[0]?.planMarkdown, "");
+
+        assert.equal(deletedCmd?.proposedPlans.length, 0);
+
+        const fullSnapshot = yield* snapshotQuery.getSnapshot();
+        const activeFull = fullSnapshot.threads.find((t) => t.id === "thread-plan-active");
+        assert.equal(activeFull?.proposedPlans[0]?.planMarkdown, "# Active Plan Full Markdown");
+      }),
+  );
 });
+
+it.effect("getShellSnapshot skips repository identity resolution for soft-deleted projects", () => {
+  const resolvedRoots: Array<string> = [];
+  const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+    Layer.provide(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provide(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: (workspaceRoot) =>
+          Effect.sync(() => {
+            resolvedRoots.push(workspaceRoot);
+            return null;
+          }),
+      }),
+    ),
+    Layer.provideMerge(SqlitePersistenceMemory),
+  );
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const query = yield* ProjectionSnapshotQuery;
+    yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at, deleted_at)
+      VALUES
+        ('project-active', 'Active', '/repo/active', '[]', '2026-09-09T00:00:00Z', '2026-09-09T00:00:00Z', NULL),
+        ('project-deleted', 'Deleted', '/repo/deleted', '[]', '2026-09-09T00:00:00Z', '2026-09-10T00:00:00Z', '2026-09-10T00:00:00Z')`;
+
+    const shell = yield* query.getShellSnapshot();
+    assert.deepEqual(
+      shell.projects.map((project) => project.id),
+      ["project-active"],
+    );
+    // Soft-deleted project's updatedAt still advances shell.updatedAt, while
+    // repository identity resolution only runs for active projects.
+    assert.equal(shell.updatedAt, "2026-09-10T00:00:00Z");
+    assert.deepEqual(resolvedRoots, ["/repo/active"]);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "getThreadDetailSnapshot short-circuits missing threads and resolves PR repo identity outside SQLite transaction",
+  () => {
+    const timeline: Array<string> = [];
+    const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+      Layer.provide(ThreadBackgroundLiveness.layer),
+      Layer.provide(ThreadPlanProgress.layer),
+      Layer.provide(
+        Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+          resolve: (workspaceRoot) =>
+            Effect.sync(() => {
+              timeline.push(`resolve:${workspaceRoot}`);
+              return {
+                canonicalKey: "github.com/acme/web",
+                provider: "github" as const,
+                displayName: "acme/web",
+                locator: {
+                  source: "git-remote" as const,
+                  remoteName: "origin",
+                  remoteUrl: "https://github.com/acme/web.git",
+                },
+              };
+            }),
+        }),
+      ),
+      Layer.provideMerge(SqlitePersistenceMemory),
+    );
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const query = yield* ProjectionSnapshotQuery;
+
+      // 1. Missing thread short-circuits immediately without scanning child tables.
+      const missingCounter = makeSqlStatementCounter();
+      const missing = yield* query
+        .getThreadDetailSnapshot(ThreadId.make("thread-does-not-exist"))
+        .pipe(Effect.withTracer(missingCounter.tracer));
+      assert.isTrue(Option.isNone(missing));
+      // Transaction BEGIN + SELECT thread + COMMIT (no messages/activities/plans/PRs/checkpoints/session).
+      assert.isAtMost(missingCounter.count(), 3);
+      assert.deepEqual(timeline, []);
+
+      // 2. Thread with linked PR resolves repository identity after the transaction commits.
+      yield* sql`INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('project-pr', 'PR Project', '/repo/pr', '[]', '2026-09-09T00:00:00Z', '2026-09-09T00:00:00Z')`;
+      yield* sql`INSERT INTO projection_threads (thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode, created_at, updated_at)
+      VALUES ('thread-pr', 'project-pr', 'PR Thread', '{"provider":"codex","model":"gpt-5"}', 'full-access', 'default', '2026-09-09T00:00:00Z', '2026-09-09T00:00:00Z')`;
+      yield* sql`INSERT INTO projection_thread_pull_requests (thread_id, host, repository, number, url, source, linked_at)
+      VALUES ('thread-pr', 'github.com', 'acme/web', 7, 'https://github.com/acme/web/pull/7', 'manual', '2026-09-09T00:00:00Z')`;
+
+      const counter = makeSqlStatementCounter();
+      const baseTracer = counter.tracer;
+      const recordingTracer = Tracer.make({
+        span(options) {
+          if (options.name === "sql.execute") {
+            timeline.push("sql.execute");
+          }
+          return baseTracer.span(options);
+        },
+      });
+      const snapshot = yield* query
+        .getThreadDetailSnapshot(ThreadId.make("thread-pr"))
+        .pipe(Effect.withTracer(recordingTracer));
+      if (Option.isNone(snapshot)) {
+        assert.fail("expected thread detail snapshot");
+      }
+      assert.equal(
+        snapshot.value.thread.linkedPullRequest?.url,
+        "https://github.com/acme/web/pull/7",
+      );
+      const resolveIndex = timeline.indexOf("resolve:/repo/pr");
+      const lastSqlIndex = timeline.lastIndexOf("sql.execute");
+      assert.isAbove(resolveIndex, -1);
+      assert.isAbove(resolveIndex, lastSqlIndex);
+    }).pipe(Effect.provide(layer));
+  },
+);

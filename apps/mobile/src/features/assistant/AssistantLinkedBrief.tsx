@@ -1,4 +1,4 @@
-import { projectSourceLabel } from "@t3tools/contracts";
+import { projectSourceLabel } from "@cp/contracts";
 import type { ReactNode } from "react";
 import { Pressable, View } from "react-native";
 

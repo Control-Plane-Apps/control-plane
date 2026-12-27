@@ -1,14 +1,14 @@
 import { isIPhone } from "../../lib/isIPhone";
-import type { SidebarTitleState } from "@t3tools/client-runtime/state/thread-status";
-import type { SidebarRollupStatus } from "@t3tools/client-runtime/state/assistant-lists";
+import type { SidebarTitleState } from "@cp/client-runtime/state/thread-status";
+import type { SidebarRollupStatus } from "@cp/client-runtime/state/assistant-lists";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   threadSearchMatchKey,
   type EnvironmentThreadSearchMatch,
-} from "@t3tools/client-runtime/state/thread-search";
+} from "@cp/client-runtime/state/thread-search";
 import { LegendList, type LegendListProps } from "@legendapp/list/react-native";
 import { type ReactElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
@@ -36,6 +36,7 @@ import {
 import { resolveThreadProviderInstance } from "../threads/thread-provider-instance";
 import { rollupDotColor, rollupDotLabel, ThreadStatusDot } from "../threads/thread-status-dot";
 import type { ThreadMoveDestination } from "../threads/threadOrder";
+import type { HomeThreadSelection } from "./home-thread-navigation";
 import { useMaterialFabScroll } from "./MaterialFabScrollContext";
 import {
   homeSectionItemsAreEqual,
@@ -56,7 +57,7 @@ import { useThreadListActions } from "./useThreadListActions";
 // action row (New Project, Add Repo); the iPad sidebar and Android keep their
 // own row surfaces and header "+" buttons.
 
-type ThreadSelection = Pick<EnvironmentThreadShell, "environmentId" | "id">;
+type ThreadSelection = HomeThreadSelection;
 
 const LIST_REVEAL_FALLBACK_MS = 500;
 const HIDDEN_UNTIL_LOADED = { opacity: 0 } as const;
@@ -331,7 +332,7 @@ export function HomeSectionList(
   } = useThreadListActions();
   const { openPendingTask, confirmDeletePendingTask } = usePendingTaskListActions();
   const projectActions = useProjectActions();
-  const { openNewProject, openConvertToProject } = useOpenNewProject();
+  const { openNewProject } = useOpenNewProject();
   // New Project needs an environment whose cached or live config supports Projects.
   const canCreateProject = capabilities.assistants.size > 0;
   // The iPhone closes each open section with its action row; search shows hits only.
@@ -395,7 +396,11 @@ export function HomeSectionList(
       const coordinatorThreadId = project.assistant?.coordinatorThreadId;
       // Known before the coordinator's shell arrives, as on web.
       if (coordinatorThreadId !== undefined) {
-        handleSelectThread({ environmentId: project.environmentId, id: coordinatorThreadId });
+        handleSelectThread({
+          environmentId: project.environmentId,
+          id: coordinatorThreadId,
+          projectCoordinator: project.assistant?.scope !== "global",
+        });
       }
     },
     [handleSelectThread],
@@ -687,12 +692,8 @@ export function HomeSectionList(
               rollup={item.rollup}
               isFirst={item.isFirst}
               newThreadTarget={item.newThreadTarget}
-              members={item.members}
-              convertEnvironmentIds={capabilities.assistants}
-              environmentLabelFor={environmentLabelFor}
               onToggle={sectionPreferences.toggleCollapsed}
               onNewThread={onNewThreadInProject}
-              onConvert={openConvertToProject}
             />
           );
         case "v2-thread": {
@@ -766,7 +767,6 @@ export function HomeSectionList(
     },
     [
       canCreateProject,
-      capabilities.assistants,
       capabilities.machineByEnvironmentId,
       capabilities.schedules,
       confirmDeletePendingTask,
@@ -777,7 +777,6 @@ export function HomeSectionList(
       onAddWorkspace,
       onNewAgent,
       onNewThreadInProject,
-      openConvertToProject,
       openNewProjectHere,
       openPendingTask,
       pane,

@@ -3,7 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@cp/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -62,7 +62,7 @@ describe("EventNdjsonLogger", () => {
     const secret = "secret-circular-event-value";
 
     return Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "provider-native.ndjson");
       const circular: Record<string, unknown> = { secret };
       circular.self = circular;
@@ -88,7 +88,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("writes effect-style lines to thread-scoped files", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "provider-native.ndjson");
 
       try {
@@ -136,7 +136,7 @@ describe("EventNdjsonLogger", () => {
     "falls back to a global segment when orchestration thread id is missing or invalid",
     () =>
       Effect.gen(function* () {
-        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+        const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
         const basePath = NodePath.join(tempDir, "provider-canonical.ndjson");
 
         try {
@@ -171,7 +171,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("shares one thread writer across native and canonical streams", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
 
       try {
@@ -207,7 +207,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("keeps shared store views non-owning when one adapter closes", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
 
       try {
@@ -244,7 +244,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("flushes an active batch without a permanent polling loop", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const threadPath = ownedLogPath(basePath, "thread-batched");
 
@@ -266,7 +266,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("does not strand a later batch after an interrupted write", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const threadPath = ownedLogPath(basePath, "thread-interrupted");
 
@@ -293,7 +293,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("drops transient provider events before serialization", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
 
       try {
@@ -433,7 +433,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("summarizes large histories without reading their items", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const turns = Array.from({ length: 10_000 });
       Object.defineProperty(turns, 0, {
@@ -471,7 +471,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("bounds oversized records while retaining failure details", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
 
       try {
@@ -515,7 +515,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("bounds canonical diff snapshots before serializing their duplicate payloads", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const threadId = ThreadId.make("large-diff");
       const diff = "diff-payload".repeat(128 * 1_024);
@@ -546,7 +546,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("keeps OpenCode tool input, final output, and errors in native logs", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const threadId = ThreadId.make("thread-tool-lifecycle");
 
@@ -591,7 +591,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("contains hostile event accessors inside guarded serialization", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
 
       try {
@@ -624,7 +624,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("serializes concurrent first writes for the same segment", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "provider-canonical.ndjson");
 
       try {
@@ -666,7 +666,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("rotates per-thread files when max size is exceeded", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "provider-native.ndjson");
 
       try {
@@ -717,7 +717,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("enforces aggregate age and byte retention on startup", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const expiredPath = ownedLogPath(basePath, "expired");
       const oldPath = ownedLogPath(basePath, "old");
@@ -761,7 +761,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("does not prune an active thread sink during an unrelated flush", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "events.log");
       const activePath = ownedLogPath(basePath, "active");
 
@@ -781,6 +781,126 @@ describe("EventNdjsonLogger", () => {
         yield* logger.write({ id: "retention-trigger" }, ThreadId.make("other"));
 
         assert.equal(NodeFS.existsSync(activePath), true);
+        yield* store.close();
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("evicts least-recently-used sinks above maxOpenSinks so retention can prune them", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
+      const basePath = NodePath.join(tempDir, "events.log");
+      const oldestPath = ownedLogPath(basePath, "thread-1");
+      const activePath = ownedLogPath(basePath, "thread-2");
+      const newestPath = ownedLogPath(basePath, "thread-3");
+
+      try {
+        yield* TestClock.setTime(1_800_000_000_000);
+        const store = yield* makeEventNdjsonLogStore(basePath, {
+          batchWindowMs: 0,
+          maxAgeMs: 10,
+          retentionCheckIntervalMs: 1,
+          maxOpenSinks: 2,
+          sinkIdleTtlMs: 60_000,
+        });
+        const logger = store.logger("native");
+
+        yield* logger.write({ id: "t1-initial" }, ThreadId.make("thread-1"));
+        yield* logger.write({ id: "t2-initial" }, ThreadId.make("thread-2"));
+        assert.equal(NodeFS.existsSync(oldestPath), true);
+        assert.equal(NodeFS.existsSync(activePath), true);
+
+        // Age thread-1 and thread-2 beyond maxAgeMs, then write thread-3 so thread-1 is evicted by LRU.
+        // utimes takes seconds since the epoch.
+        const staleSeconds = (1_800_000_000_000 - 1_000) / 1_000;
+        NodeFS.utimesSync(oldestPath, staleSeconds, staleSeconds);
+        NodeFS.utimesSync(activePath, staleSeconds, staleSeconds);
+
+        yield* TestClock.adjust("20 millis");
+        yield* logger.write({ id: "cp-initial" }, ThreadId.make("thread-3"));
+
+        assert.equal(NodeFS.existsSync(oldestPath), false);
+        assert.equal(NodeFS.existsSync(activePath), true);
+        assert.equal(NodeFS.existsSync(newestPath), true);
+        yield* store.close();
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("evicts idle thread sinks after sinkIdleTtlMs so retention can prune them", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
+      const basePath = NodePath.join(tempDir, "events.log");
+      const idlePath = ownedLogPath(basePath, "idle-thread");
+
+      try {
+        yield* TestClock.setTime(1_800_000_000_000);
+        const store = yield* makeEventNdjsonLogStore(basePath, {
+          batchWindowMs: 0,
+          maxAgeMs: 10,
+          retentionCheckIntervalMs: 1,
+          sinkIdleTtlMs: 50,
+        });
+        const logger = store.logger("native");
+
+        yield* logger.write({ id: "idle-write" }, ThreadId.make("idle-thread"));
+        assert.equal(NodeFS.existsSync(idlePath), true);
+        // utimes takes seconds since the epoch.
+        const staleSeconds = (1_800_000_000_000 - 1_000) / 1_000;
+        NodeFS.utimesSync(idlePath, staleSeconds, staleSeconds);
+
+        // Before sinkIdleTtlMs expires, the sink protects the thread log from retention.
+        yield* TestClock.adjust("20 millis");
+        yield* logger.write({ id: "trigger-1" }, ThreadId.make("other-thread"));
+        assert.equal(NodeFS.existsSync(idlePath), true);
+
+        // Once idle >= sinkIdleTtlMs, the sink is evicted and retention can prune the stale file.
+        yield* TestClock.adjust("50 millis");
+        yield* logger.write({ id: "trigger-2" }, ThreadId.make("other-thread"));
+        assert.equal(NodeFS.existsSync(idlePath), false);
+        yield* store.close();
+      } finally {
+        NodeFS.rmSync(tempDir, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("closeThread flushes pending writes and releases the sink for retention", () =>
+    Effect.gen(function* () {
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
+      const basePath = NodePath.join(tempDir, "events.log");
+      const closedThreadId = ThreadId.make("closed-thread");
+      const closedPath = ownedLogPath(basePath, "closed-thread");
+
+      try {
+        yield* TestClock.setTime(1_800_000_000_000);
+        const store = yield* makeEventNdjsonLogStore(basePath, {
+          batchWindowMs: 0,
+          maxAgeMs: 10,
+          retentionCheckIntervalMs: 1,
+          sinkIdleTtlMs: 60_000,
+        });
+        const logger = store.logger("native");
+
+        yield* logger.write({ id: "before-close" }, closedThreadId);
+        yield* store.closeThread(closedThreadId);
+        assert.equal(NodeFS.existsSync(closedPath), true);
+
+        // utimes takes seconds since the epoch.
+        const staleSeconds = (1_800_000_000_000 - 1_000) / 1_000;
+        NodeFS.utimesSync(closedPath, staleSeconds, staleSeconds);
+        yield* TestClock.adjust("20 millis");
+        yield* logger.write({ id: "retention-trigger" }, ThreadId.make("other-thread"));
+        assert.equal(NodeFS.existsSync(closedPath), false);
+
+        // Subsequent writes to the same thread recreate a sink cleanly.
+        yield* logger.write({ id: "after-reopen" }, closedThreadId);
+        assert.equal(NodeFS.existsSync(closedPath), true);
+        assert.include(NodeFS.readFileSync(closedPath, "utf8"), "after-reopen");
         yield* store.close();
       } finally {
         NodeFS.rmSync(tempDir, { recursive: true, force: true });
@@ -824,7 +944,7 @@ describe("EventNdjsonLogger", () => {
 
   it.effect("reports logical provider log writes to resource attribution", () =>
     Effect.gen(function* () {
-      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-log-"));
+      const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-log-"));
       const basePath = NodePath.join(tempDir, "provider-native.ndjson");
 
       try {

@@ -9,9 +9,10 @@
  * which drops the user's opt-in, and its deadline is handled at most once per
  * version. Only the user's own client command arms auto-accept.
  */
+import packageJson from "../../package.json" with { type: "json" };
+import { compareSemverVersions, parseSemver } from "@cp/shared/semver";
 import {
   PROJECT_STATUS_AGENTS_MAX,
-  PROJECT_STATUS_LIMIT,
   PROJECT_STATUS_ANSWER_MAX,
   PROJECT_STATUS_DETAIL_MAX,
   PROJECT_STATUS_LINE_MAX,
@@ -26,8 +27,10 @@ import {
   type OrchestrationThread,
   type OrchestrationMessageSource,
   type ProjectAssistant,
+  type RemoteAgentRecord,
   type ProjectStatus,
   type ProjectStatusDecision,
+  type ProjectStatusUpdate,
   isAutoAcceptArmed,
   isStatusNeedingUser,
   isStatusBoardVisible,
@@ -36,11 +39,13 @@ import {
   statusKindSince,
   isStatusMessageId,
   statusQuestionMessageId,
+  statusLineMessageId,
   statusStateForKind,
   parseStatusReply,
   isStatusRecommendationBody,
   type ThreadId,
-} from "@t3tools/contracts";
+  type MessageId,
+} from "@cp/contracts";
 import type * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -53,7 +58,10 @@ type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.se
 type StatusDeadlineCommand = Extract<OrchestrationCommand, { type: "project.status.deadline" }>;
 type StatusAutomateCommand = Extract<OrchestrationCommand, { type: "project.status.automate" }>;
 type StatusActionCommand = Extract<OrchestrationCommand, { type: "project.status.action" }>;
-type StatusDismissCommand = Extract<OrchestrationCommand, { type: "project.status.dismiss" }>;
+type StatusDismissCommand = Extract<
+  OrchestrationCommand,
+  { type: "project.status.dismiss" | "project.status.expire" }
+>;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
 function invariant(commandType: string, detail: string) {
@@ -73,11 +81,23 @@ function optionalText(value: string | undefined, stored: string | undefined): st
   return trimmed.length === 0 ? undefined : trimmed;
 }
 
+function validStatusUpdate(text: string): boolean {
+  return (
+    text.trim().length > 0 &&
+    text.length <= PROJECT_STATUS_DETAIL_MAX &&
+    [...new Intl.Segmenter("en", { granularity: "sentence" }).segment(text)].length <= 2
+  );
+}
+
 function hasDecisionFields(change: UpsertChange): boolean {
   return (
+    change.questions !== undefined ||
+    change.rank !== undefined ||
+    change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
+    change.secondAnswer !== undefined ||
     change.deadline !== undefined ||
     change.why !== undefined
   );
@@ -87,13 +107,17 @@ function nextDecision(
   change: UpsertChange,
   stored: ProjectStatusDecision | undefined,
   now: string,
+  versionFloor: string | undefined,
 ): { readonly decision: ProjectStatusDecision | undefined } | string {
   // An empty "why" only clears; it never opens or reshapes a decision.
   const setsWhy = change.why !== undefined && change.why.trim().length > 0;
   const touchesDecision =
+    change.rank !== undefined ||
+    change.blocking !== undefined ||
     change.question !== undefined ||
     change.recommendation !== undefined ||
     change.answer !== undefined ||
+    change.secondAnswer !== undefined ||
     setsWhy ||
     change.deadline !== undefined;
   if (change.clearDecision === true) {
@@ -127,6 +151,11 @@ function nextDecision(
   const reworded =
     (change.question !== undefined && change.question !== stored?.question) ||
     (change.recommendation !== undefined && change.recommendation !== stored?.recommendation);
+  const blocking = change.blocking ?? (!reworded && stored?.blocking);
+  const secondAnswer = optionalText(
+    change.secondAnswer,
+    reworded ? undefined : stored?.secondAnswer,
+  );
   const answer = change.answer ?? (reworded ? undefined : stored?.answer);
   // The why explains one recommendation; a reworded decision needs its own.
   const why = optionalText(change.why, reworded ? undefined : stored?.why);
@@ -138,10 +167,18 @@ function nextDecision(
     stored.question === question &&
     stored.recommendation === recommendation &&
     stored.answer === answer &&
+    stored.secondAnswer === secondAnswer &&
     stored.deadline === deadline
   ) {
-    const { why: _why, ...rest } = stored;
-    return { decision: why !== undefined ? { ...rest, why } : rest };
+    const { why: _why, blocking: _blocking, ...rest } = stored;
+    return {
+      decision: {
+        ...rest,
+        ...(change.rank ? { rank: change.rank } : {}),
+        ...(blocking ? { blocking } : {}),
+        ...(why !== undefined ? { why } : {}),
+      },
+    };
   }
   // Every new version carries a short answer label for its button; records
   // from before labels existed keep working until the question is re-asked.
@@ -156,10 +193,13 @@ function nextDecision(
     decision: {
       question,
       recommendation,
+      ...(change.rank ? { rank: change.rank } : {}),
       answer,
+      ...(secondAnswer ? { secondAnswer } : {}),
       ...(why !== undefined ? { why } : {}),
       ...(liveDeadline !== undefined ? { deadline: liveDeadline } : {}),
-      openedAt: nextStatusVersion(stored?.openedAt, now),
+      ...(blocking ? { blocking } : {}),
+      openedAt: nextStatusVersion(versionFloor, now),
     },
   };
 }
@@ -172,11 +212,59 @@ function nextStatusVersion(prior: string | undefined, now: string): string {
   return Date.parse(now) > previous ? now : DateTime.formatIso(DateTime.makeUnsafe(previous + 1));
 }
 
+function latestVersion(...versions: Array<string | undefined>) {
+  return versions.reduce<string | undefined>(
+    (latest, value) =>
+      value && (!latest || Date.parse(value) > Date.parse(latest)) ? value : latest,
+    undefined,
+  );
+}
+
+function rowVersion(status: ProjectStatus | undefined) {
+  return latestVersion(
+    status?.updatedAt,
+    status?.decision?.openedAt,
+    ...(status?.questions ?? []).map((q) => q.openedAt),
+  );
+}
+
+// The fork releases successive patches. Bind that plan on entry only. Never
+// infer a target for an existing, unversioned deployment during a sweep.
+export function plannedRelease(version: string) {
+  const parts = /^(\d+\.\d+\.)(\d+)$/.exec(version);
+  if (!parts || !Number.isSafeInteger(Number(parts[2]) + 1)) return;
+  return parts[1] + String(Number(parts[2]) + 1);
+}
+
+/** True when `version` includes `target`. An unreadable version never does. */
+export function includesRelease(version: string, target: string) {
+  return (
+    /^\d+\.\d+\.\d+$/.test(target) &&
+    parseSemver(version) !== null &&
+    compareSemverVersions(version, target) >= 0
+  );
+}
+
+/** Work finished after its automatic target went live ships in the next release instead. */
+function releaseWhenDone(status: ProjectStatus | undefined) {
+  const target = status?.deployVersion;
+  return target && !status.deployVersionExplicit && includesRelease(packageJson.version, target)
+    ? (plannedRelease(packageJson.version) ?? target)
+    : target;
+}
+
+function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
+  return (
+    !outcomes || (outcomes.at(-2)?.label === "Tested" && outcomes.at(-1)?.label === "In the build")
+  );
+}
+
 /** The record one upsert produces, or why it is refused. */
 export type StatusPlacement = {
   readonly threadId: string;
   readonly homeProjectId: string;
-  readonly creatorThreadId: string;
+  readonly statusOwnerId: string | null;
+  readonly state: RemoteAgentRecord["state"];
 };
 export function applyStatusUpsert(input: {
   readonly readModel: OrchestrationReadModel;
@@ -208,6 +296,7 @@ export function applyStatusUpsert(input: {
     tooLong("The summary", change.summary, PROJECT_STATUS_SUMMARY_MAX) ??
     tooLong("The detail", change.detail?.trim(), PROJECT_STATUS_DETAIL_MAX) ??
     tooLong("The question", change.question, PROJECT_STATUS_QUESTION_MAX) ??
+    tooLong("The second answer label", change.secondAnswer, PROJECT_STATUS_ANSWER_MAX) ??
     tooLong("The answer label", change.answer, PROJECT_STATUS_ANSWER_MAX) ??
     tooLong("The recommendation", change.recommendation, PROJECT_STATUS_LINE_MAX) ??
     tooLong("The why", change.why?.trim(), PROJECT_STATUS_WHY_MAX);
@@ -233,9 +322,14 @@ export function applyStatusUpsert(input: {
               (record) =>
                 record.threadId === threadId &&
                 record.homeProjectId === input.projectId &&
-                record.creatorThreadId === project?.assistant?.coordinatorThreadId,
+                // Lost placements remain on historical rows after unlink.
+                record.state !== "lost" &&
+                record.statusOwnerId != null &&
+                record.statusOwnerId === project?.assistant?.coordinatorThreadId,
             )
-          : thread.projectId !== input.projectId || thread.deletedAt !== null
+          : thread.projectId !== input.projectId ||
+            thread.deletedAt !== null ||
+            input.placements?.some((record) => record.threadId === threadId)
       ) {
         return `'${threadId}' is not a thread in this Project.`;
       }
@@ -243,8 +337,43 @@ export function applyStatusUpsert(input: {
     agents = unique.length > 0 ? (unique as ThreadId[]) : undefined;
   }
 
-  const explicit = change.statusKind;
+  const outcomes = change.outcomes ?? stored?.outcomes;
+  const nextDeploy =
+    change.nextDeploy ??
+    (change.deployVersion ||
+    (change.outcomes && hasDeployOutcomes(change.outcomes) && stored?.nextDeploy === undefined)
+      ? true
+      : stored?.nextDeploy);
+  if (
+    outcomes &&
+    (outcomes.length < 3 ||
+      outcomes.length > 6 ||
+      new Set(outcomes.map((o) => o.label)).size !== outcomes.length ||
+      outcomes.some((o) => !o.label.trim() || o.label.length > PROJECT_STATUS_TITLE_MAX))
+  ) {
+    return "Use three to six distinct outcomes with short labels.";
+  }
+  if (
+    change.deployVersion !== undefined &&
+    (!nextDeploy || !/^\d+\.\d+\.\d+$/.test(change.deployVersion))
+  )
+    return "Use an exact x.y.z server version on Next deploy only.";
+  if (nextDeploy && !hasDeployOutcomes(outcomes))
+    return "Next deploy outcomes must end with Tested and In the build.";
+  if (change.update !== undefined && !validStatusUpdate(change.update))
+    return "An update needs one or two sentences of at most 600 characters total.";
+  const explicit =
+    change.statusKind ??
+    (stored && !change.state && !change.clearDecision && !hasDecisionFields(change)
+      ? statusKindOf(stored)
+      : undefined);
   const priorKind = stored && statusKindOf(stored);
+  if (
+    change.confirmAnswer &&
+    (hasDecisionFields(change) || change.clearDecision || (explicit && explicit !== priorKind))
+  ) {
+    return "Confirm an answer without changing the question or workstream stage.";
+  }
   if (explicit && explicit !== "decide" && hasDecisionFields(change)) {
     return "Questions, recommendations and deadlines belong on a decide row.";
   }
@@ -252,12 +381,76 @@ export function applyStatusUpsert(input: {
     return "action and url belong on a your-move row.";
   if (explicit !== "waiting" && change.waitingOn !== undefined)
     return "waitingOn belongs on a waiting row.";
-  const decided =
-    explicit && explicit !== "decide"
+  const versionFloor = latestVersion(rowVersion(stored), project?.assistant?.removedStatusVersion);
+  let questions = stored?.questions;
+  if (change.questions) {
+    const { questions: incoming, ...single } = change;
+    if (
+      !incoming.length ||
+      incoming.length > 50 ||
+      hasDecisionFields(single) ||
+      change.clearDecision
+    )
+      return "Send a nonempty question list without single decision fields.";
+    const prior = questions ?? (stored?.decision ? [stored.decision] : []);
+    let version = versionFloor;
+    const batch: ProjectStatusDecision[] = [];
+    for (const item of incoming) {
+      if (
+        batch.some((q) => q.question === item.question) ||
+        !item.question.trim() ||
+        !item.answer.trim() ||
+        !item.recommendation.trim() ||
+        item.question.length > PROJECT_STATUS_QUESTION_MAX ||
+        item.answer.length > PROJECT_STATUS_ANSWER_MAX ||
+        item.recommendation.length > PROJECT_STATUS_LINE_MAX
+      )
+        return "Each question needs distinct wording, a recommendation and a short answer.";
+      const saved = prior.find(
+        (q) =>
+          q.question === item.question &&
+          q.recommendation === item.recommendation &&
+          q.answer === item.answer,
+      );
+      if (saved) batch.push({ ...saved, ...item });
+      else {
+        version = nextStatusVersion(version, now);
+        batch.push({ ...item, openedAt: version });
+      }
+    }
+    questions = batch;
+  } else if (change.clearDecision || (explicit && explicit !== "decide")) {
+    questions = change.clearDecision
+      ? undefined
+      : (questions ?? (stored?.decision ? [stored.decision] : [])).filter((q) => q.answeredAt);
+    if (!questions?.length) questions = undefined;
+  } else if (questions && !stored?.decision && hasDecisionFields(change)) {
+    questions = undefined;
+  } else if (questions && hasDecisionFields(change)) {
+    return "Edit the question list together.";
+  }
+  const decided = change.questions
+    ? { decision: currentQuestion(questions!) }
+    : explicit && explicit !== "decide"
       ? { decision: undefined }
-      : nextDecision(change, stored?.decision, now);
+      : nextDecision(change, stored?.decision, now, versionFloor);
   if (typeof decided === "string") return decided;
-  const { decision } = decided;
+  let { decision } = decided;
+  if (change.confirmAnswer) {
+    const { messageId, openedAt } = change.confirmAnswer;
+    const target = questions?.find((q) => q.openedAt === openedAt) ?? decision;
+    if (
+      !target ||
+      target.openedAt !== openedAt ||
+      target.answerMessageId !== messageId ||
+      (!target.answeredAt && !target.heldAt)
+    )
+      return "Review the current answer before confirming receipt.";
+    const confirmed = { ...target, confirmedAt: target.confirmedAt ?? now };
+    if (decision?.openedAt === openedAt) decision = confirmed;
+    questions = questions?.map((q) => (q.openedAt === openedAt ? confirmed : q));
+  }
+
   const requested = change.state ?? stored?.state ?? "working";
   // A question always waits on the user; clearing one moves the row on unless told otherwise.
   const legacyState =
@@ -283,6 +476,11 @@ export function applyStatusUpsert(input: {
       : undefined;
   if (url && (!URL.canParse(url) || !["https:", "http:"].includes(new URL(url).protocol)))
     return "Your move links must use an absolute http or https URL.";
+  if (kind !== "waiting" && change.signal !== undefined) return "signal belongs on a waiting row.";
+  const signal =
+    kind === "waiting" && change.signal !== "clear"
+      ? (change.signal ?? (priorKind === kind ? stored?.signal : undefined))
+      : undefined;
   const waitingOn =
     kind === "waiting"
       ? (change.waitingOn ?? (priorKind === kind ? stored?.waitingOn : undefined))
@@ -305,13 +503,27 @@ export function applyStatusUpsert(input: {
   // active work shows it again, so new work or a new question is never hidden.
   const dismissedAt = state === "done" ? stored?.dismissedAt : undefined;
   const doneAt =
-    state === "done"
-      ? stored?.state === "done"
-        ? (stored.doneAt ?? stored.updatedAt)
-        : now
-      : undefined;
+    state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
+  const entering =
+    nextDeploy && (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
+  const deployVersion = nextDeploy
+    ? (change.deployVersion ??
+      (entering
+        ? plannedRelease(packageJson.version)
+        : state === "done" && stored?.state !== "done"
+          ? releaseWhenDone(stored)
+          : stored?.deployVersion))
+    : undefined;
+  const deployVersionExplicit =
+    nextDeploy &&
+    (change.deployVersion !== undefined || (!entering && stored?.deployVersionExplicit));
   const next: ProjectStatus = {
+    ...(deployVersion ? { deployVersion } : {}),
+    ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
+    ...(questions ? { questions } : {}),
+    ...(nextDeploy !== undefined ? { nextDeploy } : {}),
+    ...(outcomes ? { outcomes } : {}),
     kind,
     kindSince,
     ...(scheduleId !== undefined ? { scheduleId } : {}),
@@ -320,6 +532,7 @@ export function applyStatusUpsert(input: {
       : {}),
     ...(action !== undefined ? { action } : {}),
     ...(url !== undefined ? { url } : {}),
+    ...(signal ? { signal } : {}),
     ...(waitingOn !== undefined ? { waitingOn } : {}),
     ...(doneAt !== undefined ? { doneAt } : {}),
     ...(pinned !== undefined ? { pinned } : {}),
@@ -330,17 +543,34 @@ export function applyStatusUpsert(input: {
     ...(detail !== undefined ? { detail } : {}),
     ...(agents !== undefined ? { agents } : {}),
     ...(decision !== undefined ? { decision } : {}),
-    updatedAt: now,
+    updatedAt: latestVersion(
+      nextStatusVersion(rowVersion(stored), now),
+      decision?.openedAt,
+      ...(questions ?? []).map((q) => q.openedAt),
+    )!,
     ...(dismissedAt !== undefined ? { dismissedAt } : {}),
   };
-  if (
-    (!stored || !isStatusBoardVisible(stored)) &&
-    isStatusBoardVisible(next) &&
-    statuses.filter(isStatusBoardVisible).length >= PROJECT_STATUS_LIMIT
-  ) {
-    return `A Project has at most ${PROJECT_STATUS_LIMIT} workstreams on its visible board. Mark finished work done first.`;
-  }
-  return next;
+  return syncQuestion(next);
+}
+
+function currentQuestion(questions: readonly ProjectStatusDecision[]) {
+  const priority = { deploy: 0, irreversible: 1, normal: 2 };
+  return (
+    questions
+      .filter((q) => !q.answeredAt)
+      .sort(
+        (a, b) =>
+          priority[a.rank ?? "normal"] - priority[b.rank ?? "normal"] ||
+          Date.parse(a.openedAt) - Date.parse(b.openedAt),
+      )[0] ?? questions.at(-1)
+  );
+}
+
+function syncQuestion(status: ProjectStatus): ProjectStatus {
+  const { questions, decision } = status;
+  if (!questions || !decision) return status;
+  const updated = questions.map((q) => (q.openedAt === decision.openedAt ? decision : q));
+  return { ...status, questions: updated, decision: currentQuestion(updated) };
 }
 
 function statusEvent(
@@ -352,6 +582,7 @@ function statusEvent(
     | StatusActionCommand,
   statusId: string,
   status: ProjectStatus | null,
+  update?: ProjectStatusUpdate,
 ) {
   return Effect.map(
     withEventBase({
@@ -363,7 +594,12 @@ function statusEvent(
     (base): PlannedOrchestrationEvent => ({
       ...base,
       type: "project.status-updated" as const,
-      payload: { projectId: command.projectId, statusId, status },
+      payload: {
+        projectId: command.projectId,
+        statusId,
+        status: update?.actor === "status-model" ? status : status && syncQuestion(status),
+        ...(update ? { update } : {}),
+      },
     }),
   );
 }
@@ -394,7 +630,10 @@ export const STATUS_DECISION_OWNER_ONLY =
 export function requestsStatusDecision(change: StatusSetCommand["change"]): boolean {
   return (
     change.kind === "upsert" &&
-    (change.statusKind === "decide" || hasDecisionFields(change) || change.clearDecision === true)
+    (change.statusKind === "decide" ||
+      change.confirmAnswer !== undefined ||
+      hasDecisionFields(change) ||
+      change.clearDecision === true)
   );
 }
 
@@ -425,18 +664,71 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     actor.deletedAt === null &&
     actor.archivedAt === null &&
     actor.settledAt == null;
-  const owner = local && agentManagerRole(project, actor) === "coordinator";
+  const model = command.actor === "status-model";
+  const owner = !model && local && agentManagerRole(project, actor) === "coordinator";
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
+  if (!owner && change.kind === "upsert" && change.deployVersion !== undefined)
+    return yield* invariant(
+      command.type,
+      "Only the owning coordinator can set a deployment version.",
+    );
   if (!owner) {
+    // A history entry must not advance the revision or change an outstanding request.
+    const action = stored && statusKindOf(stored) === "your-move";
+    if (
+      model &&
+      stored &&
+      (action ||
+        stored.questions?.some((q) => !q.answeredAt) ||
+        (stored.decision && !stored.decision.answeredAt)) &&
+      command.actorThreadId === undefined &&
+      command.remoteActor === undefined &&
+      command.expectedRevision === stored.updatedAt &&
+      change.kind === "upsert" &&
+      change.update !== undefined &&
+      validStatusUpdate(change.update) &&
+      Object.keys(change).every((key) => key === "kind" || key === "id" || key === "update")
+    ) {
+      return yield* statusEvent(command, stored.id, stored, {
+        actor: "status-model",
+        at: command.createdAt,
+        text: change.update,
+      });
+    }
     // Check the current row before removal or a change of kind can discard it.
     if (
-      stored?.decision !== undefined ||
-      stored?.kind === "decide" ||
+      stored?.questions?.some((question) => !question.answeredAt) ||
+      (stored?.decision !== undefined && (!model || !stored.decision.answeredAt)) ||
+      (stored?.kind === "decide" && (!model || !stored.decision?.answeredAt)) ||
       requestsStatusDecision(change)
     ) {
       return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
+    }
+    if (
+      !model &&
+      (change.kind === "upsert"
+        ? change.nextDeploy !== undefined || change.outcomes !== undefined
+        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined)
+    ) {
+      return yield* invariant(
+        command.type,
+        "Only the owning Project coordinator can set deployment membership or outcomes.",
+      );
+    }
+    if (
+      action ||
+      (change.kind === "upsert" &&
+        (change.statusKind === "your-move" ||
+          change.state === "needs-you" ||
+          change.action !== undefined ||
+          change.url !== undefined))
+    ) {
+      return yield* invariant(
+        command.type,
+        "Only the owning Project coordinator can change a user action.",
+      );
     }
     const actorProject = local
       ? readModel.projects.find((entry) => entry.id === actor.projectId)
@@ -444,10 +736,34 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     const assistant =
       local && actorProject?.deletedAt === null && isAssistantChannel(actorProject, actor);
     const remoteAssistant =
-      command.remoteActor?.threadId === command.actorThreadId &&
+      command.remoteActor !== undefined &&
+      command.remoteActor.threadId === command.actorThreadId &&
       actor === undefined &&
       project.assistant.scope !== "global";
-    if (!assistant && !remoteAssistant) {
+    if (model) {
+      if (command.expectedRevision !== (stored?.updatedAt ?? null))
+        return yield* invariant(command.type, "The workstream changed during this update.");
+      const allowed = new Set([
+        "kind",
+        "id",
+        "title",
+        "summary",
+        "update",
+        "statusKind",
+        "waitingOn",
+        "signal",
+      ]);
+      if (
+        command.actorThreadId !== undefined ||
+        command.remoteActor ||
+        change.kind !== "upsert" ||
+        Object.keys(change).some((key) => !allowed.has(key))
+      )
+        return yield* invariant(
+          command.type,
+          "The status model cannot change outcomes or other coordinator fields.",
+        );
+    } else if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
       return yield* invariant(
         command.type,
         "Only the Project's coordinator or the user's Assistant can write Status.",
@@ -469,8 +785,27 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     now: command.createdAt,
   });
   if (typeof next === "string") return yield* invariant(command.type, next);
-  return yield* statusEvent(command, change.id, next);
+  const text = change.update ?? (change.summary !== stored?.summary ? change.summary : undefined);
+  return yield* statusEvent(
+    command,
+    change.id,
+    next,
+    text
+      ? {
+          text,
+          at: command.createdAt,
+          actor: model ? "status-model" : owner ? "coordinator" : "assistant",
+        }
+      : undefined,
+  );
 });
+
+/** Undefined keeps the row, null expires by age, a version requires fresh fleet evidence. */
+export function statusExpiry(status: ProjectStatus, now: number) {
+  if (status.state !== "done" || status.scheduleId || status.dismissedAt) return undefined;
+  if (status.nextDeploy) return status.deployVersion;
+  return now - Date.parse(statusKindSince(status)) >= 86_400_000 ? null : undefined;
+}
 
 /**
  * `project.status.dismiss`: the user checks a finished row off, or undoes it.
@@ -492,6 +827,26 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       : undefined;
   if (status === undefined) {
     return yield* invariant(command.type, "That workstream is no longer on the board.");
+  }
+  if (command.type === "project.status.expire") {
+    if (
+      status.updatedAt !== command.updatedAt ||
+      statusExpiry(status, Date.parse(command.createdAt)) !== command.deployVersion
+    ) {
+      return yield* invariant(command.type, "This workstream is no longer due for dismissal.");
+    }
+    return yield* statusEvent(
+      command,
+      status.id,
+      { ...status, dismissedAt: command.createdAt },
+      {
+        actor: "status-model",
+        at: command.createdAt,
+        text: command.deployVersion
+          ? "Cleared after the release was running on every machine."
+          : "Cleared 24 hours after completion.",
+      },
+    );
   }
   if (command.dismissed) {
     if (status.dismissedAt !== undefined) {
@@ -561,7 +916,8 @@ export const decideStatusAutomate = Effect.fn("decideStatusAutomate")(function* 
   const { status, decision } = found;
   if (
     command.enabled &&
-    (decision.deadline === undefined ||
+    (decision.heldAt !== undefined ||
+      decision.deadline === undefined ||
       Date.parse(decision.deadline) <= Date.parse(command.createdAt))
   ) {
     return yield* invariant(command.type, "This decision has no deadline still ahead to act at.");
@@ -587,7 +943,8 @@ export function requireOpenStatusQuestion(
   const id = command.message.messageId;
   if (!isStatusMessageId(id)) return Effect.void;
   const questionId = id.match(/:question:([\da-f-]{36})$/i)?.[1];
-  if (questionId === undefined) return Effect.void;
+  const lineId = id.match(/:line:([\da-f-]{36})$/i)?.[1];
+  if (questionId === undefined && lineId === undefined) return Effect.void;
   const project = readModel.projects.find((p) => p.id === thread.projectId && p.deletedAt === null);
   const board = project?.assistant;
   const ref = parseStatusReply(command.message.text);
@@ -601,10 +958,16 @@ export function requireOpenStatusQuestion(
     thread.deletedAt === null &&
     thread.archivedAt === null &&
     row &&
-    isStatusNeedingUser(row) &&
-    ["decide", "your-move"].includes(statusKindOf(row)) &&
     ref?.revision === undefined &&
-    id === statusQuestionMessageId(project.id, row.id, questionId)
+    (lineId
+      ? !board.retiredAt &&
+        !row.dismissedAt &&
+        !row.scheduleId &&
+        id === statusLineMessageId(project.id, row.id, lineId)
+      : questionId &&
+        isStatusNeedingUser(row) &&
+        ["decide", "your-move"].includes(statusKindOf(row)) &&
+        id === statusQuestionMessageId(project.id, row.id, questionId))
   )
     return Effect.void;
   return Effect.fail(
@@ -623,7 +986,11 @@ export function requireOpenStatusQuestion(
 export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   readModel: OrchestrationReadModel,
   input: {
+    readonly hold?: boolean;
+    /** A single user message can answer a subset of the displayed versions. */
+    readonly answers?: readonly { openedAt: string; response: string }[];
     readonly threadId: ThreadId;
+    readonly messageId: MessageId;
     readonly text: string;
     readonly source?: OrchestrationMessageSource | undefined;
     readonly commandId: OrchestrationCommand["commandId"];
@@ -631,7 +998,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   },
 ): Effect.fn.Return<
   ReadonlyArray<PlannedOrchestrationEvent>,
-  PlatformError.PlatformError,
+  PlatformError.PlatformError | OrchestrationCommandInvariantError,
   Crypto.Crypto
 > {
   if (input.source?.kind === "agent") return [];
@@ -648,6 +1015,24 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
       : entry.title.toLowerCase() === folded,
   );
   const decision = status?.decision;
+  // A deck reply names an exact question. A stale reply must not become a
+  // normal provider turn after another device has already answered it.
+  if (
+    reply.statusId &&
+    reply.revision !== undefined &&
+    readModel.threads.some((t) => t.id === input.threadId && t.quietThread) &&
+    (!project ||
+      project.assistant?.archivedAt != null ||
+      !status ||
+      !decision ||
+      !isStatusNeedingUser(status) ||
+      reply.revision !== Date.parse(decision.openedAt))
+  ) {
+    return yield* invariant(
+      "thread.turn.start",
+      "This question changed or was answered. Review the current question before sending.",
+    );
+  }
   if (project === undefined || status === undefined || decision === undefined) return [];
   // Only a question the user can see waiting on them is answerable; a record
   // that somehow holds a decision in another state never is.
@@ -655,6 +1040,49 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
   // An id-tagged reply answers only the question version the user saw: a reply
   // started before the question existed, or to an earlier wording, does not.
   if (reply.statusId !== undefined && reply.revision !== Date.parse(decision.openedAt)) return [];
+  const answer = (question: ProjectStatusDecision, body: string): ProjectStatusDecision => {
+    const { heldAt: _held, confirmedAt: _confirmed, autoAccept: _optIn, ...unheld } = question;
+    if (input.hold) return { ...unheld, heldAt: input.createdAt, answerMessageId: input.messageId };
+    return {
+      ...unheld,
+      ...((status.questions || input.answers) && body.trim() ? { response: body.trim() } : {}),
+      answeredAt: input.createdAt,
+      answerMessageId: input.messageId,
+      ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
+      answeredWith:
+        reply.statusId !== undefined && isStatusRecommendationBody(body, question)
+          ? "recommendation"
+          : "reply",
+    };
+  };
+  let updated: ProjectStatus;
+  if (input.answers) {
+    const versions = status.questions ?? [decision];
+    const answers = new Map(input.answers.map((a) => [a.openedAt, a.response.trim()]));
+    if (
+      project.assistant?.retiredAt != null ||
+      !reply.statusId ||
+      input.hold ||
+      !answers.size ||
+      answers.size !== input.answers.length ||
+      input.answers.some(
+        (a) =>
+          !a.response.trim() || !versions.some((q) => q.openedAt === a.openedAt && !q.answeredAt),
+      )
+    ) {
+      return yield* invariant(
+        "thread.turn.start",
+        "Review the current questions before answering.",
+      );
+    }
+    const questions = versions.map((q) => {
+      const body = answers.get(q.openedAt);
+      return body ? answer(q, body) : q;
+    });
+    updated = { ...status, questions, decision: currentQuestion(questions) };
+  } else {
+    updated = syncQuestion({ ...status, decision: answer(decision, reply.body) });
+  }
   const base = yield* withEventBase({
     aggregateKind: "project",
     aggregateId: project.id,
@@ -668,20 +1096,7 @@ export const statusReplyEvents = Effect.fn("statusReplyEvents")(function* (
       payload: {
         projectId: project.id,
         statusId: status.id,
-        status: {
-          ...status,
-          decision: {
-            ...decision,
-            answeredAt: input.createdAt,
-            ...(input.source?.kind === "remote-user" ? { answerSource: input.source } : {}),
-            // The one-tap answer (or a notification's) sends exactly this body;
-            // anything else is the user's own words.
-            answeredWith:
-              reply.statusId !== undefined && isStatusRecommendationBody(reply.body, decision)
-                ? ("recommendation" as const)
-                : ("reply" as const),
-          },
-        },
+        status: { ...updated, updatedAt: nextStatusVersion(status.updatedAt, input.createdAt) },
       },
     },
   ];
@@ -705,7 +1120,7 @@ export function withoutLapsedOptIns(
       return status;
     }
     const { autoAccept: _lapsed, ...rest } = decision;
-    return { ...status, decision: rest };
+    return syncQuestion({ ...status, decision: rest });
   });
 }
 
@@ -724,7 +1139,18 @@ export function withStatus(
         ? stored.map((entry) => (entry.id === statusId ? normalized : entry))
         : [...stored, normalized];
   const { statuses: _statuses, ...marker } = assistant;
-  return next.length > 0 ? { ...marker, statuses: next } : marker;
+  const removedStatusVersion =
+    normalized === null
+      ? latestVersion(
+          marker.removedStatusVersion,
+          rowVersion(stored.find((entry) => entry.id === statusId)),
+        )
+      : marker.removedStatusVersion;
+  return {
+    ...marker,
+    ...(removedStatusVersion ? { removedStatusVersion } : {}),
+    ...(next.length ? { statuses: next } : {}),
+  };
 }
 
 /** Recheck the user's observed action version in the serialized command queue. */
@@ -745,9 +1171,37 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   ) {
     return yield* invariant(command.type, "This workstream is no longer available.");
   }
+  if (command.action === "next-deploy" || command.action === "everything-else") {
+    if (command.action === "next-deploy" && !hasDeployOutcomes(status.outcomes))
+      return yield* invariant(
+        command.type,
+        "Next deploy outcomes must end with Tested and In the build.",
+      );
+    if (status.updatedAt !== command.version || marker.retiredAt != null)
+      return yield* invariant(command.type, "Refresh the workstream before moving it.");
+    const { deployVersion, deployVersionExplicit, ...rest } = status;
+    const planned =
+      command.action === "next-deploy" ? plannedRelease(packageJson.version) : undefined;
+    const target =
+      command.action === "next-deploy" && status.nextDeploy
+        ? {
+            ...(deployVersion ? { deployVersion } : {}),
+            ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
+          }
+        : planned
+          ? { deployVersion: planned }
+          : {};
+    return yield* statusEvent(command, status.id, {
+      ...rest,
+      ...target,
+      nextDeploy: command.action === "next-deploy",
+      updatedAt: nextStatusVersion(status.updatedAt, command.createdAt),
+    });
+  }
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
+    // Undo keeps the target. Marking it done again moves a target that has since shipped.
     const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
@@ -775,8 +1229,10 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "task-added" && !status.taskId) {
     return yield* invariant(command.type, "Reserve the task before marking it added.");
   }
+  const deployVersion = releaseWhenDone(status);
   return yield* statusEvent(command, status.id, {
     ...status,
+    ...(deployVersion ? { deployVersion } : {}),
     ...(command.action === "done"
       ? { userDoneFrom: command.version }
       : { taskAddedFrom: command.version }),

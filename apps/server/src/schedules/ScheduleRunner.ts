@@ -33,14 +33,14 @@ import {
   type ProjectScheduleRun,
   type SchedulesRunResult,
   type ThreadId,
-} from "@t3tools/contracts";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+} from "@cp/contracts";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import {
   BUSY_HOLD_MS,
   HOLD_RECHECK_MS,
   LATE_LIMIT_MS,
   scheduleSlotAt,
-} from "@t3tools/shared/schedules";
+} from "@cp/shared/schedules";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -191,6 +191,7 @@ export class ScheduleRunner extends Context.Service<
       scheduleId: string,
     ) => Effect.Effect<SchedulesRunResult, ScheduleUnavailableError>;
     /** Runs waiting for a busy target, per schedule id. */
+    readonly hasHeldRuns?: () => boolean;
     readonly holds: (
       projectId: ProjectId,
     ) => Effect.Effect<Readonly<Record<string, { readonly since: string }>>>;
@@ -387,6 +388,7 @@ export const make = Effect.gen(function* () {
             outcome: "missed",
             reason: "not-home",
             threadId,
+            ...(home.machine === undefined ? {} : { machine: home.machine }),
           });
           return "missed" as const;
         }
@@ -816,6 +818,7 @@ export const make = Effect.gen(function* () {
     start,
     requestFire,
     runNow,
+    hasHeldRuns: () => holds.size > 0,
     holds: heldRuns,
     drain,
   } satisfies ScheduleRunner["Service"];

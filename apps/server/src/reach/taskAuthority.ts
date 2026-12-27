@@ -30,7 +30,7 @@
  *
  * @module taskAuthority
  */
-import type { ExecutionEnvironmentDescriptor, TaskAuthorityStatus } from "@t3tools/contracts";
+import type { ExecutionEnvironmentDescriptor, TaskAuthorityStatus } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
@@ -469,7 +469,14 @@ export function noteAssistantHost(machineId: string, answer: AssistantAnswer): v
 }
 
 /** Whether this machine is the Assistant's home right now, or why that is not confirmed. */
-export type HomeCheck = { readonly ok: true } | { readonly ok: false; readonly detail: string };
+export type HomeCheck =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly detail: string;
+      /** The linked machine that also runs the Assistant, when one answered that it does. */
+      readonly machine?: string;
+    };
 
 let homeCheck: Effect.Effect<HomeCheck> = Effect.succeed({ ok: true });
 

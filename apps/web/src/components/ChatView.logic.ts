@@ -1,3 +1,4 @@
+import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   type AssetCreateUrlInput,
@@ -18,19 +19,15 @@ import {
   type ThreadId,
   type ThreadLinkedPullRequest,
   type TurnId,
-} from "@t3tools/contracts";
-import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
-import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
-import {
-  squashAtomCommandFailure,
-  type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
-import { videoMimeType } from "@t3tools/shared/video";
+} from "@cp/contracts";
+import { resolveAssetUrl } from "@cp/client-runtime/state/assets";
+import { squashAtomCommandFailure, type AtomCommandResult } from "@cp/client-runtime/state/runtime";
+import { videoMimeType } from "@cp/shared/video";
 import {
   appendCodexArtifactTemplateUsePrompt,
   codexArtifactTemplateUsePrompt,
   type CodexArtifactTemplate,
-} from "@t3tools/client-runtime/codex-artifact-templates";
+} from "@cp/client-runtime/codex-artifact-templates";
 import {
   type ChatMessage,
   isImageAttachment,
@@ -39,7 +36,13 @@ import {
   type ThreadShell,
   type TurnDiffSummary,
 } from "../types";
-import { type ComposerImageAttachment, type DraftThreadState } from "../composerDraftStore";
+import { useQueuedMessageStore, type QueuedComposerMessage } from "../queuedMessageStore";
+import {
+  composerDraftHasUserContent,
+  type ComposerImageAttachment,
+  type ComposerThreadDraftState,
+  type DraftThreadState,
+} from "../composerDraftStore";
 import * as Schema from "effect/Schema";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
@@ -59,9 +62,10 @@ import {
 } from "../providerInstances";
 
 export const LAST_INVOKED_SCRIPT_BY_PROJECT_KEY = "t3code:last-invoked-script-by-project";
-export const MAX_HIDDEN_MOUNTED_TERMINAL_THREADS = 10;
+export const MAX_HIDDEN_MOUNTED_TERMINAL_THREADS = 3;
 export const MAX_HIDDEN_MOUNTED_PREVIEW_THREADS = 3;
-export const ENVIRONMENT_RECONNECT_WARNING_GRACE_MS = 2_000;
+// Loading-Flow: a connection back within 5 seconds shows nothing.
+export const ENVIRONMENT_RECONNECT_WARNING_GRACE_MS = 5_000;
 
 export const LastInvokedScriptByProjectSchema = Schema.Record(ProjectId, Schema.String);
 
@@ -258,7 +262,7 @@ export function toolGroupConsumesUpwardNavigation(target: EventTarget | null): b
 export {
   findRecordedWorktreeSetup,
   resolveVisibleWorktreeSetup,
-} from "@t3tools/client-runtime/worktree-setup";
+} from "@cp/client-runtime/worktree-setup";
 
 export function resolveDraftHeroState(input: {
   isLocalDraftThread: boolean;
@@ -362,15 +366,6 @@ export function resetHeldThreadTimeline(): void {
   lastReadyThreadKey = null;
 }
 
-export function threadKeysShareEnvironment(left: string | null, right: string | null): boolean {
-  if (left === null || right === null) {
-    return false;
-  }
-  const leftRef = parseScopedThreadKey(left);
-  const rightRef = parseScopedThreadKey(right);
-  return leftRef !== null && rightRef !== null && leftRef.environmentId === rightRef.environmentId;
-}
-
 /** True while we still paint another thread's last snapshot. */
 export function isPaintOnlyThreadTimeline(
   displayThreadKey: string | null,
@@ -381,12 +376,15 @@ export function isPaintOnlyThreadTimeline(
   );
 }
 
+/**
+ * What the chat paints for the open thread: its entries, or the ones it last
+ * showed while it loads. Never another thread's.
+ */
 export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input: {
   loading: boolean;
   activeThreadKey: string | null;
   nextEntries: T;
   rememberedForActive?: T | null;
-  lastReady?: HeldThreadTimeline<T> | null;
 }): { entries: T; displayThreadKey: string | null } {
   if (input.nextEntries.length > 0) {
     return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
@@ -398,17 +396,6 @@ export function resolveThreadSwitchTimeline<T extends readonly unknown[]>(input:
     return { entries: rememberedForActive, displayThreadKey: input.activeThreadKey };
   }
 
-  const lastReady = input.lastReady ?? peekHeldThreadTimeline<T>();
-  if (
-    input.loading &&
-    lastReady !== null &&
-    lastReady.threadKey !== null &&
-    lastReady.threadKey !== input.activeThreadKey &&
-    lastReady.entries.length > 0 &&
-    threadKeysShareEnvironment(lastReady.threadKey, input.activeThreadKey)
-  ) {
-    return { entries: lastReady.entries, displayThreadKey: lastReady.threadKey };
-  }
   return { entries: input.nextEntries, displayThreadKey: input.activeThreadKey };
 }
 
@@ -431,6 +418,103 @@ export function resolveDraftPromotionNavigationTarget(input: {
   const messagePersisted =
     input.serverThread?.messages.some((message) => message.role === "user") ?? false;
   return turnStarted || startupStopped || messagePersisted ? input.serverThreadRef : null;
+}
+
+export type ChatConnectionNotice =
+  | { readonly kind: "reconnecting"; readonly text: string; readonly machine: string }
+  | { readonly kind: "unreachable"; readonly text: string }
+  | { readonly kind: "offline"; readonly text: string };
+
+/**
+ * The composer's connection line when the thread's machine is unreachable.
+ * Reconnects stay silent through the grace period, then read "Reconnecting"
+ * (the machine is in its label); a failed connection names the machine, and
+ * a lost network says so plainly. Wording matches mobile's
+ * chatLoadingPresentation so both surfaces read the same.
+ */
+export function resolveChatConnectionNotice(input: {
+  readonly phase: EnvironmentConnectionPhase;
+  readonly signInEnded?: boolean;
+  readonly machineLabel: string | null;
+  readonly reconnectGraceElapsed: boolean;
+}): ChatConnectionNotice | null {
+  const machine = input.machineLabel ?? "this machine";
+  switch (input.phase) {
+    case "offline":
+      return { kind: "offline", text: "You are offline" };
+    case "connecting":
+    case "reconnecting":
+      return input.reconnectGraceElapsed
+        ? { kind: "reconnecting", text: "Reconnecting", machine }
+        : null;
+    case "error":
+      if (input.signInEnded) return { kind: "offline", text: "Your sign-in has ended" };
+      return { kind: "unreachable", text: `Can’t reach ${machine}` };
+    case "unsupported":
+      return { kind: "offline", text: "Update Control Plane to connect" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * What a submit does while the thread's environment is not connected. The
+ * live draft goes into the message queue, which flushes on its own once the
+ * environment reconnects (see queueSendGate). A queued message being flushed
+ * stays where it is until then, and a direct annotation stays attached to the
+ * draft. Nothing typed is ever rejected or lost.
+ */
+export type EnvironmentUnavailableSubmitAction = "send" | "queue" | "hold";
+
+export function resolveEnvironmentUnavailableSubmit(input: {
+  readonly environmentUnavailable: boolean;
+  readonly isQueuedMessage: boolean;
+  readonly hasDirectAnnotation: boolean;
+}): EnvironmentUnavailableSubmitAction {
+  if (!input.environmentUnavailable) return "send";
+  if (input.isQueuedMessage || input.hasDirectAnnotation) return "hold";
+  return "queue";
+}
+
+/**
+ * Whether the environment state should hold the composer's expanded chrome
+ * open. A short reconnect or sync flips the phase back and forth; until the
+ * reconnect warning grace elapses it must not resize the composer.
+ */
+export function shouldEnvironmentExpandComposerChrome(input: {
+  readonly phase: EnvironmentConnectionPhase | null;
+  readonly reconnectGraceElapsed: boolean;
+}): boolean {
+  switch (input.phase) {
+    case null:
+    case "connected":
+      return false;
+    case "connecting":
+    case "reconnecting":
+      return input.reconnectGraceElapsed;
+    default:
+      return true;
+  }
+}
+
+/**
+ * The prompt editor is read-only only for states that really cannot take
+ * text. A missing workspace is not one of them: the draft briefly has no
+ * project while the shell rehydrates after a reconnect, and a read-only
+ * editor would drop what the user types.
+ */
+export function isComposerPromptEditorDisabled(input: {
+  readonly isConnecting: boolean;
+  readonly isComposerApprovalState: boolean;
+  readonly isChoiceOnlyPendingQuestion: boolean;
+  readonly activePendingIsResponding: boolean;
+}): boolean {
+  return (
+    input.isConnecting ||
+    input.isComposerApprovalState ||
+    input.isChoiceOnlyPendingQuestion ||
+    input.activePendingIsResponding
+  );
 }
 
 export function scheduleEnvironmentReconnectWarning(showWarning: () => void): () => void {
@@ -1415,4 +1499,91 @@ export function restorePlanFollowUpComposer(input: {
     prompt: input.snapshot.prompt,
     detectTrigger: true,
   });
+}
+
+/**
+ * Whether a failed send can go back without overwriting anything newer. `live`
+ * is the composer on screen, or null when that shows another thread by now and
+ * only the thread's stored draft counts.
+ */
+export function composerIsFree(
+  stored: ComposerThreadDraftState | null | undefined,
+  live: {
+    readonly prompt: string;
+    readonly images: ReadonlyArray<unknown>;
+    readonly files: ReadonlyArray<unknown>;
+    readonly terminalContexts: ReadonlyArray<unknown>;
+  } | null,
+): boolean {
+  if (live === null) return !composerDraftHasUserContent(stored);
+  return (
+    live.prompt.length === 0 &&
+    live.images.length === 0 &&
+    live.files.length === 0 &&
+    live.terminalContexts.length === 0 &&
+    (stored?.previewAnnotations.length ?? 0) === 0 &&
+    (stored?.reviewComments.length ?? 0) === 0
+  );
+}
+
+/**
+ * Gives a failed plan follow-up back to the thread it was sent from: into the
+ * composer when that is free, otherwise as a held row in the queue.
+ */
+export function returnFailedPlanFollowUp(
+  input: Parameters<typeof restorePlanFollowUpComposer>[0] & {
+    readonly threadKey: string | null | undefined;
+    readonly composerFree: boolean;
+    readonly composerMovedOn: boolean;
+    readonly submitted: QueuedComposerMessage;
+    /** Writes the composer on screen, beside the stored draft. */
+    readonly writeLive: (snapshot: PlanFollowUpComposerSnapshot) => void;
+  },
+): void {
+  const { snapshot } = input;
+  if (input.composerFree) {
+    if (!input.composerMovedOn) input.writeLive(snapshot);
+    restorePlanFollowUpComposer({
+      ...input,
+      resetCursor: input.composerMovedOn ? () => {} : input.resetCursor,
+    });
+    return;
+  }
+  // "Implement" carries nothing the user wrote, and the plan still offers it.
+  if (
+    snapshot.prompt.trim().length > 0 ||
+    snapshot.terminalContexts.length > 0 ||
+    snapshot.reviewComments.length > 0 ||
+    snapshot.previewAnnotations.length > 0
+  )
+    holdFailedFollowUp(input.threadKey, undefined, true, input.submitted);
+}
+
+// A retry can be scheduled while the previous optimistic update is still
+// pending. The server owns confirmed ids, then the latest local attempt wins.
+export function mergeSentMessages(
+  confirmed: ReadonlyArray<ChatMessage>,
+  optimistic: ReadonlyArray<ChatMessage>,
+): ReadonlyArray<ChatMessage> {
+  if (optimistic.length === 0) return confirmed;
+  const pending = new Map(optimistic.map((message) => [message.id, message]));
+  for (const message of confirmed) pending.delete(message.id);
+  return pending.size === 0 ? confirmed : [...confirmed, ...pending.values()];
+}
+
+// A failed steer may already be accepted. Keep its original id for a late
+// echo or an explicit retry, without writing into the next draft.
+export function holdFailedFollowUp(
+  threadKey: string | null | undefined,
+  queued: QueuedComposerMessage | undefined,
+  steering: boolean,
+  submitted: QueuedComposerMessage,
+): boolean {
+  if (!threadKey || (!queued && !steering)) return false;
+  const retry = queued ?? submitted;
+  useQueuedMessageStore.getState().holdAtFront(threadKey, {
+    ...retry,
+    images: retry.images.map(cloneComposerImageForRetry),
+  });
+  return true;
 }

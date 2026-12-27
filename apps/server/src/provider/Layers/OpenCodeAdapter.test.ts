@@ -31,8 +31,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
-} from "@t3tools/contracts";
-import { createModelSelection } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { createModelSelection } from "@cp/shared/model";
 import { ServerConfig } from "../../config.ts";
 import { assertDesignHandoff, useProjectRole } from "./designHandoff.testUtils.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -50,7 +50,7 @@ import {
   makeOpenCodeAdapter,
   mergeOpenCodeAssistantText,
 } from "./OpenCodeAdapter.ts";
-import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { symlinksSupported } from "@cp/shared/testing/symlinks";
 
 // Test-local service tag so the rest of the file can keep using `yield* OpenCodeAdapter`.
 class OpenCodeAdapter extends Context.Service<OpenCodeAdapter, OpenCodeAdapterShape>()(
@@ -95,6 +95,7 @@ const runtimeMock = {
       | ((input: Record<string, unknown>, signal?: AbortSignal) => Promise<void>)
       | null,
     summarizeCalls: [] as Array<unknown>,
+    onSummarize: null as (() => Promise<void>) | null,
     promptAsyncError: null as Error | null,
     promptAsyncImplementation: null as (() => Promise<void>) | null,
     autoPromptEcho: true,
@@ -159,6 +160,7 @@ const runtimeMock = {
     this.state.commandCalls.length = 0;
     this.state.commandImplementation = null;
     this.state.summarizeCalls.length = 0;
+    this.state.onSummarize = null;
     this.state.promptAsyncError = null;
     this.state.promptAsyncImplementation = null;
     this.state.autoPromptEcho = true;
@@ -405,6 +407,7 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
         },
         summarize: async (input: unknown) => {
           runtimeMock.state.summarizeCalls.push(input);
+          await runtimeMock.state.onSummarize?.();
           return { data: true };
         },
         messages: async ({ sessionID }: { sessionID: string }) => ({
@@ -732,6 +735,30 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       NodeAssert.equal(result._tag, "Failure");
       NodeAssert.equal(result.failure._tag, "ProviderAdapterRequestError");
       NodeAssert.equal(result.failure.method, "event.subscribe");
+      NodeAssert.equal(yield* adapter.hasSession(threadId), false);
+    }),
+  );
+
+  it.effect("closes its server when startup is interrupted before the session opens", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-opencode-open-interrupted");
+      const opening = promiseWithResolvers<void>();
+      runtimeMock.state.sessionGetObserved = () => opening.resolve(undefined);
+      runtimeMock.state.sessionGetImplementation = () => new Promise(() => {});
+
+      const startFiber = yield* adapter
+        .startSession({
+          provider: ProviderDriverKind.make("opencode"),
+          threadId,
+          runtimeMode: "full-access",
+          resumeCursor: { schemaVersion: 1, sessionId: "ses_open_interrupted" },
+        })
+        .pipe(Effect.forkChild);
+      yield* Effect.promise(() => opening.promise);
+      yield* Fiber.interrupt(startFiber);
+
+      NodeAssert.deepEqual(runtimeMock.state.closeCalls, ["http://127.0.0.1:9999"]);
       NodeAssert.equal(yield* adapter.hasSession(threadId), false);
     }),
   );
@@ -1191,17 +1218,110 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
     }),
   );
 
+  for (const wait of ["readiness", "semaphore"] as const) {
+    it.effect(`rejects queued OpenCode compaction after Stop during ${wait}`, () =>
+      Effect.gen(function* () {
+        const adapter = yield* OpenCodeAdapter;
+        const threadId = asThreadId(`thread-opencode-stop-${wait}`);
+        const model = createModelSelection(ProviderInstanceId.make("opencode"), "openai/gpt-5");
+        const connected = promiseWithResolvers<unknown>();
+        const subscribed = promiseWithResolvers<void>();
+        if (wait === "readiness") {
+          runtimeMock.state.autoConnect = false;
+          runtimeMock.state.eventSubscribeObserved = () => subscribed.resolve(undefined);
+          runtimeMock.state.subscribedEvents = [connected.promise];
+        }
+        const session = yield* adapter
+          .startSession({
+            provider: ProviderDriverKind.make("opencode"),
+            threadId,
+            runtimeMode: "full-access",
+          })
+          .pipe(Effect.forkChild);
+        NodeAssert.ok(adapter.compaction?.type === "native");
+        const { start } = adapter.compaction;
+        const entered = promiseWithResolvers<void>();
+        const release = promiseWithResolvers<void>();
+        const holder =
+          wait === "semaphore"
+            ? yield* Effect.gen(function* () {
+                yield* Fiber.join(session);
+                runtimeMock.state.onSummarize = () => {
+                  entered.resolve(undefined);
+                  return release.promise;
+                };
+                const fiber = yield* start(threadId, model).pipe(Effect.forkChild);
+                yield* Effect.promise(() => entered.promise);
+                return fiber;
+              })
+            : undefined;
+        if (!holder) {
+          yield* Effect.promise(() => subscribed.promise);
+        }
+
+        let authorized = true;
+        const checks: boolean[] = [];
+        const queued = yield* start(
+          threadId,
+          model,
+          Effect.sync(() => {
+            checks.push(authorized);
+            return authorized;
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }));
+        NodeAssert.deepEqual(checks, []);
+        authorized = false;
+        connected.resolve({ id: "evt-connected", type: "server.connected", properties: {} });
+        release.resolve(undefined);
+        if (holder) yield* Fiber.join(holder);
+        yield* Fiber.join(session);
+        const error = yield* Fiber.join(queued).pipe(Effect.flip);
+        NodeAssert.equal(error._tag, "ProviderAdapterRequestError");
+        NodeAssert.equal(error.method, "session.summarize");
+        NodeAssert.deepEqual(runtimeMock.state.promptCalls, []);
+        NodeAssert.deepEqual(runtimeMock.state.commandCalls, []);
+        const initial = holder ? 1 : 0;
+        NodeAssert.equal(runtimeMock.state.summarizeCalls.length, initial);
+        NodeAssert.deepEqual(checks, [false]);
+
+        // A human request can still acquire the permit after the skipped dispatch.
+        yield* start(threadId, model);
+        NodeAssert.equal(runtimeMock.state.summarizeCalls.length, initial + 1);
+        yield* adapter.stopSession(threadId);
+        NodeAssert.deepEqual(yield* adapter.listSessions(), []);
+      }),
+    );
+  }
+
   it.effect("compacts through the native OpenCode session API", () =>
     Effect.gen(function* () {
       const adapter = yield* OpenCodeAdapter;
       const threadId = asThreadId("thread-opencode-compact");
+      const sessionID = "http://127.0.0.1:9999/session";
+      runtimeMock.state.subscribedEvents.push(
+        {
+          type: "session.next.compaction.started",
+          id: "start",
+          properties: { sessionID, reason: "auto", timestamp: 1 },
+        },
+        {
+          type: "message.part.updated",
+          id: "mirror",
+          properties: {
+            sessionID,
+            part: { type: "compaction", sessionID, messageID: "msg", id: "part", auto: true },
+          },
+        },
+      );
       runtimeMock.state.subscribedEvents.push({
         type: "session.compacted",
         properties: { sessionID: "http://127.0.0.1:9999/session" },
       });
       const eventsFiber = yield* adapter.streamEvents.pipe(
         Stream.filter((event) => event.threadId === threadId),
-        Stream.take(3),
+        Stream.takeUntil(
+          (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
+        ),
         Stream.runCollect,
         Effect.forkChild,
       );
@@ -1219,6 +1339,12 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       NodeAssert.equal(summarizeCall.modelID, "gpt-5");
       const events = Array.from(yield* Fiber.join(eventsFiber));
       yield* adapter.stopSession(threadId);
+      NodeAssert.equal(
+        events.filter(
+          (e) => e.type === "item.started" && e.payload.itemType === "context_compaction",
+        ).length,
+        1,
+      );
       const compacted = events.some(
         (event) => event.type === "thread.state.changed" && event.payload.state === "compacted",
       );
@@ -6931,7 +7057,7 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
 
         // A symlinked cwd (the macOS `/tmp` → `/private/tmp` shape) resolves to
         // the directory it points at, so the two spellings compare equal.
-        const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-opencode-dir-" });
+        const base = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-opencode-dir-" });
         const real = path.join(base, "real");
         const link = path.join(base, "link");
         yield* fileSystem.makeDirectory(real);
@@ -8035,6 +8161,96 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       NodeAssert.equal(sessions.length, 1);
       NodeAssert.equal(sessions[0]?.threadId, "thread-native-log-failure");
       NodeAssert.deepEqual(closeCallsDuringRun, []);
+    }),
+  );
+
+  it.effect("evicts oversized retained assistant text parts after a turn settles", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-text-part-eviction");
+      const sessionID = "http://127.0.0.1:9999/session";
+      const enqueue = makeOpenCodeEventQueue();
+
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("opencode"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+
+      const largeText = "B".repeat(40_000);
+      const firstCompleted = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId && event.type === "turn.completed"),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Generate large text",
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("opencode"),
+          "opencode/kimi-k3",
+        ),
+      });
+      enqueue({
+        type: "message.updated",
+        properties: { sessionID, info: { id: "large-msg-1", role: "assistant" } },
+      });
+      enqueue({
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          part: {
+            id: "large-part-1",
+            messageID: "large-msg-1",
+            sessionID,
+            type: "text",
+            text: largeText,
+            time: { start: 1, end: 2 },
+          },
+        },
+      });
+      enqueue({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
+      yield* Fiber.join(firstCompleted);
+
+      // Because large-msg-1 exceeded the retained text budget, it was evicted when the turn settled.
+      // On the next turn, replaying large-part-1 with an appended suffix emits the full text
+      // rather than diffing against a retained 40 KB prefix.
+      const secondTurnEventsFiber = yield* adapter.streamEvents.pipe(
+        Stream.filter((event) => event.threadId === threadId),
+        Stream.takeUntil((event) => event.type === "turn.completed"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Second turn",
+        modelSelection: createModelSelection(
+          ProviderInstanceId.make("opencode"),
+          "opencode/kimi-k3",
+        ),
+      });
+      enqueue({
+        type: "message.part.updated",
+        properties: {
+          sessionID,
+          part: {
+            id: "large-part-1",
+            messageID: "large-msg-1",
+            sessionID,
+            type: "text",
+            text: `${largeText} tail`,
+            time: { start: 1, end: 3 },
+          },
+        },
+      });
+      enqueue({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
+      const secondTurnEvents = yield* Fiber.join(secondTurnEventsFiber);
+      const deltas = secondTurnEvents
+        .filter((event) => event.type === "content.delta")
+        .map((event) => event.payload.delta);
+      NodeAssert.deepEqual(deltas, [`${largeText} tail`]);
+
+      yield* adapter.stopSession(threadId);
     }),
   );
 });

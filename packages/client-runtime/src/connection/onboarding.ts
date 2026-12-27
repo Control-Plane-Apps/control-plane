@@ -1,5 +1,5 @@
-import type { DesktopSshEnvironmentTarget, EnvironmentId } from "@t3tools/contracts";
-import { resolveRemotePairingTarget } from "@t3tools/shared/remote";
+import type { DesktopSshEnvironmentTarget, EnvironmentId } from "@cp/contracts";
+import { resolveRemotePairingTarget } from "@cp/shared/remote";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -34,6 +34,7 @@ import {
   ConnectionBlockedError,
   SshConnectionTarget,
   type ConnectionAttemptError,
+  pairedConnectionId,
 } from "./model.ts";
 import * as Persistence from "../platform/persistence.ts";
 import * as EnvironmentRegistry from "./registry.ts";
@@ -52,11 +53,10 @@ export interface SshConnectionInput {
   readonly label?: string;
 }
 
-export interface BearerConnectionUpdateInput {
+export type BearerConnectionUpdateInput = {
   readonly environmentId: EnvironmentId;
   readonly label: string;
-  readonly httpBaseUrl: string;
-}
+} & ({ readonly httpBaseUrl: string } | { readonly renameConnectionId: string });
 
 export class ConnectionOnboarding extends Context.Service<
   ConnectionOnboarding,
@@ -77,7 +77,7 @@ export class ConnectionOnboarding extends Context.Service<
       input: BearerConnectionUpdateInput,
     ) => Effect.Effect<void, ConnectionAttemptError | Persistence.ConnectionPersistenceError>;
   }
->()("@t3tools/client-runtime/connection/onboarding/ConnectionOnboarding") {}
+>()("@cp/client-runtime/connection/onboarding/ConnectionOnboarding") {}
 
 const resolvePairingTarget = Effect.fn("clientRuntime.connection.onboarding.resolvePairingTarget")(
   function* (input: PairingConnectionInput) {
@@ -181,7 +181,7 @@ export const preparePairingRegistration = Effect.fn(
     scopes: presentation.scopes,
     clientMetadata: presentation.metadata,
   }).pipe(Effect.mapError(mapRemoteEnvironmentError));
-  const connectionId = `bearer:${descriptor.environmentId}`;
+  const connectionId = pairedConnectionId(descriptor.environmentId);
 
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({
@@ -229,7 +229,7 @@ const updateBearerConnection = Effect.fn(
     entry: Option.fromUndefinedOr(entry),
     credential,
   });
-  yield* registry.register(registration);
+  yield* registry.register(registration, "renameConnectionId" in input ? entry : undefined);
 });
 
 export const prepareBearerConnectionUpdate = Effect.fn(
@@ -268,8 +268,29 @@ export const prepareBearerConnectionUpdate = Effect.fn(
       detail: "Environment label cannot be empty.",
     });
   }
+  const input = options.input;
+  if ("renameConnectionId" in input) {
+    const profile = entry.profile.value;
+    if (
+      entry.target.connectionId !== input.renameConnectionId ||
+      profile.connectionId !== input.renameConnectionId ||
+      profile.environmentId !== input.environmentId ||
+      entry.target.environmentId !== input.environmentId
+    ) {
+      return yield* new ConnectionBlockedError({
+        reason: "configuration",
+        detail: "The saved environment changed. Reopen Rename and try again.",
+      });
+    }
+    // A label edit must preserve even custom paths and independent socket endpoints.
+    return new BearerConnectionRegistration({
+      target: new BearerConnectionTarget({ ...entry.target, label }),
+      profile: new BearerConnectionProfile({ ...profile, label }),
+      credential: credential.value,
+    });
+  }
   const httpBaseUrl = yield* Effect.try({
-    try: () => normalizeHttpBaseUrl(options.input.httpBaseUrl),
+    try: () => normalizeHttpBaseUrl(input.httpBaseUrl),
     catch: (cause) =>
       new ConnectionBlockedError({
         reason: "configuration",

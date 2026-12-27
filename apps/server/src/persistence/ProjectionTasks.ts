@@ -3,7 +3,7 @@
  * whole record as JSON, written by the tasks projector and read back into the
  * command read model and the shell snapshot.
  */
-import { Task, TaskIntent, taskIntentKey, type TaskHorizon } from "@t3tools/contracts";
+import { Task, TaskIntent, taskIntentKey, type TaskHorizon } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";

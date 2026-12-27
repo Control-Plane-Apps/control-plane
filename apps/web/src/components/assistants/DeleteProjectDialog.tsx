@@ -1,10 +1,10 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { derivePhysicalProjectKey } from "@cp/client-runtime/state/project-grouping";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import type { ScopedProjectRef } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/runtime";
+import type { ScopedProjectRef } from "@cp/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useId, useState } from "react";
 

@@ -45,7 +45,7 @@ const spawnWriteLockHolder = (dbPath: string, holdMs: number) =>
   );
 
 it.effect("waits out a concurrent writer instead of failing with SQLITE_BUSY", () => {
-  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-busy-"));
+  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-sqlite-busy-"));
   const dbPath = NodePath.join(tempDir, "state.sqlite");
 
   return Effect.gen(function* () {
@@ -62,7 +62,7 @@ it.effect("waits out a concurrent writer instead of failing with SQLITE_BUSY", (
 });
 
 it.effect("shrinks the WAL file back to the size limit after a large write", () => {
-  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-sqlite-wal-"));
+  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-sqlite-wal-"));
   const dbPath = NodePath.join(tempDir, "state.sqlite");
   const walFileSize = () => NodeFS.statSync(`${dbPath}-wal`).size;
   // About 25% more 4 KB rows than the limit holds, in one transaction.
@@ -94,3 +94,20 @@ it.effect("applies busy_timeout in the shared persistence setup", () =>
     assert.equal(rows[0]?.timeout, 5000);
   }).pipe(Effect.provide(SqlitePersistenceMemory)),
 );
+
+it.effect("opens the file database in WAL mode with synchronous = NORMAL", () => {
+  const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-sqlite-sync-"));
+  const dbPath = NodePath.join(tempDir, "state.sqlite");
+
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [journal] = yield* sql<{ readonly journal_mode: string }>`PRAGMA journal_mode`;
+    const [sync] = yield* sql<{ readonly synchronous: number }>`PRAGMA synchronous`;
+    assert.strictEqual(journal?.journal_mode, "wal");
+    // 1 is NORMAL; the SQLite default is 2 (FULL).
+    assert.strictEqual(sync?.synchronous, 1);
+  }).pipe(
+    Effect.provide(makeSqlitePersistenceLive(dbPath).pipe(Layer.provide(NodeServices.layer))),
+    Effect.ensuring(Effect.sync(() => NodeFS.rmSync(tempDir, { recursive: true, force: true }))),
+  );
+});

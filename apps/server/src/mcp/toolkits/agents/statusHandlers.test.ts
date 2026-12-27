@@ -1,13 +1,32 @@
+import { readStatusUpdates } from "../../../orchestration/statusUpdates.ts";
+import packageJson from "../../../../package.json" with { type: "json" };
+import * as Deferred from "effect/Deferred";
+import { FetchHttpClient } from "effect/unstable/http";
+import { quietStatus } from "../../../orchestration/quietStatus.ts";
+import { overviewProjectsOf } from "../assistant/handlers.ts";
+import { AssistantNeedsYou } from "../../../reach/AssistantNeedsYou.ts";
+import { ServerEnvironment } from "../../../environment/ServerEnvironment.ts";
+import * as Fiber from "effect/Fiber";
+import * as Quiet from "../../../orchestration/QuietThreadReactor.ts";
+import * as FileSystem from "effect/FileSystem";
+import { AgentMachines } from "../../../agentMachines/AgentMachines.ts";
+import { makeRemoteAgentBridge } from "../../../agentMachines/RemoteAgentBridge.ts";
+import { RemoteAgentsLive } from "../../../agentMachines/RemoteAgents.ts";
+import { AgentCompletionReactor } from "../../../orchestration/AgentCompletionReactor.ts";
+import { agentDeliveryStartId } from "../../../orchestration/agentProtocol.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import { RemoteAgentStore } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
+  makeFakePeer,
   makeRecord,
   RemoteAgentsLocalOnly,
 } from "../../../agentMachines/testFixtures.ts";
 import {
+  quietRetryCommand,
+  CheckpointRef,
   CommandId,
-  PROJECT_STATUS_LIMIT,
+  TaskId,
   countStatusesNeedingUser,
   visibleProjectStatuses,
   EnvironmentId,
@@ -15,13 +34,15 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
   statusReminderMessageId,
+  statusAnswerMessageId,
   statusReplyText,
-  statusStallMessageId,
+  type ExecutionEnvironmentDescriptor,
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type ProjectAssistant,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -61,13 +82,17 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { HostTimeZoneSource } from "../../../schedules/hostZone.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import {
   AgentSettleResult,
+  AgentCreateResult,
   AgentsToolkit,
   StatusListResult,
   StatusSetInput,
   StatusSetResult,
 } from "./tools.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 const PROJECT_ID = ProjectId.make("project-acme");
 const OTHER_PROJECT_ID = ProjectId.make("project-other");
@@ -81,28 +106,30 @@ const NOW = "2026-10-28T12:00:00.000Z";
 const THURSDAY = "2026-10-29T17:00:00.000Z";
 
 /** The real engine, projections and SQLite, so writes go through the decider as they do live. */
-const TestLayer = Layer.mergeAll(
+const TestHandlers = Layer.mergeAll(
   AgentsToolkitHandlersLive,
   StatusDeadlineReactor.layer.pipe(Layer.provide(ProjectionProjectRepositoryLive)),
   ProjectionThreadMessageRepositoryLive,
 ).pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
-  Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provideMerge(
-    OrchestrationEngineLive.pipe(
-      Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
-      Layer.provide(ThreadBackgroundLiveness.layer),
-      Layer.provide(ThreadPlanProgress.layer),
-      Layer.provideMerge(OrchestrationProjectionPipelineLive),
-      Layer.provide(OrchestrationEventStoreLive),
-      Layer.provide(OrchestrationCommandReceiptRepositoryLive),
-      Layer.provide(RepositoryIdentityResolver.layer),
-      Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-status-tools-" })),
-      Layer.provideMerge(NodeServices.layer),
-    ),
-  ),
+);
+const TestEngine = OrchestrationEngineLive.pipe(
+  Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
+  Layer.provide(ThreadBackgroundLiveness.layer),
+  Layer.provide(ThreadPlanProgress.layer),
+  Layer.provideMerge(OrchestrationProjectionPipelineLive),
+  Layer.provide(OrchestrationEventStoreLive),
+  Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+  Layer.provide(RepositoryIdentityResolver.layer),
+  Layer.provideMerge(SqlitePersistenceMemory),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-status-tools-" })),
+  Layer.provideMerge(NodeServices.layer),
+);
+const TestLayer = TestHandlers.pipe(
+  Layer.provideMerge(RemoteAgentsLocalOnly),
+  Layer.provideMerge(TestEngine),
   Layer.provideMerge(MemoryRemoteAgentStore),
 );
 
@@ -112,9 +139,15 @@ const nextCommandId = () => CommandId.make(`test-command-${(commandCounter += 1)
 const dispatch = (command: OrchestrationCommand) =>
   Effect.flatMap(OrchestrationEngineService, (engine) => engine.dispatch(command));
 
-const createThread = (threadId: ThreadId, projectId: ProjectId, title: string) =>
+const createThread = (
+  threadId: ThreadId,
+  projectId: ProjectId,
+  title: string,
+  createdByThreadId?: ThreadId,
+) =>
   dispatch({
     type: "thread.create",
+    ...(createdByThreadId ? { createdByThreadId } : {}),
     commandId: nextCommandId(),
     threadId,
     projectId,
@@ -207,6 +240,8 @@ const statusTools = Effect.gen(function* () {
     ) => run(toolkit.handle("cp_status_list", params), StatusListResult, caller, capabilities),
     set: (caller: ThreadId, params: Parameters<typeof toolkit.handle<"cp_status_set">>[1]) =>
       run(toolkit.handle("cp_status_set", params), StatusSetResult, caller, ["agents"]),
+    create: (caller: ThreadId, params: Parameters<typeof toolkit.handle<"cp_agent_create">>[1]) =>
+      run(toolkit.handle("cp_agent_create", params), AgentCreateResult, caller, ["agents"]),
     settle: (caller: ThreadId, params: Parameters<typeof toolkit.handle<"cp_agent_settle">>[1]) =>
       run(toolkit.handle("cp_agent_settle", params), AgentSettleResult, caller, ["agents"]),
   };
@@ -297,6 +332,31 @@ describe("status tool access", () => {
     ),
   );
 
+  it.effect(
+    "uses the MCP invocation identity even when a payload claims a coordinator or model",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const before = yield* readMarker(PROJECT_ID);
+          const input = {
+            kind: "in-progress",
+            id: "identity",
+            title: "Identity",
+            summary: "Ready",
+            actor: "status-model",
+            actorThreadId: COORDINATOR,
+            expectedRevision: null,
+          } as const;
+          const denied = yield* tools.set(SALES, input).pipe(Effect.flip);
+          expect(denied._tag).toBe("StatusCoordinatorOnlyError");
+          expect(yield* readMarker(PROJECT_ID)).toEqual(before);
+          yield* tools.set(COORDINATOR, input);
+          expect(statusOf(yield* readMarker(PROJECT_ID), "identity").summary).toBe("Ready");
+        }),
+      ),
+  );
+
   it.effect("keeps each coordinator to its own Project's board", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -319,6 +379,97 @@ describe("status tool access", () => {
 });
 
 describe("cp_status_set", () => {
+  it.effect("rejects pure external waits but keeps a specific internal review blocker", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const base = {
+          id: "export",
+          title: "Report export",
+          kind: "waiting",
+          summary: "The export needs review.",
+        } as const;
+        for (const waitingOn of [
+          "App Review",
+          "Waiting on Apple approval.",
+          "Apple App Review",
+          "Apple’s App Store review",
+          "Apple to approve the app",
+          "the next release",
+          "Google Play review",
+        ]) {
+          const error = yield* tools.set(COORDINATOR, { ...base, waitingOn }).pipe(Effect.flip);
+          expect(error.message).toContain("external waits");
+        }
+        expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
+        const waitingOn =
+          "Apple App Review rejected the export because the file is empty. The team is rebuilding it.";
+        expect(
+          (yield* tools.set(COORDINATOR, { ...base, waitingOn, signal: "hold" })).status,
+        ).toMatchObject({ kind: "waiting", waitingOn, signal: "hold" });
+      }),
+    ),
+  );
+  it.effect("requires a specific obstacle before recording a hold", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const waitingOn of ["Investigation", "Blocker resolution"]) {
+          const error = yield* tools
+            .set(COORDINATOR, {
+              kind: "waiting",
+              id: "export",
+              title: "Export",
+              summary: "Work is blocked.",
+              waitingOn,
+              signal: "hold",
+            })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ detail: expect.stringContaining("specific obstacle") });
+        }
+      }),
+    ),
+  );
+  it.effect("keeps state and readable copy when a coordinator posts internal diagnostics", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const summary = "Phone checks passed. Desktop checks are next.";
+        yield* tools.set(COORDINATOR, {
+          kind: "queued",
+          id: "phone",
+          title: "Phone support",
+          summary,
+        });
+        const result = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "phone",
+          summary: "PR #123",
+          update: "Receipt abcdef0123",
+          detail: "scope v2",
+        });
+        expect(result).toMatchObject({
+          boardWarning: expect.stringContaining("State saved"),
+          status: { kind: "in-progress", summary },
+        });
+        expect(result.status?.detail).toBeFalsy();
+      }),
+    ),
+  );
+  it.effect("keeps a plain reason on a question and warns when a reason is hidden", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const plain = "This blocks the 0.0.142 release.";
+        const shown = yield* tools.set(COORDINATOR, { ...PAYOUTS, detail: plain, why: plain });
+        expect(shown).not.toHaveProperty("boardWarning");
+        expect(shown.status).toMatchObject({ detail: plain, decision: { why: plain } });
+        const why = "Receipt abcdef0123 was accepted.";
+        const hidden = yield* tools.set(COORDINATOR, { ...PAYOUTS, detail: plain, why });
+        expect(hidden.boardWarning).toContain("reason");
+      }),
+    ),
+  );
   it.effect("writes a workstream with a decision as needs-you, and lists those first", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -395,7 +546,7 @@ describe("cp_status_set", () => {
           title: "Payouts",
           state: "working",
           summary: "Flag going on for three pilots.",
-          updatedAt: NOW,
+          updatedAt: "2026-10-28T12:00:00.001Z",
         });
       }),
     ),
@@ -525,20 +676,20 @@ describe("the Assistant's access to every Project's board", () => {
         }
         expect(yield* readMarker(PROJECT_ID)).toEqual(before);
         yield* tools.set(COORDINATOR, { id: PAYOUTS.id, kind: "queued" });
-        const moved = yield* tools.set(ASSISTANT, {
-          projectId: PROJECT_ID,
+        const action = {
           id: PAYOUTS.id,
           kind: "your-move",
           action: "Sign in",
           agents: [PDF],
-        });
+        } as const;
+        yield* tools.set(ASSISTANT, { projectId: PROJECT_ID, ...action }).pipe(Effect.flip);
+        const moved = yield* tools.set(COORDINATOR, action);
         expect(moved.status).toMatchObject({ kind: "your-move", agents: [PDF] });
-        yield* tools.set(ASSISTANT_CHANNEL, {
-          projectId: PROJECT_ID,
-          id: PAYOUTS.id,
-          kind: "done",
-          remove: true,
-        });
+        const removal = { id: PAYOUTS.id, kind: "done", remove: true } as const;
+        yield* tools
+          .set(ASSISTANT_CHANNEL, { projectId: PROJECT_ID, ...removal })
+          .pipe(Effect.flip);
+        yield* tools.set(COORDINATOR, removal);
         expect((yield* readMarker(PROJECT_ID)).statuses).toBeUndefined();
       }),
     ),
@@ -565,6 +716,22 @@ describe("the Assistant's access to every Project's board", () => {
           .pipe(Effect.flip);
         expect(decision.message).toContain("owning Project");
         expect(remote.calls).toHaveLength(0);
+        for (const waitingOn of [
+          "Apple App Review",
+          "Apple’s App Store review",
+          "Apple to approve the app",
+        ]) {
+          const error = yield* tools
+            .set(ASSISTANT, {
+              id: "review",
+              projectId: "remote",
+              kind: "waiting",
+              waitingOn,
+            })
+            .pipe(Effect.flip);
+          expect(error.message).toContain("external waits");
+        }
+        expect(remote.calls).toHaveLength(0);
         const update = yield* tools
           .set(ASSISTANT, { kind: "done", id: PAYOUTS.id, projectId: "remote" })
           .pipe(Effect.flip);
@@ -573,6 +740,35 @@ describe("the Assistant's access to every Project's board", () => {
       }),
     ).pipe(Effect.provideService(Reach, remote.service));
   });
+
+  it.effect("prevents Assistant tools from setting deploy membership and outcomes", () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const fields of [
+          { nextDeploy: false },
+          {
+            outcomes: ["Started", "Tested", "In the build"].map((label) => ({
+              label,
+              complete: false,
+            })),
+          },
+        ]) {
+          const denied = yield* tools
+            .set(ASSISTANT, {
+              kind: "in-progress",
+              projectId: PROJECT_ID,
+              id: "release",
+              title: "Release",
+              summary: "Ready",
+              ...fields,
+            })
+            .pipe(Effect.flip);
+          expect(denied.message).toContain("deployment membership or outcomes");
+        }
+      }),
+    ),
+  );
 
   it.effect("reserves the global board's decisions for its own coordinator", () =>
     assistantTest(
@@ -680,19 +876,6 @@ describe("the Assistant's access to every Project's board", () => {
           (yield* refuse({ kind: "decide", id: "x", title: "X", summary: "ok", deadline: "nope" }))
             .message,
         ).toContain("ISO");
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
-          yield* tools.set(ASSISTANT, {
-            kind: "in-progress",
-            projectId: PROJECT_ID,
-            id: `row-${index}`,
-            title: `Row ${index}`,
-            summary: "s",
-          });
-        }
-        expect(
-          (yield* refuse({ kind: "in-progress", id: "one-more", title: "One more", summary: "s" }))
-            .message,
-        ).toContain("at most");
       }),
     ),
   );
@@ -996,12 +1179,105 @@ describe("the coordinator note", () => {
   );
 });
 
+const userMessage = (text: string) =>
+  dispatch({
+    type: "thread.turn.start",
+    commandId: nextCommandId(),
+    threadId: COORDINATOR,
+    message: {
+      messageId: MessageId.make(`user-${commandCounter}`),
+      role: "user",
+      text,
+      attachments: [],
+    },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdAt: NOW,
+  });
+
 describe("StatusDeadlineReactor", () => {
   const reminders = Effect.map(messagesOf(COORDINATOR), (messages) =>
     messages.filter((message) => message.messageId.startsWith("cp-status:")),
   );
 
-  it.effect("nudges the owning coordinator once per three-day decision version", () =>
+  /** Starts a sent notice as the completion reactor does, in its own coordinator turn. */
+  const startNotice = (messageId: MessageId) =>
+    Effect.gen(function* () {
+      yield* dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make(agentDeliveryStartId(messageId)),
+        threadId: COORDINATOR,
+        message: { messageId, role: "user", text: "Notice", attachments: [] },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: NOW,
+      });
+      yield* dispatch({
+        type: "thread.session.set",
+        commandId: nextCommandId(),
+        threadId: COORDINATOR,
+        session: {
+          threadId: COORDINATOR,
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: CODEX,
+          runtimeMode: "full-access",
+          activeTurnId: TurnId.make("notice-turn"),
+          lastError: null,
+          updatedAt: NOW,
+        },
+        createdAt: NOW,
+      });
+    });
+
+  it.effect("wakes home once for a linked start failure without replaying the assignment", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const requestId = "cp-agent-message:" + COORDINATOR + ":lost";
+        const record = makeRecord({
+          homeProjectId: PROJECT_ID,
+          creatorThreadId: COORDINATOR,
+          firstMessageId: requestId,
+          firstMessageAccepted: true,
+          inFlight: null,
+          state: "open",
+          failedStartRequestId: requestId,
+          assignment: { requestId, action: "Review", since: NOW, outcome: "failed" },
+        });
+        yield* store.put(record);
+        const tools = yield* statusTools;
+        const lost = {
+          kind: "in-progress",
+          id: "lost",
+          title: "Lost",
+          summary: "Starting.",
+          agents: [ThreadId.make(record.threadId)],
+        } as const;
+        yield* tools.set(COORDINATOR, lost);
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        yield* reactor.sweep;
+        yield* reactor.sweep;
+        const restarted = yield* StatusDeadlineReactor.make.pipe(
+          Effect.provide(ProjectionProjectRepositoryLive),
+        );
+        yield* restarted.sweep;
+        const notices = yield* reminders;
+        expect(notices).toHaveLength(1);
+        expect(notices[0]?.text).toContain("Provider failed to start");
+        expect(notices[0]?.text).toContain(requestId);
+        expect(yield* store.list).toEqual([record]);
+        yield* startNotice(notices[0]!.messageId);
+        const elsewhere = { kind: "in-progress", id: "new", title: "New", summary: "New" } as const;
+        expect((yield* tools.set(COORDINATOR, elsewhere).pipe(Effect.flip)).message).toContain(
+          "can only update the row for its own request",
+        );
+        yield* tools.set(COORDINATOR, { ...lost, summary: "It never started." });
+      }),
+    ),
+  );
+
+  it.effect("does not nudge for a question without a deadline", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -1020,7 +1296,7 @@ describe("StatusDeadlineReactor", () => {
           Effect.provide(ProjectionProjectRepositoryLive),
         );
         yield* restarted.sweep;
-        expect(yield* reminders).toHaveLength(1);
+        expect(yield* reminders).toHaveLength(0);
         yield* tools.set(COORDINATOR, {
           kind: "decide",
           id: "payouts",
@@ -1028,11 +1304,11 @@ describe("StatusDeadlineReactor", () => {
           answer: "Release",
         });
         yield* reactor.sweep;
-        expect(yield* reminders).toHaveLength(1);
+        expect(yield* reminders).toHaveLength(0);
         yield* TestClock.setTime(firstDue + threeDays);
         yield* reactor.sweep;
         yield* reactor.sweep;
-        expect(yield* reminders).toHaveLength(2);
+        expect(yield* reminders).toHaveLength(0);
       }),
     ),
   );
@@ -1061,7 +1337,11 @@ describe("StatusDeadlineReactor", () => {
         expect(sent.map((message) => message.messageId)).toEqual([
           statusReminderMessageId(PROJECT_ID, "payouts", NOW),
         ]);
-        expect(sent[0]?.source).toEqual({ kind: "agent", threadTitle: "Status" });
+        expect(sent[0]?.source).toEqual({
+          kind: "agent",
+          threadTitle: "Status",
+          quietOrigin: true,
+        });
         // Delivered like a schedule run: the coordinator's next idle moment starts a turn on it.
         const deliveries = yield* makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(
           PROJECT_ID,
@@ -1072,6 +1352,22 @@ describe("StatusDeadlineReactor", () => {
         expect(decision?.deadlineHandled?.outcome).toBe("reminded");
         // Still waiting on the user: a reminder never answers the question.
         expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").state).toBe("needs-you");
+        // The turn may update the row but cannot record an answer for the user.
+        yield* startNotice(sent[0]!.messageId);
+        const confirm = {
+          kind: "decide",
+          id: "payouts",
+          confirmAnswer: { messageId: sent[0]!.messageId, openedAt: decision!.openedAt },
+        } as const;
+        expect((yield* tools.set(COORDINATOR, confirm).pipe(Effect.flip)).message).toContain(
+          "Review the current answer before confirming receipt.",
+        );
+        yield* tools.set(COORDINATOR, { kind: "decide", id: "payouts", summary: "Still waiting." });
+        const open = statusOf(yield* readMarker(PROJECT_ID), "payouts");
+        expect(open).toMatchObject({ state: "needs-you", summary: "Still waiting." });
+        expect(open.decision?.answeredAt).toBeUndefined();
+        expect(open.decision?.answeredWith).toBeUndefined();
+        expect(open.decision?.answerMessageId).toBeUndefined();
       }),
     ),
   );
@@ -1079,6 +1375,7 @@ describe("StatusDeadlineReactor", () => {
   it.effect("reminds again only for a new version of the question", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Review the payout deadline");
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* tools.set(COORDINATOR, PAYOUTS);
@@ -1183,6 +1480,13 @@ describe("StatusDeadlineReactor", () => {
         expect(
           statusOf(yield* readMarker(PROJECT_ID), "payouts").decision?.deadlineHandled,
         ).toMatchObject({ outcome: "accepted" });
+        yield* startNotice(sent!.messageId);
+        const acted = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: "payouts",
+          summary: "Piloting with 5 inspectors.",
+        });
+        expect(acted.status?.state).toBe("working");
       }),
     ),
   );
@@ -1235,21 +1539,41 @@ describe("StatusDeadlineReactor", () => {
     ),
   );
 
-  const userMessage = (text: string) =>
-    dispatch({
-      type: "thread.turn.start",
-      commandId: nextCommandId(),
-      threadId: COORDINATOR,
-      message: {
-        messageId: MessageId.make(`user-${commandCounter}`),
-        role: "user",
-        text,
-        attachments: [],
-      },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      createdAt: NOW,
-    });
+  it.effect("withdraws a queued answer without replacing it or consuming another question", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, PAYOUTS);
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, id: "terms", title: "Terms" });
+        const before = yield* readMarker(PROJECT_ID);
+        const openedAt = statusOf(before, PAYOUTS.id).decision!.openedAt;
+        const id = statusAnswerMessageId(PROJECT_ID, PAYOUTS.id, openedAt);
+        yield* dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(id),
+          threadId: COORDINATOR,
+          message: {
+            messageId: MessageId.make(id),
+            text: statusReplyText(PAYOUTS.title, PAYOUTS.answer, {
+              statusId: PAYOUTS.id,
+              openedAt,
+            }),
+            attachments: [],
+          },
+          createdAt: NOW,
+        });
+        const deliveries = makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(
+          PROJECT_ID,
+        );
+        expect((yield* deliveries).map((d) => d.messageId)).toContain(id);
+        yield* userMessage("Correction: don't proceed with the payouts pilot.");
+        expect((yield* deliveries).map((d) => d.messageId)).not.toContain(id);
+        const after = yield* readMarker(PROJECT_ID);
+        expect(statusOf(after, "terms").decision).toEqual(statusOf(before, "terms").decision);
+        expect(statusOf(after, PAYOUTS.id).decision?.answerMessageId).toBe(id);
+      }),
+    ),
+  );
 
   it.effect("records a Re: reply with the message itself, so the deadline stops", () =>
     withSeededEngine(
@@ -1409,6 +1733,7 @@ describe("StatusDeadlineReactor", () => {
         }) as unknown as OrchestrationReadModel;
       const reply = (state: "working" | "needs-you") =>
         statusReplyEvents(readModel(state), {
+          messageId: MessageId.make("status-model-answer"),
           threadId: COORDINATOR,
           text: statusReplyText("PDF export", "Ship it.", { statusId: "pdf", openedAt }),
           commandId: nextCommandId(),
@@ -1490,6 +1815,7 @@ describe("StatusDeadlineReactor", () => {
   it.effect("never carries a passed deadline into a new version of the question", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Review the payout question");
         const tools = yield* statusTools;
         const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
         yield* tools.set(COORDINATOR, PAYOUTS);
@@ -1534,6 +1860,289 @@ describe("StatusDeadlineReactor", () => {
 });
 
 describe("checking off finished workstreams", () => {
+  it.effect("keeps the release on Undo Done and expires re-completed work once after restart", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, {
+          id: "export",
+          title: "Report export",
+          kind: "your-move",
+          summary: "Check the exported report.",
+          action: "Open the report.",
+          nextDeploy: true,
+          deployVersion: packageJson.version,
+          outcomes: ["Exported", "Tested", "In the build"].map((label) => ({
+            label,
+            complete: true,
+          })),
+        });
+        const actOnRow = (action: "done" | "undo-done", version: string) =>
+          Effect.flatMap(DateTime.now, (now) =>
+            dispatch({
+              type: "project.status.action",
+              commandId: nextCommandId(),
+              projectId: PROJECT_ID,
+              coordinatorThreadId: COORDINATOR,
+              statusId: "export",
+              version,
+              action,
+              taskId: TaskId.make("export-task"),
+              createdAt: DateTime.formatIso(now),
+            }),
+          );
+        yield* TestClock.adjust("1 second");
+        yield* actOnRow("done", NOW);
+        yield* TestClock.adjust("1 second");
+        yield* actOnRow("undo-done", NOW);
+        const restored = statusOf(yield* readMarker(PROJECT_ID), "export");
+        expect(restored).toMatchObject({
+          nextDeploy: true,
+          deployVersion: packageJson.version,
+          kind: "your-move",
+        });
+        expect(restored.doneAt).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        yield* actOnRow("done", restored.kindSince!);
+        const restart = StatusDeadlineReactor.make.pipe(
+          Effect.provide(ProjectionProjectRepositoryLive),
+        );
+        yield* (yield* restart).sweep;
+        yield* (yield* restart).sweep;
+        expect((yield* tools.list(COORDINATOR)).statuses).toEqual([]);
+        const hidden = yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true });
+        expect(hidden.statuses[0]).toMatchObject({
+          deployVersion: packageJson.version,
+          dismissedAt: "2026-10-28T12:00:03.000Z",
+        });
+        const history = yield* readStatusUpdates(yield* SqlClient.SqlClient, {
+          projectId: PROJECT_ID,
+          statusId: "export",
+        });
+        expect(history.updates.filter((u) => u.text.startsWith("Cleared"))).toEqual([
+          expect.objectContaining({
+            text: "Cleared after the release was running on every machine.",
+          }),
+        ]);
+        yield* tools.set(COORDINATOR, {
+          id: "export",
+          kind: "in-progress",
+          summary: "Checking a new report.",
+        });
+        yield* (yield* restart).sweep;
+        const visible = (yield* tools.list(COORDINATOR)).statuses;
+        expect(visible[0]?.kind).toBe("in-progress");
+        expect(visible[0]?.dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  const installed = packageJson.version;
+  const install = (version: string) => {
+    packageJson.version = version;
+  };
+  const eventCount = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const [row] = yield* sql<{ count: number }>`SELECT count(*) AS count FROM orchestration_events`;
+    return row!.count;
+  });
+  // A new reactor stands in for the restart that installs a release.
+  const restartSweep = StatusDeadlineReactor.make.pipe(
+    Effect.provide(ProjectionProjectRepositoryLive),
+    Effect.flatMap((reactor) => reactor.sweep),
+  );
+  const release = (complete: boolean) => ({
+    nextDeploy: true,
+    outcomes: ["Exported", "Tested", "In the build"].map((label) => ({ label, complete })),
+  });
+  const LINE = { id: "export", title: "Report export", summary: "The export is ready." } as const;
+  const exportRow = Effect.map(readMarker(PROJECT_ID), (marker) => statusOf(marker, "export"));
+
+  it.effect("clears a superseded release once no machine is older, offline or unknown", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        install("0.0.142");
+        const peers: Record<string, string | null> = { a: "0.0.143", b: null };
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          agentPlacement: {
+            machines: Object.fromEntries(
+              Object.keys(peers).map((id) => [
+                id,
+                { label: id, baseUrl: `http://${id}.test`, enabled: true, preference: 50 },
+              ]),
+            ),
+          },
+        });
+        const answer = ((input: string | URL | Request) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          const environmentId = url.hostname.split(".")[0]!;
+          const serverVersion = peers[environmentId];
+          if (!serverVersion) return Promise.reject(new Error("offline"));
+          return Promise.resolve(
+            Response.json({
+              environmentId,
+              label: environmentId,
+              platform: { os: "linux", arch: "x64" },
+              serverVersion,
+              orchestrationProtocolVersion: 1,
+              capabilities: { repositoryIdentity: true },
+            }),
+          );
+        }) as typeof globalThis.fetch;
+        const sweep = restartSweep.pipe(Effect.provideService(FetchHttpClient.Fetch, answer));
+        yield* (yield* statusTools).set(COORDINATOR, {
+          ...LINE,
+          ...release(true),
+          kind: "done",
+          deployVersion: "0.0.99",
+        });
+        const before = yield* eventCount;
+        for (const version of [null, "0.0.98", "unknown"]) {
+          peers.b = version;
+          yield* sweep;
+          expect((yield* exportRow).dismissedAt).toBeUndefined();
+        }
+        expect(yield* eventCount).toBe(before);
+        peers.b = "0.0.100";
+        yield* sweep;
+        yield* sweep;
+        expect((yield* exportRow).dismissedAt).toBeDefined();
+        expect(yield* eventCount).toBe(before + 1);
+      }).pipe(Effect.ensuring(Effect.sync(() => install(installed)))),
+    ),
+  );
+
+  it.effect("moves slipped work to the release that ships it, once, across restarts", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        install("0.0.141");
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...LINE, ...release(false), kind: "in-progress" });
+        expect((yield* exportRow).deployVersion).toBe("0.0.142");
+        install("0.0.142");
+        yield* restartSweep;
+        yield* tools.set(COORDINATOR, { ...LINE, ...release(true), kind: "done" });
+        expect((yield* exportRow).deployVersion).toBe("0.0.143");
+        const before = yield* eventCount;
+        yield* restartSweep;
+        yield* restartSweep;
+        expect((yield* exportRow).dismissedAt).toBeUndefined();
+        expect(yield* eventCount).toBe(before);
+        // Another write on finished work keeps its release.
+        install("0.0.143");
+        yield* tools.set(COORDINATOR, { ...LINE, kind: "done" });
+        expect((yield* exportRow).deployVersion).toBe("0.0.143");
+        const written = yield* eventCount;
+        yield* restartSweep;
+        yield* restartSweep;
+        expect((yield* exportRow).dismissedAt).toBeDefined();
+        expect(yield* eventCount).toBe(written + 1);
+      }).pipe(Effect.ensuring(Effect.sync(() => install(installed)))),
+    ),
+  );
+
+  it.effect("moves a slipped line on Done, Undo Done and Done, unless its version was chosen", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const act = (id: string, action: "done" | "undo-done", version: string) =>
+          Effect.flatMap(DateTime.now, (now) =>
+            dispatch({
+              type: "project.status.action",
+              commandId: nextCommandId(),
+              projectId: PROJECT_ID,
+              coordinatorThreadId: COORDINATOR,
+              statusId: id,
+              version,
+              action,
+              taskId: TaskId.make(id + "-task"),
+              createdAt: DateTime.formatIso(now),
+            }),
+          );
+        for (const chosen of [false, true]) {
+          install("0.0.141");
+          const id = chosen ? "chosen" : "planned";
+          const row = Effect.map(readMarker(PROJECT_ID), (marker) => statusOf(marker, id));
+          yield* tools.set(COORDINATOR, {
+            ...release(true),
+            id,
+            title: id,
+            summary: "Check the report.",
+            action: "Open the report.",
+            kind: "your-move",
+            ...(chosen ? { deployVersion: "0.0.142" } : {}),
+          });
+          const opened = (yield* row).kindSince!;
+          install("0.0.142");
+          yield* TestClock.adjust("1 second");
+          yield* act(id, "done", opened);
+          expect((yield* row).deployVersion).toBe(chosen ? "0.0.142" : "0.0.143");
+          yield* TestClock.adjust("1 second");
+          yield* act(id, "undo-done", opened);
+          expect((yield* row).deployVersion).toBe(chosen ? "0.0.142" : "0.0.143");
+          install("0.0.143");
+          yield* TestClock.adjust("1 second");
+          yield* act(id, "done", (yield* row).kindSince!);
+          expect((yield* row).deployVersion).toBe(chosen ? "0.0.142" : "0.0.144");
+          yield* restartSweep;
+          expect((yield* row).dismissedAt !== undefined).toBe(chosen);
+        }
+      }).pipe(Effect.ensuring(Effect.sync(() => install(installed)))),
+    ),
+  );
+
+  it.effect("expires once at 24 hours across restarts, preserves history and reopens", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, DONE);
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        yield* TestClock.adjust("86399999 millis");
+        yield* reactor.sweep;
+        expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+        yield* TestClock.adjust("1 millis");
+        const restarted = yield* StatusDeadlineReactor.make.pipe(
+          Effect.provide(ProjectionProjectRepositoryLive),
+        );
+        yield* restarted.sweep;
+        yield* reactor.sweep;
+        const hidden = yield* tools.list(COORDINATOR, ["agents"], { includeHidden: true });
+        expect(hidden.statuses[0]?.dismissedAt).toBe("2026-10-29T12:00:00.000Z");
+        const sql = yield* SqlClient.SqlClient;
+        expect(
+          yield* sql`SELECT text FROM projection_status_updates WHERE status_id='payouts' AND text LIKE 'Cleared%'`,
+        ).toHaveLength(1);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "in-progress", summary: "Resumed" });
+        expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect(
+    "retains legacy Next deploy rows until explicitly associated with the running release",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          yield* tools.set(COORDINATOR, {
+            ...DONE,
+            nextDeploy: true,
+            outcomes: ["Started", "Tested", "In the build"].map((label) => ({
+              label,
+              complete: true,
+            })),
+          });
+          yield* TestClock.adjust("2 days");
+          yield* reactor.sweep;
+          expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeUndefined();
+          yield* tools.set(COORDINATOR, { ...DONE, deployVersion: packageJson.version });
+          yield* reactor.sweep;
+          expect(statusOf(yield* readMarker(PROJECT_ID), "payouts").dismissedAt).toBeDefined();
+        }),
+      ),
+  );
   const DONE = {
     kind: "done",
     id: "payouts",
@@ -1646,11 +2255,11 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("keeps checked-off history without consuming visible board slots", () =>
+  it.effect("keeps checked-off history when adding a workstream", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index += 1) {
+        for (let index = 0; index < 4; index += 1) {
           yield* tools.set(COORDINATOR, {
             kind: "done",
             id: `w${index}`,
@@ -1669,7 +2278,7 @@ describe("checking off finished workstreams", () => {
           summary: "Starting.",
         });
         const ids = ((yield* readMarker(PROJECT_ID)).statuses ?? []).map((status) => status.id);
-        expect(ids).toHaveLength(PROJECT_STATUS_LIMIT + 1);
+        expect(ids).toHaveLength(5);
         expect(ids).toContain("w3");
         expect(ids).toContain("w1");
         expect(ids).toContain("next");
@@ -1693,55 +2302,314 @@ describe("Stalled rows", () => {
     agents: [PDF],
   } as const;
 
-  it.effect("follows a remote placement through work, disconnect and completion", () =>
+  it.effect(
+    "rejects unrelated, cyclic, deleted and colliding placements on writes and refresh",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const tools = yield* statusTools;
+          const manager = ThreadId.make("lead");
+          const cycle = ThreadId.make("loop");
+          yield* createThread(manager, PROJECT_ID, "Lead", COORDINATOR);
+          yield* createThread(cycle, PROJECT_ID, "manager: loop");
+          const sql = yield* SqlClient.SqlClient;
+          // Model imported history, including a cycle that local creation would reject.
+          yield* sql`UPDATE orchestration_events
+        SET event_type = 'thread.history-restored',
+            payload_json = json_object('event', json_object('type', 'thread.created',
+              'payload', json_set(payload_json, '$.createdByThreadId',
+                CASE WHEN stream_id = ${cycle} THEN ${cycle} ELSE ${COORDINATOR} END)))
+        WHERE event_type = 'thread.created' AND stream_id IN (${manager}, ${cycle})`;
+          const snapshots = yield* ProjectionSnapshotQuery;
+          const refresh = Effect.map(
+            snapshots.getProjectShells([PROJECT_ID]),
+            (projects) =>
+              projects[0]?.assistant?.statuses?.find((status) => status.id === "pdf")?.remoteAgents,
+          );
+          const record = makeRecord({
+            homeProjectId: PROJECT_ID,
+            creatorThreadId: manager,
+            lastPhase: "running",
+            createdAt: NOW,
+          });
+          const row = { ...PDF_ROW, agents: [record.threadId] };
+          yield* store.put(record);
+          yield* tools.set(COORDINATOR, row);
+          expect(yield* refresh).toHaveLength(1);
+          yield* dispatch({ type: "thread.delete", threadId: manager, commandId: nextCommandId() });
+          for (const creatorThreadId of [manager, OTHER_COORDINATOR, SALES, cycle, "missing"]) {
+            yield* store.put({ ...record, creatorThreadId });
+            expect((yield* tools.set(COORDINATOR, row).pipe(Effect.flip)).message).toContain(
+              "is not a thread",
+            );
+            expect(yield* refresh).toBeUndefined();
+          }
+          yield* createThread(manager, PROJECT_ID, "manager: recreated");
+          yield* store.put(record);
+          expect((yield* tools.set(COORDINATOR, row).pipe(Effect.flip)).message).toContain(
+            "is not a thread",
+          );
+          yield* store.put({ ...record, creatorThreadId: COORDINATOR, threadId: PDF });
+          expect((yield* tools.set(COORDINATOR, PDF_ROW).pipe(Effect.flip)).message).toContain(
+            "is not a thread",
+          );
+        }),
+      ),
+  );
+
+  it.effect("keeps lost placement history but rejects linking it again", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const store = yield* RemoteAgentStore;
         const tools = yield* statusTools;
-        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
-        const record = makeRecord({
-          homeProjectId: PROJECT_ID,
-          creatorThreadId: COORDINATOR,
-          lastPhase: "running",
-          createdAt: NOW,
-        });
-        yield* store.put(record);
+        const record = makeRecord({ homeProjectId: PROJECT_ID, creatorThreadId: COORDINATOR });
         const row = { ...PDF_ROW, agents: [record.threadId] };
-        const saved = yield* tools.set(COORDINATOR, row);
-        expect(saved.warning).toBeUndefined();
-        expect(saved.status?.remoteAgents).toMatchObject([
-          { title: "Pricing", machineId: "mini", phase: "running" },
-        ]);
-        const foreign = yield* tools.set(OTHER_COORDINATOR, row).pipe(Effect.flip);
-        expect(foreign.message).toContain("is not a thread in this Project");
-        yield* at(30);
-        yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(0);
-        const unreachableSince = DateTime.formatIso(yield* DateTime.now);
-        yield* store.put({ ...record, lastPhase: "stale", unreachableSince });
-        expect((yield* tools.list(COORDINATOR)).stalled).toBeUndefined();
-        yield* at(44);
-        yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(0);
-        yield* at(45);
-        yield* reactor.sweep;
-        yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(1);
-        expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe("pdf");
-        yield* store.put({ ...record, lastPhase: "completed" });
-        expect(
-          (yield* tools.list(COORDINATOR, ["agents"], { stale: true })).statuses.map(
-            (status) => status.id,
-          ),
-        ).toEqual(["pdf"]);
-        expect((yield* tools.set(COORDINATOR, row)).warning).toContain(
-          "none of its agents is running",
+        yield* store.put(record);
+        yield* tools.set(COORDINATOR, row);
+        yield* store.put({ ...record, state: "lost", endedAt: NOW });
+        expect((yield* tools.set(COORDINATOR, row).pipe(Effect.flip)).message).toContain(
+          "is not a thread",
         );
+        const saved = yield* tools.set(COORDINATOR, {
+          kind: "in-progress",
+          id: row.id,
+          summary: "Recovering the export.",
+        });
+        expect(saved.status?.agents).toEqual(row.agents);
+        expect(saved.status?.remoteAgents).toMatchObject([{ state: "lost" }]);
       }),
     ),
   );
 
-  it.effect("nudges the coordinator once when no linked agent has run for 15 minutes", () =>
+  for (const conflict of ["foreign", "deleted", "placement", "foreign placement"] as const) {
+    it.effect(`ignores a ${conflict} shell collision for warnings and stall nudges`, () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          const sql = yield* SqlClient.SqlClient;
+          yield* tools.set(COORDINATOR, PDF_ROW);
+          // A pending approval would keep a valid local agent live indefinitely.
+          yield* sql`UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = ${PDF}`;
+          if (conflict === "placement" || conflict === "foreign placement") {
+            const store = yield* RemoteAgentStore;
+            yield* store.put(
+              makeRecord({
+                homeProjectId: conflict === "placement" ? PROJECT_ID : OTHER_PROJECT_ID,
+                creatorThreadId: conflict === "placement" ? COORDINATOR : OTHER_COORDINATOR,
+                threadId: PDF,
+                lastPhase: "running",
+              }),
+            );
+          } else if (conflict === "foreign") {
+            yield* sql`UPDATE projection_threads SET project_id = ${OTHER_PROJECT_ID} WHERE thread_id = ${PDF}`;
+          } else {
+            yield* sql`UPDATE projection_threads SET deleted_at = ${NOW} WHERE thread_id = ${PDF}`;
+          }
+          const saved = yield* tools.set(COORDINATOR, {
+            kind: "in-progress",
+            id: PDF_ROW.id,
+            summary: "Checking the export.",
+          });
+          expect(saved.warning).toContain("none of its agents is running");
+          yield* at(16);
+          expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe(PDF_ROW.id);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+        }),
+      ),
+    );
+  }
+
+  it.effect("projects a manager-created linked worker through peer loss and recovery", () => {
+    const now = Date.parse(NOW);
+    const machineId = "test-host";
+    const projectId = "peer-project";
+    const label = "Office-1";
+    const offer = {
+      environmentId: machineId,
+      machine: label,
+      execution: { manager: true, worker: true, standing: true },
+      managerCapable: true,
+      headroom: 40,
+      expiresAt: now + 10_000,
+    };
+    const peer = makeFakePeer({ machineId });
+    const machines = Layer.succeed(AgentMachines, {
+      ...peer.service,
+      linked: Effect.succeed([{ id: machineId, label }]),
+      placementInputs: () =>
+        Effect.succeed({
+          settings: {
+            mode: "single",
+            singleMachineId: machineId,
+            localPreference: 50,
+            allowLocalFallback: false,
+            machines: {
+              [machineId]: {
+                label,
+                baseUrl: "https://example.test",
+                enabled: true,
+                preference: 50,
+              },
+            },
+          },
+          localOnly: false,
+          candidates: [
+            { id: "local", label: "Local", capacity: null, ineligibleReason: "local unavailable" },
+            { id: machineId, label, ineligibleReason: null, capacity: offer },
+          ],
+          peerProjectIds: new Map([[machineId, projectId]]),
+        }),
+    });
+    const linked = TestHandlers.pipe(
+      Layer.provide(
+        FileSystem.layerNoop({
+          readDirectory: () => Effect.succeed([]),
+          readFileString: () => Effect.succeed(""),
+        }),
+      ),
+      Layer.provideMerge(RemoteAgentsLive),
+      Layer.provideMerge(machines),
+      Layer.provideMerge(Layer.mock(AgentCompletionReactor)({ enqueueProject: () => Effect.void })),
+      Layer.provideMerge(TestEngine),
+      Layer.provideMerge(MemoryRemoteAgentStore),
+    );
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      yield* seed;
+      const manager = ThreadId.make("lead");
+      yield* createThread(manager, PROJECT_ID, "Lead", COORDINATOR);
+      yield* dispatch({ type: "thread.pin", commandId: nextCommandId(), threadId: manager });
+      const tools = yield* statusTools;
+      const worker = yield* tools.create(manager, {
+        title: "Check export",
+        message: "Verify the PDF.",
+        machine: machineId,
+      });
+      expect(worker.machineLabel).toBe(label);
+      const record = yield* (yield* RemoteAgentStore).list;
+      expect(record).toMatchObject([
+        { creatorThreadId: manager, threadId: worker.threadId, homeProjectId: PROJECT_ID },
+      ]);
+      const row = { ...PDF_ROW, agents: [worker.threadId] };
+      const saved = yield* tools.set(COORDINATOR, row);
+      expect(saved.status?.remoteAgents).toMatchObject([
+        { threadId: worker.threadId, phase: "starting" },
+      ]);
+      expect((yield* tools.set(OTHER_COORDINATOR, row).pipe(Effect.flip)).message).toContain(
+        "is not a thread in this Project",
+      );
+      const bridge = yield* makeRemoteAgentBridge;
+      const snapshots = yield* ProjectionSnapshotQuery;
+      const refresh = Effect.map(
+        snapshots.getProjectShells([PROJECT_ID]),
+        (projects) => projects[0]?.assistant?.statuses?.find((s) => s.id === row.id)?.remoteAgents,
+      );
+      const thread = peer.threads.get(worker.threadId);
+      if (!thread) throw new Error("Missing linked thread");
+      const turnId = TurnId.make("export-turn");
+      peer.threads.set(worker.threadId, {
+        ...thread,
+        updatedAt: NOW,
+        latestTurn: {
+          turnId,
+          state: "running",
+          requestedAt: NOW,
+          startedAt: NOW,
+          completedAt: null,
+          assistantMessageId: null,
+        },
+        session: {
+          threadId: worker.threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: worker.runtimeMode,
+          activeTurnId: turnId,
+          lastError: null,
+          updatedAt: NOW,
+        },
+      });
+      yield* bridge.pollOnce;
+      expect(yield* refresh).toMatchObject([{ threadId: worker.threadId, phase: "running" }]);
+      peer.state.reachable = false;
+      yield* bridge.pollOnce;
+      expect(yield* refresh).toMatchObject([{ threadId: worker.threadId, unreachableSince: NOW }]);
+      peer.state.reachable = true;
+      yield* TestClock.adjust("6 seconds");
+      yield* bridge.pollOnce;
+      const recovered = yield* refresh;
+      expect(recovered).toMatchObject([{ threadId: worker.threadId, phase: "running" }]);
+      expect(recovered?.[0]?.unreachableSince).toBeUndefined();
+      expect(peer.commands.map((command) => command.type)).toEqual([
+        "thread.create",
+        "thread.turn.start",
+      ]);
+    }).pipe(
+      Effect.provide(linked),
+      Effect.provideService(HostTimeZoneSource, () => ({ zone: "UTC", processZone: "UTC" })),
+    );
+  });
+
+  for (const managed of [false, true]) {
+    it.effect(
+      `follows a ${managed ? "managed" : "direct"} remote placement through work, disconnect and completion`,
+      () =>
+        withSeededEngine(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const tools = yield* statusTools;
+            const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+            const manager = ThreadId.make("manager");
+            if (managed) {
+              const lead = ThreadId.make("lead");
+              yield* createThread(lead, PROJECT_ID, "Lead", COORDINATOR);
+              yield* createThread(manager, PROJECT_ID, "Research", lead);
+            }
+            const record = makeRecord({
+              homeProjectId: PROJECT_ID,
+              creatorThreadId: managed ? manager : COORDINATOR,
+              lastPhase: "running",
+              createdAt: NOW,
+            });
+            yield* store.put(record);
+            const row = { ...PDF_ROW, agents: [record.threadId] };
+            const saved = yield* tools.set(COORDINATOR, row);
+            expect(saved.warning).toBeUndefined();
+            expect(saved.status?.remoteAgents).toMatchObject([
+              { title: "Pricing", machineId: "mini", phase: "running" },
+            ]);
+            const foreign = yield* tools.set(OTHER_COORDINATOR, row).pipe(Effect.flip);
+            expect(foreign.message).toContain("is not a thread in this Project");
+            yield* at(30);
+            yield* reactor.sweep;
+            expect(yield* nudges).toHaveLength(0);
+            const unreachableSince = DateTime.formatIso(yield* DateTime.now);
+            yield* store.put({ ...record, lastPhase: "stale", unreachableSince });
+            expect((yield* tools.list(COORDINATOR)).stalled).toBeUndefined();
+            yield* at(44);
+            yield* reactor.sweep;
+            expect(yield* nudges).toHaveLength(0);
+            yield* at(45);
+            yield* reactor.sweep;
+            yield* reactor.sweep;
+            expect(yield* nudges).toHaveLength(0);
+            expect((yield* tools.list(COORDINATOR)).stalled?.[0]?.id).toBe("pdf");
+            yield* store.put({ ...record, lastPhase: "completed" });
+            expect(
+              (yield* tools.list(COORDINATOR, ["agents"], { stale: true })).statuses.map(
+                (status) => status.id,
+              ),
+            ).toEqual(["pdf"]);
+            expect((yield* tools.set(COORDINATOR, row)).warning).toContain(
+              "none of its agents is running",
+            );
+          }),
+        ),
+    );
+  }
+  it.effect("does not nudge the coordinator when no linked agent has run for 15 minutes", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -1757,24 +2625,91 @@ describe("Stalled rows", () => {
         yield* reactor.sweep;
         yield* at(90);
         yield* reactor.sweep;
-        const sent = yield* nudges;
-        expect(sent.map((message) => message.messageId)).toEqual([
-          statusStallMessageId(PROJECT_ID, "pdf", Date.parse(NOW)),
-        ]);
-        expect(sent[0]?.source).toEqual({ kind: "agent", threadTitle: "Status" });
-        expect(sent[0]?.text).toContain('"Report PDF export" [status:pdf]');
-        expect(sent[0]?.text).toContain("No agent running for 15m");
-        expect(sent[0]?.text).toContain("cp_status_set");
-        // Delivered like a deadline reminder: it starts a turn once the coordinator is idle.
-        const deliveries = yield* makeAgentPushQueries(yield* SqlClient.SqlClient).listDeliveries(
-          PROJECT_ID,
-        );
-        expect(deliveries.map((delivery) => delivery.messageId)).toContain(sent[0]?.messageId);
+        expect(yield* nudges).toHaveLength(0);
       }),
     ),
   );
 
-  it.effect("starts a new clock when the row is updated, and nudges again only after it", () =>
+  it.effect(
+    "keeps a relinked row alive while the manager's workers run, then closes it for good",
+    () =>
+      withSeededEngine(
+        Effect.gen(function* () {
+          const tools = yield* statusTools;
+          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+          const manager = ThreadId.make("lead");
+          const workers = [ThreadId.make("worker-a"), ThreadId.make("worker-b")];
+          const session = (threadId: ThreadId, minutes: number, running: boolean) => {
+            const at = DateTime.formatIso(
+              DateTime.add(DateTime.makeUnsafe(NOW), { milliseconds: minutes * MINUTE }),
+            );
+            return dispatch({
+              type: "thread.session.set",
+              commandId: nextCommandId(),
+              threadId,
+              session: {
+                threadId,
+                status: running ? "running" : "ready",
+                providerName: "codex",
+                runtimeMode: "full-access",
+                activeTurnId: running ? TurnId.make(`turn-${threadId}`) : null,
+                lastError: null,
+                updatedAt: at,
+              },
+              createdAt: at,
+            });
+          };
+          yield* createThread(manager, PROJECT_ID, "manager: lead", COORDINATOR);
+          for (const worker of workers) yield* createThread(worker, PROJECT_ID, worker, manager);
+          yield* tools.set(COORDINATOR, { ...PDF_ROW, agents: [manager] });
+
+          // Session updates stand in for the workers starting and the manager going idle.
+          // They are not an accepted follow-up; delayedResultStatus.test.ts covers that path.
+          yield* at(1);
+          yield* session(manager, 1, true);
+          for (const worker of workers) yield* session(worker, 1, true);
+          yield* at(2);
+          yield* session(manager, 2, false);
+          yield* at(40);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+          expect((yield* tools.list(COORDINATOR)).stalled ?? []).toEqual([]);
+
+          // The coordinator links the workers that are actually running.
+          const relinked = yield* tools.set(COORDINATOR, {
+            kind: "in-progress",
+            id: "pdf",
+            summary: "Workers verify the export.",
+            agents: [manager, ...workers],
+          });
+          expect(relinked.warning).toBeUndefined();
+          expect(statusOf(yield* readMarker(PROJECT_ID), "pdf").agents).toEqual([
+            manager,
+            ...workers,
+          ]);
+          yield* at(90);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+
+          // Workers finish and the coordinator records the completion.
+          yield* at(95);
+          for (const worker of workers) yield* session(worker, 95, false);
+          const done = yield* tools.set(COORDINATOR, {
+            kind: "done",
+            id: "pdf",
+            state: "done",
+            summary: "Export verified.",
+          });
+          expect(done.warning).toBeUndefined();
+          yield* at(600);
+          yield* reactor.sweep;
+          expect(yield* nudges).toHaveLength(0);
+          expect(statusOf(yield* readMarker(PROJECT_ID), "pdf").state).toBe("done");
+        }),
+      ),
+  );
+
+  it.effect("keeps stall checks silent across row updates", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -1782,7 +2717,7 @@ describe("Stalled rows", () => {
         yield* tools.set(COORDINATOR, PDF_ROW);
         yield* at(20);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(1);
+        expect(yield* nudges).toHaveLength(0);
 
         yield* at(30);
         yield* tools.set(COORDINATOR, {
@@ -1792,10 +2727,10 @@ describe("Stalled rows", () => {
         });
         yield* at(44);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(1);
+        expect(yield* nudges).toHaveLength(0);
         yield* at(45);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(2);
+        expect(yield* nudges).toHaveLength(0);
 
         // Closing the row ends it: done rows never stall.
         yield* tools.set(COORDINATOR, {
@@ -1806,7 +2741,7 @@ describe("Stalled rows", () => {
         });
         yield* at(600);
         yield* reactor.sweep;
-        expect(yield* nudges).toHaveLength(2);
+        expect(yield* nudges).toHaveLength(0);
       }),
     ),
   );
@@ -1831,11 +2766,7 @@ describe("Stalled rows", () => {
         });
         yield* at(45);
         yield* reactor.sweep;
-        const sent = yield* nudges;
-        // The queued row with no agents is waiting, not stalled.
-        expect(sent).toHaveLength(1);
-        expect(sent[0]?.text).toContain("no agent is linked");
-        expect(sent[0]?.text).toContain("No update for 45m");
+        expect(yield* nudges).toHaveLength(0);
         const listed = yield* tools.list(COORDINATOR);
         expect(listed.stalled).toEqual([{ id: "copy", reason: "No update for 45m" }]);
       }),
@@ -1872,14 +2803,13 @@ describe("Stalled rows", () => {
     ),
   );
 
-  it.effect("asks the coordinator to update rows listing an agent it settles", () =>
+  it.effect("settles an agent without prompting for board upkeep", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
         yield* tools.set(COORDINATOR, PDF_ROW);
         const settled = yield* tools.settle(COORDINATOR, { agent: PDF });
-        expect(settled.statusReminder).toContain('"Report PDF export" [status:pdf] (working)');
-        expect(settled.statusReminder).toContain("cp_status_set");
+        expect(settled.statusReminder).toBeUndefined();
         const saved = yield* tools.set(COORDINATOR, {
           kind: "in-progress",
           id: "pdf",
@@ -1899,6 +2829,7 @@ describe("Stalled rows", () => {
   it.effect("records whether the user answered with the recommendation or a reply", () =>
     withSeededEngine(
       Effect.gen(function* () {
+        yield* userMessage("Ask about the payout pilot");
         const tools = yield* statusTools;
         const saved = yield* tools.set(COORDINATOR, PAYOUTS);
         const decision = saved.status!.decision!;
@@ -1942,7 +2873,7 @@ describe("board hygiene on tool calls", () => {
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
-        for (let index = 0; index < PROJECT_STATUS_LIMIT; index++) {
+        for (let index = 0; index < 30; index++) {
           yield* tools.set(COORDINATOR, {
             kind: "done",
             id: `d${index}`,
@@ -1996,13 +2927,8 @@ describe("board hygiene on tool calls", () => {
             summary: "Waiting",
             state: "queued",
           });
-          if (index === 14) expect(saved.boardWarning).toBeUndefined();
-          if (index === 15) {
-            expect(saved.boardWarning).toContain("16 visible");
-            expect(saved.stale).toEqual([
-              { id: "q15", title: "Queued 15", reason: "Visible board exceeds 15 rows" },
-            ]);
-          }
+          expect(saved).not.toHaveProperty("boardWarning");
+          expect(saved.stale).toEqual([]);
         }
         yield* TestClock.adjust("3 days");
         const removed = yield* tools.set(COORDINATOR, { kind: "queued", id: "q15", remove: true });
@@ -2186,48 +3112,652 @@ describe("typed board rows", () => {
     ),
   );
 
-  it.effect(
-    "sends one nudge per user action version and none once it is waiting on someone else",
-    () =>
-      withSeededEngine(
-        Effect.gen(function* () {
-          const tools = yield* statusTools;
-          const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
-          const messages = messagesOf(COORDINATOR).pipe(
-            Effect.map((rows) => rows.filter((m) => m.messageId.endsWith(":action:age"))),
-          );
-          const initial = yield* tools.set(COORDINATOR, {
-            id: "call",
-            title: "Pilot",
-            summary: "Check in",
-            kind: "your-move",
-            action: "Call Anna",
-          });
-          yield* TestClock.adjust("3 days");
-          const same = yield* tools.set(COORDINATOR, {
-            id: "call",
-            kind: "your-move",
-            summary: "Pending",
-          });
-          expect(same.status?.kindSince).toBe(initial.status?.kindSince);
-          expect(same.stale?.[0]?.reason).toBe("User action open for 3+ days");
-          yield* reactor.sweep;
-          yield* reactor.sweep;
-          expect(yield* messages).toHaveLength(1);
-          const changed = yield* tools.set(COORDINATOR, {
-            id: "call",
-            kind: "your-move",
-            action: "Email Anna",
-          });
-          expect(changed.status?.kindSince).not.toBe(initial.status?.kindSince);
-          yield* TestClock.adjust("3 days");
-          yield* reactor.sweep;
-          expect(yield* messages).toHaveLength(2);
-          yield* tools.set(COORDINATOR, { id: "call", kind: "waiting", waitingOn: "Pilot team" });
-          yield* TestClock.adjust("3 days");
-          yield* reactor.sweep;
-          expect(yield* messages).toHaveLength(2);
-        }),
-      ),
+  it.effect("keeps user action age warnings out of coordinator turns", () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        const reactor = yield* StatusDeadlineReactor.StatusDeadlineReactor;
+        const messages = messagesOf(COORDINATOR).pipe(
+          Effect.map((rows) => rows.filter((m) => m.messageId.endsWith(":action:age"))),
+        );
+        const initial = yield* tools.set(COORDINATOR, {
+          id: "call",
+          title: "Pilot",
+          summary: "Check in",
+          kind: "your-move",
+          action: "Call Anna",
+        });
+        yield* TestClock.adjust("3 days");
+        const same = yield* tools.set(COORDINATOR, {
+          id: "call",
+          kind: "your-move",
+          summary: "Pending",
+        });
+        expect(same.status?.kindSince).toBe(initial.status?.kindSince);
+        expect(same.stale?.[0]?.reason).toBe("User action open for 3+ days");
+        yield* reactor.sweep;
+        yield* reactor.sweep;
+        expect(yield* messages).toHaveLength(0);
+        const changed = yield* tools.set(COORDINATOR, {
+          id: "call",
+          kind: "your-move",
+          action: "Email Anna",
+        });
+        expect(changed.status?.kindSince).not.toBe(initial.status?.kindSince);
+        yield* TestClock.adjust("3 days");
+        yield* reactor.sweep;
+        expect(yield* messages).toHaveLength(0);
+        yield* tools.set(COORDINATOR, { id: "call", kind: "waiting", waitingOn: "Pilot team" });
+        yield* TestClock.adjust("3 days");
+        yield* reactor.sweep;
+        expect(yield* messages).toHaveLength(0);
+      }),
+    ),
   );
 });
+
+it.effect(
+  "publishes one quiet decision to its owner and Assistant and accepts reads only on those threads",
+  () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, blocking: true });
+        const engine = yield* OrchestrationEngineService;
+        const receipts = yield* engine.streamDomainEvents.pipe(
+          Stream.filter(
+            (e) =>
+              e.type === "thread.meta-updated" && e.payload.quietThread?.decisions.length === 1,
+          ),
+          Stream.take(2),
+          Stream.runCollect,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const environmentId = EnvironmentId.make("local");
+        const start = yield* Quiet.QuietThreadReactor.pipe(
+          Effect.provide(Quiet.layer),
+          Effect.provideService(ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(environmentId),
+            getDescriptor: Effect.succeed({
+              environmentId,
+              label: "Local",
+            } as ExecutionEnvironmentDescriptor),
+          }),
+        );
+        yield* start;
+        const published = yield* Fiber.join(receipts);
+        expect(published.map((e) => e.aggregateId)).toEqual([COORDINATOR, ASSISTANT]);
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const shell = yield* snapshots.getShellSnapshot();
+        const owner = shell.threads.find((t) => t.id === COORDINATOR)?.quietThread;
+        const assistant = shell.threads.find((t) => t.id === ASSISTANT)?.quietThread;
+        expect(owner?.decisions[0]?.question).toBe(PAYOUTS.question);
+        expect(assistant?.decisions).toEqual([
+          {
+            ...owner!.decisions[0],
+            id: encodeJson([environmentId, PROJECT_ID, COORDINATOR, PAYOUTS.id]),
+            environmentId,
+            coordinatorThreadId: COORDINATOR,
+            projectTitle: shell.projects.find((p) => p.id === PROJECT_ID)!.title,
+          },
+        ]);
+        expect(assistant?.alertIds).toEqual([]);
+        const revoked = yield* engine.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "thread.meta-updated" &&
+              event.aggregateId === ASSISTANT &&
+              event.payload.quietThread?.decisions.length === 0,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        yield* setAssistantSettings({ projects: [OTHER_PROJECT_ID] });
+        // The test settings service has no change stream. A Project refresh
+        // reads the same access settings as a reconnect.
+        yield* dispatch({
+          type: "project.meta.update",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          title: "Renamed",
+        });
+        yield* Fiber.join(revoked);
+        const afterRevocation = yield* snapshots.getShellSnapshot();
+        expect(afterRevocation.threads.find((t) => t.id === ASSISTANT)?.quietThread).toMatchObject({
+          decisions: [],
+          history: [],
+          alertIds: [],
+        });
+        expect(shell.threads.find((t) => t.id === SALES)?.quietThread).toBeUndefined();
+        const read = (threadId: ThreadId, revision: number) =>
+          dispatch({
+            type: "thread.quiet.read",
+            threadId,
+            revision,
+            commandId: nextCommandId(),
+            createdAt: NOW,
+          });
+        yield* read(SALES, 1).pipe(Effect.flip);
+        yield* read(COORDINATOR, 2).pipe(Effect.flip);
+        yield* read(COORDINATOR, 1);
+        expect(
+          (yield* snapshots.getShellSnapshot()).threads.find((t) => t.id === COORDINATOR)
+            ?.quietThread?.readRevision,
+        ).toBe(1);
+        const answer = () =>
+          dispatch({
+            type: "thread.turn.start",
+            commandId: nextCommandId(),
+            threadId: COORDINATOR,
+            message: {
+              messageId: MessageId.make("quiet-reply-" + commandCounter),
+              role: "user",
+              text: statusReplyText(PAYOUTS.title, "Pilot with five", {
+                statusId: PAYOUTS.id,
+                openedAt: owner!.decisions[0]!.openedAt,
+              }),
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: NOW,
+          });
+        yield* answer();
+        const stale = yield* answer().pipe(Effect.flip);
+        expect(stale.message).toContain("changed or was answered");
+      }),
+    ),
+);
+
+it.effect(
+  "binds numbered replies to the original order and records a hold without authorizing an alternative",
+  () =>
+    withSeededEngine(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        for (const id of ["terms", "pilot", "site"])
+          yield* tools.set(COORDINATOR, { ...PAYOUTS, id, title: id, question: "Use " + id + "?" });
+        const board = yield* readMarker(PROJECT_ID);
+        const decisions = ["pilot", "terms", "site"].map((statusId) => {
+          const d = statusOf(board, statusId).decision!;
+          expect(d.answer).toBe(PAYOUTS.answer);
+          return {
+            question: d.question,
+            recommendation: d.recommendation,
+            openedAt: d.openedAt,
+            ...(d.why !== undefined ? { why: d.why } : {}),
+            ...(d.deadline !== undefined ? { deadline: d.deadline } : {}),
+            answer: PAYOUTS.answer,
+            id: encodeJson([PROJECT_ID, statusId]),
+            statusId,
+            projectId: PROJECT_ID,
+            version: d.openedAt,
+          };
+        });
+        const seen = { revision: 1, items: [], updatedAt: NOW, decisions };
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          commandId: nextCommandId(),
+          threadId: COORDINATOR,
+          quietThread: {
+            ...seen,
+            revision: 2,
+            decisions: decisions.toReversed(),
+            readRevision: 1,
+            activeCount: 0,
+            alertIds: [],
+            activity: [],
+            history: [seen],
+          },
+          createdAt: NOW,
+        });
+        const reply = (text: string) =>
+          dispatch({
+            type: "thread.turn.start",
+            threadId: COORDINATOR,
+            quietRevision: 1,
+            commandId: nextCommandId(),
+            message: {
+              messageId: MessageId.make("numbered-" + commandCounter),
+              role: "user",
+              text,
+              attachments: [],
+            },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            createdAt: NOW,
+          });
+        yield* dispatch({
+          type: "project.status.automate",
+          commandId: nextCommandId(),
+          projectId: PROJECT_ID,
+          statusId: "terms",
+          openedAt: decisions[1]!.openedAt,
+          enabled: true,
+          createdAt: NOW,
+        });
+        expect(statusOf(yield* readMarker(PROJECT_ID), "terms").decision?.autoAccept).toBeDefined();
+        yield* reply("Yes to 1 and 3, hold off on 2");
+        const after = yield* readMarker(PROJECT_ID);
+        expect(statusOf(after, "pilot").decision?.answeredWith).toBe("recommendation");
+        expect(statusOf(after, "terms").decision?.answeredAt).toBeUndefined();
+        expect(statusOf(after, "terms").decision?.heldAt).toBe(NOW);
+        expect(statusOf(after, "terms").decision?.autoAccept).toBeUndefined();
+        yield* reply("yes to 2");
+        const accepted = statusOf(yield* readMarker(PROJECT_ID), "terms").decision!;
+        expect(accepted.answeredWith).toBe("recommendation");
+        expect(accepted.heldAt).toBeUndefined();
+        const messageId = accepted.answerMessageId!;
+        const retry = quietRetryCommand(COORDINATOR, messageId, NOW);
+        yield* dispatch(quietRetryCommand(COORDINATOR, MessageId.make("missing"), NOW)).pipe(
+          Effect.flip,
+        );
+        const failed = {
+          projectId: PROJECT_ID,
+          coordinatorThreadId: COORDINATOR,
+          messageId,
+          statusId: "terms",
+          version: accepted.openedAt,
+          answeredAt: NOW,
+          stage: "failed" as const,
+          retryable: true,
+        };
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          commandId: nextCommandId(),
+          threadId: COORDINATOR,
+          createdAt: NOW,
+          quietThread: {
+            ...seen,
+            revision: 3,
+            readRevision: 1,
+            activeCount: 0,
+            alertIds: [],
+            activity: [],
+            history: [seen],
+            answerReceipts: [failed],
+          },
+        });
+        yield* dispatch({ ...retry, commandId: nextCommandId() }).pipe(Effect.flip);
+        const result = yield* dispatch(retry);
+        expect(yield* dispatch(retry)).toEqual(result);
+        yield* tools.set(COORDINATOR, {
+          kind: "decide",
+          id: "terms",
+          confirmAnswer: { messageId, openedAt: accepted.openedAt },
+        });
+        expect(
+          statusOf(yield* readMarker(PROJECT_ID), "terms").decision?.confirmedAt,
+        ).toBeDefined();
+        expect(statusOf(after, "site").decision?.answeredWith).toBe("recommendation");
+        yield* reply("yes to 1").pipe(Effect.flip);
+        expect(statusOf(yield* readMarker(PROJECT_ID), "site").decision?.answeredWith).toBe(
+          "recommendation",
+        );
+      }),
+    ),
+);
+
+it.effect("refuses numbered answers without a verified owner or snapshot", () =>
+  assistantTest(
+    Effect.gen(function* () {
+      const tools = yield* statusTools;
+      yield* tools.set(COORDINATOR, PAYOUTS);
+      for (const threadId of [ASSISTANT, SALES, COORDINATOR]) {
+        const failure = yield* dispatch({
+          type: "thread.turn.start",
+          threadId,
+          commandId: nextCommandId(),
+          quietRevision: 1,
+          message: {
+            messageId: MessageId.make("unbound-" + commandCounter),
+            role: "user",
+            text: "yes to 1",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          createdAt: NOW,
+        }).pipe(Effect.flip);
+        expect(failure._tag).toBe("OrchestrationCommandInvariantError");
+      }
+      expect(
+        statusOf(yield* readMarker(PROJECT_ID), PAYOUTS.id).decision?.answeredAt,
+      ).toBeUndefined();
+    }),
+  ),
+);
+
+it.effect(
+  "recovers a projected revision after a failed owner read without delaying the Assistant",
+  () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, blocking: true });
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          threadId: COORDINATOR,
+          commandId: nextCommandId(),
+          createdAt: NOW,
+          quietThread: {
+            revision: 9,
+            readRevision: 8,
+            activeCount: 0,
+            updatedAt: NOW,
+            items: [],
+            decisions: [],
+            activity: [],
+            history: [],
+            alertIds: [],
+          },
+        });
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const engine = yield* OrchestrationEngineService;
+        const published = (id: ThreadId) =>
+          engine.streamDomainEvents.pipe(
+            Stream.filter(
+              (e) =>
+                e.type === "thread.meta-updated" &&
+                e.aggregateId === id &&
+                e.payload.quietThread?.decisions.length === 1,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        const assistant = yield* published(ASSISTANT);
+        const owner = yield* published(COORDINATOR);
+        let failed = false;
+        const environmentId = EnvironmentId.make("local");
+        const start = yield* Quiet.QuietThreadReactor.pipe(
+          Effect.provide(Quiet.layer),
+          Effect.provideService(ProjectionSnapshotQuery, {
+            ...snapshots,
+            getThreadShellById: (id) => {
+              if (id === COORDINATOR && !failed) {
+                failed = true;
+                return Effect.die("synthetic projection failure");
+              }
+              return snapshots.getThreadShellById(id);
+            },
+          }),
+          Effect.provideService(ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(environmentId),
+            getDescriptor: Effect.succeed({
+              environmentId,
+              label: "Local",
+            } as ExecutionEnvironmentDescriptor),
+          }),
+        );
+        yield* start;
+        yield* Fiber.join(assistant);
+        const current = Effect.map(
+          snapshots.getShellSnapshot(),
+          (snapshot) => snapshot.threads.find((t) => t.id === COORDINATOR)?.quietThread,
+        );
+        expect((yield* current)?.revision).toBe(9);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(owner);
+        expect(yield* current).toMatchObject({
+          revision: 10,
+          readRevision: 8,
+          history: [{ revision: 9 }],
+        });
+      }),
+    ),
+);
+
+const quietEnvironment = {
+  getEnvironmentId: Effect.succeed(EnvironmentId.make("local")),
+  getDescriptor: Effect.succeed({
+    environmentId: EnvironmentId.make("local"),
+    label: "Local",
+  } as ExecutionEnvironmentDescriptor),
+};
+
+it.effect("reports the terminal state of steered answers locally and in linked overviews", () =>
+  assistantTest(
+    Effect.gen(function* () {
+      yield* userMessage("Track the payout decisions");
+      const tools = yield* statusTools;
+      const sql = yield* SqlClient.SqlClient;
+      const failed: string[] = [];
+      for (const state of ["interrupted", "error", "completed", "running"]) {
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, id: state, title: state });
+        const openedAt = statusOf(yield* readMarker(PROJECT_ID), state).decision!.openedAt;
+        const id = statusAnswerMessageId(PROJECT_ID, state, openedAt);
+        if (state === "interrupted" || state === "error") failed.push(id);
+        yield* dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(id),
+          threadId: COORDINATOR,
+          message: {
+            messageId: MessageId.make(id),
+            text: statusReplyText(state, PAYOUTS.answer, { statusId: state, openedAt }),
+            attachments: [],
+          },
+          createdAt: NOW,
+        });
+        yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
+        VALUES (${COORDINATOR},${state},${state},${NOW},'[]')`;
+        yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+        VALUES (${id},${COORDINATOR},${state},'info','provider.user-steer.accepted','Accepted',${encodeJson({ requestId: id })},${NOW})`;
+      }
+      const engine = yield* OrchestrationEngineService;
+      const publication = () =>
+        engine.streamDomainEvents.pipe(
+          Stream.filter(
+            (e) =>
+              e.type === "thread.meta-updated" &&
+              e.aggregateId === ASSISTANT &&
+              !!e.payload.quietThread,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      const published = yield* publication();
+      const start = yield* Quiet.QuietThreadReactor.pipe(
+        Effect.provide(Quiet.layer),
+        Effect.provideService(ServerEnvironment, quietEnvironment),
+      );
+      yield* start;
+      yield* Fiber.join(published);
+      const shell = yield* (yield* ProjectionSnapshotQuery).getShellSnapshot();
+      const kinds = (id: ThreadId) =>
+        Object.fromEntries(
+          shell.threads
+            .find((t) => t.id === id)!
+            .quietThread!.items.map((i) => [i.statusId, i.kind]),
+        );
+      expect(kinds(COORDINATOR)).toEqual({ interrupted: "failed", error: "failed" });
+      expect(
+        Object.fromEntries(
+          shell.threads
+            .find((t) => t.id === COORDINATOR)!
+            .quietThread!.answerReceipts!.map((r) => [r.statusId, r.stage]),
+        ),
+      ).toEqual({
+        interrupted: "failed",
+        error: "failed",
+        completed: "delivered",
+        running: "delivered",
+      });
+      expect(kinds(ASSISTANT)).toEqual({ interrupted: "failed", error: "failed" });
+      expect(
+        overviewProjectsOf(shell)
+          .find((p) => p.projectId === PROJECT_ID)
+          ?.failedAnswerIds?.toSorted(),
+      ).toEqual(failed.toSorted());
+      const interrupted = yield* publication();
+      yield* dispatch({
+        type: "thread.turn.interrupt",
+        threadId: COORDINATOR,
+        commandId: nextCommandId(),
+        createdAt: NOW,
+        turnId: TurnId.make("running"),
+      });
+      yield* Fiber.join(interrupted);
+      const after = yield* (yield* ProjectionSnapshotQuery).getShellSnapshot();
+      for (const id of [COORDINATOR, ASSISTANT])
+        expect(
+          after.threads
+            .find((t) => t.id === id)
+            ?.quietThread?.items.find((i) => i.statusId === "running")?.kind,
+        ).toBe("failed");
+      expect(
+        overviewProjectsOf(after).find((p) => p.projectId === PROJECT_ID)?.failedAnswerIds,
+      ).toHaveLength(3);
+      const checkpoint = yield* publication();
+      yield* dispatch({
+        type: "thread.turn.diff.complete",
+        threadId: COORDINATOR,
+        commandId: nextCommandId(),
+        createdAt: NOW,
+        turnId: TurnId.make("completed"),
+        completedAt: NOW,
+        checkpointRef: CheckpointRef.make("refs/t3/checkpoints/owner/turn/1"),
+        checkpointTurnCount: 1,
+        status: "error",
+        files: [],
+      });
+      yield* Fiber.join(checkpoint);
+      const final = yield* (yield* ProjectionSnapshotQuery).getShellSnapshot();
+      expect(
+        overviewProjectsOf(final).find((p) => p.projectId === PROJECT_ID)?.failedAnswerIds,
+      ).toHaveLength(4);
+    }),
+  ),
+);
+
+it.effect(
+  "hides linked revisions during startup and failed reads, restores them on return and purges revoked access",
+  () =>
+    assistantTest(
+      Effect.gen(function* () {
+        const environmentId = EnvironmentId.make("remote");
+        const machine = { id: environmentId, label: "Remote" };
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          agentPlacement: {
+            machines: {
+              remote: {
+                label: machine.label,
+                baseUrl: "http://127.0.0.1",
+                enabled: true,
+                preference: 50,
+              },
+            },
+          },
+        });
+        const tools = yield* statusTools;
+        yield* tools.set(COORDINATOR, { ...PAYOUTS, blocking: true });
+        const board = {
+          environmentId,
+          machineLabel: machine.label,
+          projectId: ProjectId.make("remote-project"),
+          projectTitle: "Remote",
+          coordinatorThreadId: ThreadId.make("remote-owner"),
+          stale: false,
+          statuses: [statusOf(yield* readMarker(PROJECT_ID), PAYOUTS.id)],
+        };
+        const { decisions } = quietStatus([board], true, new Set(), new Set());
+        yield* dispatch({
+          type: "thread.quiet.publish",
+          threadId: ASSISTANT,
+          commandId: nextCommandId(),
+          createdAt: NOW,
+          quietThread: {
+            revision: 7,
+            readRevision: 0,
+            updatedAt: NOW,
+            decisions,
+            items: [],
+            activity: [],
+            activeCount: 0,
+            alertIds: [],
+            history: [],
+          },
+        });
+        const engine = yield* OrchestrationEngineService;
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const receipt = () =>
+          engine.streamDomainEvents.pipe(
+            Stream.filter(
+              (e) =>
+                e.type === "thread.meta-updated" &&
+                e.aggregateId === ASSISTANT &&
+                !!e.payload.quietThread,
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        const state = Effect.map(
+          snapshots.getShellSnapshot(),
+          (s) => s.threads.find((t) => t.id === ASSISTANT)!.quietThread!,
+        );
+        const ready = yield* Deferred.make<void>();
+        const fallback = yield* AssistantNeedsYou;
+        let mode: string = "online";
+        const read = Effect.gen(function* () {
+          yield* Deferred.await(ready);
+          if (mode === "failed") return yield* fallback.read;
+          return {
+            items: [],
+            machines: [
+              {
+                environmentId,
+                label: machine.label,
+                state: mode === "offline" ? ("offline" as const) : ("online" as const),
+              },
+            ],
+            boards: mode === "revoked" ? [] : [board],
+          };
+        });
+        const first = yield* receipt();
+        const start = yield* Quiet.QuietThreadReactor.pipe(
+          Effect.provide(Quiet.layer),
+          Effect.provideService(Reach, { ...(yield* Reach), machines: Effect.succeed([machine]) }),
+          Effect.provideService(AssistantNeedsYou, { ...fallback, read }),
+          Effect.provideService(ServerEnvironment, quietEnvironment),
+        );
+        yield* start;
+        yield* Fiber.join(first);
+        const hidden = (current: Readonly<typeof decisions>) =>
+          expect(current.some((d) => d.environmentId === environmentId)).toBe(false);
+        hidden((yield* state).decisions);
+        expect((yield* state).history).toEqual([]);
+        const initial = yield* receipt();
+        yield* Deferred.succeed(ready, undefined);
+        yield* Fiber.join(initial);
+        expect((yield* state).history.find((h) => h.revision === 7)?.decisions).toEqual(decisions);
+        const refresh = (next: string) =>
+          Effect.gen(function* () {
+            mode = next;
+            const notified = yield* receipt();
+            yield* TestClock.adjust("10 seconds");
+            yield* Fiber.join(notified);
+            return yield* state;
+          });
+        const offline = yield* refresh("failed");
+        hidden(offline.decisions);
+        offline.history.forEach((h) => hidden(h.decisions));
+        expect((yield* refresh("online")).history.find((h) => h.revision === 7)?.decisions).toEqual(
+          decisions,
+        );
+        const stale = yield* refresh("offline");
+        hidden(stale.decisions);
+        stale.history.forEach((h) => hidden(h.decisions));
+        expect((yield* refresh("online")).history.find((h) => h.revision === 7)?.decisions).toEqual(
+          decisions,
+        );
+        const revoked = yield* refresh("revoked");
+        hidden(revoked.decisions);
+        revoked.history.forEach((h) => hidden(h.decisions));
+        expect((yield* refresh("online")).history.some((h) => h.revision === 7)).toBe(false);
+      }),
+    ),
+);

@@ -1,10 +1,10 @@
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import { scopedThreadKey } from "@cp/client-runtime/environment";
+import type { ScopedThreadRef } from "@cp/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { useShallow } from "zustand/react/shallow";
 
-import { normalizePreviewUrl } from "@t3tools/shared/preview";
+import { normalizePreviewUrl } from "@cp/shared/preview";
 import { readPreparedConnection } from "~/state/session";
 
 import { isLocalLoopbackHost, normalizeHostname } from "./browser/browserTargetResolver";
@@ -385,6 +385,18 @@ export function useThreadRecentHistory(
       return entries && entries.length > 0 ? entries.slice(0, limit) : EMPTY_HISTORY;
     }),
   );
+}
+
+/**
+ * Forgets every visited page (Settings > Browser > Clear browsing data).
+ * Thread-to-project links stay so new visits keep landing in the right list.
+ */
+export function clearBrowserHistory(): void {
+  useBrowserHistoryStore.setState({
+    byProjectKey: {},
+    pendingVisitsByThreadKey: {},
+    pendingTitlesByThreadKey: {},
+  });
 }
 
 export function resetBrowserHistoryForTests(): void {

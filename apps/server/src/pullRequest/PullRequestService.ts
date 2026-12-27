@@ -2,8 +2,8 @@ import {
   canonicalRepositoryKey,
   isSshRemoteUrl,
   sourceControlRepositorySelector,
-} from "@t3tools/shared/sourceControl";
-import { normalizeGitRemoteUrl } from "@t3tools/shared/git";
+} from "@cp/shared/sourceControl";
+import { normalizeGitRemoteUrl } from "@cp/shared/git";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -11,11 +11,12 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import {
@@ -24,7 +25,6 @@ import {
   pullRequestHostOf,
   pullRequestProviderRequirement,
   resolvePullRequestAuthorFilter,
-  type OrchestrationProjectShell,
   type ProjectId,
   type PullRequestAction,
   type PullRequestActionInput,
@@ -68,8 +68,8 @@ import {
   type PullRequestUpdateInput,
   type SourceControlProviderInfo,
   type SourceControlProviderKind,
-} from "@t3tools/contracts";
-import { detectSourceControlProviderFromRemoteUrl } from "@t3tools/shared/sourceControl";
+} from "@cp/contracts";
+import { detectSourceControlProviderFromRemoteUrl } from "@cp/shared/sourceControl";
 
 import { AllowGitHubReserve } from "../sourceControl/GitHubCli.ts";
 import * as ProjectionSnapshotQuery from "../orchestration/Services/ProjectionSnapshotQuery.ts";
@@ -140,7 +140,7 @@ const LIST_STATS_CACHE_TTL = Duration.seconds(60);
  */
 const FILES_VIEWED_CACHE_TTL = Duration.seconds(15);
 /** A diff can stay interactive while its next cached value is fetched off the critical path. */
-const DIFF_STALE_WINDOW = Duration.minutes(10);
+export const DIFF_STALE_WINDOW = Duration.minutes(10);
 /** How long one host's signed-in login is believed without asking its CLI again. */
 const VIEWER_CACHE_TTL = Duration.minutes(10);
 const SEARCH_VISIBILITY_TTL = Duration.minutes(10);
@@ -149,8 +149,23 @@ const isPullRequestProviderError = Schema.is(PullRequestProviderError);
 const LIST_CACHE_CAPACITY = 64;
 const LIST_STATS_CACHE_CAPACITY = 32;
 const DETAIL_CACHE_CAPACITY = 128;
-const DIFF_CACHE_CAPACITY = 128;
-// Each diff cache can retain at most 64 MiB of patch text, counting UTF-16 storage.
+// Settlement and discovery re-read every linked PR each minute. A PR the host reports
+// missing (deleted, transferred, no access) would spawn the CLI on every pass.
+const MISSING_SUMMARY_TTL_MS = 10 * 60_000;
+
+/** Whether a provider failure says the PR itself does not exist on the host. */
+function isPullRequestNotFound(error: unknown): boolean {
+  for (let current = error, depth = 0; current != null && depth < 8; depth += 1) {
+    const tag = (current as { readonly _tag?: unknown })._tag;
+    if (typeof tag === "string" && /(PullRequest|MergeRequest)NotFoundError$/.test(tag))
+      return true;
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return false;
+}
+export const DIFF_CACHE_CAPACITY = 32;
+// Each diff cache retains at most 32 entries of up to 512 KiB UTF-16 patch text
+// (~16 MiB each, ~32 MiB combined ceiling across diffCache and staleDiff).
 const MAX_CACHED_DIFF_PATCH_BYTES = 512 * 1024;
 const canCacheDiff = (value: PullRequestDiffResult) =>
   value.patch.length * 2 <= MAX_CACHED_DIFF_PATCH_BYTES;
@@ -162,7 +177,7 @@ export type PullRequestError = PullRequestUnavailableError | PullRequestOperatio
 const routingCredential = Context.Reference<{
   readonly credentialFingerprint: string;
   readonly viewer: string;
-} | null>("t3/PullRequestService/routingCredential", { defaultValue: () => null });
+} | null>("cp/PullRequestService/routingCredential", { defaultValue: () => null });
 // Internal only: the client cannot choose its cache's credential namespace.
 const credentialNamespace = Symbol("pullRequestCredentialNamespace");
 type CredentialRef = PullRequestRef & { readonly [credentialNamespace]?: string };
@@ -305,7 +320,7 @@ const LABEL_CHANGE_REFUSAL = "You need triage access on this repository to chang
 /** A project this page can read: its remote is on a host with an implementation. */
 export interface SupportedProject {
   readonly cursorKey: string;
-  readonly project: OrchestrationProjectShell;
+  readonly project: ProjectionSnapshotQuery.ProjectionProjectRepository;
   readonly api: PullRequestProviderApi;
   readonly repository: string;
   /** The host the repository lives on, which is the account boundary rather than the kind. */
@@ -615,11 +630,11 @@ export const make = Effect.gen(function* () {
   const readCache = yield* PullRequestReadCache.PullRequestReadCache;
 
   const refineUnknownProjectKinds = (
-    projects: ReadonlyArray<OrchestrationProjectShell>,
+    projects: ReadonlyArray<ProjectionSnapshotQuery.ProjectionProjectRepository>,
     filter: Pick<PullRequestListInput, "projectId" | "host">,
   ) => {
     type RefinementCandidate = {
-      readonly project: OrchestrationProjectShell;
+      readonly project: ProjectionSnapshotQuery.ProjectionProjectRepository;
       readonly provider: SourceControlProviderInfo;
       readonly remoteName: string;
       readonly remoteUrl: string;
@@ -691,13 +706,16 @@ export const make = Effect.gen(function* () {
     ).pipe(Effect.map((resolved) => new Map(resolved)));
   };
 
+  const readProjects = ({
+    projectId,
+    projectIds,
+  }: Pick<PullRequestListInput, "projectId" | "projectIds">) =>
+    projections.getProjectRepositories(projectId === undefined ? projectIds : [projectId]);
+
   const listWorkspaceProjects = (
     filter: Pick<PullRequestListInput, "projectId" | "projectIds" | "host">,
   ): Effect.Effect<WorkspaceProjects, PullRequestError> =>
-    (filter.projectId === undefined
-      ? projections.getProjectShells(filter.projectIds)
-      : projections.getProjectShellById(filter.projectId).pipe(Effect.map(Option.toArray))
-    ).pipe(
+    readProjects(filter).pipe(
       Effect.mapError(
         (error) =>
           new PullRequestOperationError({
@@ -1784,6 +1802,7 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<never>();
   /** Runs a refresh as its own fiber, for the reads that answer from a held value first. */
   const runFork = Effect.runForkWith(context);
+  const scopeOption = yield* Effect.serviceOption(Scope.Scope);
 
   /**
    * Who the host says the reader is, for the paths whose rows are keyed by it. A lookup that
@@ -2462,36 +2481,6 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  /**
-   * The diff is not live-polled and is expensive enough to keep its stale-while-revalidate path.
-   * Explicit refreshes and mutations still strand held values through the reference epoch.
-   */
-  const staleDiff = (() => {
-    const staleMs = Duration.toMillis(DIFF_STALE_WINDOW);
-    const held = new Map<string, { readonly at: number; readonly value: PullRequestDiffResult }>();
-    const record = (key: string, value: PullRequestDiffResult) =>
-      Effect.map(Clock.currentTimeMillis, (at) => {
-        held.delete(key);
-        if (!canCacheDiff(value)) return;
-        if (held.size >= DIFF_CACHE_CAPACITY) {
-          const oldest = held.keys().next().value;
-          if (oldest !== undefined) held.delete(oldest);
-        }
-        held.set(key, { at, value });
-      });
-    return <E>(key: string, read: Effect.Effect<PullRequestDiffResult, E>) => {
-      const recorded = read.pipe(Effect.tap((value) => record(key, value)));
-      return Effect.flatMap(Clock.currentTimeMillis, (now) => {
-        const snapshot = held.get(key);
-        if (snapshot === undefined || now - snapshot.at > staleMs) return recorded;
-        // Run as its own fiber rather than a child: the caller is answered and gone before the
-        // refresh lands. The read still coalesces on the cache key, so ten stale reads in one
-        // window cost one host request — and a failed refresh costs nothing but the retry.
-        return revalidate(recorded).pipe(Effect.as(snapshot.value));
-      });
-    };
-  })();
-
   const makeLastGoodRead = <A>(capacity: number) => {
     const held = new Map<string, { readonly at: number; readonly value: A }>();
     const record = (key: string, value: A) =>
@@ -2705,19 +2694,41 @@ export const make = Effect.gen(function* () {
   const summaryCodec = Schema.fromJsonString(PullRequestSummary);
   const stackCodec = Schema.fromJsonString(Schema.NullOr(PullRequestStack));
 
+  const missingSummaries = new Map<
+    string,
+    { readonly until: number; readonly error: PullRequestError }
+  >();
   const summary: PullRequestService["Service"]["summary"] = (input, options) => {
     const key = refCacheKey(input);
     const cached = persistedRead(input, "summary", summaryCodec, summaryUncached(input));
     const held = lastGoodSummary.peek(key);
-    return held !== undefined &&
+    if (
+      held !== undefined &&
       input.allowStale !== false &&
       (options?.recoverTransientFailure !== false || held.state === "merged")
-      ? Effect.succeed(held)
-      : cached.pipe(
-          Effect.tap((value) =>
-            shouldReplaceHeldSummary(key, value) ? lastGoodSummary.record(key, value) : Effect.void,
-          ),
-        );
+    ) {
+      return Effect.succeed(held);
+    }
+    return Effect.flatMap(Clock.currentTimeMillis, (now) => {
+      const missing = missingSummaries.get(key);
+      if (missing !== undefined && missing.until > now) return Effect.fail(missing.error);
+      missingSummaries.delete(key);
+      return cached.pipe(
+        Effect.tap((value) =>
+          shouldReplaceHeldSummary(key, value) ? lastGoodSummary.record(key, value) : Effect.void,
+        ),
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (!isPullRequestNotFound(error)) return;
+            if (missingSummaries.size >= DETAIL_CACHE_CAPACITY) {
+              const oldest = missingSummaries.keys().next().value;
+              if (oldest !== undefined) missingSummaries.delete(oldest);
+            }
+            missingSummaries.set(key, { until: now + MISSING_SUMMARY_TTL_MS, error });
+          }),
+        ),
+      );
+    });
   };
 
   const stack: PullRequestService["Service"]["stack"] = (input, options) =>
@@ -2913,6 +2924,128 @@ export const make = Effect.gen(function* () {
       },
     },
   );
+  /**
+   * The diff is not live-polled and is expensive enough to keep its stale-while-revalidate path.
+   * Explicit refreshes and mutations still strand held values through the reference epoch, and
+   * expired entries are evicted from both staleDiff and diffCache after DIFF_STALE_WINDOW so
+   * large diff patches do not linger in heap once idle.
+   */
+  const staleDiff = (() => {
+    const staleMs = Duration.toMillis(DIFF_STALE_WINDOW);
+    const held = new Map<string, { readonly at: number; readonly value: PullRequestDiffResult }>();
+    let sweepFiber: Fiber.Fiber<void, never> | undefined;
+
+    const collectExpiredKeys = (now: number): Array<string> => {
+      const expired: Array<string> = [];
+      for (const [entryKey, entry] of held) {
+        if (now - entry.at > staleMs) {
+          held.delete(entryKey);
+          expired.push(entryKey);
+        }
+      }
+      return expired;
+    };
+
+    const pruneExpired = (now: number) => {
+      const expired = collectExpiredKeys(now);
+      if (expired.length === 0) return Effect.void;
+      return Effect.forEach(expired, (expiredKey) => Cache.invalidate(diffCache, expiredKey), {
+        discard: true,
+      });
+    };
+
+    const runSweepLoop: Effect.Effect<void> = Effect.suspend(() =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) =>
+        pruneExpired(now).pipe(
+          Effect.flatMap(() => {
+            if (held.size === 0) {
+              sweepFiber = undefined;
+              return Effect.void;
+            }
+            let earliestExpiry = Number.POSITIVE_INFINITY;
+            for (const entry of held.values()) {
+              const expiry = entry.at + staleMs;
+              if (expiry < earliestExpiry) earliestExpiry = expiry;
+            }
+            const waitMs = Math.max(1, earliestExpiry - now + 1);
+            return Effect.sleep(Duration.millis(waitMs)).pipe(Effect.andThen(runSweepLoop));
+          }),
+        ),
+      ),
+    );
+
+    const ensureSweep = Effect.context<never>().pipe(
+      Effect.flatMap((caller) =>
+        Effect.sync(() => {
+          if (sweepFiber !== undefined || held.size === 0) return;
+          const fiber = runFork(
+            runSweepLoop.pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (sweepFiber === fiber) sweepFiber = undefined;
+                }),
+              ),
+              Effect.provideContext(caller),
+            ),
+          );
+          sweepFiber = fiber;
+        }),
+      ),
+    );
+
+    const record = (key: string, value: PullRequestDiffResult) =>
+      Clock.currentTimeMillis.pipe(
+        Effect.flatMap((at) =>
+          pruneExpired(at).pipe(
+            Effect.flatMap(() => {
+              held.delete(key);
+              if (!canCacheDiff(value)) return Effect.void;
+              while (held.size >= DIFF_CACHE_CAPACITY) {
+                const oldest = held.keys().next().value;
+                if (oldest === undefined) break;
+                held.delete(oldest);
+              }
+              held.set(key, { at, value });
+              return ensureSweep;
+            }),
+          ),
+        ),
+      );
+
+    const shutdown = Effect.suspend(() => {
+      held.clear();
+      const active = sweepFiber;
+      sweepFiber = undefined;
+      return active !== undefined ? Fiber.interrupt(active).pipe(Effect.ignore) : Effect.void;
+    });
+
+    const read = <E>(key: string, load: Effect.Effect<PullRequestDiffResult, E>) => {
+      const recorded = load.pipe(Effect.tap((value) => record(key, value)));
+      return Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) =>
+          pruneExpired(now).pipe(
+            Effect.flatMap(() => {
+              const snapshot = held.get(key);
+              if (snapshot === undefined) return recorded;
+              // Refresh recency while preserving original timestamp so TTL stays bounded.
+              held.delete(key);
+              held.set(key, snapshot);
+              // Run as its own fiber rather than a child: the caller is answered and gone before the
+              // refresh lands. The read still coalesces on the cache key, so ten stale reads in one
+              // window cost one host request, and a failed refresh costs nothing but the retry.
+              return revalidate(recorded).pipe(Effect.as(snapshot.value));
+            }),
+          ),
+        ),
+      );
+    };
+
+    return { read, shutdown } as const;
+  })();
+  if (Option.isSome(scopeOption)) {
+    yield* Scope.addFinalizer(scopeOption.value, staleDiff.shutdown);
+  }
+
   const diff: PullRequestService["Service"]["diff"] = (input) => {
     const key = JSON.stringify([
       refCacheKey(input),
@@ -2936,7 +3069,7 @@ export const make = Effect.gen(function* () {
             ),
       ),
     );
-    return staleDiff(key, read);
+    return staleDiff.read(key, read);
   };
 
   const filesViewedCache = yield* Cache.makeWith(

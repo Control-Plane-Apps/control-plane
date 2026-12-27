@@ -1,6 +1,6 @@
 import { isIPhone } from "../../lib/isIPhone";
-import { selectWorkspaceProjects } from "@t3tools/client-runtime/state/assistants";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { selectWorkspaceProjects } from "@cp/client-runtime/state/assistants";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import * as Arr from "effect/Array";
 import * as Order from "effect/Order";
 import { useNavigation } from "@react-navigation/native";
@@ -204,6 +204,12 @@ export function HomeRouteScreen() {
               params: { screen: "Settings" },
             })
           }
+          onOpenUsage={() =>
+            navigation.navigate("SettingsSheet", {
+              screen: "SettingsContent",
+              params: { screen: "SettingsUsage" },
+            })
+          }
           // Android also keeps the Tasks Settled shelf on Home; Project agents list only on the Settled screen.
           onOpenSettled={() => navigation.navigate("Settled")}
           onSearchQueryChange={setSearchQuery}
@@ -222,6 +228,7 @@ export function HomeRouteScreen() {
             })
           }
           searchOpen={searchOpen}
+          onStartSearch={() => setSearchOpen(true)}
           onCloseSearch={() => {
             setSearchOpen(false);
             setSearchQuery("");

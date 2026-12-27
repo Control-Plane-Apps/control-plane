@@ -1,4 +1,17 @@
-import { EventId, CommandId, MessageId, ThreadId, isStandingAgent } from "@t3tools/contracts";
+import {
+  assignmentEvidence,
+  assignmentDecision,
+  receiptResult,
+} from "../orchestration/assignmentReceipts.ts";
+import { managerPhases } from "../orchestration/managerPhases.ts";
+import {
+  ManagerPhaseReceipt,
+  EventId,
+  CommandId,
+  MessageId,
+  ThreadId,
+  isStandingAgent,
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -7,10 +20,18 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
-import { remotePhase, remoteReadTurns } from "../agentMachines/remoteAgentState.ts";
+import {
+  isActiveManager,
+  remotePhase,
+  remoteReadTurns,
+} from "../agentMachines/remoteAgentState.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
-import { agentPeerMessageId, agentPeerFyiId } from "../orchestration/agentProtocol.ts";
+import {
+  MANAGER_PHASE_PREFIX,
+  agentPeerMessageId,
+  agentPeerFyiId,
+} from "../orchestration/agentProtocol.ts";
 import {
   AGENT_PEER_FYI_KIND,
   decidePeerBudget,
@@ -24,14 +45,19 @@ import { capAgentReadTurns } from "../mcp/toolkits/agents/agentScope.ts";
 import { AgentReadInput } from "../mcp/toolkits/agents/tools.ts";
 import type { AgentPeer } from "../mcp/toolkits/threads/tools.ts";
 import { opFailed, type ReachRequest } from "./reachProtocol.ts";
+import { PlacedManagerRequest, PlacedManagerRpc } from "./placedManagerProtocol.ts";
 
 const Caller = { threadId: Schema.String, projectId: Schema.String };
 const Input = Schema.Union([
+  PlacedManagerRequest,
+  Schema.Struct({ ...Caller, action: Schema.Literal("receipt"), receipt: ManagerPhaseReceipt }),
   Schema.Struct({ ...Caller, action: Schema.Literal("list") }),
   Schema.Struct({ ...Caller, action: Schema.Literal("read"), target: AgentReadInput }),
   Schema.Struct({
     ...Caller,
     action: Schema.Literal("message"),
+    replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
+    clarificationOf: Schema.optionalKey(MessageId),
     thread: Schema.String,
     message: Schema.String,
     notify: Schema.Boolean,
@@ -83,6 +109,7 @@ export const readLocalPeer = (
   });
 
 export const makePlacedAgentPeerHost = Effect.gen(function* () {
+  const managers = yield* Effect.serviceOption(PlacedManagerRpc);
   const agents = yield* Effect.serviceOption(RemoteAgents);
   const sql = yield* SqlClient.SqlClient;
   const query = yield* ProjectionSnapshotQuery;
@@ -108,14 +135,52 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         return yield* denied;
       if (yield* projectMoveFenceOwner(sql, caller.homeProjectId))
         return yield* opFailed("The coordinator is paused while its worker route is verified.");
+      if (input.action === "manage") {
+        if (caller.manager !== true || Option.isNone(managers)) return yield* denied;
+        return yield* managers.value(request, input, caller.homeProjectId);
+      }
       const snapshot = yield* query.getShellSnapshot();
       const project = snapshot.projects.find((p) => p.id === caller.homeProjectId);
       if (!project?.assistant || project.assistant.archivedAt != null) return yield* denied;
       const coordinator = project.assistant.coordinatorThreadId;
+      if (input.action === "receipt") {
+        if (!input.receipt.requestId.startsWith(MANAGER_PHASE_PREFIX)) {
+          const records = [
+            caller,
+            ...(yield* remote.list(project.id))
+              .map(({ record }) => record)
+              .filter(
+                (r) =>
+                  r.threadId !== caller.threadId &&
+                  (r.threadId === caller.creatorThreadId ||
+                    (caller.manager && r.creatorThreadId === caller.threadId)),
+              ),
+          ];
+          return receiptResult(
+            yield* assignmentDecision(
+              sql,
+              engine,
+              project.id,
+              ThreadId.make(caller.threadId),
+              records,
+              input.receipt,
+            ),
+          );
+        }
+        return receiptResult(
+          yield* managerPhases(sql).receiptDecision(
+            project.id,
+            ThreadId.make(caller.threadId),
+            input.receipt,
+            caller,
+          ),
+        );
+      }
       const local = snapshot.threads.filter(
         (t) => t.projectId === project.id && t.archivedAt === null && t.settledAt === null,
       );
-      const linked = (yield* remote.list(project.id)).filter(
+      const placements = yield* remote.list(project.id);
+      const linked = placements.filter(
         ({ record }) =>
           record.homeProjectId === project.id &&
           record.threadId !== caller.threadId &&
@@ -138,11 +203,27 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
           peers.push({
             threadId: ThreadId.make(record.threadId),
             title: record.title,
-            role: "agent",
+            role: isActiveManager(record, coordinator) ? "standing" : "agent",
             phase,
             machine: record.machineLabel,
           });
-        return { peers };
+        const viewer = ThreadId.make(caller.threadId);
+        const phases = [
+          ...(yield* managerPhases(sql).evidence(project.id, viewer)),
+          ...(yield* assignmentEvidence(sql, project.id, viewer, [
+            caller,
+            ...placements
+              .map(({ record }) => record)
+              .filter(
+                (r) => r.threadId !== caller.threadId && r.creatorThreadId === caller.threadId,
+              ),
+          ])),
+        ];
+        return {
+          peers,
+          ...(phases.length ? { managerPhases: phases } : {}),
+          ...(isActiveManager(caller, coordinator) ? { manager: true } : {}),
+        };
       }
       const id = input.action === "read" ? input.target.agent : input.thread;
       const thread = local.find((t) => t.id === id);
@@ -169,6 +250,8 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         message: input.message,
         resultReturns: false,
       });
+      const route =
+        input.replyPath?.at(-1) === caller.threadId ? { replyPath: input.replyPath } : {};
       const threadId = ThreadId.make(id);
       const title = thread?.title ?? record!.title;
       const machine = record?.machineLabel ?? null;
@@ -181,6 +264,7 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
       let queued = false;
       if (record) {
         const receipt = yield* remote.send(record, {
+          ...route,
           text,
           sender: { id: caller.threadId, title: caller.title },
           replyTo: null,
@@ -197,7 +281,11 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
         const budget = decidePeerBudget({
           limits: project.assistant?.peerMessageLimits,
           window: peerWindow(
-            history.map((m) => ({ ...m, senderThreadId: m.source?.threadId ?? null })),
+            history.map((m) => ({
+              ...m,
+              senderThreadId: m.source?.threadId ?? null,
+              delivered: m.turnId !== null,
+            })),
           ),
           senderThreadId: caller.threadId,
           text,
@@ -225,6 +313,14 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             attachments: [],
             source: {
               kind: "agent",
+              ...route,
+              ...(input.clarificationOf &&
+              caller.inFlight?.messageId === input.clarificationOf &&
+              caller.inFlight.replyTo === threadId &&
+              !caller.inFlight.suppressed &&
+              !caller.inFlight.noResult
+                ? { clarificationOf: input.clarificationOf }
+                : {}),
               threadId: ThreadId.make(caller.threadId),
               threadTitle: caller.title,
             },

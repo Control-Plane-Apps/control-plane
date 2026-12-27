@@ -6,12 +6,12 @@ import {
   type ProjectId,
   type ProjectStatus,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   squashAtomCommandFailure,
   isAtomCommandInterrupted,
-} from "@t3tools/client-runtime/state/runtime";
-import { statusActionFailureMessage } from "@t3tools/client-runtime/state/statusActionSupport";
+} from "@cp/client-runtime/state/runtime";
+import { statusActionFailureMessage } from "@cp/client-runtime/state/statusActionSupport";
 import { useRef, useState } from "react";
 
 import { useEnvironment } from "~/state/environments";
@@ -22,6 +22,7 @@ import { useAssistantHomeEnvironment } from "../assistant/useAssistant";
 import { useTaskActions } from "../tasks/useTaskActions";
 import { toastManager } from "../ui/toast";
 import { Button } from "../ui/button";
+import { cn } from "~/lib/utils";
 
 const disabledActionStyle =
   "disabled:border-dashed disabled:border-border disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100";
@@ -35,8 +36,11 @@ export function YourMoveActions(props: {
   machineLabel?: string;
   peerSupportsActions?: boolean | undefined;
   onChanged?: () => void;
+  /** "page": a Summary item page, Done first and filled, the link as a pill. */
+  variant?: "page";
 }) {
   const { environmentId, projectId, coordinatorThreadId, status } = props;
+  const page = props.variant === "page";
   const direct = useEnvironment(environmentId);
   const home = useAssistantHomeEnvironment();
   const directlyConnected = direct?.connection.phase === "connected";
@@ -203,8 +207,14 @@ export function YourMoveActions(props: {
       ) : null}
       <Button
         size="xs"
-        variant="outline"
-        className={disabledActionStyle}
+        variant="ghost"
+        className={cn(
+          disabledActionStyle,
+          "h-8 rounded-pill px-3.5 text-[13px]",
+          page
+            ? "bg-(--primary) text-(--on-primary) hover:bg-(--primary) hover:opacity-90"
+            : "bg-(--surface-3)",
+        )}
         disabled={disabled}
         onClick={() => void run(false)}
       >
@@ -212,7 +222,11 @@ export function YourMoveActions(props: {
       </Button>
       {status.url && /^https?:\/\//i.test(status.url) ? (
         <a
-          className="rounded-sm px-1.5 text-xs text-foreground underline underline-offset-2"
+          className={
+            page
+              ? "flex h-8 items-center rounded-pill bg-(--surface-3) px-3.5 text-[13px] font-medium text-(--text) hover:bg-(--hover)"
+              : "rounded-sm px-1.5 text-xs text-foreground underline underline-offset-2"
+          }
           href={status.url}
           target="_blank"
           rel="noopener noreferrer"
@@ -223,7 +237,7 @@ export function YourMoveActions(props: {
       <Button
         size="xs"
         variant="ghost"
-        className={disabledActionStyle}
+        className={cn(disabledActionStyle, "h-8 rounded-pill px-2.5 text-[13px] text-(--text-2)")}
         disabled={disabled || !taskActions.available || !taskConnection.connected}
         onClick={() => void run(true)}
       >

@@ -1,26 +1,43 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { reconcileProviderSessions } from "../../serverRuntimeStartup.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import {
+  ProviderSessionDirectory,
+  type ProviderRuntimeBinding,
+} from "../../provider/Services/ProviderSessionDirectory.ts";
+import { ProviderService } from "../../provider/Services/ProviderService.ts";
+import * as Deferred from "effect/Deferred";
+import { registerDrain, serviceDrain } from "../../serviceDrain.ts";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import {
+  ClientThreadTurnStartCommand,
+  ThreadTurnStartCommand,
+  pulseReplyId,
+  quoteReplyText,
   ApprovalRequestId,
+  EnvironmentId,
   EventId,
   CheckpointRef,
   CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   MessageId,
+  OrchestrationProposedPlanId,
   ProjectId,
   ThreadId,
   TurnId,
   type OrchestrationCommand,
   type OrchestrationEvent,
   ProviderInstanceId,
-} from "@t3tools/contracts";
+  ProviderDriverKind,
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it as effectIt } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Metric from "effect/Metric";
@@ -60,8 +77,26 @@ import {
   type OrchestrationProjectionPipelineShape,
 } from "../Services/ProjectionPipeline.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
+import { PlacedManagerAuthority } from "../../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { RemoteAgentStore } from "../../agentMachines/RemoteAgentStore.ts";
+import {
+  fixtureHost,
+  makePeerThread,
+  makeRecord,
+  MemoryRemoteAgentStore,
+  peerProject,
+  pressuredHost,
+  roomyHost,
+} from "../../agentMachines/testFixtures.ts";
+import { verifiedRemoteManager } from "../../agentMachines/remoteManager.ts";
+import { AgentAdmission, admissionLayer } from "../../agentMachines/admission.ts";
+import { ServerEnvironment } from "../../environment/ServerEnvironment.ts";
 import { ServerConfig } from "../../config.ts";
 
+const decodeClientStart = Schema.decodeUnknownSync(ClientThreadTurnStartCommand);
+const decodeStart = Schema.decodeUnknownSync(ThreadTurnStartCommand);
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const host = fixtureHost();
 const asProjectId = (value: string): ProjectId => ProjectId.make(value);
 const asMessageId = (value: string): MessageId => MessageId.make(value);
 const asTurnId = (value: string): TurnId => TurnId.make(value);
@@ -75,7 +110,7 @@ function makeOrchestrationLayer(
     ? makeSqlitePersistenceLive(databasePath)
     : SqlitePersistenceMemory;
   const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
-    prefix: "t3-orchestration-engine-test-",
+    prefix: "cp-orchestration-engine-test-",
   });
   return Layer.mergeAll(
     OrchestrationEngineLive.pipe(
@@ -96,6 +131,17 @@ function makeOrchestrationLayer(
           )
         : RepositoryIdentityResolver.layer,
     ),
+    Layer.provideMerge(
+      admissionLayer.pipe(
+        Layer.provide(host.layer),
+        Layer.provide(
+          Layer.mock(ServerEnvironment)({
+            getEnvironmentId: Effect.succeed("test-host" as never),
+            getDescriptor: Effect.succeed({ label: "Test host" } as never),
+          }),
+        ),
+      ),
+    ),
     Layer.provideMerge(persistence),
     Layer.provideMerge(ServerConfigLayer),
     Layer.provideMerge(NodeServices.layer),
@@ -113,6 +159,9 @@ async function createOrchestrationSystem(
   const snapshotQuery = await runtime.runPromise(Effect.service(ProjectionSnapshotQuery));
   return {
     engine,
+    runWithServices: runtime.runPromise,
+    admission: await runtime.runPromise(Effect.service(AgentAdmission)),
+    stateDir: (await runtime.runPromise(Effect.service(ServerConfig))).stateDir,
     readModel: () => runtime.runPromise(snapshotQuery.getSnapshot()),
     readThread: (threadId: ThreadId) =>
       runtime.runPromise(snapshotQuery.getThreadDetailById(threadId)),
@@ -137,6 +186,357 @@ const hasMetricSnapshot = (
   );
 
 describe("OrchestrationEngine", () => {
+  effectIt.effect("limits a verified absent manager to its own live one-off children", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const store = yield* RemoteAgentStore;
+      const projectId = peerProject.id;
+      const parent = makeRecord({
+        manager: true,
+        homeProjectId: projectId,
+        peerProjectId: "destination",
+        creatorThreadId: "peer-coordinator",
+      });
+      yield* store.put(parent);
+      const caller = makePeerThread(parent.threadId, {
+        projectId,
+        createdAt: parent.createdAt,
+        pinnedAt: parent.createdAt,
+      });
+      const authority = {
+        validate: Effect.succeed({
+          machineId: parent.machineId,
+          peerProjectId: parent.peerProjectId,
+          project: peerProject,
+          environmentId: EnvironmentId.make("home"),
+          invocation: null,
+          role: "standing" as const,
+          caller,
+          revalidate: Effect.void,
+        }),
+      };
+      const asManager = (command: OrchestrationCommand) =>
+        engine.dispatch(command).pipe(Effect.provideService(PlacedManagerAuthority, authority));
+      yield* engine.dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("home-project"),
+        title: peerProject.title,
+        workspaceRoot: peerProject.workspaceRoot,
+        createdAt: now(),
+      });
+      const create = (id: string) => ({
+        type: "thread.create" as const,
+        projectId,
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make("create-" + id),
+        title: id,
+        createdAt: now(),
+        modelSelection: caller.modelSelection,
+        runtimeMode: caller.runtimeMode,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+      });
+      yield* engine.dispatch(create(parent.creatorThreadId));
+      yield* engine.dispatch({
+        type: "project.meta.update",
+        projectId,
+        commandId: CommandId.make("home-coordinator"),
+        assistant: { coordinatorThreadId: ThreadId.make(parent.creatorThreadId) },
+      });
+      yield* engine.dispatch(create("other"));
+      yield* asManager({ ...create("child"), createdByThreadId: caller.id });
+      const settle = (id: string, key: string) => ({
+        type: "thread.settle" as const,
+        commandId: CommandId.make(key),
+        threadId: ThreadId.make(id),
+        agentLifecycle: {
+          projectId,
+          createdAt: now(),
+          oneOffOnly: true,
+          localCaller: { id: caller.id, createdAt: caller.createdAt },
+        },
+      });
+      yield* Effect.flip(engine.dispatch(settle("child", "no-authority")));
+      yield* Effect.flip(asManager(settle("other", "unrelated")));
+      yield* asManager(settle("child", "owned"));
+      yield* store.put({ ...parent, manager: false });
+      yield* Effect.flip(
+        asManager({ ...create("after-revocation"), createdByThreadId: caller.id }),
+      );
+    }).pipe(
+      Effect.provide(makeOrchestrationLayer().pipe(Layer.provideMerge(MemoryRemoteAgentStore))),
+    ),
+  );
+
+  it("persists only a verified linked manager, preserves settlement and revokes on unpin", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "manager-identity-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    const projectId = ProjectId.make("workspace");
+    const manager = {
+      machineId: "home",
+      projectId: ProjectId.make("home-project"),
+      creatorThreadId: ThreadId.make("coordinator"),
+    };
+    const create = (id: string) => ({
+      type: "thread.create" as const,
+      projectId,
+      threadId: ThreadId.make(id),
+      commandId: CommandId.make(`cp-agent-create:coordinator:${id}`),
+      title: "manager: review",
+      createdAt: now(),
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+      runtimeMode: "approval-required" as const,
+      interactionMode: "default" as const,
+      branch: null,
+      worktreePath: null,
+    });
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const grant = (id: string) =>
+      system.run(system.engine.dispatch(create(id), { remoteManager: manager }));
+    const verify = (id: string) =>
+      system.run(
+        Effect.flatMap(SqlClient.SqlClient, (sql) => verifiedRemoteManager(sql, ThreadId.make(id))),
+      );
+    const assign = (id: string, machineId = manager.machineId) =>
+      dispatch({
+        type: "thread.message.user.append",
+        threadId: ThreadId.make(id),
+        commandId: CommandId.make(`assign:${id}`),
+        message: {
+          messageId: MessageId.make(`cp-agent-message:coordinator:${id}`),
+          text: "Review",
+          attachments: [],
+          source: {
+            kind: "agent",
+            threadId: manager.creatorThreadId,
+            threadTitle: "Coordinator",
+            placementHome: { machineId, projectId: manager.projectId },
+          },
+        },
+        createdAt: now(),
+      });
+    try {
+      await dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("project"),
+        title: "Workspace",
+        workspaceRoot: dir,
+        createdAt: now(),
+      });
+      const original = await dispatch(create("ordinary"));
+      await dispatch({
+        type: "thread.pin",
+        threadId: ThreadId.make("ordinary"),
+        commandId: CommandId.make("manual-pin"),
+      });
+      await assign("ordinary");
+      expect(await verify("ordinary")).toBeNull();
+      await expect(grant("ordinary")).rejects.toThrow(/placement/);
+      expect(await dispatch(create("ordinary"))).toEqual(original);
+      await grant("mismatch");
+      await assign("mismatch", "another-home");
+      expect(await verify("mismatch")).toBeNull();
+
+      const threadId = ThreadId.make("linked");
+      const receipt = await grant("linked");
+      expect(await grant("linked")).toEqual(receipt);
+      expect(await verify("linked")).toBeNull();
+      await assign("linked");
+      expect(await verify("linked")).toEqual(manager);
+      await expect(
+        dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("promote"),
+          projectId,
+          assistant: { coordinatorThreadId: threadId, scope: "global" },
+        }),
+      ).rejects.toThrow(/Unpin linked managers/);
+      await dispatch({ type: "thread.settle", threadId, commandId: CommandId.make("settle") });
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      const settled = Option.getOrThrow(await system.readThread(threadId));
+      expect(settled.pinnedAt).toBe(now());
+      expect(settled.settledAt).not.toBeNull();
+      expect(await verify("linked")).toEqual(manager);
+      await dispatch({ type: "thread.unpin", threadId, commandId: CommandId.make("revoke") });
+      await dispatch({ type: "thread.pin", threadId, commandId: CommandId.make("repin") });
+      expect(await verify("linked")).toBeNull();
+      await expect(grant("linked")).rejects.toThrow(/placement/);
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  effectIt.effect("reads the original role and estimate and refuses a launch under pressure", () =>
+    Effect.gen(function* () {
+      const admission = yield* AgentAdmission;
+      const sql = yield* SqlClient.SqlClient;
+      const estimate = { workload: "review", bytes: 2048, millicores: 500 };
+      const insert = (id: string, restored: boolean, role?: string) => {
+        const payload = { threadId: id };
+        const metadata = {
+          remoteManager: {
+            machineId: "home",
+            projectId: "project",
+            creatorThreadId: "coordinator",
+          },
+          agentEstimate: estimate,
+          agentExecutionRole: role,
+        };
+        const event = { type: "thread.created", payload, metadata };
+        return sql`INSERT INTO orchestration_events
+          (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+          VALUES (${id},'thread',${id},1,${restored ? "thread.history-restored" : "thread.created"},
+            ${now()},'user',${encodeJson(restored ? { threadId: id, event } : payload)},
+            ${encodeJson(restored ? { historyImport: true } : metadata)})`;
+      };
+      yield* insert("direct", false);
+      yield* insert("restored", true);
+      yield* insert("conflict", true, "standing");
+      yield* insert("direct-conflict", false, "worker");
+      for (const id of ["direct", "restored"]) {
+        expect(yield* admission.creationRole(id)).toBe("manager");
+        expect(yield* admission.creationEstimate(id)).toEqual(estimate);
+        expect(yield* admission.launch(id)).toBeNull();
+      }
+      for (const id of ["conflict", "direct-conflict"]) {
+        expect(yield* admission.launch(id)).toContain("Could not verify");
+      }
+      yield* host.set(pressuredHost);
+      expect(yield* admission.launch("direct")).toBe("Memory pressure on Test host is critical");
+      yield* host.set(roomyHost);
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
+  effectIt.effect("starts an admitted first turn on the launch route's one reading", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const admission = yield* AgentAdmission;
+      const projectId = asProjectId("measured-project");
+      yield* engine.dispatch({
+        type: "project.create",
+        projectId,
+        commandId: CommandId.make("measured-project"),
+        title: "Workspace",
+        workspaceRoot: process.cwd(),
+        createdAt: now(),
+      });
+      const launch = (id: string, launchMeasured?: true) =>
+        Effect.gen(function* () {
+          yield* engine.dispatch({
+            type: "thread.create",
+            threadId: ThreadId.make(id),
+            projectId,
+            commandId: CommandId.make(`cp-agent-create:coordinator:${id}`),
+            title: id,
+            createdAt: now(),
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "synthetic" },
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+          });
+          return yield* engine.dispatch(
+            {
+              type: "thread.turn.start",
+              threadId: ThreadId.make(id),
+              commandId: CommandId.make(`cp-agent-start:coordinator:${id}`),
+              message: {
+                messageId: asMessageId(`cp-agent-message:coordinator:${id}`),
+                role: "user",
+                text: "go",
+                attachments: [],
+              },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              createdAt: now(),
+            },
+            launchMeasured ? { launchMeasured } : undefined,
+          );
+        });
+      yield* host.set(pressuredHost);
+      // The ordinary first turn takes its own reading and is refused.
+      const plain = yield* Effect.flip(launch("plain"));
+      expect(plain._tag).toBe("AgentCapacityDeferred");
+      // The admitted one already took this launch's reading: no second one.
+      yield* launch("measured", true);
+      // The role is still verified on the measured path.
+      const sql = yield* SqlClient.SqlClient;
+      const metadata = {
+        remoteManager: { machineId: "home", projectId: "project", creatorThreadId: "coordinator" },
+        agentExecutionRole: "worker",
+      };
+      yield* sql`INSERT INTO orchestration_events
+        (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+        VALUES ('role-conflict','thread','role-conflict',1,'thread.created',${now()},'user',
+          ${encodeJson({ threadId: "role-conflict" })},${encodeJson(metadata)})`;
+      expect(yield* admission.launch("role-conflict", true)).toContain("Could not verify");
+      yield* host.set(roomyHost);
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
+  it("service drain refuses a turn without consuming the receipt, then admits one replay", async () => {
+    const system = await createOrchestrationSystem();
+    const close = registerDrain(async () => true);
+    try {
+      const gate = serviceDrain()!;
+      const projectId = asProjectId("drain");
+      const threadId = ThreadId.make("thread-drain");
+      const createdAt = now();
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("project-drain"),
+          projectId,
+          title: "Synthetic",
+          workspaceRoot: "/tmp/drain",
+          createdAt,
+        }),
+      );
+      await system.run(
+        system.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("thread-drain"),
+          threadId,
+          projectId,
+          title: "Synthetic",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fake" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      const turn = system.engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("turn-drain"),
+        threadId,
+        message: { messageId: asMessageId("m"), role: "user", text: "synthetic", attachments: [] },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      });
+      expect(await gate.drain()).toBe("drained");
+      await expect(system.run(turn)).rejects.toThrow(/draining/);
+      expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(0);
+      await gate.resume();
+      const accepted = await system.run(turn);
+      expect(await system.run(turn)).toEqual(accepted);
+      expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(1);
+      // No reactor is attached, so the committed turn is still outstanding.
+      expect(await gate.drain()).toBe("blocked");
+    } finally {
+      close();
+      await system.dispose();
+    }
+  });
+
   it("keeps a Project fenced across restart and retries the same command after rollback", async () => {
     const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coordinator-fence-"));
     const db = NodePath.join(dir, "state.sqlite");
@@ -297,7 +697,7 @@ describe("OrchestrationEngine", () => {
     "sends async answers with a %s session and rejects old duplicate replies",
     async (status) => {
       const directory = await NodeFSP.mkdtemp(
-        NodePath.join(NodeOS.tmpdir(), "t3-async-questions-"),
+        NodePath.join(NodeOS.tmpdir(), "cp-async-questions-"),
       );
       const databasePath = NodePath.join(directory, "state.sqlite");
       let system = await createOrchestrationSystem(databasePath);
@@ -613,6 +1013,7 @@ describe("OrchestrationEngine", () => {
           getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
           getProjectShellById: () => Effect.succeed(Option.none()),
           getProjectShells: () => Effect.succeed([]),
+          getProjectRepositories: () => Effect.succeed([]),
           getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
           getImportedAgentSessionSources: () => Effect.die("unused"),
           getThreadCheckpointContext: () => Effect.succeed(Option.none()),
@@ -658,6 +1059,806 @@ describe("OrchestrationEngine", () => {
 
     await runtime.dispose();
   });
+
+  effectIt.effect(
+    "rechecks agent settlement at dispatch and permits retry after approval clears",
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const receipts = yield* OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository;
+        const projectId = ProjectId.make("project-blocked-settle");
+        const threadId = ThreadId.make("thread-blocked-settle");
+        const sql = yield* SqlClient.SqlClient;
+        const createdAt = now();
+
+        yield* engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("cmd-blocked-settle-project-create"),
+          projectId,
+          title: "Project",
+          workspaceRoot: "/tmp/project-blocked-settle",
+          createdAt,
+        });
+        yield* engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("cmd-blocked-settle-thread-create"),
+          threadId,
+          projectId,
+          title: "Thread",
+          modelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5-codex",
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "full-access",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        });
+        yield* sql`UPDATE projection_threads SET pending_approval_count = 1 WHERE thread_id = ${threadId}`;
+        const sequence = yield* engine.latestSequence;
+        for (const prefix of ["mcp-agent-settle:", "cp-remote-settle:"]) {
+          const commandId = CommandId.make(prefix + "blocked");
+          const error = yield* engine
+            .dispatch({ type: "thread.settle", commandId, threadId })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "OrchestrationThreadSettleBlockedError", threadId });
+          expect(Option.getOrNull(yield* receipts.getByCommandId({ commandId }))).toMatchObject({
+            status: "rejected",
+          });
+          expect(yield* engine.latestSequence).toBe(sequence);
+        }
+        yield* sql`UPDATE projection_threads SET pending_approval_count = 0 WHERE thread_id = ${threadId}`;
+        const guard = { projectId, createdAt, oneOffOnly: true };
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("pin-after-read"),
+          threadId,
+        });
+        const dropId = CommandId.make("agent-delivery-start:preserved");
+        yield* engine
+          .dispatch({
+            type: "thread.activity.append",
+            threadId,
+            commandId: dropId,
+            agentLifecycle: guard,
+            createdAt,
+            activity: {
+              id: EventId.make("drop"),
+              kind: "agent-send.dropped",
+              tone: "info",
+              summary: "Dropped",
+              payload: {},
+              turnId: null,
+              createdAt,
+            },
+          })
+          .pipe(Effect.flip);
+        expect(Option.isNone(yield* receipts.getByCommandId({ commandId: dropId }))).toBe(true);
+        for (const type of ["thread.session.stop", "thread.settle", "thread.archive"] as const) {
+          const error = yield* engine
+            .dispatch({
+              type,
+              commandId: CommandId.make("stale-" + type),
+              threadId,
+              createdAt,
+              agentLifecycle: guard,
+            })
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+        }
+        yield* engine.dispatch({
+          type: "thread.unpin",
+          commandId: CommandId.make("unpin-after-read"),
+          threadId,
+        });
+        const stale = yield* engine
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("former-coordinator"),
+            threadId,
+            agentLifecycle: {
+              ...guard,
+              oneOffOnly: false,
+              localCaller: { id: ThreadId.make("former"), createdAt },
+            },
+          })
+          .pipe(Effect.flip);
+        expect(stale).toMatchObject({ _tag: "OrchestrationCommandInvariantError" });
+        yield* engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cp-remote-settle:cleared"),
+          threadId,
+        });
+        expect(yield* engine.latestSequence).toBeGreaterThan(sequence);
+        const archive = {
+          type: "thread.archive" as const,
+          commandId: CommandId.make("cp-remote-archive:worker:attempt"),
+          threadId,
+          agentLifecycle: guard,
+        };
+        const probe = { ...archive, archiveReceiptOnly: true as const };
+        yield* Effect.flip(engine.dispatch(probe));
+        expect(
+          Option.isNone(yield* receipts.getByCommandId({ commandId: archive.commandId })),
+        ).toBe(true);
+        const accepted = yield* engine.dispatch(archive);
+        expect(yield* engine.dispatch(probe)).toEqual(accepted);
+        yield* Effect.flip(
+          engine.dispatch({
+            ...probe,
+            agentLifecycle: { ...guard, createdAt: "2000-01-01T00:00:00.000Z" },
+          }),
+        );
+        expect(yield* engine.latestSequence).toBe(accepted.sequence);
+      }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
+  effectIt.effect(
+    "lets the coordinator stop a worker after its manager settled, and refuses only a gone target",
+    () =>
+      Effect.gen(function* () {
+        const engine = yield* OrchestrationEngineService;
+        const projectId = ProjectId.make("project-orphan-stop");
+        const createdAt = now();
+        const create = (id: string, createdByThreadId?: ThreadId) =>
+          engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create-" + id),
+            threadId: ThreadId.make(id),
+            projectId,
+            title: id,
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt,
+            ...(createdByThreadId ? { createdByThreadId } : {}),
+          });
+        yield* engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("orphan-project"),
+          projectId,
+          title: "Project",
+          workspaceRoot: "/tmp/project-orphan-stop",
+          createdAt,
+        });
+        yield* create("coordinator");
+        yield* engine.dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("orphan-coordinator"),
+          assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+        });
+        yield* create("manager");
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("orphan-pin"),
+          threadId: ThreadId.make("manager"),
+        });
+        yield* create("worker", ThreadId.make("manager"));
+        yield* create("archived-worker", ThreadId.make("manager"));
+        yield* engine.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("orphan-archive-worker"),
+          threadId: ThreadId.make("archived-worker"),
+        });
+        for (const type of ["thread.session.stop", "thread.archive"] as const)
+          yield* engine.dispatch({
+            type,
+            commandId: CommandId.make("orphan-manager-" + type),
+            threadId: ThreadId.make("manager"),
+            createdAt,
+          });
+        const coordinator = {
+          projectId,
+          createdAt,
+          oneOffOnly: false,
+          localCaller: { id: ThreadId.make("coordinator"), createdAt },
+        };
+        yield* engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("coordinator-stops-orphan"),
+          threadId: ThreadId.make("worker"),
+          createdAt,
+          agentLifecycle: coordinator,
+        });
+        // A linked home sends no local caller. Only the target itself can refuse it:
+        // archived there, or a different incarnation of the same thread id.
+        const { localCaller: _caller, ...linked } = coordinator;
+        yield* engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("cp-remote-session-stop:worker"),
+          threadId: ThreadId.make("worker"),
+          createdAt,
+          agentLifecycle: linked,
+        });
+        for (const [id, guard] of [
+          ["archived-worker", linked],
+          ["worker", { ...linked, createdAt: "2000-01-01T00:00:00.000Z" }],
+        ] as const)
+          expect(
+            yield* engine
+              .dispatch({
+                type: "thread.session.stop",
+                commandId: CommandId.make("cp-remote-session-stop:" + id + guard.createdAt),
+                threadId: ThreadId.make(id),
+                createdAt,
+                agentLifecycle: guard,
+              })
+              .pipe(Effect.flip),
+          ).toMatchObject({
+            _tag: "OrchestrationCommandInvariantError",
+            detail: "The agent or its management authority changed before dispatch.",
+          });
+      }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
+
+  it("deduplicates a repeated send, also after reopening the destination", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "decision-receipt-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    try {
+      const projectId = asProjectId("retry");
+      const threadId = ThreadId.make("thread-retry");
+      const createdAt = now();
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("project-retry"),
+          projectId,
+          title: "Synthetic",
+          workspaceRoot: "/tmp/retry",
+          createdAt,
+        }),
+      );
+      await system.run(
+        system.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("thread-retry"),
+          threadId,
+          projectId,
+          title: "Synthetic",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fake" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      const turn: OrchestrationCommand = {
+        type: "thread.turn.start",
+        commandId: CommandId.make("cp-remote-send:thread-retry:decision"),
+        threadId,
+        message: {
+          messageId: asMessageId("cp-remote-send:thread-retry:decision"),
+          source: {
+            kind: "agent",
+            threadId: ThreadId.make("coordinator"),
+            threadTitle: "Coordinator",
+          },
+          role: "user",
+          text: "synthetic",
+          attachments: [],
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      };
+      const accepted = await system.run(system.engine.dispatch(turn));
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      expect(await system.run(system.engine.dispatch(turn))).toEqual(accepted);
+      expect(Option.getOrThrow(await system.readThread(threadId)).messages).toHaveLength(1);
+
+      // A client whose connection drops mid-send repeats the user's own message,
+      // possibly while the first copy is still being handled.
+      const typed: OrchestrationCommand = {
+        ...turn,
+        commandId: CommandId.make("typed"),
+        message: { messageId: asMessageId("typed"), role: "user", text: "typed", attachments: [] },
+      };
+      const [first, repeat] = await Promise.all([
+        system.run(system.engine.dispatch(typed)),
+        system.run(system.engine.dispatch(typed)),
+      ]);
+      expect(repeat).toEqual(first);
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      expect(await system.run(system.engine.dispatch(typed))).toEqual(first);
+      expect(
+        Option.getOrThrow(await system.readThread(threadId)).messages.map(({ id }) => id),
+      ).toEqual([turn.message.messageId, "typed"]);
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    "authorized",
+    "intervening stop",
+    "interrupted ancestor",
+    "missing attempt",
+    "missing proof",
+    "wrong incarnation",
+    "unrelated turn",
+    "ambiguous start",
+    "accepted steer",
+    "rebuild accepted steer",
+    "legacy rebuild accepted steer",
+    "accepted steer then Stop",
+    "legacy accepted steer",
+    "legacy accepted steer then Stop",
+    "pending steer",
+    "wrong steer request",
+    "wrong steer turn",
+    "newer pending steer",
+  ] as const)("committed Stop across SQLite restarts: %s", async (scenario) => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "restart-stop-"));
+    const db = NodePath.join(dir, "state.sqlite");
+    let system = await createOrchestrationSystem(db);
+    try {
+      const projectId = asProjectId("restart");
+      const threadId = ThreadId.make("restart");
+      const createdAt = now();
+      const instance = ProviderInstanceId.make("codex");
+      await system.run(
+        system.engine.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("project-retry"),
+          projectId,
+          title: "Synthetic",
+          workspaceRoot: "/tmp/retry",
+          createdAt,
+        }),
+      );
+      await system.run(
+        system.engine.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("thread-retry"),
+          threadId,
+          projectId,
+          title: "Synthetic",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fake" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        }),
+      );
+      const session = (name: string, activeTurnId: TurnId | null) =>
+        system.run(
+          system.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(name),
+            threadId,
+            createdAt,
+            session: {
+              threadId,
+              status: activeTurnId ? "running" : "stopped",
+              activeTurnId,
+              providerName: "codex",
+              providerInstanceId: instance,
+              runtimeMode: "approval-required",
+              lastError: null,
+              updatedAt: createdAt,
+            },
+          }),
+        );
+      const start = async (id: string) => {
+        await system.run(
+          system.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make("start-" + id),
+            threadId,
+            createdAt,
+            message: {
+              role: "user",
+              messageId: asMessageId(id),
+              text: "Run " + id,
+              attachments: [],
+            },
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+          }),
+        );
+        await session(id, asTurnId(id));
+      };
+      await start("first");
+      const stop = await system.run(
+        system.engine.dispatch({
+          type: "thread.session.stop",
+          commandId: CommandId.make("stop"),
+          threadId,
+          createdAt,
+        }),
+      );
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      const snapshot = await system.runWithServices(
+        Effect.flatMap(ProjectionSnapshotQuery, (q) => q.getCommandReadModel()),
+      );
+      expect(snapshot.snapshotSequence).toBeGreaterThanOrEqual(stop.sequence);
+      expect(snapshot.threads[0]?.session?.status).toBe("running");
+      const sends: string[] = [];
+      const preparations: string[] = [];
+      const recover = (id: string) =>
+        system.runWithServices(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const cleared = yield* Deferred.make<void>();
+              let binding: ProviderRuntimeBinding = {
+                threadId,
+                provider: ProviderDriverKind.make("codex"),
+                providerInstanceId: instance,
+                status: "running",
+                resumeCursor: { threadId },
+                runtimePayload: { activeTurnId: id },
+              };
+              yield* reconcileProviderSessions.pipe(
+                Effect.provide(
+                  Layer.mergeAll(
+                    ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
+                    Layer.mock(ProviderSessionDirectory)({
+                      listBindings: () => Effect.succeed([]),
+                      getBinding: () => Effect.sync(() => Option.some(binding)),
+                      upsert: (next) =>
+                        Effect.gen(function* () {
+                          binding = next;
+                          if (next.status === "starting" && !sends.includes(id))
+                            preparations.push(id);
+                          if (sends.includes(id)) yield* Deferred.succeed(cleared, undefined);
+                        }),
+                    }),
+                    Layer.mock(ProviderService)({
+                      listSessions: () => Effect.succeed([]),
+                      getCapabilities: () =>
+                        Effect.succeed({
+                          sessionModelSwitch: "in-session" as const,
+                          promptlessTurnContinuation: true,
+                        }),
+                      sendTurn: () =>
+                        Effect.sync(() => {
+                          sends.push(id);
+                          return { threadId, turnId: asTurnId("resumed-" + id) };
+                        }),
+                    }),
+                  ),
+                ),
+              );
+              if (preparations.includes(id)) yield* Deferred.await(cleared);
+            }),
+          ),
+        );
+      await recover("first");
+      expect(sends).toEqual([]);
+      expect(preparations).toEqual([]);
+      const settled = Option.getOrThrow(await system.readThread(threadId));
+      expect(settled.session?.status).toBe("stopped");
+      expect(settled.session?.activeTurnId).toBeNull();
+      expect(settled.latestTurn?.state).toBe("interrupted");
+      await start("second");
+      await recover("second");
+      expect(sends).toEqual(["second"]);
+      if (scenario === "unrelated turn") await start("other");
+      if (scenario === "interrupted ancestor")
+        await system.run(
+          system.engine.dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make("interrupt-second"),
+            threadId,
+            turnId: asTurnId("second"),
+            createdAt,
+          }),
+        );
+      await session("continued", asTurnId("resumed-second"));
+      if (scenario.includes("steer")) {
+        const steer = (id: string) =>
+          system.run(
+            system.engine.dispatch({
+              type: "thread.turn.start",
+              commandId: CommandId.make("start-" + id),
+              threadId,
+              createdAt,
+              message: {
+                role: "user",
+                messageId: asMessageId(id),
+                text: "Clarify " + id,
+                attachments: [],
+              },
+              interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+              runtimeMode: "approval-required",
+            }),
+          );
+        await steer("steer");
+        if (scenario !== "pending steer")
+          await system.run(
+            system.engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make("server:user-steer:receipt"),
+              threadId,
+              createdAt,
+              activity: {
+                id: EventId.make("ack"),
+                kind: "provider.user-steer.accepted",
+                tone: "info",
+                summary: "User message delivered to the active turn",
+                createdAt,
+                turnId: asTurnId(scenario === "wrong steer turn" ? "second" : "resumed-second"),
+                payload: { requestId: scenario === "wrong steer request" ? "other" : "steer" },
+              },
+            }),
+          );
+        if (scenario === "newer pending steer") await steer("newer");
+      }
+      if (scenario === "intervening stop" || scenario.endsWith("then Stop"))
+        await system.run(
+          system.engine.dispatch({
+            type: "thread.session.stop",
+            commandId: CommandId.make("stop-again"),
+            threadId,
+            createdAt,
+          }),
+        );
+      await system.run(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          expect(
+            yield* sql`SELECT pending_message_id FROM projection_turns
+          WHERE thread_id=${threadId} AND turn_id='resumed-second'`,
+          ).toEqual([{ pending_message_id: null }]);
+          if (scenario.includes("accepted steer")) {
+            expect(
+              yield* sql`SELECT 1 FROM projection_turns WHERE thread_id=${threadId}
+              AND turn_id IS NULL AND state='pending'`,
+            ).toEqual([]);
+            // Simulate an already projected receipt from a version that did not consume it.
+            if (scenario.startsWith("legacy"))
+              yield* sql`INSERT INTO projection_turns
+              (thread_id,pending_message_id,state,requested_at,checkpoint_files_json)
+              VALUES (${threadId},'steer','pending',${createdAt},'[]')`;
+          }
+          if (scenario === "missing attempt") yield* sql`DELETE FROM provider_restart_attempts`;
+          if (scenario === "missing proof") yield* sql`DELETE FROM provider_restart_lineage`;
+          if (scenario === "wrong incarnation")
+            yield* sql`UPDATE provider_restart_lineage SET thread_created_at='other'`;
+          if (scenario === "ambiguous start")
+            yield* sql`INSERT INTO orchestration_events
+            (event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json)
+            SELECT 'duplicate',aggregate_kind,stream_id,999,event_type,occurred_at,actor_kind,payload_json,metadata_json
+            FROM orchestration_events WHERE command_id='start-second' AND event_type='thread.turn-start-requested'`;
+        }),
+      );
+      await system.dispose();
+      system = await createOrchestrationSystem(db);
+      await recover("resumed-second");
+      const expected =
+        scenario === "authorized" || scenario.endsWith("accepted steer")
+          ? ["second", "resumed-second"]
+          : ["second"];
+      expect(sends).toEqual(expected);
+      expect(preparations).toEqual(expected);
+      if (!scenario.includes("rebuild")) await recover("resumed-second");
+      expect(sends).toEqual(expected);
+      if (scenario.includes("steer")) {
+        const accepted = scenario.includes("accepted steer");
+        const pending = await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql`SELECT pending_message_id FROM projection_turns
+            WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`;
+          }),
+        );
+        expect(pending).toEqual(
+          accepted
+            ? []
+            : [{ pending_message_id: scenario === "newer pending steer" ? "newer" : "steer" }],
+        );
+        const current = Option.getOrThrow(await system.readThread(threadId));
+        if (scenario.endsWith("then Stop")) expect(current.session?.status).toBe("stopped");
+        if (!accepted) expect(current.session?.activeTurnId).toBe("resumed-second");
+        expect(current.messages.filter((m) => m.id === "steer")).toHaveLength(1);
+        // Rebuild only turns. The sessions projector already points at the
+        // continuation, not the turn that received the historical steer.
+        if (scenario.includes("rebuild")) {
+          await session("continued-again", asTurnId("resumed-resumed-second"));
+        }
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`DELETE FROM projection_turns`;
+            yield* sql`DELETE FROM projection_state WHERE projector='projection.thread-turns'`;
+          }),
+        );
+        await system.dispose();
+        system = await createOrchestrationSystem(db);
+        await system.run(
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            expect(
+              yield* sql`SELECT pending_message_id FROM projection_turns
+            WHERE thread_id=${threadId} AND turn_id='resumed-second'`,
+            ).toEqual([{ pending_message_id: null }]);
+            if (scenario.includes("rebuild")) {
+              expect(
+                yield* sql`SELECT pending_message_id FROM projection_turns
+              WHERE thread_id=${threadId} AND turn_id='resumed-resumed-second'`,
+              ).toEqual([{ pending_message_id: null }]);
+            }
+            expect(
+              yield* sql`SELECT pending_message_id FROM projection_turns
+            WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`,
+            ).toEqual(pending);
+          }),
+        );
+        expect(sends).toEqual(expected);
+      }
+    } finally {
+      await system.dispose();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  effectIt.effect("rejects restart preparation when Stop commits after the snapshot", () =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project-restart-race");
+      const threadId = ThreadId.make("thread-restart-race");
+
+      const createdAt = now();
+
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-restart-race-project-create"),
+        projectId,
+        title: "Project",
+        workspaceRoot: "/tmp/project-restart-race",
+        createdAt,
+      });
+      yield* engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-restart-race-thread-create"),
+        threadId,
+        projectId,
+        title: "Thread",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "full-access",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      });
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-restart-race-session-set"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+
+      let snapshotSequence = yield* engine.latestSequence;
+      let writes = 0;
+      const prepare = (id: string, status: "starting" | "stopped" = "starting") =>
+        engine.dispatch(
+          {
+            type: "thread.session.set",
+            commandId: CommandId.make(id),
+            threadId,
+            createdAt,
+            session: {
+              threadId,
+              status,
+              providerName: "codex",
+              runtimeMode: "full-access",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: createdAt,
+            },
+          },
+          {
+            restartPreparation: {
+              snapshotSequence,
+              status: "running",
+              activeTurnId: null,
+              updatedAt: createdAt,
+              createdAt,
+              persist: Effect.sync(() => {
+                writes++;
+              }),
+            },
+          },
+        );
+      yield* prepare("initial-start");
+      expect(writes).toBe(1);
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("running-again"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+      snapshotSequence = yield* engine.latestSequence;
+      yield* engine.dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make("request-stop"),
+        threadId,
+        createdAt,
+      });
+      const requested = yield* engine.latestSequence;
+      yield* prepare("after-stop-request");
+      expect(writes).toBe(1);
+      expect(yield* engine.latestSequence).toBe(requested);
+      snapshotSequence = requested;
+      // A new session can reuse the same status and timestamp. The event
+      // fence must still prevent settlement using the earlier Stop.
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("newer-session"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "running",
+          activeTurnId: null,
+          providerName: "codex",
+          runtimeMode: "full-access",
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+      const newer = yield* engine.latestSequence;
+      yield* prepare("stale-settlement", "stopped");
+      expect(writes).toBe(1);
+      expect(yield* engine.latestSequence).toBe(newer);
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("new-stop"),
+        threadId,
+        createdAt,
+        session: {
+          threadId,
+          status: "stopped",
+          providerName: "codex",
+          runtimeMode: "full-access",
+          activeTurnId: null,
+          lastError: null,
+          updatedAt: createdAt,
+        },
+      });
+      const stopped = yield* engine.latestSequence;
+      yield* prepare("stale-start");
+      expect(writes).toBe(1);
+      expect(yield* engine.latestSequence).toBe(stopped);
+      expect(
+        (yield* sql`SELECT status FROM projection_thread_sessions WHERE thread_id=${threadId}`)[0]
+          ?.status,
+      ).toBe("stopped");
+    }).pipe(Effect.provide(makeOrchestrationLayer())),
+  );
 
   effectIt.effect("preserves the blocked-settle error and persists its rejected receipt", () =>
     Effect.gen(function* () {
@@ -1168,7 +2369,7 @@ describe("OrchestrationEngine", () => {
         },
         interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
         runtimeMode: "approval-required",
-        branch: "t3code/generated-branch-name",
+        branch: "cp/generated-branch-name",
         worktreePath: "/tmp/project-branch-race-worktree",
         createdAt,
       }),
@@ -1185,7 +2386,7 @@ describe("OrchestrationEngine", () => {
     );
 
     const snapshot = await system.readModel();
-    expect(snapshot.threads[0]?.branch).toBe("t3code/generated-branch-name");
+    expect(snapshot.threads[0]?.branch).toBe("cp/generated-branch-name");
     await system.dispose();
   });
 
@@ -1670,7 +2871,7 @@ describe("OrchestrationEngine", () => {
     };
 
     const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
-      prefix: "t3-orchestration-engine-test-",
+      prefix: "cp-orchestration-engine-test-",
     });
 
     const runtime = ManagedRuntime.make(
@@ -2003,7 +3204,7 @@ describe("OrchestrationEngine", () => {
   });
 
   it("does not republish another server's turn when a local dispatch fails", async () => {
-    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-shared-db-"));
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cp-shared-db-"));
     const databasePath = NodePath.join(directory, "state.sqlite");
     const serverA = await createOrchestrationSystem(databasePath);
     const serverB = await createOrchestrationSystem(databasePath);
@@ -2172,6 +3373,119 @@ describe("OrchestrationEngine", () => {
     ).rejects.toThrow("already exists");
 
     await system.dispose();
+  });
+
+  it("binds a wire clarification to the original coordinator publication and replays only its receipt", async () => {
+    const system = await createOrchestrationSystem();
+    const dispatch = (command: OrchestrationCommand) => system.run(system.engine.dispatch(command));
+    const createdAt = now();
+    const projectId = asProjectId("pulse-project");
+    const threadId = ThreadId.make("pulse-owner/".repeat(20));
+    const other = ThreadId.make("other-thread");
+    try {
+      await dispatch({
+        type: "project.create",
+        commandId: CommandId.make("pulse-project"),
+        projectId,
+        title: "Updates",
+        workspaceRoot: "/tmp/pulse-project",
+        createdAt,
+      });
+      for (const id of [threadId, other])
+        await dispatch({
+          type: "thread.create",
+          threadId: id,
+          projectId,
+          commandId: CommandId.make("create-" + id),
+          title: "Updates",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-codex" },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          branch: null,
+          worktreePath: null,
+          createdAt,
+        });
+      await dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("pulse-owner-set"),
+        projectId,
+        assistant: { coordinatorThreadId: threadId },
+      });
+      const item = {
+        id: "agent:pulse",
+        statusId: "agent:pulse",
+        projectId,
+        kind: "progress",
+        text: "Checking the release.",
+        updatedAt: createdAt,
+      };
+      const prior = { revision: 1, updatedAt: createdAt, items: [item], decisions: [] };
+      await dispatch({
+        type: "thread.quiet.publish",
+        threadId,
+        createdAt,
+        commandId: CommandId.make("pulse-publish"),
+        quietThread: {
+          ...prior,
+          revision: 2,
+          items: [{ ...item, text: "Checks passed." }],
+          history: [prior],
+          activity: [],
+          alertIds: [],
+          readRevision: 0,
+          activeCount: 0,
+        },
+      });
+      const text = quoteReplyText(
+        {
+          messageId: pulseReplyId(1, createdAt, threadId),
+          label: "coordinator update 1 (clarification only, no approval or replay)",
+          text: item.text,
+        },
+        "yes 1",
+      );
+      const wire = {
+        type: "thread.turn.start",
+        threadId,
+        createdAt,
+        commandId: "pulse-send",
+        runtimeMode: "approval-required",
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        message: { role: "user", messageId: "pulse-question", text, attachments: [] },
+      };
+      const send = (input: unknown) => dispatch(decodeStart(decodeClientStart(input)));
+      await expect(send({ ...wire, threadId: other, commandId: "wrong-target" })).rejects.toThrow(
+        /update is no longer available/,
+      );
+      const receipt = await send(wire);
+      expect(await send(wire)).toEqual(receipt);
+      await expect(send({ ...wire, commandId: "second-turn" })).rejects.toThrow(
+        /already been submitted/,
+      );
+      const owner = Option.getOrThrow(await system.readThread(threadId));
+      expect(owner.messages.filter((m) => m.role === "user").map((m) => m.text)).toEqual([text]);
+      expect(owner.quietThread?.revision).toBe(2);
+      expect(owner.messages.filter((m) => m.role === "assistant").map((m) => m.text)).toEqual([]);
+      await expect(
+        send({
+          ...wire,
+          commandId: "replay-as-approval",
+          message: { ...wire.message, text: "yes 1" },
+        }),
+      ).rejects.toThrow(/already been submitted/);
+      const events = await system.run(
+        Effect.flatMap(
+          SqlClient.SqlClient,
+          (sql) =>
+            sql<{ event_type: string }>`SELECT event_type FROM orchestration_events
+          WHERE stream_id=${threadId} AND command_id='pulse-send' ORDER BY sequence`,
+        ),
+      );
+      expect(events.map((row) => row.event_type)).toEqual(["thread.message-sent"]);
+      expect(owner.latestTurn).toBeNull();
+    } finally {
+      await system.dispose();
+    }
   });
 
   it("replays the accepted receipt for a genuine retry of the same command", async () => {
@@ -2370,6 +3684,246 @@ describe("OrchestrationEngine", () => {
 
     expect(withOrigin?.metadata.origin).toEqual({ surface: "mobile", appVersion: "1.2.3" });
     expect(withoutOrigin?.metadata.origin).toBeUndefined();
+
+    await system.dispose();
+  });
+
+  it("enforces approval settle-blocking, proposed-plan validation across archive/unarchive, and SQLite projection fidelity with lean command read model", async () => {
+    const createdAt = now();
+    const system = await createOrchestrationSystem();
+    const { engine } = system;
+    const projectId = asProjectId("project-lean-invariants");
+    const threadId = ThreadId.make("thread-lean-invariants");
+    const planId = OrchestrationProposedPlanId.make("plan-lean-1");
+    const fullPlanMarkdown = ("# Implementation Plan\n\n" + "- Step details\n".repeat(200)).trim();
+
+    await system.run(
+      engine.dispatch({
+        type: "project.create",
+        commandId: CommandId.make("cmd-lean-project"),
+        projectId,
+        title: "Lean Project",
+        workspaceRoot: "/tmp/project-lean",
+        defaultModelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cmd-lean-thread"),
+        threadId,
+        projectId,
+        title: "Lean Thread",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5-codex",
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        branch: null,
+        worktreePath: null,
+        createdAt,
+      }),
+    );
+
+    // 1. Open approval request blocks thread.settle; resolving unblocks it.
+    await system.run(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-lean-approval-open"),
+        threadId,
+        activity: {
+          id: EventId.make("act-approval-open"),
+          tone: "approval",
+          kind: "approval.requested",
+          summary: "Run shell command",
+          payload: { requestId: ApprovalRequestId.make("req-lean-1"), command: "rm -rf /tmp/x" },
+          turnId: TurnId.make("turn-lean-1"),
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await expect(
+      system.run(
+        engine.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("cmd-lean-settle-blocked"),
+          threadId,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await system.run(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-lean-approval-resolved"),
+        threadId,
+        activity: {
+          id: EventId.make("act-approval-resolved"),
+          tone: "info",
+          kind: "approval.resolved",
+          summary: "Approved",
+          payload: { requestId: ApprovalRequestId.make("req-lean-1"), decision: "accept" },
+          turnId: TurnId.make("turn-lean-1"),
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("cmd-lean-settle-ok"),
+        threadId,
+      }),
+    );
+
+    // 2. Large assistant stream, raw tool activity, checkpoint with files, and proposed plan.
+    await system.run(
+      engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("cmd-lean-assistant-delta"),
+        threadId,
+        messageId: asMessageId("msg-lean-assistant"),
+        delta: "Full assistant response text preserved in SQLite.",
+        turnId: TurnId.make("turn-lean-1"),
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("cmd-lean-assistant-complete"),
+        threadId,
+        messageId: asMessageId("msg-lean-assistant"),
+        turnId: TurnId.make("turn-lean-1"),
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make("cmd-lean-tool-activity"),
+        threadId,
+        activity: {
+          id: EventId.make("act-tool-1"),
+          tone: "tool",
+          kind: "tool.completed",
+          summary: "Ran tests",
+          payload: { stdout: "all green" },
+          turnId: TurnId.make("turn-lean-1"),
+          createdAt,
+        },
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-lean-checkpoint"),
+        threadId,
+        turnId: TurnId.make("turn-lean-1"),
+        completedAt: createdAt,
+        checkpointRef: CheckpointRef.make("refs/t3/checkpoints/thread-lean-invariants/turn/1"),
+        status: "ready",
+        files: [{ path: "src/app.ts", kind: "modified", additions: 12, deletions: 3 }],
+        checkpointTurnCount: 1,
+        createdAt,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.proposed-plan.upsert",
+        commandId: CommandId.make("cmd-lean-plan-upsert"),
+        threadId,
+        proposedPlan: {
+          id: planId,
+          turnId: TurnId.make("turn-lean-1"),
+          planMarkdown: fullPlanMarkdown,
+          implementedAt: null,
+          implementationThreadId: null,
+          createdAt,
+          updatedAt: createdAt,
+        },
+        createdAt,
+      }),
+    );
+
+    // 3. Archive -> unarchive still preserves proposedPlan id so implementing the plan succeeds.
+    await system.run(
+      engine.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("cmd-lean-archive"),
+        threadId,
+      }),
+    );
+    await system.run(
+      engine.dispatch({
+        type: "thread.unarchive",
+        commandId: CommandId.make("cmd-lean-unarchive"),
+        threadId,
+      }),
+    );
+    await expect(
+      system.run(
+        engine.dispatch({
+          type: "thread.turn.start",
+          commandId: CommandId.make("cmd-lean-bad-plan"),
+          threadId,
+          message: {
+            messageId: asMessageId("msg-lean-bad-plan"),
+            role: "user",
+            text: "Implement missing plan",
+            attachments: [],
+          },
+          sourceProposedPlan: {
+            threadId,
+            planId: OrchestrationProposedPlanId.make("plan-does-not-exist"),
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+          createdAt,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    await system.run(
+      engine.dispatch({
+        type: "thread.turn.start",
+        commandId: CommandId.make("cmd-lean-good-plan"),
+        threadId,
+        message: {
+          messageId: asMessageId("msg-lean-good-plan"),
+          role: "user",
+          text: "Implement plan",
+          attachments: [],
+        },
+        sourceProposedPlan: {
+          threadId,
+          planId,
+        },
+        interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+        runtimeMode: "approval-required",
+        createdAt,
+      }),
+    );
+
+    // 4. SQLite read model (UI snapshot) still retains full data untouched.
+    const fullSnapshot = await system.readModel();
+    const thread = fullSnapshot.threads.find((t) => t.id === threadId);
+    expect(thread?.messages.find((m) => m.id === "msg-lean-assistant")?.text).toBe(
+      "Full assistant response text preserved in SQLite.",
+    );
+    expect(thread?.activities.some((a) => a.id === "act-tool-1")).toBe(true);
+    expect(thread?.checkpoints[0]?.files).toEqual([
+      { path: "src/app.ts", kind: "modified", additions: 12, deletions: 3 },
+    ]);
+    expect(thread?.proposedPlans[0]?.planMarkdown).toBe(fullPlanMarkdown);
 
     await system.dispose();
   });

@@ -4,10 +4,10 @@ import type {
   ProviderInstanceId,
   ServerSettings,
   SourceControlWritingStyleMode,
-} from "@t3tools/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
-import { createModelSelection } from "@t3tools/shared/model";
-import { resolveSourceControlWriterModelSelection } from "@t3tools/shared/serverSettings";
+} from "@cp/contracts";
+import { DEFAULT_UNIFIED_SETTINGS } from "@cp/contracts/settings";
+import { createModelSelection } from "@cp/shared/model";
+import { resolveSourceControlWriterModelSelection } from "@cp/shared/serverSettings";
 
 import {
   useScopedSettings,

@@ -1,3 +1,21 @@
+// A retained navigation screen does not remount its keyed list on back.
+// Newly mounted lists handle their own initial positioning.
+export function restoreThreadFeedOnFocus(
+  previousKey: string | null,
+  currentKey: string,
+  listRef: {
+    readonly current: {
+      getState(): { readonly isAtEnd: boolean };
+      scrollToEnd(options: { animated: boolean }): unknown;
+    } | null;
+  },
+) {
+  const list = listRef.current;
+  if (previousKey === currentKey && list && !list.getState().isAtEnd) {
+    void list.scrollToEnd({ animated: false });
+  }
+}
+
 export type ThreadFeedLiveFollowEvent =
   | { readonly type: "reset" }
   | { readonly type: "user-scroll-begin" }

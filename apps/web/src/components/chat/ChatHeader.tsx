@@ -1,19 +1,18 @@
 import {
   type AssistantThreadRole,
   type EnvironmentId,
-  type EditorId,
-  type ProjectScript,
-  type ResolvedKeybindingsConfig,
+  type ScopedThreadRef,
   type ThreadId,
   resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/contracts";
+
+import { scopeProjectRef, scopeThreadRef } from "@cp/client-runtime/environment";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { ChevronDownIcon, ListChecksIcon } from "lucide-react";
+} from "@cp/client-runtime/state/runtime";
+import { ChevronDownIcon } from "~/icons";
 import {
   memo,
   useCallback,
@@ -24,20 +23,13 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import GitActionsControl from "../GitActionsControl";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
-import { type DraftId } from "~/composerDraftStore";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
-import ProjectScriptsControl, {
-  type NewProjectScriptInput,
-  type ProjectScriptActionResult,
-} from "../ProjectScriptsControl";
-import { OpenInPicker } from "./OpenInPicker";
-import { ChatHeaderOverflowMenu } from "./ChatHeaderOverflowMenu";
-import { useRemoteOpenState, type RemoteOpenMode } from "../../remoteOpen";
-import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
-import { useT3ProjectFileScripts } from "~/hooks/useT3ProjectFileScripts";
+import type { RemoteOpenMode } from "../../remoteOpen";
+import { useEnvironments } from "../../state/environments";
+import { readThreadShell, useThreadShell } from "../../state/entities";
+import { resolveThreadManagerId } from "../sidebar/sidebarAssistants.logic";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
 import { threadEnvironment } from "../../state/threads";
@@ -45,7 +37,6 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { ProjectMark } from "../ProjectMark";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
 import { useAssistantActions, useAssistantProjectMenu } from "../assistants/useAssistantActions";
 import {
   WorkspaceBreadcrumb,
@@ -57,45 +48,20 @@ import { cn } from "~/lib/utils";
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
   activeThreadId: ThreadId;
-  draftId?: DraftId;
   activeThreadTitle: string;
   /** Drafts have no server thread yet, so the title carries no action menu. */
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
-  openInCwd: string | null;
-  activeProjectScripts: ReadonlyArray<ProjectScript> | undefined;
-  preferredScriptId: string | null;
-  keybindings: ResolvedKeybindingsConfig;
-  availableEditors: ReadonlyArray<EditorId>;
+  statusButton?: React.ReactNode;
   rightPanelOpen: boolean;
-  gitCwd: string | null;
   /** The thread's role when `activeProject` is a Project. */
   assistantRole?: AssistantThreadRole | null | undefined;
-  /** False hides git and pull request actions (Project threads working Local). */
-  showGitActions?: boolean | undefined;
-  /** Toggles the Project's Status panel; absent when its server has no Status board. */
-  onToggleStatus?: (() => void) | undefined;
-  /** Workstreams waiting on the user, shown on the Status button. */
-  statusNeedsCount?: number | undefined;
-  statusNeedsCountStale?: boolean | undefined;
-  /** Whether the Status panel is the open surface. */
-  statusOpen?: boolean | undefined;
-  /** Opens the coordinator's `MEMORY.md`. */
-  onOpenMemory?: (() => void) | undefined;
-  /** Opens the Project's Schedules panel; absent when its server has no schedules. */
-  onOpenSchedules?: (() => void) | undefined;
   /** An agent's Project crumb opens its coordinator instead of a new thread. */
   onOpenCoordinator?: (() => void) | undefined;
-  readonly onOpenPullRequest?: ((number: number) => void) | undefined;
+  /** Opens an agent's manager; given, a worker's breadcrumb names its manager. */
+  onOpenManager?: ((threadRef: ScopedThreadRef) => void) | undefined;
   onNewThreadInProject: () => void;
   onOpenProjectSettings?: (() => void) | undefined;
-  onRunProjectScript: (script: ProjectScript) => void;
-  onAddProjectScript: (input: NewProjectScriptInput) => Promise<ProjectScriptActionResult>;
-  onUpdateProjectScript: (
-    scriptId: string,
-    input: NewProjectScriptInput,
-  ) => Promise<ProjectScriptActionResult>;
-  onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
 }
 
 /**
@@ -142,55 +108,40 @@ export function shouldShowOpenInPicker(input: {
 export const ChatHeader = memo(function ChatHeader({
   activeThreadEnvironmentId,
   activeThreadId,
-  draftId,
   activeThreadTitle,
   isServerThread,
   activeProject,
-  openInCwd,
-  activeProjectScripts,
-  preferredScriptId,
-  keybindings,
-  availableEditors,
+  statusButton,
   rightPanelOpen,
-  gitCwd,
   assistantRole = null,
-  showGitActions = true,
-  onToggleStatus,
-  statusNeedsCount = 0,
-  statusNeedsCountStale = false,
-  statusOpen = false,
-  onOpenMemory,
-  onOpenSchedules,
   onOpenCoordinator,
-  onOpenPullRequest,
+  onOpenManager,
   onNewThreadInProject,
   onOpenProjectSettings,
-  onRunProjectScript,
-  onAddProjectScript,
-  onUpdateProjectScript,
-  onDeleteProjectScript,
 }: ChatHeaderProps) {
-  const primaryEnvironmentId = usePrimaryEnvironmentId();
   const activeProjectName = activeProject?.title;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
+
   const projectCrumbLabel = onOpenCoordinator
     ? `Open ${activeProjectName}`
     : `New thread in ${activeProjectName}`;
-  const fileScripts = useT3ProjectFileScripts(
-    activeThreadEnvironmentId,
-    activeProjectScripts ? activeProjectCwd : null,
-  );
-  const remoteOpenState = useRemoteOpenState(activeThreadEnvironmentId);
-  const showOpenInPicker = shouldShowOpenInPicker({
-    activeProjectName,
-    activeThreadEnvironmentId,
-    primaryEnvironmentId,
-    remoteOpenMode: remoteOpenState.mode,
-  });
   const activeThreadRef = useMemo(
     () => scopeThreadRef(activeThreadEnvironmentId, activeThreadId),
     [activeThreadEnvironmentId, activeThreadId],
   );
+  // Clean-Desk-1: a worker's breadcrumb reads Project / manager / thread.
+  const activeCreatorId = useThreadShell(onOpenManager ? activeThreadRef : null)?.createdByThreadId;
+  const managerRef = useMemo(() => {
+    if (!activeProject || !activeCreatorId) return null;
+    const managerId = resolveThreadManagerId({
+      threadId: activeThreadId,
+      projectId: activeProject.id,
+      coordinatorId: activeProject.assistant?.coordinatorThreadId ?? null,
+      readShell: (threadId) => readThreadShell(scopeThreadRef(activeThreadEnvironmentId, threadId)),
+    });
+    return managerId === null ? null : scopeThreadRef(activeThreadEnvironmentId, managerId);
+  }, [activeCreatorId, activeProject, activeThreadEnvironmentId, activeThreadId]);
+  const managerTitle = useThreadShell(managerRef)?.title ?? null;
   const updateThreadMetadata = useAtomCommand(threadEnvironment.updateMetadata, {
     reportFailure: false,
   });
@@ -349,7 +300,7 @@ export const ChatHeader = memo(function ChatHeader({
         "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
         // Reserve the fixed toggles outside the query container's usable width.
         // Below sm, their larger targets need more room.
-        rightPanelOpen ? "pr-0" : "pr-20 sm:pr-16",
+        rightPanelOpen ? "pr-0" : "pr-10 sm:pr-8",
         "[[data-panel-animations=true]_&]:motion-safe:transition-[padding-right] [[data-panel-animations=true]_&]:motion-safe:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:motion-safe:ease-out",
       )}
       onContextMenu={handleHeaderContextMenu}
@@ -363,7 +314,7 @@ export const ChatHeader = memo(function ChatHeader({
             doesn't answer it. */}
         {activeProject && coordinatorProject === null ? (
           <>
-            <WorkspaceBreadcrumbItem className="shrink">
+            <WorkspaceBreadcrumbItem className="shrink-[1000]">
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -384,7 +335,32 @@ export const ChatHeader = memo(function ChatHeader({
             <WorkspaceBreadcrumbSeparator />
           </>
         ) : null}
-        <WorkspaceBreadcrumbItem current className="min-w-10 flex-1 gap-1">
+        {managerRef && managerTitle !== null && onOpenManager ? (
+          <>
+            <WorkspaceBreadcrumbItem className="shrink-[1000]">
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label={`Open ${managerTitle}`}
+                      onClick={() => onOpenManager(managerRef)}
+                      className="inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  }
+                >
+                  <span className="max-w-48 truncate">{managerTitle}</span>
+                </TooltipTrigger>
+                <TooltipPopup side="top">{`Open ${managerTitle}`}</TooltipPopup>
+              </Tooltip>
+            </WorkspaceBreadcrumbItem>
+            <WorkspaceBreadcrumbSeparator />
+          </>
+        ) : null}
+        {/* The current title keeps its room: its content-sized basis and the
+            crumbs' far larger shrink weight mean the project and manager
+            crumbs truncate first on a narrow window. */}
+        <WorkspaceBreadcrumbItem current className="min-w-10 flex-[1_1_auto] gap-1">
           {coordinatorProject ? (
             <CoordinatorCrumb key={activeThreadId} project={coordinatorProject} />
           ) : renamingTitle !== null ? (
@@ -442,55 +418,10 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1">
-        {onToggleStatus ? (
-          <ProjectStatusButton
-            needsCount={statusNeedsCount}
-            stale={statusNeedsCountStale}
-            open={statusOpen}
-            onToggle={onToggleStatus}
-          />
-        ) : null}
-        {onOpenMemory ||
-        onOpenSchedules ||
-        activeProjectScripts ||
-        showOpenInPicker ||
-        activeProjectName ? (
-          <ChatHeaderOverflowMenu onOpenMemory={onOpenMemory} onOpenSchedules={onOpenSchedules}>
-            {activeProjectScripts && (
-              <ProjectScriptsControl
-                variant="menu"
-                scripts={activeProjectScripts}
-                fileScripts={fileScripts}
-                keybindings={keybindings}
-                preferredScriptId={preferredScriptId}
-                onRunScript={onRunProjectScript}
-                onAddScript={onAddProjectScript}
-                onUpdateScript={onUpdateProjectScript}
-                onDeleteScript={onDeleteProjectScript}
-              />
-            )}
-            {showOpenInPicker && (
-              <OpenInPicker
-                variant="menu"
-                environmentId={activeThreadEnvironmentId}
-                keybindings={keybindings}
-                availableEditors={availableEditors}
-                openInCwd={openInCwd}
-              />
-            )}
-            {activeProjectName && showGitActions && (
-              <GitActionsControl
-                variant="menu"
-                gitCwd={gitCwd}
-                activeThreadRef={scopeThreadRef(activeThreadEnvironmentId, activeThreadId)}
-                onOpenPullRequest={onOpenPullRequest}
-                {...(draftId ? { draftId } : {})}
-              />
-            )}
-          </ChatHeaderOverflowMenu>
-        ) : null}
-      </div>
+      {statusButton}
+      {coordinatorProject === null ? (
+        <div data-chat-header-actions className="flex shrink-0 items-center justify-end gap-1" />
+      ) : null}
     </div>
   );
 });
@@ -520,50 +451,6 @@ export function ThreadMachineBadge({ environmentId }: { environmentId: Environme
         <span className="min-w-0 truncate">{environment.label}</span>
       </TooltipTrigger>
       <TooltipPopup side="top">Running on {environment.label}</TooltipPopup>
-    </Tooltip>
-  );
-}
-
-export function ProjectStatusButton(props: {
-  needsCount: number;
-  stale: boolean;
-  open: boolean;
-  onToggle: () => void;
-}) {
-  const { needsCount, stale, open, onToggle } = props;
-  const needsLabel = `${needsCount} ${needsCount === 1 ? "workstream needs" : "workstreams need"} you`;
-  const detail = stale ? `Last known: ${needsLabel}` : needsLabel;
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            type="button"
-            aria-label={needsCount > 0 ? `Status, ${detail}` : "Status"}
-            aria-pressed={open}
-            className="workbench-header-icon"
-            onClick={onToggle}
-          />
-        }
-      >
-        <ListChecksIcon />
-        {needsCount > 0 && (
-          <span
-            aria-hidden
-            className={cn(
-              "pointer-events-none absolute -right-0.5 -top-0.5 rounded-full bg-primary text-primary-foreground",
-              stale
-                ? "size-2"
-                : "inline-flex h-4 min-w-4 items-center justify-center px-1 text-[10px] font-semibold leading-none tabular-nums",
-            )}
-          >
-            {stale ? null : needsCount}
-          </span>
-        )}
-      </TooltipTrigger>
-      <TooltipPopup>{needsCount > 0 ? detail : "Workstream status"}</TooltipPopup>
     </Tooltip>
   );
 }

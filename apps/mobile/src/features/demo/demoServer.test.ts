@@ -8,7 +8,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   WS_METHODS,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";

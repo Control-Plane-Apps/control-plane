@@ -1,4 +1,4 @@
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId } from "@cp/contracts";
 import * as SchemaIssue from "effect/SchemaIssue";
 import * as Schema from "effect/Schema";
 
@@ -122,7 +122,17 @@ export class OrchestrationListenerCallbackError extends Schema.TaggedError<Orche
   }
 }
 
+export class AgentCapacityDeferred extends Schema.TaggedError<AgentCapacityDeferred>()(
+  "AgentCapacityDeferred",
+  { detail: Schema.String },
+) {
+  override get message() {
+    return this.detail;
+  }
+}
+
 export type OrchestrationDispatchError =
+  | AgentCapacityDeferred
   | ProjectionRepositoryError
   | OrchestrationCommandRejection
   | OrchestrationProjectMoveFencedError

@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, ThreadId, type ProjectStatus } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, type ProjectStatus } from "@cp/contracts";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vite-plus/test";
@@ -21,6 +21,9 @@ vi.mock("../../components/ThemedSwitch", () => ({
   ThemedSwitch: ({ disabled }: { disabled: boolean }) => (
     <input type="checkbox" disabled={disabled} />
   ),
+}));
+vi.mock("../../state/presentation", () => ({
+  useEnvironmentPresentation: () => ({ isReady: true, presentation: null }),
 }));
 vi.mock("../../state/projects", () => ({ projectEnvironment: { automateStatus: {} } }));
 vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => vi.fn() }));

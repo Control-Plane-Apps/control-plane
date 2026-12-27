@@ -16,7 +16,7 @@ import {
   type KeyboardCoordinateGetter,
 } from "@dnd-kit/core";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
-import type { Task } from "@t3tools/contracts";
+import type { Task } from "@cp/contracts";
 import { useState, useSyncExternalStore, type ReactNode } from "react";
 
 // Fork-owned. Desktop task dragging, matching Lucive desktop

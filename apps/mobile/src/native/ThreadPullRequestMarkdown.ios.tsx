@@ -1,11 +1,11 @@
 import { type ReactNode, useMemo } from "react";
 import { View } from "react-native";
 import { parseMarkdownWithOptions } from "react-native-nitro-markdown/headless";
-import { MarkdownTextPrimitive } from "@t3tools/mobile-markdown-text/primitive";
+import { MarkdownTextPrimitive } from "@cp/mobile-markdown-text/primitive";
 import type {
   NativeMarkdownTextStyle,
   SelectableMarkdownSkill,
-} from "@t3tools/mobile-markdown-text/types";
+} from "@cp/mobile-markdown-text/types";
 import {
   threadListSourceRange,
   threadPullRequestBlockRuns,

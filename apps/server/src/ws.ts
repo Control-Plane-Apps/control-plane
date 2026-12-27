@@ -1,11 +1,11 @@
+import type { ProjectionRepositoryError } from "./persistence/Errors.ts";
+import { subscribeStatusUpdating } from "./statusLive.ts";
+import { admit, drainingMessage, serviceDrain } from "./serviceDrain.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
 import { resolveClaudeHomePath } from "./provider/Drivers/ClaudeHome.ts";
 import { localClaudePlans } from "./claudePlans/localRpc.ts";
-import {
-  sameUsageLimitCommandCoverage,
-  withUsageLimitsCommands,
-} from "@t3tools/shared/usageLimits";
+import { sameUsageLimitCommandCoverage, withUsageLimitsCommands } from "@cp/shared/usageLimits";
 import { withGitWorkspaceWriter, withWorkspaceWriter } from "./reach/projectWorkspaceWriter.ts";
 import { ensureAssistant } from "./assistant/ensureAssistant.ts";
 import * as Cause from "effect/Cause";
@@ -40,6 +40,8 @@ import {
   type EditorId,
   type FileManagerRevealKind,
   type OrchestrationClientOrigin,
+  AuthAccessWriteScope,
+  type ManagerPhaseApproval,
   type OrchestrationCommand,
   type GitActionProgressEvent,
   VcsRepositoryDetectionError,
@@ -92,9 +94,15 @@ import {
   type WorktreeSetupSnapshot,
   AgentMachinesError,
   AssistantEnsureError,
-} from "@t3tools/contracts";
-import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
-import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
+  MAX_PEER_MESSAGES,
+} from "@cp/contracts";
+import { resolveServerBackgroundActivitySettings } from "@cp/shared/backgroundActivitySettings";
+import {
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerRespondable,
+  HttpServerResponse,
+} from "effect/unstable/http";
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -110,6 +118,10 @@ import {
 } from "./orchestration/ActivityPayloadProjection.ts";
 import { makeThreadLiveEventCoalescer } from "./orchestration/ThreadLiveEventCoalescer.ts";
 import { makeLiveStreamBudget, type RetainedLiveItem } from "./orchestration/LiveStreamBudget.ts";
+import {
+  batchShellLiveQueue,
+  makeUnchangedThreadFilter,
+} from "./orchestration/ShellLiveBatches.ts";
 import {
   cleanupFailedUploadedAttachments,
   normalizeDispatchCommand,
@@ -170,14 +182,23 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForRpcMethod } from "./auth/RpcAuthorization.ts";
 import { AgentMachines } from "./agentMachines/AgentMachines.ts";
+import { agentMachinesRpcResult } from "./agentMachines/rpc.ts";
 import { mintRelinkPairing, revokeIssuedLinkTokens } from "./agentMachines/linkTokenIssuer.ts";
 import { AssistantHome } from "./reach/AssistantHome.ts";
+import {
+  parseNumberedAnswers,
+  assistantBoards,
+  holdAssistantAnswers,
+  isDecisionCorrection,
+} from "./orchestration/quietStatus.ts";
 import { AssistantNeedsYou } from "./reach/AssistantNeedsYou.ts";
 import { onTaskDeferralChange } from "./reach/taskAuthority.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
+import * as FleetResources from "./resourceTelemetry/FleetResources.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
+import { readLocalCapacityWaits } from "./resourceTelemetry/capacityWaits.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
 import * as UsageService from "./usage/UsageService.ts";
@@ -187,6 +208,7 @@ import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
 import { pullRequestSyncKey } from "./pullRequest/pullRequestSyncKey.ts";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { getTask, getTaskIntent } from "./persistence/ProjectionTasks.ts";
+import { readPrunedThroughSequence } from "./persistence/DatabaseRetentionState.ts";
 import * as PullRequestSyncReactor from "./orchestration/PullRequestSyncReactor.ts";
 import * as SourceControlDiscovery from "./sourceControl/SourceControlDiscovery.ts";
 import * as SourceControlRepositoryService from "./sourceControl/SourceControlRepositoryService.ts";
@@ -202,8 +224,9 @@ import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
-import * as RelayClient from "@t3tools/shared/relayClient";
+import * as RelayClient from "@cp/shared/relayClient";
 const isOrchestrationDispatchCommandError = Schema.is(OrchestrationDispatchCommandError);
+const isOrchestrationGetWorkflowScriptError = Schema.is(OrchestrationGetWorkflowScriptError);
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 const CONFIG_DISCOVERY_TIMEOUT = Duration.seconds(5);
@@ -369,6 +392,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   OrchestrationEvent,
   {
     type:
+      | "thread.meta-updated"
       | "thread.message-sent"
       | "thread.proposed-plan-upserted"
       | "thread.activity-appended"
@@ -378,6 +402,7 @@ export function isThreadDetailEvent(event: OrchestrationEvent): event is Extract
   }
 > {
   return (
+    (event.type === "thread.meta-updated" && !!event.payload.quietThread) ||
     event.type === "thread.message-sent" ||
     event.type === "thread.proposed-plan-upserted" ||
     event.type === "thread.activity-appended" ||
@@ -551,11 +576,12 @@ const makeWsRpcLayer = (
         clientOrigin.surface !== undefined || clientOrigin.appVersion !== undefined;
       const dispatchFromClient: OrchestrationEngine.OrchestrationEngineShape["dispatch"] = (
         command,
+        options,
       ) =>
-        orchestrationEngine.dispatch(
-          command,
-          hasClientOrigin ? { origin: clientOrigin } : undefined,
-        );
+        orchestrationEngine.dispatch(command, {
+          ...options,
+          ...(hasClientOrigin ? { origin: clientOrigin } : {}),
+        });
       const recordClientCommandAnalytics = (command: OrchestrationCommand) => {
         switch (command.type) {
           case "thread.create":
@@ -607,6 +633,10 @@ const makeWsRpcLayer = (
         headSequence: number,
         maxGap: number,
       ) {
+        const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
+        if (afterSequence < prunedThroughSequence) {
+          return false;
+        }
         const replayGap = headSequence - afterSequence;
         if (replayGap < 0 || replayGap > maxGap) {
           return false;
@@ -698,6 +728,7 @@ const makeWsRpcLayer = (
       const assistantNeedsYou = yield* AssistantNeedsYou;
       const memoryLedger = yield* MemoryLedger.MemoryLedger;
       const hostResources = yield* HostResources.HostResources;
+      const fleetResources = yield* FleetResources.FleetResources;
       const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
       const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       const usage = yield* UsageService.UsageService;
@@ -865,18 +896,17 @@ const makeWsRpcLayer = (
       };
 
       // Shell updates refetch the aggregate. Message and tool bodies are not needed.
-      const toShellEvent = ({
-        type,
-        aggregateKind,
-        aggregateId,
-        sequence,
-      }: OrchestrationEvent) => ({
-        type,
-        aggregateKind,
-        aggregateId,
-        sequence,
+      const toShellEvent = (deltas: boolean) => (event: OrchestrationEvent) => ({
+        type: event.type,
+        aggregateKind: event.aggregateKind,
+        aggregateId: event.aggregateId,
+        sequence: event.sequence,
+        statusIds:
+          deltas && event.type === "project.status-updated"
+            ? new Set([event.payload.statusId])
+            : undefined,
       });
-      type ShellEvent = ReturnType<typeof toShellEvent>;
+      type ShellEvent = ReturnType<ReturnType<typeof toShellEvent>>;
 
       const taskUpsertOrRemove = (
         taskId: string,
@@ -923,13 +953,17 @@ const makeWsRpcLayer = (
 
       const toShellStreamEvent = (
         event: ShellEvent,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> => {
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, ProjectionRepositoryError> => {
         switch (event.type) {
           case "project.created":
           case "project.meta-updated":
           case "project.schedule-run-recorded":
           case "project.status-updated":
-            return projectUpsertOrRemove(ProjectId.make(event.aggregateId), event.sequence);
+            return projectUpsertOrRemove(
+              ProjectId.make(event.aggregateId),
+              event.sequence,
+              event.statusIds,
+            );
           case "project.deleted":
             return Effect.succeed(
               Option.some({
@@ -964,16 +998,14 @@ const makeWsRpcLayer = (
       // Coalescing makes each projection read represent every event for that
       // aggregate in the current window. Retry a typed persistence failure once
       // so a brief read failure cannot strand the shell at its previous state.
-      // If both attempts fail, log and drop the stream item; treating an error as
-      // a missing row would incorrectly remove a still-active aggregate.
+      // Keep exhausted reads distinct from a successful read of a deleted row.
       const retryShellProjectionRead = <A, E>(
         aggregateKind: "project" | "thread",
         aggregateId: string,
         read: Effect.Effect<A, E>,
-      ): Effect.Effect<Option.Option<A>, never, never> =>
+      ): Effect.Effect<A, E> =>
         read.pipe(
           Effect.retry({ times: 1 }),
-          Effect.map(Option.some),
           Effect.tapError((error) =>
             Effect.logWarning("orchestration shell projection refetch failed", {
               aggregateKind,
@@ -981,35 +1013,55 @@ const makeWsRpcLayer = (
               error,
             }),
           ),
-          Effect.orElseSucceed(() => Option.none()),
         );
 
       const projectUpsertOrRemove = (
         projectId: ProjectId,
         sequence: number,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> =>
+        statusIds: ReadonlySet<string> | undefined,
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, ProjectionRepositoryError> =>
         retryShellProjectionRead(
           "project",
           projectId,
           projectionSnapshotQuery.getProjectShellById(projectId),
         ).pipe(
-          Effect.map(
-            Option.flatMap((project) =>
-              Option.match(project, {
-                onNone: () =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "project-removed" as const,
-                    sequence,
-                    projectId,
-                  }),
-                onSome: (nextProject) =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "project-upserted" as const,
+          Effect.map((project) =>
+            Option.match(project, {
+              onNone: () =>
+                Option.some<OrchestrationShellStreamEvent>({
+                  kind: "project-removed" as const,
+                  sequence,
+                  projectId,
+                }),
+              onSome: (nextProject) => {
+                const assistant = nextProject.assistant;
+                if (!statusIds || !assistant) {
+                  return Option.some<OrchestrationShellStreamEvent>({
+                    kind: "project-upserted",
                     sequence,
                     project: nextProject,
-                  }),
-              }),
-            ),
+                  });
+                }
+                const statuses = assistant.statuses ?? [];
+                const removed = new Set(statusIds);
+                const rows = statuses.flatMap((status, index) =>
+                  removed.delete(status.id) ? [{ index, status }] : [],
+                );
+                return Option.some<OrchestrationShellStreamEvent>({
+                  kind: "project-status-changed",
+                  sequence,
+                  projectId,
+                  // Bound to the actual cursor after replay and live filtering.
+                  baseSequence: 0,
+                  rows,
+                  removed: [...removed],
+                  count: statuses.length,
+                  ...(assistant.removedStatusVersion
+                    ? { removedStatusVersion: assistant.removedStatusVersion }
+                    : {}),
+                });
+              },
+            }),
           ),
         );
 
@@ -1026,31 +1078,42 @@ const makeWsRpcLayer = (
       const threadUpsertOrRemove = (
         threadId: ThreadId,
         sequence: number,
-      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, never, never> =>
+      ): Effect.Effect<Option.Option<OrchestrationShellStreamEvent>, ProjectionRepositoryError> =>
         retryShellProjectionRead(
           "thread",
           threadId,
           projectionSnapshotQuery.getThreadShellById(threadId),
         ).pipe(
-          Effect.map(
-            Option.flatMap((thread) =>
-              Option.match(thread, {
-                onNone: () =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "thread-removed" as const,
-                    sequence,
-                    threadId,
-                  }),
-                onSome: (nextThread) =>
-                  Option.some<OrchestrationShellStreamEvent>({
-                    kind: "thread-upserted" as const,
-                    sequence,
-                    thread: nextThread,
-                  }),
-              }),
-            ),
+          Effect.map((thread) =>
+            Option.match(thread, {
+              onNone: () =>
+                Option.some<OrchestrationShellStreamEvent>({
+                  kind: "thread-removed" as const,
+                  sequence,
+                  threadId,
+                }),
+              onSome: (nextThread) =>
+                Option.some<OrchestrationShellStreamEvent>({
+                  kind: "thread-upserted" as const,
+                  sequence,
+                  thread: nextThread,
+                }),
+            }),
           ),
         );
+
+      const loadSnapshot = Effect.suspend(() => projectionSnapshotQuery.getShellSnapshot()).pipe(
+        Effect.tapError((cause) =>
+          Effect.logError("orchestration shell snapshot load failed", { cause }),
+        ),
+        Effect.mapError(
+          (cause) =>
+            new OrchestrationGetSnapshotError({
+              message: "Failed to load orchestration shell snapshot",
+              cause,
+            }),
+        ),
+      );
 
       // Turn a batch of domain events into shell stream items, coalescing by
       // aggregate first. `toShellStreamEvent` re-reads the *current* projected
@@ -1067,22 +1130,47 @@ const makeWsRpcLayer = (
       const SHELL_REFETCH_CONCURRENCY = 8;
       const coalesceShellEvents = (
         events: ReadonlyArray<ShellEvent>,
-      ): Effect.Effect<ReadonlyArray<OrchestrationShellStreamEvent>, never, never> =>
+      ): Effect.Effect<
+        ReadonlyArray<OrchestrationShellStreamItem>,
+        OrchestrationGetSnapshotError
+      > =>
         Effect.gen(function* () {
           if (events.length === 0) {
             return [];
           }
           const latestByAggregate = new Map<string, ShellEvent>();
           for (const event of events) {
-            latestByAggregate.set(`${event.aggregateKind}:${event.aggregateId}`, event);
+            const key = `${event.aggregateKind}:${event.aggregateId}`;
+            const previous = latestByAggregate.get(key);
+            // A mixed batch must carry the other project fields as well.
+            if (previous && event.statusIds) {
+              const statusIds = previous.statusIds;
+              for (const id of event.statusIds) statusIds?.add(id);
+              latestByAggregate.set(key, { ...event, statusIds });
+            } else {
+              latestByAggregate.set(key, event);
+            }
           }
           const survivors = Array.from(latestByAggregate.values()).sort(
             (left, right) => left.sequence - right.sequence,
           );
           const shellEvents = yield* Effect.forEach(survivors, toShellStreamEvent, {
             concurrency: SHELL_REFETCH_CONCURRENCY,
-          });
-          return shellEvents.flatMap((option) => (Option.isSome(option) ? [option.value] : []));
+          }).pipe(Effect.option);
+          if (Option.isNone(shellEvents)) {
+            // A later row delta cannot repair a skipped row. Replace the entire
+            // batch, or fail the stream before publishing any cursor from it.
+            const snapshot = yield* loadSnapshot;
+            if (snapshot.snapshotSequence < survivors[survivors.length - 1]!.sequence) {
+              return yield* new OrchestrationGetSnapshotError({
+                message: "Recovery snapshot does not cover the shell batch",
+              });
+            }
+            return [{ kind: "snapshot" as const, snapshot }];
+          }
+          return shellEvents.value.flatMap((option) =>
+            Option.isSome(option) ? [option.value] : [],
+          );
         });
 
       // Small time/size window over which to coalesce shell events. The window
@@ -1091,12 +1179,30 @@ const makeWsRpcLayer = (
       // traffic so it can't serialize the shell stream behind per-event DB reads.
       const SHELL_COALESCE_WINDOW = Duration.millis(50);
       const SHELL_COALESCE_MAX_CHUNK = 512;
+      // A streaming thread changes its shell on every delta. Send it at most
+      // about 4 times a second per subscription; the last change still goes out.
+      const SHELL_THREAD_THROTTLE_WINDOW = Duration.millis(250);
+      const SHELL_UNTHROTTLED_THREAD_EVENTS: ReadonlySet<string> = new Set([
+        "thread.created",
+        "thread.deleted",
+        "thread.archived",
+        "thread.unarchived",
+      ]);
+      const shellThrottleKey = ({ value }: RetainedLiveItem<ShellLiveInput>) =>
+        value.kind === "event" &&
+        value.event.aggregateKind === "thread" &&
+        !SHELL_UNTHROTTLED_THREAD_EVENTS.has(value.event.type)
+          ? value.event.aggregateId
+          : undefined;
+      // Catch-up replay streams are finite SQLite reads, so batch by chunk size
+      // without waiting on a timer window (`batchShellLiveQueue` handles live coalescing).
       const coalesceShellStream = <E, R>(
+        deltas: boolean,
         stream: Stream.Stream<OrchestrationEvent, E, R>,
-      ): Stream.Stream<OrchestrationShellStreamEvent, E, R> =>
+      ): Stream.Stream<OrchestrationShellStreamItem, E | OrchestrationGetSnapshotError, R> =>
         stream.pipe(
-          Stream.map(toShellEvent),
-          Stream.groupedWithin(SHELL_COALESCE_MAX_CHUNK, SHELL_COALESCE_WINDOW),
+          Stream.map(toShellEvent(deltas)),
+          Stream.grouped(SHELL_COALESCE_MAX_CHUNK),
           Stream.mapEffect(coalesceShellEvents),
           Stream.flatMap((items) => Stream.fromIterable(items)),
         );
@@ -1110,7 +1216,10 @@ const makeWsRpcLayer = (
       // batch at markers and coalesce only the event segments on either side.
       const coalesceShellLiveInputs = (
         inputs: ReadonlyArray<ShellLiveInput>,
-      ): Effect.Effect<ReadonlyArray<OrchestrationShellStreamItem>, never, never> =>
+      ): Effect.Effect<
+        ReadonlyArray<OrchestrationShellStreamItem>,
+        OrchestrationGetSnapshotError
+      > =>
         Effect.gen(function* () {
           const output: Array<OrchestrationShellStreamItem> = [];
           let pendingEvents: Array<ShellEvent> = [];
@@ -1591,7 +1700,7 @@ const makeWsRpcLayer = (
                         threadId,
                         "submodules",
                         "skipped",
-                        "disabled in t3.json",
+                        "disabled in project config",
                       ),
                     onSubmoduleLine: (line) => {
                       const submodulePath = /Submodule path '([^']+)'/.exec(line)?.[1];
@@ -1806,7 +1915,12 @@ const makeWsRpcLayer = (
                 // the tracker entry that cancel and the stage updates key on.
                 const fiber = yield* Effect.uninterruptible(
                   Effect.gen(function* () {
-                    const fiber = yield* Effect.forkDetach(settledBootstrapProgram);
+                    const release = serviceDrain()?.enter();
+                    const fiber = yield* Effect.forkDetach(
+                      release
+                        ? settledBootstrapProgram.pipe(Effect.ensuring(Effect.sync(release)))
+                        : settledBootstrapProgram,
+                    );
                     yield* worktreeSetupTracker.begin({
                       threadId,
                       branch: bootstrap?.prepareWorktree?.branch ?? null,
@@ -1824,13 +1938,64 @@ const makeWsRpcLayer = (
           return yield* runBootstrap;
         });
 
+      // Only Project cards can authorize answers across machines. Preserve correction holds.
+      const routeAssistantAnswer = Effect.fn("routeAssistantAnswer")(function* (
+        command: OrchestrationCommand,
+      ) {
+        if (command.type !== "thread.turn.start" || command.message.source || command.bootstrap)
+          return command;
+        const correction = isDecisionCorrection(command.message.text);
+        if (!correction && !parseNumberedAnswers(command.message.text)) return command;
+        const shell = Option.getOrUndefined(
+          yield* projectionSnapshotQuery.getThreadShellById(command.threadId),
+        );
+        if (!shell?.quietThread) return command;
+        if (!correction) {
+          const seen =
+            shell.quietThread.revision === command.quietRevision
+              ? shell.quietThread
+              : shell.quietThread.history.find((h) => h.revision === command.quietRevision);
+          if (!shell.quietThread.decisions.length && (!seen || !seen.decisions.length))
+            return command;
+        }
+        const home = Option.getOrUndefined(
+          yield* projectionSnapshotQuery.getProjectShellById(shell.projectId),
+        );
+        const owner = home?.assistant;
+        if (owner?.scope !== "global" || owner.coordinatorThreadId !== shell.id) return command;
+        const unavailable = new OrchestrationDispatchCommandError({
+          message: "Review this question on its current Project card before answering.",
+        });
+        if (shell.archivedAt || owner.archivedAt || owner.retiredAt) return yield* unavailable;
+        if (correction) {
+          const result = yield* (assistantNeedsYou.readFresh ?? assistantNeedsYou.read).pipe(
+            Effect.option,
+          );
+          const guidance = yield* holdAssistantAnswers(
+            command.message.text,
+            Option.isSome(result) ? assistantBoards(result.value) : [],
+            assistantNeedsYou.hold,
+          );
+          if (!guidance) return command;
+          return {
+            ...command,
+            message: { ...command.message, text: command.message.text + "\n\n" + guidance },
+          };
+        }
+        return yield* unavailable;
+      });
+
       const dispatchNormalizedCommand = (
         normalizedCommand: OrchestrationCommand,
+        approval?: ManagerPhaseApproval,
       ): Effect.Effect<{ readonly sequence: number }, OrchestrationDispatchCommandError> => {
         const dispatchEffect =
           normalizedCommand.type === "thread.turn.start" && normalizedCommand.bootstrap
             ? dispatchBootstrapTurnStart(normalizedCommand)
-            : dispatchFromClient(normalizedCommand).pipe(
+            : dispatchFromClient(
+                normalizedCommand,
+                approval ? { managerPhaseApproval: approval } : undefined,
+              ).pipe(
                 Effect.tap(({ sequence }) =>
                   // Returning from thread.create is the handoff point at which
                   // clients may start resources for the new incarnation. Use
@@ -1845,7 +2010,12 @@ const makeWsRpcLayer = (
               );
 
         return startup
-          .enqueueCommand(dispatchEffect)
+          .enqueueCommand(
+            admit(
+              dispatchEffect,
+              () => new OrchestrationDispatchCommandError({ message: drainingMessage }),
+            ),
+          )
           .pipe(
             Effect.mapError((cause) =>
               toDispatchCommandError(cause, "Failed to dispatch orchestration command"),
@@ -1867,14 +2037,26 @@ const makeWsRpcLayer = (
           );
           const environment = yield* serverEnvironment.getDescriptor;
           const auth = yield* serverAuth.getDescriptor();
-          const availableEditors: ReadonlyArray<EditorId> = yield* resolveAvailableEditorsForConfig(
-            externalLauncher.resolveAvailableEditors(),
-          );
-          const fileManagerRevealKind = availableEditors.includes("file-manager")
-            ? yield* resolveFileManagerRevealKindForConfig(
-                externalLauncher.resolveFileManagerRevealKind(),
-              )
-            : undefined;
+          // Overlap editor discovery and remote-open-target resolution on cold
+          // server.getConfig calls; both degrade to empty lists on timeout.
+          const [{ availableEditors, fileManagerRevealKind }, resolvedRemoteOpenTargets] =
+            yield* Effect.all(
+              [
+                Effect.gen(function* () {
+                  const editors: ReadonlyArray<EditorId> = yield* resolveAvailableEditorsForConfig(
+                    externalLauncher.resolveAvailableEditors(),
+                  );
+                  const revealKind = editors.includes("file-manager")
+                    ? yield* resolveFileManagerRevealKindForConfig(
+                        externalLauncher.resolveFileManagerRevealKind(),
+                      )
+                    : undefined;
+                  return { availableEditors: editors, fileManagerRevealKind: revealKind };
+                }),
+                resolveAvailableEditorsForConfig(remoteOpenTargets.resolveTargets()),
+              ],
+              { concurrency: "unbounded" },
+            );
 
           return {
             environment,
@@ -1885,11 +2067,7 @@ const makeWsRpcLayer = (
             issues: keybindingsConfig.issues,
             providers,
             availableEditors,
-            // Same discovery-with-timeout treatment as editors: a slow probe
-            // must not stall server.getConfig, so it degrades to no targets.
-            remoteOpenTargets: yield* resolveAvailableEditorsForConfig(
-              remoteOpenTargets.resolveTargets(),
-            ),
+            remoteOpenTargets: resolvedRemoteOpenTargets,
             observability: {
               logsDirectoryPath: config.logsDir,
               localTracingEnabled: true,
@@ -1904,8 +2082,11 @@ const makeWsRpcLayer = (
             },
             settings,
             shellResumeCompletionMarker: true,
+            shellStatusDeltas: true,
             projectAgentLimit: true,
             projectPeerMessageLimits: true,
+            projectRequiredModel: true,
+            projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
             ...(fileManagerRevealKind === undefined
               ? {}
               : {
@@ -1929,6 +2110,19 @@ const makeWsRpcLayer = (
             ORCHESTRATION_WS_METHODS.dispatchCommand,
             Effect.gen(function* () {
               yield* ProjectCloneTracker.rejectCommandsDuringClone(projectCloneTracker, command);
+              const approval =
+                command.type === "thread.turn.start" ? command.managerPhaseApproval : undefined;
+              if (
+                approval &&
+                (!currentSession.scopes.includes(AuthAccessWriteScope) ||
+                  command.type !== "thread.turn.start" ||
+                  command.bootstrap ||
+                  command.message.source)
+              ) {
+                return yield* new OrchestrationDispatchCommandError({
+                  message: "Phase approval requires a direct administrative coordinator turn.",
+                });
+              }
               const normalizedCommand = yield* normalizeDispatchCommand(command);
               // Archive removes the thread from the client, so this transport
               // closes its session and terminals after the command lands.
@@ -1956,7 +2150,14 @@ const makeWsRpcLayer = (
                     ),
                   )
                 : false;
-              const result = yield* dispatchNormalizedCommand(normalizedCommand).pipe(
+              const routed = approval
+                ? normalizedCommand
+                : yield* routeAssistantAnswer(normalizedCommand).pipe(
+                    Effect.mapError((cause) =>
+                      toDispatchCommandError(cause, "Could not verify this decision."),
+                    ),
+                  );
+              const result = yield* dispatchNormalizedCommand(routed, approval).pipe(
                 Effect.tapError(() => cleanupFailedUploadedAttachments(command, normalizedCommand)),
               );
               yield* recordClientCommandAnalytics(normalizedCommand);
@@ -1998,7 +2199,7 @@ const makeWsRpcLayer = (
                   ),
                 );
               }
-              return result;
+              return approval ? { ...result, managerPhaseDecisionId: command.commandId } : result;
             }).pipe(
               Effect.mapError((cause) =>
                 isOrchestrationDispatchCommandError(cause)
@@ -2042,7 +2243,7 @@ const makeWsRpcLayer = (
               return yield* readWorkflowScript({ scriptPath: input.scriptPath, claudeHome });
             }).pipe(
               Effect.mapError((cause) =>
-                cause instanceof OrchestrationGetWorkflowScriptError
+                isOrchestrationGetWorkflowScriptError(cause)
                   ? cause
                   : new OrchestrationGetWorkflowScriptError({
                       scriptPath: input.scriptPath,
@@ -2134,7 +2335,7 @@ const makeWsRpcLayer = (
               );
               yield* Effect.forkScoped(
                 orchestrationEngine.streamDomainEvents.pipe(
-                  Stream.map(toShellEvent),
+                  Stream.map(toShellEvent(input.statusDeltas === true)),
                   Stream.runForEach((event) =>
                     liveBudget.retain({ kind: "event" as const, event }, event).pipe(
                       Effect.flatMap((item) => Queue.offer(liveBuffer, item)),
@@ -2148,33 +2349,26 @@ const makeWsRpcLayer = (
                 ),
                 { startImmediately: true },
               );
+              const skipUnchangedThreads = makeUnchangedThreadFilter();
               const coalesceRetainedInputs = (
                 items: ReadonlyArray<RetainedLiveItem<ShellLiveInput>>,
               ) =>
                 coalesceShellLiveInputs(items.map((item) => item.value)).pipe(
+                  Effect.map(skipUnchangedThreads),
                   Effect.flatMap((output) => liveBudget.replace(items, output)),
                 );
               // Range views read tasks from this shell: roll expired commitments
               // first. The live buffer is attached, so a pass that outlasts the
               // short wait still reaches the client as task updates.
               if (Option.isSome(commitmentRollover)) yield* commitmentRollover.value.beforeRead;
-              const bufferedLiveStream = Stream.fromQueue(liveBuffer).pipe(
-                Stream.groupedWithin(SHELL_COALESCE_MAX_CHUNK, SHELL_COALESCE_WINDOW),
+              const bufferedLiveStream = batchShellLiveQueue(liveBuffer, {
+                maxItems: SHELL_COALESCE_MAX_CHUNK,
+                window: SHELL_COALESCE_WINDOW,
+                throttleWindow: SHELL_THREAD_THROTTLE_WINDOW,
+                throttleKey: shellThrottleKey,
+              }).pipe(
                 Stream.mapEffect(coalesceRetainedInputs),
                 Stream.flatMap((items) => Stream.fromIterable(items)),
-              );
-
-              const loadSnapshot = projectionSnapshotQuery.getShellSnapshot().pipe(
-                Effect.tapError((cause) =>
-                  Effect.logError("orchestration shell snapshot load failed", { cause }),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationGetSnapshotError({
-                      message: "Failed to load orchestration shell snapshot",
-                      cause,
-                    }),
-                ),
               );
 
               // Offer the completion marker into the same queue as live events.
@@ -2195,6 +2389,30 @@ const makeWsRpcLayer = (
                     )
                   : bufferedLiveStream,
               );
+
+              // Track only items actually sent, across replay, the marker and
+              // buffered live overlap. Stale duplicates cannot rewind the cursor.
+              const withLiveTail = (
+                initial: Stream.Stream<OrchestrationShellStreamItem, OrchestrationGetSnapshotError>,
+              ) => {
+                const stream = Stream.concat(initial, synchronizedThenLive);
+                if (!input.statusDeltas) return stream;
+                let cursor = input.afterSequence ?? 0;
+                return stream.pipe(
+                  Stream.map((item) => {
+                    if (item.kind === "synchronized") return item;
+                    if (item.kind === "snapshot") {
+                      cursor = item.snapshot.snapshotSequence;
+                      return item;
+                    }
+                    const baseSequence = cursor;
+                    cursor = Math.max(cursor, item.sequence);
+                    return item.kind === "project-status-changed"
+                      ? { ...item, baseSequence }
+                      : item;
+                  }),
+                );
+              };
 
               // When the client already holds a shell snapshot (cached, or loaded
               // over HTTP) it passes that snapshot's sequence, and we resume by
@@ -2220,12 +2438,10 @@ const makeWsRpcLayer = (
                   ))
                 ) {
                   const snapshot = yield* loadSnapshot;
-                  return Stream.concat(
-                    Stream.make({ kind: "snapshot" as const, snapshot }),
-                    synchronizedThenLive,
-                  );
+                  return withLiveTail(Stream.make({ kind: "snapshot" as const, snapshot }));
                 }
                 const catchUpStream = coalesceShellStream(
+                  input.statusDeltas === true,
                   // Replay only through the head captured above. Newer events
                   // are already covered by the live subscription, so this bound
                   // cannot chase a moving event-store head or grow the live
@@ -2240,17 +2456,11 @@ const makeWsRpcLayer = (
                       }),
                   ),
                 );
-                return Stream.concat(catchUpStream, synchronizedThenLive);
+                return withLiveTail(catchUpStream);
               }
 
               const snapshot = yield* loadSnapshot;
-              return Stream.concat(
-                Stream.make({
-                  kind: "snapshot" as const,
-                  snapshot,
-                }),
-                synchronizedThenLive,
-              );
+              return withLiveTail(Stream.make({ kind: "snapshot" as const, snapshot }));
             }),
             { "rpc.aggregate": "orchestration" },
           ),
@@ -2322,13 +2532,14 @@ const makeWsRpcLayer = (
               if (input.afterSequence !== undefined) {
                 const afterSequence = input.afterSequence;
                 const headSequence = yield* orchestrationEngine.latestSequence;
+                const prunedThroughSequence = yield* readPrunedThroughSequence(sql);
                 const range = {
                   threadId: input.threadId,
                   fromSequenceExclusive: afterSequence,
                   toSequenceInclusive: headSequence,
                 };
                 const replayStats =
-                  afterSequence > headSequence
+                  afterSequence < prunedThroughSequence || afterSequence > headSequence
                     ? null
                     : yield* orchestrationEngine
                         .getThreadReplayStats({
@@ -2794,8 +3005,22 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverGetProcessDiagnostics, processDiagnostics.read, {
             "rpc.aggregate": "server",
           }),
-        [WS_METHODS.serverGetHostResources]: (_input) =>
-          observeRpcEffect(WS_METHODS.serverGetHostResources, hostResources.read, {
+        [WS_METHODS.serverGetHostResources]: (input) =>
+          observeRpcEffect(
+            WS_METHODS.serverGetHostResources,
+            Effect.gen(function* () {
+              const [snapshot, capacityWaits] = yield* Effect.all(
+                [hostResources.read, readLocalCapacityWaits(sql, input.waitProjects)],
+                { concurrency: "unbounded" },
+              );
+              return capacityWaits.length > 0 ? { ...snapshot, capacityWaits } : snapshot;
+            }),
+            {
+              "rpc.aggregate": "server",
+            },
+          ),
+        [WS_METHODS.serverGetFleetResources]: (input) =>
+          observeRpcEffect(WS_METHODS.serverGetFleetResources, fleetResources.read(input), {
             "rpc.aggregate": "server",
           }),
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
@@ -2854,7 +3079,7 @@ const makeWsRpcLayer = (
                       ),
                     ),
             { "rpc.aggregate": "server" },
-          ),
+          ).pipe(Effect.map((result) => agentMachinesRpcResult(input, result))),
         [WS_METHODS.serverAgentMachinePairing]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAgentMachinePairing,
@@ -2865,6 +3090,10 @@ const makeWsRpcLayer = (
           observeRpcEffect(WS_METHODS.serverAssistantNeedsYou, assistantNeedsYou.read, {
             "rpc.aggregate": "server",
           }),
+        [WS_METHODS.serverStatusHistory]: (input) => assistantNeedsYou.statusHistory!(input),
+        [WS_METHODS.serverStatusMove]: (input) => assistantNeedsYou.statusMove!(input),
+        [WS_METHODS.serverStatusSubmit]: (input) => assistantNeedsYou.statusSubmit!(input),
+        [WS_METHODS.subscribeStatusUpdating]: (input) => subscribeStatusUpdating(input.projectId),
         [WS_METHODS.serverAssistantStatusAction]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAssistantStatusAction,
@@ -3322,6 +3551,12 @@ const makeWsRpcLayer = (
               Effect.mapError(
                 (cause) =>
                   new ProjectReadFileError({
+                    targetMissing:
+                      cause._tag === "WorkspaceFileSystemOperationError" &&
+                      cause.operation === "realpath-target" &&
+                      cause.cause instanceof Error &&
+                      "code" in cause.cause &&
+                      cause.cause.code === "ENOENT",
                     ...input,
                     ...projectFileFailureContext(cause),
                     cause,
@@ -4107,6 +4342,8 @@ export const websocketRpcRouteLayer = Layer.unwrap(
     const pullRequests = yield* PullRequestService.PullRequestService;
     const memoryLedger = yield* MemoryLedger.MemoryLedger;
     const sql = yield* SqlClient.SqlClient;
+    // Build once with the route's linked machine services and share the cache across sockets.
+    const fleetResources = yield* FleetResources.make();
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -4156,6 +4393,7 @@ export const websocketRpcRouteLayer = Layer.unwrap(
               Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
               // The machine's one ledger writer, shared with MCP and sync.
               Layer.provide(Layer.succeed(MemoryLedger.MemoryLedger, memoryLedger)),
+              Layer.provide(Layer.succeed(FleetResources.FleetResources, fleetResources)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(
@@ -4182,7 +4420,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         );
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
-          () => rpcWebSocketHttpEffect,
+          () =>
+            // Revoking a paired device closes its open socket too, not just its next connection.
+            Effect.raceFirst(
+              rpcWebSocketHttpEffect,
+              sessions
+                .holdDeviceSession(session.sessionId)
+                .pipe(Effect.as(HttpServerResponse.empty())),
+            ),
           () => sessions.markDisconnected(session.sessionId),
         );
       }).pipe(

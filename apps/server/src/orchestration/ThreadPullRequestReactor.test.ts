@@ -14,7 +14,7 @@ import {
   type PullRequestRef,
   type PullRequestSummary,
   type ThreadLinkedPullRequest,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -34,6 +34,7 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import { MAX_PER_TURN, makeTurnCounter } from "./eventLoopTurns.testHelper.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import {
@@ -143,6 +144,7 @@ const makeHarness = Effect.fn("makeThreadPullRequestHarness")(function* (options
   readonly existingWorktrees?: ReadonlyArray<string>;
   readonly project?: OrchestrationProjectShell;
   readonly resolveRepositoryIdentity?: RepositoryIdentityResolver["Service"]["resolve"];
+  readonly onDispatch?: Effect.Effect<void>;
   /** Serve full sweep reads from this instead of `threads`. */
   readonly getShellSnapshot?: ProjectionSnapshotQueryShape["getShellSnapshot"];
 }) {
@@ -217,6 +219,7 @@ const makeHarness = Effect.fn("makeThreadPullRequestHarness")(function* (options
           return Effect.die(`Unexpected command: ${command.type}`);
         }
         return Ref.update(commands, (current) => [...current, command]).pipe(
+          Effect.andThen(options.onDispatch ?? Effect.void),
           Effect.andThen(
             Ref.updateAndGet(snapshots, (snapshot) => ({
               ...snapshot,
@@ -303,6 +306,43 @@ describe("ThreadPullRequestReactor", () => {
           yield* Queue.take(fixture.reads);
           yield* reactor.drain;
           expect(yield* Ref.get(fixture.commands)).toHaveLength(2);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("lets waiting requests run between branches", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          threads: Array.from({ length: 400 }, (_, index) =>
+            thread(`thread-${index}`, { branch: `branch-${index}` }),
+          ),
+          branchPullRequest: () => turns.count.pipe(Effect.as(null)),
+        });
+        yield* Effect.gen(function* () {
+          yield* fixture.start();
+          expect(yield* Ref.get(fixture.branchCalls)).toHaveLength(400);
+          expect(turns.most()).toBeLessThanOrEqual(MAX_PER_TURN);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("lets waiting requests run between threads that share a branch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const saves = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          threads: Array.from({ length: 400 }, (_, index) => thread(`thread-${index}`)),
+          branchPullRequest: () => Effect.succeed(branchPullRequest()),
+          onDispatch: saves.count,
+        });
+        yield* Effect.gen(function* () {
+          yield* fixture.start();
+          expect(yield* Ref.get(fixture.commands)).toHaveLength(400);
+          expect(saves.most()).toBeLessThanOrEqual(MAX_PER_TURN);
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),

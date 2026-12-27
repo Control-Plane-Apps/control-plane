@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "@effect/vitest";
-import { type OrchestrationProject, ProjectId, type TerminalEvent } from "@t3tools/contracts";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { type OrchestrationProject, ProjectId, type TerminalEvent } from "@cp/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -44,6 +44,7 @@ const makeProjectionSnapshotQueryLayer = (project: OrchestrationProject) =>
         workspaceRoot === project.workspaceRoot ? Option.some(project) : Option.none(),
       ),
     getProjectShells: () => Effect.die("unused"),
+    getProjectRepositories: () => Effect.die("unused"),
     getProjectShellById: (projectId) =>
       Effect.succeed(projectId === project.id ? Option.some(project) : Option.none()),
     getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),
@@ -116,7 +117,9 @@ describe("ProjectSetupScriptRunner", () => {
         cwd: "/repo/worktrees/a",
         worktreePath: "/repo/worktrees/a",
         env: {
+          CP_PROJECT_ROOT: "/repo/project",
           T3CODE_PROJECT_ROOT: "/repo/project",
+          CP_WORKTREE_PATH: "/repo/worktrees/a",
           T3CODE_WORKTREE_PATH: "/repo/worktrees/a",
           NO_COLOR: "1",
           FORCE_COLOR: "0",
@@ -221,7 +224,9 @@ describe("ProjectSetupScriptRunner", () => {
           env: {
             NO_COLOR: "1",
             FORCE_COLOR: "0",
+            CP_PROJECT_ROOT: "/repo/project",
             T3CODE_PROJECT_ROOT: "/repo/project",
+            CP_WORKTREE_PATH: "/repo/worktrees/a",
             T3CODE_WORKTREE_PATH: "/repo/worktrees/a",
           },
         });

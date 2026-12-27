@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   sortActiveThreadsByOrderKey,
   sortPinnedThreadsByOrderKey,
-} from "@t3tools/client-runtime/state/thread-sort";
+} from "@cp/client-runtime/state/thread-sort";
 import { planProjectThreadReorder } from "./Sidebar.projectOrder";
 
 type Input = Parameters<typeof planProjectThreadReorder>[0];

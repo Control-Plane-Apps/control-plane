@@ -10,7 +10,7 @@ import {
   DesktopCaptureConfigRequest,
   DesktopCaptureConfigPreview,
   DesktopCaptureConfigApplied,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -31,19 +31,15 @@ class SnapShotIpcUnauthorizedSenderError extends Schema.TaggedError<SnapShotIpcU
   }
 }
 
-const ensureTrustedSnapShotSender = Effect.fn("desktop.ipc.snapShot.ensureTrustedSender")(
-  function* (event: DesktopIpc.DesktopIpcInvokeEvent | undefined) {
-    const main = yield* (yield* ElectronWindow.ElectronWindow).main;
-    if (
-      event === undefined ||
-      Option.isNone(main) ||
-      main.value.webContents.id !== event.sender.id
-    ) {
-      return yield* new SnapShotIpcUnauthorizedSenderError();
-    }
-    return main.value;
-  },
-);
+const ensureTrustedSnapShotSender = Effect.fnUntraced(function* (
+  event: DesktopIpc.DesktopIpcInvokeEvent | undefined,
+) {
+  const main = yield* (yield* ElectronWindow.ElectronWindow).main;
+  if (event === undefined || Option.isNone(main) || main.value.webContents.id !== event.sender.id) {
+    return yield* new SnapShotIpcUnauthorizedSenderError();
+  }
+  return main.value;
+});
 
 export function snapShotScreenFrame(
   viewportFrame: DesktopSnapShotAnimationDestination["viewportFrame"],
@@ -165,7 +161,8 @@ export const listPendingSnapShots = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.LIST_PENDING_SNAP_SHOTS_CHANNEL,
   payload: Schema.Void,
   result: Schema.Array(DesktopPendingSnapShot),
-  handler: Effect.fn("desktop.ipc.snapShot.listPending")(function* (_, event) {
+  trace: false,
+  handler: Effect.fnUntraced(function* (_, event) {
     yield* ensureTrustedSnapShotSender(event);
     return yield* (yield* DesktopSnapShot.DesktopSnapShot).listPending;
   }),

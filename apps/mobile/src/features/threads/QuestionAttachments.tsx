@@ -6,7 +6,7 @@ import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   type ApprovalRequestId,
   type UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Alert, View } from "react-native";
 import { useEffect, useRef, useState } from "react";
@@ -136,7 +136,7 @@ export function QuestionAttachments(props: {
             })
           : await pickComposerMedia({
               existingCount,
-              maxVideoBytes: capabilities?.fileAttachments?.maxUploadBytes,
+              maxFileBytes: capabilities?.fileAttachments?.maxUploadBytes,
             });
       const picked = "files" in result ? result.files : result.attachments;
       // Resolution on another client clears the reservation while the picker is open.

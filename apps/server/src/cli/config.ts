@@ -1,7 +1,8 @@
-import * as NetService from "@t3tools/shared/Net";
-import { OtlpHeadersFromString, OtlpProtocol } from "@t3tools/shared/observability";
-import { parsePersistedServerObservabilitySettings } from "@t3tools/shared/serverSettings";
-import { DesktopBackendBootstrap, PortSchema } from "@t3tools/contracts";
+import { runtimeConfig } from "@cp/shared/runtimeConfig";
+import * as NetService from "@cp/shared/Net";
+import { OtlpHeadersFromString, OtlpProtocol } from "@cp/shared/observability";
+import { parsePersistedServerObservabilitySettings } from "@cp/shared/serverSettings";
+import { DesktopBackendBootstrap, PortSchema } from "@cp/contracts";
 import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -18,6 +19,7 @@ import { Argument, Flag } from "effect/unstable/cli";
 import { readBootstrapEnvelope } from "../bootstrap.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
+import { resolveDatabaseRetentionPolicy } from "../persistence/DatabaseRetentionPolicy.ts";
 
 const modeFlag = Flag.Literals("mode", ServerConfig.RuntimeMode.literals).pipe(
   Flag.withDescription("Runtime mode. `desktop` keeps loopback defaults unless overridden."),
@@ -34,7 +36,7 @@ const hostFlag = Flag.String("host").pipe(
 );
 export const baseDirFlag = Flag.String("base-dir").pipe(
   Flag.withDescription(
-    "Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).",
+    "Explicit Control Plane data directory; runtime state is stored under userdata (overrides CPLANE_HOME, CP_HOME and T3CODE_HOME).",
   ),
   Flag.optional,
 );
@@ -78,43 +80,51 @@ const tailscaleServePortFlag = Flag.Int("tailscale-serve-port").pipe(
 );
 
 const EnvServerConfig = Config.all({
-  logLevel: Config.LogLevel("T3CODE_LOG_LEVEL").pipe(Config.withDefault("Info")),
-  traceMinLevel: Config.LogLevel("T3CODE_TRACE_MIN_LEVEL").pipe(Config.withDefault("Info")),
-  traceTimingEnabled: Config.Boolean("T3CODE_TRACE_TIMING_ENABLED").pipe(Config.withDefault(true)),
-  traceFile: Config.String("T3CODE_TRACE_FILE").pipe(
+  logLevel: runtimeConfig("LOG_LEVEL", Config.LogLevel).pipe(Config.withDefault("Info")),
+  traceMinLevel: runtimeConfig("TRACE_MIN_LEVEL", Config.LogLevel).pipe(Config.withDefault("Info")),
+  traceTimingEnabled: runtimeConfig("TRACE_TIMING_ENABLED", Config.Boolean).pipe(
+    Config.withDefault(true),
+  ),
+  traceFile: runtimeConfig("TRACE_FILE", Config.String).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  traceMaxBytes: Config.Int("T3CODE_TRACE_MAX_BYTES").pipe(Config.withDefault(10 * 1024 * 1024)),
-  traceMaxFiles: Config.Int("T3CODE_TRACE_MAX_FILES").pipe(Config.withDefault(10)),
-  traceBatchWindowMs: Config.Int("T3CODE_TRACE_BATCH_WINDOW_MS").pipe(Config.withDefault(1_000)),
-  otlpTracesUrl: Config.String("T3CODE_OTLP_TRACES_URL").pipe(
+  traceMaxBytes: runtimeConfig("TRACE_MAX_BYTES", Config.Int).pipe(
+    Config.withDefault(10 * 1024 * 1024),
+  ),
+  traceMaxFiles: runtimeConfig("TRACE_MAX_FILES", Config.Int).pipe(Config.withDefault(10)),
+  traceBatchWindowMs: runtimeConfig("TRACE_BATCH_WINDOW_MS", Config.Int).pipe(
+    Config.withDefault(1_000),
+  ),
+  otlpTracesUrl: runtimeConfig("OTLP_TRACES_URL", Config.String).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  otlpMetricsUrl: Config.String("T3CODE_OTLP_METRICS_URL").pipe(
+  otlpMetricsUrl: runtimeConfig("OTLP_METRICS_URL", Config.String).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  otlpExportIntervalMs: Config.Int("T3CODE_OTLP_EXPORT_INTERVAL_MS").pipe(
+  otlpExportIntervalMs: runtimeConfig("OTLP_EXPORT_INTERVAL_MS", Config.Int).pipe(
     Config.withDefault(10_000),
   ),
-  otlpServiceName: Config.String("T3CODE_OTLP_SERVICE_NAME").pipe(Config.withDefault("t3-server")),
+  otlpServiceName: runtimeConfig("OTLP_SERVICE_NAME", Config.String).pipe(
+    Config.withDefault("t3-server"),
+  ),
   otlpHeaders: Config.schema(OtlpHeadersFromString, "T3CODE_OTLP_HEADERS").pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  otlpProtocol: Config.schema(OtlpProtocol, "T3CODE_OTLP_PROTOCOL").pipe(
+  otlpProtocol: runtimeConfig("OTLP_PROTOCOL", (name) => Config.schema(OtlpProtocol, name)).pipe(
     Config.withDefault("http/json"),
   ),
-  mode: Config.schema(ServerConfig.RuntimeMode, "T3CODE_MODE").pipe(
+  mode: runtimeConfig("MODE", (name) => Config.schema(ServerConfig.RuntimeMode, name)).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  port: Config.Port("T3CODE_PORT").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  host: Config.String("T3CODE_HOST").pipe(Config.option, Config.map(Option.getOrUndefined)),
+  port: runtimeConfig("PORT", Config.Port).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  host: runtimeConfig("HOST", Config.String).pipe(Config.option, Config.map(Option.getOrUndefined)),
   devUrl: Config.URL("VITE_DEV_SERVER_URL").pipe(Config.option, Config.map(Option.getOrUndefined)),
-  devAllowedOrigins: Config.String("T3CODE_DEV_ALLOWED_ORIGINS").pipe(
+  devAllowedOrigins: runtimeConfig("DEV_ALLOWED_ORIGINS", Config.String).pipe(
     Config.withDefault(""),
     Config.map((value) =>
       value
@@ -123,30 +133,86 @@ const EnvServerConfig = Config.all({
         .filter((entry) => entry.length > 0),
     ),
   ),
-  noBrowser: Config.Boolean("T3CODE_NO_BROWSER").pipe(
+  noBrowser: runtimeConfig("NO_BROWSER", Config.Boolean).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  bootstrapFd: Config.Int("T3CODE_BOOTSTRAP_FD").pipe(
+  bootstrapFd: runtimeConfig("BOOTSTRAP_FD", Config.Int).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  autoBootstrapProjectFromCwd: Config.Boolean("T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD").pipe(
+  autoBootstrapProjectFromCwd: runtimeConfig(
+    "AUTO_BOOTSTRAP_PROJECT_FROM_CWD",
+    Config.Boolean,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  logWebSocketEvents: runtimeConfig("LOG_WS_EVENTS", Config.Boolean).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  logWebSocketEvents: Config.Boolean("T3CODE_LOG_WS_EVENTS").pipe(
+  tailscaleServeEnabled: runtimeConfig("TAILSCALE_SERVE", Config.Boolean).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  tailscaleServeEnabled: Config.Boolean("T3CODE_TAILSCALE_SERVE").pipe(
+  tailscaleServePort: runtimeConfig("TAILSCALE_SERVE_PORT", Config.Port).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
-  tailscaleServePort: Config.Port("T3CODE_TAILSCALE_SERVE_PORT").pipe(
+  dbRetentionEnabled: runtimeConfig("DB_RETENTION_ENABLED", Config.Boolean).pipe(
     Config.option,
     Config.map(Option.getOrUndefined),
   ),
+  dbRetentionDays: runtimeConfig("DB_RETENTION_DAYS", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionBatchRows: runtimeConfig("DB_RETENTION_BATCH_ROWS", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionBacklogBatchRows: runtimeConfig("DB_RETENTION_BACKLOG_BATCH_ROWS", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionThreadBatchSize: runtimeConfig("DB_RETENTION_THREAD_BATCH_SIZE", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionBatchPauseMs: runtimeConfig("DB_RETENTION_BATCH_PAUSE_MS", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionTickBudgetMs: runtimeConfig("DB_RETENTION_TICK_BUDGET_MS", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionSweepIntervalMs: runtimeConfig("DB_RETENTION_SWEEP_INTERVAL_MS", Config.Int).pipe(
+    Config.option,
+    Config.map(Option.getOrUndefined),
+  ),
+  dbRetentionBacklogSweepIntervalMs: runtimeConfig(
+    "DB_RETENTION_BACKLOG_SWEEP_INTERVAL_MS",
+    Config.Int,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionFullVacuumMaxLiveBytes: runtimeConfig(
+    "DB_RETENTION_FULL_VACUUM_MAX_LIVE_BYTES",
+    Config.Int,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionVacuumFreelistRatio: runtimeConfig(
+    "DB_RETENTION_VACUUM_FREELIST_RATIO",
+    Config.Number,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionVacuumFreelistMinBytes: runtimeConfig(
+    "DB_RETENTION_VACUUM_FREELIST_MIN_BYTES",
+    Config.Int,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionIncrementalVacuumPages: runtimeConfig(
+    "DB_RETENTION_INCREMENTAL_VACUUM_PAGES",
+    Config.Int,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
+  dbRetentionMinFreeDiskMultiplier: runtimeConfig(
+    "DB_RETENTION_MIN_FREE_DISK_MULTIPLIER",
+    Config.Number,
+  ).pipe(Config.option, Config.map(Option.getOrUndefined)),
 });
 
 const DevAuthTokenConfig = Config.Redacted("T3CODE_DEV_AUTH_TOKEN").pipe(
@@ -299,16 +365,12 @@ export const resolveServerConfig = (
     const devAuthToken =
       mode === "web" && devUrl !== undefined ? yield* DevAuthTokenConfig : undefined;
     const home = yield* resolveBaseDir({
+      prepare: true,
+      bootstrapHome: bootstrap?.t3Home,
       baseDir: Option.getOrUndefined(normalizedFlags.baseDir),
       variant: devUrl === undefined ? "userdata" : "dev",
     });
-    // The desktop passes the home it resolved by the same rules; a flag or
-    // variable still wins, and only those make the home explicit.
-    const bootstrapHome = bootstrap?.t3Home?.trim();
-    const baseDir =
-      !home.explicit && bootstrapHome
-        ? path.resolve(yield* expandHomePath(bootstrapHome))
-        : home.baseDir;
+    const baseDir = home.baseDir;
     const rawCwd = Option.getOrElse(normalizedFlags.cwd, () => process.cwd());
     const cwd = path.resolve(yield* expandHomePath(rawCwd.trim()));
     yield* fs.makeDirectory(cwd, { recursive: true });
@@ -378,6 +440,63 @@ export const resolveServerConfig = (
       () => (mode === "desktop" ? "127.0.0.1" : undefined),
     );
     const logLevel = Option.getOrElse(cliLogLevel, () => env.logLevel);
+    const hasDbRetentionEnv =
+      env.dbRetentionEnabled !== undefined ||
+      env.dbRetentionDays !== undefined ||
+      env.dbRetentionBatchRows !== undefined ||
+      env.dbRetentionBacklogBatchRows !== undefined ||
+      env.dbRetentionThreadBatchSize !== undefined ||
+      env.dbRetentionBatchPauseMs !== undefined ||
+      env.dbRetentionTickBudgetMs !== undefined ||
+      env.dbRetentionSweepIntervalMs !== undefined ||
+      env.dbRetentionBacklogSweepIntervalMs !== undefined ||
+      env.dbRetentionFullVacuumMaxLiveBytes !== undefined ||
+      env.dbRetentionVacuumFreelistRatio !== undefined ||
+      env.dbRetentionVacuumFreelistMinBytes !== undefined ||
+      env.dbRetentionIncrementalVacuumPages !== undefined ||
+      env.dbRetentionMinFreeDiskMultiplier !== undefined;
+    const dbRetention = hasDbRetentionEnv
+      ? resolveDatabaseRetentionPolicy({
+          ...(env.dbRetentionEnabled === undefined ? {} : { enabled: env.dbRetentionEnabled }),
+          ...(env.dbRetentionDays === undefined ? {} : { retentionDays: env.dbRetentionDays }),
+          ...(env.dbRetentionBatchRows === undefined
+            ? {}
+            : { batchRows: env.dbRetentionBatchRows }),
+          ...(env.dbRetentionBacklogBatchRows === undefined
+            ? {}
+            : { backlogBatchRows: env.dbRetentionBacklogBatchRows }),
+          ...(env.dbRetentionThreadBatchSize === undefined
+            ? {}
+            : { threadBatchSize: env.dbRetentionThreadBatchSize }),
+          ...(env.dbRetentionBatchPauseMs === undefined
+            ? {}
+            : { batchPauseMs: env.dbRetentionBatchPauseMs }),
+          ...(env.dbRetentionTickBudgetMs === undefined
+            ? {}
+            : { tickBudgetMs: env.dbRetentionTickBudgetMs }),
+          ...(env.dbRetentionSweepIntervalMs === undefined
+            ? {}
+            : { sweepIntervalMs: env.dbRetentionSweepIntervalMs }),
+          ...(env.dbRetentionBacklogSweepIntervalMs === undefined
+            ? {}
+            : { backlogSweepIntervalMs: env.dbRetentionBacklogSweepIntervalMs }),
+          ...(env.dbRetentionFullVacuumMaxLiveBytes === undefined
+            ? {}
+            : { fullVacuumMaxLiveBytes: env.dbRetentionFullVacuumMaxLiveBytes }),
+          ...(env.dbRetentionVacuumFreelistRatio === undefined
+            ? {}
+            : { vacuumFreelistRatioThreshold: env.dbRetentionVacuumFreelistRatio }),
+          ...(env.dbRetentionVacuumFreelistMinBytes === undefined
+            ? {}
+            : { vacuumFreelistMinBytes: env.dbRetentionVacuumFreelistMinBytes }),
+          ...(env.dbRetentionIncrementalVacuumPages === undefined
+            ? {}
+            : { incrementalVacuumPages: env.dbRetentionIncrementalVacuumPages }),
+          ...(env.dbRetentionMinFreeDiskMultiplier === undefined
+            ? {}
+            : { minFreeDiskMultiplier: env.dbRetentionMinFreeDiskMultiplier }),
+        })
+      : undefined;
 
     const config: ServerConfig.ServerConfig["Service"] = {
       logLevel,
@@ -419,6 +538,7 @@ export const resolveServerConfig = (
         ? {}
         : { schedulesBackend: bootstrap.schedulesBackend }),
       ...(bootstrap?.appId === undefined ? {} : { appId: bootstrap.appId }),
+      ...(dbRetention === undefined ? {} : { dbRetention }),
       autoBootstrapProjectFromCwd,
       logWebSocketEvents,
       tailscaleServeEnabled,

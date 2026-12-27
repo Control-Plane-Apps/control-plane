@@ -7,7 +7,7 @@ import {
   MuseSettings,
   OpenCodeSettings,
   ProviderDriverKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type * as Schema from "effect/Schema";
 import {
   AntigravityIcon,

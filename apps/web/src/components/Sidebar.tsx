@@ -1,16 +1,16 @@
-import { SidebarWorkingDot } from "./sidebar/SidebarWorkingDot";
+import { SidebarFinishedDot, SidebarWorkingDot } from "./sidebar/SidebarWorkingDot";
 import { useShallow } from "zustand/react/shallow";
 import {
   resolveSidebarTitleState,
   SIDEBAR_TITLE_LABEL,
   rollupSidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
+} from "@cp/client-runtime/state/thread-status";
 import "./sidebar/workbenchSidebar.css";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import { SidebarAssistantRow } from "./assistant/SidebarAssistantRow";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useAtomValue } from "@effect/atom-react";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
+import { replaceComposerContextReferences } from "@cp/shared/composerContextReferences";
 import {
   DndContext,
   closestCorners,
@@ -31,27 +31,25 @@ import {
   canSnooze,
   effectiveSnoozed,
   threadWokeAt,
-} from "@t3tools/client-runtime/state/thread-settled";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/thread-settled";
+import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
-import { orderProjectsByKey } from "@t3tools/client-runtime/state/project-order";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/models";
 import {
   parseScopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
   scopedThreadKey,
-} from "@t3tools/client-runtime/environment";
+} from "@cp/client-runtime/environment";
 import {
   isArchivedAssistant,
-  isAssistantSettlementExempt,
-  resolveEnvironmentMachineKind,
-  type EnvironmentMachineKind,
+  assistantThreadRole,
   type ProjectIconOverride,
   type ScopedThreadRef,
   type ThreadId,
-} from "@t3tools/contracts";
-import type { TimestampFormat } from "@t3tools/contracts/settings";
+} from "@cp/contracts";
+import type { TimestampFormat } from "@cp/contracts/settings";
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
@@ -62,6 +60,7 @@ import {
   CircleCheckIcon,
   CircleDashedIcon,
   ClockIcon,
+  EditIcon,
   EyeIcon,
   FolderIcon,
   FolderPlusIcon,
@@ -76,7 +75,7 @@ import {
   TerminalIcon,
   Undo2Icon,
   XIcon,
-} from "lucide-react";
+} from "~/icons";
 import {
   memo,
   useCallback,
@@ -96,7 +95,7 @@ import {
   isAtomCommandInterrupted,
   settlePromise,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import { isElectron } from "../env";
 import {
   resolveShortcutCommand,
@@ -163,9 +162,8 @@ import {
 } from "../threadRoutes";
 import { formatRelativeTimeLabel, parseTimestampDate } from "../timestampFormat";
 import type { SidebarThreadSummary } from "../types";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import { cn } from "~/lib/utils";
-import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { buildThreadActionMenuItems, resolveThreadActionMenuAgent } from "./threadActionMenu.logic";
 import {
   animateSidebarLayoutChanges,
@@ -224,6 +222,7 @@ import {
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { MenuItem } from "./ui/menu";
 import { stackedThreadToast, toastManager } from "./ui/toast";
+import { addSidebarNotice } from "../sidebarNotices";
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
 import {
@@ -231,7 +230,11 @@ import {
   SidebarThreadHeader,
   sidebarActionTooltip,
 } from "./sidebar/SidebarThreadHeader";
-import { SidebarAssistantsSection, useSidebarAssistants } from "./sidebar/SidebarAssistantsSection";
+import {
+  SidebarAssistantsSection,
+  useSidebarAssistants,
+  type SidebarAgentRowOptions,
+} from "./sidebar/SidebarAssistantsSection";
 import { planEntryArrange, planEntrySeed, type ArrangeEntry } from "./sidebar/projectArrange";
 import {
   agentDropTargetFilter,
@@ -240,6 +243,7 @@ import {
   type AgentOrderMove,
 } from "./sidebar/assistantAgentOrder.logic";
 import {
+  assistantChannelRows,
   assistantExpansionKey,
   flattenAssistantJumpOrder,
   selectableThreadKeys,
@@ -259,6 +263,10 @@ import {
   type DraftSessionState,
 } from "../composerDraftStore";
 import { SidebarTasksSection } from "./tasks/SidebarTasksSection";
+import {
+  sidebarVcsStatusAdmission,
+  useSidebarVcsStatusAdmission,
+} from "./sidebarVcsStatusAdmission";
 
 function compactSidebarTimeLabel(label: string): string {
   if (label === "just now") return "now";
@@ -270,17 +278,16 @@ function threadTimeLabel(thread: SidebarThreadSummary): string {
   return compactSidebarTimeLabel(formatRelativeTimeLabel(timestamp));
 }
 
-// Floats at the row's right edge, vertically centered, while the jump
-// modifier is held. An overlay pill instead of an inline slot: the hint
-// must neither displace the status/time label (holding ⌘ used to blank
-// out "Working") nor shift any layout when it appears. pointer-events-none
-// so it never swallows clicks meant for the settle/un-settle buttons it
-// can overlap.
-function JumpHintBadge(props: { label: string }) {
+// Thread rows keep hints in flow so the working dot stays at the trailing
+// edge and actions remain clickable. Other rows overlay the hint.
+function JumpHintBadge(props: { label: string; inline?: boolean }) {
   return (
     <span
       aria-hidden
-      className="pointer-events-none absolute right-1.5 top-1/2 z-10 inline-flex h-5 -translate-y-1/2 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[0.625rem] font-medium tracking-tight text-foreground shadow-sm"
+      className={cn(
+        "pointer-events-none inline-flex h-5 items-center rounded-full border border-border/80 bg-background/95 px-1.5 font-mono text-[0.625rem] font-medium tracking-tight text-foreground shadow-sm",
+        props.inline ? "shrink-0" : "absolute right-1.5 top-1/2 z-10 -translate-y-1/2",
+      )}
     >
       {props.label}
     </span>
@@ -314,8 +321,6 @@ function SidebarThreadTooltip({
   thread,
   project,
   projectDisplayName,
-  environmentLabel,
-  environmentMachine,
   providerEntry,
   showInstanceBadge,
   modelInstanceId,
@@ -327,8 +332,6 @@ function SidebarThreadTooltip({
   thread: SidebarThreadSummary;
   project: ProjectFaviconProject | null;
   projectDisplayName: string | null;
-  environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
   providerEntry: ProviderInstanceEntry | null;
   showInstanceBadge: boolean;
   modelInstanceId: string;
@@ -359,15 +362,6 @@ function SidebarThreadTooltip({
             <div className="flex min-w-0 items-center gap-2">
               {project ? <ProjectMark project={project} className="size-3 shrink-0" /> : null}
               <div className="min-w-0 truncate text-foreground/75">{projectDisplayName}</div>
-            </div>
-          ) : null}
-          {environmentLabel ? (
-            <div className="flex min-w-0 items-center gap-2">
-              <EnvironmentMachineIcon
-                kind={environmentMachine}
-                className="size-3 shrink-0 stroke-muted-foreground"
-              />
-              <div className="min-w-0 truncate text-foreground/75">{environmentLabel}</div>
             </div>
           ) : null}
           {thread.branch ? (
@@ -760,11 +754,12 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
         onClick={handleActivate}
         onKeyDown={handleKeyDown}
       >
-        <div className="flex h-8 min-w-0 items-center gap-2 px-2">
+        {/* Same type, height and inset as a thread row, with the design Edit glyph. */}
+        <div className="workbench-sidebar-thread-type flex min-w-0 items-center gap-2 pl-2.5 pr-[var(--sidebar-row-content-inset)]">
           <span className="flex size-4 shrink-0 items-center justify-center">
-            <SquarePenIcon aria-hidden className={draftPenClassName} />
+            <EditIcon aria-hidden className={draftPenClassName} />
           </span>
-          <span className="min-w-0 flex-1 truncate text-[length:1em] leading-tight">{preview}</span>
+          <span className="min-w-0 flex-1 truncate leading-tight">{preview}</span>
           <Tooltip>
             <TooltipTrigger
               render={
@@ -958,9 +953,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   wokeAt: string | null;
   isActive: boolean;
   jumpLabel: string | null;
-  currentEnvironmentId: string | null;
-  environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
   project: EnvironmentProject | null;
   projectDisplayName: string | null;
   providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
@@ -990,6 +982,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   onMove?: ((threadRef: ScopedThreadRef, direction: -1 | 1) => void) | undefined;
   /** Workspace runs: a finished run shows a check instead of a quiet dot. */
   finishedMark?: boolean | undefined;
+  /** A manager row: its worker count (shown on hover) and whether they show below it. */
+  workerCount?: number | undefined;
+  /** A manager row: some worker is working, so the row shows the working dot. */
+  workersWorking?: boolean | undefined;
+  workersExpanded?: boolean | undefined;
+  onSetWorkersExpanded?: ((threadRef: ScopedThreadRef, expanded: boolean) => void) | undefined;
 }) {
   const {
     isRenaming,
@@ -1043,11 +1041,17 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   );
 
   const gitCwd = thread.worktreePath ?? props.project?.workspaceRoot ?? null;
-  const gitStatus = useEnvironmentQuery(
-    variant === "card" &&
+  const gitStatusAdmitted = useSidebarVcsStatusAdmission({
+    environmentId: thread.environmentId,
+    cwd: gitCwd,
+    wanted:
+      variant === "card" &&
       leaseLiveStatus &&
-      (thread.branch != null || thread.worktreePath !== null) &&
-      gitCwd !== null
+      (thread.branch != null || thread.worktreePath !== null),
+    immediate: props.isActive,
+  });
+  const gitStatus = useEnvironmentQuery(
+    gitStatusAdmitted && gitCwd !== null
       ? vcsEnvironment.status({
           environmentId: thread.environmentId,
           input: { cwd: gitCwd },
@@ -1162,15 +1166,12 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
   // one gets its machine glyph. With no local environment (the hosted app)
   // that is every thread, which is the point: the glyph is what tells rows on
   // different machines apart.
-  const isRemote = thread.environmentId !== props.currentEnvironmentId;
 
   const detailsTooltip = (
     <SidebarThreadTooltip
       thread={thread}
       project={props.project}
       projectDisplayName={props.projectDisplayName}
-      environmentLabel={props.environmentLabel}
-      environmentMachine={props.environmentMachine}
       providerEntry={providerEntry}
       showInstanceBadge={showInstanceBadge}
       modelInstanceId={modelInstanceId}
@@ -1181,11 +1182,20 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     />
   );
 
+  const { onSetWorkersExpanded, workersExpanded = false } = props;
+  const isManager = (props.workerCount ?? 0) > 0 && onSetWorkersExpanded !== undefined;
   const handleClick = useCallback(
     (event: ReactMouseEvent) => {
+      // Opening a manager shows its workers (see the Project row); clicking
+      // the open manager again folds them back.
+      const plain = !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+      if (isManager && props.isActive && plain) {
+        onSetWorkersExpanded?.(threadRef, !workersExpanded);
+        return;
+      }
       onThreadClick(event, threadRef);
     },
-    [onThreadClick, threadRef],
+    [isManager, onSetWorkersExpanded, onThreadClick, props.isActive, threadRef, workersExpanded],
   );
   const handleAcknowledgeWokeClick = useCallback(
     (event: ReactMouseEvent) => {
@@ -1218,11 +1228,16 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         });
         return;
       }
+      if (isManager && !event.altKey && (event.key === "ArrowRight" || event.key === "ArrowLeft")) {
+        event.preventDefault();
+        onSetWorkersExpanded?.(threadRef, event.key === "ArrowRight");
+        return;
+      }
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
       onThreadActivate(threadRef);
     },
-    [onMove, onThreadActivate, threadRef],
+    [isManager, onMove, onSetWorkersExpanded, onThreadActivate, threadRef],
   );
   const handleDoubleClick = useCallback(
     (event: ReactMouseEvent) => {
@@ -1419,13 +1434,29 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     <span
       data-state={titleState}
       className={cn(
-        "workbench-sidebar-title min-w-0 flex-1 truncate leading-tight",
+        "workbench-sidebar-title min-w-0 truncate leading-tight",
+        !isManager && "flex-1",
         offline && "opacity-60",
       )}
     >
       {thread.title}
     </span>
   );
+  // A manager's worker count sits after its title and shows only on hover or focus.
+  const titleWithWorkers =
+    isManager && !isRenaming ? (
+      <span className="flex min-w-0 flex-1 items-baseline gap-[7px]">
+        {title}
+        <span
+          aria-label={`${props.workerCount} ${props.workerCount === 1 ? "worker" : "workers"}`}
+          className="workbench-sidebar-row-count shrink-0 opacity-0 group-hover/sidebar-row:opacity-100 group-focus-visible/sidebar-row:opacity-100"
+        >
+          {props.workerCount}
+        </span>
+      </span>
+    ) : (
+      title
+    );
 
   const terminalStatusIcon = terminalStatus ? (
     <span
@@ -1451,7 +1482,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           />
         }
       >
-        <SquarePenIcon aria-hidden className={draftPenClassName} />
+        <EditIcon aria-hidden className={draftPenClassName} />
       </TooltipTrigger>
       <TooltipPopup side="top">Unsent draft</TooltipPopup>
     </Tooltip>
@@ -1484,6 +1515,17 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
     )
   ) : null;
 
+  // A manager carries the working dot while any worker works, even when its
+  // own turn is idle or finished. Its title keeps its own state.
+  const dotState = isManager && props.workersWorking ? "working" : titleState;
+  const trailingIndicators = (
+    <>
+      {props.jumpLabel ? <JumpHintBadge inline label={props.jumpLabel} /> : null}
+      {dotState === "working" && <SidebarWorkingDot />}
+      {dotState === "finished" && <SidebarFinishedDot />}
+    </>
+  );
+
   if (variant === "slim") {
     return (
       <li
@@ -1492,7 +1534,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
         {...(fileDropHandlers ?? {})}
         className={cn(
           // Matches the thread row so unrendered rows never shift the list when they paint.
-          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_1.875rem]",
+          "list-none [content-visibility:auto] [contain-intrinsic-size:auto_var(--row-h)]",
           sortable?.isDragging && "relative z-20",
         )}
       >
@@ -1501,21 +1543,26 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           role="button"
           tabIndex={0}
           data-testid="sidebar-row-slim"
-          aria-description={SIDEBAR_TITLE_LABEL[titleState]}
+          data-selected={props.isActive || isSelected || undefined}
+          aria-description={SIDEBAR_TITLE_LABEL[dotState]}
           aria-busy={isRegeneratingTitle || undefined}
-          aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
+          aria-keyshortcuts={
+            [onMove ? "Alt+ArrowUp Alt+ArrowDown" : null, isManager ? "ArrowRight ArrowLeft" : null]
+              .filter(Boolean)
+              .join(" ") || undefined
+          }
+          aria-expanded={isManager ? workersExpanded : undefined}
           className={cn(
             rowSurfaceClassName,
-            "flex items-center gap-2 pl-10 pr-2 workbench-sidebar-thread-type",
+            "flex items-center gap-2 pl-2.5 pr-[var(--sidebar-row-content-inset)] workbench-sidebar-thread-type focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           )}
           onClick={handleClick}
           onDoubleClick={handleDoubleClick}
           onKeyDown={handleKeyDown}
           onContextMenu={handleContextMenu}
         >
-          {titleState === "working" && <SidebarWorkingDot className="absolute left-5" />}
-          {title}
-          {offline && <span className="text-xs text-muted-foreground">Offline</span>}
+          {titleWithWorkers}
+          {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
           {isRegeneratingTitle ? (
             <span role="status" className="sr-only">
               Regenerating title
@@ -1524,7 +1571,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
           {sortable?.isDragging ? (
             dragDestination
           ) : (
-            <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end">
+            <span className="relative ml-auto flex h-6 w-6 shrink-0 items-center justify-end">
               {variantAction === "unsnooze" ? (
                 !props.snoozeSupported ? null : (
                   <button
@@ -1573,7 +1620,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               )}
             </span>
           )}
-          {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
+          {trailingIndicators}
         </div>
       </li>
     );
@@ -1598,6 +1645,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               role="button"
               tabIndex={0}
               data-testid="sidebar-row-card"
+              aria-description={SIDEBAR_TITLE_LABEL[titleState]}
               aria-busy={isRegeneratingTitle || undefined}
               aria-keyshortcuts={onMove ? "Alt+ArrowUp Alt+ArrowDown" : undefined}
               className={rowSurfaceClassName}
@@ -1764,8 +1812,8 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               )}
             </div>
             <div className="mt-1 flex min-w-0 items-center gap-1">
-              {titleState === "working" && <SidebarWorkingDot />}
               {title}
+              {trailingIndicators}
               {isRegeneratingTitle ? (
                 <span role="status" className="sr-only">
                   Regenerating title
@@ -1791,15 +1839,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
                 aria-hidden
                 className="pointer-events-none ml-auto inline-flex shrink-0 items-center gap-1"
               >
-                {isRemote ? (
-                  <span className="inline-flex shrink-0 items-center text-sidebar-muted-foreground/70">
-                    <EnvironmentMachineIcon
-                      aria-hidden
-                      kind={props.environmentMachine}
-                      className="size-3.5"
-                    />
-                  </span>
-                ) : null}
                 {driverKind ? (
                   <span className="inline-flex shrink-0 items-center">
                     <ProviderInstanceIcon
@@ -1818,7 +1857,6 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: {
               </span>
             </div>
           </div>
-          {props.jumpLabel ? <JumpHintBadge label={props.jumpLabel} /> : null}
         </TooltipTrigger>
         {detailsTooltip}
       </Tooltip>
@@ -1830,8 +1868,6 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
   thread: SidebarThreadSummary;
   project: EnvironmentProject | null;
   projectDisplayName: string | null;
-  environmentLabel: string | null;
-  environmentMachine: EnvironmentMachineKind;
   providerEntryByInstanceId: ReadonlyMap<string, ProviderInstanceEntry>;
   isHighlighted: boolean;
   isRouteActive: boolean;
@@ -1860,8 +1896,14 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
   // Same details tooltip as the regular rows: a search hit is still a thread,
   // and the hover card is how you disambiguate identically-titled results.
   const gitCwd = thread.worktreePath ?? props.project?.workspaceRoot ?? null;
+  const gitStatusAdmitted = useSidebarVcsStatusAdmission({
+    environmentId: thread.environmentId,
+    cwd: gitCwd,
+    wanted: leaseLiveStatus && (thread.branch != null || thread.worktreePath !== null),
+    immediate: props.isRouteActive,
+  });
   const gitStatus = useEnvironmentQuery(
-    leaseLiveStatus && (thread.branch != null || thread.worktreePath !== null) && gitCwd !== null
+    gitStatusAdmitted && gitCwd !== null
       ? vcsEnvironment.status({
           environmentId: thread.environmentId,
           input: { cwd: gitCwd },
@@ -1949,20 +1991,17 @@ const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
           {props.project ? (
             <ProjectMark project={props.project} className="size-5 shrink-0" />
           ) : null}
-          {titleState === "working" && <SidebarWorkingDot />}
           <span className="workbench-sidebar-title min-w-0 flex-1 truncate" data-state={titleState}>
             {thread.title}
           </span>
-          {thread.remoteAgent && isRemoteAgentOffline(thread.remoteAgent, Date.now()) && (
-            <span className="text-xs text-muted-foreground">Offline</span>
-          )}
+          {thread.remoteAgent && <RemoteAgentBadge agent={thread.remoteAgent} />}
+          {titleState === "working" && <SidebarWorkingDot />}
+          {titleState === "finished" && <SidebarFinishedDot />}
         </TooltipTrigger>
         <SidebarThreadTooltip
           thread={thread}
           project={props.project}
           projectDisplayName={props.projectDisplayName}
-          environmentLabel={props.environmentLabel}
-          environmentMachine={props.environmentMachine}
           providerEntry={providerEntry}
           showInstanceBadge={showInstanceBadge}
           modelInstanceId={modelInstanceId}
@@ -2289,12 +2328,8 @@ export default function Sidebar() {
     reportFailure: false,
   });
   const { copyToClipboard: copyPathToClipboard } = useCopyToClipboard<{ path: string }>({
-    onCopy: ({ path }) => {
-      toastManager.add({
-        type: "success",
-        title: "Path copied",
-        description: path,
-      });
+    onCopy: () => {
+      addSidebarNotice({ id: "path-copied", kind: "info", title: "Path copied" });
     },
     onError: (error) => {
       toastManager.add(
@@ -2350,6 +2385,15 @@ export default function Sidebar() {
     [],
   );
   const { environments } = useEnvironments();
+  // Background git status streams start only once their environment is live,
+  // and restart staggered after each reconnect.
+  useEffect(() => {
+    sidebarVcsStatusAdmission.setConnectedEnvironments(
+      environments
+        .filter((env) => env.connection.phase === "connected")
+        .map((env) => env.environmentId),
+    );
+  }, [environments]);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
   const setSelectionAnchor = useThreadSelectionStore((s) => s.setAnchor);
@@ -2387,19 +2431,6 @@ export default function Sidebar() {
     () =>
       new Map(
         environments.map((environment) => [environment.environmentId, environment.label] as const),
-      ),
-    [environments],
-  );
-  const environmentMachineById = useMemo(
-    () =>
-      new Map(
-        environments.map(
-          (environment) =>
-            [
-              environment.environmentId,
-              resolveEnvironmentMachineKind(environment.serverConfig),
-            ] as const,
-        ),
       ),
     [environments],
   );
@@ -2759,6 +2790,13 @@ export default function Sidebar() {
   const settledViewOpen = useSidebarSettledViewStore((store) => store.open);
   const setSettledViewOpen = useSidebarSettledViewStore((store) => store.setOpen);
   const toggleSettledView = useSidebarSettledViewStore((store) => store.toggle);
+  const assistantChannels = useMemo(
+    () =>
+      assistantChannelRows(
+        showAssistantsSection ? (assistantPartition.globalAssistant?.agents ?? []) : [],
+      ),
+    [assistantPartition.globalAssistant, showAssistantsSection],
+  );
   // The settled view's Projects area: only Projects with settled agents.
   const settledAssistantModels = useMemo(
     () =>
@@ -2797,10 +2835,14 @@ export default function Sidebar() {
   const orderedThreads = useMemo(() => {
     if (isSearchingThreads) return threadSearchResults;
     if (settledViewOpen) {
-      return settledAssistantModels.flatMap((model) => model.sections.settled);
+      return [
+        ...assistantChannels.settled,
+        ...settledAssistantModels.flatMap((model) => model.sections.settled),
+      ];
     }
-    return assistantThreads;
+    return [...assistantChannels.active, ...assistantThreads];
   }, [
+    assistantChannels,
     assistantThreads,
     isSearchingThreads,
     settledAssistantModels,
@@ -2895,11 +2937,13 @@ export default function Sidebar() {
   const settledThreadKeys = useMemo(
     () =>
       new Set(
-        [...settledThreads, ...assistantModels.flatMap((model) => model.sections.settled)].map(
-          (thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-        ),
+        [
+          ...settledThreads,
+          ...assistantChannels.settled,
+          ...assistantModels.flatMap((model) => model.sections.settled),
+        ].map((thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),
       ),
-    [assistantModels, settledThreads],
+    [assistantChannels, assistantModels, settledThreads],
   );
   const settledThreadKeysRef = useRef(settledThreadKeys);
   settledThreadKeysRef.current = settledThreadKeys;
@@ -3473,8 +3517,12 @@ export default function Sidebar() {
       const unpinMenuItem = buildBulkUnpinContextMenuItem({
         pinnedCount: pinnedSelectedThreads.length,
       });
-      // Standing agents never settle, so "Settle (k)" leaves them out.
-      const settleableThreads = settleableSelection(selectedThreads, projectByKey);
+      const settleableThreads = settleableSelection(selectedThreads, projectByKey).filter(
+        (thread) =>
+          thread.settledOverride !== "settled" &&
+          serverConfigs.get(thread.environmentId)?.environment.capabilities.threadSettlement ===
+            true,
+      );
       const snoozePresets = resolveSnoozePresets(new Date(), timestampFormat);
       const clicked = await settlePromise(() =>
         api.contextMenu.show(
@@ -3601,16 +3649,13 @@ export default function Sidebar() {
         // Post-settle navigation must skip threads settling in this same
         // batch — they are all leaving the card block together. Rows that
         // are already explicitly settled are skipped: nothing to do on a
-        // valid mixed selection. Pinned rows ARE included: the decider
-        // clears the pin as part of settling, so they park like the rest.
-        // Standing agents are the exception: they never settle.
+        // valid mixed selection. The server preserves standing agents' pins.
         const coSettlingKeys = new Set(
           settleableThreads.map((thread) =>
             scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
           ),
         );
         for (const thread of settleableThreads) {
-          if (thread.settledOverride === "settled") continue;
           attemptSettle(scopeThreadRef(thread.environmentId, thread.id), { coSettlingKeys });
         }
         clearSelection();
@@ -4231,10 +4276,6 @@ export default function Sidebar() {
   const newThreadLabel = sidebarActionTooltip("New Chat", newThreadShortcutLabel);
   // The Assistant and Tasks rows stay pinned above the scrolling list.
   const showPinnedRows = !settledViewOpen && !isSearchingThreads;
-  // The Assistant's pinned channels sit under its row, oldest pin first.
-  const assistantChannels = (assistantPartition.globalAssistant?.agents ?? [])
-    .filter((thread) => thread.pinnedAt != null && thread.archivedAt == null)
-    .toSorted((a, b) => (a.pinnedAt ?? "").localeCompare(b.pinnedAt ?? ""));
   return (
     <>
       <SidebarChromeHeader isElectron={isElectron} />
@@ -4244,7 +4285,7 @@ export default function Sidebar() {
           threadSearchFieldVisible || showPinnedRows ? (
             // Lifted above the stage backdrop, whose fade bleeds below the
             // header and would otherwise paint across the search row's outline.
-            <SidebarGroup className="relative z-[1] p-[var(--sidebar-content-inset)] pt-1.5 pb-0">
+            <SidebarGroup className="relative z-[1] p-[var(--sidebar-content-inset)] pt-0.5 pb-0">
               {threadSearchFieldVisible ? (
                 <SidebarThreadHeader
                   searchInputRef={threadSearchInputRef}
@@ -4300,7 +4341,7 @@ export default function Sidebar() {
       >
         <SidebarGroup
           className={cn(
-            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-[0.9375rem]",
+            "flex-1 px-[var(--sidebar-content-inset)] pb-1 pt-5",
             !shellCachesSettled && "invisible",
           )}
         >
@@ -4337,14 +4378,6 @@ export default function Sidebar() {
                             `${thread.environmentId}:${thread.projectId}`,
                           ) ??
                           null
-                        }
-                        environmentLabel={
-                          thread.remoteAgent
-                            ? null
-                            : (environmentLabelById.get(thread.environmentId) ?? null)
-                        }
-                        environmentMachine={
-                          environmentMachineById.get(thread.environmentId) ?? "server"
                         }
                         providerEntryByInstanceId={
                           providerEntriesByEnvironment.get(thread.environmentId) ??
@@ -4413,6 +4446,7 @@ export default function Sidebar() {
                       sortable?: SortableThreadRowBag,
                       agentOrder?: { readonly onMove: typeof handleAgentMove },
                       finishedMark?: boolean,
+                      manager?: SidebarAgentRowOptions["manager"],
                     ) => {
                       const threadKey = scopedThreadKey(
                         scopeThreadRef(thread.environmentId, thread.id),
@@ -4435,15 +4469,14 @@ export default function Sidebar() {
                                 ? "unsettle"
                                 : "settle"
                           }
-                          // Coordinators and standing agents never settle.
                           settlementSupported={
                             !viewOnly &&
                             serverConfigs.get(thread.environmentId)?.environment.capabilities
                               .threadSettlement === true &&
-                            !isAssistantSettlementExempt(
+                            assistantThreadRole(
                               projectByKey.get(`${thread.environmentId}:${thread.projectId}`),
-                              thread,
-                            )
+                              thread.id,
+                            ) !== "coordinator"
                           }
                           snoozeSupported={
                             !viewOnly &&
@@ -4474,15 +4507,6 @@ export default function Sidebar() {
                           isActive={routeThreadKey === threadKey}
                           jumpLabel={
                             showThreadJumpHints ? (jumpLabelByKey.get(threadKey) ?? null) : null
-                          }
-                          currentEnvironmentId={primaryEnvironmentId}
-                          environmentLabel={
-                            thread.remoteAgent
-                              ? null
-                              : (environmentLabelById.get(thread.environmentId) ?? null)
-                          }
-                          environmentMachine={
-                            environmentMachineById.get(thread.environmentId) ?? "server"
                           }
                           project={
                             remoteByKey.get(threadKey)?.project ??
@@ -4519,6 +4543,10 @@ export default function Sidebar() {
                           onFileDropThreads={handleThreadFileDrop}
                           onMove={agentOrder?.onMove}
                           finishedMark={finishedMark}
+                          workerCount={manager?.workerCount}
+                          workersWorking={manager?.workersWorking}
+                          workersExpanded={manager?.expanded}
+                          onSetWorkersExpanded={manager?.onSetExpanded}
                         />
                       );
                     };
@@ -4526,14 +4554,14 @@ export default function Sidebar() {
                     if (!settledViewOpen) {
                       // The Assistant and Tasks rows are pinned above. The Assistant's pinned
                       // channels lead the list, followed by Projects.
-                      if (showAssistantsSection && assistantChannels.length > 0) {
+                      if (assistantChannels.active.length > 0) {
                         items.push(
                           <ul
                             key="global-assistant-channels"
                             aria-label="Assistant channels"
                             className="ml-4 flex flex-col gap-px"
                           >
-                            {assistantChannels.map((thread) =>
+                            {assistantChannels.active.map((thread) =>
                               renderThreadRowInner(thread, "pinned"),
                             )}
                           </ul>,
@@ -4589,13 +4617,21 @@ export default function Sidebar() {
                                 )}
                                 // Standing and active agents arrange within their
                                 // own Project; other agents render still.
-                                renderThreadRow={(thread, section) => {
+                                renderThreadRow={(thread, section, options) => {
                                   const threadKey = scopedThreadKey(
                                     scopeThreadRef(thread.environmentId, thread.id),
                                   );
                                   const slot = agentOrderSlots.get(threadKey);
-                                  if (slot === undefined) {
-                                    return renderThreadRowInner(thread, section);
+                                  // Workers inside a manager's card render still.
+                                  if (slot === undefined || options?.nested) {
+                                    return renderThreadRowInner(
+                                      thread,
+                                      section,
+                                      undefined,
+                                      undefined,
+                                      undefined,
+                                      options?.manager,
+                                    );
                                   }
                                   return (
                                     <SortableThreadRow
@@ -4613,6 +4649,8 @@ export default function Sidebar() {
                                           slot.reorderable
                                             ? { onMove: handleAgentMove }
                                             : undefined,
+                                          undefined,
+                                          options?.manager,
                                         )
                                       }
                                     </SortableThreadRow>
@@ -4633,7 +4671,7 @@ export default function Sidebar() {
                               type="button"
                               aria-label="New Project"
                               onClick={handleNewAssistant}
-                              className="flex h-8 w-full items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type text-[var(--text-3)] outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
+                              className="flex h-8 w-full items-center gap-2.5 rounded-[var(--r-row)] pl-2.5 pr-2 text-left workbench-sidebar-row-type workbench-sidebar-new-row outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-ring"
                             >
                               <PlusIcon aria-hidden className="mx-0.5 size-4" />
                               New
@@ -4659,6 +4697,17 @@ export default function Sidebar() {
                           </div>
                         </li>,
                       );
+                      if (assistantChannels.settled.length > 0) {
+                        items.push(
+                          <SidebarSettledGroupLabel
+                            key="settled-channels"
+                            title="Assistant channels"
+                          />,
+                          ...assistantChannels.settled.map((thread) =>
+                            renderThreadRowInner(thread, "settled"),
+                          ),
+                        );
+                      }
                       if (settledAssistantModels.length > 0) {
                         items.push(
                           <SidebarSettledGroupLabel key="settled-projects" title="Projects" />,
@@ -4701,7 +4750,10 @@ export default function Sidebar() {
               </DndContext>
             </TooltipProvider>
           ) : null}
-          {!isSearchingThreads && settledViewOpen && settledAssistantModels.length === 0 ? (
+          {!isSearchingThreads &&
+          settledViewOpen &&
+          assistantChannels.settled.length === 0 &&
+          settledAssistantModels.length === 0 ? (
             <div className="px-2 py-6 text-center text-xs text-muted-foreground/60">
               No settled threads
             </div>
@@ -4736,5 +4788,24 @@ export default function Sidebar() {
         ) : null}
       </SidebarChromeFooter>
     </>
+  );
+}
+
+function RemoteAgentBadge({ agent }: { agent: Parameters<typeof isRemoteAgentOffline>[0] }) {
+  if (isRemoteAgentOffline(agent, Date.now())) {
+    return <span className="shrink-0 text-xs text-muted-foreground">Offline</span>;
+  }
+  if (!agent.verificationRequired) return null;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={<span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground" />}
+      >
+        Needs verification
+      </TooltipTrigger>
+      <TooltipPopup>
+        Needs verification. Check the original workspace in Settings, Connections, Agent machines.
+      </TooltipPopup>
+    </Tooltip>
   );
 }

@@ -2,7 +2,8 @@ import * as Clock from "effect/Clock";
 import type {
   RelayClientInstallProgressEvent,
   RelayClientInstallProgressStage,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
+import { runtimeConfig } from "./runtimeConfig.ts";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
@@ -114,7 +115,9 @@ const trimmedString = (name: string) =>
   );
 
 const CloudflaredConfig = Config.all({
-  executableOverride: trimmedString(CLOUDFLARED_PATH_ENV_NAME),
+  executableOverride: runtimeConfig("CLOUDFLARED_PATH", trimmedString).pipe(
+    Config.withDefault(Option.none<string>()),
+  ),
   path: trimmedString("PATH"),
 });
 
@@ -132,7 +135,7 @@ export interface RelayClientShape {
 }
 
 export class RelayClient extends Context.Service<RelayClient, RelayClientShape>()(
-  "@t3tools/shared/relayClient",
+  "@cp/shared/relayClient",
 ) {}
 
 function executableFileName(platform: NodeJS.Platform): string {

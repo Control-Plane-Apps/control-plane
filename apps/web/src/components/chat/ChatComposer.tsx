@@ -5,7 +5,7 @@ import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { AttachmentFilePreview } from "../files/AttachmentFilePreview";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
-import { filterComposerPullRequestMatches } from "@t3tools/shared/composerPullRequestMatches";
+import { filterComposerPullRequestMatches } from "@cp/shared/composerPullRequestMatches";
 import { importPastedComposerText, readPastedComposerContext } from "../composerInlineTokenPaste";
 import { elementContextToPreviewAnnotation } from "../../lib/elementContext";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -33,25 +33,25 @@ import type {
   ServerProvider,
   ThreadId,
   SnapShotSource,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   ProviderDriverKind,
   ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
-} from "@t3tools/contracts";
-import type { EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
+} from "@cp/contracts";
+import type { EnvironmentConnectionPresentation } from "@cp/client-runtime/connection";
 import {
   isPasteAsTextShortcut,
   nextPastedTextFileName,
   pastedTextDisposition,
   wouldTextPasteExceedLimit,
-} from "@t3tools/client-runtime/text-paste";
-import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+} from "@cp/client-runtime/text-paste";
+import { serializeComposerFileLink } from "@cp/shared/composerTrigger";
 import { folderDropTarget, resolveDroppedFolderPath } from "./folderDrop";
-import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
-import { USAGE_LIMITS_COMMAND } from "@t3tools/shared/usageLimits";
+import { createModelSelection, normalizeModelSlug } from "@cp/shared/model";
+import { USAGE_LIMITS_COMMAND } from "@cp/shared/usageLimits";
 import {
   memo,
   type ComponentProps,
@@ -82,11 +82,15 @@ import { listContinuationForEnter, listIndentForTab } from "../../composer-list-
 import {
   deriveComposerSendState,
   getAntigravitySendBlockReason,
+  isComposerPromptEditorDisabled,
   readFileAsDataUrl,
   resolveComposerInteractionMode,
   resolveComposerProviderSelection,
+  shouldEnvironmentExpandComposerChrome,
   threadShellHasStarted,
+  type ChatConnectionNotice,
 } from "../ChatView.logic";
+import { ChatConnectionNoticeLine } from "./ChatConnectionNotice";
 import {
   dataTransferHasComposerMention,
   makeComposerMentionDragHandlers,
@@ -111,12 +115,14 @@ import {
   useComposerDraftStore,
   useComposerThreadDraft,
   useEffectiveComposerModelState,
+  useSyncComposerServerModelSelection,
 } from "../../composerDraftStore";
 import {
   MAX_STASH_ENTRIES,
   partitionStashAttachments,
   usePromptStashStore,
   type PromptStashEntry,
+  stashedPromptForRestore,
 } from "../../promptStashStore";
 import { ComposerStashBadge } from "./ComposerStashBadge";
 import { ComposerStashMenu } from "./ComposerStashMenu";
@@ -129,7 +135,6 @@ import {
   type ComposerTaskStep,
   type ComposerTasksProgress,
 } from "./ComposerTasksBadge";
-import { ComposerActivityRow } from "./ComposerActivityStatus";
 import {
   reconcileAttachmentContextReferences,
   type RetainedAttachmentContextPayloads,
@@ -146,7 +151,7 @@ import { compressImageForStash, prepareImageForAttachment } from "../../lib/imag
 import {
   fileAttachmentTooLargeMessage,
   formatAttachmentSize,
-} from "@t3tools/client-runtime/state/attachments";
+} from "@cp/client-runtime/state/attachments";
 import {
   attachmentsToReleaseOnUploadCapabilityLoss,
   composerOtherFilesForPresentation,
@@ -155,6 +160,7 @@ import {
   fileAttachmentStagingLimit,
   isPreviewableComposerVideo,
   normalizeComposerImageFileMimeType,
+  pastedTextAlongsideFiles,
   shouldHandleComposerAttachmentPaste,
 } from "./composerAttachmentFiles";
 import {
@@ -180,7 +186,6 @@ import {
   type TerminalContextSelection,
 } from "../../lib/terminalContext";
 import { useComposerPathSearch } from "../../lib/composerPathSearchState";
-import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import {
   COMPOSER_FOOTER_COMPACT_BREAKPOINT_PX,
   COMPOSER_FOOTER_WIDE_ACTIONS_COMPACT_BREAKPOINT_PX,
@@ -213,7 +218,6 @@ import {
   isSameComposerContextPayload,
   uploadedAttachmentContextRecord,
   fileContextReference,
-  imageContextReference,
   previewAnnotationContextId,
   previewAnnotationContextRecord,
   previewAnnotationFromRecord,
@@ -225,9 +229,8 @@ import {
   terminalContextReference,
   terminalContextRecord,
 } from "~/lib/composerContextRecords";
-import { requestConfirmDialog } from "~/confirmDialog";
-import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
-import type { ComposerContextClipboardFragment, ComposerContextRecord } from "@t3tools/contracts";
+import { encodeComposerContextFragment } from "@cp/shared/composerContextClipboard";
+import type { ComposerContextClipboardFragment, ComposerContextRecord } from "@cp/contracts";
 import { resolveAssetUrl } from "~/assets/assetUrls";
 import { assetEnvironment } from "~/state/assets";
 import { readPreparedConnection } from "~/state/session";
@@ -860,7 +863,7 @@ function ComposerCommandMenuLayer(props: { anchor: HTMLElement | null; children:
 import { Button } from "../ui/button";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { toastManager } from "../ui/toast";
-import { FileIcon, CircleAlertIcon, PlusIcon, PlayIcon, XIcon } from "lucide-react";
+import { FileIcon, CircleAlertIcon, PlusIcon, PlayIcon, XIcon } from "~/icons";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import {
   applyProviderInstanceSettings,
@@ -871,7 +874,7 @@ import {
 } from "../../providerInstances";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import { workbenchTextScale } from "../../appearanceFonts";
-import type { UnifiedSettings } from "@t3tools/contracts/settings";
+import type { UnifiedSettings } from "@cp/contracts/settings";
 import {
   isVideoAttachment,
   type ChatMessage,
@@ -894,7 +897,7 @@ import {
   getProviderSkillsForSlashMenu,
   resolveProviderSkillsForCwd,
   resolveProviderSlashCommandsForCwd,
-} from "@t3tools/client-runtime/providerSkills";
+} from "@cp/client-runtime/providerSkills";
 import { searchProviderSkills } from "../../providerSkillSearch";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -934,6 +937,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   sendDisabledReason: string | null;
   isConnecting: boolean;
   isEnvironmentUnavailable: boolean;
+  isEnvironmentReconnecting: boolean;
   hasSendableContent: boolean;
   preserveComposerFocusOnPointerDown?: boolean;
   onPreviousPendingQuestion: () => void;
@@ -966,6 +970,7 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
         sendDisabledReason={props.sendDisabledReason}
         isConnecting={props.isConnecting}
         isEnvironmentUnavailable={props.isEnvironmentUnavailable}
+        isEnvironmentReconnecting={props.isEnvironmentReconnecting}
         isPreparingWorktree={props.isPreparingWorktree}
         hasSendableContent={props.hasSendableContent}
         preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
@@ -1085,6 +1090,7 @@ export interface ChatComposerProps {
   sendDisabledReason: string | null;
   isPreparingWorktree: boolean;
   bannerItems: readonly ComposerBannerStackItem[];
+
   replyBar?: React.ReactNode;
   /** Picking /usage-limits from the menu is the action itself; the draft keeps nothing of it. */
   onUsageLimitsCommand?: (() => void) | undefined;
@@ -1092,6 +1098,12 @@ export interface ChatComposerProps {
     readonly label: string;
     readonly connection: EnvironmentConnectionPresentation;
   } | null;
+  /** The reconnect warning grace has elapsed for the active environment. */
+  environmentReconnectGraceElapsed: boolean;
+  /** Reconnecting or offline line in the empty composer; null while connected. */
+  connectionNotice?: ChatConnectionNotice | null | undefined;
+  /** Retries the thread's machine; clicking a reconnect notice calls it. */
+  onRetryConnection?: (() => void) | undefined;
 
   // Pending approvals / inputs
   activePendingApproval: PendingApproval | null;
@@ -1173,7 +1185,7 @@ export interface ChatComposerProps {
 
   // Callbacks
   onCompactContext: () => void;
-  onSend: (e?: { preventDefault: () => void }, intent?: ComposerSubmissionIntent) => void;
+  onSend: (e?: { preventDefault: () => void }, intent?: ComposerSubmissionIntent) => boolean | void;
   onInterrupt: () => void;
   onImplementPlanInNewThread: () => void;
   onRespondToApproval: (
@@ -1232,7 +1244,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeThreadEnvironmentId: _activeThreadEnvironmentId,
     activeThread,
     promptHistoryMessages,
-    isServerThread: _isServerThread,
+    isServerThread,
     isLocalDraftThread: _isLocalDraftThread,
     forceExpandedOnMobile,
     projectSelectionRequired,
@@ -1243,6 +1255,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sendDisabledReason: externalSendDisabledReason,
     isPreparingWorktree,
     environmentUnavailable,
+    environmentReconnectGraceElapsed,
+    connectionNotice = null,
+    onRetryConnection,
     activePendingApproval,
     pendingApprovals,
     pendingUserInputs,
@@ -1591,6 +1606,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         applyProviderInstanceSettings(deriveProviderInstanceEntries(providerStatuses), settings),
       ),
     [providerStatuses, settings],
+  );
+  // The server's thread model wins over a local pick made before it changed.
+  useSyncComposerServerModelSelection(
+    composerDraftTarget,
+    isServerThread ? activeThreadModelSelection : null,
   );
   const selectedProviderByThreadId = composerDraft.activeProvider ?? null;
   const {
@@ -3087,6 +3107,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         );
         return;
       }
+
       promptRef.current = nextPrompt;
       setPrompt(nextPrompt);
       // Any edit ends browsing, even one later undone by hand: typing a
@@ -3173,6 +3194,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
     [
       activePendingProgress?.activeQuestion,
+
       expandComposerForEditorChange,
       pendingUserInputs.length,
       onChangeActivePendingUserInputCustomAnswer,
@@ -3553,8 +3575,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           // ChatView reports its final composed-input preflight through the
           // composer handle before its first asynchronous send step.
           providerInputRejectedRef.current = false;
-          onSend(sendEvent, intent);
-          return !providerInputRejectedRef.current;
+          return onSend(sendEvent, intent) !== false && !providerInputRejectedRef.current;
         },
       });
       setComposerSubmissionError(submission.validationMessage);
@@ -3875,16 +3896,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       const rewrittenContextIds = entry.records
         ? importContextRecords(entry.records, null)
         : new Map<string, string>();
-      const restoredPrompt = replaceComposerContextReferences(entry.prompt, (reference) => {
-        const contextId = rewrittenContextIds.get(reference.contextId);
-        return contextId
-          ? formatInlineContextReference({
-              ...reference,
-              contextId,
-              kind: reference.kind === "element" ? "preview-annotation" : reference.kind,
-            })
-          : reference.source;
-      });
+      const restoredPrompt = stashedPromptForRestore(entry, rewrittenContextIds);
       const currentPrompt = promptRef.current;
       // An image-only stash must not append blank lines to whatever is
       // already in the composer.
@@ -4433,9 +4445,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     // its collapsed thumbnail is enough to signal that the draft has images.
     return nonPersistedComposerImageIdSet.has(image.id) && !failedInCurrentEnvironment;
   });
-  // Banners and the tasks badge dock above the surface rather than inside
-  // it, so they do not hold the composer open; only surface-internal chrome
-  // does.
+  // Banners and the tasks badge can stay docked over a resting composer.
   const composerHasExpandedChrome =
     showComposerTopDrawer ||
     isTasksDrawerOpen ||
@@ -4445,7 +4455,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isPreparingWorktree ||
     showProviderUnavailable ||
     projectSelectionRequired ||
-    environmentUnavailable !== null ||
+    shouldEnvironmentExpandComposerChrome({
+      phase: environmentUnavailable?.connection.phase ?? null,
+      reconnectGraceElapsed: environmentReconnectGraceElapsed,
+    }) ||
     composerSubmissionError !== null ||
     providerInputSubmissionError !== null ||
     hasImageAttachmentAttention;
@@ -4723,7 +4736,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       instanceEntries={providerInstanceEntries}
       keybindings={keybindings}
       modelOptionsByInstance={modelOptionsByInstance}
-      triggerClassName="h-[1.875rem] min-h-[1.875rem] max-w-full rounded-full px-2.5 text-[length:var(--fs-chip)]! font-medium text-(--text-2) data-popup-open:bg-(--selected)"
+      triggerClassName="max-w-full"
       terminalOpen={terminalOpen}
       open={isComposerModelPickerOpen}
       onOpenChange={setIsComposerModelPickerOpen}
@@ -4743,10 +4756,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     activeTasksProgress !== null &&
     activeTaskSteps !== null &&
     activeTasksProgress.totalSteps > 0;
+  // Loading and syncing show as lines in the chat itself (ThreadLoadingLines), not here.
   const activityStackContent = hasBannerItems ? (
-    props.threadSyncPhase ? (
-      <ComposerActivityRow phase={props.threadSyncPhase} />
-    ) : !hasBlockingComposerTopDrawer && activeTasksProgress && activeTaskSteps ? (
+    !hasBlockingComposerTopDrawer && activeTasksProgress && activeTaskSteps ? (
       <ComposerTasksContent
         expanded={isTasksDrawerOpen}
         onToggle={toggleTasksDrawer}
@@ -4990,6 +5002,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     if (acceptedImages.length === 0) return insertedAny;
 
+    pendingDraftWork.begin(attachmentTargetKey);
     pendingImageCompressionsRef.current.set(
       attachmentTargetKey,
       pendingCount + acceptedImages.length,
@@ -5032,18 +5045,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         for (const image of nextImages) URL.revokeObjectURL(image.previewUrl);
         return false;
       }
-      const storedImageIds = new Set(
-        nextImages.length === 1 && nextImages[0]
-          ? addComposerImage(nextImages[0])
-          : nextImages.length > 1
-            ? addComposerImagesToDraft(nextImages)
-            : [],
-      );
-      const storedImages = nextImages.filter((image) => storedImageIds.has(image.id));
-      if (storedImages.length > 0) {
-        insertedAny =
-          insertAttachmentReferences(storedImages.map(imageContextReference)) || insertedAny;
-      }
+      // Images show only as thumbnails, like mobile: no chip or file name is written into the
+      // text. The store dedupes and revokes previews for images it does not keep.
+      if (nextImages.length === 1 && nextImages[0]) addComposerImage(nextImages[0]);
+      else if (nextImages.length > 1) addComposerImagesToDraft(nextImages);
       // Only failures are reported here. Success must not pass `null`: by
       // now other work (a failed send, an overlapping paste) may have set a
       // thread error this call knows nothing about, and clearing it would
@@ -5052,6 +5057,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         setThreadError(threadId, compressionError);
       }
     } finally {
+      pendingDraftWork.end(attachmentTargetKey);
       if (questionAttachmentTarget)
         changeQuestionAttachmentPreparation(questionAttachmentTarget, -acceptedImages.length);
       const remaining =
@@ -5089,27 +5095,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     return true;
   };
 
-  const removeComposerImage = (imageId: string) => {
-    const image = composerImagesRef.current.find((candidate) => candidate.id === imageId);
-    const referenced = collectInlineContextIds(promptRef.current).includes(
-      image ? imageContextReference(image).contextId : "",
-    );
-    if (!referenced) {
-      removeComposerImageFromDraft(imageId);
-      return;
-    }
-    const confirmation = requestConfirmDialog(
-      `Remove ${image?.name ?? "this image"} from the message?\nIt is referenced in your text; removing it also removes every reference.`,
-      { variant: "destructive" },
-    );
-    if (!confirmation) {
-      removeComposerImageFromDraft(imageId);
-      return;
-    }
-    void confirmation.then((confirmed) => {
-      if (confirmed) removeComposerImageFromDraft(imageId);
-    });
-  };
+  // Removing a thumbnail is immediate, like mobile. The store also strips any chip an older
+  // draft still carries for this image.
+  const removeComposerImage = (imageId: string) => removeComposerImageFromDraft(imageId);
 
   // ------------------------------------------------------------------
   // Callbacks: paste / drag
@@ -5206,6 +5194,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ) {
       event.preventDefault();
       event.stopPropagation();
+      // Mixed clipboards keep their text as typed text; the files become thumbnails.
+      const keptText = pastedTextAlongsideFiles(plainText, files);
+      if (keptText !== null && !foldPastedText(keptText, bypassAutoAttachment)) {
+        insertComposerText(keptText, "cursor");
+      }
       void addComposerAttachments(files);
       return;
     }
@@ -5727,14 +5720,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             className="relative z-0"
             items={bannerStackItems}
           />
-          {!activityStackItem && (props.threadSyncPhase || inlineTasksBadge) ? (
+          {!activityStackItem && inlineTasksBadge ? (
             <ComposerBanner.Attachment>
               <ComposerBanner.Root data-chat-composer-activity-strip="true">
-                {props.threadSyncPhase ? (
-                  <ComposerActivityRow phase={props.threadSyncPhase} />
-                ) : (
-                  inlineTasksBadge
-                )}
+                {inlineTasksBadge}
               </ComposerBanner.Root>
             </ComposerBanner.Attachment>
           ) : null}
@@ -5837,10 +5826,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               sendDisabledReason={sendDisabledReason}
                               isConnecting={isConnecting}
                               isEnvironmentUnavailable={
-                                environmentUnavailable !== null ||
-                                noProviderAvailable ||
-                                projectSelectionRequired
+                                noProviderAvailable || projectSelectionRequired
                               }
+                              isEnvironmentReconnecting={environmentUnavailable !== null}
                               isPreparingWorktree={false}
                               hasSendableContent={false}
                               preserveComposerFocusOnPointerDown
@@ -5901,7 +5889,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             data-chat-composer-surface="true"
             data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
             className={cn(
-              "rounded-[1.25rem] transition-[background-color] duration-200",
+              "rounded-(--r-composer) transition-[background-color] duration-200",
               isDragOverComposer ? "bg-accent/45 ring-1 ring-primary/70" : null,
               projectSelectionRequired ? "opacity-75" : null,
               composerProviderState.composerSurfaceClassName,
@@ -5950,6 +5938,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               }
               className={cn(
                 "relative px-[1.125rem] pb-2.5 pt-3.5",
+                !isComposerResting &&
+                  !isComposerApprovalState &&
+                  // Desk-Coordinator / Desk-Assistant composer padding.
+                  "@md/composer-surface:p-[15px_10px_10px_18px]",
                 isComposerApprovalState && "pb-3 sm:pb-4",
                 isComposerCollapsedMobile && "hidden",
                 isComposerResting && "py-2 sm:py-2",
@@ -6392,7 +6384,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isComposerResting && "max-h-8 overflow-hidden whitespace-pre! leading-8",
                     )}
                     placeholderClassName={cn(
-                      "leading-[1.47] text-(--text-3)",
+                      "leading-[1.47] text-(--text-placeholder)",
                       isComposerResting &&
                         "flex items-center overflow-hidden whitespace-nowrap leading-8",
                     )}
@@ -6404,6 +6396,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     onPageScrollRelease={onPageScrollRelease}
                     onCitationSubmitAndSend={submitCitationAndSend}
                     onPaste={onComposerPaste}
+                    {...(connectionNotice && !isComposerApprovalState && !activePendingProgress
+                      ? {
+                          placeholderAccessory: (
+                            <ChatConnectionNoticeLine
+                              notice={connectionNotice}
+                              onRetry={onRetryConnection}
+                            />
+                          ),
+                        }
+                      : {})}
                     placeholder={
                       isComposerApprovalState
                         ? "Resolve this approval request to continue"
@@ -6419,13 +6421,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                                 ? "Enable a provider in Settings to send a message"
                                 : COMPOSER_PLACEHOLDER
                     }
-                    disabled={
-                      isConnecting ||
-                      isComposerApprovalState ||
-                      projectSelectionRequired ||
-                      isChoiceOnlyPendingQuestion ||
-                      activePendingIsResponding
-                    }
+                    // Typing is never blocked by a missing workspace: while
+                    // the shell rehydrates after a reconnect the draft has no
+                    // project for a moment, and a read-only editor would drop
+                    // keystrokes. Sending still requires a workspace.
+                    disabled={isComposerPromptEditorDisabled({
+                      isConnecting,
+                      isComposerApprovalState,
+                      isChoiceOnlyPendingQuestion,
+                      activePendingIsResponding,
+                    })}
                   />
                 </ComposerContextActionsContext>
                 {isComposerResting ? collapsedComposerImagePreviews : null}
@@ -6443,11 +6448,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isSendBusy={isSendBusy}
                       sendDisabledReason={sendDisabledReason}
                       isConnecting={isConnecting}
-                      isEnvironmentUnavailable={
-                        environmentUnavailable !== null ||
-                        noProviderAvailable ||
-                        projectSelectionRequired
-                      }
+                      isEnvironmentUnavailable={noProviderAvailable || projectSelectionRequired}
+                      isEnvironmentReconnecting={environmentUnavailable !== null}
                       isPreparingWorktree={false}
                       hasSendableContent={false}
                       preserveComposerFocusOnPointerDown
@@ -6515,7 +6517,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 ref={composerFooterControlsRef}
                 data-chat-composer-controls="left"
                 data-chat-composer-footer-controls="true"
-                className="flex min-w-0 flex-1 items-center"
+                className="flex min-w-0 flex-1 items-center justify-end"
               >
                 {composerControls}
               </div>
@@ -6550,11 +6552,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       isSendBusy={isSendBusy}
                       sendDisabledReason={sendDisabledReason}
                       isConnecting={isConnecting}
-                      isEnvironmentUnavailable={
-                        environmentUnavailable !== null ||
-                        noProviderAvailable ||
-                        projectSelectionRequired
-                      }
+                      isEnvironmentUnavailable={noProviderAvailable || projectSelectionRequired}
+                      isEnvironmentReconnecting={environmentUnavailable !== null}
                       isPreparingWorktree={isPreparingWorktree}
                       hasSendableContent={composerSendState.hasSendableContent}
                       preserveComposerFocusOnPointerDown={isMobileViewport || isComposerResting}

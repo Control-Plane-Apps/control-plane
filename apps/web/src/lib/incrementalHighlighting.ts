@@ -10,6 +10,12 @@ function codeChildren(root: ReturnType<DiffsHighlighter["codeToHast"]>) {
   return code.children;
 }
 
+export interface IncrementalHighlightedDocument {
+  (code: string): ReturnType<DiffsHighlighter["codeToHast"]>;
+  /** Release cached prefix text, grammar state, and HAST nodes once streaming ends. */
+  clear(): void;
+}
+
 /** Resume tokenization after the last completed line. Keep its grammar state so
  * multiline strings, comments, and embedded languages continue to highlight as
  * they do in a full pass. The current line is always highlighted again.
@@ -18,7 +24,7 @@ export function createIncrementalHighlightedDocument(
   highlighter: DiffsHighlighter,
   language: string,
   theme: DiffThemeName,
-) {
+): IncrementalHighlightedDocument {
   const options = { lang: language, theme };
   const newline = { type: "text" as const, value: "\n" };
   let cached:
@@ -29,7 +35,7 @@ export function createIncrementalHighlightedDocument(
       }
     | undefined;
 
-  return (code: string) => {
+  const highlight = ((code: string) => {
     // Plain text and ANSI do not have a TextMate grammar state. A CR at the end
     // of a chunk can still become a CRLF, so keep that input on the full path.
     if (
@@ -70,5 +76,11 @@ export function createIncrementalHighlightedDocument(
         },
       ],
     });
+  }) as IncrementalHighlightedDocument;
+
+  highlight.clear = () => {
+    cached = undefined;
   };
+
+  return highlight;
 }

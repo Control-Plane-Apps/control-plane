@@ -1,7 +1,7 @@
 import { useState } from "react";
 import * as Option from "effect/Option";
-import type { SshDeviceHostConfig } from "@t3tools/contracts";
-import { CheckIcon, MonitorIcon, XIcon } from "lucide-react";
+import type { SshDeviceHostConfig } from "@cp/contracts";
+import { CheckIcon, MonitorIcon, XIcon } from "~/icons";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Spinner } from "../ui/spinner";

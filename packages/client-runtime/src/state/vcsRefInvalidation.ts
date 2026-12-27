@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as PartitionedSemaphore from "effect/PartitionedSemaphore";
 import { Atom, type AtomRegistry } from "effect/unstable/reactivity";
@@ -19,11 +19,18 @@ export interface VcsRefsCacheState {
   readonly persistedCacheReadable: boolean;
 }
 
+// Exceeds VCS_REFS_IDLE_TTL_MS (30s) so invalidation state outlives any cached
+// ref query while still releasing atoms for disconnected environments.
+export const VCS_REF_INVALIDATION_IDLE_TTL_MS = 60_000;
+
 const stateByEnvironment = Atom.family((environmentId: EnvironmentId) =>
   Atom.make<VcsRefsCacheState>({
     revision: 0,
     persistedCacheReadable: true,
-  }).pipe(Atom.keepAlive, Atom.withLabel(`environment-data:vcs:list-refs-state:${environmentId}`)),
+  }).pipe(
+    Atom.setIdleTTL(VCS_REF_INVALIDATION_IDLE_TTL_MS),
+    Atom.withLabel(`environment-data:vcs:list-refs-state:${environmentId}`),
+  ),
 );
 const persistenceLock = PartitionedSemaphore.makeUnsafe<EnvironmentId>({ permits: 1 });
 

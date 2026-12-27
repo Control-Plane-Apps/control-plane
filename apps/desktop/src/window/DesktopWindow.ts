@@ -8,13 +8,13 @@ import * as Ref from "effect/Ref";
 
 import * as Electron from "electron";
 
-import { type DesktopSnapShotEvent, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
+import { type DesktopSnapShotEvent, DEFAULT_CLIENT_SETTINGS } from "@cp/contracts";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
-import { getDesktopUrl } from "../electron/ElectronProtocol.ts";
+import { attachDesktopUi, getDesktopUrl } from "../electron/ElectronProtocol.ts";
 import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -131,10 +131,12 @@ export class DesktopWindow extends Context.Service<
     // Zooms the workspace pane in the renderer. Chromium page zoom would
     // scale the sidebar together with the chat; the menu routes here so
     // Cmd+/- never hits a focused preview guest *or* the sidebar chrome.
-    readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
+    readonly zoomMain: (
+      direction: MainWindowZoomDirection,
+    ) => Effect.Effect<void, DesktopWindowError>;
     readonly syncAppearance: Effect.Effect<void>;
   }
->()("@t3tools/desktop/window/DesktopWindow") {}
+>()("@cp/desktop/window/DesktopWindow") {}
 
 const { logInfo: logWindowInfo, logWarning: logWindowWarning } =
   makeComponentLogger("desktop-window");
@@ -698,10 +700,12 @@ export const make = Effect.gen(function* () {
       developmentLoadRetryFiber = undefined;
       runFork(Fiber.interrupt(retryFiber));
     };
+    const loadUi = attachDesktopUi(window.webContents, applicationUrl);
     const loadApplication = () => {
       if (window.isDestroyed()) {
         return;
       }
+      if (loadUi) return loadUi();
       void window.loadURL(applicationUrl).catch(() => undefined);
     };
     const scheduleDevelopmentLoadRetry = () => {

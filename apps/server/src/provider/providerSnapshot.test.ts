@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { ModelCapabilities } from "@t3tools/contracts";
-import { HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import { createModelCapabilities } from "@t3tools/shared/model";
+import type { ModelCapabilities } from "@cp/contracts";
+import { HostProcessPlatform } from "@cp/shared/hostProcess";
+import { createModelCapabilities } from "@cp/shared/model";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
@@ -137,7 +137,7 @@ describe("ProviderCommandNotFoundError", () => {
     const spawner = ChildProcessSpawner.make(() =>
       Effect.succeed(
         ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
+          pid: ChildProcessSpawner.ProcessId(99_999_999),
           exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(9009)),
           isRunning: Effect.succeed(false),
           kill: () => Effect.void,

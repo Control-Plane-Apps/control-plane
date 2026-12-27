@@ -1,5 +1,5 @@
-import { partitionAssistants } from "@t3tools/client-runtime/state/assistants";
-import { OrchestrationShellSnapshot, ServerConfig } from "@t3tools/contracts";
+import { partitionAssistants } from "@cp/client-runtime/state/assistants";
+import { OrchestrationShellSnapshot, ServerConfig } from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 

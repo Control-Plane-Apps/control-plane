@@ -1,21 +1,25 @@
 import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
-import { getClaudePlans, setClaudePlan } from "@t3tools/client-runtime/claude-plans";
+import {
+  claudePlanSelectedAccountId,
+  claudePlanSwitchInput,
+  getClaudePlans,
+  setClaudePlan,
+} from "@cp/client-runtime/claude-plans";
 import {
   createRuntimeCommand,
   squashAtomCommandFailure,
   type AtomCommandResult,
-} from "@t3tools/client-runtime/state/runtime";
+} from "@cp/client-runtime/state/runtime";
 import {
   ClaudeSettings,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
-  type ClaudePlanRole,
   type ClaudePlanState,
   type EnvironmentId,
   type ExecutionEnvironmentDescriptor,
   type SetClaudePlanInput,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import { Atom } from "effect/unstable/reactivity";
@@ -44,7 +48,7 @@ const writePlan = createRuntimeCommand(connectionAtomRuntime, {
 });
 
 interface PlanView {
-  state?: ClaudePlanState;
+  state?: ClaudePlanState | undefined;
   pending: boolean;
   error: string | null;
   read: symbol | null;
@@ -61,20 +65,21 @@ function errorMessage(result: Extract<AtomCommandResult<unknown, unknown>, { _ta
 
 const decodeClaudeSettings = Schema.decodeUnknownOption(ClaudeSettings);
 
-function selectedAccountId(
-  state: ClaudePlanState | undefined,
-  role: ClaudePlanRole,
-  defaultFolder: string | undefined,
-) {
+/** The one account every thread uses. The owner mirrors it under both legacy roles. */
+function selectedAccountId(state: ClaudePlanState | undefined, defaultFolder: string | undefined) {
   if (!state) return null;
-  const selected = state[role].accountId;
+  const selected = claudePlanSelectedAccountId(state);
   if (selected !== null)
     return state.accounts.some((account) => account.id === selected) ? selected : null;
   const matches = state.accounts.filter((account) => account.configDir.trim() === defaultFolder);
   return matches.length === 1 ? matches[0]!.id : null;
 }
 
-export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId = defaultInstance) {
+export function useClaudePlans(
+  environmentId?: EnvironmentId | null,
+  instanceId = defaultInstance,
+  surface: "usage" | "settings" = "usage",
+) {
   const navigate = useNavigate();
   const primaryId = usePrimaryEnvironmentId();
   const configs = useServerConfigs();
@@ -101,7 +106,7 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     ? resolveProviderInstanceEnabled(localInstance)
     : instanceId === defaultInstance && config?.settings.providers.claudeAgent.enabled !== false;
   const supported =
-    enabled &&
+    (enabled || surface === "settings") &&
     environment?.capabilities.claudePlanSelection === true &&
     (!owner?.serverConfig ||
       owner.serverConfig.environment.capabilities.claudePlanSelection === true);
@@ -141,57 +146,67 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
     return () => window.clearInterval(timer);
   }, [waiting, supported, offline, refresh]);
 
-  async function change(input: SetClaudePlanInput, undoing = false) {
-    if (!supported || !environment || store.getState().pending) return;
+  async function change(inputs: SetClaudePlanInput[], undoing = false) {
+    if (!supported || !environment || !inputs.length || store.getState().pending) return;
     if (offline) {
       toastManager.add({ type: "error", title: "The Claude plan owner is offline." });
       return;
     }
     store.setState({ pending: true, read: null });
-    const result = await write({ environment, change: input });
-    if (result._tag === "Failure") {
-      const message = errorMessage(result);
-      if (/choice changed|revision conflict/i.test(message)) {
+    const rollback: SetClaudePlanInput[] = [];
+    let state = store.getState().state;
+    for (const [index, input] of inputs.entries()) {
+      // An owner on an older version keeps the roles apart; current owners
+      // switch both with the first request, so the follow-up is skipped.
+      if (index > 0 && state?.[input.role].accountId === input.accountId) continue;
+      const pending =
+        index > 0 && state ? { ...input, expectedRevision: state[input.role].revision } : input;
+      const result = await write({ environment, change: pending });
+      if (result._tag === "Failure") {
+        // An older owner accepts one role per request. Its revision-checked
+        // undo cannot overwrite a concurrent choice made on another device.
+        let rollbackError: string | null = null;
+        for (const reverse of rollback) {
+          const restored = await write({ environment, change: reverse });
+          if (restored._tag === "Failure") rollbackError = errorMessage(restored);
+        }
         const latest = await read({ environment, instanceId });
-        const title =
+        const title = [
+          errorMessage(result),
+          rollbackError && "Could not restore the previous account. " + rollbackError,
           latest._tag === "Success"
-            ? "The Claude plan choice changed. Try again."
-            : errorMessage(latest);
+            ? "Check the Claude account and try again."
+            : "Account selection unknown. Refresh to verify. " + errorMessage(latest),
+        ]
+          .filter(Boolean)
+          .join(" ");
         store.setState({
-          ...(latest._tag === "Success" && { state: latest.value }),
+          state: latest._tag === "Success" ? latest.value : undefined,
           pending: false,
           error: title,
         });
         toastManager.add({ type: "error", title });
-      } else {
-        store.setState({ pending: false, error: message });
-        toastManager.add({ type: "error", title: message });
+        return;
       }
-      return;
+      state = result.value.state;
+      rollback.unshift(result.value.undo);
     }
-    const { state, undo } = result.value;
     store.setState({ state, pending: false, error: null });
-    if (undoing) return;
-    const label = (role: ClaudePlanRole) =>
-      state.accounts.find((account) => account.id === selectedAccountId(state, role, defaultFolder))
-        ?.label ?? "the default plan";
-    const machines = state.machines.filter((machine) => machine.role === input.role);
-    const switched = machines.filter((machine) => machine.status === "switched").length;
-    const previous =
-      input.role === "projects"
-        ? "Assistant stays on " + label("assistant")
-        : "Projects stay on " + label("projects");
-    const title =
-      input.role === "projects"
-        ? "Projects now use " + label("projects")
-        : "Assistant now uses " + label("assistant");
-    const description = `${previous} · ${switched} of ${machines.length} ${machines.length === 1 ? "machine" : "machines"} switched`;
+    if (!state || undoing) return;
+    const label = state.accounts.find((account) => account.id === inputs[0]?.accountId)?.label;
+    const aligned = (["assistant", "projects"] as const).every(
+      (role) => state?.[role].accountId === inputs[0]?.accountId,
+    );
+    const title = aligned ? "Now using " + label : "Claude accounts changed on another device";
+    const description = state.machines.some((machine) => machine.status !== "switched")
+      ? "Some machines are still waiting or need attention."
+      : "Running turns may finish on the previous account.";
     addSidebarNotice({
       id: "claude-plan-selection",
-      kind: "success",
+      kind: aligned ? "info" : "needs-you",
       title,
-      description,
-      fullText: `${title}. ${description}`,
+      // A clean switch reads as one line with Undo; a split one says what is still pending.
+      ...(aligned ? {} : { body: description }),
       onOpen: () => {
         void navigate({
           to: "/settings/providers",
@@ -199,26 +214,30 @@ export function useClaudePlans(environmentId?: EnvironmentId | null, instanceId 
         });
       },
       onUndo: () => {
-        void change(undo, true);
+        void change(rollback, true);
       },
     });
   }
 
-  function select(role: ClaudePlanRole, accountId: string) {
-    const current = store.getState().state;
-    if (!current || selectedAccountId(current, role, defaultFolder) === accountId) return;
-    return change({ instanceId, role, accountId, expectedRevision: current[role].revision });
+  function select(accountId: string) {
+    const current = view.state;
+    if (!current || !current.accounts.some((account) => account.id === accountId)) return;
+    const first = claudePlanSwitchInput(current, accountId);
+    if (!first) return;
+    // Projects first: it is the global choice. The Assistant write is skipped
+    // unless the owner's reply shows an older owner that kept it separate.
+    return change([
+      first,
+      { ...first, role: "assistant", expectedRevision: current.assistant.revision },
+    ]);
   }
 
   return {
     supported,
-    selectedAccountIds: {
-      assistant: selectedAccountId(supported ? view.state : undefined, "assistant", defaultFolder),
-      projects: selectedAccountId(supported ? view.state : undefined, "projects", defaultFolder),
-    },
+    selectedAccountId: selectedAccountId(supported ? view.state : undefined, defaultFolder),
     state: supported ? view.state : undefined,
     pending: view.pending,
-    error: supported && offline ? "The Claude plan owner is offline." : view.error,
+    error: !supported ? null : offline ? "The Claude plan owner is offline." : view.error,
     refresh,
     select,
   };

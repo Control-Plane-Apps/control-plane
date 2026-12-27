@@ -13,7 +13,7 @@ const makeInspectSpawner = (stdout: string, exitCode = 0, spawnCwds?: Array<stri
     spawnCwds?.push(command._tag === "StandardCommand" ? command.options.cwd : undefined);
     return Effect.succeed(
       ChildProcessSpawner.makeHandle({
-        pid: ChildProcessSpawner.ProcessId(1),
+        pid: ChildProcessSpawner.ProcessId(99_999_999),
         exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(exitCode)),
         isRunning: Effect.succeed(false),
         kill: () => Effect.void,

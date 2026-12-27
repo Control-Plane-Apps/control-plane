@@ -4,9 +4,9 @@ import {
   type RepositoryIdentity,
   type SourceControlProviderKind,
   type ThreadPullRequestKey,
-} from "@t3tools/contracts";
-import { sourceControlRepositorySelector } from "@t3tools/shared/sourceControl";
-import { normalizeThreadPullRequestKey } from "@t3tools/shared/threadPullRequests";
+} from "@cp/contracts";
+import { sourceControlRepositorySelector } from "@cp/shared/sourceControl";
+import { normalizeThreadPullRequestKey } from "@cp/shared/threadPullRequests";
 
 /** Convert checkout-scoped references to the host-level identity used by linked threads. */
 export function pullRequestSyncKey(

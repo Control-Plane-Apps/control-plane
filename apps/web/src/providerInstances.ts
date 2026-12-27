@@ -23,11 +23,11 @@ import {
   type ServerProviderModel,
   type ServerSettings,
   type ServerProviderState,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
-} from "@t3tools/client-runtime/state/provider-instance-display";
+} from "@cp/client-runtime/state/provider-instance-display";
 
 export { shouldShowInstanceBadge };
 

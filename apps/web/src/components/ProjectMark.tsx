@@ -3,7 +3,7 @@ import {
   resolveProjectMark,
   type ProjectSource,
   type ProjectMarkId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { ReactNode } from "react";
 import { AssistantMark } from "./assistant/AssistantMark";
 import { MarkArtwork } from "./MarkArtwork";

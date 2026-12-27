@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { nativeEndVisible, threadFeedHeaderVisible } from "./thread-feed-header-reveal";
+import {
+  nativeEndVisible,
+  shouldShowThreadFeedFillSkeleton,
+  threadFeedHeaderVisible,
+} from "./thread-feed-header-reveal";
 
 describe("Assistant overview positioning", () => {
   const waiting = {
@@ -47,5 +51,208 @@ describe("Assistant overview positioning", () => {
   });
   it("lets a deliberate scroll reach Tasks even without a native landing", () => {
     expect(threadFeedHeaderVisible({ ...waiting, userScroll: true })).toBe(true);
+  });
+});
+
+describe("shouldShowThreadFeedFillSkeleton", () => {
+  it("shows fill skeleton for uncached loading threads", () => {
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: "fill",
+        contentKind: "loading",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: false,
+        listHeaderVisible: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("covers cached non-empty mounts before onLoad and dismisses immediately on onLoad", () => {
+    // Before onLoad (LegendList holds readyToRender at opacity 0 during insetEndRevealHold)
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 12,
+        listLoaded: false,
+        hasListHeader: false,
+        listHeaderVisible: false,
+      }),
+    ).toBe(true);
+
+    // After onLoad on a regular thread without a list header
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 12,
+        listLoaded: true,
+        hasListHeader: false,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
+
+    // After onLoad on a long Assistant chat where listHeader stays hidden above the fold
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 24,
+        listLoaded: true,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
+
+    // Tail loading lines on an already loaded chat do not bring back the full fill skeleton
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: "tail",
+        contentKind: "ready",
+        presentedFeedLength: 24,
+        listLoaded: true,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("bridges uncached empty to filled remounts without a blank frame", () => {
+    // Step 1: uncached load
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: "fill",
+        contentKind: "loading",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(true);
+
+    // Step 2: detail arrives, loadingLines drops to null, listMountKey remounts with listLoaded reset to false
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 5,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(true);
+
+    // Step 3: fresh LegendList fires onLoad as readyToRender flips true
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 5,
+        listLoaded: true,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("covers cached empty feeds while listHeader is hidden awaiting sync and clears on sync or drag", () => {
+    const hiddenEmptyHeader = threadFeedHeaderVisible({
+      empty: true,
+      awaitingSync: true,
+      loaded: false,
+      fits: false,
+      landed: false,
+      userScroll: false,
+    });
+    expect(hiddenEmptyHeader).toBe(false);
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: hiddenEmptyHeader,
+      }),
+    ).toBe(true);
+
+    // Sync completes with an empty feed: header becomes visible and skeleton clears
+    const syncedEmptyHeader = threadFeedHeaderVisible({
+      empty: true,
+      awaitingSync: false,
+      loaded: false,
+      fits: false,
+      landed: false,
+      userScroll: false,
+    });
+    expect(syncedEmptyHeader).toBe(true);
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: syncedEmptyHeader,
+      }),
+    ).toBe(false);
+
+    // User drags to reveal while still syncing: header becomes visible and skeleton clears
+    const draggedEmptyHeader = threadFeedHeaderVisible({
+      empty: true,
+      awaitingSync: true,
+      loaded: false,
+      fits: false,
+      landed: false,
+      userScroll: true,
+    });
+    expect(draggedEmptyHeader).toBe(true);
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: draggedEmptyHeader,
+      }),
+    ).toBe(false);
+  });
+
+  it("does not cover empty ready feeds without a list header", () => {
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "ready",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: false,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("never shows fill skeleton for unavailable threads", () => {
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "unavailable",
+        presentedFeedLength: 3,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowThreadFeedFillSkeleton({
+        loadingLines: null,
+        contentKind: "unavailable",
+        presentedFeedLength: 0,
+        listLoaded: false,
+        hasListHeader: true,
+        listHeaderVisible: false,
+      }),
+    ).toBe(false);
   });
 });

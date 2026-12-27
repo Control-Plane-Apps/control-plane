@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
-import { CircleAlertIcon, XIcon } from "lucide-react";
+import { CircleAlertIcon, XIcon } from "~/icons";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export function getThreadErrorBannerKey(threadKey: string, error: string | null): string | null {
@@ -54,7 +54,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
           <Tooltip>
             <TooltipTrigger render={<div className="line-clamp-3 text-[0.84375rem] leading-5" />}>
               <span className="me-2 font-medium text-(--bad-text)">Failed</span>
-              <span className="font-mono text-[0.78125rem]">{error}</span>
+              <span>{error}</span>
             </TooltipTrigger>
             <TooltipPopup side="top" className="max-w-96 whitespace-pre-wrap">
               {error}

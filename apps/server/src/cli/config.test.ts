@@ -16,10 +16,12 @@ import * as Schema from "effect/Schema";
 import {
   DesktopBackendBootstrap,
   type DesktopBackendBootstrap as DesktopBackendBootstrapValue,
-} from "@t3tools/contracts";
-import * as NetService from "@t3tools/shared/Net";
+} from "@cp/contracts";
+import * as NetService from "@cp/shared/Net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { resolveBaseDir } from "../os-jank.ts";
 import { deriveServerPaths } from "../config.ts";
+import { resolveDatabaseRetentionPolicy } from "../persistence/DatabaseRetentionPolicy.ts";
 import { resolveServerConfig } from "./config.ts";
 
 // The home resolver probes `<home>/.t3` and `<home>/.cplane`, and an implicit
@@ -27,13 +29,13 @@ import { resolveServerConfig } from "./config.ts";
 vi.mock("node:os", async (importOriginal) => {
   const os = await importOriginal<typeof import("node:os")>();
   const { mkdtempSync } = await import("node:fs");
-  const home = mkdtempSync(`${os.tmpdir()}/t3-cli-test-home-`);
+  const home = mkdtempSync(`${os.tmpdir()}/cp-cli-test-home-`);
   return { ...os, homedir: () => home };
 });
 afterAll(() => {
   // Guarded so a broken mock can never delete a real home.
   const home = NodeOS.homedir();
-  if (home.includes("t3-cli-test-home-")) NodeFS.rmSync(home, { recursive: true, force: true });
+  if (home.includes("cp-cli-test-home-")) NodeFS.rmSync(home, { recursive: true, force: true });
 });
 
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
@@ -48,7 +50,7 @@ const makeDesktopBootstrap = (
   mode: "desktop",
   noBrowser: true,
   port: 4888,
-  t3Home: "/tmp/t3-bootstrap-home",
+  t3Home: "/tmp/cp-bootstrap-home",
   host: "127.0.0.1",
   desktopBootstrapToken: "desktop-bootstrap-token",
   tailscaleServeEnabled: false,
@@ -74,7 +76,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
   const openBootstrapFd = Effect.fn(function* (payload: DesktopBackendBootstrapValue) {
     const fs = yield* FileSystem.FileSystem;
-    const filePath = yield* fs.makeTempFileScoped({ prefix: "t3-bootstrap-", suffix: ".ndjson" });
+    const filePath = yield* fs.makeTempFileScoped({ prefix: "cp-bootstrap-", suffix: ".ndjson" });
     const encoded = yield* encodeDesktopBootstrap(payload);
     yield* fs.writeFileString(filePath, `${encoded}\n`);
     return yield* Effect.acquireRelease(
@@ -95,7 +97,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("enables a trimmed reusable auth token only for web dev mode", () =>
     Effect.gen(function* () {
       const baseDir = yield* FileSystem.FileSystem.pipe(
-        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-cli-dev-auth-" })),
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "cp-cli-dev-auth-" })),
       );
       const flags = {
         mode: Option.some("web" as const),
@@ -139,7 +141,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const secret = "short-secret";
       const baseDir = yield* FileSystem.FileSystem.pipe(
-        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-cli-dev-auth-invalid-" })),
+        Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "cp-cli-dev-auth-invalid-" })),
       );
       const flags = {
         mode: Option.some("web" as const),
@@ -182,7 +184,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("falls back to effect/config values when flags are omitted", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-env-base");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-env-base");
       const derivedPaths = yield* deriveExplicitServerPaths(
         baseDir,
         new URL("http://127.0.0.1:5173"),
@@ -211,7 +213,8 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
                 env: {
                   T3CODE_LOG_LEVEL: "Warn",
                   T3CODE_MODE: "desktop",
-                  T3CODE_PORT: "4001",
+                  CP_PORT: "4001",
+                  T3CODE_PORT: "4002",
                   T3CODE_HOST: "0.0.0.0",
                   T3CODE_HOME: baseDir,
                   VITE_DEV_SERVER_URL: "http://127.0.0.1:5173",
@@ -255,7 +258,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("uses CLI flags when provided", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-flags-base");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-flags-base");
       const derivedPaths = yield* deriveExplicitServerPaths(
         baseDir,
         new URL("http://127.0.0.1:4173"),
@@ -325,7 +328,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("preserves explicit false CLI boolean flags over env and bootstrap values", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-false-flags");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-false-flags");
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
           noBrowser: true,
@@ -399,12 +402,12 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       const { join, resolve } = yield* Path.Path;
       // The resolver absolutises the configured home, so the expectation must
       // carry the host's drive on Windows.
-      const baseDir = resolve("/tmp/t3-bootstrap-home");
+      const baseDir = resolve("/tmp/cp-bootstrap-home");
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
           port: 4888,
           host: "127.0.0.2",
-          t3Home: "/tmp/t3-bootstrap-home",
+          t3Home: "/tmp/cp-bootstrap-home",
           noBrowser: true,
           desktopBootstrapToken: "desktop-token",
           desktopTelemetryFd: 4,
@@ -486,7 +489,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-config-dirs-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-cli-config-dirs-" });
       const customCwd = path.join(baseDir, "nested", "project");
 
       const resolved = yield* resolveServerConfig(
@@ -534,12 +537,12 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("applies flag then env precedence over bootstrap envelope values", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-env-wins");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-env-wins");
       const fd = yield* openBootstrapFd(
         makeDesktopBootstrap({
           port: 4888,
           host: "127.0.0.2",
-          t3Home: "/tmp/t3-bootstrap-home",
+          t3Home: "/tmp/cp-bootstrap-home",
           noBrowser: false,
           desktopBootstrapToken: "desktop-token",
           tailscaleServeEnabled: false,
@@ -609,11 +612,33 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
+  it.effect(
+    "prepares the default before writes and keeps CP_HOME above the desktop bootstrap",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const home = NodeOS.homedir();
+        const startup = (env: Record<string, string>, bootstrapHome?: string) =>
+          resolveBaseDir({ prepare: true, bootstrapHome }).pipe(
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          );
+        const implicit = yield* startup({});
+        assert.equal(implicit.baseDir, path.join(home, ".cp"));
+        assert.equal(
+          NodeFS.realpathSync(implicit.baseDir),
+          NodeFS.realpathSync(path.join(home, ".t3")),
+        );
+        const custom = yield* startup({ CP_HOME: "~/custom", T3CODE_HOME: "~/old" }, "~/desktop");
+        assert.equal(custom.baseDir, path.join(home, "custom"));
+        assert.isTrue(custom.explicit);
+      }),
+  );
+
   it.effect("ranks --base-dir over CPLANE_HOME over T3CODE_HOME and the bootstrap home", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-config-home-" });
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "cp-cli-config-home-" });
       const cplaneHome = path.join(root, "cplane");
       const flagHome = path.join(root, "flag");
       const resolveHomeWith = (baseDir: Option.Option<string>) =>
@@ -668,7 +693,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-config-settings-" });
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-cli-config-settings-" });
       const derivedPaths = yield* deriveExplicitServerPaths(baseDir, undefined);
       yield* fs.makeDirectory(path.dirname(derivedPaths.settingsPath), { recursive: true });
       yield* fs.writeFileString(
@@ -736,7 +761,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("forces noBrowser and disables auto-bootstrap for headless startup presentation", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-headless-base");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-headless-base");
       const derivedPaths = yield* deriveExplicitServerPaths(baseDir, undefined);
 
       const resolved = yield* resolveServerConfig(
@@ -799,7 +824,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("decodes percent-encoded OTLP headers from env", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-otlp-headers-base");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-otlp-headers-base");
 
       const resolved = yield* resolveServerConfig(
         {
@@ -842,7 +867,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("keeps whitespace-separated pairs and literal equals signs in OTLP headers", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-otlp-headers-loose-base");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-otlp-headers-loose-base");
 
       const resolved = yield* resolveServerConfig(
         {
@@ -887,7 +912,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
   it.effect("reads the OTLP protocol from env", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
-      const baseDir = join(NodeOS.tmpdir(), "t3-cli-config-otlp-protocol-base");
+      const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-otlp-protocol-base");
 
       const resolved = yield* resolveServerConfig(
         {
@@ -918,5 +943,117 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
 
       expect(resolved.otlpProtocol).toBe("http/protobuf");
     }),
+  );
+
+  it.effect(
+    "parses T3CODE_DB_RETENTION_* env overrides with retention on by default and an env opt-out",
+    () =>
+      Effect.gen(function* () {
+        const { join } = yield* Path.Path;
+        const baseDir = join(NodeOS.tmpdir(), "cp-cli-config-db-retention-base");
+
+        const defaultResolved = yield* resolveServerConfig(
+          {
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} })),
+              NetService.layer,
+            ),
+          ),
+        );
+
+        expect(defaultResolved.dbRetention).toBeUndefined();
+        expect(resolveDatabaseRetentionPolicy(defaultResolved.dbRetention).enabled).toBe(true);
+        expect(resolveDatabaseRetentionPolicy(defaultResolved.dbRetention).retentionDays).toBe(5);
+
+        const configured = yield* resolveServerConfig(
+          {
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: {
+                    T3CODE_DB_RETENTION_ENABLED: "true",
+                    T3CODE_DB_RETENTION_DAYS: "7",
+                    T3CODE_DB_RETENTION_BATCH_ROWS: "250",
+                    T3CODE_DB_RETENTION_BACKLOG_BATCH_ROWS: "8000",
+                    T3CODE_DB_RETENTION_THREAD_BATCH_SIZE: "15",
+                    T3CODE_DB_RETENTION_INCREMENTAL_VACUUM_PAGES: "500",
+                    T3CODE_DB_RETENTION_BACKLOG_SWEEP_INTERVAL_MS: "2000",
+                  },
+                }),
+              ),
+              NetService.layer,
+            ),
+          ),
+        );
+
+        expect(configured.dbRetention?.enabled).toBe(true);
+        expect(configured.dbRetention?.retentionDays).toBe(7);
+        expect(configured.dbRetention?.batchRows).toBe(250);
+        expect(configured.dbRetention?.backlogBatchRows).toBe(8000);
+        expect(configured.dbRetention?.threadBatchSize).toBe(15);
+        expect(configured.dbRetention?.incrementalVacuumPages).toBe(500);
+        expect(configured.dbRetention?.backlogSweepIntervalMs).toBe(2000);
+
+        const optedOut = yield* resolveServerConfig(
+          {
+            mode: Option.some("web"),
+            port: Option.some(3773),
+            host: Option.none(),
+            baseDir: Option.some(baseDir),
+            cwd: Option.none(),
+            devUrl: Option.none(),
+            noBrowser: Option.none(),
+            bootstrapFd: Option.none(),
+            autoBootstrapProjectFromCwd: Option.none(),
+            logWebSocketEvents: Option.none(),
+            tailscaleServeEnabled: Option.none(),
+            tailscaleServePort: Option.none(),
+          },
+          Option.none(),
+        ).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_DB_RETENTION_ENABLED: "false" } }),
+              ),
+              NetService.layer,
+            ),
+          ),
+        );
+        expect(optedOut.dbRetention?.enabled).toBe(false);
+        expect(resolveDatabaseRetentionPolicy(optedOut.dbRetention).enabled).toBe(false);
+      }),
   );
 });

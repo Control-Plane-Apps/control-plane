@@ -22,7 +22,7 @@ import {
   type TaskIntent,
   type TaskRecurrence,
   type TaskStatus,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export interface LuciveWireTask {
   readonly id: string;

@@ -1,12 +1,12 @@
 import { SourceFileSurface } from "../features/files/SourceFileSurface";
-import { filePreviewKind } from "@t3tools/shared/filePreview";
+import { filePreviewKind } from "@cp/shared/filePreview";
 import type {
   ComposerContextRecord,
   ElementContextSource,
   EnvironmentId,
-} from "@t3tools/contracts";
-import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
-import { videoMimeType } from "@t3tools/shared/video";
+} from "@cp/contracts";
+import { formatAttachmentSize } from "@cp/client-runtime/state/attachments";
+import { videoMimeType } from "@cp/shared/video";
 import { useState } from "react";
 import {
   Alert,

@@ -25,6 +25,7 @@ import { ConnectOnboardingRouteScreen } from "./features/cloud/ConnectOnboarding
 import { useConnectOnboardingNavigation } from "./features/cloud/connectOnboardingNavigation";
 import { AttachmentFileScreen } from "./features/files/AttachmentFileScreen";
 import { ThreadFilesTreeScreen, ThreadFileScreen } from "./features/files/ThreadFilesRouteScreen";
+import { PhoneMenuHost } from "./features/layout/PhoneSideMenu";
 import { AdaptiveWorkspaceLayout } from "./features/layout/AdaptiveWorkspaceLayout";
 import {
   HardwareKeyboardCommandOverlay,
@@ -33,10 +34,14 @@ import {
 import { ReviewCommentComposerSheet } from "./features/review/ReviewCommentComposerSheet";
 import { ReviewSheet } from "./features/review/ReviewSheet";
 import { ThreadTerminalRouteScreen } from "./features/terminal/ThreadTerminalRouteScreen";
-import { ProjectStatusRouteScreen } from "./features/status/ProjectStatusRouteScreen";
+import {
+  ProjectStatusRouteScreen,
+  isSummarySheet,
+} from "./features/status/ProjectStatusRouteScreen";
 import { ControlPlanePushWorker } from "./features/push/ControlPlanePush";
 import { ThreadPrefetchWorker } from "./features/threads/ThreadPrefetchWorker";
 import { PlanTasksScreen } from "./features/tasks/PlanTasksScreen";
+import { TaskDetailSheet } from "./features/tasks/TaskDetailSheet";
 import { TaskMoveSheet } from "./features/tasks/TaskMoveSheet";
 import { TaskQuickAddSheet } from "./features/tasks/TaskQuickAddSheet";
 import { GitBranchesSheet } from "./features/threads/git/GitBranchesSheet";
@@ -69,6 +74,7 @@ import {
   ExistingThreadSettingsRouteProvider,
   ExistingThreadSettingsRouteScreen,
   NewTaskThreadSettingsRouteScreen,
+  THREAD_SETTINGS_SHEET_DETENTS,
 } from "./features/threads/ThreadSettingsSheet";
 import { NewTaskFlowProvider } from "./features/threads/new-task-flow-provider";
 import { NewTaskRouteScreen } from "./features/threads/NewTaskRouteScreen";
@@ -93,6 +99,7 @@ import { SettingsProjectGroupingRouteScreen } from "./features/settings/Settings
 import { SettingsProjectOverviewRouteScreen } from "./features/settings/SettingsProjectOverviewRouteScreen";
 import { UsageLimitAccountScreen } from "./features/usage/UsageLimitsPooled";
 import { UsageRouteScreen } from "./features/usage/UsageRouteScreen";
+import { SettingsAccountsRouteScreen } from "./features/settings/SettingsAccountsRouteScreen";
 import { SettingsAboutRouteScreen } from "./features/settings/SettingsAboutRouteScreen";
 import { TaskSyncSettingsRouteScreen } from "./features/tasks/TaskSyncSettingsRouteScreen";
 import { SettingsNotificationsRouteScreen } from "./features/settings/SettingsNotificationsRouteScreen";
@@ -172,6 +179,8 @@ const LEGAL_DOCUMENT_HEADER_OPTIONS: AppScreenOptions = {
   presentation: "fullScreenModal",
 };
 
+const SETTINGS_TITLE_STYLE = { fontSize: 17, fontWeight: "600" } as const;
+
 const SettingsContentStack = createNativeStackNavigator({
   initialRouteName: "Settings",
   screenOptions: {
@@ -185,6 +194,8 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "",
       options: {
         title: "Settings",
+        // Phone-Settings: a 600 weight centered title on the native sheet header.
+        headerTitleStyle: SETTINGS_TITLE_STYLE,
       },
     }),
     SettingsEnvironments: createNativeStackScreen({
@@ -253,6 +264,7 @@ const SettingsContentStack = createNativeStackNavigator({
       linking: "appearance",
       options: {
         title: "Appearance",
+        headerTitleStyle: SETTINGS_TITLE_STYLE,
       },
     }),
     SettingsProjectGrouping: createNativeStackScreen({
@@ -341,6 +353,12 @@ const SettingsContentStack = createNativeStackNavigator({
       options: {
         title: "License notice",
       },
+    }),
+    // Provider accounts and what each has left (Phone-Accounts as a Settings page).
+    SettingsAccounts: createNativeStackScreen({
+      screen: SettingsAccountsRouteScreen,
+      linking: "accounts",
+      options: { title: "Accounts" },
     }),
     SettingsUsage: createNativeStackScreen({
       screen: UsageRouteScreen,
@@ -456,7 +474,7 @@ const NewTaskSheetStack = createNativeStackNavigator({
           ? { presentation: "card" as const }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,
-              sheetAllowedDetents: [1],
+              sheetAllowedDetents: THREAD_SETTINGS_SHEET_DETENTS,
               sheetGrabberVisible: true,
             }),
       },
@@ -498,6 +516,7 @@ const WORKSPACE_OVERLAY_ROUTES = new Set([
   "ProjectSheet",
   "ProjectStatus",
   "SettingsLegal",
+  "TaskDetail",
   "TaskMove",
   "TaskQuickAdd",
   "SettingsSheet",
@@ -562,7 +581,7 @@ function RootStackLayout(props: {
           pathname={workspaceLocation.pathname}
           workspaceRouteKey={workspaceLocation.routeKey}
         >
-          {props.children}
+          {isIPhone ? <PhoneMenuHost>{props.children}</PhoneMenuHost> : props.children}
           <HardwareKeyboardCommandOverlay />
         </AdaptiveWorkspaceLayout>
       </ExistingThreadSettingsRouteProvider>
@@ -630,7 +649,22 @@ export const RootStack = createNativeStackNavigator({
     Thread: createNativeStackScreen({
       screen: ThreadRouteScreen,
       linking: THREAD_LINKING_PREFIX,
-      options: GLASS_HEADER_OPTIONS,
+      // The iPhone tab bar opens the Assistant as a tab: it snaps in with no push slide.
+      // The screen keeps animation off once it knows it is the Assistant, so leaving snaps too.
+      // A Project coordinator opened from Home hides the back chevron from frame 1 while
+      // keeping the normal push slide and edge swipe back.
+      options: ({ route }) => {
+        const params = route.params as
+          | { readonly tab?: string; readonly projectCoordinator?: boolean }
+          | undefined;
+        if (params?.tab === "assistant") {
+          return { ...GLASS_HEADER_OPTIONS, animation: "none", gestureEnabled: false };
+        }
+        if (params?.projectCoordinator === true && isIPhone) {
+          return { ...GLASS_HEADER_OPTIONS, headerBackVisible: false };
+        }
+        return GLASS_HEADER_OPTIONS;
+      },
     }),
     // Personal tasks (Today, Week, Month, Year, all Tasks). "Plan" in code to
     // stay apart from the thread list's workspace folders.
@@ -638,6 +672,21 @@ export const RootStack = createNativeStackNavigator({
       screen: PlanTasksScreen,
       linking: "tasks",
       options: { headerShown: false, title: "Tasks" },
+    }),
+    // Tasks-Open: a tapped task opens as a sheet over its list.
+    TaskDetail: createNativeStackScreen({
+      screen: TaskDetailSheet,
+      options: {
+        headerShown: false,
+        gestureEnabled: true,
+        ...(Platform.OS === "android"
+          ? { presentation: "card" as const }
+          : {
+              ...FORM_SHEET_PRESENTATION_OPTIONS,
+              sheetAllowedDetents: [0.56, 0.92],
+              sheetGrabberVisible: false,
+            }),
+      },
     }),
     TaskMove: createNativeStackScreen({
       screen: TaskMoveSheet,
@@ -667,14 +716,23 @@ export const RootStack = createNativeStackNavigator({
             }),
       },
     }),
-    // The coordinator's Status board, full screen over its thread (phone).
+    // Keep the coordinator visible behind the iPhone Summary sheet.
     ProjectStatus: createNativeStackScreen({
       screen: ProjectStatusRouteScreen,
       linking: "projects/:environmentId/:projectId/status",
       options: {
         headerShown: false,
-        gestureEnabled: true,
-        presentation: Platform.OS === "android" ? ("card" as const) : ("fullScreenModal" as const),
+        gestureEnabled: !isSummarySheet,
+        ...(isSummarySheet
+          ? {
+              presentation: "transparentModal" as const,
+              animation: "fade" as const,
+              contentStyle: { backgroundColor: "transparent" },
+            }
+          : {
+              presentation:
+                Platform.OS === "android" ? ("card" as const) : ("fullScreenModal" as const),
+            }),
       },
     }),
     Settled: createNativeStackScreen({
@@ -685,7 +743,11 @@ export const RootStack = createNativeStackNavigator({
     AssistantNeedsYou: createNativeStackScreen({
       screen: AssistantNeedsYouRouteScreen,
       linking: "assistant/needs-you/:environmentId",
-      options: { ...GLASS_HEADER_OPTIONS, title: "Overview" },
+      // Summary draws its own round Close button over a page sheet.
+      options: {
+        headerShown: false,
+        presentation: Platform.OS === "android" ? ("card" as const) : ("modal" as const),
+      },
     }),
     ThreadTerminal: createNativeStackScreen({
       screen: ThreadTerminalRouteScreen,
@@ -737,7 +799,7 @@ export const RootStack = createNativeStackNavigator({
           ? { presentation: "card" as const }
           : {
               ...FORM_SHEET_PRESENTATION_OPTIONS,
-              sheetAllowedDetents: [1],
+              sheetAllowedDetents: THREAD_SETTINGS_SHEET_DETENTS,
               sheetGrabberVisible: true,
             }),
       },

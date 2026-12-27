@@ -280,7 +280,7 @@ describe("schedules fire", () => {
       yield* TestClock.setTime(NOW);
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-schedules-fire-" });
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-schedules-fire-" });
       yield* fs.makeDirectory(path.join(stateDir, "secrets"));
       yield* fs.writeFile(path.join(stateDir, "secrets", "server-signing-key.bin"), secret);
       yield* fs.writeFileString(path.join(stateDir, "server-runtime.json"), RUNTIME_STATE);

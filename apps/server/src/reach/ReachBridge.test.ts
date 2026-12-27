@@ -4,7 +4,7 @@ import {
   ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -66,7 +66,7 @@ const TestLayer = ProjectionThreadMessageRepositoryLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-reach-bridge-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-reach-bridge-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

@@ -2,11 +2,13 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  MessageId,
+  TurnId,
   ProjectId,
   ProviderInstanceId,
   ThreadId,
   type OrchestrationCommand,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -111,10 +113,14 @@ const macbook: ScriptedMachine = {
           startedNow: true,
         };
       case "thread.find":
+        if ((input as { ref: string }).ref === "office-worker")
+          return { matches: [{ threadId: "office-worker", title: "Worker" }] };
         return (input as { ref: string }).ref === "Hometrace"
           ? { matches: [{ threadId: "ht-coord", title: "Hometrace" }] }
           : { matches: [] };
       case "thread.send":
+        if ((input as { threadId: string }).threadId === "office-worker")
+          return { threadId: "office-worker", threadTitle: "Worker", queued: false };
         return (input as { threadId: string }).threadId === "remote-assistant"
           ? { threadId: "remote-assistant", threadTitle: "Assistant", queued: false }
           : { threadId: "ht-coord", threadTitle: "Hometrace", queued: true };
@@ -136,17 +142,18 @@ const EngineLayer = OrchestrationEngineLive.pipe(
   Layer.provide(OrchestrationCommandReceiptRepositoryLive),
   Layer.provide(RepositoryIdentityResolver.layer),
   Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-assistant-reach-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-assistant-reach-" })),
   Layer.provideMerge(NodeServices.layer),
 );
 
-const TestLayer = Layer.mergeAll(
-  AssistantToolkitHandlers,
-  ThreadsToolkitHandlers,
-  ProjectionThreadMessageRepositoryLive,
-  ProjectionThreadActivityRepositoryLive,
-  ProjectionTurnRepositoryLive,
-).pipe(
+const TestLayer = Layer.mergeAll(AssistantToolkitHandlers, ThreadsToolkitHandlers).pipe(
+  Layer.provideMerge(
+    Layer.mergeAll(
+      ProjectionThreadMessageRepositoryLive,
+      ProjectionThreadActivityRepositoryLive,
+      ProjectionTurnRepositoryLive,
+    ),
+  ),
   Layer.provideMerge(
     Layer.mock(ServerSettingsService)({ getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS) }),
   ),
@@ -260,6 +267,108 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>, withAssistant = true) =>
   }).pipe(Effect.andThen(seed(withAssistant)), Effect.andThen(effect), Effect.provide(TestLayer));
 
 describe("the Assistant across servers", () => {
+  const session = (threadId: ThreadId, turn: string | null) =>
+    dispatch({
+      type: "thread.session.set",
+      commandId: cid(),
+      threadId,
+      createdAt: AT,
+      session: {
+        threadId,
+        status: turn ? "running" : "ready",
+        providerName: "codex",
+        providerInstanceId: CODEX,
+        runtimeMode: "full-access",
+        activeTurnId: turn ? TurnId.make(turn) : null,
+        lastError: null,
+        updatedAt: AT,
+      },
+    });
+  const adoptHuman = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      yield* dispatch({
+        type: "thread.turn.start",
+        commandId: cid(),
+        threadId,
+        message: {
+          messageId: MessageId.make("human-" + threadId),
+          role: "user",
+          text: "Check progress",
+          attachments: [],
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdAt: AT,
+      });
+      yield* session(threadId, "human-turn-" + threadId);
+    });
+
+  it.effect("blocks circular cross-Project Assistant replies with fresh send ids", () =>
+    run(
+      Effect.gen(function* () {
+        yield* adoptHuman(ASSISTANT);
+        yield* send(ASSISTANT, { threadId: LOCAL_COORD, message: "Question" });
+        yield* session(ASSISTANT, null);
+        yield* session(LOCAL_COORD, "one");
+        yield* send(LOCAL_COORD, { threadId: ASSISTANT, message: "Answer" });
+        yield* session(LOCAL_COORD, null);
+        yield* session(ASSISTANT, "two");
+        const error = yield* send(ASSISTANT, {
+          threadId: LOCAL_COORD,
+          message: "New wording",
+        }).pipe(Effect.flip);
+        expect(error).toMatchObject({ _tag: "ThreadSendFailedError" });
+        expect(error.message).toContain("would repeat a send");
+        const messages = yield* (yield* ProjectionThreadMessageRepository).listByThreadId({
+          threadId: LOCAL_COORD,
+        });
+        expect(messages).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect(
+    "propagates a Reach reply path and refuses the returning edge before another remote write",
+    () =>
+      run(
+        Effect.gen(function* () {
+          remoteAssistant = true;
+          const remote = ThreadId.make("remote-assistant");
+          const incoming = (id: string, replyPath: ReadonlyArray<ThreadId>) =>
+            dispatch({
+              type: "thread.turn.start",
+              commandId: cid(),
+              threadId: LOCAL_COORD,
+              message: {
+                messageId: MessageId.make(id),
+                role: "user",
+                text: "From home",
+                attachments: [],
+                source: { kind: "agent", threadId: remote, replyPath },
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              createdAt: AT,
+            });
+          yield* incoming("fresh1", [remote]);
+          yield* session(LOCAL_COORD, "one");
+          yield* send(LOCAL_COORD, { threadTitle: "Assistant", message: "Reply" });
+          const writes = () => scripted.calls.filter((c) => c.op === "thread.send");
+          expect(writes()[0]?.input).toMatchObject({ replyPath: [remote, LOCAL_COORD] });
+          yield* session(LOCAL_COORD, null);
+          yield* incoming("fresh2", [remote, LOCAL_COORD, remote]);
+          yield* session(LOCAL_COORD, "two");
+          const error = yield* send(LOCAL_COORD, {
+            threadTitle: "Assistant",
+            message: "Another reply",
+          }).pipe(Effect.flip);
+          expect(error).toMatchObject({ _tag: "ThreadSendFailedError" });
+          expect(writes()).toHaveLength(1);
+        }),
+        false,
+      ),
+  );
+
   it.effect("overview lists linked machines' Projects, then their last state when offline", () =>
     run(
       Effect.gen(function* () {
@@ -340,9 +449,29 @@ describe("the Assistant across servers", () => {
     ),
   );
 
+  it.effect("resolves an uncached exact linked worker id only for the Assistant", () =>
+    run(
+      Effect.gen(function* () {
+        yield* adoptHuman(LOCAL_COORD);
+        yield* adoptHuman(ASSISTANT);
+        const input = { threadId: "office-worker", message: "Status?" };
+        yield* send(LOCAL_COORD, input).pipe(Effect.flip);
+        expect(scripted.calls).toEqual([]);
+        yield* send(ASSISTANT, { ...input, threadId: "Hometrace" }).pipe(Effect.flip);
+        expect(yield* send(ASSISTANT, input)).toMatchObject({ threadId: "office-worker" });
+        expect(scripted.calls.map((c) => c.op)).toEqual([
+          "thread.find",
+          "thread.find",
+          "thread.send",
+        ]);
+      }),
+    ),
+  );
+
   it.effect("the Assistant sends to a thread on a linked machine by title", () =>
     run(
       Effect.gen(function* () {
+        yield* adoptHuman(ASSISTANT);
         const sent = yield* send(ASSISTANT, { threadTitle: "Hometrace", message: "Status?" });
         expect(sent).toEqual({
           threadId: "ht-coord",
@@ -377,6 +506,7 @@ describe("the Assistant across servers", () => {
       Effect.sync(() => void (remoteAssistant = true)).pipe(
         Effect.andThen(
           Effect.gen(function* () {
+            yield* adoptHuman(LOCAL_COORD);
             const sent = yield* send(LOCAL_COORD, { threadTitle: "Assistant", message: "Done" });
             expect(sent).toEqual({
               threadId: "remote-assistant",

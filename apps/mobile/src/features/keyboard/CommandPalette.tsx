@@ -1,10 +1,10 @@
 import { isIPhone } from "../../lib/isIPhone";
 import { useNavigation } from "@react-navigation/native";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { useProjectThreadPartition } from "../home/useProjectThreadPartition";
-import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import { isGlobalAssistant, THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts";
-import { threadPullRequestSearchTerms } from "@t3tools/shared/threadPullRequests";
+import type { EnvironmentThreadSearchMatch } from "@cp/client-runtime/state/thread-search";
+import { isGlobalAssistant, THREAD_JUMP_KEYBINDING_COMMANDS } from "@cp/contracts";
+import { threadPullRequestSearchTerms } from "@cp/shared/threadPullRequests";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList,
@@ -71,7 +71,6 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   newProject: "folder.badge.plus",
   projectSettings: "gearshape",
   projectSchedules: "clock",
-  convertToProject: "folder.badge.plus",
   addProject: "folder.badge.plus",
   settings: "gearshape",
   appearance: "paintbrush",
@@ -160,7 +159,7 @@ export function CommandPalette(props: {
   const navigation = useNavigation();
   const { selectThread } = useAdaptiveWorkspaceLayout();
   const runCommand = props.onCommand;
-  const { openNewProject, openConvertToProject } = useOpenNewProject();
+  const { openNewProject } = useOpenNewProject();
   const projects = useProjects();
   const threads = useThreadShells();
   const serverConfigs = useServerConfigs();
@@ -303,10 +302,6 @@ export function CommandPalette(props: {
         threadId: activeThread?.id ?? null,
         worktreePath: activeThread?.worktreePath ?? null,
       }),
-      assistantsCapability:
-        activeProject !== null &&
-        serverConfigs.get(activeProject.environmentId)?.environment.capabilities.assistants ===
-          true,
       schedulesCapability:
         activeProject !== null &&
         serverConfigs.get(activeProject.environmentId)?.environment.capabilities
@@ -344,8 +339,6 @@ export function CommandPalette(props: {
             projectId: String(activeProject.id),
           },
         });
-      } else if (key === "convertToProject") {
-        if (activeProject !== null) openConvertToProject(activeProject);
       } else {
         runCommand(key);
       }
@@ -452,7 +445,6 @@ export function CommandPalette(props: {
     environments,
     lastVisitedAtById,
     navigation,
-    openConvertToProject,
     openNewProject,
     partition,
     projectScopes,

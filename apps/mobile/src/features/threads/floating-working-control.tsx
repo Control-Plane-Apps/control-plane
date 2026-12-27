@@ -1,11 +1,9 @@
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { GlassContainer, GlassView } from "expo-glass-effect";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   type LayoutChangeEvent,
   Pressable,
-  Text as SystemText,
   useWindowDimensions,
   View,
 } from "react-native";
@@ -64,8 +62,11 @@ export function FloatingWorkingControl(props: {
   readonly colorScheme: "light" | "dark";
   readonly status: FloatingWorkingStatus | null;
   readonly showScrollToEnd: boolean;
+  /** Blue dot on the caret: newer messages arrived below while scrolled up. */
+  readonly newMessagesBelow?: boolean;
   readonly onScrollToEnd: () => void;
 }) {
+  const newBelow = props.showScrollToEnd && props.newMessagesBelow === true;
   const { width: windowWidth } = useWindowDimensions();
   const [overlayWidth, setOverlayWidth] = useState(windowWidth);
   const labelWidth = Math.max(0, Math.min(overlayWidth, windowWidth) - CONTROL_HEIGHT - 16);
@@ -132,11 +133,7 @@ export function FloatingWorkingControl(props: {
           style={{ width: labelWidth }}
         >
           <FloatingStatusLabel
-            key={
-              props.status.kind === "working" || props.status.kind === "compacting"
-                ? props.status.kind
-                : `${props.status.kind}:${props.status.label}`
-            }
+            key={`${props.status.kind}:${props.status.label}`}
             status={props.status}
             onLayout={handleLabelLayout}
           />
@@ -181,7 +178,11 @@ export function FloatingWorkingControl(props: {
             style={arrowTransformStyle}
           >
             <Animated.View style={arrowContentStyle}>
-              <ScrollToEndButton disabled={!props.showScrollToEnd} onPress={props.onScrollToEnd} />
+              <ScrollToEndButton
+                disabled={!props.showScrollToEnd}
+                newMessagesBelow={newBelow}
+                onPress={props.onScrollToEnd}
+              />
             </Animated.View>
           </AnimatedGlassView>
         </UniwindGlassContainer>
@@ -202,13 +203,14 @@ export function FloatingWorkingControl(props: {
             style={[arrowTransformStyle, arrowContentStyle]}
           >
             <ControlPill
-              accessibilityLabel="Scroll to end"
+              accessibilityLabel={newBelow ? "New messages, scroll to end" : "Scroll to end"}
               activateOnPressIn
               className="h-11 w-11 border border-border bg-card shadow-md shadow-black/10"
               disabled={!props.showScrollToEnd}
               icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
               onPress={props.onScrollToEnd}
             />
+            {newBelow ? <NewMessagesDot /> : null}
           </Animated.View>
         </View>
       ) : NATIVE_LIQUID_GLASS_SUPPORTED ? (
@@ -218,31 +220,31 @@ export function FloatingWorkingControl(props: {
           isInteractive
           className="h-11 w-11 items-center justify-center overflow-hidden rounded-full"
         >
-          <ScrollToEndButton onPress={props.onScrollToEnd} />
+          <ScrollToEndButton newMessagesBelow={newBelow} onPress={props.onScrollToEnd} />
         </UniwindGlassView>
       ) : (
-        <ControlPill
-          accessibilityLabel="Scroll to end"
-          activateOnPressIn
-          className="h-11 w-11 border border-border bg-card shadow-md shadow-black/10"
-          icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
-          onPress={props.onScrollToEnd}
-        />
+        <View>
+          <ControlPill
+            accessibilityLabel={newBelow ? "New messages, scroll to end" : "Scroll to end"}
+            activateOnPressIn
+            className="h-11 w-11 border border-border bg-card shadow-md shadow-black/10"
+            icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
+            onPress={props.onScrollToEnd}
+          />
+          {newBelow ? <NewMessagesDot /> : null}
+        </View>
       )}
     </Animated.View>
   );
 }
 
-function CompactingLabel(props: { readonly onLayout: (event: LayoutChangeEvent) => void }) {
+function SessionActivityLabel(props: {
+  readonly label: string;
+  readonly onLayout: (event: LayoutChangeEvent) => void;
+}) {
   return (
-    <StatusLabelRow accessibilityLabel="Compacting" className="gap-1.5" onLayout={props.onLayout}>
-      <SymbolView
-        name="arrow.down.right.and.arrow.up.left"
-        size={13}
-        tintColorClassName="foreground"
-        type="monochrome"
-      />
-      <Text className="font-t3-medium text-xs text-foreground">Compacting…</Text>
+    <StatusLabelRow accessibilityLabel={props.label} className="gap-1.5" onLayout={props.onLayout}>
+      <Text className="font-t3-medium text-xs text-foreground">{props.label}</Text>
     </StatusLabelRow>
   );
 }
@@ -268,8 +270,8 @@ function FloatingStatusLabel(props: {
       </StatusLabelRow>
     );
   }
-  if (props.status.kind === "compacting") {
-    return <CompactingLabel key="compacting" onLayout={props.onLayout} />;
+  if (props.status.kind === "session") {
+    return <SessionActivityLabel label={props.status.label} onLayout={props.onLayout} />;
   }
   if (props.status.kind === "connection") {
     return (
@@ -321,9 +323,7 @@ function FloatingStatusLabel(props: {
       </StatusLabelRow>
     );
   }
-  return (
-    <WorkingDuration key="working" startedAt={props.status.startedAt} onLayout={props.onLayout} />
-  );
+  return null;
 }
 
 // Absolute rows cross-fade around the same center without affecting each other.
@@ -361,62 +361,34 @@ function StatusLabelRow(props: {
   );
 }
 
-function WorkingDuration(props: {
-  readonly startedAt: string;
-  readonly onLayout: (event: LayoutChangeEvent) => void;
+function ScrollToEndButton(props: {
+  readonly disabled?: boolean;
+  readonly newMessagesBelow?: boolean;
+  readonly onPress: () => void;
 }) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    setNowMs(Date.now());
-    const intervalId = setInterval(() => setNowMs(Date.now()), 1_000);
-    return () => clearInterval(intervalId);
-  }, [props.startedAt]);
-
-  const duration = formatWorkingDuration(props.startedAt, nowMs);
-  const label = `Working for ${duration}`;
-
   return (
-    <StatusLabelRow accessibilityLabel={label} onLayout={props.onLayout}>
-      <Text className="font-t3-medium text-xs text-foreground">Working for </Text>
-      <SystemText
-        className="text-xs text-foreground"
-        style={{ fontVariant: ["tabular-nums"], fontWeight: "500" }}
-      >
-        {duration}
-      </SystemText>
-    </StatusLabelRow>
+    <View>
+      <ControlPill
+        accessibilityLabel={
+          props.newMessagesBelow ? "New messages, scroll to end" : "Scroll to end"
+        }
+        activateOnPressIn
+        className="h-11 w-11 bg-transparent"
+        disabled={props.disabled}
+        icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
+        onPress={props.onPress}
+      />
+      {props.newMessagesBelow ? <NewMessagesDot /> : null}
+    </View>
   );
 }
 
-function formatWorkingDuration(startedAt: string, nowMs: number): string {
-  const startedAtMs = Date.parse(startedAt);
-  if (!Number.isFinite(startedAtMs) || nowMs <= startedAtMs) {
-    return "0s";
-  }
-
-  const totalSeconds = Math.floor((nowMs - startedAtMs) / 1_000);
-  if (totalSeconds < 60) {
-    return `${totalSeconds}s`;
-  }
-  if (totalSeconds >= 3_600) {
-    return formatDuration(totalSeconds * 1_000);
-  }
-
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = String(totalSeconds % 60).padStart(2, "0");
-  return `${minutes}m ${seconds}s`;
-}
-
-function ScrollToEndButton(props: { readonly disabled?: boolean; readonly onPress: () => void }) {
+// Inset enough to stay inside the round glass, which clips its corners.
+function NewMessagesDot() {
   return (
-    <ControlPill
-      accessibilityLabel="Scroll to end"
-      activateOnPressIn
-      className="h-11 w-11 bg-transparent"
-      disabled={props.disabled}
-      icon={{ ios: "chevron.down", android: "keyboard_arrow_down" }}
-      onPress={props.onPress}
+    <View
+      pointerEvents="none"
+      className="absolute top-[5px] right-[5px] size-[13px] rounded-full border-2 border-thread-canvas bg-new-messages-dot"
     />
   );
 }

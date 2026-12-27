@@ -1,8 +1,8 @@
 import type { MenuAction } from "@react-native-menu/menu";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { summarizeSchedules } from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
+import { summarizeSchedules } from "@cp/client-runtime/state/schedules";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   EnvironmentId,
   isArchivedAssistant,
@@ -10,8 +10,8 @@ import {
   PROJECT_MARK_IDS,
   type ProjectMarkId,
   type ServerConfig,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";

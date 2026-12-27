@@ -1,3 +1,6 @@
+import { isPulseReply } from "@cp/client-runtime/state/coordinatorPulse";
+import { sessionActivityLabel } from "@cp/client-runtime/state/session-activity";
+import { quietConversation, quietStateFor } from "../features/threads/quietThread";
 import { attachComposerMedia } from "./attach-composer-media";
 import type { ComposerTextPaste } from "../native/T3ComposerEditor.types";
 import { useAtomValue } from "@effect/atom-react";
@@ -15,16 +18,16 @@ import {
   type ProviderInteractionMode,
   type RuntimeMode,
   type ThreadId,
-} from "@t3tools/contracts";
-import { clampFileAttachmentUploadBytes } from "@t3tools/client-runtime/state/attachments";
-import { nextPastedTextFileName, pastedTextDisposition } from "@t3tools/client-runtime/text-paste";
+} from "@cp/contracts";
+import { clampFileAttachmentUploadBytes } from "@cp/client-runtime/state/attachments";
+import { nextPastedTextFileName, pastedTextDisposition } from "@cp/client-runtime/text-paste";
 import {
   parseCodexFeedbackCommand,
   submitCodexFeedback,
   type CodexFeedbackSubmission,
-} from "@t3tools/client-runtime/state/threads";
-import { deriveActiveWorkStartedAt } from "@t3tools/shared/orchestrationTiming";
-import { upgradeLegacyContextMessage } from "@t3tools/shared/composerContextLegacy";
+} from "@cp/client-runtime/state/threads";
+import { deriveActiveWorkStartedAt } from "@cp/shared/orchestrationTiming";
+import { upgradeLegacyContextMessage } from "@cp/shared/composerContextLegacy";
 import { composerContextSendBlockReason, reidentifyComposerContext } from "../lib/composerContext";
 import { uuidv4 } from "../lib/uuid";
 
@@ -41,6 +44,8 @@ import {
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { buildThreadFeed } from "../lib/threadActivity";
+import { useTurnProgress } from "./use-turn-progress";
+import { runningTurnId, type PendingSend } from "@cp/client-runtime/state/turn-progress";
 import { acknowledgedThreadMessagesAtom } from "./acknowledged-thread-messages";
 import { appendPendingThreadMessages } from "../features/threads/pending-thread-feed";
 import { appAtomRegistry } from "../state/atom-registry";
@@ -59,6 +64,7 @@ import {
   getComposerDraftSnapshot,
   mergeComposerDraftContent,
   removeComposerDraftAttachment,
+  resolveThreadComposerModelSelection,
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   updateComposerDraftSettings,
@@ -72,7 +78,11 @@ import { dispatchingQueuedMessageIdAtom, useThreadOutboxMessages } from "./use-t
 import { threadEnvironment } from "./threads";
 
 import { composeReplyText } from "../features/threads/quoteReply.logic";
-import { clearReplyContext, readReplyContext } from "../features/threads/replyContextStore";
+import {
+  clearReplyContext,
+  readReplyContext,
+  setQuoteReply,
+} from "../features/threads/replyContextStore";
 import { useAtomCommand } from "./use-atom-command";
 import {
   composerAttachmentUploadBlockReason,
@@ -129,6 +139,7 @@ export function useThreadDraftForThread(input: {
 export function useThreadComposerState() {
   const {
     selectedThread: selectedThreadShell,
+    selectedThreadProject,
     selectedThreadCreation,
     selectedEnvironmentRuntime,
   } = useThreadSelection();
@@ -193,8 +204,24 @@ export function useThreadComposerState() {
     },
     [selectedThreadKey],
   );
-  const selectedThreadMessages = selectedThreadDetail?.messages;
-  const selectedThreadActivities = selectedThreadDetail?.activities;
+  const quietThread = quietStateFor(
+    selectedThreadProject?.assistant?.coordinatorThreadId,
+    selectedThreadDetail,
+    selectedThreadShell,
+  );
+  const conversation = useMemo(
+    () =>
+      selectedThreadDetail
+        ? quietConversation(
+            selectedThreadDetail,
+            quietThread,
+            selectedThreadProject?.assistant?.scope === "global",
+          )
+        : null,
+    [selectedThreadDetail, quietThread, selectedThreadProject?.assistant?.scope],
+  );
+  const selectedThreadMessages = conversation?.messages;
+  const selectedThreadActivities = conversation?.activities;
   // A thread whose creation has not delivered its turn yet: the prompt only
   // exists in the outbox, so it is appended to whatever the server has. The
   // detail is usually present but empty during a worktree checkout, so this
@@ -231,7 +258,7 @@ export function useThreadComposerState() {
     acknowledgedMessages,
   ]);
   useEffect(() => {
-    const echoedIds = new Set(selectedThreadMessages?.map((message) => message.id));
+    const echoedIds = new Set(selectedThreadDetail?.messages.map((message) => message.id));
     if (acknowledgedMessages.some((message) => echoedIds.has(message.messageId))) {
       appAtomRegistry.set(
         acknowledgedThreadMessagesAtom,
@@ -240,14 +267,16 @@ export function useThreadComposerState() {
           .filter((message) => !echoedIds.has(message.messageId)),
       );
     }
-  }, [acknowledgedMessages, selectedThreadMessages]);
+  }, [acknowledgedMessages, selectedThreadDetail?.messages]);
 
   const selectedDraft = selectedThreadKey ? composerDrafts[selectedThreadKey] : null;
   const draftMessage = selectedDraft?.text ?? "";
   const draftAttachments = selectedDraft?.attachments ?? [];
   const selectedThreadQueueCount = selectedThreadQueuedMessages.length;
   const selectedThread = selectedThreadDetail ?? selectedThreadShell;
-  const modelSelection = selectedDraft?.modelSelection ?? selectedThread?.modelSelection ?? null;
+  const modelSelection = selectedThread
+    ? resolveThreadComposerModelSelection(selectedDraft, selectedThread.modelSelection)
+    : (selectedDraft?.modelSelection ?? null);
   const runtimeMode = selectedDraft?.runtimeMode ?? selectedThread?.runtimeMode ?? null;
   const selectedProvider = selectedEnvironmentRuntime?.serverConfig?.providers.find(
     (provider) => provider.instanceId === modelSelection?.instanceId,
@@ -271,47 +300,21 @@ export function useThreadComposerState() {
     };
   }, [selectedThreadDetail, selectedThreadShell]);
 
-  const isCompacting = useMemo(() => {
-    const queuedMessage = selectedThreadQueuedMessages.findLast(
-      (message) =>
-        message.messageId === dispatchingQueuedMessageId &&
-        message.text.trim().toLowerCase() === "/compact" &&
-        message.attachments.length === 0,
-    );
-    const latestCompactMessage = selectedThreadDetail?.messages.findLast(
-      (message) =>
-        message.role === "user" &&
-        message.text.trim().toLowerCase() === "/compact" &&
-        !message.attachments?.length,
-    );
-    const compactRequestIsActive =
-      latestCompactMessage !== undefined &&
-      (latestCompactMessage.createdAt >
-        (selectedThread?.latestTurn?.requestedAt ?? latestCompactMessage.createdAt) ||
-        (selectedThread?.latestTurn?.state === "running" &&
-          latestCompactMessage.createdAt === selectedThread.latestTurn.requestedAt));
-    const compactionSettled = selectedThreadDetail?.activities.some((activity) => {
-      if (!["context-compaction", "provider.turn.start.failed"].includes(activity.kind))
-        return false;
-      const payload =
-        typeof activity.payload === "object" && activity.payload !== null
-          ? (activity.payload as { readonly requestId?: unknown })
-          : null;
-      return payload?.requestId === latestCompactMessage?.id;
-    });
-    return (
-      queuedMessage !== undefined ||
-      ((selectedThread?.session?.status === "starting" ||
-        selectedThread?.session?.status === "running") &&
-        compactRequestIsActive &&
-        !compactionSettled)
-    );
-  }, [
-    dispatchingQueuedMessageId,
-    selectedThread,
-    selectedThreadDetail,
-    selectedThreadQueuedMessages,
-  ]);
+  const sessionActivity = useMemo(
+    () =>
+      sessionActivityLabel(
+        selectedThreadDetail?.activities ?? [],
+        selectedThread?.session,
+        selectedThread?.latestTurn,
+        selectedThreadShell?.latestUserMessageAt,
+      ),
+    [
+      selectedThreadDetail?.activities,
+      selectedThread?.session,
+      selectedThread?.latestTurn,
+      selectedThreadShell?.latestUserMessageAt,
+    ],
+  );
 
   const activeWorkStartedAt = useMemo(() => {
     const selectedThread = selectedThreadDetail ?? selectedThreadShell;
@@ -325,6 +328,47 @@ export function useThreadComposerState() {
       null,
     );
   }, [selectedThreadDetail, selectedThreadSessionActivity, selectedThreadShell]);
+
+  // The outbox is durable, so an unsent message keeps its line through a reload.
+  const newestSend = useMemo(() => {
+    const queued = selectedThreadQueuedMessages.at(-1);
+    if (queued) return { messageId: queued.messageId, sentAt: queued.createdAt, acceptedAt: null };
+    const acknowledged = acknowledgedMessages.findLast(
+      (message) =>
+        message.creation === undefined &&
+        scopedThreadKey(message.environmentId, message.threadId) === selectedThreadKey,
+    );
+    return acknowledged
+      ? {
+          messageId: acknowledged.messageId,
+          sentAt: acknowledged.createdAt,
+          acceptedAt: acknowledged.acknowledgedAt,
+        }
+      : null;
+  }, [acknowledgedMessages, selectedThreadKey, selectedThreadQueuedMessages]);
+  // The turn running when an undelivered message first shows is the one it waits behind.
+  const [pendingSend, setPendingSend] = useState<PendingSend | null>(null);
+  if (
+    newestSend?.messageId !== pendingSend?.messageId ||
+    newestSend?.acceptedAt !== pendingSend?.acceptedAt
+  ) {
+    const known = newestSend?.messageId === pendingSend?.messageId ? pendingSend : null;
+    setPendingSend(
+      newestSend && {
+        ...newestSend,
+        behindTurnId: known
+          ? known.behindTurnId
+          : newestSend.acceptedAt === null
+            ? runningTurnId(selectedThreadDetail?.latestTurn)
+            : null,
+      },
+    );
+  }
+  const turnProgress = useTurnProgress(
+    selectedEnvironmentRuntime?.connectionState ?? "available",
+    pendingSend,
+    selectedThreadDetail,
+  );
 
   const onSendMessage = useCallback(async () => {
     if (!selectedThreadShell) {
@@ -375,7 +419,7 @@ export function useThreadComposerState() {
       return null;
     }
 
-    const modelSelection = draft.modelSelection ?? thread.modelSelection;
+    const modelSelection = resolveThreadComposerModelSelection(draft, thread.modelSelection);
     const serverConfig = selectedEnvironmentRuntime?.serverConfig;
     if (
       selectedEnvironmentRuntime?.connectionState === "connected" &&
@@ -390,7 +434,11 @@ export function useThreadComposerState() {
     const provider = serverConfig?.providers.find(
       (entry) => entry.instanceId === modelSelection.instanceId,
     );
+    const reply = readReplyContext(threadKey);
+    const replyTag = reply?.kind === "status" ? reply.tag : null;
+    const quote = reply?.kind === "quote" ? reply.quote : null;
     const feedbackCommand =
+      !isPulseReply(quote) &&
       attachments.length === 0 &&
       (provider?.driver === "codex" || thread.session?.providerName === "codex")
         ? parseCodexFeedbackCommand(text)
@@ -439,15 +487,15 @@ export function useThreadComposerState() {
     // the tap frame instead of after file I/O. If the write fails the message
     // is rolled out of the queue and the content is merged back into the
     // draft, preserving anything typed since.
-    const reply = readReplyContext(threadKey);
-    const replyTag = reply?.kind === "status" ? reply.tag : null;
-    const quote = reply?.kind === "quote" ? reply.quote : null;
     const enqueuePromise = enqueueThreadOutboxMessage({
       environmentId: selectedThreadShell.environmentId,
       threadId: selectedThreadShell.id,
       messageId,
       commandId: CommandId.make(metadata.commandId),
       text: composeReplyText(text, quote, replyTag),
+      ...(quietThread && !replyTag && !isPulseReply(quote)
+        ? { quietRevision: draft.quietRevision ?? 0 }
+        : {}),
       attachments,
       context: draft.context,
       modelSelection,
@@ -477,8 +525,11 @@ export function useThreadComposerState() {
         // append: the merge path slots existing attachments first and truncates
         // at the send limit, which would silently drop this message's images if
         // the user attached new ones while the write was in flight.
+        if (quote && isPulseReply(quote) && !readReplyContext(threadKey))
+          setQuoteReply(threadKey, quote);
         void mergeComposerDraftContent(threadKey, {
           text,
+          quietRevision: draft.quietRevision,
           context: draft.context,
           attachments: [],
         });
@@ -493,6 +544,7 @@ export function useThreadComposerState() {
     selectedEnvironmentRuntime?.connectionState,
     selectedEnvironmentRuntime?.serverConfig,
     selectedThreadCreation,
+    quietThread,
     selectedThreadDetail,
     selectedThreadShell,
     uploadThreadFeedback,
@@ -505,9 +557,9 @@ export function useThreadComposerState() {
       }
 
       const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-      setComposerDraftText(threadKey, value);
+      setComposerDraftText(threadKey, value, quietThread?.revision ?? 0);
     },
-    [selectedThreadShell],
+    [selectedThreadShell, quietThread?.revision],
   );
 
   const onPickDraftMedia = useCallback(
@@ -525,7 +577,7 @@ export function useThreadComposerState() {
           ? capabilities.fileAttachments?.maxUploadBytes
           : undefined,
       );
-      if (error) Alert.alert("Could not attach photo or video", error);
+      if (error) Alert.alert("Could not attach all items", error);
     },
     [selectedEnvironmentRuntime?.serverConfig, selectedThreadShell],
   );
@@ -733,12 +785,15 @@ export function useThreadComposerState() {
       );
       updateComposerDraftSettings(selectedThreadKey, {
         modelSelection: value,
+        // Remember what the server held when this pick was made, so a later
+        // server change (this send landing or another device's) wins over it.
+        ...(selectedThread ? { modelSelectionBaseline: selectedThread.modelSelection } : {}),
         ...(provider?.showInteractionModeToggle === false
           ? { interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE }
           : {}),
       });
     },
-    [selectedEnvironmentRuntime?.serverConfig, selectedThreadKey],
+    [selectedEnvironmentRuntime?.serverConfig, selectedThread, selectedThreadKey],
   );
 
   const onUpdateRuntimeMode = useCallback(
@@ -756,9 +811,10 @@ export function useThreadComposerState() {
       if (!selectedThreadKey) {
         return;
       }
-      const modelSelection =
-        getComposerDraftSnapshot(selectedThreadKey).modelSelection ??
-        selectedThread?.modelSelection;
+      const draft = getComposerDraftSnapshot(selectedThreadKey);
+      const modelSelection = selectedThread
+        ? resolveThreadComposerModelSelection(draft, selectedThread.modelSelection)
+        : draft.modelSelection;
       const provider = selectedEnvironmentRuntime?.serverConfig?.providers.find(
         (candidate) => candidate.instanceId === modelSelection?.instanceId,
       );
@@ -766,18 +822,22 @@ export function useThreadComposerState() {
         interactionMode: resolveProviderInteractionMode(provider, value),
       });
     },
-    [selectedEnvironmentRuntime?.serverConfig, selectedThread?.modelSelection, selectedThreadKey],
+    [selectedEnvironmentRuntime?.serverConfig, selectedThread, selectedThreadKey],
   );
 
   return {
     feedbackSubmissions,
     dismissFeedback,
     selectedThreadFeed,
+    quietThread,
+    draftQuietRevision: selectedDraft?.quietRevision,
+    conversation,
     selectedThreadQueueCount,
     selectedThreadQueuedMessages,
     dispatchingQueuedMessageId,
     activeWorkStartedAt,
-    isCompacting,
+    turnProgress,
+    sessionActivity,
     draftMessage,
     draftAttachments,
     modelSelection,

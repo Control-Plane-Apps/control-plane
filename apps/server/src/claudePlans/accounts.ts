@@ -1,5 +1,5 @@
 import { ClaudeAccountProbeCache } from "./accountProbeCache.ts";
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import { expandHomePath } from "../pathExpansion.ts";
 
 import {
@@ -7,7 +7,7 @@ import {
   ClaudeSettings,
   type ProviderInstanceId,
   type ServerSettings,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -16,8 +16,10 @@ import { probeClaudeCapabilities } from "../provider/Layers/ClaudeProvider.ts";
 import { claudeUsageResponseToLimits } from "../provider/Layers/claudeUsageLimits.ts";
 import { mergeProviderInstanceEnvironment } from "../provider/ProviderInstanceEnvironment.ts";
 
+const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
+
 export function claudeAccountIdentity(email: string) {
-  return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
+  return NodeCrypto.createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 }
 
 export function claudeInstanceSettings(settings: ServerSettings, instanceId: ProviderInstanceId) {
@@ -26,7 +28,7 @@ export function claudeInstanceSettings(settings: ServerSettings, instanceId: Pro
     throw new Error("Select a configured Claude provider instance.");
   }
   return {
-    config: Schema.decodeUnknownSync(ClaudeSettings)(
+    config: decodeClaudeSettings(
       instance ? (instance.config ?? {}) : settings.providers.claudeAgent,
     ),
     environment: mergeProviderInstanceEnvironment(instance?.environment),
@@ -34,6 +36,7 @@ export function claudeInstanceSettings(settings: ServerSettings, instanceId: Pro
 }
 
 const probeCache = new ClaudeAccountProbeCache<ClaudeAccount>();
+const encodeJsonKey = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 export const probeClaudeAccounts = Effect.fn("probeClaudeAccounts")(function* (
   settings: ServerSettings,
@@ -46,10 +49,10 @@ export const probeClaudeAccounts = Effect.fn("probeClaudeAccounts")(function* (
   );
   return yield* Effect.forEach(config.accounts ?? [], (account) =>
     Effect.gen(function* () {
-      const key = JSON.stringify([stateDir, instanceId, account.id]);
-      const fingerprint = createHash("sha256")
+      const key = encodeJsonKey([stateDir, instanceId, account.id]);
+      const fingerprint = NodeCrypto.createHash("sha256")
         .update(
-          JSON.stringify([
+          encodeJsonKey([
             config.binaryPath,
             account,
             settings.providerInstances[instanceId]?.environment,

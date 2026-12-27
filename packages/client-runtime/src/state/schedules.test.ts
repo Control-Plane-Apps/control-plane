@@ -5,7 +5,7 @@ import {
   type ProjectAssistant,
   type ProjectSchedule,
   type ProjectScheduleRun,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -26,7 +26,6 @@ import {
   resolveScheduleHost,
   resolveScheduleRowState,
   scheduleAuthorLabel,
-  scheduleDeletionWarning,
   scheduleEditorChange,
   scheduleHostProblems,
   scheduleHostProblemText,
@@ -126,6 +125,12 @@ describe("schedule presets", () => {
     }
   });
 
+  it("accepts custom schedules every five minutes", () => {
+    expect(
+      schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "custom", cron: "*/5 * * * *" }),
+    ).toBeNull();
+  });
+
   it("explains presets that cannot be saved", () => {
     expect(schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "weekly", days: [] })).toBe(
       "Pick at least one day.",
@@ -134,8 +139,8 @@ describe("schedule presets", () => {
       "Enter a cron expression.",
     );
     expect(
-      schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "custom", cron: "*/5 * * * *" }),
-    ).toBe("Schedules run at most every 15 minutes.");
+      schedulePresetError({ ...DEFAULT_SCHEDULE_PRESET, kind: "custom", cron: "60 * * * *" }),
+    ).toBe("That cron expression is not valid.");
   });
 });
 
@@ -228,6 +233,20 @@ describe("resolveScheduleRowState", () => {
     });
     expect(missed("target-missing")).toMatchObject({ kind: "pick-target", text: "Pick target" });
     expect(missed("not-home").text).toBe("Skipped · your Assistant may run on another machine");
+    expect(
+      rowText({
+        run: run({
+          outcome: "missed",
+          reason: "not-home",
+          machine: "Office-1",
+          at: "2026-09-29T15:10:00.000Z",
+        }),
+      }),
+    ).toMatchObject({
+      text: "Skipped · Office-1 also runs your Assistant",
+      attention: true,
+      suggestOpenAtLogin: false,
+    });
     expect(missed(undefined)).toMatchObject({ text: "Missed at 7:00", attention: true });
     expect(rowText({ run: run({ outcome: "failed" }) })).toMatchObject({
       kind: "failed",
@@ -843,16 +862,6 @@ describe("schedule host and notices", () => {
       title: "Schedule missed",
       description: "The thread it runs in is gone. Edit the schedule to pick another.",
     });
-  });
-
-  it("warns Move to Tasks about the schedules it deletes", () => {
-    expect(scheduleDeletionWarning(assistant())).toBeNull();
-    expect(scheduleDeletionWarning(assistant({ schedules: [schedule()] }))).toBe(
-      "1 schedule will be deleted.",
-    );
-    expect(
-      scheduleDeletionWarning(assistant({ schedules: [schedule(), schedule({ id: "b" })] })),
-    ).toBe("2 schedules will be deleted.");
   });
 
   it("times a scheduled prompt's label, with the day once it is not today", () => {

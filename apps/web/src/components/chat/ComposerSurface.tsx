@@ -6,7 +6,7 @@ function Shell({ className, ...props }: ComponentProps<"div">) {
     <div
       data-slot="composer-shell"
       className={cn(
-        "@container/composer-surface group/composer-surface relative isolate mx-auto w-full max-w-(--msg-width) [--chat-composer-drawer-inset:0px] [--chat-composer-glass-surface:var(--composer)] [--chat-composer-outline:var(--border)]",
+        "@container/composer-surface group/composer-surface relative isolate mx-auto w-full max-w-(--msg-width) [--chat-composer-drawer-inset:0px] [--chat-composer-glass-surface:var(--composer)] [--chat-composer-outline:var(--hairline)]",
         className,
       )}
       {...props}
@@ -32,7 +32,7 @@ function Main({ className, ...props }: ComponentProps<"div">) {
     <div
       data-chat-composer-main-surface="true"
       className={cn(
-        "group relative z-10 rounded-(--r-composer) border bg-(--composer) group-has-data-[composer-banner-surface=attached]/composer-surface:rounded-t-none",
+        "group relative z-10 rounded-(--r-composer) border border-(--chat-composer-outline) bg-(--composer) group-has-data-[composer-banner-surface=attached]/composer-surface:rounded-t-none",
         className,
       )}
       {...props}

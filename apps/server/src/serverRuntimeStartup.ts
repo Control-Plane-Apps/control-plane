@@ -1,5 +1,13 @@
+import { AGENT_FIRST_MESSAGE_PREFIX, MANAGER_PHASE_PREFIX } from "./orchestration/agentProtocol.ts";
+import { managerPhases } from "./orchestration/managerPhases.ts";
+import { restartAllowedByStop, restartAuthorization } from "./orchestration/restartStop.ts";
+import { OrchestrationCommandInvariantError } from "./orchestration/Errors.ts";
+import { RemoteAgentStore } from "./agentMachines/RemoteAgentStore.ts";
+import { ThreadBackgroundLivenessService } from "./orchestration/ThreadBackgroundLiveness.ts";
+import { drainEnabled, installDrain, linkedQueueIdle, persistedIdle } from "./serviceDrain.ts";
 import {
   CommandId,
+  MessageId,
   EventId,
   DEFAULT_MODEL,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -14,8 +22,8 @@ import {
   WORKTREE_SETUP_ACTIVITY_KIND,
   WorktreeSetupSnapshot,
   worktreeSetupActivityId,
-} from "@t3tools/contracts";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
+} from "@cp/contracts";
+import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import * as Cause from "effect/Cause";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
@@ -35,6 +43,7 @@ import * as Scope from "effect/Scope";
 import * as ServerConfig from "./config.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
+import { recoverUnadoptedAsks } from "./orchestration/AgentCompletionReactor.ts";
 import * as OrchestrationEngine from "./orchestration/Services/OrchestrationEngine.ts";
 import * as ProjectionSnapshotQuery from "./orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as OrchestrationReactor from "./orchestration/Services/OrchestrationReactor.ts";
@@ -356,7 +365,7 @@ class ProviderSessionContinuationError extends Schema.TaggedError<ProviderSessio
   },
 ) {
   override get message(): string {
-    return `Could not continue thread '${this.threadId}': the provider instance is missing.`;
+    return `Could not continue thread '${this.threadId}': the provider instance or assignment could not be verified.`;
   }
 }
 
@@ -452,6 +461,7 @@ export const markRunningProviderSessionsForContinuation = Effect.gen(function* (
 const clearContinuationMarkers = (
   directory: ProviderSessionDirectory.ProviderSessionDirectory["Service"],
   threadIds: ReadonlyArray<ThreadId>,
+  expected?: string,
 ) =>
   Effect.forEach(
     threadIds,
@@ -461,14 +471,16 @@ const clearContinuationMarkers = (
           Option.match({
             onNone: () => Effect.void,
             onSome: (binding) =>
-              directory.upsert({
-                ...binding,
-                runtimePayload: {
-                  ...readRuntimePayload(binding.runtimePayload),
-                  [SERVER_UPDATE_CONTINUATION_KEY]: null,
-                  continueAfterServerUpdatePrepared: null,
-                },
-              }),
+              expected && readServerUpdateContinuationTurnId(binding.runtimePayload) !== expected
+                ? Effect.void
+                : directory.upsert({
+                    ...binding,
+                    runtimePayload: {
+                      ...readRuntimePayload(binding.runtimePayload),
+                      [SERVER_UPDATE_CONTINUATION_KEY]: null,
+                      continueAfterServerUpdatePrepared: null,
+                    },
+                  }),
           }),
         ),
       ),
@@ -482,6 +494,7 @@ const clearProviderSessionContinuationMarkers = (threadIds: ReadonlyArray<Thread
   }).pipe(Effect.mapError(toServerUpdateThreadContinuationError));
 
 export const reconcileProviderSessions = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
   const crypto = yield* Crypto.Crypto;
   const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
   const orchestrationEngine = yield* OrchestrationEngine.OrchestrationEngineService;
@@ -505,7 +518,7 @@ export const reconcileProviderSessions = Effect.gen(function* () {
   const liveThreadIds = new Set(
     (yield* providerService.listSessions()).map((session) => session.threadId),
   );
-  const { threads } = yield* query.getCommandReadModel();
+  const { threads, snapshotSequence } = yield* query.getCommandReadModel();
   // Provider startup can report ready before the continuation is submitted.
   // Find those markers in one read rather than querying every idle thread.
   const preparedThreadIds = new Set(
@@ -654,33 +667,82 @@ export const reconcileProviderSessions = Effect.gen(function* () {
       thread.archivedAt === null &&
       thread.deletedAt === null
     ) {
-      const prepared = yield* Effect.gen(function* () {
-        yield* directory.upsert({
-          ...binding.value,
-          status: "starting",
-          runtimePayload: {
-            ...readRuntimePayload(binding.value.runtimePayload),
-            // Keep recovery durable if this process also exits before sending.
-            [SERVER_UPDATE_CONTINUATION_KEY]: session.activeTurnId ?? continuationTurnId,
-            continueAfterServerUpdatePrepared: true,
-            activeTurnId: null,
-          },
+      const previous = session.activeTurnId ?? continuationTurnId;
+      if (!previous) continue;
+      const [prior] = yield* sql<{ resumed: string | null }>`SELECT l.resumed_turn AS resumed
+        FROM provider_restart_attempts a LEFT JOIN provider_restart_lineage l
+          USING(thread_id,thread_created_at,previous_turn)
+        WHERE a.thread_id=${thread.id} AND a.thread_created_at=${thread.createdAt} AND a.previous_turn=${previous}`;
+      if (prior) {
+        // A provider call cannot share our transaction. Only an exact
+        // receipt permits cleanup. An unresolved attempt must never replay.
+        if (prior.resumed && continuationMarked)
+          yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(Effect.ignore);
+        else if (!prior.resumed)
+          yield* Effect.logWarning("Unconfirmed provider restart, withholding replay", {
+            threadId: thread.id,
+          });
+        continue;
+      }
+      const transition = (stopped: boolean) =>
+        Effect.gen(function* () {
+          let persisted = false;
+          const persist = directory
+            .upsert({
+              ...binding.value,
+              status: stopped ? "stopped" : "starting",
+              runtimePayload: {
+                ...readRuntimePayload(binding.value.runtimePayload),
+                // Keep recovery durable if this process also exits before sending.
+                [SERVER_UPDATE_CONTINUATION_KEY]: stopped ? null : previous,
+                continueAfterServerUpdatePrepared: stopped ? null : true,
+                activeTurnId: null,
+              },
+            })
+            .pipe(
+              Effect.mapError(
+                () =>
+                  new OrchestrationCommandInvariantError({
+                    commandType: "thread.session.set",
+                    detail: "Failed to persist restart preparation.",
+                  }),
+              ),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  persisted = true;
+                }),
+              ),
+            );
+          const resumedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* orchestrationEngine.dispatch(
+            {
+              type: "thread.session.set",
+              commandId: CommandId.make(yield* crypto.randomUUIDv4),
+              threadId: thread.id,
+              session: {
+                ...session,
+                status: stopped ? "stopped" : "starting",
+                activeTurnId: null,
+                lastError: null,
+                updatedAt: resumedAt,
+              },
+              createdAt: resumedAt,
+            },
+            {
+              restartPreparation: {
+                previousTurnId: previous,
+                snapshotSequence,
+                status: session.status,
+                activeTurnId: session.activeTurnId,
+                updatedAt: session.updatedAt,
+                createdAt: thread.createdAt,
+                persist,
+              },
+            },
+          );
+          return persisted;
         });
-        const resumedAt = DateTime.formatIso(yield* DateTime.now);
-        yield* orchestrationEngine.dispatch({
-          type: "thread.session.set",
-          commandId: CommandId.make(yield* crypto.randomUUIDv4),
-          threadId: thread.id,
-          session: {
-            ...session,
-            status: "starting",
-            activeTurnId: null,
-            lastError: null,
-            updatedAt: resumedAt,
-          },
-          createdAt: resumedAt,
-        });
-      }).pipe(Effect.retry({ times: 1 }), Effect.exit);
+      const prepared = yield* transition(false).pipe(Effect.retry({ times: 1 }), Effect.exit);
       if (Exit.isFailure(prepared)) {
         if (Cause.hasInterrupts(prepared.cause)) {
           return yield* Effect.failCause(prepared.cause);
@@ -693,6 +755,17 @@ export const reconcileProviderSessions = Effect.gen(function* () {
         continue;
       }
 
+      if (!prepared.value) {
+        // A committed Stop can outlive its provider. The same transaction
+        // guard checks the inverse Stop condition and exact snapshot owner.
+        yield* transition(true).pipe(
+          Effect.retry({ times: 1 }),
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to settle a stopped restart", { threadId: thread.id, cause }),
+          ),
+        );
+        continue;
+      }
       yield* forkParked(
         Effect.gen(function* () {
           const continuation = Effect.gen(function* () {
@@ -703,18 +776,123 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               });
             }
             const capabilities = yield* providerService.getCapabilities(providerInstanceId);
-            yield* providerService.sendTurn({
-              threadId: thread.id,
-              ...(capabilities.promptlessTurnContinuation === true
-                ? { continuation: true }
-                : { input: SERVER_UPDATE_CONTINUATION_PROMPT }),
-              interactionMode: thread.interactionMode,
-            });
+            const live = Option.getOrUndefined(yield* directory.getBinding(thread.id));
+            if (
+              !live ||
+              live.status !== "starting" ||
+              live.providerInstanceId !== providerInstanceId ||
+              readServerUpdateContinuationTurnId(live.runtimePayload) !== previous ||
+              readRuntimePayload(live.runtimePayload).continueAfterServerUpdatePrepared !== true
+            )
+              return false;
+            const eligible = sql`${restartAllowedByStop(sql, thread.id, previous)}
+              AND NOT EXISTS (SELECT 1 FROM projection_thread_sessions
+                WHERE thread_id=${thread.id} AND (status IN ('stopped','interrupted','error') OR active_turn_id IS NOT NULL))
+              AND NOT EXISTS (SELECT 1 FROM projection_threads WHERE thread_id=${thread.id}
+                AND (created_at<>${thread.createdAt} OR archived_at IS NOT NULL OR deleted_at IS NOT NULL
+                  OR pending_approval_count>0 OR pending_user_input_count>0))
+              AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+                AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+                AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested'))`;
+            const [claim] = yield* sql`INSERT INTO provider_restart_attempts
+              (thread_id,thread_created_at,previous_turn)
+              SELECT ${thread.id},${thread.createdAt},${previous}
+              WHERE ${eligible}
+              ON CONFLICT DO NOTHING RETURNING previous_turn`;
+            if (!claim) return false;
+            // Restart turns have no message of their own. Only a proven root
+            // can identify the assignment, including after multiple restarts.
+            const readAssignment = sql<{
+              id: string | null;
+              model: string | null;
+              scope: string | null;
+              protectedHistory: number;
+            }>`${restartAuthorization(sql, thread.id, previous)}
+              SELECT m.message_id AS id,
+                CASE WHEN json_extract(m.source_json,'$.kind')='agent' THEN
+                  coalesce(json_extract(m.source_json,'$.requiredModel'), (
+                    SELECT json_extract(first.source_json,'$.requiredModel')
+                    FROM projection_thread_messages first WHERE first.thread_id=${thread.id}
+                      AND first.role='user' AND first.message_id GLOB ${AGENT_FIRST_MESSAGE_PREFIX + "*"}
+                      AND json_extract(first.source_json,'$.kind')='agent'
+                    ORDER BY first.created_at,first.message_id LIMIT 1)) END AS model,
+                json_extract(q.scope_json,'$.requestedModel') AS scope,
+                m.message_id IS NULL AND (
+                  EXISTS (SELECT 1 FROM projection_turns v WHERE v.thread_id=${thread.id}
+                    AND (v.pending_message_id GLOB ${AGENT_FIRST_MESSAGE_PREFIX + "*"}
+                      OR v.pending_message_id GLOB ${MANAGER_PHASE_PREFIX + "*"}))
+                  OR EXISTS (SELECT 1 FROM projection_thread_messages h WHERE h.thread_id=${thread.id}
+                    AND h.role='user' AND (json_extract(h.source_json,'$.requiredModel') IS NOT NULL
+                      OR h.message_id GLOB ${MANAGER_PHASE_PREFIX + "*"}))) AS protectedHistory
+              FROM (SELECT 1) seed LEFT JOIN authorization a ON true
+              LEFT JOIN projection_thread_messages m ON m.thread_id=${thread.id}
+                AND m.message_id=a.message_id AND m.role='user'
+              LEFT JOIN manager_phases q ON q.request_id=m.message_id
+              WHERE ${eligible}`;
+            const [assignment] = yield* readAssignment;
+            if (!assignment) return false;
+            const { id, model, scope, protectedHistory } = assignment;
+            if (protectedHistory || (scope !== null && scope !== model))
+              return yield* new ProviderSessionContinuationError({ threadId: thread.id });
+            const phase = id?.startsWith(MANAGER_PHASE_PREFIX)
+              ? managerPhases(sql).canDeliver(MessageId.make(id), thread.projectId, thread.id)
+              : undefined;
+            const phaseAuthorized = Effect.gen(function* () {
+              const [current] = yield* readAssignment;
+              if (
+                !current ||
+                current.id !== id ||
+                current.model !== model ||
+                current.scope !== scope
+              )
+                return false;
+              const [owner] = yield* sql`SELECT 1 FROM projection_threads t
+                WHERE t.thread_id=${thread.id} AND t.created_at=${thread.createdAt}
+                  AND t.settled_at IS NULL AND t.settled_override IS NOT 'settled'
+                  AND NOT EXISTS (SELECT 1 FROM projection_threads manager
+                    WHERE manager.thread_id=t.created_by_thread_id AND manager.project_id=t.project_id
+                      AND (manager.pending_approval_count>0 OR manager.pending_user_input_count>0
+                        OR manager.archived_at IS NOT NULL OR manager.deleted_at IS NOT NULL
+                        OR manager.settled_at IS NOT NULL OR manager.settled_override='settled'
+                        OR EXISTS (SELECT 1 FROM orchestration_events e
+                          JOIN projection_thread_messages m ON m.message_id=${id} AND m.thread_id=t.thread_id
+                          WHERE e.aggregate_kind='thread' AND e.stream_id=manager.thread_id
+                            AND e.event_type IN ('thread.session-stop-requested','thread.turn-interrupt-requested')
+                            AND e.occurred_at>=m.created_at)))`;
+              if (!owner) return false;
+              return phase ? yield* phase : true;
+            }).pipe(Effect.catch(() => Effect.succeed(false)));
+            const guarded = model !== null || phase !== undefined;
+            if (guarded && !(yield* phaseAuthorized))
+              return yield* new ProviderSessionContinuationError({ threadId: thread.id });
+            const resumed = yield* providerService.sendTurn(
+              {
+                threadId: thread.id,
+                ...(capabilities.promptlessTurnContinuation === true
+                  ? { continuation: true }
+                  : { input: SERVER_UPDATE_CONTINUATION_PROMPT }),
+                interactionMode: thread.interactionMode,
+              },
+              guarded
+                ? { phaseAuthorized, ...(model !== null ? { requiredModel: model } : {}) }
+                : undefined,
+            );
+            if (resumed.threadId !== thread.id || resumed.turnId === previous) return false;
+            return yield* sql`INSERT INTO provider_restart_lineage
+              (thread_id,thread_created_at,previous_turn,resumed_turn)
+              VALUES (${thread.id},${thread.createdAt},${previous},${resumed.turnId})`.pipe(
+              Effect.as(true),
+              Effect.catch(() =>
+                Effect.logWarning("Could not record restart lineage", { threadId: thread.id }).pipe(
+                  Effect.as(false),
+                ),
+              ),
+            );
           });
           const continuationExit = yield* Effect.exit(continuation);
           if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
-            if (Exit.isSuccess(continuationExit)) {
-              yield* clearContinuationMarkers(directory, [thread.id]).pipe(
+            if (Exit.isSuccess(continuationExit) && continuationExit.value) {
+              yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(
                 Effect.uninterruptible,
                 Effect.catchCause((cause) =>
                   Effect.logWarning("failed to clear completed provider session continuation", {
@@ -923,6 +1101,28 @@ export const make = (options?: StartupOptions) =>
     const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
 
     const commandGate = yield* makeCommandGate;
+    if (drainEnabled(serverConfig)) {
+      const sql = yield* SqlClient.SqlClient;
+      const providers = yield* ProviderService.ProviderService;
+      const background = yield* ThreadBackgroundLivenessService;
+      const registry = yield* Effect.serviceOption(RemoteAgentStore);
+      const engine = yield* OrchestrationEngine.OrchestrationEngineService;
+      yield* installDrain(
+        Effect.gen(function* () {
+          yield* commandGate.awaitCommandReady;
+          if (Option.isNone(registry) || !linkedQueueIdle(yield* registry.value.listForMove))
+            return false;
+          if (!providers.idleForDrain || !orchestrationReactor.drain) return false;
+          if (!(yield* providers.idleForDrain)) return false;
+          if (
+            !(yield* orchestrationReactor.drain(yield* engine.latestSequence)) ||
+            background.hasLiveWork()
+          )
+            return false;
+          return (yield* persistedIdle(sql)) && (yield* providers.idleForDrain);
+        }),
+      );
+    }
     const httpListening = yield* Deferred.make<void>();
     const reactorScope = yield* Scope.make("sequential");
 
@@ -967,6 +1167,27 @@ export const make = (options?: StartupOptions) =>
               cause: error.cause,
             }),
           ),
+        ),
+      );
+
+      // Only the cold-start boundary proves a pending command belongs to
+      // an exited process. Rebuilding a reactor alone must never fail it.
+      yield* runStartupPhase(
+        "assistant-asks.reconcile",
+        Effect.gen(function* () {
+          const provider = yield* ProviderService.ProviderService;
+          const protectedThreads = new Set((yield* provider.listSessions()).map((s) => s.threadId));
+          for (const binding of yield* providerSessionDirectory.listBindings()) {
+            if (readServerUpdateContinuationTurnId(binding.runtimePayload) !== null) {
+              protectedThreads.add(binding.threadId);
+            }
+          }
+          yield* recoverUnadoptedAsks(protectedThreads);
+        }).pipe(
+          Effect.ignore({
+            log: true,
+            message: "Could not reconcile pending Assistant and agent requests",
+          }),
         ),
       );
 

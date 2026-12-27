@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import {
   assistantSlug,
   isArchivedAssistant,
@@ -9,10 +10,10 @@ import {
   type ProjectId,
   type StatusRemoteAgent,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
-import { remoteProjectAgentRow } from "./remoteProjectAgent.ts";
+import { remoteAgentCreator, remoteProjectAgentRow } from "./remoteProjectAgent.ts";
 export {
   describeRemoteAgent,
   isRemoteAgentOffline,
@@ -112,7 +113,7 @@ export function partitionAssistants(
   projects: readonly EnvironmentProject[],
   threads: readonly EnvironmentThreadShell[],
   primaryEnvironmentId: EnvironmentId | null,
-  nowMs = Date.now(),
+  nowMs = DateTime.toEpochMillis(DateTime.nowUnsafe()),
 ): AssistantPartition<EnvironmentProject, EnvironmentThreadShell> {
   const workspaceProjects = selectWorkspaceProjects(projects);
   if (workspaceProjects === projects) {
@@ -203,7 +204,7 @@ export function partitionAssistants(
     if (!draft || worker?.archivedAt != null) continue;
     if (agent.state === "lost") {
       if (!worker) continue;
-      const row = { ...worker, remoteAgent: agent };
+      const row = { ...worker, remoteAgent: agent, ...remoteAgentCreator(agent, worker) };
       if (worker.settledOverride === "settled") {
         draft.agents.push({ ...row, snoozedUntil: null });
       } else {
@@ -264,7 +265,7 @@ export type AssistantAgentSectionInput = ThreadSnoozeShell &
   };
 
 export interface AssistantAgentSections<T> {
-  /** Pinned agents: reused roles that never settle until unpinned. */
+  /** Pinned agents: reusable roles that are currently awake. */
   readonly standing: readonly T[];
   readonly active: readonly T[];
   /** Soonest wake first. */

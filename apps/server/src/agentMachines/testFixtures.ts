@@ -9,7 +9,8 @@ import {
   type OrchestrationThread,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
+import { HostProcessEnvironment, HostProcessHostname } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,6 +23,59 @@ import {
   type RemoteAgentStoreShape,
 } from "./RemoteAgentStore.ts";
 import { RemoteAgents, type RemoteAgentsShape } from "./RemoteAgents.ts";
+import { HostMemoryReader } from "./admission.ts";
+import type { HostMemory } from "./launchCheck.ts";
+
+export const roomyHost: HostMemory = {
+  kind: "linux",
+  totalBytes: 64 * 1024 ** 3,
+  availableBytes: 48 * 1024 ** 3,
+  pressure: "normal",
+  swapBytesPerSecond: 0,
+};
+export const pressuredHost: HostMemory = { ...roomyHost, pressure: "critical" };
+
+/** A fake host reading for the launch check. `set` changes what the next check sees. */
+export function fixtureHost(initial: HostMemory = roomyHost) {
+  let current = initial;
+  let gate: { reached: () => void; released: Promise<void> } | undefined;
+  return {
+    layer: Layer.mergeAll(
+      Layer.succeed(HostProcessEnvironment, {}),
+      Layer.succeed(HostProcessHostname, "fixture.invalid"),
+      Layer.succeed(HostMemoryReader, async () => {
+        const held = gate;
+        if (held) {
+          held.reached();
+          await held.released;
+        }
+        return current;
+      }),
+    ),
+    set: (next: HostMemory) =>
+      Effect.sync(() => {
+        current = next;
+      }),
+    /** Hold the next readings until `release`. `reached` settles once a reading starts. */
+    hold: () =>
+      Effect.sync(() => {
+        let reached!: () => void;
+        let release!: () => void;
+        const started = new Promise<void>((resolve) => (reached = resolve));
+        gate = { reached, released: new Promise<void>((resolve) => (release = resolve)) };
+        return {
+          reached: started,
+          release: () => {
+            gate = undefined;
+            release();
+          },
+        };
+      }),
+  };
+}
+
+// Tests must never read the runner's real memory.
+export const fixtureCapacityHost = fixtureHost().layer;
 
 /** Every agent stays on this machine and no remote agent exists. */
 export const localOnlyRemoteAgents = {
@@ -32,11 +86,11 @@ export const localOnlyRemoteAgents = {
       allowLocalFallback: true,
       localOnly: true,
     }),
+  launching: (effect) => effect,
   homeLabel: Effect.succeed("This Mac"),
   get: () => Effect.succeed(Option.none()),
   find: () => Effect.succeed([]),
   list: () => Effect.succeed([]),
-  openCount: () => Effect.succeed(0),
 } satisfies Partial<RemoteAgentsShape>;
 
 export const RemoteAgentsLocalOnly = Layer.mock(RemoteAgents)(localOnlyRemoteAgents);
@@ -112,7 +166,7 @@ export function makePeerThread(
     worktreePath: null,
     pullRequests: [],
     latestTurn: null,
-    createdAt: LONG_AGO,
+    createdAt: TEST_NOW,
     updatedAt: LONG_AGO,
     archivedAt: null,
     settledOverride: null,
@@ -139,7 +193,11 @@ export const peerProject: OrchestrationProjectShell = {
 };
 
 export interface FakePeerOptions {
+  /** Opt in to the linked detail page used by current peers. */
+  readonly agentTurns?: boolean;
+  readonly projectRequiredModel?: boolean;
   readonly projectPeerMessageLimits?: boolean;
+  readonly projectPeerMessageMaxTotal?: number;
   /** Fails these command types with an unreachable error. */
   readonly resolveModel?: AgentMachinesShape["resolveModel"];
   readonly refuseTurn?: (messageId: string) => boolean;
@@ -158,7 +216,17 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
   const details = new Map<string, Partial<OrchestrationThread>>();
   const commands: Array<PeerCommand> = [];
   const failOn = new Set(options.failOn ?? []);
-  const state = { reachable: true, unauthorized: false, needsRelink: false };
+  const state = {
+    reachable: true,
+    unauthorized: false,
+    needsRelink: false,
+    /** Whether the link is still judged up; set it to keep a failing machine up. */
+    linkUp: undefined as boolean | undefined,
+    /** Workspace probes that time out before one answers, as during a local stall. */
+    workspaceTimeouts: 0,
+    workspaceProbes: 0,
+    workspaceIdle: true,
+  };
 
   const guard = <A>(effect: Effect.Effect<A, PeerError>): Effect.Effect<A, PeerError> =>
     state.unauthorized
@@ -172,7 +240,11 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
           );
 
   const snapshot = (): OrchestrationShellSnapshot => ({
+    ...(options.projectRequiredModel ? { projectRequiredModel: true } : {}),
     ...(options.projectPeerMessageLimits ? { projectPeerMessageLimits: true } : {}),
+    ...(options.projectPeerMessageMaxTotal
+      ? { projectPeerMessageMaxTotal: options.projectPeerMessageMaxTotal }
+      : {}),
     snapshotSequence: 1,
     projects: [peerProject],
     threads: [...threads.values()],
@@ -185,8 +257,20 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
       Effect.sync(() => {
         const shell = threads.get(threadId);
         if (shell === undefined) return Option.none<OrchestrationThreadDetailSnapshot>();
+        const latest = shell.latestTurn;
+        const agentTurns = (details.get(threadId)?.messages ?? []).flatMap((message) =>
+          latest &&
+          message.role === "user" &&
+          message.source?.kind === "agent" &&
+          message.turnId === latest.turnId
+            ? [{ requestId: message.id, turnId: latest.turnId, state: latest.state }]
+            : [],
+        );
         return Option.some({
           snapshotSequence: 1,
+          ...(options.agentTurns
+            ? { page: { snapshotSequence: 1, beforeCursor: null, hasMore: false, agentTurns } }
+            : {}),
           thread: {
             ...shell,
             deletedAt: null,
@@ -200,7 +284,29 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
         } as OrchestrationThreadDetailSnapshot);
       }),
     );
-  const dispatchApi: AgentMachinesShape["dispatch"] = (_machine, command) =>
+  const record = (command: PeerCommand) => {
+    commands.push(command);
+    if (command.type === "thread.create") {
+      threads.set(
+        command.threadId,
+        makePeerThread(command.threadId, {
+          projectId: command.projectId,
+          createdAt: command.createdAt,
+          title: command.title,
+          runtimeMode: command.runtimeMode,
+          modelSelection: command.modelSelection,
+        }),
+      );
+    }
+  };
+  // A bundled create lands with its first turn, as one command on the peer.
+  const dispatchApi: AgentMachinesShape["dispatch"] = (
+    _machine,
+    command,
+    _estimate,
+    _manager,
+    bundledCreate,
+  ) =>
     guard(
       command.type === "thread.turn.start" && options.refuseTurn?.(command.message.messageId)
         ? Effect.fail(
@@ -209,18 +315,8 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
         : failOn.has(command.type)
           ? Effect.fail(new PeerError({ kind: "unreachable", detail: `${command.type} failed` }))
           : Effect.sync(() => {
-              commands.push(command);
-              if (command.type === "thread.create") {
-                threads.set(
-                  command.threadId,
-                  makePeerThread(command.threadId, {
-                    projectId: command.projectId,
-                    title: command.title,
-                    runtimeMode: command.runtimeMode,
-                    modelSelection: command.modelSelection,
-                  }),
-                );
-              }
+              if (bundledCreate) record(bundledCreate);
+              record(command);
             }),
     );
 
@@ -234,15 +330,27 @@ export function makeFakePeer(options: FakePeerOptions = {}) {
         guard(Effect.succeed({ ...base, model: requested ?? base.model }))),
     workspace: () =>
       guard(
-        Effect.succeed({
-          workspace: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
-          idle: true,
+        Effect.suspend(() => {
+          state.workspaceProbes++;
+          if (state.workspaceTimeouts > 0) {
+            state.workspaceTimeouts--;
+            return Effect.fail(
+              new PeerError({
+                kind: "timeout",
+                detail: "The linked machine did not answer in time.",
+              }),
+            );
+          }
+          return Effect.succeed({
+            workspace: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+            idle: state.workspaceIdle,
+          });
         }),
       ),
     thread: threadApi,
     dispatch: dispatchApi,
     markNeedsRelink: () => Effect.sync(() => void (state.needsRelink = true)),
-    isReachable: () => Effect.sync(() => state.reachable && !state.unauthorized),
+    isReachable: () => Effect.sync(() => (state.linkUp ?? state.reachable) && !state.unauthorized),
     homeLabel: Effect.succeed("This Mac"),
     linked: Effect.succeed([{ id: machineId, label: "Mac Mini" }]),
     reach: () => Effect.die("not stubbed"),

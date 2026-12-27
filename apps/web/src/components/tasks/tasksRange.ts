@@ -1,6 +1,6 @@
-import type { TaskBacklogFilter, TaskMoveTarget } from "@t3tools/client-runtime/state/projects";
-import { formatTaskPeriodTitle } from "@t3tools/client-runtime/state/projects";
-import { taskPeriodFor, type TaskHome } from "@t3tools/contracts";
+import type { TaskBacklogFilter, TaskMoveTarget } from "@cp/client-runtime/state/projects";
+import { formatTaskPeriodTitle } from "@cp/client-runtime/state/projects";
+import { taskPeriodFor, type TaskHome } from "@cp/contracts";
 
 export type TasksView = "today" | "week" | "month" | "year" | "upcoming" | "all";
 

@@ -1,4 +1,4 @@
-import { CommandId, MessageId, ProjectId, ThreadId, TurnId } from "@t3tools/contracts";
+import { CommandId, MessageId, ProjectId, ThreadId, TurnId } from "@cp/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -57,7 +57,7 @@ const setup = (options: { readonly start?: "accepted" | "rejected" } = {}) =>
   });
 
 const test = <A, E>(name: string, body: Effect.Effect<A, E, ScheduleEngineServices>) =>
-  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("t3-schedule-queries-"))));
+  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("cp-schedule-queries-"))));
 
 describe("scheduleQueries.runOutcome", () => {
   test(

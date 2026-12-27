@@ -3,15 +3,15 @@ import {
   TurnId,
   type OrchestrationLatestTurn,
   type OrchestrationSession,
-  type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
 import {
+  LEGACY_PEER_CREATED_AT_WINDOW_MS,
   REMOTE_START_GRACE_MS,
   judgeRequest,
-  machineLoad,
+  matchesLifecyclePeerCreatedAt,
   remotePhase,
   remoteReadTurns,
   remoteResultText,
@@ -20,7 +20,6 @@ import {
 } from "./remoteAgentState.ts";
 
 const T0 = "2026-01-01T12:00:00.000Z";
-const at = (offsetMs: number) => DateTime.formatIso(DateTime.makeUnsafe(Date.parse(T0) + offsetMs));
 
 const session = (
   status: OrchestrationSession["status"],
@@ -191,72 +190,6 @@ describe("remotePhase", () => {
   });
 });
 
-const shellThread = (
-  id: string,
-  overrides: Partial<OrchestrationThreadShell> = {},
-): OrchestrationThreadShell =>
-  ({
-    id: ThreadId.make(id),
-    archivedAt: null,
-    latestTurn: null,
-    session: null,
-    hasPendingApprovals: false,
-    hasPendingUserInput: false,
-    latestUserMessageAt: null,
-    ...overrides,
-  }) as OrchestrationThreadShell;
-
-describe("machineLoad", () => {
-  const snapshot = {
-    updatedAt: T0,
-    threads: [
-      shellThread("running", { session: session("running") }),
-      shellThread("approval", { hasPendingApprovals: true }),
-      // A first message 30 seconds before the snapshot, no turn yet: counted as starting.
-      shellThread("queued", { latestUserMessageAt: at(-30_000) }),
-      // The same shape ten minutes before the snapshot: not counted.
-      shellThread("old-queued", { latestUserMessageAt: at(-10 * 60_000) }),
-      shellThread("idle", {
-        session: session("ready"),
-        latestTurn: turn("t", "completed", at(-60_000)),
-        latestUserMessageAt: at(-61_000),
-      }),
-      shellThread("archived", {
-        session: session("running"),
-        archivedAt: at(-1_000),
-      }),
-    ],
-  };
-
-  it("counts running threads judged at the snapshot's own time, ignoring archived ones", () => {
-    // The home clock (today) is months after T0, far past any grace; the
-    // queued thread still counts because it is judged at the snapshot's time.
-    expect(machineLoad({ snapshot, recentPlacements: [] })).toBe(3);
-  });
-
-  it("adds recent placements the snapshot does not show running yet", () => {
-    expect(
-      machineLoad({
-        snapshot,
-        recentPlacements: [{ threadId: "new-1" }, { threadId: "new-2" }, { threadId: "idle" }],
-      }),
-    ).toBe(6);
-  });
-
-  it("does not double count a placement the snapshot already shows running", () => {
-    expect(
-      machineLoad({
-        snapshot,
-        recentPlacements: [{ threadId: "running" }, { threadId: "queued" }, { threadId: "new" }],
-      }),
-    ).toBe(4);
-  });
-
-  it("is zero for an empty machine", () => {
-    expect(machineLoad({ snapshot: { updatedAt: T0, threads: [] }, recentPlacements: [] })).toBe(0);
-  });
-});
-
 const user = (text: string) => ({ role: "user", text, streaming: false });
 const assistant = (text: string, streaming = false) => ({ role: "assistant", text, streaming });
 
@@ -335,13 +268,91 @@ describe("remoteResultText", () => {
     ).toBeNull();
   });
 
-  it("falls back to the last complete reply when the request is outside the window", () => {
-    expect(remoteResultText({ messages: messages.slice(3), requestMessageId: "req" })).toBe(
-      "final",
-    );
-    expect(remoteResultText({ messages: messages.slice(0, 2), requestMessageId: "req" })).toBe(
-      "old reply",
-    );
+  it("distinguishes a missing request from a confirmed empty reply", () => {
+    for (const page of [messages.slice(3), messages.slice(0, 2), []]) {
+      expect(remoteResultText({ messages: page, requestMessageId: "req" })).toBeUndefined();
+    }
+  });
+
+  it("keeps a manager's mid-turn answer inside the original request", () => {
+    for (const prefix of ["reply:", "peer:reply:"]) {
+      const turnId = TurnId.make("original");
+      const answer = {
+        id: "cp-remote-send:worker:" + prefix + "digest",
+        ...user("Continue."),
+        source: {
+          kind: "agent" as const,
+          threadId: ThreadId.make("manager"),
+          answerTurnId: turnId,
+        },
+      };
+      expect(
+        remoteResultText({
+          messages: [...messages.slice(0, 3), answer, ...messages.slice(3)],
+          requestMessageId: "req",
+          requestTurnId: turnId,
+          answers: [{ turnId, messageId: answer.id, sender: "manager", question: "question" }],
+        }),
+      ).toBe("final");
+    }
+  });
+
+  it("does not infer ownership across distinct assistant turns without a user boundary", () => {
+    expect(
+      remoteResultText({
+        messages: [
+          { id: "req", ...user("the request") },
+          { id: "draft", turnId: "original", ...assistant("first reply") },
+          { id: "a2", turnId: "another", ...assistant("unrelated reply") },
+        ],
+        requestMessageId: "req",
+        latestTurn: turn("another", "completed"),
+      }),
+    ).toBeUndefined();
+  });
+
+  it("reads a completed turn's reply when the peer names a guessed reply id", () => {
+    // Office-1, December 19: a checkpoint renamed the turn's reply to
+    // `assistant:<turnId>`, which never became a message.
+    const latestTurn = { ...turn("t1", "completed"), assistantMessageId: "assistant:t1" as never };
+    const page = [
+      { id: "req", ...user("the request") },
+      { id: "r1", turnId: "t1", ...assistant("thinking aloud") },
+      { id: "r2", turnId: "t1", ...assistant("the answer") },
+    ];
+    expect(
+      remoteResultText({
+        messages: page,
+        requestMessageId: "req",
+        latestTurn,
+        requestTurnId: "t1",
+      }),
+    ).toBe("the answer");
+    expect(
+      remoteResultText({
+        messages: [...page.slice(0, 2), { id: "r2", turnId: "t1", ...assistant("half", true) }],
+        requestMessageId: "req",
+        latestTurn,
+        requestTurnId: "t1",
+      }),
+    ).toBeUndefined();
+    expect(
+      remoteResultText({
+        messages: [page[0]!, { id: "x", turnId: "t0", ...assistant("another turn") }],
+        requestMessageId: "req",
+        latestTurn,
+        requestTurnId: "t1",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("never borrows a later turn's reply for an empty request", () => {
+    expect(
+      remoteResultText({
+        messages: messages.slice(0, 1).concat(messages.slice(2)),
+        requestMessageId: "u1",
+      }),
+    ).toBeNull();
   });
 });
 
@@ -380,5 +391,35 @@ describe("remoteStartFailureDetail", () => {
     expect(detail([failed(null), failed("req"), failed({ requestId: "other" })])).toBeNull();
     expect(detail([failed({ requestId: "req", detail: "" })])).toBeNull();
     expect(detail([failed({ requestId: "req", detail: 42 })])).toBeNull();
+  });
+});
+
+describe("matchesLifecyclePeerCreatedAt", () => {
+  const home = "2026-12-15T04:08:23.148Z";
+  const at = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(Date.parse(home) + ms));
+
+  it("accepts a legacy peer thread stamped at or shortly after the home reservation", () => {
+    const legacy = { createdAt: home };
+    expect(matchesLifecyclePeerCreatedAt(legacy, home)).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(legacy, "2026-12-15T04:08:23.648Z")).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(2_700))).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(LEGACY_PEER_CREATED_AT_WINDOW_MS))).toBe(true);
+  });
+
+  it("refuses a legacy peer thread stamped before home or far after it", () => {
+    const legacy = { createdAt: home };
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(-1))).toBe(false);
+    expect(matchesLifecyclePeerCreatedAt(legacy, at(LEGACY_PEER_CREATED_AT_WINDOW_MS + 1))).toBe(
+      false,
+    );
+    expect(matchesLifecyclePeerCreatedAt(legacy, "not-a-date")).toBe(false);
+    expect(matchesLifecyclePeerCreatedAt({ createdAt: "not-a-date" }, at(10))).toBe(false);
+  });
+
+  it("requires an exact match once peerCreatedAt is stored", () => {
+    const verified = { createdAt: home, peerCreatedAt: at(500) };
+    expect(matchesLifecyclePeerCreatedAt(verified, at(500))).toBe(true);
+    expect(matchesLifecyclePeerCreatedAt(verified, at(501))).toBe(false);
+    expect(matchesLifecyclePeerCreatedAt(verified, home)).toBe(false);
   });
 });

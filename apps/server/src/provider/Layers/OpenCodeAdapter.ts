@@ -13,7 +13,7 @@ import {
   type TurnTokenUsage,
   TurnId,
   type UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -30,11 +30,12 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type { OpencodeClient, Part, PermissionRequest, QuestionRequest } from "@opencode-ai/sdk/v2";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
 
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
+import { addBoundedSetEntry, setBoundedMapEntry } from "./adapterMemoryBounds.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
   ProviderAdapterProcessError,
@@ -337,6 +338,13 @@ type OpenCodeTextPartState = Pick<OpenCodeTextPart, "id" | "messageID" | "type" 
 type OpenCodeStepUsage = Pick<Extract<Part, { readonly type: "step-finish" }>, "id" | "tokens">;
 
 interface OpenCodeSessionContext {
+  compaction?: {
+    turnId: TurnId | undefined;
+    partId?: string;
+    nextId?: string;
+    completed?: string;
+    completionId?: string;
+  };
   session: ProviderSession;
   readonly client: OpencodeClient;
   readonly server: OpenCodeServerConnection;
@@ -601,6 +609,82 @@ function resolveTextStreamKind(part: Pick<Part, "type">): "assistant_text" | "re
   return part.type === "reasoning" ? "reasoning_text" : "assistant_text";
 }
 
+const MAX_RETAINED_TEXT_PART_MESSAGES = 32;
+const MAX_RETAINED_TEXT_PARTS_PER_MESSAGE = 64;
+const MAX_RETAINED_TEXT_CHARS = 32_768;
+const MAX_MESSAGE_ROLES = 512;
+const MAX_REQUEST_ID_HISTORY = 512;
+const MAX_RELATED_SESSION_IDS = 256;
+
+function retainedPartChars(part: OpenCodeTextPartState): number {
+  return (
+    (part.text?.length ?? 0) +
+    (part.emittedText !== undefined && part.emittedText !== part.text ? part.emittedText.length : 0)
+  );
+}
+
+function messageTextPartChars(parts: Map<string, OpenCodeTextPartState>): number {
+  let total = 0;
+  for (const [, part] of parts) {
+    total += retainedPartChars(part);
+  }
+  return total;
+}
+
+function pruneRetainedTextParts(
+  context: OpenCodeSessionContext,
+  protectedMessageId?: string,
+): void {
+  let totalChars = 0;
+  for (const [, parts] of context.textPartsByMessageId) {
+    totalChars += messageTextPartChars(parts);
+  }
+  if (
+    context.textPartsByMessageId.size <= MAX_RETAINED_TEXT_PART_MESSAGES &&
+    totalChars <= MAX_RETAINED_TEXT_CHARS
+  ) {
+    return;
+  }
+  for (const [messageId, parts] of context.textPartsByMessageId) {
+    if (
+      context.textPartsByMessageId.size <= MAX_RETAINED_TEXT_PART_MESSAGES &&
+      totalChars <= MAX_RETAINED_TEXT_CHARS
+    ) {
+      break;
+    }
+    if (messageId === protectedMessageId) {
+      continue;
+    }
+    totalChars -= messageTextPartChars(parts);
+    context.textPartsByMessageId.delete(messageId);
+  }
+}
+
+function rememberMessageRole(
+  context: OpenCodeSessionContext,
+  messageId: string,
+  role: "user" | "assistant",
+): void {
+  setBoundedMapEntry(context.messageRoleById, messageId, role, MAX_MESSAGE_ROLES);
+}
+
+function rememberResolvedRequestId(context: OpenCodeSessionContext, requestId: string): void {
+  addBoundedSetEntry(context.resolvedRequestIds, requestId, MAX_REQUEST_ID_HISTORY);
+}
+
+function rememberTerminalRequestId(context: OpenCodeSessionContext, requestId: string): void {
+  addBoundedSetEntry(context.emittedTerminalRequestIds, requestId, MAX_REQUEST_ID_HISTORY);
+}
+
+function rememberRelatedSessionId(context: OpenCodeSessionContext, sessionId: string): void {
+  addBoundedSetEntry(
+    context.relatedSessionIds,
+    sessionId,
+    MAX_RELATED_SESSION_IDS,
+    (candidate) => candidate !== context.openCodeSessionId,
+  );
+}
+
 function retainOpenCodeTextPart(
   context: OpenCodeSessionContext,
   part: OpenCodeTextPart,
@@ -617,8 +701,14 @@ function retainOpenCodeTextPart(
     emittedText: previous?.emittedText,
     completed: previous?.completed ?? false,
   };
-  parts.set(part.id, state);
-  context.textPartsByMessageId.set(part.messageID, parts);
+  setBoundedMapEntry(parts, part.id, state, MAX_RETAINED_TEXT_PARTS_PER_MESSAGE);
+  setBoundedMapEntry(
+    context.textPartsByMessageId,
+    part.messageID,
+    parts,
+    MAX_RETAINED_TEXT_PART_MESSAGES,
+  );
+  pruneRetainedTextParts(context, part.messageID);
   return state;
 }
 
@@ -935,6 +1025,11 @@ const stopOpenCodeContext = Effect.fn("stopOpenCodeContext")(function* (
   // runs each finalizer we registered — the `AbortController.abort()` call,
   // the child-process termination, etc.
   yield* Scope.close(context.sessionScope, Exit.void);
+  context.textPartsByMessageId.clear();
+  context.messageRoleById.clear();
+  context.resolvedRequestIds.clear();
+  context.emittedTerminalRequestIds.clear();
+  context.relatedSessionIds.clear();
   return true;
 });
 
@@ -1139,8 +1234,9 @@ export function makeOpenCodeAdapter(
       context.interruptedTurnId = undefined;
       context.awaitingBusyAfterInterruption = false;
       context.reconcileIdleStatus = false;
+      pruneRetainedTextParts(context);
       for (const requestId of context.autoRepliedRequestIds) {
-        context.emittedTerminalRequestIds.add(requestId);
+        rememberTerminalRequestId(context, requestId);
       }
       context.autoRepliedRequestIds.clear();
       applyProviderSessionUpdate(
@@ -1307,6 +1403,7 @@ export function makeOpenCodeAdapter(
       context.activeVariant = undefined;
       context.awaitingBusyAfterInterruption = false;
       context.reconcileIdleStatus = false;
+      pruneRetainedTextParts(context);
       yield* updateProviderSession(
         context,
         { status: "error", lastError: detail },
@@ -1397,7 +1494,7 @@ export function makeOpenCodeAdapter(
             if (message?.info.id === promptAdmission.messageId && message.info.role === "user") {
               promptAdmission.messageObserved = true;
               yield* Deferred.succeed(promptAdmission.messageReceipt, undefined);
-              context.messageRoleById.set(promptAdmission.messageId, "user");
+              rememberMessageRole(context, promptAdmission.messageId, "user");
               context.textPartsByMessageId.delete(promptAdmission.messageId);
             }
           }
@@ -1611,6 +1708,11 @@ export function makeOpenCodeAdapter(
       // one-shot guard, so the call would no-op.
       yield* abortOpenCodeSessionForTeardown(context);
       yield* Scope.close(context.sessionScope, Exit.void);
+      context.textPartsByMessageId.clear();
+      context.messageRoleById.clear();
+      context.resolvedRequestIds.clear();
+      context.emittedTerminalRequestIds.clear();
+      context.relatedSessionIds.clear();
     });
 
     /** Emit content.delta and item.completed events for an assistant text part. */
@@ -1668,7 +1770,7 @@ export function makeOpenCodeAdapter(
     // means that turn used subagents, whether the relation came from a
     // `session.created` event or a later ancestry lookup after reconnect.
     const addRelatedOpenCodeSession = (context: OpenCodeSessionContext, sessionId: string) => {
-      context.relatedSessionIds.add(sessionId);
+      rememberRelatedSessionId(context, sessionId);
       if (context.activeTurnId && context.turnTokenUsage) {
         context.turnTokenUsage.hasSubagents = true;
       }
@@ -1812,7 +1914,7 @@ export function makeOpenCodeAdapter(
         return;
       }
       if (context.activeTurnId === undefined && context.reconcileIdleStatus) {
-        context.resolvedRequestIds.add(event.properties.id);
+        rememberResolvedRequestId(context, event.properties.id);
         return;
       }
       if (event.type === "permission.asked") {
@@ -1823,7 +1925,7 @@ export function makeOpenCodeAdapter(
         if (context.session.runtimeMode === "full-access") {
           // Reply outside the event pump so a slow HTTP response cannot hide
           // progress, terminal replies, or the acknowledgment for Stop.
-          context.resolvedRequestIds.add(request.id);
+          rememberResolvedRequestId(context, request.id);
           context.autoRepliedRequestIds.add(request.id);
           yield* autoReplyFullAccess(context, request, raw).pipe(
             Effect.forkIn(context.sessionScope),
@@ -1860,7 +1962,7 @@ export function makeOpenCodeAdapter(
       context: OpenCodeSessionContext,
       requestId: string,
     ) {
-      context.resolvedRequestIds.add(requestId);
+      rememberResolvedRequestId(context, requestId);
       const retry = context.requestRelationRetries.get(requestId);
       context.requestRelationRetries.delete(requestId);
       if (retry?.fiber) {
@@ -1878,7 +1980,7 @@ export function makeOpenCodeAdapter(
         return;
       }
       if (context.autoRepliedRequestIds.delete(requestId)) {
-        context.emittedTerminalRequestIds.add(requestId);
+        rememberTerminalRequestId(context, requestId);
         return;
       }
       const base = yield* buildEventBase({
@@ -1888,7 +1990,7 @@ export function makeOpenCodeAdapter(
         raw,
       });
       if (context.emittedTerminalRequestIds.has(requestId)) return;
-      context.emittedTerminalRequestIds.add(requestId);
+      rememberTerminalRequestId(context, requestId);
       if (event.type === "permission.replied") {
         const request = context.pendingPermissions.get(requestId);
         context.pendingPermissions.delete(requestId);
@@ -1938,7 +2040,7 @@ export function makeOpenCodeAdapter(
         });
         if (context.emittedTerminalRequestIds.has(request.id)) continue;
         context.pendingPermissions.delete(request.id);
-        context.emittedTerminalRequestIds.add(request.id);
+        rememberTerminalRequestId(context, request.id);
         emitUnsafe({
           ...base,
           type: "request.resolved",
@@ -1956,7 +2058,7 @@ export function makeOpenCodeAdapter(
         });
         if (context.emittedTerminalRequestIds.has(request.id)) continue;
         context.pendingQuestions.delete(request.id);
-        context.emittedTerminalRequestIds.add(request.id);
+        rememberTerminalRequestId(context, request.id);
         emitUnsafe({ ...base, type: "user-input.resolved", payload: { answers: {} } });
       }
     });
@@ -1970,7 +2072,7 @@ export function makeOpenCodeAdapter(
         yield* resolvePendingOpenCodeRequest(context, requestId);
       }
       for (const requestId of context.autoRepliedRequestIds) {
-        context.emittedTerminalRequestIds.add(requestId);
+        rememberTerminalRequestId(context, requestId);
       }
       context.autoRepliedRequestIds.clear();
       yield* closePendingOpenCodeRequests(
@@ -2283,7 +2385,8 @@ export function makeOpenCodeAdapter(
         ((context.activeTurnId === undefined &&
           (context.interruptedTurnId !== undefined || context.reconcileIdleStatus)) ||
           context.awaitingBusyAfterInterruption) &&
-        (event.type === "message.part.delta" ||
+        (event.type === "session.next.compaction.started" ||
+          event.type === "message.part.delta" ||
           event.type === "message.part.updated" ||
           event.type === "todo.updated" ||
           (event.type === "message.updated" && event.properties.info.role === "assistant"));
@@ -2291,6 +2394,28 @@ export function makeOpenCodeAdapter(
         return;
       }
 
+      const startCompaction = (source: "partId" | "nextId", id: string) =>
+        Effect.gen(function* () {
+          const last = context.compaction;
+          if (last && last.turnId === turnId) {
+            if (last[source] === id) return;
+            if (!last.completed && !last[source] && !last.completionId) {
+              last[source] = id;
+              return;
+            }
+          }
+          context.compaction = { turnId, [source]: id };
+          yield* emit({
+            ...(yield* buildEventBase({
+              threadId: context.session.threadId,
+              turnId,
+              itemId: id,
+              raw: event,
+            })),
+            type: "item.started",
+            payload: { itemType: "context_compaction", status: "inProgress" },
+          });
+        });
       switch (event.type) {
         case "session.updated": {
           const title = openCodeEventSessionTitle(event);
@@ -2311,7 +2436,21 @@ export function makeOpenCodeAdapter(
           }
           break;
         }
+        case "session.next.compaction.started":
+          yield* startCompaction("nextId", event.id);
+          break;
+        case "session.next.compaction.ended":
         case "session.compacted": {
+          // Servers may mirror a next event on the legacy feed.
+          const last = context.compaction;
+          if (last && last.turnId === turnId && last.completed) {
+            if (event.id && last.completionId === event.id) break;
+            if (last.completed !== event.type) {
+              delete last.completed;
+              break;
+            }
+          }
+          context.compaction = { ...last, turnId, completed: event.type, completionId: event.id };
           yield* emit({
             ...(yield* buildEventBase({
               threadId: context.session.threadId,
@@ -2321,7 +2460,7 @@ export function makeOpenCodeAdapter(
             type: "thread.state.changed",
             payload: {
               state: "compacted",
-              detail: event,
+              ...(event.type === "session.compacted" ? { detail: event } : {}),
             },
           });
           break;
@@ -2347,7 +2486,7 @@ export function makeOpenCodeAdapter(
               }
             }
           }
-          context.messageRoleById.set(event.properties.info.id, event.properties.info.role);
+          rememberMessageRole(context, event.properties.info.id, event.properties.info.role);
           if (event.properties.info.role === "user") {
             context.textPartsByMessageId.delete(event.properties.info.id);
           }
@@ -2408,9 +2547,16 @@ export function makeOpenCodeAdapter(
         }
 
         case "message.part.delta": {
-          const existingPart = context.textPartsByMessageId
-            .get(event.properties.messageID)
-            ?.get(event.properties.partID);
+          const parts = context.textPartsByMessageId.get(event.properties.messageID);
+          if (parts) {
+            setBoundedMapEntry(
+              context.textPartsByMessageId,
+              event.properties.messageID,
+              parts,
+              MAX_RETAINED_TEXT_PART_MESSAGES,
+            );
+          }
+          const existingPart = parts?.get(event.properties.partID);
           if (existingPart?.text === undefined || event.properties.field !== "text") {
             break;
           }
@@ -2430,6 +2576,7 @@ export function makeOpenCodeAdapter(
           }
           existingPart.emittedText = nextText;
           existingPart.text = nextText;
+          pruneRetainedTextParts(context, event.properties.messageID);
           yield* emit({
             ...(yield* buildEventBase({
               threadId: context.session.threadId,
@@ -2448,6 +2595,10 @@ export function makeOpenCodeAdapter(
 
         case "message.part.updated": {
           const part = event.properties.part;
+          if (part.type === "compaction") {
+            yield* startCompaction("partId", part.id);
+            break;
+          }
           const messageRole = messageRoleForPart(context, part);
 
           if (turnId && part.type === "step-finish" && context.turnTokenUsage) {
@@ -2676,6 +2827,9 @@ export function makeOpenCodeAdapter(
           context.activeAgent = undefined;
           context.activeVariant = undefined;
           context.reconcileIdleStatus = false;
+          if (activeTurnId) {
+            pruneRetainedTextParts(context);
+          }
           yield* schedulePendingRequestRecovery(context);
           yield* updateProviderSession(
             context,
@@ -2973,7 +3127,11 @@ export function makeOpenCodeAdapter(
                 openCodeSession: resolved.openCodeSession,
                 created: resolved.created,
               };
-            }).pipe(Effect.provideService(Scope.Scope, sessionScope)),
+            }).pipe(
+              Effect.provideService(Scope.Scope, sessionScope),
+              // An interrupted fiber never reaches the check below.
+              Effect.onInterrupt(() => Scope.close(sessionScope, Exit.void).pipe(Effect.ignore)),
+            ),
           );
           if (Exit.isFailure(startedExit)) {
             yield* Scope.close(sessionScope, Exit.void).pipe(Effect.ignore);
@@ -3549,6 +3707,7 @@ export function makeOpenCodeAdapter(
     const compactThread = Effect.fn("compactThread")(function* (
       threadId: ThreadId,
       requestedModelSelection?: ProviderSendTurnInput["modelSelection"],
+      beforeDispatch?: Effect.Effect<boolean>,
     ) {
       const context = yield* ensureSessionContext(sessions, threadId);
       yield* awaitOpenCodeContextReady(context);
@@ -3594,6 +3753,16 @@ export function makeOpenCodeAdapter(
               { signal },
             ),
           ).pipe(
+            Effect.when(beforeDispatch ?? Effect.succeed(true)),
+            Effect.filterOrFail(
+              Option.isSome,
+              () =>
+                new ProviderAdapterRequestError({
+                  provider: PROVIDER,
+                  method: "session.summarize",
+                  detail: "OpenCode compaction is no longer authorized.",
+                }),
+            ),
             Effect.timeout("10 minutes"),
             Effect.catchTags({
               OpenCodeRuntimeError: (cause) => Effect.fail(toRequestError(cause)),
@@ -3862,7 +4031,7 @@ export function makeOpenCodeAdapter(
     });
 
     const stopSession: OpenCodeAdapterShape["stopSession"] = Effect.fn("stopSession")(
-      function* (threadId) {
+      function* (threadId, reason) {
         const context = sessions.get(threadId);
         if (!context) {
           return yield* new ProviderAdapterSessionNotFoundError({
@@ -3882,6 +4051,7 @@ export function makeOpenCodeAdapter(
             reason: "Session stopped.",
             recoverable: false,
             exitKind: "graceful",
+            ...(reason === "rotation" ? { forRotation: true as const } : {}),
           },
         });
       },
@@ -3948,7 +4118,7 @@ export function makeOpenCodeAdapter(
               .slice(0, targetMessageIndex + 1)
               .findLast((entry) => entry.info.role === "user") ?? entries[targetMessageIndex]!;
           // Native revert also rewrites workspace files. Fork only the retained
-          // conversation so T3 alone decides whether filesystem changes survive.
+          // conversation so Control Plane alone decides whether filesystem changes survive.
           const fork = yield* runOpenCodeSdk("session.fork", () =>
             context.client.session.fork({
               sessionID: context.openCodeSessionId,

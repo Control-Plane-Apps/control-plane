@@ -2,7 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type {
   DesktopHostTelemetrySnapshot,
   ResourceMonitorSnapshotEvent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -110,6 +110,28 @@ describe("ProcessDiagnostics", () => {
       expect(diagnostics.processes[0]?.startTimeMs).toBe(2_000);
       expect(diagnostics.processes[0]?.cpuPercent).toBe(1.5);
       expect(diagnostics.processes[0]?.rssBytes).toBe(2_048);
+    }),
+  );
+
+  it.effect("refuses pid 1, 0 and -1, which signal init, our group or every process", () =>
+    Effect.gen(function* () {
+      const telemetryLayer = makeTelemetryLayer(makeNativeSnapshot([]));
+      const layer = ProcessDiagnostics.layer.pipe(Layer.provide(telemetryLayer));
+
+      for (const pid of [1, 0, -1]) {
+        const result = yield* Effect.service(ProcessDiagnostics.ProcessDiagnostics).pipe(
+          Effect.flatMap((processDiagnostics) =>
+            processDiagnostics.signal({ pid, startTimeMs: 2_000, signal: "SIGKILL" }),
+          ),
+          Effect.provide(layer),
+        );
+        expect(result).toEqual({
+          pid,
+          signal: "SIGKILL",
+          signaled: false,
+          message: Option.some(`Refusing to signal pid ${pid}.`),
+        });
+      }
     }),
   );
 

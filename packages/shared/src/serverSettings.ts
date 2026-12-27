@@ -10,7 +10,7 @@ import {
   type ServerProvider,
   ServerSettings,
   type ServerSettingsPatch,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
@@ -425,6 +425,9 @@ export function applyServerSettingsPatch(
             usagePriceOverridesPatch,
           ),
         }
+      : {}),
+    ...(patch.statusModelSelection !== undefined
+      ? { statusModelSelection: patch.statusModelSelection }
       : {}),
     ...(patch.sourceControlWriterModelSelection !== undefined
       ? { sourceControlWriterModelSelection: patch.sourceControlWriterModelSelection }

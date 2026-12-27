@@ -1,10 +1,10 @@
-import { ProjectId } from "@t3tools/contracts";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+import { ProjectId } from "@cp/contracts";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   projectScriptRuntimeEnv,
   resolveProjectScripts,
   setupProjectScript,
-} from "@t3tools/shared/projectScripts";
+} from "@cp/shared/projectScripts";
 import * as NodeCrypto from "node:crypto";
 
 import * as Clock from "effect/Clock";
@@ -195,10 +195,8 @@ export const make = Effect.gen(function* () {
   const projectionSnapshotQuery = yield* ProjectionSnapshotQuery.ProjectionSnapshotQuery;
   const terminalManager = yield* TerminalManager.TerminalManager;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
-  const completionShell = resolveCompletionShell(
-    yield* HostProcessPlatform,
-    yield* HostProcessEnvironment,
-  );
+  const env = yield* HostProcessEnvironment;
+  const completionShell = resolveCompletionShell(yield* HostProcessPlatform, env);
 
   /**
    * Watches the setup terminal for the completion sentinel. Terminal output is
@@ -344,6 +342,7 @@ export const make = Effect.gen(function* () {
       } as const;
     }
 
+    const command = script.command;
     const terminalId = input.preferredTerminalId ?? `setup-${script.id}`;
     const cwd = input.worktreePath;
     const env = projectScriptRuntimeEnv({
@@ -354,12 +353,8 @@ export const make = Effect.gen(function* () {
     const completionToken = observe ? NodeCrypto.randomUUID().replaceAll("-", "") : null;
     const commandLine =
       observe && completionToken
-        ? wrapCommandForCompletion(
-            script.command,
-            completionShell,
-            completionSentinel(completionToken),
-          )
-        : script.command;
+        ? wrapCommandForCompletion(command, completionShell, completionSentinel(completionToken))
+        : command;
 
     yield* terminalManager
       .open({

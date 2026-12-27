@@ -9,7 +9,7 @@ import {
   type AgentPlacementMode,
   type AgentPlacementSettings,
   type AgentPlacementSettingsPatch,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 export const isAgentPlacementMode = Schema.is(AgentPlacementModeSchema);

@@ -11,7 +11,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 
 import { resolveWebIconOverrides } from "../../../scripts/lib/release-brand-assets.ts";
 import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-executable-imports.ts";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { resolveSpawnCommand } from "@cp/shared/shell";
 import {
   ServerCliBuildAssetMissingError,
   ServerCliCommandExitError,

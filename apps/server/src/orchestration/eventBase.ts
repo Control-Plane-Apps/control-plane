@@ -1,4 +1,4 @@
-import { EventId, type OrchestrationCommand, type OrchestrationEvent } from "@t3tools/contracts";
+import { EventId, type OrchestrationCommand, type OrchestrationEvent } from "@cp/contracts";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
 import type * as PlatformError from "effect/PlatformError";

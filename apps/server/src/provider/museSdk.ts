@@ -6,7 +6,7 @@ import {
   type ProcessExit,
   type SpawnedMspConnection,
 } from "@muse-code/sdk";
-import type { RuntimeMode } from "@t3tools/contracts";
+import type { RuntimeMode } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
 export interface MuseSdkHost {
@@ -73,7 +73,7 @@ export function museServeArgs(
   return args;
 }
 
-/** What T3 sends in MSP `initialize`; only full hosts ask for session MCP servers. */
+/** What Control Plane sends in MSP `initialize`; only full hosts ask for session MCP servers. */
 export function museInitializeParams(readOnly = false) {
   return {
     clientInfo: { name: "control_plane", title: "Control Plane", version: "1" },

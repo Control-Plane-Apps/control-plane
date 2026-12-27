@@ -6,7 +6,7 @@ import {
   QUOTE_REPLY_SELF_LABEL,
   quoteReplyFirstLine,
   quoteReplyText,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 

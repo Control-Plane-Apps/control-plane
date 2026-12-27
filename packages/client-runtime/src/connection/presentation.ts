@@ -1,4 +1,4 @@
-import type { ServerConfig } from "@t3tools/contracts";
+import type { ServerConfig } from "@cp/contracts";
 import * as Option from "effect/Option";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
@@ -17,6 +17,8 @@ export interface EnvironmentConnectionPresentation {
   readonly phase: EnvironmentConnectionPhase;
   readonly error: string | null;
   readonly traceId: string | null;
+  /** The device's sign-in expired or was revoked: offer pairing, not a retry. */
+  readonly signInEnded?: true;
 }
 
 export interface EnvironmentPresentation {
@@ -28,6 +30,19 @@ export interface EnvironmentPresentation {
 export function presentConnectionState(
   state: SupervisorConnectionState,
 ): EnvironmentConnectionPresentation {
+  // Kept while the app checks again, so "Pair again" does not blink away on
+  // every return to the app.
+  if (
+    state.lastFailure?.reason === "sign-in-ended" &&
+    (state.phase === "blocked" || state.phase === "connecting")
+  ) {
+    return {
+      phase: "error",
+      error: state.lastFailure.message,
+      traceId: state.lastFailure.traceId ?? null,
+      signInEnded: true,
+    };
+  }
   switch (state.phase) {
     case "available":
       return { phase: "available", error: null, traceId: null };
@@ -73,6 +88,7 @@ export function connectionStatusText(connection: EnvironmentConnectionPresentati
     case "unsupported":
       return "Client not supported";
     case "error":
+      if (connection.signInEnded) return connection.error ?? "Sign-in ended";
       return connection.error
         ? `Connection failed. Reason: ${connection.error}`
         : "Connection failed";

@@ -1,4 +1,5 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import { finishDecisionDelivery } from "./decision-delivery";
+import type { EnvironmentId } from "@cp/contracts";
 
 import { appAtomRegistry } from "./atom-registry";
 import { threadOutboxManager } from "./thread-outbox";
@@ -14,6 +15,9 @@ import {
 async function cleanUpRemovedMessages(
   removedMessages: ReadonlyArray<QueuedThreadMessage>,
 ): Promise<void> {
+  // Acknowledged deliveries have already settled. Other durable removals
+  // (rejection, edit, cancellation or unlink) release the exact pending answer.
+  for (const removed of removedMessages) finishDecisionDelivery(removed, false);
   const attachments = removedMessages.flatMap((message) => message.attachments);
   const removedCreations = removedMessages.filter((message) => message.creation !== undefined);
   if (removedCreations.length === 0) {

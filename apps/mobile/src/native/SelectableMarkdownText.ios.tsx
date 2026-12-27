@@ -1,8 +1,9 @@
 import {
   SelectableMarkdownText as T3SelectableMarkdownText,
   type SelectableMarkdownTextProps,
-} from "@t3tools/mobile-markdown-text/renderer";
+} from "@cp/mobile-markdown-text/renderer";
 
+import { MarkdownWithQuoteCopy } from "./MarkdownQuotes";
 import { ThreadPullRequestMarkdown } from "./ThreadPullRequestMarkdown.ios";
 import { highlightCodeSnippet } from "../features/review/shikiReviewHighlighter";
 
@@ -17,7 +18,7 @@ export type {
   MarkdownImageRequest,
   NativeMarkdownTextStyle,
   SelectableMarkdownSkill,
-} from "@t3tools/mobile-markdown-text/types";
+} from "@cp/mobile-markdown-text/types";
 
 export function hasNativeSelectableMarkdownText(): boolean {
   return true;
@@ -25,7 +26,14 @@ export function hasNativeSelectableMarkdownText(): boolean {
 
 export function SelectableMarkdownText(props: MobileSelectableMarkdownTextProps) {
   const renderMarkdown = (markdown: string) => (
-    <T3SelectableMarkdownText {...props} markdown={markdown} highlightCode={highlightCodeSnippet} />
+    <MarkdownWithQuoteCopy
+      markdown={markdown}
+      preserveSoftBreaks={props.preserveSoftBreaks}
+      tintColor={props.textStyle.mutedColor}
+      renderMarkdown={(part) => (
+        <T3SelectableMarkdownText {...props} markdown={part} highlightCode={highlightCodeSnippet} />
+      )}
+    />
   );
   return props.pullRequestUrl !== undefined && props.onLinkPress ? (
     <ThreadPullRequestMarkdown

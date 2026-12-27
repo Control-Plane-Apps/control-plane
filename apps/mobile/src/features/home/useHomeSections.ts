@@ -3,13 +3,13 @@ import { useProjectThreadPartition } from "./useProjectThreadPartition";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   type EnvironmentId,
   resolveEnvironmentMachineKind,
   type ServerConfig,
   type SidebarProjectGroupingMode,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { AsyncResult } from "effect/unstable/reactivity";
 import { useCallback, useEffect, useMemo, useState } from "react";
 

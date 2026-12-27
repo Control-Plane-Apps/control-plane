@@ -3,13 +3,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NetService from "@t3tools/shared/Net";
+import * as NetService from "@cp/shared/Net";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
   HostProcessWorkingDirectory,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -63,7 +63,7 @@ function mockProcess(exit: number | PlatformError.PlatformError) {
 
 const devServerInput = {
   mode: "dev:server",
-  t3Home: "/tmp/t3code-dev-runner",
+  t3Home: "/tmp/cp-dev-runner",
   browser: undefined,
   autoBootstrapProjectFromCwd: undefined,
   logWebSocketEvents: undefined,
@@ -82,7 +82,7 @@ it.layer(
     // The implicit dev home derives from the user's home; never the real one here.
     Layer.succeed(
       HostProcessHomeDirectory,
-      NodePath.join(NodeOS.tmpdir(), "t3-devrunner-empty-home"),
+      NodePath.join(NodeOS.tmpdir(), "cp-devrunner-empty-home"),
     ),
   ),
 )("dev-runner", (it) => {
@@ -105,7 +105,7 @@ it.layer(
       Effect.sync(() => {
         assert.deepStrictEqual(getDevRunnerModeArgs("dev:desktop"), [
           "run",
-          "--filter=@t3tools/desktop",
+          "--filter=@cp/desktop",
           "dev",
         ]);
       }),
@@ -115,8 +115,8 @@ it.layer(
       Effect.sync(() => {
         assert.deepStrictEqual(getDevRunnerModeArgs("dev"), [
           "run",
-          "--filter=@t3tools/contracts",
-          "--filter=@t3tools/web",
+          "--filter=@cp/contracts",
+          "--filter=@cp/web",
           "--filter=t3",
           "--parallel",
           "dev",
@@ -391,6 +391,13 @@ it.layer(
         const env = yield* createDevRunnerEnv({
           mode: "dev:desktop",
           baseEnv: {
+            CP_PORT: "9999",
+            CP_HOST: "inherited",
+            CP_NO_BROWSER: "1",
+            CP_SERVICE_LAUNCHER_CONTEXT: "stale",
+            CP_BOOT_SERVICE_UNIT: "stale",
+            CP_BUNDLED_DEV: "0",
+            CP_UNRELATED: "keep",
             T3CODE_PORT: "13773",
             T3CODE_MODE: "web",
             T3CODE_NO_BROWSER: "0",
@@ -415,6 +422,13 @@ it.layer(
         assert.equal(env.HOST, "127.0.0.1");
         assert.equal(env.T3CODE_PORT, "4222");
         assert.equal(env.VITE_HTTP_URL, "http://127.0.0.1:4222");
+        assert.equal(env.CP_PORT, "4222");
+        assert.equal(env.CP_HOST, undefined);
+        assert.equal(env.CP_NO_BROWSER, undefined);
+        assert.equal(env.CP_SERVICE_LAUNCHER_CONTEXT, undefined);
+        assert.equal(env.CP_BOOT_SERVICE_UNIT, undefined);
+        assert.equal(env.T3CODE_BUNDLED_DEV, "0");
+        assert.equal(env.CP_UNRELATED, "keep");
         assert.equal(env.T3CODE_MODE, undefined);
         assert.equal(env.T3CODE_NO_BROWSER, undefined);
         assert.equal(env.T3CODE_HOST, undefined);
@@ -1322,7 +1336,7 @@ it.layer(
     describe("t3 home precedence", () => {
       const makeWorktree = Effect.acquireRelease(
         Effect.sync(() => {
-          const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-devrunner-"));
+          const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-devrunner-"));
           NodeFS.writeFileSync(
             NodePath.join(root, ".git"),
             "gitdir: /elsewhere/.git/worktrees/x\n",
@@ -1431,12 +1445,17 @@ it.layer(
           const env = yield* spawnedEnv({
             t3Home: undefined,
             cwd: root,
-            ambient: { CPLANE_HOME: "/home/user/.cplane", T3CODE_HOME: "/home/user/.t3" },
+            ambient: {
+              CP_HOME: "/home/user/.cp",
+              CPLANE_HOME: "/home/user/.cplane",
+              T3CODE_HOME: "/home/user/.t3",
+            },
           });
           assert.equal(env?.T3CODE_HOME, path.join(path.resolve(root), ".cplane"));
           // The child resolves CPLANE_HOME first, so an inherited one would
           // outrank the home chosen here.
           assert.notProperty(env, "CPLANE_HOME");
+          assert.notProperty(env, "CP_HOME");
         }).pipe(Effect.scoped),
       );
 
@@ -1446,10 +1465,15 @@ it.layer(
           const env = yield* spawnedEnv({
             t3Home: undefined,
             cwd: NodeOS.tmpdir(),
-            ambient: { CPLANE_HOME: "/home/user/.cplane", T3CODE_HOME: "/home/user/.t3" },
+            ambient: {
+              CP_HOME: "/home/user/.cp",
+              CPLANE_HOME: "/home/user/.cplane",
+              T3CODE_HOME: "/home/user/.t3",
+            },
           });
           assert.equal(env?.T3CODE_HOME, path.resolve("/home/user/.cplane"));
           assert.notProperty(env, "CPLANE_HOME");
+          assert.notProperty(env, "CP_HOME");
         }),
       );
 

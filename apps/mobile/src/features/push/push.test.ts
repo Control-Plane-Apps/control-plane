@@ -56,7 +56,7 @@ describe("Control Plane push routing", () => {
   it("a tap on a question opens Status; background actions do nothing in JS", () => {
     expect(routeForPushResponse(question, DEFAULT)).toEqual({
       kind: "link",
-      path: "/projects/env-1/project-1/status",
+      path: "/projects/env-1/project-1/status?statusId=payments-retry&openedAt=2026-11-13T16%3A40%3A00.000Z",
     });
     expect(routeForPushResponse(question, "cp.answer")).toEqual({ kind: "none" });
     expect(routeForPushResponse(question, "cp.snooze")).toEqual({ kind: "none" });

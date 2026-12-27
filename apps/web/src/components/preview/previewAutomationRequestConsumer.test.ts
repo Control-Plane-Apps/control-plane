@@ -5,7 +5,7 @@ import {
   type PreviewAutomationStreamEvent,
   PreviewTabId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/unstable/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 

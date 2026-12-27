@@ -15,7 +15,7 @@ import {
   PUSH_DEVICES_ROUTE_PATH,
   PushActionRequest,
   PushDeviceRegistration,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";

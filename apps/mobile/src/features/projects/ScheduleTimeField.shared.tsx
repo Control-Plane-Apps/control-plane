@@ -1,5 +1,5 @@
 import { DateTimePicker } from "@expo/ui/community/datetime-picker";
-import { formatScheduleClock } from "@t3tools/client-runtime/state/schedules";
+import { formatScheduleClock } from "@cp/client-runtime/state/schedules";
 import { useState } from "react";
 import { Platform, Pressable, View } from "react-native";
 

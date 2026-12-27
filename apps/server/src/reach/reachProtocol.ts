@@ -5,21 +5,24 @@
  *
  * @module reachProtocol
  */
-import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@t3tools/contracts";
+import { AssistantNeedsYouReplyInput, ProjectStatus, StatusAgentTitles } from "@cp/contracts";
 import * as Schema from "effect/Schema";
-import { NonNegativeInt } from "@t3tools/contracts";
+import { NonNegativeInt, ProjectId, ThreadId } from "@cp/contracts";
 
 export { REACH_ROUTE_PATH } from "../agentMachines/AgentMachineClient.ts";
 
 class ReachOpError extends Schema.TaggedError<ReachOpError>()("ReachOpError", {
   detail: Schema.String,
+  unsent: Schema.optionalKey(Schema.Literal(true)),
 }) {
   override get message(): string {
     return this.detail;
   }
 }
 
-export const opFailed = (detail: string) => new ReachOpError({ detail });
+/** `unsent`: the operation was refused before anything was delivered, so it may be repeated. */
+export const opFailed = (detail: string, unsent = false) =>
+  new ReachOpError({ detail, ...(unsent ? { unsent: true } : {}) });
 
 /** Who on the calling server makes the call. A claim made by a holder of an operate token. */
 export const ReachCaller = Schema.Struct({
@@ -36,12 +39,18 @@ export const ReachOp = Schema.Literals([
   "agent.peers",
   "agent.peerRelay",
   "agent.routeCheck",
+  "agent.bindReturn",
+  "agent.movedPeers",
   "overview",
   "ask",
   "results",
   "status.list",
   "status.reply",
+  "status.hold",
   "status.action",
+  "status.history",
+  "status.move",
+  "status.submit",
   "status.set",
   "status.setNonDecision",
   "thread.find",
@@ -107,7 +116,12 @@ export type ReachRequest = typeof ReachRequest.Type;
 
 export const ReachResponse = Schema.Union([
   Schema.Struct({ ok: Schema.Literal(true), result: Schema.Unknown }),
-  Schema.Struct({ ok: Schema.Literal(false), error: Schema.String }),
+  Schema.Struct({
+    ok: Schema.Literal(false),
+    error: Schema.String,
+    /** Nothing was delivered. Absent from servers before 0.0.142: treat as uncertain. */
+    unsent: Schema.optionalKey(Schema.Literal(true)),
+  }),
 ]);
 export type ReachResponse = typeof ReachResponse.Type;
 
@@ -130,7 +144,14 @@ export const DescribeResult = Schema.Struct({
   environmentId: Schema.String,
   label: Schema.String,
   /** The live global Assistant here, or null. */
-  assistant: Schema.NullOr(Schema.Struct({ threadId: Schema.String, projectId: Schema.String })),
+  assistant: Schema.NullOr(
+    Schema.Struct({
+      threadId: Schema.String,
+      projectId: Schema.String,
+      /** When that Assistant's Project was created; absent from older builds. */
+      createdAt: Schema.optional(Schema.String),
+    }),
+  ),
   /** Environment ids of the machines it has linked; absent from older builds. */
   linked: Schema.optional(Schema.Array(Schema.String)),
   /**
@@ -181,6 +202,15 @@ export const ResultsResult = Schema.Struct({
 export type ResultsResult = typeof ResultsResult.Type;
 
 export const StatusReplyInput = AssistantNeedsYouReplyInput;
+export const StatusHoldInput = Schema.Struct({
+  environmentId: Schema.String,
+  projectId: ProjectId,
+  coordinatorThreadId: ThreadId,
+  statusId: Schema.String,
+  openedAt: Schema.String,
+});
+export type StatusHoldInput = typeof StatusHoldInput.Type;
+export const StatusHoldResult = Schema.Struct({ recorded: Schema.Boolean });
 
 export const ProjectInput = Schema.Struct({ projectId: Schema.String });
 
@@ -197,6 +227,7 @@ export const ThreadFindResult = Schema.Struct({
 });
 
 export const ThreadSendInput = Schema.Struct({
+  replyPath: Schema.optionalKey(Schema.Array(ThreadId)),
   threadId: Schema.String,
   message: Schema.String,
 });
@@ -226,6 +257,7 @@ export const OverviewProject = Schema.Struct({
   coordinatorThreadId: Schema.String,
   coordinatorPhase: Schema.String,
   statuses: Schema.optional(Schema.Array(ProjectStatus)),
+  failedAnswerIds: Schema.optionalKey(Schema.Array(Schema.String)),
   agentTitles: Schema.optional(StatusAgentTitles),
   needsYou: Schema.Array(
     Schema.Struct({
@@ -285,11 +317,17 @@ export const REACH_VERIFIED_OPS: ReadonlySet<string> = new Set([
   "agent.peers",
   "agent.peerRelay",
   "agent.routeCheck",
+  "agent.bindReturn",
+  "agent.movedPeers",
   "ask",
   "status.set",
   "status.setNonDecision",
   "status.reply",
+  "status.hold",
   "status.action",
+  "status.history",
+  "status.move",
+  "status.submit",
   "thread.send",
   "assistant.note",
   "task.deliver",

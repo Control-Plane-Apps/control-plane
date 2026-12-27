@@ -1,11 +1,11 @@
-import { formatTaskTime } from "@t3tools/client-runtime/state/projects";
-import { localTaskDate } from "@t3tools/contracts";
-import { dueTaskReminders } from "@t3tools/shared/taskReminders";
+import { formatTaskTime } from "@cp/client-runtime/state/projects";
+import { localTaskDate } from "@cp/contracts";
+import { dueTaskReminders } from "@cp/shared/taskReminders";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
-import { hasDesktopNotifications } from "../../threadNotifications";
+import { desktopNotificationIcon, hasDesktopNotifications } from "../../threadNotifications";
 import { useTasks } from "../../state/tasks";
 import { toastManager } from "../ui/toast";
 
@@ -66,9 +66,11 @@ export function TaskReminderCoordinator() {
           Notification.permission === "granted"
         ) {
           try {
+            const icon = desktopNotificationIcon();
             const notification = new Notification(task.title, {
               body: description,
               tag: `task:${task.id}`,
+              ...(icon ? { icon } : {}),
             });
             notification.addEventListener("click", () => {
               notification.close();

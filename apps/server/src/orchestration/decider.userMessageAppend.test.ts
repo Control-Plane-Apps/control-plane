@@ -8,7 +8,7 @@ import {
   ProviderInstanceId,
   statusQuestionMessageId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
 import { decideOrchestrationCommand } from "./decider.ts";

@@ -1,4 +1,4 @@
-import { CheckpointRef, ProjectId, ThreadId, TurnId } from "@t3tools/contracts";
+import { CheckpointRef, ProjectId, ThreadId, TurnId } from "@cp/contracts";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -92,6 +92,7 @@ describe("CheckpointDiffQuery.layer", () => {
             getEventReplayStats: () => Effect.die("unused"),
             getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
             getProjectShells: () => Effect.die("unused"),
+            getProjectRepositories: () => Effect.die("unused"),
             getProjectShellById: () => Effect.succeed(Option.none()),
             getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
             getImportedAgentSessionSources: () => Effect.die("unused"),
@@ -210,6 +211,7 @@ describe("CheckpointDiffQuery.layer", () => {
             getEventReplayStats: () => Effect.die("unused"),
             getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
             getProjectShells: () => Effect.die("unused"),
+            getProjectRepositories: () => Effect.die("unused"),
             getProjectShellById: () => Effect.succeed(Option.none()),
             getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
             getImportedAgentSessionSources: () => Effect.die("unused"),
@@ -303,6 +305,7 @@ describe("CheckpointDiffQuery.layer", () => {
             getEventReplayStats: () => Effect.die("unused"),
             getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
             getProjectShells: () => Effect.die("unused"),
+            getProjectRepositories: () => Effect.die("unused"),
             getProjectShellById: () => Effect.succeed(Option.none()),
             getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
             getImportedAgentSessionSources: () => Effect.die("unused"),
@@ -381,6 +384,7 @@ describe("CheckpointDiffQuery.layer", () => {
             getEventReplayStats: () => Effect.die("unused"),
             getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
             getProjectShells: () => Effect.die("unused"),
+            getProjectRepositories: () => Effect.die("unused"),
             getProjectShellById: () => Effect.succeed(Option.none()),
             getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
             getImportedAgentSessionSources: () => Effect.die("unused"),
@@ -444,6 +448,7 @@ describe("CheckpointDiffQuery.layer", () => {
             getEventReplayStats: () => Effect.die("unused"),
             getActiveProjectByWorkspaceRoot: () => Effect.succeed(Option.none()),
             getProjectShells: () => Effect.die("unused"),
+            getProjectRepositories: () => Effect.die("unused"),
             getProjectShellById: () => Effect.succeed(Option.none()),
             getFirstActiveThreadIdByProjectId: () => Effect.succeed(Option.none()),
             getImportedAgentSessionSources: () => Effect.die("unused"),

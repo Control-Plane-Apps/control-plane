@@ -1,6 +1,6 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { resolveThreadReferenceCopyTarget } from "@t3tools/shared/threadReference";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
+import { resolveThreadReferenceCopyTarget } from "@cp/shared/threadReference";
 import {
   createContext,
   use,

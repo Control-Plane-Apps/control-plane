@@ -11,7 +11,7 @@ import {
   AuthOrchestrationReadScope,
   type AgentMachinePairingInput,
   type AgentMachinePairingResult,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 

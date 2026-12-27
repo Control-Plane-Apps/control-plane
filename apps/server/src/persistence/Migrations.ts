@@ -76,6 +76,24 @@ import Migration0061 from "./Migrations/061_ProjectCheckoutFenceOwner.ts";
 import Migration0063 from "./Migrations/063_ProjectStatusKinds.ts";
 import Migration0062 from "./Migrations/062_ProjectionProjectMark.ts";
 import Migration0064 from "./Migrations/064_ThreadWindowAndRequestIndexes.ts";
+import Migration0065 from "./Migrations/065_ProviderSessionRotation.ts";
+import Migration0067 from "./Migrations/067_ManagerPhases.ts";
+import Migration0066 from "./Migrations/066_AgentAdmission.ts";
+import Migration0070 from "./Migrations/070_WorkerReturnRoutes.ts";
+import Migration0071 from "./Migrations/071_ManagerPhaseCompatibility.ts";
+import Migration0072 from "./Migrations/072_ManagerPhaseClaims.ts";
+import Migration0073 from "./Migrations/073_OfficeAdmission.ts";
+import Migration0075 from "./Migrations/075_LinkedBacklog.ts";
+import Migration0074 from "./Migrations/074_AgentPhaseDemand.ts";
+import Migration0076 from "./Migrations/076_QueryIndexes.ts";
+import Migration0077 from "./Migrations/077_DatabaseRetention.ts";
+import Migration0079 from "./Migrations/079_QuietThread.ts";
+import Migration0080 from "./Migrations/080_ManagerPhaseReceipts.ts";
+import Migration0081 from "./Migrations/081_RestartLineage.ts";
+import Migration0082 from "./Migrations/082_RestartAttempts.ts";
+import Migration0083 from "./Migrations/083_StatusUpdates.ts";
+import Migration0084 from "./Migrations/084_RetentionEventIndex.ts";
+import Migration0078 from "./Migrations/078_ProjectionThreadsCreatedBy.ts";
 
 /**
  * Migration loader with all migrations defined inline.
@@ -152,6 +170,24 @@ const migrationEntries = [
   [62, "ProjectionProjectMark", Migration0062],
   [63, "ProjectStatusKinds", Migration0063],
   [64, "ThreadWindowAndRequestIndexes", Migration0064],
+  [65, "ProviderSessionRotation", Migration0065],
+  [66, "AgentAdmission", Migration0066],
+  [67, "ManagerPhases", Migration0067],
+  [70, "WorkerReturnRoutes", Migration0070],
+  [71, "ManagerPhaseCompatibility", Migration0071],
+  [72, "ManagerPhaseClaims", Migration0072],
+  [73, "OfficeAdmission", Migration0073],
+  [74, "AgentPhaseDemand", Migration0074],
+  [75, "LinkedBacklog", Migration0075],
+  [76, "QueryIndexes", Migration0076],
+  [77, "DatabaseRetention", Migration0077],
+  [78, "ProjectionThreadsCreatedBy", Migration0078],
+  [79, "QuietThread", Migration0079],
+  [80, "ManagerPhaseReceipts", Migration0080],
+  [81, "RestartLineage", Migration0081],
+  [82, "RestartAttempts", Migration0082],
+  [83, "StatusUpdates", Migration0083],
+  [84, "RetentionEventIndex", Migration0084],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

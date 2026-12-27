@@ -1,6 +1,5 @@
-import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import { resolveSidebarThreadStatus } from "@cp/client-runtime/state/thread-status";
 import {
-  isStatusDecisionButtonBody,
   isAutoAcceptArmed,
   parseStatusReply,
   recommendedAnswerLabel,
@@ -15,7 +14,7 @@ import {
   type OrchestrationThreadShell,
   type ProjectStatus,
   type ProjectStatusDecision,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { formatElapsedDurationLabel } from "../../timestampFormat";
 
@@ -133,7 +132,7 @@ export function formatStatusAge(updatedAt: string, nowMs: number): string {
   return `${label} ago`;
 }
 
-export { isStatusStale } from "@t3tools/contracts";
+export { isStatusStale } from "@cp/contracts";
 
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
@@ -215,7 +214,7 @@ export function canToggleAutoAccept(
 
 export type LiveAgentTone = "working" | "attention" | "idle";
 
-export { describeRemoteAgent } from "@t3tools/client-runtime/state/assistants";
+export { describeRemoteAgent } from "@cp/client-runtime/state/assistants";
 
 type LiveAgentShell = Pick<
   OrchestrationThreadShell,
@@ -267,7 +266,7 @@ export function describeLiveAgent(shell: LiveAgentShell | null, nowMs: number) {
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
 
 // Shared with the server, which sends the same answer from an iPhone notification.
-export { recommendationReplyText } from "@t3tools/contracts";
+export { recommendationReplyText } from "@cp/contracts";
 
 /** `<statusId>@<revision>`: one version of one workstream's question. */
 export function recommendationKey(
@@ -277,7 +276,7 @@ export function recommendationKey(
   return `${status.id}@${Date.parse(decision.openedAt)}`;
 }
 
-/** Keys of versioned button replies to the current decisions among a thread's user messages. */
+/** Keys of all versioned replies to the current decisions among a thread's user messages. */
 export function sentRecommendationKeys(
   messages: ReadonlyArray<{ readonly role: string; readonly text: string }>,
   statuses: ReadonlyArray<Pick<ProjectStatus, "id" | "decision">>,
@@ -289,11 +288,7 @@ export function sentRecommendationKeys(
     const reply = parseStatusReply(message.text);
     if (reply?.statusId === undefined) continue;
     const decision = decisions.get(reply.statusId);
-    if (
-      decision &&
-      reply.revision === Date.parse(decision.openedAt) &&
-      isStatusDecisionButtonBody(reply.body, decision)
-    ) {
+    if (decision && reply.revision === Date.parse(decision.openedAt)) {
       keys.add(`${reply.statusId}@${reply.revision}`);
     }
   }
@@ -309,7 +304,7 @@ export function decisionKey(
 }
 
 /**
- * Whether this decision's "Go with recommendation" is waiting in the composer
+ * Whether any answer to this decision is waiting in the composer
  * queue. Matched by workstream id and question version, so a removed,
  * restored or failed message frees the button again.
  */
@@ -321,16 +316,12 @@ export function isRecommendationQueued(
   if (decision === undefined || decision.answeredAt !== undefined) return false;
   return queue.some(({ prompt }) => {
     const reply = parseStatusReply(prompt);
-    return (
-      reply?.statusId === status.id &&
-      reply.revision === Date.parse(decision.openedAt) &&
-      isStatusDecisionButtonBody(reply.body, decision)
-    );
+    return reply?.statusId === status.id && reply.revision === Date.parse(decision.openedAt);
   });
 }
 
 /**
- * Whether "Go with recommendation" is on its way for the decision as it
+ * Whether an answer is on its way for the decision as it
  * stands: queued, or already in the thread while the server has not marked
  * the decision answered yet.
  */

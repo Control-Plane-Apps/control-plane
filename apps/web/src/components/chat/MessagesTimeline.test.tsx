@@ -8,7 +8,7 @@ import {
   ThreadId,
   TurnId,
   type ComposerContextRecord,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { act, createRef, useLayoutEffect, type ReactNode, type Ref } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { create, type ReactTestRenderer } from "react-test-renderer";
@@ -280,7 +280,7 @@ function buildSnapShotTimelineEntry(previewUrl?: string) {
             kind: "snap-shot" as const,
             capturedAt: "2026-03-17T19:12:28.000Z",
             appName: "Terminal",
-            windowTitle: "t3code — Tests",
+            windowTitle: "CP tests",
             appIconDataUrl: "data:image/png;base64,aWNvbg==",
           },
         },
@@ -747,7 +747,7 @@ describe("MessagesTimeline", () => {
     expect(markup).toContain('data-maintain-visible-content-position-size="true"');
     expect(markup).toContain('data-maintain-visible-content-position-restore="true"');
     expect(markup).toContain("Terminal");
-    expect(markup).toContain("t3code — Tests");
+    expect(markup).toContain("CP tests");
     expect(markup).toContain('src="data:image/png;base64,aWNvbg=="');
     expect(markup).toContain("h-28 w-52 max-w-full");
     expect(onAnchorReady).toHaveBeenCalledOnce();
@@ -761,7 +761,7 @@ describe("MessagesTimeline", () => {
 
     expect(markup).toContain("screenshot.png");
     expect(markup).not.toContain("Terminal");
-    expect(markup).not.toContain("t3code — Tests");
+    expect(markup).not.toContain("CP tests");
     expect(markup).not.toContain('src="data:image/png;base64,aWNvbg=="');
     expect(markup).not.toContain("h-28 w-52 max-w-full");
   });
@@ -1134,12 +1134,24 @@ describe("MessagesTimeline", () => {
       renderer.root.findByProps({ "data-testid": "legend-list" }).props[
         "data-maintain-scroll-at-end-animated"
       ];
+    const viewport = { scrollTop: 0, scrollHeight: 5000, clientHeight: 600 };
+    const listeners = new Map<string, () => void>();
+    const props = buildProps();
+    props.listRef.current = {
+      getScrollableNode: () => viewport,
+      getState: () => ({
+        listen(key: string, callback: () => void) {
+          listeners.set(key, callback);
+          return () => listeners.delete(key);
+        },
+      }),
+    } as unknown as LegendListRef;
     let renderer!: ReactTestRenderer;
     try {
       act(() => {
         renderer = create(
           <MessagesTimeline
-            {...buildProps()}
+            {...props}
             isWorking
             routeThreadKey="env-1:thread-a"
             timelineEntries={entries}
@@ -1147,11 +1159,23 @@ describe("MessagesTimeline", () => {
         );
       });
       expect(animatedAttr(renderer)).toBe(true);
-
+      expect(viewport.scrollTop).toBe(4400);
+      const reading = (routeThreadKey: string) => (
+        <MessagesTimeline
+          {...props}
+          isWorking
+          routeThreadKey={routeThreadKey}
+          timelineEntries={entries}
+          liveFollowEnabled={false}
+        />
+      );
+      act(() => renderer.update(reading("env-1:thread-a")));
+      viewport.scrollTop = 120;
+      viewport.scrollHeight = 14000;
       act(() => {
         renderer.update(
           <MessagesTimeline
-            {...buildProps()}
+            {...props}
             isWorking
             routeThreadKey="env-1:thread-b"
             timelineEntries={entries}
@@ -1159,11 +1183,21 @@ describe("MessagesTimeline", () => {
         );
       });
       expect(animatedAttr(renderer)).toBe(false);
+      expect(viewport.scrollTop).toBe(13400);
 
       // Two frames later the switch has settled and gliding resumes.
       flushFrame();
       flushFrame();
       expect(animatedAttr(renderer)).toBe(true);
+      viewport.scrollHeight += 4000;
+      listeners.get("totalSize")?.();
+      flushFrame();
+      expect(viewport.scrollTop).toBe(17400);
+      listeners.get("totalSize")?.();
+      act(() => renderer.update(reading("env-1:thread-b")));
+      viewport.scrollTop = 1200;
+      flushFrame();
+      expect(viewport.scrollTop).toBe(1200);
     } finally {
       act(() => renderer?.unmount());
       vi.unstubAllGlobals();
@@ -1340,7 +1374,7 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("messaged Coordinator");
+    expect(markup).toContain("Messaged Coordinator");
     expect(markup).toContain('data-agent-message="true"');
     expect(markup).not.toContain("data-user-message-bubble");
     expect(markup).not.toContain("Show full message");
@@ -1367,8 +1401,8 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("messaged agent");
-    expect(markup).not.toContain("messaged 5f13b410-5497-44d6-af9c-6bfad3804593");
+    expect(markup).toContain("Messaged an agent");
+    expect(markup).not.toContain("Messaged 5f13b410-5497-44d6-af9c-6bfad3804593");
   });
 
   it("preserves arbitrary XML-like tags and comparisons in rendered user messages", async () => {
@@ -1446,15 +1480,15 @@ describe("MessagesTimeline", () => {
         {...buildProps()}
         timelineEntries={[
           buildUserTimelineEntry(
-            '<script>globalThis.__t3Xss = 1</script><img src="x" onerror="globalThis.__t3Xss = 2">',
+            '<script>globalThis.__cpXss = 1</script><img src="x" onerror="globalThis.__cpXss = 2">',
           ),
         ]}
       />,
     );
 
-    expect(markup).toContain("&lt;script&gt;globalThis.__t3Xss = 1&lt;/script&gt;");
+    expect(markup).toContain("&lt;script&gt;globalThis.__cpXss = 1&lt;/script&gt;");
     expect(markup).toContain(
-      "&lt;img src=&quot;x&quot; onerror=&quot;globalThis.__t3Xss = 2&quot;&gt;",
+      "&lt;img src=&quot;x&quot; onerror=&quot;globalThis.__cpXss = 2&quot;&gt;",
     );
     expect(markup).not.toMatch(/<script(?:\s|>)/i);
     expect(markup).not.toMatch(/<img(?:\s|>)/i);
@@ -1484,11 +1518,11 @@ describe("MessagesTimeline", () => {
         timelineEntries={[
           buildAssistantTimelineEntry(
             [
-              '<details open onclick="globalThis.__t3Xss = 1">',
+              '<details open onclick="globalThis.__cpXss = 1">',
               "<summary>Safe details</summary>",
-              "<script>globalThis.__t3Xss = 2</script>",
-              '<img src="x" onerror="globalThis.__t3Xss = 3">',
-              '<a href="javascript:globalThis.__t3Xss = 4">Unsafe link</a>',
+              "<script>globalThis.__cpXss = 2</script>",
+              '<img src="x" onerror="globalThis.__cpXss = 3">',
+              '<a href="javascript:globalThis.__cpXss = 4">Unsafe link</a>',
               "</details>",
             ].join(""),
           ),
@@ -1502,7 +1536,7 @@ describe("MessagesTimeline", () => {
     expect(markup).not.toContain("onclick=");
     expect(markup).not.toContain("onerror=");
     expect(markup).not.toContain("javascript:");
-    expect(markup).not.toContain("globalThis.__t3Xss");
+    expect(markup).not.toContain("globalThis.__cpXss");
   });
 
   it("renders inline terminal labels with the composer chip UI", async () => {
@@ -1609,16 +1643,91 @@ describe("MessagesTimeline", () => {
               createdAt: "2026-03-17T19:12:28.000Z",
               label: "Updated files",
               tone: "tool",
-              changedFiles: ["C:/Users/mike/dev-stuff/t3code/apps/web/src/session-logic.ts"],
+              changedFiles: ["C:/Users/mike/dev-stuff/cp/apps/web/src/session-logic.ts"],
             },
           },
         ]}
-        workspaceRoot="C:/Users/mike/dev-stuff/t3code"
+        workspaceRoot="C:/Users/mike/dev-stuff/cp"
       />,
     );
 
-    expect(markup).toContain("Changed 1 file");
-    expect(markup).not.toContain("C:/Users/mike/dev-stuff/t3code/apps/web/src/session-logic.ts");
+    expect(markup).toContain("Edited 1 file");
+    expect(markup).not.toContain("C:/Users/mike/dev-stuff/cp/apps/web/src/session-logic.ts");
+  });
+
+  it.each([
+    [
+      "a Claude Grep call with a path",
+      {
+        label: "Tool call",
+        toolTitle: "Tool call",
+        itemType: "dynamic_tool_call" as const,
+        detail: 'Grep: {"pattern":"settings-row","path":"apps/web/src"}',
+        changedFiles: ["apps/web/src"],
+        toolData: { toolName: "Grep", input: { pattern: "settings-row", path: "apps/web/src" } },
+      },
+    ],
+    [
+      "an rg command",
+      {
+        label: "Command run",
+        itemType: "command_execution" as const,
+        command: 'rg -n "settings-row" apps/web/src',
+      },
+    ],
+  ])("shows %s as Searched code with the search glyph", (_case, entry) => {
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-1",
+            kind: "work",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            entry: {
+              id: "work-1",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              tone: "tool",
+              toolLifecycleStatus: "completed",
+              ...entry,
+            },
+          },
+        ]}
+      />,
+    );
+
+    expect(markup).toContain("Searched code");
+    expect(markup).toContain("lucide-search");
+    expect(markup).not.toContain("Edited");
+    expect(markup).not.toContain(">Ran<");
+  });
+
+  it("keeps the command glyph in the icon column and the verb in the label", () => {
+    const markup = renderToStaticMarkup(
+      <MessagesTimeline
+        {...buildProps()}
+        timelineEntries={[
+          {
+            id: "entry-1",
+            kind: "work",
+            createdAt: "2026-03-17T19:12:28.000Z",
+            entry: {
+              id: "work-1",
+              createdAt: "2026-03-17T19:12:28.000Z",
+              label: "Command run",
+              tone: "tool",
+              itemType: "command_execution",
+              command: "pnpm test",
+              toolLifecycleStatus: "completed",
+            },
+          },
+        ]}
+      />,
+    );
+
+    expect(markup).toContain("lucide-terminal");
+    expect(markup).toMatch(/Ran <\/span>pnpm test/);
+    expect(markup).not.toContain("w-14");
   });
 
   it("keeps mixed-success tool groups neutral", () => {
@@ -1844,8 +1953,11 @@ describe("MessagesTimeline", () => {
       />,
     );
 
-    expect(markup).toContain("Working for");
+    // One live row: the tool label, with no "Working" header above it.
+    expect(markup).not.toContain("Working");
     expect(markup).toContain("Running pnpm");
+    expect(markup.match(/text-shimmer/g)).toHaveLength(1);
+    expect(markup).not.toContain("live-tool-shine");
   });
 
   it("scopes a live row failure to the tool named by the row", () => {
@@ -1922,8 +2034,11 @@ describe("MessagesTimeline", () => {
     );
 
     expect(markup).toContain("Thinking");
-    expect(markup).toContain("lucide-brain");
+    // The design's Thinking row is text only, with the band shimmer.
+    expect(markup).not.toContain("lucide-brain");
+    expect(markup).not.toContain("Working");
     expect(markup).toContain('data-timeline-row-id="live-activity-row"');
+    expect(markup).toMatch(/<span class="[^"]*text-shimmer[^"]*">Thinking<\/span>/);
   });
 
   it("keeps the completed command in the shared activity row with a present-tense label", () => {
@@ -2416,6 +2531,112 @@ describe("MessagesTimeline", () => {
       expect(stopPropagation).toHaveBeenCalledTimes(1);
     } finally {
       await act(() => renderer?.unmount());
+    }
+  });
+});
+
+describe("coordinator conversations", () => {
+  it("leaves no coordination rows between messages when more calls arrive", async () => {
+    const { quietTimeline } = await import("../quiet/quietThread.logic");
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    vi.stubGlobal("requestAnimationFrame", () => 0);
+    vi.stubGlobal("cancelAnimationFrame", () => {});
+    const time = (minute: number) => new Date(Date.parse(MESSAGE_CREATED_AT) + minute * 60000);
+    const turnId = TurnId.make("steered");
+    const message = (id: string, role: "user" | "assistant", minute: number, text: string) => ({
+      id: MessageId.make(id),
+      role,
+      text,
+      turnId,
+      createdAt: time(minute).toISOString(),
+      updatedAt: time(minute).toISOString(),
+      streaming: false,
+    });
+    const call = (id: string, minute: number, tool: string, detail: string) => ({
+      id,
+      createdAt: time(minute).toISOString(),
+      label: "cplane · " + tool,
+      detail,
+      tone: "tool" as const,
+      itemType: "mcp_tool_call" as const,
+      toolData: { server: "cplane", tool },
+      toolLifecycleStatus: "completed" as const,
+      turnId,
+    });
+    const state = {
+      revision: 1,
+      updatedAt: time(0).toISOString(),
+      decisions: [],
+      items: [],
+      alertIds: [],
+      readRevision: 0,
+      history: [],
+      activeCount: 0,
+      activity: [
+        {
+          id: "r1",
+          at: time(4).toISOString(),
+          source: "Worker",
+          action: "Reported",
+          result: "Done",
+          threadId: "worker",
+        },
+      ],
+    };
+    const messages = [
+      message("ask", "user", 0, "Ship the preview batch"),
+      message("next", "user", 10, "Thanks"),
+    ];
+    const entriesFor = (work: ReturnType<typeof call>[]) => {
+      const view = quietTimeline(state, messages, work);
+      return [
+        ...view.messages.map((m) => ({
+          id: m.id,
+          kind: "message" as const,
+          createdAt: m.createdAt,
+          message: m,
+        })),
+        ...view.work.map((entry) => ({
+          id: entry.id,
+          kind: "work" as const,
+          createdAt: entry.createdAt,
+          entry,
+        })),
+      ].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    };
+    const work = [
+      call("s1", 1, "cp_status_set", "Pay at closing"),
+      call("m1", 2, "cp_agent_message", "Preview batch: locked report"),
+    ];
+    let renderer: ReactTestRenderer | undefined;
+    const text = () => JSON.stringify(renderer!.toJSON());
+    try {
+      await act(() => {
+        renderer = create(
+          <MessagesTimeline {...buildProps()} timelineEntries={entriesFor(work)} />,
+        );
+      });
+      expect(text()).toContain("Ship the preview batch");
+      expect(text()).toContain("Thanks");
+      expect(text()).not.toContain("Coordinated");
+      expect(text()).not.toContain("Pay at closing");
+      expect(text()).not.toContain("Preview batch: locked report");
+      const before = text();
+      await act(() => {
+        renderer!.update(
+          <MessagesTimeline
+            {...buildProps()}
+            timelineEntries={entriesFor([
+              ...work,
+              call("s2", 5, "cp_status_set", "Team roles and scheduling permissions"),
+            ])}
+          />,
+        );
+      });
+      expect(text()).toBe(before);
+    } finally {
+      await act(() => renderer?.unmount());
+      vi.unstubAllGlobals();
     }
   });
 });

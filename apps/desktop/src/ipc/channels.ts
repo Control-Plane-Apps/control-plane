@@ -85,9 +85,14 @@ export const PREVIEW_SET_AUDIO_MUTED_CHANNEL = "desktop:preview-set-audio-muted"
 export const PREVIEW_OPEN_DEVTOOLS_CHANNEL = "desktop:preview-open-devtools";
 export const PREVIEW_CLEAR_COOKIES_CHANNEL = "desktop:preview-clear-cookies";
 export const PREVIEW_CLEAR_CACHE_CHANNEL = "desktop:preview-clear-cache";
+export const PREVIEW_SEARCH_SUGGESTIONS_CHANNEL = "desktop:preview-search-suggestions";
 export const PREVIEW_GET_CONFIG_CHANNEL = "desktop:preview-get-config";
 export const PREVIEW_IMPORT_SOURCES_CHANNEL = "desktop:preview-import-sources";
 export const PREVIEW_IMPORT_COOKIES_CHANNEL = "desktop:preview-import-cookies";
+export const PREVIEW_GET_BOOKMARKS_CHANNEL = "desktop:preview-get-bookmarks";
+export const PREVIEW_SET_BOOKMARKS_CHANNEL = "desktop:preview-set-bookmarks";
+export const PREVIEW_BOOKMARK_IMPORT_SOURCES_CHANNEL = "desktop:preview-bookmark-import-sources";
+export const PREVIEW_IMPORT_BOOKMARKS_CHANNEL = "desktop:preview-import-bookmarks";
 export const PREVIEW_SET_ANNOTATION_THEME_CHANNEL = "desktop:preview-set-annotation-theme";
 export const PREVIEW_PICK_ELEMENT_CHANNEL = "desktop:preview-pick-element";
 export const PREVIEW_CANCEL_PICK_ELEMENT_CHANNEL = "desktop:preview-cancel-pick-element";
@@ -111,6 +116,7 @@ export const PREVIEW_RECORDING_SAVE_CHANNEL = "desktop:preview-recording-save";
 export const PREVIEW_RECORDING_FRAME_CHANNEL = "desktop:preview-recording-frame";
 export const PREVIEW_STATE_CHANGE_CHANNEL = "desktop:preview-state-change";
 export const PREVIEW_POINTER_EVENT_CHANNEL = "desktop:preview-pointer-event";
+export const PREVIEW_GUEST_SHORTCUT_CHANNEL = "desktop:preview-guest-shortcut";
 
 export const MAC_PERMISSION_HELPER_CHANNEL = "desktop:mac-permission-helper";
 
@@ -124,3 +130,8 @@ export const CREATOR_MICRO_RESTORE_CHANNEL = "desktop:creator-micro-restore";
 export const CREATOR_MICRO_OPEN_PERMISSION_SETTINGS_CHANNEL =
   "desktop:creator-micro-open-permission-settings";
 export const CREATOR_MICRO_KEY_PRESS_CHANNEL = "desktop:creator-micro-key-press";
+export const UI_STAGED = "desktop:ui-staged";
+export const UI_CHECK = "desktop:ui-check";
+export const UI_ACTIVATE = "desktop:ui-activate";
+export const UI_PROBE = "desktop:ui-probe";
+export const UI_HEALTH = "desktop:ui-health";

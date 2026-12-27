@@ -1,4 +1,4 @@
-import type { TaskSyncStatus } from "@t3tools/contracts";
+import type { TaskSyncStatus } from "@cp/contracts";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vite-plus/test";
 

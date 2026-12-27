@@ -16,7 +16,7 @@ import {
   OrchestrationCheckpointStatus,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
@@ -70,6 +70,8 @@ export const ProjectionTurnById = Schema.Struct({
 export type ProjectionTurnById = typeof ProjectionTurnById.Type;
 
 export const ProjectionPendingTurnStart = Schema.Struct({
+  /** Derived at read time from the request. A ready session has not adopted it. */
+  owesResult: Schema.optionalKey(Schema.BooleanFromBit),
   threadId: ThreadId,
   messageId: MessageId,
   sourceProposedPlanThreadId: Schema.NullOr(ThreadId),
@@ -148,6 +150,26 @@ export interface ProjectionTurnRepositoryShape {
   readonly getByTurnId: (
     input: GetProjectionTurnByTurnIdInput,
   ) => Effect.Effect<Option.Option<ProjectionTurnById>, ProjectionRepositoryError>;
+
+  /** Exact completed request (or its specified continuation), with this turn's edit evidence only. */
+  readonly getRequestEdits: (input: {
+    readonly threadId: ThreadId;
+    readonly messageId: MessageId;
+    readonly continuation: TurnId | null;
+  }) => Effect.Effect<
+    Option.Option<{
+      readonly turnId: TurnId;
+      readonly files: ReadonlyArray<OrchestrationCheckpointFile>;
+      readonly payloads: ReadonlyArray<unknown>;
+      readonly root: string | null;
+    }>,
+    ProjectionRepositoryError
+  >;
+
+  /** The last prompted turn preceding this unprompted continuation. */
+  readonly getContinuationRequest: (
+    input: GetProjectionTurnByTurnIdInput,
+  ) => Effect.Effect<Option.Option<{ readonly messageId: MessageId }>, ProjectionRepositoryError>;
 
   /**
    * Clears checkpoint fields on conflicting rows that reuse the same checkpoint turn count in a thread, excluding the provided turn.

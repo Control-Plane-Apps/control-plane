@@ -1,35 +1,39 @@
-import { pullRequestHostOf, type SourceControlProviderKind } from "@t3tools/contracts";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { pullRequestHostOf, type SourceControlProviderKind } from "@cp/contracts";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
 import { useProjects, useServerConfigs, useThreadShells } from "~/state/entities";
 import {
   threadPullRequestKeysEqual,
   visibleThreadPullRequests,
-} from "@t3tools/shared/threadPullRequests";
+} from "@cp/shared/threadPullRequests";
 import type {
   ContextMenuItem,
   EnvironmentId,
   PreviewSessionSnapshot,
   ProjectId,
   PullRequestState,
-} from "@t3tools/contracts";
-import { getTerminalLabel } from "@t3tools/shared/terminalLabels";
+} from "@cp/contracts";
+import { getTerminalLabel } from "@cp/shared/terminalLabels";
 import {
   Bot,
+  BrainIcon,
+  ChevronLeftIcon,
+  ExternalLinkIcon,
+  ListPlusIcon,
   Smartphone,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ClockIcon,
   ListChecksIcon,
+  StarIcon,
   FileDiff,
   Files,
   Globe2,
-  LayoutListIcon,
   Plus,
   TerminalSquare,
   Volume2,
   VolumeOff,
-} from "lucide-react";
+} from "~/icons";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -49,7 +53,6 @@ import { readLocalApi } from "~/localApi";
 import { Button } from "~/components/ui/button";
 import { AndroidIcon, AppleIcon } from "~/components/Icons";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
-import { Kbd } from "~/components/ui/kbd";
 import {
   Menu,
   MenuItem,
@@ -75,9 +78,12 @@ import { previewBridge } from "./preview/previewBridge";
 import { PierreEntryIcon } from "./chat/PierreEntryIcon";
 import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
+import { useSummaryBackStore } from "./status/summaryBackStore";
 
 interface RightPanelTabsProps {
   mode: PreviewPanelMode;
+  /** The thread this panel belongs to: a Summary page's way back shows in its title. */
+  threadKey?: string | null;
   maximized?: boolean;
   open?: boolean;
   /** Forwarded to PreviewPanelShell so this surface persists its own width. */
@@ -120,8 +126,8 @@ interface RightPanelTabsProps {
   onAddPullRequests: () => void;
   onAddAgents: () => void;
   onAddDevice: () => void;
-  onAddOverview: () => void;
   onAddStatus: () => void;
+  projectActions?: ProjectPanelActions | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -130,8 +136,8 @@ interface RightPanelTabsProps {
   pullRequestsAvailable: boolean;
   agentsAvailable: boolean;
   deviceAvailable: boolean;
-  overviewAvailable: boolean;
   statusAvailable: boolean;
+  projectCoordinator?: boolean;
   pullRequestStatusSeeds?: Readonly<Record<string, PullRequestTabStatusSeed>>;
   /** Running + waiting subagents; badges the Agents card in the empty state. */
   liveAgentCount: number;
@@ -154,6 +160,27 @@ export function shouldOpenDefaultBrowserProfileFromMenuClick(
   return pointerType !== "touch";
 }
 
+export interface ProjectPanelActions {
+  memory?: () => void;
+  schedules?: () => void;
+  addAction?: () => void;
+  openIn?: () => void;
+}
+
+export function projectPanelActions(actions: ProjectPanelActions = {}) {
+  const entries = [
+    { label: "Memory", shortcut: "Y", icon: BrainIcon, onClick: actions.memory },
+    { label: "Schedules", shortcut: "C", icon: ClockIcon, onClick: actions.schedules },
+    { label: "Add Action", shortcut: "N", icon: ListPlusIcon, onClick: actions.addAction },
+    { label: "Open", shortcut: "E", icon: ExternalLinkIcon, onClick: actions.openIn },
+  ] as const;
+  return entries.flatMap((entry) =>
+    entry.onClick
+      ? [{ ...entry, onClick: entry.onClick, available: true, badgeCount: 0, disabledReason: "" }]
+      : [],
+  );
+}
+
 const SURFACE_DISABLED_REASONS = {
   browser: "Browser previews are only available in the Control Plane desktop app.",
   terminal: "Terminal surfaces are only available from a workspace thread.",
@@ -163,7 +190,6 @@ const SURFACE_DISABLED_REASONS = {
   pullRequests: "No linked pull requests are available for this thread.",
   agents: "Subagents are only available from a thread.",
   device: "Devices are only available from a thread.",
-  overview: "Overview is only available in the Assistant.",
   status: "Status is only available beside a Project coordinator or the Assistant.",
 } as const;
 
@@ -178,20 +204,6 @@ const LAUNCHER_SHORTCUT_BLOCKING_LAYERS = [
   '[data-slot="combobox-popup"]',
   '[data-slot="autocomplete-popup"]',
 ].join(",");
-
-/** One-line unavailability hints for the empty-state rows. */
-const SURFACE_UNAVAILABLE_HINTS = {
-  browser: "Only available in the desktop app.",
-  terminal: "Available when a workspace is open.",
-  files: "Available when a workspace is open.",
-  diff: "Available for Git repositories.",
-  pullRequest: "No pull request on this branch yet.",
-  pullRequests: "No linked pull requests available.",
-  agents: "Available from a thread.",
-  device: "Available from a thread.",
-  overview: "Available in the Assistant.",
-  status: "Available beside a coordinator or the Assistant.",
-} as const;
 
 type TabContextMenuAction =
   | "rename"
@@ -317,8 +329,8 @@ function SurfaceMenuItem(props: {
  * List launcher shown when the right panel has no surfaces. Keyboard-first
  * without palette chrome: a surface's letter opens it directly from anywhere
  * outside a typing context, and arrows plus Enter work while the launcher is
- * focused. The highlight only appears on hover or arrow use. Unavailable
- * surfaces stay visible with a one-line reason.
+ * focused. The highlight only appears on hover or arrow use. Same list and
+ * order as the tab bar's "+" menu, leaving out what cannot open here.
  */
 function RightPanelEmptyState(props: {
   onAddBrowser: () => void;
@@ -331,8 +343,8 @@ function RightPanelEmptyState(props: {
   onAddPullRequests: () => void;
   onAddAgents: () => void;
   onAddDevice: () => void;
-  onAddOverview: () => void;
   onAddStatus: () => void;
+  projectActions?: ProjectPanelActions | undefined;
   browserAvailable: boolean;
   terminalAvailable: boolean;
   diffAvailable: boolean;
@@ -341,8 +353,8 @@ function RightPanelEmptyState(props: {
   pullRequestsAvailable: boolean;
   agentsAvailable: boolean;
   deviceAvailable: boolean;
-  overviewAvailable: boolean;
   statusAvailable: boolean;
+  projectCoordinator?: boolean;
   liveAgentCount: number;
 }) {
   // -1 means no highlight: it only appears on hover or arrow use.
@@ -354,7 +366,6 @@ function RightPanelEmptyState(props: {
       icon: Globe2,
       shortcut: "B",
       available: props.browserAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.browser,
       onClick: props.onAddBrowser,
       badgeCount: 0,
     },
@@ -363,7 +374,6 @@ function RightPanelEmptyState(props: {
       icon: TerminalSquare,
       shortcut: "T",
       available: props.terminalAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.terminal,
       onClick: props.onAddTerminal,
       badgeCount: 0,
     },
@@ -372,7 +382,6 @@ function RightPanelEmptyState(props: {
       icon: Files,
       shortcut: "F",
       available: props.filesAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.files,
       onClick: props.onAddFiles,
       badgeCount: 0,
     },
@@ -381,7 +390,6 @@ function RightPanelEmptyState(props: {
       icon: FileDiff,
       shortcut: "D",
       available: props.diffAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.diff,
       onClick: props.onAddDiff,
       badgeCount: 0,
     },
@@ -390,7 +398,6 @@ function RightPanelEmptyState(props: {
       icon: PullRequestGlyph.pullRequest,
       shortcut: "P",
       available: props.pullRequestAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.pullRequest,
       onClick: props.onAddPullRequest,
       badgeCount: 0,
     },
@@ -399,7 +406,6 @@ function RightPanelEmptyState(props: {
       icon: PullRequestGlyph.link,
       shortcut: "L",
       available: props.pullRequestsAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.pullRequests,
       onClick: props.onAddPullRequests,
       badgeCount: 0,
     },
@@ -408,7 +414,6 @@ function RightPanelEmptyState(props: {
       icon: Bot,
       shortcut: "A",
       available: props.agentsAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.agents,
       onClick: props.onAddAgents,
       badgeCount: props.liveAgentCount,
     },
@@ -418,29 +423,18 @@ function RightPanelEmptyState(props: {
       icon: Smartphone,
       shortcut: "M",
       available: props.deviceAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.device,
       onClick: props.onAddDevice,
       badgeCount: 0,
     },
     {
-      label: "Overview",
-      description: "What needs you, what's in flight and today's tasks.",
-      icon: LayoutListIcon,
-      shortcut: "O",
-      available: props.overviewAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.overview,
-      onClick: props.onAddOverview,
-      badgeCount: 0,
-    },
-    {
-      label: "Status",
+      label: props.projectCoordinator ? "Status" : "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
-      disabledReason: SURFACE_UNAVAILABLE_HINTS.status,
       onClick: props.onAddStatus,
       badgeCount: 0,
     },
+    ...projectPanelActions(props.projectActions),
   ] as const;
 
   type SurfaceAction = (typeof actions)[number];
@@ -472,20 +466,28 @@ function RightPanelEmptyState(props: {
     return () => window.removeEventListener("keydown", handler, true);
   }, []);
 
+  const moveHighlight = (index: number, container: HTMLDivElement) => {
+    setHighlight(index);
+    const buttons = container.querySelectorAll<HTMLElement>("[data-launcher-action]");
+    if (document.activeElement !== container) buttons[index]?.focus({ preventScroll: true });
+    buttons[index]?.scrollIntoView({ block: "nearest" });
+  };
+
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (availableActions.length === 0) return;
     if (event.key === "ArrowDown" || event.key === "ArrowRight") {
       event.preventDefault();
-      setHighlight((highlightIndex + 1) % availableActions.length);
+      moveHighlight((highlightIndex + 1) % availableActions.length, event.currentTarget);
       return;
     }
     if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
       event.preventDefault();
-      setHighlight(
+      moveHighlight(
         highlightIndex === -1
           ? availableActions.length - 1
           : (highlightIndex - 1 + availableActions.length) % availableActions.length,
+        event.currentTarget,
       );
       return;
     }
@@ -533,105 +535,84 @@ function RightPanelEmptyState(props: {
       aria-label="Open a surface"
       data-surface-launcher-keys={availableActions.map((action) => action.shortcut).join("")}
       className={cn(
-        "flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 pt-6 outline-none",
+        "flex min-h-0 flex-1 items-start justify-center overflow-y-auto px-6 pt-6 outline-none",
         // The panel topbar sits above this container; matching bottom padding
         // keeps the list centered against the full panel, not the leftover.
         "pb-[calc(var(--workspace-topbar-height)+--spacing(6))]",
       )}
     >
-      <div className="w-full max-w-xs">
-        <h3 className="mb-3 text-center font-medium text-foreground text-sm">Open a surface</h3>
-        <div className="flex flex-col gap-0.5">
-          {actions.map((action) =>
-            action.available ? (
-              // The row is itself a button, so the profile chooser sits beside
-              // it in a wrapper rather than inside it. Hover lives on the
-              // wrapper: the chooser overlays the row, and a pointer moving
-              // onto it must not read as leaving the row.
-              <div
-                key={action.label}
-                className="group relative"
-                onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
-                onMouseLeave={() =>
-                  setHighlight((current) =>
-                    current === availableActions.indexOf(action) ? -1 : current,
-                  )
-                }
+      <div className="my-auto w-full max-w-[300px]">
+        <div className="flex flex-col">
+          {availableActions.map((action) => (
+            // The row is itself a button, so the profile chooser sits beside
+            // it in a wrapper rather than inside it. Hover lives on the
+            // wrapper: the chooser overlays the row, and a pointer moving
+            // onto it must not read as leaving the row.
+            <div
+              key={action.label}
+              className="group relative"
+              onMouseEnter={() => setHighlight(availableActions.indexOf(action))}
+              onMouseLeave={() =>
+                setHighlight((current) =>
+                  current === availableActions.indexOf(action) ? -1 : current,
+                )
+              }
+            >
+              <button
+                type="button"
+                data-launcher-action
+                onFocus={() => setHighlight(availableActions.indexOf(action))}
+                aria-keyshortcuts={action.shortcut}
+                onClick={action.onClick}
+                className={cn(
+                  "flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-[var(--control-radius)] px-2.5 text-left text-[13px] leading-5 text-foreground transition-colors group-hover:bg-accent/60",
+                  isHighlighted(action) && "bg-accent/60",
+                )}
               >
-                <button
-                  type="button"
-                  onClick={action.onClick}
+                {actionIcon(action, "size-4")}
+                <span
                   className={cn(
-                    "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-[var(--control-radius)] px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
-                    isHighlighted(action) && "bg-accent/60",
+                    "min-w-0 flex-1 truncate",
+                    action.label === "Browser" && props.browserProfiles.length > 1 && "pr-7",
                   )}
                 >
-                  {actionIcon(action, "size-4")}
-                  <span
-                    className={cn(
-                      "min-w-0 flex-1 truncate",
-                      action.label === "Browser" && props.browserProfiles.length > 1 && "pr-7",
-                    )}
-                  >
-                    {action.label}
-                  </span>
-                  <Kbd>{action.shortcut}</Kbd>
-                </button>
-                {/*
+                  {action.label}
+                </span>
+                <span className="text-xs text-muted-foreground/70">{action.shortcut}</span>
+              </button>
+              {/*
                   Same choice the tab bar's "+" menu offers: the row opens the
                   default profile, the chevron picks another. Only worth showing
                   once there is something to choose between.
                 */}
-                {action.label === "Browser" && props.browserProfiles.length > 1 ? (
-                  <Menu>
-                    <MenuTrigger
-                      render={
-                        <Button
-                          aria-label="Open browser in a profile"
-                          className="absolute top-1/2 right-8 -translate-y-1/2 [--control-icon-color:currentColor]"
-                          size="icon-xs"
-                          variant="ghost-muted"
-                        />
-                      }
-                    >
-                      <ChevronDown className="size-3.5" />
-                    </MenuTrigger>
-                    <MenuPopup
-                      align="end"
-                      side="bottom"
-                      sideOffset={6}
-                      className="min-w-40 max-w-56"
-                    >
-                      {props.browserProfiles.map((profile) => (
-                        <MenuItem
-                          key={profile.id}
-                          onClick={() => props.onAddBrowserInProfile(profile.id)}
-                        >
-                          <span className="min-w-0 truncate">{profile.name}</span>
-                        </MenuItem>
-                      ))}
-                    </MenuPopup>
-                  </Menu>
-                ) : null}
-              </div>
-            ) : (
-              <DisabledReasonTooltip
-                key={action.label}
-                reason={action.disabledReason}
-                trigger={
-                  <div
-                    tabIndex={0}
-                    aria-disabled="true"
-                    className="flex h-8 w-full cursor-default items-center gap-2.5 rounded-[var(--control-radius)] px-2.5 text-left text-sm opacity-50"
+              {action.label === "Browser" && props.browserProfiles.length > 1 ? (
+                <Menu>
+                  <MenuTrigger
+                    render={
+                      <Button
+                        aria-label="Open browser in a profile"
+                        className="absolute top-1/2 right-8 -translate-y-1/2 [--control-icon-color:currentColor]"
+                        size="icon-xs"
+                        variant="ghost-muted"
+                      />
+                    }
                   >
-                    {actionIcon(action, "size-4")}
-                    <span className="min-w-0 flex-1 truncate">{action.label}</span>
-                    <Kbd>{action.shortcut}</Kbd>
-                  </div>
-                }
-              />
-            ),
-          )}
+                    <ChevronDown className="size-3.5" />
+                  </MenuTrigger>
+                  <MenuPopup align="end" side="bottom" sideOffset={6} className="min-w-40 max-w-56">
+                    {props.browserProfiles.map((profile) => (
+                      <MenuItem
+                        key={profile.id}
+                        onClick={() => props.onAddBrowserInProfile(profile.id)}
+                      >
+                        <span className="min-w-0 truncate">{profile.name}</span>
+                      </MenuItem>
+                    ))}
+                  </MenuPopup>
+                </Menu>
+              ) : null}
+            </div>
+          ))}
         </div>
       </div>
     </div>
@@ -663,12 +644,16 @@ function surfaceTitle(
       return "Pull requests";
     case "agents":
       return "Subagents";
+    case "add-action":
+      return "Add Action";
+    case "open-in":
+      return "Open";
     case "schedules":
       return "Schedules";
     case "status":
-      return "Status";
-    case "overview":
-      return "Overview";
+      return "Summary";
+    case "bookmarks":
+      return "Bookmarks";
     case "device":
       return surface.title ?? surface.target?.name ?? "Device";
     case "preview": {
@@ -754,12 +739,16 @@ function SurfaceIcon({
       return <PullRequestGlyph.link className="size-3 shrink-0" />;
     case "agents":
       return <Bot className="size-3 shrink-0" />;
+    case "add-action":
+      return <ListPlusIcon className="size-3 shrink-0" />;
+    case "open-in":
+      return <ExternalLinkIcon className="size-3 shrink-0" />;
     case "schedules":
       return <ClockIcon className="size-3 shrink-0" />;
     case "status":
       return <ListChecksIcon className="size-3 shrink-0" />;
-    case "overview":
-      return <LayoutListIcon className="size-3 shrink-0" />;
+    case "bookmarks":
+      return <StarIcon className="size-3 shrink-0" />;
     case "device":
       return surface.target?.platform === "ios" ? (
         <AppleIcon className="size-3 shrink-0" />
@@ -860,6 +849,53 @@ function PullRequestSurfaceIcon({
   }
   const presentation = resolvePullRequestState({ state: status.state, isDraft: status.isDraft });
   return <presentation.Icon className={cn("size-3 shrink-0", presentation.toneClassName)} />;
+}
+
+/**
+ * Starting widths for surfaces whose design fixes a width. They only seed the
+ * panel's first width: the panel keeps one remembered width for every tab, so
+ * switching tabs never resizes it.
+ */
+const SURFACE_DEFAULT_WIDTHS: Partial<Record<RightPanelSurface["kind"], number>> = {
+  status: 340,
+  diff: 560,
+};
+
+/**
+ * Width options for the panel shell. The storage key stays the caller's key
+ * for every surface, and the surface default is captured from the first
+ * active surface for that key, so a tab switch changes neither the stored
+ * width nor the default (which also sets the shell's minimum width).
+ */
+export function useRightPanelWidthOptions(input: {
+  readonly widthStorageKey: string | undefined;
+  readonly defaultWidth: number | undefined;
+  readonly activeSurfaceKind: RightPanelSurface["kind"] | undefined;
+}): { readonly widthStorageKey: string | undefined; readonly defaultWidth: number | undefined } {
+  const surfaceDefaultWidth =
+    input.activeSurfaceKind === undefined
+      ? undefined
+      : SURFACE_DEFAULT_WIDTHS[input.activeSurfaceKind];
+  const [seed, setSeed] = useState(() => ({
+    storageKey: input.widthStorageKey,
+    resolved: input.activeSurfaceKind !== undefined,
+    width: surfaceDefaultWidth,
+  }));
+  const reseed =
+    seed.storageKey !== input.widthStorageKey ||
+    (!seed.resolved && input.activeSurfaceKind !== undefined);
+  if (reseed) {
+    setSeed({
+      storageKey: input.widthStorageKey,
+      resolved: input.activeSurfaceKind !== undefined,
+      width: surfaceDefaultWidth,
+    });
+  }
+  const seededWidth = reseed ? surfaceDefaultWidth : seed.width;
+  return {
+    widthStorageKey: input.widthStorageKey,
+    defaultWidth: input.defaultWidth ?? seededWidth,
+  };
 }
 
 export function RightPanelTabs(props: RightPanelTabsProps) {
@@ -972,21 +1008,14 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
       onClick: props.onAddDevice,
     },
     {
-      label: "Overview",
-      icon: LayoutListIcon,
-      shortcut: "O",
-      available: props.overviewAvailable,
-      disabledReason: SURFACE_DISABLED_REASONS.overview,
-      onClick: props.onAddOverview,
-    },
-    {
-      label: "Status",
+      label: props.projectCoordinator ? "Status" : "Summary",
       icon: ListChecksIcon,
       shortcut: "S",
       available: props.statusAvailable,
       disabledReason: SURFACE_DISABLED_REASONS.status,
       onClick: props.onAddStatus,
     },
+    ...projectPanelActions(props.projectActions),
   ] as const;
 
   const handleAddSurfaceMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -1152,21 +1181,46 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     return () => viewport.removeEventListener("wheel", handleWheel);
   }, [updateTabScrollState]);
 
+  const activeSurface = props.surfaces.find((surface) => surface.id === props.activeSurfaceId);
+  const { widthStorageKey, defaultWidth } = useRightPanelWidthOptions({
+    widthStorageKey: props.widthStorageKey,
+    defaultWidth: props.defaultWidth,
+    activeSurfaceKind: activeSurface?.kind,
+  });
+  // The Summary surface on its own reads as a titled panel, not a tab strip.
+  const plainTitleSurface =
+    props.surfaces.length === 1 && activeSurface?.kind === "status" ? activeSurface : null;
+  // A Summary page turns that title into the way back.
+  const hasPlainTitle = plainTitleSurface !== null;
+  const panelThreadKey = props.threadKey ?? null;
+  useEffect(() => {
+    if (!hasPlainTitle || panelThreadKey === null) return;
+    const store = useSummaryBackStore.getState();
+    store.setTitleThreadKey(panelThreadKey);
+    return () => {
+      if (useSummaryBackStore.getState().titleThreadKey === panelThreadKey)
+        useSummaryBackStore.getState().setTitleThreadKey(null);
+    };
+  }, [hasPlainTitle, panelThreadKey]);
+  const summaryBack = useSummaryBackStore((state) =>
+    panelThreadKey !== null && state.back?.threadKey === panelThreadKey ? state.back : null,
+  );
+
   return (
     <PreviewPanelShell
       mode={props.mode}
       {...(props.maximized !== undefined ? { maximized: props.maximized } : {})}
       {...(props.open !== undefined ? { open: props.open } : {})}
-      {...(props.widthStorageKey !== undefined ? { widthStorageKey: props.widthStorageKey } : {})}
-      {...(props.defaultWidth !== undefined ? { defaultWidth: props.defaultWidth } : {})}
+      {...(widthStorageKey !== undefined ? { widthStorageKey } : {})}
+      {...(defaultWidth !== undefined ? { defaultWidth } : {})}
     >
       <div
         className={cn(
-          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
+          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-3.5",
           // The sheet overlays from the viewport top, so its tab bar keeps
           // the titlebar's height: a compact row re-centers the layout
           // controls a few pixels higher and the cluster jumps on open.
-          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3",
+          props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3.5",
           ownsDesktopTitleBar && "drag-region",
           ownsDesktopTitleBar &&
             (props.layoutControls
@@ -1183,11 +1237,20 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           className="min-w-0 flex-1 rounded-none"
           data-right-panel-tab-list
         >
-          <div className="flex h-full w-max min-w-full items-center gap-1">
+          {/* pr-1 leaves room for the trailing + button's focus ring inside the clipped scroll viewport. */}
+          <div className="flex h-full w-max min-w-full items-center gap-1 pr-1">
             {props.surfaces.map((surface) => {
               const active = surface.id === props.activeSurfaceId;
               const pending = props.pendingSurfaceIds.has(surface.id);
-              const title = surfaceTitle(surface, props.previewSessions, props.terminalLabelsById);
+              const title =
+                props.projectActions?.memory &&
+                surface.kind === "file" &&
+                surface.relativePath === "MEMORY.md" &&
+                !surface.attachment
+                  ? "Memory"
+                  : surface.kind === "status" && props.projectCoordinator
+                    ? "Status"
+                    : surfaceTitle(surface, props.previewSessions, props.terminalLabelsById);
               const previewTabId = previewTabIdOf(surface, props.previewSessions);
               // Desktop state is keyed by the session id, but desktop actions
               // must be addressed with the runtime id.
@@ -1197,6 +1260,34 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
               const audioRuntimeTabId = previewTabId
                 ? (props.previewRuntimeTabId?.(previewTabId) ?? null)
                 : null;
+              if (surface === plainTitleSurface && summaryBack !== null) {
+                return (
+                  <button
+                    key={surface.id}
+                    type="button"
+                    aria-label={`Back to ${summaryBack.label}`}
+                    onClick={summaryBack.onBack}
+                    className={cn(
+                      "-ms-0.5 flex h-8 min-w-0 cursor-pointer items-center gap-1 rounded-pill ps-1 pe-3 text-sm leading-5 font-medium text-(--text-2) hover:bg-(--hover) hover:text-(--text) focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                      ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
+                    )}
+                  >
+                    <ChevronLeftIcon aria-hidden className="size-4 shrink-0" />
+                    <span className="min-w-0 truncate">{summaryBack.label}</span>
+                  </button>
+                );
+              }
+              if (surface === plainTitleSurface) {
+                return (
+                  <h1
+                    key={surface.id}
+                    onContextMenu={(event) => void handleTabContextMenu(event, surface)}
+                    className="m-0 min-w-0 truncate pl-1.5 text-sm leading-5 font-medium text-foreground"
+                  >
+                    {title}
+                  </h1>
+                );
+              }
               return (
                 <div
                   key={surface.id}
@@ -1205,11 +1296,11 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   onAuxClick={(event) => handleTabAuxClick(event, surface)}
                   onContextMenu={(event) => void handleTabContextMenu(event, surface)}
                   className={cn(
-                    "cursor-pointer group/tab flex h-7 max-w-40 shrink-0 items-center gap-1.5 rounded-(--r-row) px-2.5 text-[0.8125rem] font-medium",
+                    "cursor-pointer group/tab flex h-8 max-w-40 shrink-0 items-center gap-[7px] rounded-(--r-pill) px-3 text-[0.8125rem] font-medium",
                     ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
                     active
-                      ? "bg-(--selected) text-foreground"
-                      : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                      ? "bg-(--surface-3) text-foreground"
+                      : "text-muted-foreground hover:bg-(--hover) hover:text-foreground",
                   )}
                 >
                   <PanelTabCloseButton
@@ -1311,7 +1402,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                   render={
                     <Button
                       aria-label="Add panel surface"
-                      className="workbench-header-icon"
+                      className="workbench-header-icon size-8"
                       size="icon-sm"
                       variant="ghost"
                     />
@@ -1462,8 +1553,8 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             onAddPullRequests={props.onAddPullRequests}
             onAddAgents={props.onAddAgents}
             onAddDevice={props.onAddDevice}
-            onAddOverview={props.onAddOverview}
             onAddStatus={props.onAddStatus}
+            projectActions={props.projectActions}
             browserAvailable={props.browserAvailable}
             terminalAvailable={props.terminalAvailable}
             diffAvailable={props.diffAvailable}
@@ -1472,7 +1563,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
             pullRequestsAvailable={props.pullRequestsAvailable}
             agentsAvailable={props.agentsAvailable}
             deviceAvailable={props.deviceAvailable}
-            overviewAvailable={props.overviewAvailable}
+            projectCoordinator={!!props.projectCoordinator}
             statusAvailable={props.statusAvailable}
             liveAgentCount={props.liveAgentCount}
           />

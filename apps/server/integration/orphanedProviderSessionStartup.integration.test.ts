@@ -10,7 +10,7 @@ import {
   type ProviderSendTurnInput,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -73,7 +73,8 @@ const startupDependencies = Layer.mergeAll(
   Layer.mock(Keybindings.Keybindings)({
     start: Effect.void,
   }),
-  ServerSettings.layerTest(),
+  // Startup auto-pull needs a real Git driver; these tests cover session recovery.
+  ServerSettings.layerTest({ defaultAutoPull: false }),
   Layer.succeed(OrchestrationReactor.OrchestrationReactor, {
     start: () => Effect.void,
   }),
@@ -123,6 +124,8 @@ const startupDependencies = Layer.mergeAll(
     getCapabilities: () => Effect.die("unused"),
     assertConversationRollbackSupported: () => Effect.die("unused"),
     getInstanceInfo: () => Effect.die("unused"),
+    isSessionBusy: () => Effect.succeed(false),
+    stopIdleSession: () => Effect.die("unused"),
     rollbackConversation: () => Effect.die("unused"),
     uploadFeedback: () => Effect.die("unused"),
     streamEvents: Stream.empty,
@@ -360,7 +363,7 @@ it.effect(
     }).pipe(
       Effect.provide(
         ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3-orphaned-provider-session-startup-",
+          prefix: "cp-orphaned-provider-session-startup-",
         }).pipe(Layer.provideMerge(NodeServices.layer)),
       ),
     ),
@@ -460,6 +463,7 @@ it.effect.each(["opt-in desktop restart", "marked remote update"] as const)(
           Effect.provide(
             ServerSettings.layerTest({
               continueThreadsAfterServerUpdate: restart === "opt-in desktop restart",
+              defaultAutoPull: false,
             }),
           ),
         );
@@ -479,7 +483,7 @@ it.effect.each(["opt-in desktop restart", "marked remote update"] as const)(
       );
     }).pipe(
       Effect.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "t3-restart-newer-turn-" }).pipe(
+        ServerConfig.layerTest(process.cwd(), { prefix: "cp-restart-newer-turn-" }).pipe(
           Layer.provideMerge(NodeServices.layer),
         ),
       ),

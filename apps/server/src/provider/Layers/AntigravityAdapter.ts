@@ -1,4 +1,5 @@
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
   ApprovalRequestId,
   EventId,
   ProviderDriverKind,
@@ -15,7 +16,7 @@ import {
   type RuntimeTaskStatus,
   type ThreadId,
   type TurnCompletedPayload,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -31,12 +32,12 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as SynchronizedRef from "effect/SynchronizedRef";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
 
 import { ServerConfig } from "../../config.ts";
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
+import { makeKeyedSemaphore, pushBoundedTurn } from "./adapterMemoryBounds.ts";
 import * as McpProviderSession from "../../mcp/McpProviderSession.ts";
 import type { AntigravityAuth } from "../AntigravityAuth.ts";
 import {
@@ -102,6 +103,7 @@ type Runtime = Pick<
   | "handleWriteTextFile"
   | "start"
   | "setMode"
+  | "verifyAssignedModel"
   | "setModel"
   | "getConfigOptions"
   | "getEvents"
@@ -128,6 +130,7 @@ export interface AntigravityAdapterOptions {
   readonly makeRuntime: (
     input: Omit<AntigravityAcpRuntimeInput, "spawn" | "childProcessSpawner" | "onAuthorizationUrl">,
   ) => Effect.Effect<Runtime, EffectAcpErrors.AcpError | ProviderSetupError, Scope.Scope>;
+  readonly makeStopLock?: Effect.Effect<Pick<Semaphore.Semaphore, "withPermit">>;
   readonly withProcess: AntigravityAuth["withProcess"];
   readonly onSessionStarted?: (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
@@ -168,6 +171,39 @@ interface OpenCommand {
   readonly promoted: boolean;
 }
 
+const MAX_SETTLED_SUBAGENT_MARKERS = 256;
+
+function pruneSettledSubagents(subagents: Map<string, OpenSubagent | "finished" | "mcp">): void {
+  let settledCount = 0;
+  for (const value of subagents.values()) {
+    if (value === "finished" || value === "mcp") {
+      settledCount += 1;
+    }
+  }
+  if (settledCount <= MAX_SETTLED_SUBAGENT_MARKERS) {
+    return;
+  }
+  for (const [id, value] of subagents) {
+    if (settledCount <= MAX_SETTLED_SUBAGENT_MARKERS) {
+      return;
+    }
+    if (value === "finished" || value === "mcp") {
+      subagents.delete(id);
+      settledCount -= 1;
+    }
+  }
+}
+
+function markSettledSubagent(
+  subagents: Map<string, OpenSubagent | "finished" | "mcp">,
+  id: string,
+  marker: "finished" | "mcp",
+): void {
+  subagents.delete(id);
+  subagents.set(id, marker);
+  pruneSettledSubagents(subagents);
+}
+
 interface OpenSubagent {
   readonly turnId: TurnId | undefined;
   readonly status: "pending" | "running" | undefined;
@@ -196,7 +232,7 @@ interface SessionContext {
   readonly scope: Scope.Closeable;
   readonly runtime: Runtime;
   readonly promptLock: Semaphore.Semaphore;
-  readonly stopLock: Semaphore.Semaphore;
+  readonly stopLock: Pick<Semaphore.Semaphore, "withPermit">;
   readonly commandLock: Semaphore.Semaphore;
   readonly approvals: Map<ApprovalRequestId, PendingApproval>;
   readonly questions: Map<ApprovalRequestId, PendingQuestion>;
@@ -206,8 +242,18 @@ interface SessionContext {
   readonly turns: Array<{ id: TurnId; items: Array<unknown> }>;
   session: ProviderSession;
   activeTurnId: TurnId | undefined;
-  promptFiber: Fiber.Fiber<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError> | undefined;
+  pendingDispatch?: {
+    readonly interrupt: Deferred.Deferred<void>;
+    readonly dispatched: Deferred.Deferred<void>;
+  };
+  promptFiber:
+    | Fiber.Fiber<
+        EffectAcpSchema.PromptResponse,
+        EffectAcpErrors.AcpError | ProviderAdapterRequestError
+      >
+    | undefined;
   generation: number;
+  interrupts: number;
   stopped: boolean;
   closed: boolean;
   /**
@@ -237,10 +283,32 @@ const resolveClientFilePath = Effect.fn("AntigravityAdapter.resolveClientFilePat
     const { path } = input;
     const resolved = path.resolve(input.requestPath);
     // Follow symlinks on the parent so a link out of the workspace cannot escape it.
-    const parent = yield* input.fileSystem
-      .realPath(path.dirname(resolved))
-      .pipe(Effect.orElseSucceed(() => path.dirname(resolved)));
-    const real = path.join(parent, path.basename(resolved));
+    // New directories may not exist yet. Resolve their nearest existing ancestor
+    // so a symlinked workspace has the same spelling on both sides of the check.
+    let ancestor = path.dirname(resolved);
+    let real: string;
+    while (true) {
+      const canonical = yield* input.fileSystem
+        .realPath(ancestor)
+        .pipe(
+          Effect.catch((cause) =>
+            cause.reason._tag === "NotFound"
+              ? Effect.succeed(null)
+              : Effect.fail(
+                  EffectAcpErrors.AcpRequestError.invalidParams("Cannot resolve session path."),
+                ),
+          ),
+        );
+      if (canonical !== null) {
+        real = path.join(canonical, path.relative(ancestor, resolved));
+        break;
+      }
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        return yield* EffectAcpErrors.AcpRequestError.invalidParams("Cannot resolve session path.");
+      }
+      ancestor = parent;
+    }
     const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
       input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
     );
@@ -324,8 +392,8 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   const ownerScope = yield* Effect.scope;
   const makeNativeLoggers = yield* makeAcpNativeLoggerFactory();
   const sessions = new Map<ThreadId, SessionContext>();
-  const locks = yield* SynchronizedRef.make(new Map<ThreadId, Semaphore.Semaphore>());
-  const turnQueues = yield* SynchronizedRef.make(new Map<ThreadId, Semaphore.Semaphore>());
+  const locks = makeKeyedSemaphore<ThreadId>();
+  const turnQueues = makeKeyedSemaphore<ThreadId>();
   const events = yield* PubSub.unbounded<ProviderRuntimeEvent>();
   const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
   const randomId = crypto.randomUUIDv4.pipe(
@@ -346,23 +414,11 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   const emit = (event: ProviderRuntimeEvent) => PubSub.publish(events, event).pipe(Effect.asVoid);
 
   const withThreadLock = <A, E, R>(threadId: ThreadId, task: Effect.Effect<A, E, R>) =>
-    SynchronizedRef.modifyEffect(locks, (current) => {
-      const existing = current.get(threadId);
-      if (existing) return Effect.succeed([existing, current] as const);
-      return Semaphore.make(1).pipe(
-        Effect.map((lock) => [lock, new Map(current).set(threadId, lock)] as const),
-      );
-    }).pipe(Effect.flatMap((lock) => lock.withPermit(task)));
+    locks.withPermit(threadId, task);
 
   /** One turn per thread at a time; later sends wait in arrival order. */
   const withTurnQueue = <A, E, R>(threadId: ThreadId, task: Effect.Effect<A, E, R>) =>
-    SynchronizedRef.modifyEffect(turnQueues, (current) => {
-      const existing = current.get(threadId);
-      if (existing) return Effect.succeed([existing, current] as const);
-      return Semaphore.make(1).pipe(
-        Effect.map((queue) => [queue, new Map(current).set(threadId, queue)] as const),
-      );
-    }).pipe(Effect.flatMap((queue) => queue.withPermit(task)));
+    turnQueues.withPermit(threadId, task);
 
   const requireSession = (threadId: ThreadId) => {
     const context = sessions.get(threadId);
@@ -440,15 +496,23 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           });
           context.subagents.set(id, "finished");
         }
+        pruneSettledSubagents(context.subagents);
       }),
     );
 
-  const stopContext = (context: SessionContext) =>
+  const stopContext = <E = never>(
+    context: SessionContext,
+    reason?: "rotation",
+    checkDispatch?: Effect.Effect<void, E>,
+  ) =>
     context.stopLock
       .withPermit(
         Effect.gen(function* () {
+          if (checkDispatch) yield* checkDispatch;
           if (context.closed) return;
           context.stopped = true;
+          if (context.pendingDispatch)
+            yield* Deferred.succeed(context.pendingDispatch.interrupt, undefined);
           yield* Effect.gen(function* () {
             yield* cancelRequests(context);
             if (context.promptFiber && !context.disconnected) {
@@ -464,12 +528,16 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             context.disconnected ? "Antigravity process stopped." : undefined,
           );
           context.subagents.clear();
+          context.turns.length = 0;
           yield* emit({
             type: "session.exited",
             ...(yield* stamp),
             provider: PROVIDER,
             threadId: context.threadId,
             payload: {
+              ...(reason === "rotation" && !context.disconnected
+                ? { forRotation: true as const }
+                : {}),
               exitKind: context.disconnected ? "error" : "graceful",
               ...(context.disconnected ? { reason: "Antigravity process stopped." } : {}),
             },
@@ -645,7 +713,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             if (tracked === "finished") return;
             const kind = classifyAntigravitySubagentToolCall(toolCall, event.rawPayload);
             const isMcp = tracked === "mcp" || kind === "mcp";
-            if (isMcp) context.subagents.set(toolCall.toolCallId, "mcp");
+            if (isMcp) markSettledSubagent(context.subagents, toolCall.toolCallId, "mcp");
             const subagent = tracked === "mcp" ? undefined : tracked;
             if (!isMcp && (subagent || kind === "subagent")) {
               const turnId = subagent?.turnId ?? context.activeTurnId;
@@ -672,7 +740,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                     ...(summary ? { summary } : {}),
                   },
                 });
-                context.subagents.set(toolCall.toolCallId, "finished");
+                markSettledSubagent(context.subagents, toolCall.toolCallId, "finished");
               } else if (context.activeTurnId === undefined && toolCall.status === "completed") {
                 yield* emit({
                   type: "task.updated",
@@ -687,7 +755,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                     timelineBypass: true,
                   },
                 });
-                context.subagents.set(toolCall.toolCallId, "finished");
+                markSettledSubagent(context.subagents, toolCall.toolCallId, "finished");
               } else {
                 // start_subagent returns after launching a batch. Its output is
                 // the launch description, not a child result or completion.
@@ -891,7 +959,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 scope: sessionScope,
                 runtime,
                 promptLock: yield* Semaphore.make(1),
-                stopLock: yield* Semaphore.make(1),
+                stopLock: yield* options.makeStopLock ?? Semaphore.make(1),
                 commandLock: yield* Semaphore.make(1),
                 approvals: new Map(),
                 questions: new Map(),
@@ -903,6 +971,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                 promptFiber: undefined,
                 projectBlockSent: false,
                 generation: 0,
+                interrupts: 0,
                 stopped: false,
                 closed: false,
                 disconnected: false,
@@ -994,7 +1063,45 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       }),
     );
 
-  const runTurn: Adapter["sendTurn"] = Effect.fn("AntigravityAdapter.runTurn")(function* (input) {
+  const traceTurn = Effect.fn("AntigravityAdapter.runTurn");
+  const runTurn: Adapter["sendTurn"] = traceTurn(function* (input, beforeDispatch, requiredModel) {
+    const refused = (reason: string) =>
+      new ProviderAdapterValidationError({
+        provider: PROVIDER,
+        operation: "sendTurn",
+        modelRefusedBeforeSend: true,
+        issue: `Assignment requires ${requiredModel}. Antigravity ${reason}. No work was sent.`,
+      });
+    const owner = sessions.get(input.threadId);
+    const generation = owner?.generation;
+    const interrupts = owner?.interrupts;
+    let modelRefusal: ProviderAdapterValidationError | undefined;
+    const requireAuthorization = (allowed: boolean) =>
+      allowed
+        ? Effect.void
+        : Effect.fail(
+            new ProviderAdapterRequestError({
+              provider: PROVIDER,
+              method: "session/prompt",
+              detail: "Approved phase stopped or ownership changed before prompt dispatch.",
+            }),
+          );
+    if (beforeDispatch) yield* requireAuthorization(yield* beforeDispatch);
+    if (
+      requiredModel !== undefined &&
+      (!owner ||
+        owner.stopped ||
+        owner !== sessions.get(input.threadId) ||
+        owner.generation !== generation ||
+        owner.session.providerInstanceId !== options.instanceId ||
+        requiredModel === ANTIGRAVITY_DEFAULT_MODEL ||
+        !requiredModel.trim() ||
+        (input.modelSelection &&
+          (input.modelSelection.model !== requiredModel ||
+            input.modelSelection.instanceId !== options.instanceId ||
+            input.modelSelection.options?.length)))
+    )
+      return yield* refused("cannot verify this session or selection");
     const context = yield* requireSession(input.threadId);
     if (input.modelSelection && input.modelSelection.instanceId !== options.instanceId) {
       return yield* new ProviderAdapterValidationError({
@@ -1013,6 +1120,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       Effect.mapError((cause) => mapAntigravityError(input.threadId, "session/prompt", cause)),
     );
     let intent: TurnIntent | undefined;
+    let admitted = requiredModel === undefined;
     // The caller holds promptLock while it changes or settles the active turn.
     const finishTurn = (turn: TurnIntent, payload: TurnCompletedPayload) =>
       Effect.gen(function* () {
@@ -1039,6 +1147,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             ? { lastError: payload.errorMessage }
             : { lastError: undefined }),
         };
+        if (!admitted) return;
         yield* emit({
           type: "turn.completed",
           ...(yield* stamp),
@@ -1052,6 +1161,13 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
     return yield* Effect.gen(function* () {
       const launch = yield* context.promptLock.withPermit(
         Effect.gen(function* () {
+          if (
+            requiredModel !== undefined &&
+            (sessions.get(input.threadId) !== context ||
+              context.stopped ||
+              context.generation !== generation)
+          )
+            return yield* refused("session changed");
           yield* requireSession(input.threadId);
           const requestedModel = input.modelSelection?.model ?? context.session.model;
           const configOptions = yield* context.runtime.getConfigOptions;
@@ -1061,6 +1177,14 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             defaultModel: yield* options.defaultModel ?? Effect.succeed(undefined),
           });
           const availableModels = antigravityModelOptions(configOptions);
+          if (
+            requiredModel !== undefined &&
+            (model !== requiredModel ||
+              requestedModel !== requiredModel ||
+              !availableModels.some((option) => option.value === requiredModel) ||
+              !context.runtime.verifyAssignedModel)
+          )
+            return yield* refused("cannot select the exact model");
           if (model && !availableModels.some((option) => option.value === model)) {
             return yield* EffectAcpErrors.AcpRequestError.invalidParams(
               `Antigravity model '${model}' is unavailable for this Google account. Select an available model.`,
@@ -1071,27 +1195,36 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           const turn: TurnIntent = { turnId, generation: ++context.generation, settled: false };
           intent = turn;
           context.activeTurnId = turnId;
-          if (!steering) {
-            yield* emit({
-              type: "turn.started",
-              ...(yield* stamp),
-              provider: PROVIDER,
-              threadId: input.threadId,
-              turnId,
-              payload: model ? { model } : {},
-            });
-          }
+          const started = emit({
+            type: "turn.started",
+            ...(yield* stamp),
+            provider: PROVIDER,
+            threadId: input.threadId,
+            turnId,
+            payload: model ? { model } : {},
+          });
+          if (!steering && admitted) yield* started;
           if (context.promptFiber) {
             // Guard only: the turn queue keeps a second prompt from starting
             // while one runs. Never cancel it to make room, let it finish.
             yield* Fiber.await(context.promptFiber);
           }
-          yield* applyAntigravityAcpModelSelection({
-            runtime: context.runtime,
-            model,
-            mapError: (cause) => cause,
-          });
+          if (requiredModel === undefined)
+            yield* applyAntigravityAcpModelSelection({
+              runtime: context.runtime,
+              model,
+              mapError: (cause) => cause,
+            });
           yield* context.runtime.setMode(antigravityPermissionMode(context.session.runtimeMode));
+          const verify = context.runtime.verifyAssignedModel;
+          const evidence =
+            requiredModel !== undefined && verify
+              ? yield* verify(context.nativeSessionId, requiredModel).pipe(
+                  Effect.mapError(() => refused("could not read the active model from ACP")),
+                )
+              : undefined;
+          if (requiredModel !== undefined && (!evidence || !(yield* evidence)))
+            return yield* refused("did not confirm the exact active model");
           context.session = {
             ...context.session,
             status: "running",
@@ -1100,8 +1233,27 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
             updatedAt: yield* nowIso,
           };
           const dispatched = yield* Deferred.make<void>();
-          const fiber = yield* context.runtime
-            .prompt(
+          const authority = beforeDispatch ?? (evidence ? Effect.succeed(true) : undefined);
+          const pending = authority
+            ? { interrupt: yield* Deferred.make<void>(), dispatched }
+            : undefined;
+          if (pending) context.pendingDispatch = pending;
+          const authorize =
+            authority && pending
+              ? Effect.raceFirst(authority, Deferred.await(pending.interrupt)).pipe(
+                  Effect.flatMap((allowed) =>
+                    requireAuthorization(
+                      allowed === true &&
+                        !context.stopped &&
+                        !Deferred.isDoneUnsafe(pending.interrupt),
+                    ),
+                  ),
+                )
+              : undefined;
+          // Recheck inside the prompt fiber after all queue and configuration waits.
+          const fiber = yield* Effect.gen(function* () {
+            if (authorize) yield* authorize;
+            return yield* context.runtime.prompt(
               {
                 prompt: [
                   ...prompt,
@@ -1116,9 +1268,59 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
                   },
                 ],
               },
-              { dispatched },
-            )
-            .pipe(Effect.forkIn(context.scope));
+              {
+                dispatched,
+                ...(evidence
+                  ? {
+                      onDispatch: Effect.gen(function* () {
+                        admitted = true;
+                        if (!steering) yield* started;
+                      }),
+                    }
+                  : {}),
+                ...(authorize
+                  ? {
+                      checkDispatch: authorize.pipe(
+                        Effect.andThen(
+                          Effect.gen(function* () {
+                            if (
+                              evidence &&
+                              (!(yield* evidence) ||
+                                sessions.get(input.threadId) !== context ||
+                                context.interrupts !== interrupts ||
+                                context.generation !== turn.generation ||
+                                context.activeTurnId !== turnId ||
+                                context.stopped ||
+                                context.closed ||
+                                context.disconnected)
+                            ) {
+                              modelRefusal = refused("lost active session model confirmation");
+                              return yield* new ProviderAdapterRequestError({
+                                provider: PROVIDER,
+                                method: "session/prompt",
+                                detail: modelRefusal.issue,
+                              });
+                            }
+                          }),
+                        ),
+                        Effect.mapError((error) =>
+                          EffectAcpErrors.AcpRequestError.invalidRequest(error.detail),
+                        ),
+                      ),
+                    }
+                  : {}),
+              },
+            );
+          }).pipe(
+            Effect.catch((error) =>
+              pending &&
+              Deferred.isDoneUnsafe(pending.interrupt) &&
+              !Deferred.isDoneUnsafe(dispatched)
+                ? Effect.succeed({ stopReason: "cancelled" } as const)
+                : Effect.fail(error),
+            ),
+            Effect.forkIn(context.scope),
+          );
           context.promptFiber = fiber;
           // Fiber.join can skip a scope-close waiter when the child is interrupted.
           // Unwrap the Exit after Fiber.await returns.
@@ -1128,8 +1330,16 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
               Effect.flatMap((exit) => exit),
               Effect.asVoid,
             ),
+          ).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                delete context.pendingDispatch;
+              }),
+            ),
           );
-          context.projectBlockSent = true;
+          if (requiredModel !== undefined && !(yield* Deferred.isDone(dispatched)))
+            return yield* refused("was stopped before dispatch");
+          if (yield* Deferred.isDone(dispatched)) context.projectBlockSent = true;
           return { turn, fiber };
         }),
       );
@@ -1141,9 +1351,9 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           threadId: input.threadId,
         });
       }
-      const record = context.turns.find((turn) => turn.id === launch.turn.turnId);
-      if (record) record.items.push(result);
-      else context.turns.push({ id: launch.turn.turnId, items: [result] });
+      if (!context.turns.some((turn) => turn.id === launch.turn.turnId)) {
+        pushBoundedTurn(context.turns, { id: launch.turn.turnId, items: [] });
+      }
       yield* context.promptLock.withPermit(
         finishTurn(launch.turn, {
           state: result.stopReason === "cancelled" ? "cancelled" : "completed",
@@ -1161,8 +1371,12 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
           ? (options.onAuthRequired ?? Effect.void)
           : Effect.void,
       ),
-      Effect.mapError((cause) =>
-        isAcpError(cause) ? mapAntigravityError(input.threadId, "session/prompt", cause) : cause,
+      Effect.mapError(
+        (cause) =>
+          modelRefusal ??
+          (isAcpError(cause)
+            ? mapAntigravityError(input.threadId, "session/prompt", cause)
+            : cause),
       ),
       Effect.tapError((cause) =>
         Effect.suspend(() =>
@@ -1193,14 +1407,47 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
   // A message during a running turn waits for that turn to settle, then starts
   // its own. Cancelling to steer lost the turn's work whenever Antigravity was
   // slow to confirm the cancel (the process was then stopped).
-  const sendTurn: Adapter["sendTurn"] = (input) => withTurnQueue(input.threadId, runTurn(input));
+  const sendTurn: Adapter["sendTurn"] = (input, beforeDispatch, requiredModel) => {
+    const owner = sessions.get(input.threadId);
+    const generation = owner?.generation;
+    const interrupts = owner?.interrupts;
+    return withTurnQueue(
+      input.threadId,
+      Effect.suspend(() => {
+        if (
+          requiredModel !== undefined &&
+          (!owner ||
+            sessions.get(input.threadId) !== owner ||
+            owner.interrupts !== interrupts ||
+            owner.generation !== generation)
+        )
+          return Effect.fail(
+            new ProviderAdapterValidationError({
+              provider: PROVIDER,
+              operation: "sendTurn",
+              modelRefusedBeforeSend: true,
+              issue:
+                "Antigravity session changed while waiting for assignment delivery. No work was sent.",
+            }),
+          );
+        return runTurn(input, beforeDispatch, requiredModel);
+      }),
+    );
+  };
 
   const interruptTurn: Adapter["interruptTurn"] = (threadId) =>
     Effect.gen(function* () {
       const context = yield* requireSession(threadId);
+      // The send owns promptLock until dispatch. Wake its guard before waiting for that lock.
+      context.interrupts++;
+      const pending = context.pendingDispatch;
+      const generation = context.generation;
+      if (pending) yield* Deferred.succeed(pending.interrupt, undefined);
       yield* context.promptLock
         .withPermit(
           Effect.gen(function* () {
+            if (context.stopped || (pending && generation !== context.generation)) return;
+            if (pending && !(yield* Deferred.isDone(pending.dispatched))) return;
             yield* cancelRequests(context);
             yield* context.runtime.cancel;
           }),
@@ -1263,10 +1510,27 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
       yield* Deferred.succeed(pending.response, { answers, result });
     });
 
-  const stopSession: Adapter["stopSession"] = (threadId) =>
-    withThreadLock(threadId, Effect.flatMap(requireSession(threadId), stopContext));
+  const stopSession: Adapter["stopSession"] = (threadId, reason, beforeDispatch) => {
+    const checkDispatch = beforeDispatch?.pipe(
+      Effect.flatMap((allowed) =>
+        allowed
+          ? Effect.void
+          : Effect.fail(
+              new ProviderAdapterRequestError({
+                provider: PROVIDER,
+                method: "stopSession",
+                detail: "Approved phase stopped or ownership changed before session stop.",
+              }),
+            ),
+      ),
+    );
+    return withThreadLock(
+      threadId,
+      Effect.flatMap(requireSession(threadId), (ctx) => stopContext(ctx, reason, checkDispatch)),
+    );
+  };
   const stopAll: Adapter["stopAll"] = () =>
-    Effect.forEach([...sessions.values()], stopContext, { discard: true });
+    Effect.forEach([...sessions.values()], (session) => stopContext(session), { discard: true });
   yield* Effect.addFinalizer(() =>
     stopAll().pipe(
       Effect.catchCause((cause) =>
@@ -1280,6 +1544,7 @@ export const makeAntigravityAdapter = Effect.fn("makeAntigravityAdapter")(functi
 
   return {
     provider: PROVIDER,
+    verifiesAssignedModelAtDispatch: options.instanceId,
     capabilities: { sessionModelSwitch: "in-session", supportsConversationRollback: false },
     compaction: { type: "slash-command", command: "/compact" },
     startSession,

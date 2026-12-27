@@ -1,3 +1,5 @@
+import { isProgressExchange } from "../progressClarification.ts";
+import { checkpoints } from "../../serviceDrain.ts";
 import {
   CommandId,
   type CheckpointRef,
@@ -9,7 +11,7 @@ import {
   type OrchestrationEvent,
   type ProviderRuntimeEvent,
   type VcsStatusLocalResult,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
@@ -20,8 +22,8 @@ import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
 import * as Stream from "effect/Stream";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
-import { isTemporaryWorktreeBranch } from "@t3tools/shared/git";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
+import { isTemporaryWorktreeBranch } from "@cp/shared/git";
 
 import { parseTurnDiffFilesFromNumstat } from "../../checkpointing/Diffs.ts";
 import {
@@ -342,11 +344,13 @@ const make = Effect.gen(function* () {
       ),
     );
 
+    // A mid-turn placeholder only guesses its id (`assistant:<turnId>`), so the
+    // turn's actual reply wins. Remote agents read the reply by this id.
     const assistantMessageId =
-      input.assistantMessageId ??
       input.thread.messages
         .toReversed()
         .find((entry) => entry.role === "assistant" && entry.turnId === input.turnId)?.id ??
+      input.assistantMessageId ??
       MessageId.make(`assistant:${input.turnId}`);
 
     yield* orchestrationEngine.dispatch({
@@ -999,6 +1003,7 @@ const make = Effect.gen(function* () {
     event: ProviderRuntimeEvent,
   ) {
     if (event.type === "session.exited") {
+      if (event.payload?.exitKind === "graceful" && event.payload.forRotation) return;
       startedTurns.delete(event.threadId);
       pending.delete(event.threadId);
       return;
@@ -1097,7 +1102,15 @@ const make = Effect.gen(function* () {
         ) {
           return Effect.void;
         }
-        return worker.enqueue({ source: "domain", event });
+        if (
+          event.type === "thread.message-sent" &&
+          isProgressExchange({ ...event.payload, id: event.payload.messageId })
+        ) {
+          return Effect.sync(() => checkpoints.received(event));
+        }
+        return worker
+          .enqueue({ source: "domain", event })
+          .pipe(Effect.tap(() => Effect.sync(() => checkpoints.received(event))));
       }),
     );
 
@@ -1111,7 +1124,9 @@ const make = Effect.gen(function* () {
         ) {
           return Effect.void;
         }
-        return worker.enqueue({ source: "runtime", event });
+        return worker
+          .enqueue({ source: "runtime", event })
+          .pipe(Effect.tap(() => Effect.sync(() => checkpoints.received(event))));
       }),
     );
   });

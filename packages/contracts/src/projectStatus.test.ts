@@ -12,6 +12,8 @@ import {
   StatusRemoteAgent,
   ProjectStatus,
   ProjectStatusKind,
+  showsYourMoveAsStuck,
+  statusDecisionContext,
   statusStateForKind,
   isStatusBoardVisible,
   composerReplyLabel,
@@ -37,6 +39,18 @@ import {
 } from "./projectStatus.ts";
 
 describe("project status helpers", () => {
+  it("shows the stuck indicator for current and legacy user actions only", () => {
+    expect(showsYourMoveAsStuck({ state: "needs-you", kind: "your-move" })).toBe(true);
+    expect(showsYourMoveAsStuck({ state: "needs-you" })).toBe(true);
+    expect(showsYourMoveAsStuck({ state: "working" })).toBe(false);
+    expect(
+      showsYourMoveAsStuck({
+        state: "needs-you",
+        decision: { question: "Ship?", recommendation: "Yes", openedAt: "2026-12-21T00:00:00Z" },
+      }),
+    ).toBe(false);
+  });
+
   it("uses a single linked thread title and falls back when the destination is ambiguous or gone", () => {
     const a = ThreadId.make("a");
     const b = ThreadId.make("b");
@@ -457,4 +471,36 @@ describe("status wire compatibility", () => {
     expect(isStatusBoardVisible({ ...decoded, state: "working" })).toBe(true);
     expect(isStatusBoardVisible({ ...decoded, state: "working", scheduleId: "daily" })).toBe(false);
   });
+});
+
+it("shows a plain reason on a question and hides only internal records", () => {
+  for (const reason of [
+    "This blocks the 0.0.142 release.",
+    "It keeps the scope small.",
+    "Customers need receipts.",
+    "5 of 6 checks passed, so this is the last step.",
+    "Work is blocked until you choose.",
+    "It affects 2500000 rows.",
+    "This is the #1 request from customers.",
+  ]) {
+    expect(statusDecisionContext(undefined, reason)).toBe(reason);
+    expect(statusDecisionContext(reason, undefined)).toBe(reason);
+  }
+  for (const reason of [
+    "Fixed in 027fa03f28.",
+    "See thread f7281677-e09f-84f6-aed7-404f5564b85b.",
+    "threadId 12",
+    "Assignment ID: old-code",
+    "Receipt revision 3 was accepted.",
+    "Receipt: accepted",
+    "scopeVersion 2",
+    "scope v2",
+    "cp-agent-message:abc:run",
+    "PR #367 needs it.",
+    " ",
+  ])
+    expect(statusDecisionContext(undefined, reason)).toBe("");
+  expect(statusDecisionContext("The report is ready.", "Fixed in 027fa03f28.")).toBe(
+    "The report is ready.",
+  );
 });

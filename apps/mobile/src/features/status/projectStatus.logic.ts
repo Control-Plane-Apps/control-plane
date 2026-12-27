@@ -1,4 +1,4 @@
-import { resolveSidebarThreadStatus } from "@t3tools/client-runtime/state/thread-status";
+import { resolveSidebarThreadStatus } from "@cp/client-runtime/state/thread-status";
 import {
   statusKindOf,
   isStatusDecisionButtonBody,
@@ -15,7 +15,7 @@ import {
   type OrchestrationThreadShell,
   type ProjectStatus,
   type ProjectStatusDecision,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 // Fork-owned. Pure presentation for the coordinator's Status screen on mobile.
 // Mirrors apps/web/src/components/status/projectStatus.logic.ts so both
@@ -125,7 +125,7 @@ export function formatStatusAge(updatedAt: string, nowMs: number): string {
   return label === "" || label === "just now" ? "just now" : `${label} ago`;
 }
 
-export { isStatusStale } from "@t3tools/contracts";
+export { isStatusStale } from "@cp/contracts";
 
 function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
@@ -204,7 +204,7 @@ export function canToggleAutoAccept(
 
 export type LiveAgentTone = "working" | "attention" | "idle";
 
-export { describeRemoteAgent } from "@t3tools/client-runtime/state/assistants";
+export { describeRemoteAgent } from "@cp/client-runtime/state/assistants";
 
 type LiveAgentShell = Pick<
   OrchestrationThreadShell,
@@ -245,7 +245,7 @@ export function describeLiveAgent(shell: LiveAgentShell | null) {
 export const ASK_FOR_UPDATE_PROMPT = "Any update?";
 export const HOLD_BUTTON_LABEL = "Hold";
 
-export { statusDecisionButtonReplyText } from "@t3tools/contracts";
+export { statusDecisionButtonReplyText } from "@cp/contracts";
 
 export function recommendationKey(
   status: Pick<ProjectStatus, "id">,

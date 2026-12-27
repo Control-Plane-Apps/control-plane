@@ -1,4 +1,4 @@
-import type { RpcSession, WsRpcProtocolClient } from "@t3tools/client-runtime/rpc";
+import type { RpcSession, WsRpcProtocolClient } from "@cp/client-runtime/rpc";
 import {
   EventId,
   MessageId,
@@ -15,7 +15,7 @@ import {
   TurnId,
   WS_METHODS,
   WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";

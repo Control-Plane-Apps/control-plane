@@ -32,7 +32,7 @@ import {
   recommendedAnswerLabel,
   isStatusNeedingUser,
   statusAnswerMessageId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

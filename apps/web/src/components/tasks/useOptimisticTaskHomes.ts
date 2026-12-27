@@ -4,8 +4,8 @@ import {
   settleTaskHomeOverrides,
   type TaskHomeOverride,
   type TaskHomeOverrides,
-} from "@t3tools/client-runtime/state/projects";
-import type { Task, TaskHome } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/projects";
+import type { Task, TaskHome } from "@cp/contracts";
 import { useCallback, useMemo, useState } from "react";
 
 import type { TaskActions } from "./useTaskActions";

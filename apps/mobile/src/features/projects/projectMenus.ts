@@ -1,5 +1,5 @@
 import type { MenuAction } from "@react-native-menu/menu";
-import { isRunningAgent } from "@t3tools/contracts";
+import { isRunningAgent } from "@cp/contracts";
 
 import { buildThreadTitleRegenerationMenuItems } from "../threads/thread-title-regeneration-menu";
 
@@ -15,7 +15,6 @@ export type ProjectMenuAction =
   | "schedules"
   | "archive"
   | "unarchive"
-  | "move-to-tasks"
   | "delete";
 
 /** Home lists only active Projects, so the row never offers Unarchive. */
@@ -31,7 +30,6 @@ export interface ProjectMenuItem {
     | "clock"
     | "archivebox"
     | "arrow.uturn.backward"
-    | "folder"
     | "trash";
   readonly destructive?: boolean;
 }
@@ -42,7 +40,6 @@ const PROJECT_ROW_MENU_ACTIONS: ReadonlySet<string> = new Set<ProjectRowMenuActi
   "settings",
   "schedules",
   "archive",
-  "move-to-tasks",
   "delete",
 ]);
 
@@ -74,7 +71,6 @@ export function buildProjectMenuItems(input: {
     input.archived
       ? { id: "unarchive", title: title("Unarchive"), icon: "arrow.uturn.backward" }
       : { id: "archive", title: title("Archive"), icon: "archivebox" },
-    { id: "move-to-tasks", title: "Move to Tasks", icon: "folder" },
     { id: "delete", title: title("Delete"), icon: "trash", destructive: true },
   ];
 }
@@ -90,12 +86,12 @@ export function buildProjectRowMenu(canSchedule: boolean): MenuAction[] {
 }
 
 /**
- * An active agent card's long-press menu, in A4 order. Standing agents offer
- * Unpin and never Settle; one-off agents offer Pin and Settle. Snooze lists
+ * An active agent card's long-press menu, in A4 order. Snooze lists
  * the preset subactions and appears only while the thread can snooze.
  */
 export function buildAgentRowMenu(input: {
   readonly standing: boolean;
+  readonly settlementSupported: boolean;
   readonly snoozable: boolean;
   readonly snoozeSubactions: readonly MenuAction[];
   readonly canStop: boolean;
@@ -136,7 +132,7 @@ export function buildAgentRowMenu(input: {
           },
         ]
       : []),
-    ...(input.standing ? [] : [{ id: "settle", title: "Settle", image: "checkmark" }]),
+    ...(input.settlementSupported ? [{ id: "settle", title: "Settle", image: "checkmark" }] : []),
     {
       id: "stop-agent",
       title: "Stop agent",
@@ -204,70 +200,9 @@ export function leadingEmoji(input: string): string | null {
   return LEADING_EMOJI.exec(input.trim())?.[0] ?? null;
 }
 
-/** One checkout in a Tasks folder; grouped folders hold several. */
-export interface TaskFolderMenuMember {
-  /** Unique within the folder, e.g. the scoped project key. */
-  readonly key: string;
-  readonly title: string;
-  readonly workspaceRoot: string;
-  readonly environmentLabel: string | null;
-}
-
-export type TaskFolderMenuSelection<M> =
-  | { readonly kind: "new-thread" }
-  | { readonly kind: "convert"; readonly member: M };
-
-function taskFolderMemberLabel(member: TaskFolderMenuMember, memberCount: number): string {
-  if (memberCount <= 1) return member.title;
-  return member.environmentLabel
-    ? `${member.environmentLabel}: ${member.workspaceRoot}`
-    : member.workspaceRoot;
-}
-
-/**
- * A Tasks folder's long-press menu: New thread, then Convert to Project…
- * for checkouts `canConvert` accepts (their environment supports Projects).
- * Convert moves one checkout, so a grouped folder lists them, as on desktop.
- */
-export function buildTaskFolderMenu<M extends TaskFolderMenuMember>(input: {
-  readonly members: readonly M[];
-  readonly canConvert: (member: M) => boolean;
-}): MenuAction[] {
-  const actions: MenuAction[] = [
-    { id: "new-thread", title: "New thread", image: "square.and.pencil" },
-  ];
-  const convertible = input.members.filter(input.canConvert);
-  if (convertible.length === 0) return actions;
-  actions.push(
-    input.members.length === 1
-      ? { id: "convert", title: "Convert to Project…", image: "folder.badge.plus" }
-      : {
-          id: "convert",
-          title: "Convert to Project…",
-          image: "folder.badge.plus",
-          subactions: convertible.map((member) => ({
-            id: `convert:${member.key}`,
-            title: taskFolderMemberLabel(member, input.members.length),
-          })),
-        },
-  );
-  return actions;
-}
-
-export function resolveTaskFolderMenuAction<M extends TaskFolderMenuMember>(
-  members: readonly M[],
-  actionId: string,
-): TaskFolderMenuSelection<M> | null {
-  if (actionId === "new-thread") return { kind: "new-thread" };
-  const member =
-    actionId === "convert"
-      ? members.length === 1
-        ? members[0]
-        : undefined
-      : actionId.startsWith("convert:")
-        ? members.find((candidate) => candidate.key === actionId.slice("convert:".length))
-        : undefined;
-  return member === undefined ? null : { kind: "convert", member };
+/** A Tasks folder's long-press menu. */
+export function buildTaskFolderMenu(): MenuAction[] {
+  return [{ id: "new-thread", title: "New thread", image: "square.and.pencil" }];
 }
 
 /** Delete confirmation: the exact Project name, ignoring surrounding spaces. */

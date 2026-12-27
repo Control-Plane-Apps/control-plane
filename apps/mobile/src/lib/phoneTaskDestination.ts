@@ -1,4 +1,4 @@
-import { isGlobalAssistant, type ProjectAssistant } from "@t3tools/contracts";
+import { isGlobalAssistant, type ProjectAssistant } from "@cp/contracts";
 
 export function isPhoneTaskDestination<
   P extends { readonly assistant?: ProjectAssistant | null | undefined },

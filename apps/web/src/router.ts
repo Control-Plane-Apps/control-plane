@@ -1,8 +1,10 @@
 import { createRouter, RouterHistory } from "@tanstack/react-router";
 
+import { trackSettingsHistory } from "./components/settings/settingsExit";
 import { routeTree } from "./routeTree.gen";
 
 export function getRouter(history: RouterHistory) {
+  trackSettingsHistory(history);
   return createRouter({
     routeTree,
     history,

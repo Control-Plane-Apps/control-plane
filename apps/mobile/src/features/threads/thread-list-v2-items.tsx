@@ -2,10 +2,11 @@ import {
   type SidebarTitleState,
   SIDEBAR_TITLE_LABEL,
   resolveSidebarTitleState,
-} from "@t3tools/client-runtime/state/thread-status";
-import { isRemoteAgentOffline } from "@t3tools/client-runtime/state/assistants";
+} from "@cp/client-runtime/state/thread-status";
+import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { HomeStateTitle, HomeWorkingDot } from "../home/HomeStateTitle";
 import { ThreadStatusDot, useThreadStatusDot } from "./thread-status-dot";
+import { StatusDot } from "../../components/FoundationSurfaces";
 import { RowPressable } from "../../components/RowPressable";
 import { CustomSnoozeSheet } from "./CustomSnoozeSheet";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -14,11 +15,11 @@ import type { ThreadMoveDestination } from "./threadOrder";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
-import type { EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
-import type { EnvironmentMachineKind } from "@t3tools/contracts";
-import { canSnooze, resolveSnoozePresets } from "@t3tools/client-runtime/state/thread-settled";
-import { resolveSettledThreadTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+} from "@cp/client-runtime/state/shell";
+import type { EnvironmentThreadSearchMatch } from "@cp/client-runtime/state/thread-search";
+import type { EnvironmentMachineKind } from "@cp/contracts";
+import { canSnooze, resolveSnoozePresets } from "@cp/client-runtime/state/thread-settled";
+import { resolveSettledThreadTimestamp } from "@cp/client-runtime/state/thread-sort";
 import type { MenuAction } from "@react-native-menu/menu";
 import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } from "react";
 import { Alert, Platform, Pressable, useWindowDimensions, View } from "react-native";
@@ -358,7 +359,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   /** Pinned-block row: offers Unpin. */
   readonly pinned?: boolean;
   /** Standing agent (pinned in a Project): pin glyph beside the title, a full
-      swipe unpins it, and Settle is never offered. Tasks rows stay title-only. */
+      swipe unpins it on an active card. Tasks rows stay title-only. */
   readonly standing?: boolean;
   /** Set on Project agent rows. An active agent card takes the agent menu
       (Stop agent, Set as coordinator, no branch or arrange items) and swipes
@@ -552,9 +553,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     ],
     [snoozePresets],
   );
-  // Pinned cards keep the full lifecycle menu; only the pin item flips to
-  // Unpin. (Settling a pinned thread clears the pin server-side; snoozing
-  // hides the card until wake with the pin intact.)
+  // Pinned cards keep the full lifecycle menu. Only the pin item flips to Unpin.
   const arrangementMenuItems = useMemo<MenuAction[]>(
     () => [
       ...(props.reorderSupported === true
@@ -645,6 +644,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       agentCard
         ? buildAgentRowMenu({
             standing,
+            settlementSupported: props.settlementSupported,
             snoozable,
             snoozeSubactions: snoozePresetActions,
             canStop: agentState.canStop,
@@ -664,6 +664,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       props.canMoveDown,
       props.canMoveUp,
       props.reorderSupported,
+      props.settlementSupported,
       props.titleRegenerationSupported,
       snoozable,
       snoozePresetActions,
@@ -932,6 +933,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               <HomeWorkingDot />
             </View>
           )}
+          {/* Finished rows read at normal weight; the blue dot is the signal. */}
+          {titleState === "finished" && !offline && (
+            <View className="absolute -left-10 w-10 items-center justify-center">
+              <StatusDot state="done" />
+            </View>
+          )}
           <HomeStateTitle title={thread.title} state={offline ? "idle" : titleState} />
           {offline ? <Text className="text-xs text-foreground-muted">Offline</Text> : null}
         </View>
@@ -1159,8 +1166,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
                       ? slimMenuActions
                       : swipeActions.secondary === "snooze"
                         ? snoozableCardMenuActions
-                        : cardMenuActions
-                ).filter((action) => !(standing && action.id === "settle")),
+                        : cardMenuActions),
               ]
             }
             onPressAction={handleMenuAction}

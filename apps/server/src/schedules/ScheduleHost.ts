@@ -26,15 +26,15 @@ import type {
   ProjectScheduler,
   ScheduleHostProblem,
   ScheduleHostStatus,
-} from "@t3tools/contracts";
-import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+} from "@cp/contracts";
+import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import {
   HostProcessArguments,
   HostProcessExecutablePath,
   HostProcessHomeDirectory,
   HostProcessIsExecutable,
-} from "@t3tools/shared/hostProcess";
-import { LATE_LIMIT_MS, NO_FIRE_GRACE_MS, scheduleSlotAt } from "@t3tools/shared/schedules";
+} from "@cp/shared/hostProcess";
+import { LATE_LIMIT_MS, NO_FIRE_GRACE_MS, scheduleSlotAt } from "@cp/shared/schedules";
 import * as NodeCrypto from "node:crypto";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";

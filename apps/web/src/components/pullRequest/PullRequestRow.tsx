@@ -1,4 +1,4 @@
-import { MessageSquareIcon, SearchIcon } from "lucide-react";
+import { MessageSquareIcon, SearchIcon } from "~/icons";
 import { PullRequestStackPopover } from "./PullRequestStackPopover";
 import { memo, type RefCallback } from "react";
 

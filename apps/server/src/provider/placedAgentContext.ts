@@ -1,4 +1,4 @@
-import type { ProjectAssistant, ThreadId } from "@t3tools/contracts";
+import type { ProjectAssistant, ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -28,6 +28,7 @@ export interface PlacedAgentContextInput {
   readonly title: string;
   readonly message: string;
   readonly homeLabel: string;
+  readonly manager?: true;
 }
 
 /**
@@ -64,6 +65,7 @@ export const makePlacedAgentContextLoader = Effect.gen(function* () {
     return Effect.flatMap(global, (source) =>
       loadPlacedAgentContext({
         project: input.project,
+        ...(input.manager ? { manager: true } : {}),
         threadId: input.threadId,
         title: input.title,
         message: input.message,

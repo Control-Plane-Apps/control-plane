@@ -1,8 +1,5 @@
-import { EnvironmentAuthInvalidError } from "@t3tools/contracts";
-import {
-  RelayAuthInvalidError,
-  RelayEnvironmentEndpointTimedOutError,
-} from "@t3tools/contracts/relay";
+import { EnvironmentAuthInvalidError, EnvironmentInternalError } from "@cp/contracts";
+import { RelayAuthInvalidError, RelayEnvironmentEndpointTimedOutError } from "@cp/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 
 import {
@@ -13,7 +10,12 @@ import {
 import { DPOP_RETRY_HINT, DPOP_UNKNOWN_HINT } from "../relay/errorPresentation.ts";
 import { ManagedRelayRequestFailedError } from "../relay/managedRelay.ts";
 import { NETWORK_BLOCKING_HINT } from "../errors/network.ts";
-import { RemoteEnvironmentAuthFetchError, RemoteEnvironmentAuthTimeoutError } from "../rpc/http.ts";
+import {
+  RemoteEnvironmentAuthFetchError,
+  RemoteEnvironmentAuthInvalidJsonError,
+  RemoteEnvironmentAuthTimeoutError,
+  RemoteEnvironmentAuthUndeclaredStatusError,
+} from "../rpc/http.ts";
 
 describe("mapManagedRelayError", () => {
   it("keeps a timeout reported by the relay distinct from a local network failure", () => {
@@ -127,5 +129,27 @@ describe("mapRemoteDpopEnvironmentError", () => {
     );
 
     expect(mapped.message).toBe(`The environment credential is invalid. ${DPOP_RETRY_HINT}`);
+  });
+});
+
+describe("answers that do not say the sign-in is invalid", () => {
+  const url = "http://mini.example.test/api/auth/websocket-ticket";
+  // Only an authentication block is shown as an ended sign-in. All of these keep retrying.
+  it.each([
+    ["a timeout", new RemoteEnvironmentAuthTimeoutError(url, 10_000)],
+    ["a closed connection", new RemoteEnvironmentAuthFetchError({ message: "x", cause: null })],
+    ["an unreadable reply", new RemoteEnvironmentAuthInvalidJsonError({ message: "x", cause: 0 })],
+    ["a server still starting", new RemoteEnvironmentAuthUndeclaredStatusError(url, 503)],
+    ["a 401 from something in between", new RemoteEnvironmentAuthUndeclaredStatusError(url, 401)],
+    [
+      "a failed database read",
+      new EnvironmentInternalError({
+        code: "internal_error",
+        reason: "internal_error",
+        traceId: "trace-1",
+      }),
+    ],
+  ])("%s stays a connection problem", (_name, error) => {
+    expect(mapRemoteEnvironmentError(error)._tag).toBe("ConnectionTransientError");
   });
 });

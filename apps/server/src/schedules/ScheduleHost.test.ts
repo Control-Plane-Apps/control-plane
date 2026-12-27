@@ -1,9 +1,9 @@
-import { EnvironmentId, ProjectId, ThreadId, type ScheduleHostProblem } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId, type ScheduleHostProblem } from "@cp/contracts";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
   HostProcessPlatform,
-} from "@t3tools/shared/hostProcess";
+} from "@cp/shared/hostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -32,7 +32,7 @@ const WRITTEN_AT = "2026-09-28T12:00:00.000Z";
 const DAILY = "0 13 * * *";
 
 const test = <A, E>(name: string, body: Effect.Effect<A, E, ScheduleEngineServices>) =>
-  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("t3-schedule-host-"))));
+  it.effect(name, () => body.pipe(Effect.provide(makeScheduleEngineLayer("cp-schedule-host-"))));
 
 /** An OS backend that reports its entry installed, and never touches the OS. */
 const installedOsBackend = (problems: ReadonlyArray<ScheduleHostProblem> = []) =>

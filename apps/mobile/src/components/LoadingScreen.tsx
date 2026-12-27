@@ -1,17 +1,39 @@
 import { ActivityIndicator, StatusBar, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { ChatLoadingLines } from "../features/connection/ChatLoadingLines";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 
 import { AppText as Text } from "./AppText";
 import { BrandMark } from "./BrandMark";
 
+// Top of the chat below the floating header (Phone-Load-First).
+const CHAT_TOP_OFFSET = 64;
+
 export function LoadingScreen(props: {
   readonly message: string;
   readonly messagePlacement?: "above-spinner" | "below-spinner";
+  /** `chat` stands in for a chat still opening: loading lines, no spinner. */
+  readonly variant?: "default" | "chat";
 }) {
   const { themeAppearance: colorScheme } = useAppearancePreferences();
   const insets = useSafeAreaInsets();
   const messagePlacement = props.messagePlacement ?? "below-spinner";
+
+  if (props.variant === "chat") {
+    return (
+      <View
+        className="flex-1 bg-thread-canvas px-5"
+        style={{ paddingTop: insets.top + CHAT_TOP_OFFSET }}
+        accessibilityLabel={props.message}
+      >
+        <StatusBar
+          barStyle={colorScheme === "dark" ? "light-content" : "dark-content"}
+          translucent
+        />
+        <ChatLoadingLines variant="fill" />
+      </View>
+    );
+  }
 
   return (
     <View className="flex-1 bg-screen" style={{ paddingTop: insets.top }}>

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { OrchestrationThreadActivity } from "@t3tools/contracts";
-import { projectActivityPayload } from "./ActivityPayloadProjection.ts";
+import type { OrchestrationThreadActivity, OrchestrationThreadDetailSnapshot } from "@cp/contracts";
+import {
+  hasCheckpointedEdit,
+  markActivitiesProjected,
+  projectActivityPayload,
+  projectThreadDetailSnapshot,
+} from "./ActivityPayloadProjection.ts";
 
 function activity(payload: Record<string, unknown>): OrchestrationThreadActivity {
   return {
@@ -42,6 +47,27 @@ describe("projectActivityPayload", () => {
     // Slimming itself still applies to data.
     const data = payload.data as Record<string, unknown>;
     expect(data.somethingClientNeverReads).toBeUndefined();
+  });
+
+  it("keeps what a coordinator's live line needs, through repeated projection", () => {
+    const hint = (itemType: string, toolName: string, input: Record<string, unknown>) => {
+      const once = projectActivityPayload(activity({ itemType, data: { toolName, input } }));
+      const twice = projectActivityPayload(once);
+      expect(twice.payload).toEqual(once.payload);
+      const data = (once.payload as { data: Record<string, unknown> }).data;
+      if (itemType !== "mcp_tool_call") expect(data.input).toBeUndefined();
+      return data.activityHint;
+    };
+    expect(hint("command_execution", "Bash", { command: "ls", description: "List files" })).toEqual(
+      { description: "List files" },
+    );
+    expect(hint("command_execution", "Bash", { command: "ls" })).toBeUndefined();
+    expect(
+      hint("collab_agent_tool_call", "mcp__cplane__cp_agent_message", { to: "Site", message: "m" }),
+    ).toEqual({ agent: "Site" });
+    expect(
+      hint("collab_agent_tool_call", "Agent", { title: "x", prompt: "private" }),
+    ).toBeUndefined();
   });
 
   it("keeps a bounded Codex command output summary", () => {
@@ -358,5 +384,284 @@ describe("projectActivityPayload", () => {
     });
     const projected = projectActivityPayload(source);
     expect(projected.payload).toEqual(source.payload);
+  });
+
+  it("preserves minimal Claude Edit/Write corroboration for hasCheckpointedEdit while stripping file contents", () => {
+    const huge = "z".repeat(40_000);
+    const checkpoint = [
+      { path: "src/a.ts", kind: "modified" as const, additions: 2, deletions: 1 },
+    ];
+
+    for (const toolName of ["Edit", "Write"] as const) {
+      const source = activity({
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName,
+          input: {
+            file_path: "/repo/src/a.ts",
+            old_string: huge,
+            new_string: huge,
+            content: huge,
+          },
+          result: {
+            type: "tool_result",
+            tool_use_id: "tool-1",
+            is_error: false,
+            content: huge,
+          },
+        },
+      });
+      const projected = projectActivityPayload(source);
+      expect(projected.payload).toEqual({
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName,
+          input: { file_path: "/repo/src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-1", is_error: false },
+        },
+      });
+      expect(hasCheckpointedEdit(checkpoint, [projected.payload], "/repo")).toBe(true);
+      expect(projectActivityPayload(projected)).toEqual(projected);
+    }
+  });
+
+  it("rejects non-corroborated Claude file_change payloads after projection", () => {
+    const checkpoint = [
+      { path: "src/a.ts", kind: "modified" as const, additions: 2, deletions: 0 },
+    ];
+    const cases: Array<Record<string, unknown>> = [
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: { toolName: "Edit", input: { file_path: "src/a.ts" } },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName: "Edit",
+          input: { file_path: "src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-1", is_error: true, content: "err" },
+        },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName: "Edit",
+          input: { file_path: "src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-other", is_error: false },
+        },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        toolCallId: "tool-1",
+        data: {
+          toolName: "Read",
+          input: { file_path: "src/a.ts" },
+          result: { type: "tool_result", tool_use_id: "tool-1", is_error: false },
+        },
+      },
+      {
+        itemType: "file_change",
+        status: "completed",
+        data: { files: [{ path: "src/a.ts" }] },
+      },
+    ];
+
+    for (const payload of cases) {
+      const projected = projectActivityPayload(activity(payload));
+      expect(hasCheckpointedEdit(checkpoint, [projected.payload], undefined)).toBe(false);
+    }
+  });
+
+  it("preserves minimal Codex fileChange corroboration while stripping diffs", () => {
+    const checkpoint = [
+      { path: "src/a.ts", kind: "modified" as const, additions: 4, deletions: 0 },
+    ];
+    const source = activity({
+      itemType: "file_change",
+      status: "completed",
+      data: {
+        item: {
+          type: "fileChange",
+          id: "fc-1",
+          status: "completed",
+          changes: [{ path: "src/a.ts", kind: "update", diff: "d".repeat(50_000) }],
+        },
+      },
+    });
+    const projected = projectActivityPayload(source);
+    expect(projected.payload).toEqual({
+      itemType: "file_change",
+      status: "completed",
+      data: {
+        item: {
+          type: "fileChange",
+          status: "completed",
+          changes: [{ path: "src/a.ts" }],
+        },
+        files: [{ path: "src/a.ts" }],
+      },
+    });
+    expect(hasCheckpointedEdit(checkpoint, [projected.payload], undefined)).toBe(true);
+    expect(projectActivityPayload(projected)).toEqual(projected);
+
+    const failedCodex = projectActivityPayload(
+      activity({
+        itemType: "file_change",
+        status: "completed",
+        data: {
+          item: {
+            type: "fileChange",
+            status: "failed",
+            changes: [{ path: "src/a.ts", diff: "d".repeat(10_000) }],
+          },
+        },
+      }),
+    );
+    expect(failedCodex.payload).toMatchObject({ status: "failed" });
+    expect(hasCheckpointedEdit(checkpoint, [failedCodex.payload], undefined)).toBe(false);
+  });
+});
+
+describe("projectThreadDetailSnapshot with markActivitiesProjected", () => {
+  const makeSnapshot = (
+    activities: ReadonlyArray<OrchestrationThreadActivity>,
+  ): OrchestrationThreadDetailSnapshot =>
+    ({
+      snapshotSequence: 1,
+      thread: {
+        id: "thread-1",
+        projectId: "project-1",
+        title: "Test",
+        messages: [],
+        activities,
+      },
+    }) as unknown as OrchestrationThreadDetailSnapshot;
+
+  it("skips redundant per-activity payload projection while still dropping superseded/stale rows", () => {
+    const keptTool = {
+      id: "tool-done",
+      tone: "tool",
+      kind: "tool.completed",
+      summary: "Tool",
+      payload: {
+        itemType: "command_execution",
+        data: { command: "ls", unstrippedMarker: "kept-without-reproject" },
+      },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:02.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const supersededToolUpdate = {
+      id: "tool-upd",
+      tone: "tool",
+      kind: "tool.updated",
+      summary: "Tool",
+      payload: {
+        itemType: "command_execution",
+        data: { item: { id: "call-1" } },
+      },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:01.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const completedToolWithSameCallId = {
+      id: "tool-done-call-1",
+      tone: "tool",
+      kind: "tool.completed",
+      summary: "Tool",
+      payload: {
+        itemType: "command_execution",
+        data: { item: { id: "call-1" } },
+      },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:03.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const staleCtx = {
+      id: "ctx-1",
+      tone: "info",
+      kind: "context-window.updated",
+      summary: "Context",
+      payload: { usedTokens: 100 },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:01.000Z",
+    } as unknown as OrchestrationThreadActivity;
+    const latestCtx = {
+      id: "ctx-2",
+      tone: "info",
+      kind: "context-window.updated",
+      summary: "Context",
+      payload: { usedTokens: 200 },
+      turnId: "turn-1",
+      createdAt: "2026-08-01T10:00:04.000Z",
+    } as unknown as OrchestrationThreadActivity;
+
+    const activities = [
+      supersededToolUpdate,
+      keptTool,
+      completedToolWithSameCallId,
+      staleCtx,
+      latestCtx,
+    ];
+    markActivitiesProjected(activities);
+
+    const projected = projectThreadDetailSnapshot(makeSnapshot(activities));
+    expect(projected.thread.activities.map((a) => a.id)).toEqual([
+      "tool-done",
+      "tool-done-call-1",
+      "ctx-2",
+    ]);
+    // Kept activity object reference is preserved because payload projection was already done.
+    expect(projected.thread.activities[0]).toBe(keptTool);
+
+    // Unmarked snapshots still project payloads as before.
+    const unmarked = projectThreadDetailSnapshot(makeSnapshot([keptTool]));
+    const unmarkedPayload = unmarked.thread.activities[0]?.payload as
+      | { readonly data?: Record<string, unknown> }
+      | undefined;
+    expect(unmarkedPayload?.data?.unstrippedMarker).toBeUndefined();
+  });
+});
+
+describe("projectThreadDetailSnapshot hidden prompts", () => {
+  it("never sends Control Plane's hidden progress check to a client, only its reply", () => {
+    const message = (id: string, role: string, source?: Record<string, unknown>) => ({
+      id,
+      role,
+      text: id,
+      turnId: "turn-1",
+      streaming: false,
+      createdAt: "2026-12-21T10:00:00.000Z",
+      updatedAt: "2026-12-21T10:00:00.000Z",
+      ...(source ? { source } : {}),
+    });
+    const snapshot = {
+      snapshotSequence: 1,
+      thread: {
+        id: "thread-1",
+        projectId: "project-1",
+        title: "Coordinator",
+        messages: [
+          message("cp-status:pulse:thread-1:1", "user", {
+            kind: "agent",
+            threadTitle: "Control Plane",
+            hidden: true,
+          }),
+          message("reply", "assistant"),
+        ],
+        activities: [],
+      },
+    } as unknown as OrchestrationThreadDetailSnapshot;
+    expect(projectThreadDetailSnapshot(snapshot).thread.messages.map((m) => m.id)).toEqual([
+      "reply",
+    ]);
   });
 });

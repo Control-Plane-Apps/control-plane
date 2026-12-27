@@ -1,17 +1,25 @@
+import { ThreadId } from "@cp/contracts";
 import { SqlitePersistenceMemory, layerConfig } from "../persistence/Layers/Sqlite.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../config.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import * as ThreadBackgroundLiveness from "../orchestration/ThreadBackgroundLiveness.ts";
+import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import {
   REMOTE_AGENT_RETENTION_MS,
   RemoteAgentRecord,
@@ -68,7 +76,7 @@ const withStore = <A, E>(
 const setup = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-agent-store-test-" });
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cp-remote-agent-store-test-" });
   const stateDir = yield* ServerConfig.ServerConfig.pipe(
     Effect.map((config) => config.stateDir),
     Effect.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
@@ -198,6 +206,15 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
         suppressed: false,
       };
       const queued = {
+        capacityDeferred: true as const,
+        managedOneOff: true,
+        managedPeerCreatedAt: iso(NOW - DAY_MS),
+        managedMachineId: "env-mini",
+        managedPeerProjectId: "peer-project",
+        managedManagerCreatedAt: iso(NOW - 2 * DAY_MS),
+        managedManagerPeerCreatedAt: iso(NOW - 2 * DAY_MS + 500),
+        managedManagerMachineId: "manager-machine",
+        managedManagerPeerProjectId: "manager-project",
         messageId: "cp-remote:req-2",
         text: "Then run the tests",
         replyTo: "coordinator",
@@ -206,6 +223,15 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       const full = record("a", {
         inFlight,
         queuedSends: [queued],
+        resultReceipts: ["result-1", "result-2"],
+        recoveredRequestId: "cp-remote:req-1",
+        statusFollowUp: {
+          assignment: "root",
+          coordinator: "coordinator",
+          requestId: "cp-remote-send:a:followup",
+          replyPath: [ThreadId.make("coordinator")],
+        },
+        resultAssignments: { "result-1": { assignment: "root", child: ThreadId.make("reviewer") } },
         lastPhase: "running",
         peerReceipts: [
           {
@@ -237,12 +263,64 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
     }),
   );
 
+  const legacySend = {
+    messageId: "cp-remote:req-legacy",
+    text: "Continue",
+    replyTo: "coordinator",
+    queuedAt: iso(NOW),
+  };
+
+  it.effect("reopens legacy queued sends without inventing management or receipt fields", () =>
+    Effect.gen(function* () {
+      const { fs, baseDir, filePath } = yield* setup;
+      const legacy = record("legacy", { queuedSends: [legacySend] });
+      yield* fs.writeFileString(filePath, encodeJson({ version: 1, agents: [legacy] }));
+      yield* withStore(baseDir, (store) => store.put(record("new")));
+      assert.deepEqual(
+        yield* withStore(baseDir, (store) => store.get("legacy")),
+        Option.some(legacy),
+      );
+    }),
+  );
+
+  it.effect(
+    "refuses malformed result receipts and managed send fields without rewriting the file",
+    () =>
+      Effect.gen(function* () {
+        const { fs, baseDir, filePath } = yield* setup;
+        const original = record("worker", { queuedSends: [legacySend] });
+        const invalid = [
+          { ...original, resultReceipts: "result-1" },
+          { ...original, resultReceipts: ["result-1", 2] },
+          ...[
+            { managedOneOff: "true" },
+            { managedPeerCreatedAt: 123 },
+            { managedMachineId: false },
+            { managedPeerProjectId: null },
+            { managedManagerCreatedAt: 123 },
+            { managedManagerPeerCreatedAt: false },
+            { managedManagerMachineId: null },
+            { managedManagerPeerProjectId: [] },
+          ].map((fields) => ({ ...original, queuedSends: [{ ...legacySend, ...fields }] })),
+        ];
+        for (const agent of invalid) {
+          const contents = encodeJson({ version: 1, agents: [agent] });
+          yield* fs.writeFileString(filePath, contents);
+          const error = yield* withStore(baseDir, (store) => Effect.flip(store.listForMove));
+          assert.match(error.detail, /unreadable/);
+          assert.strictEqual(yield* fs.readFileString(filePath), contents);
+        }
+      }),
+  );
+
   it.effect("prunes settled and lost records older than the retention on the next write", () =>
     Effect.gen(function* () {
       const { fs, baseDir, filePath } = yield* setup;
       const expired = iso(NOW - REMOTE_AGENT_RETENTION_MS - 1);
       const recent = iso(NOW - REMOTE_AGENT_RETENTION_MS + 60_000);
       const seeded = [
+        record("held", { state: "settled", endedAt: expired, waitId: "held:1234" }),
+        record("manager", { state: "settled", manager: true, endedAt: expired }),
         record("old-settled", { state: "settled", endedAt: expired }),
         record("old-lost", { state: "lost", endedAt: iso(NOW - 30 * DAY_MS) }),
         record("new-settled", { state: "settled", endedAt: recent }),
@@ -253,17 +331,17 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       yield* withStore(baseDir, (store) =>
         Effect.gen(function* () {
           // Reading does not prune; the next write does.
-          assert.strictEqual((yield* store.list).length, 4);
+          assert.strictEqual((yield* store.list).length, 6);
           yield* store.put(record("fresh"));
           assert.deepEqual(
             (yield* store.list).map((r) => r.threadId),
-            ["new-settled", "open", "fresh"],
+            ["held", "manager", "new-settled", "open", "fresh"],
           );
         }),
       );
       assert.deepEqual(
         decodeFile(yield* fs.readFileString(filePath)).agents.map((r) => r.threadId),
-        ["new-settled", "open", "fresh"],
+        ["held", "manager", "new-settled", "open", "fresh"],
       );
     }),
   );
@@ -303,3 +381,62 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
     }),
   );
 });
+
+it.live(
+  "keeps thread and shell reads responsive while a registry write meets a busy thread pool",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({
+          prefix: "cp-remote-agent-store-pool-",
+        });
+        // The registry and the reads behind subscribeShell, subscribeThread and the
+        // thread GET share the server's one SQLite connection, as in production.
+        const services = yield* Layer.build(
+          Layer.mergeAll(
+            RemoteAgentStoreLive.pipe(
+              Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+            ),
+            OrchestrationProjectionSnapshotQueryLive.pipe(
+              Layer.provide(ThreadBackgroundLiveness.layer),
+              Layer.provide(ThreadPlanProgress.layer),
+              Layer.provide(RepositoryIdentityResolver.layer),
+            ),
+          ).pipe(Layer.provideMerge(SqlitePersistenceMemory)),
+        );
+        const store = Context.get(services, RemoteAgentStore);
+        const snapshots = Context.get(services, ProjectionSnapshotQuery);
+        yield* store.put(record("warm"));
+        const reads = Effect.all([
+          snapshots.getShellSnapshot(),
+          snapshots.getThreadDetailSnapshot(ThreadId.make("warm")),
+        ]);
+        yield* reads;
+        // Occupy every libuv pool thread for about two seconds, as slow DNS or a
+        // stalled disk would, then write the registry under the SQLite lock.
+        const probe = performance.now();
+        NodeCrypto.pbkdf2Sync("x", "y", 20_000, 64, "sha512");
+        const iterations = Math.ceil((20_000 * 2_000) / Math.max(1, performance.now() - probe));
+        const threads = Number(process.env.UV_THREADPOOL_SIZE ?? 4);
+        const busy = Promise.all(
+          Array.from(
+            { length: threads },
+            () =>
+              new Promise((resolve) =>
+                NodeCrypto.pbkdf2("x", "y", iterations, 64, "sha512", resolve),
+              ),
+          ),
+        );
+        const write = yield* store.put(record("during")).pipe(Effect.forkChild);
+        yield* Effect.sleep("50 millis");
+        const started = performance.now();
+        yield* reads;
+        const readMs = performance.now() - started;
+        yield* Effect.promise(() => busy);
+        yield* Fiber.join(write);
+        assert.isBelow(readMs, 500);
+        assert.isTrue(Option.isSome(yield* store.get("during")));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

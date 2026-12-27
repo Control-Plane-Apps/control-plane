@@ -1,4 +1,5 @@
 export type SettingsSheetTarget =
+  | "SettingsAccounts"
   | "SettingsEnvironments"
   | "SettingsNotifications"
   | "SettingsThreads"

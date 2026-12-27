@@ -3,8 +3,8 @@ import {
   MessageId,
   type AssistantCitation,
   type ScopedThreadRef,
-} from "@t3tools/contracts";
-import { QuoteIcon, ReplyIcon } from "lucide-react";
+} from "@cp/contracts";
+import { QuoteIcon, ReplyIcon } from "~/icons";
 import {
   useEffect,
   useLayoutEffect,

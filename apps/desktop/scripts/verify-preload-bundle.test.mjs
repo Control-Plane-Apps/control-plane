@@ -1,3 +1,8 @@
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import { assert, describe, it } from "vite-plus/test";
 
 import { verifyPreloadBundle } from "./verify-preload-bundle.mjs";
@@ -15,6 +20,76 @@ const validPreload = `
 `;
 
 describe("desktop preload bundle verifier", () => {
+  it("checks the staged preload supplied by packaging and fails on Effect imports", () => {
+    const stage = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "desktop preload "));
+    try {
+      const preload = NodePath.join(stage, "preload.cjs");
+      const verifier = NodeURL.fileURLToPath(
+        new URL("./verify-preload-bundle.mjs", import.meta.url),
+      );
+      const verify = () =>
+        NodeChildProcess.spawnSync(process.execPath, [verifier, preload], { encoding: "utf8" });
+      NodeFS.writeFileSync(preload, validPreload);
+      assert.equal(verify().status, 0);
+      NodeFS.writeFileSync(preload, `require("effect/DateTime");\n${validPreload}`);
+      const result = verify();
+      assert.equal(result.status, 1);
+      assert.include(result.stderr, "unsupported sandbox imports: effect/DateTime");
+    } finally {
+      NodeFS.rmSync(stage, { recursive: true, force: true });
+    }
+  });
+
+  it("provides the window, document and webFrame a sandboxed preload uses", () => {
+    assert.doesNotThrow(() =>
+      verifyPreloadBundle(`
+        ${validPreload}
+        const sync = () => {
+          document.documentElement.style.setProperty(
+            "--desktop-window-controls-inset",
+            \`\${90 / electron.webFrame.getZoomFactor()}px\`,
+          );
+        };
+        window.addEventListener("DOMContentLoaded", sync, { once: true });
+        window.addEventListener("resize", sync);
+        window.removeEventListener("resize", sync);
+        if (window.location.protocol === "t3code:") {
+          new URL(window.location.href).searchParams.get("__uiTicket");
+          electron.ipcRenderer.send("ui:health", "ticket", "rendered");
+        }
+      `),
+    );
+  });
+
+  it("checks macOS-only preload code even when verifying on another host", () => {
+    assert.throws(
+      () =>
+        verifyPreloadBundle(`
+          ${validPreload}
+          if (process.platform === "darwin") missingMacGlobal.install();
+        `),
+      /failed in the darwin sandbox: missingMacGlobal is not defined/,
+    );
+  });
+
+  it("runs registered page lifecycle listeners and reports their failures", () => {
+    assert.throws(
+      () =>
+        verifyPreloadBundle(`
+          ${validPreload}
+          window.addEventListener("DOMContentLoaded", () => missingDomGlobal.read());
+        `),
+      /missingDomGlobal is not defined/,
+    );
+  });
+
+  it("does not expose Node globals to the preload", () => {
+    assert.throws(
+      () => verifyPreloadBundle(`${validPreload}\nBuffer.from("x");`),
+      /Buffer is not defined/,
+    );
+  });
+
   it("rejects required API names that only appear in strings", () => {
     assert.throws(
       () =>
@@ -36,7 +111,7 @@ describe("desktop preload bundle verifier", () => {
             "getClientPlatform: undefined,",
           ),
         ),
-      /missing executable APIs: getClientPlatform/,
+      /missing executable APIs on darwin: getClientPlatform/,
     );
   });
 

@@ -15,7 +15,7 @@ import {
   type PushNotificationData,
   type PushNotificationKind,
   type PushNotificationLevel,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 export interface ApnsPayload {
   readonly aps: {

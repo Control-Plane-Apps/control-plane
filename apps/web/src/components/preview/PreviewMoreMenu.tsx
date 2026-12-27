@@ -1,11 +1,32 @@
 "use client";
 
-import type { DesktopPreviewColorScheme, EnvironmentId } from "@t3tools/contracts";
-import { Minus, MoreVertical, Plus as PlusIcon, RotateCcw } from "lucide-react";
+import type {
+  DesktopPreviewColorScheme,
+  EnvironmentId,
+  PreviewViewportSetting,
+} from "@cp/contracts";
+import {
+  BookmarkIcon,
+  Camera,
+  CircleDotIcon,
+  Code2,
+  ExternalLink,
+  Minus,
+  MoonIcon,
+  MoreVertical,
+  PictureInPicture2,
+  Plus as PlusIcon,
+  RotateCcw,
+  RotateCwIcon,
+  SmartphoneIcon,
+  StarIcon,
+  Trash2,
+} from "~/icons";
 
 import { Button } from "~/components/ui/button";
 import {
   Menu,
+  MenuCheckboxItem,
   MenuItem,
   MenuPopup,
   MenuRadioGroup,
@@ -13,12 +34,26 @@ import {
   MenuGroup,
   MenuGroupLabel,
   MenuSeparator,
+  MenuShortcut,
   MenuSub,
   MenuSubPopup,
   MenuSubTrigger,
   MenuTrigger,
 } from "~/components/ui/menu";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
+
+import { useAtomValue } from "@effect/atom-react";
+
+import { shortcutLabelForCommand } from "~/keybindings";
+import { primaryServerKeybindingsAtom } from "~/state/server";
+
+import {
+  DEVICE_SIZE_GROUPS,
+  DEVICE_SIZE_OFF,
+  DEVICE_SIZE_RESPONSIVE,
+  deviceSizeChoiceLabel,
+  deviceSizeChoiceValue,
+} from "~/browser/deviceSizeChoice";
 
 import { previewBridge } from "./previewBridge";
 
@@ -44,10 +79,10 @@ interface Props {
   zoomFactor: number;
   /** Emulated `prefers-color-scheme` for the guest page. */
   colorScheme: DesktopPreviewColorScheme;
-  /** Fixed viewport modes expose the device toolbar and resize rails. */
-  deviceToolbarVisible: boolean;
-  /** Switches between fill-panel mode and a fixed responsive viewport. */
-  onToggleDeviceToolbar: () => void;
+  /** The tab's viewport: fill, or a device size that shows the device bar. */
+  viewport: PreviewViewportSetting;
+  /** Picks a device size: `off`, `responsive` or a preset id (see deviceSizeChoice). */
+  onSelectDeviceSize: (value: string) => void;
   /** Whether the separate native always-on-top preview window is open. */
   nativePictureInPicture: boolean;
   /** Toggles the optional native always-on-top preview window. */
@@ -63,11 +98,23 @@ interface Props {
   profileId: string;
   /** Profile display name, shown so the menu says which data is being cleared. */
   profileName: string | undefined;
+  /** Takes a screenshot, or starts a recording when `record` is true. */
+  onCapture: (record: boolean) => void;
+  captureDisabled: boolean;
+  recording: boolean;
+  /** Floats this tab over the chat (the in-app mini player). */
+  onFloat: () => void;
+  floating: boolean;
+  floatDisabled: boolean;
+  /** Saves the page and opens its bookmark editor. Absent when there is no page. */
+  onBookmarkPage?: (() => void) | undefined;
+  /** Opens the Bookmarks page. */
+  onOpenBookmarks: () => void;
 }
 
 /**
- * Three-dot menu in the chrome row. Wires Hard reload, DevTools, zoom
- * controls, and storage-clearing actions. Only mounted by `PreviewView`
+ * Three-dot menu in the chrome row: zoom, screenshot and recording, floating,
+ * device size, developer tools, reload, appearance and storage clearing. Only mounted by `PreviewView`
  * when the desktop bridge is present, so we can call it unconditionally.
  */
 export function PreviewMoreMenu({
@@ -75,15 +122,26 @@ export function PreviewMoreMenu({
   hasWebContents,
   zoomFactor,
   colorScheme,
-  deviceToolbarVisible,
-  onToggleDeviceToolbar,
+  viewport,
+  onSelectDeviceSize,
   nativePictureInPicture,
   onNativePictureInPicture,
   environmentId,
   profileId,
   profileName,
+  onCapture,
+  captureDisabled,
+  recording,
+  onFloat,
+  floating,
+  floatDisabled,
+  onBookmarkPage,
+  onOpenBookmarks,
 }: Props) {
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   if (!previewBridge) return null;
+  const previewShortcut = (command: "preview.bookmark" | "preview.bookmarks") =>
+    shortcutLabelForCommand(keybindings, command, { context: { previewFocus: true } });
   const bridge = previewBridge;
   const tabDisabled = !tabId || !hasWebContents;
   const callTab = (op: (tabId: string) => Promise<void>) => () => {
@@ -109,40 +167,16 @@ export function PreviewMoreMenu({
         <TooltipPopup>More</TooltipPopup>
       </Tooltip>
       <MenuPopup align="end" sideOffset={6} className="min-w-56">
-        <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
-          Hard reload
+        <MenuItem onClick={onBookmarkPage} disabled={!onBookmarkPage}>
+          <StarIcon />
+          Bookmark this page
+          <MenuShortcut>{previewShortcut("preview.bookmark")}</MenuShortcut>
         </MenuItem>
-        <MenuItem onClick={callTab(bridge.openDevTools)} disabled={tabDisabled}>
-          Open DevTools
+        <MenuItem onClick={onOpenBookmarks}>
+          <BookmarkIcon />
+          Bookmarks
+          <MenuShortcut>{previewShortcut("preview.bookmarks")}</MenuShortcut>
         </MenuItem>
-        <MenuItem onClick={onNativePictureInPicture} disabled={tabDisabled}>
-          {nativePictureInPicture
-            ? "Close separate preview window"
-            : "Open separate preview window"}
-        </MenuItem>
-        <MenuItem onClick={onToggleDeviceToolbar} disabled={tabDisabled}>
-          {deviceToolbarVisible ? "Hide device toolbar" : "Show device toolbar"}
-        </MenuItem>
-        <MenuSub>
-          <MenuSubTrigger disabled={tabDisabled}>Appearance</MenuSubTrigger>
-          <MenuSubPopup className="min-w-32">
-            <MenuRadioGroup
-              value={colorScheme}
-              onValueChange={(value) => {
-                if (!tabId) return;
-                void bridge
-                  .setColorScheme(tabId, value as DesktopPreviewColorScheme)
-                  .catch(() => undefined);
-              }}
-            >
-              {COLOR_SCHEME_OPTIONS.map((option) => (
-                <MenuRadioItem key={option.value} value={option.value}>
-                  {option.label}
-                </MenuRadioItem>
-              ))}
-            </MenuRadioGroup>
-          </MenuSubPopup>
-        </MenuSub>
         <MenuSeparator />
         {/*
           Zoom row: label + inline control cluster. `closeOnClick=false`
@@ -154,7 +188,11 @@ export function PreviewMoreMenu({
           className="justify-between"
           disabled={tabDisabled}
         >
-          <span>Zoom</span>
+          {/* No icon on the board; the empty slot keeps the label in line. */}
+          <span className="flex items-center gap-2">
+            <span aria-hidden="true" className="-mx-0.5 size-4.5 shrink-0 sm:size-4" />
+            Zoom
+          </span>
           <span className="flex items-center gap-1">
             <Button
               variant="outline"
@@ -193,6 +231,97 @@ export function PreviewMoreMenu({
           </span>
         </MenuItem>
         <MenuSeparator />
+        <MenuItem onClick={() => onCapture(false)} disabled={captureDisabled || recording}>
+          <Camera />
+          Screenshot
+        </MenuItem>
+        <MenuItem onClick={() => onCapture(true)} disabled={captureDisabled && !recording}>
+          <CircleDotIcon />
+          {recording ? "Stop recording" : "Record"}
+        </MenuItem>
+        <MenuCheckboxItem
+          variant="switch"
+          checked={floating}
+          onCheckedChange={onFloat}
+          disabled={floatDisabled}
+        >
+          <SwitchLabel icon={<PictureInPicture2 />}>Float over chat</SwitchLabel>
+        </MenuCheckboxItem>
+        <MenuSub>
+          <MenuSubTrigger disabled={!tabId}>
+            <SmartphoneIcon />
+            <span className="flex-1">Device size</span>
+            <span className="text-xs text-muted-foreground">{deviceSizeChoiceLabel(viewport)}</span>
+          </MenuSubTrigger>
+          <MenuSubPopup className="max-h-[min(32rem,var(--available-height))] min-w-56 overflow-y-auto">
+            <MenuRadioGroup
+              value={deviceSizeChoiceValue(viewport)}
+              onValueChange={(value) => onSelectDeviceSize(String(value))}
+            >
+              <MenuRadioItem value={DEVICE_SIZE_OFF} closeOnClick>
+                Fill panel
+              </MenuRadioItem>
+              <MenuRadioItem value={DEVICE_SIZE_RESPONSIVE} closeOnClick>
+                Responsive
+              </MenuRadioItem>
+              {DEVICE_SIZE_GROUPS.map((group) => (
+                <MenuGroup key={group.label}>
+                  <MenuSeparator />
+                  <MenuGroupLabel>{group.label}</MenuGroupLabel>
+                  {group.presets.map((preset) => (
+                    <MenuRadioItem key={preset.id} value={preset.id} closeOnClick>
+                      <span className="flex w-full items-center justify-between gap-5">
+                        <span>{preset.label}</span>
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {preset.detail}
+                        </span>
+                      </span>
+                    </MenuRadioItem>
+                  ))}
+                </MenuGroup>
+              ))}
+            </MenuRadioGroup>
+          </MenuSubPopup>
+        </MenuSub>
+        <MenuItem onClick={callTab(bridge.openDevTools)} disabled={tabDisabled}>
+          <Code2 />
+          Developer tools
+        </MenuItem>
+        <MenuSeparator />
+        <MenuItem onClick={callTab(bridge.hardReload)} disabled={tabDisabled}>
+          <RotateCwIcon />
+          Hard reload
+        </MenuItem>
+        <MenuItem onClick={onNativePictureInPicture} disabled={tabDisabled}>
+          <ExternalLink />
+          {nativePictureInPicture
+            ? "Close separate preview window"
+            : "Open separate preview window"}
+        </MenuItem>
+        <MenuSub>
+          <MenuSubTrigger disabled={tabDisabled}>
+            <MoonIcon />
+            Appearance
+          </MenuSubTrigger>
+          <MenuSubPopup className="min-w-32">
+            <MenuRadioGroup
+              value={colorScheme}
+              onValueChange={(value) => {
+                if (!tabId) return;
+                void bridge
+                  .setColorScheme(tabId, value as DesktopPreviewColorScheme)
+                  .catch(() => undefined);
+              }}
+            >
+              {COLOR_SCHEME_OPTIONS.map((option) => (
+                <MenuRadioItem key={option.value} value={option.value}>
+                  {option.label}
+                </MenuRadioItem>
+              ))}
+            </MenuRadioGroup>
+          </MenuSubPopup>
+        </MenuSub>
+        <MenuSeparator />
         {/*
           Grouped so the heading has a `MenuGroup` ancestor — `MenuGroupLabel`
           reads its context and throws without one. The heading also answers
@@ -216,15 +345,27 @@ export function PreviewMoreMenu({
               void bridge.clearCookies(environmentId, profileId).catch(() => undefined)
             }
           >
+            <Trash2 />
             Clear cookies
           </MenuItem>
           <MenuItem
             onClick={() => void bridge.clearCache(environmentId, profileId).catch(() => undefined)}
           >
+            <Trash2 />
             Clear cache
           </MenuItem>
         </MenuGroup>
       </MenuPopup>
     </Menu>
+  );
+}
+
+/** A switch row's label with the same leading icon treatment as `MenuItem`. */
+function SwitchLabel({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <span className="flex items-center gap-2 [&>svg]:-mx-0.5 [&>svg]:text-muted-foreground [&>svg]:opacity-80">
+      {icon}
+      {children}
+    </span>
   );
 }

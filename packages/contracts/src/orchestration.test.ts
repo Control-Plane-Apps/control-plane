@@ -65,6 +65,9 @@ const decodeOrchestrationSession = Schema.decodeUnknownEffect(OrchestrationSessi
 const decodeOrchestrationThread = Schema.decodeUnknownEffect(OrchestrationThread);
 const decodeNoticePreview = Schema.decodeUnknownSync(OrchestrationThreadShell.fields.noticePreview);
 const decodeOrchestrationThreadShell = Schema.decodeUnknownEffect(OrchestrationThreadShell);
+const encodeOrchestrationThreadShell = Schema.encodeEffect(OrchestrationThreadShell);
+// A client from before a shell field existed: its decoder ignores the new key.
+const decodeOldClientThreadShell = Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.String }));
 const encodeThreadCreatedPayload = Schema.encodeEffect(ThreadCreatedPayload);
 
 function getOptionValue(
@@ -345,11 +348,19 @@ it("labels agent messages with a thread title, never a thread id", () => {
   );
   assert.equal(
     agentMessageToolLabel({ kind: "agent", threadTitle: "Coordinator" }),
-    "messaged Coordinator",
+    "Messaged Coordinator",
   );
   assert.equal(
     agentMessageToolLabel({ kind: "agent", threadTitle: "Coordinator" }, "inProgress"),
-    "messaging Coordinator",
+    "Messaging Coordinator",
+  );
+  assert.equal(
+    agentMessageToolLabel({
+      kind: "agent",
+      threadId: ThreadId.make("5f13b410-5497-44d6-af9c-6bfad3804593"),
+      threadTitle: "5f13b410-5497-44d6-af9c-6bfad3804593",
+    }),
+    "Messaged an agent",
   );
   assert.equal(isAgentOriginatedUserMessage({ role: "user", source: { kind: "agent" } }), true);
   assert.equal(isAgentOriginatedUserMessage({ role: "user" }), false);
@@ -384,7 +395,7 @@ it.effect("decodes an agent message source on persisted messages and turn starts
     assert.deepStrictEqual(message.source, {
       kind: "agent",
       threadTitle: "Coordinator",
-      threadId: "sender-1",
+      threadId: ThreadId.make("sender-1"),
     });
 
     const command = yield* decodeThreadTurnStartCommand({
@@ -403,7 +414,7 @@ it.effect("decodes an agent message source on persisted messages and turn starts
     assert.deepStrictEqual(command.message.source, {
       kind: "agent",
       threadTitle: "Coordinator",
-      threadId: "sender-1",
+      threadId: ThreadId.make("sender-1"),
     });
   }),
 );
@@ -643,7 +654,7 @@ it.effect("accepts bootstrap metadata in thread.turn.start", () =>
         prepareWorktree: {
           projectCwd: "/tmp/workspace",
           baseBranch: "main",
-          branch: "t3code/example",
+          branch: "cp/example",
           startFromOrigin: true,
           requireWorktree: true,
         },
@@ -831,6 +842,38 @@ it.effect("defaults settled fields when decoding historical thread data", () =>
     });
     const oldClientFields = yield* Schema.decodeUnknownEffect(oldLinkFields)(newServerWire);
     assert.deepStrictEqual(oldClientFields.linkedPullRequest, legacyLink);
+  }),
+);
+
+it.effect("decodes a thread shell's creator and tolerates servers that omit it", () =>
+  Effect.gen(function* () {
+    const base = {
+      id: "thread-1",
+      projectId: "project-1",
+      title: "Thread",
+      modelSelection: { provider: "codex", model: "gpt-5-codex" },
+      runtimeMode: "full-access",
+      branch: null,
+      worktreePath: null,
+      latestTurn: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      archivedAt: null,
+      session: null,
+      latestUserMessageAt: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+    };
+    const old = yield* decodeOrchestrationThreadShell(base);
+    assert.strictEqual(old.createdByThreadId, undefined);
+    const created = yield* decodeOrchestrationThreadShell({
+      ...base,
+      createdByThreadId: "manager",
+    });
+    assert.strictEqual(created.createdByThreadId, "manager");
+    const wire = yield* encodeOrchestrationThreadShell(created);
+    assert.deepStrictEqual(yield* decodeOldClientThreadShell(wire), { id: "thread-1" });
   }),
 );
 

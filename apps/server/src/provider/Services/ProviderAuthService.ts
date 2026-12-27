@@ -1,4 +1,4 @@
-import type { ProviderAuthState, ProviderInstanceId, ProviderSetupError } from "@t3tools/contracts";
+import type { ProviderAuthState, ProviderInstanceId, ProviderSetupError } from "@cp/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Stream from "effect/Stream";
@@ -19,6 +19,7 @@ export interface ProviderAuthController {
   /** The controller closes process admission before it stops routed sessions. */
   readonly logout: (
     stopSessions: Effect.Effect<void, ProviderSetupError>,
+    checkPhase?: Effect.Effect<void, ProviderSetupError>,
   ) => Effect.Effect<ProviderAuthState, ProviderSetupError>;
   readonly subscribe: (ownerSessionId: string) => Stream.Stream<ProviderAuthState>;
   readonly isLogoutPrompt?: (text: string, hasAttachments: boolean) => boolean;
@@ -49,7 +50,11 @@ export interface ProviderAuthServiceShape {
     ownerSessionId: string,
   ) => Stream.Stream<ProviderAuthState, ProviderSetupError>;
   readonly tryHandlePromptCommand: (
-    input: ProviderAuthTarget & { readonly text: string; readonly hasAttachments: boolean },
+    input: ProviderAuthTarget & {
+      readonly text: string;
+      readonly hasAttachments: boolean;
+      readonly phaseAuthorized?: Effect.Effect<boolean>;
+    },
   ) => Effect.Effect<boolean, ProviderSetupError>;
 }
 

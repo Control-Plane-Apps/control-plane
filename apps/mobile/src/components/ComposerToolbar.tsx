@@ -14,6 +14,7 @@ import {
 import { cn } from "../lib/cn";
 import { AppText as Text } from "./AppText";
 import { SymbolView } from "./AppSymbol";
+import { AppGlyph, type AppGlyphName } from "./AppSymbolGlyph";
 
 const COMPOSER_TOOLBAR_GAP = 8;
 const COMPOSER_TOOLBAR_FADE_WIDTH = 18;
@@ -33,6 +34,8 @@ export function ComposerInlineControl(props: {
   readonly icon?: ComponentProps<typeof SymbolView>["name"];
   readonly iconNode?: ReactNode;
   readonly label: string;
+  /** Quieter text after the label, such as the effort beside a model name. */
+  readonly detail?: string | null;
   readonly maxWidth?: ViewStyle["maxWidth"];
   readonly onPress?: () => void;
   readonly selected?: boolean;
@@ -80,6 +83,9 @@ export function ComposerInlineControl(props: {
         numberOfLines={props.chip ? undefined : 1}
       >
         {props.label}
+        {props.detail ? (
+          <Text className="font-t3-regular text-foreground-muted">{` ${props.detail}`}</Text>
+        ) : null}
       </Text>
       {props.showChevron === false ? null : (
         <SymbolView
@@ -225,13 +231,26 @@ export function ComposerToolbarScroller(props: {
   );
 }
 
+function actionIconSize(stop: boolean, circleSize: number | undefined): number {
+  if (circleSize === undefined) return 16;
+  // The stop square stays small inside its circle, as in a chat app's stop control.
+  if (stop) return Math.round(circleSize / 3);
+  return Math.round(circleSize * 0.47);
+}
+
 export function ComposerActionButton(props: {
   readonly accessibilityLabel: string;
+  /** Diameter of the filled circle; the touch target stays 44pt. */
+  readonly size?: number;
   readonly disabled?: boolean;
   readonly icon: ComponentProps<typeof SymbolView>["name"];
+  /** A design glyph drawn instead of `icon` (Send). */
+  readonly glyph?: AppGlyphName;
   readonly onPress: () => void;
   readonly variant?: "primary" | "danger";
 }) {
+  const iconColorClassName =
+    props.variant === "danger" ? "accent-danger-foreground" : "accent-primary-foreground";
   return (
     <Pressable
       accessibilityLabel={props.accessibilityLabel}
@@ -242,6 +261,11 @@ export function ComposerActionButton(props: {
       onPress={props.onPress}
     >
       <View
+        style={
+          props.size === undefined
+            ? undefined
+            : { width: props.size, height: props.size, borderRadius: props.size / 2 }
+        }
         className={cn(
           "size-[30px] items-center justify-center rounded-full",
           props.variant === "danger"
@@ -251,15 +275,23 @@ export function ComposerActionButton(props: {
               : "bg-primary",
         )}
       >
-        <SymbolView
-          name={props.icon}
-          size={16}
-          weight="semibold"
-          tintColorClassName={
-            props.variant === "danger" ? "accent-danger-foreground" : "accent-primary-foreground"
-          }
-          type="monochrome"
-        />
+        {props.glyph ? (
+          // Phone-Typing: a 20pt Send glyph in a 38pt circle, 1.5pt pen.
+          <AppGlyph
+            name={props.glyph}
+            size={Math.round((props.size ?? 30) * (20 / 38))}
+            strokeWidth={1.8}
+            colorClassName={iconColorClassName}
+          />
+        ) : (
+          <SymbolView
+            name={props.icon}
+            size={actionIconSize(props.icon === "stop.fill", props.size)}
+            weight="semibold"
+            tintColorClassName={iconColorClassName}
+            type="monochrome"
+          />
+        )}
       </View>
     </Pressable>
   );

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
-import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
+import type { ResolvedKeybindingsConfig } from "@cp/contracts";
+import { DEFAULT_RESOLVED_KEYBINDINGS } from "@cp/shared/keybindings";
 
 import {
   buildKeybindingRows,

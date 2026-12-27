@@ -1,7 +1,7 @@
-import { type EnvironmentShellSummary } from "@t3tools/client-runtime/state/shell";
-import { type NetworkStatus } from "@t3tools/client-runtime/connection";
-import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
+import { type EnvironmentShellSummary } from "@cp/client-runtime/state/shell";
+import { type NetworkStatus } from "@cp/client-runtime/connection";
+import { type EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
+import type { EnvironmentId, ServerConfig } from "@cp/contracts";
 
 import type { EnvironmentPresentation } from "./environments";
 
@@ -14,6 +14,8 @@ export interface WorkspaceEnvironment {
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
+  /** The sign-in expired or was revoked: offer pairing, not a retry. */
+  readonly signInEnded?: true;
 }
 
 export interface WorkspaceState {
@@ -47,6 +49,7 @@ export function projectWorkspaceEnvironment(
     connectionState: environment.connection.phase,
     connectionError: environment.connection.error,
     connectionErrorTraceId: environment.connection.traceId,
+    ...(environment.connection.signInEnded ? { signInEnded: true as const } : {}),
   };
 }
 

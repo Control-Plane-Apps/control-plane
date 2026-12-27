@@ -1,8 +1,8 @@
-import { projectQuestionToolInput } from "@t3tools/shared/toolActivity";
+import { projectQuestionToolInput } from "@cp/shared/toolActivity";
 import {
   type OrchestrationThreadActivity,
   UserInputAttachmentAnswerPayload,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 
 function record(value: unknown): Record<string, unknown> | undefined {

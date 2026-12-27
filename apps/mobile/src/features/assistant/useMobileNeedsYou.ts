@@ -1,18 +1,18 @@
 import {
   selectAssistantDecisions,
   mergeAssistantStatusBoards,
-} from "@t3tools/client-runtime/state/assistant-home";
-import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
-import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/assistant-home";
+import { peerSupportsStatusActions } from "@cp/client-runtime/state/statusActionSupport";
+import type { EnvironmentProject } from "@cp/client-runtime/state/shell";
 import {
   visibleProjectStatuses,
   statusKindOf,
   type AssistantNeedsYouEntry,
   type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { useMemo } from "react";
 import { useEnvironmentServerConfig, useProjects } from "../../state/entities";
-import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
+import { enabledEnvironmentIds } from "@cp/client-runtime/state/connections";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
 import * as Option from "effect/Option";
@@ -21,6 +21,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { environmentShell } from "../../state/shell";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
+import { summaryUnreachableLabels } from "./assistantScreen.logic";
 import { canRelayStatusQuestion } from "./needsYouAnswerRoute";
 import { scopedProjectKey } from "../../lib/scopedEntities";
 
@@ -74,7 +75,7 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
         moves: [],
         boards: [],
         directIds: liveEnvironmentIds,
-        remoteBoardsNotice: null,
+        unreachableLabels: [],
       };
     const projectByKey = new Map(projects.map((p) => [scopedProjectKey(p.environmentId, p.id), p]));
     const homeUnavailable = !liveEnvironmentIds.has(homeId) || query.error !== null;
@@ -124,17 +125,15 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
         workspaceRoot: null,
       },
     }));
-    const remoteBoardsNotice =
-      query.data &&
-      query.data.boards === undefined &&
-      query.data.machines.some(
-        (machine) =>
-          machine.environmentId !== homeId && !liveEnvironmentIds.has(machine.environmentId),
-      )
-        ? `Update Control Plane on ${config?.environment.label ?? machineLabels.get(homeId) ?? "the Assistant machine"} to see full boards from other machines.`
-        : null;
+    const unreachableLabels = summaryUnreachableLabels({
+      homeLabel: config?.environment.label ?? machineLabels.get(homeId) ?? null,
+      homeUnavailable,
+      live: liveEnvironmentIds,
+      machines: query.data?.machines ?? [],
+      boards,
+    });
     return {
-      remoteBoardsNotice,
+      unreachableLabels,
       boards,
       decisions,
       incomplete:
@@ -167,11 +166,4 @@ export function useMobileStatusOverview(homeId: EnvironmentId | null) {
   ]);
 }
 
-export function sentNeedsYouKey(item: NeedsYouItem): string {
-  return JSON.stringify([
-    item.environmentId,
-    item.projectId,
-    item.status.id,
-    item.status.decision.openedAt,
-  ]);
-}
+export { sentNeedsYouKey } from "../../state/decision-delivery";

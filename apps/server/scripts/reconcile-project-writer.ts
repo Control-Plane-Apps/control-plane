@@ -2,7 +2,7 @@
 import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as FileSystem from "effect/FileSystem";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
-import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import { reconcileAbandonedProjectWriter } from "../src/reach/projectMoveFence.ts";
 

@@ -1,4 +1,4 @@
-import { taskPeriodFor, type TaskHome, type TaskHorizon } from "@t3tools/contracts";
+import { taskPeriodFor, type TaskHome, type TaskHorizon } from "@cp/contracts";
 
 // Fork-owned. Where Quick add puts a task whose title names no day.
 

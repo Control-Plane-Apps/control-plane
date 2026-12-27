@@ -2,16 +2,16 @@ import { useAtomValue, RegistryContext } from "@effect/atom-react";
 import {
   selectAssistantDecisions,
   mergeAssistantStatusBoards,
-} from "@t3tools/client-runtime/state/assistant-home";
-import { peerSupportsStatusActions } from "@t3tools/client-runtime/state/statusActionSupport";
-import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
+} from "@cp/client-runtime/state/assistant-home";
+import { peerSupportsStatusActions } from "@cp/client-runtime/state/statusActionSupport";
+import { enabledEnvironmentIds } from "@cp/client-runtime/state/connections";
 import type {
   AssistantNeedsYouEntry,
   AssistantStatusBoard,
   AssistantNeedsYouResult,
   EnvironmentId,
-} from "@t3tools/contracts";
-import { statusKindOf, visibleProjectStatuses, WS_METHODS } from "@t3tools/contracts";
+} from "@cp/contracts";
+import { statusKindOf, visibleProjectStatuses, WS_METHODS } from "@cp/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/unstable/reactivity";
@@ -68,7 +68,6 @@ export interface AssistantNeedsYouState {
   readonly items: ReadonlyArray<AssistantNeedsYouEntry>;
   readonly loading: boolean;
   readonly failed: boolean;
-  readonly remoteBoardsNotice?: string;
   readonly machines: AssistantNeedsYouResult["machines"];
   readonly refresh: () => void;
   readonly liveEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -120,14 +119,6 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
           : aggregate.machines,
     [aggregate, failed, homeUnavailable],
   );
-  // 0.0.104 can forward decision answers, but only returns remote decision rows.
-  const remoteBoardsNotice =
-    aggregate &&
-    aggregate.boards === undefined &&
-    aggregate.machines.some((machine) => !liveEnvironmentIds.has(machine.environmentId)) &&
-    home
-      ? `Update Control Plane on ${home.serverConfig?.environment?.label ?? home.label} to see full boards from other machines.`
-      : undefined;
   const boards = useMemo(
     () =>
       mergeAssistantStatusBoards({
@@ -193,7 +184,6 @@ export function useAssistantNeedsYouState(): AssistantNeedsYouState {
             machine.statusQuestions === true,
         };
       }) ?? [],
-    ...(remoteBoardsNotice ? { remoteBoardsNotice } : {}),
     refresh,
     liveEnvironmentIds,
   };

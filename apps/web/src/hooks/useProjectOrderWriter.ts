@@ -1,8 +1,8 @@
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { type EnvironmentId, ProjectId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/runtime";
+import { type EnvironmentId, ProjectId } from "@cp/contracts";
 import { useCallback } from "react";
 
 import type { ProjectOrderWrite } from "../components/sidebar/projectArrange";

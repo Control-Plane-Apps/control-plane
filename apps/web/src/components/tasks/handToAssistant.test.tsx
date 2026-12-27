@@ -1,6 +1,6 @@
 import { act, useEffect } from "react";
 import { create, type ReactTestRenderer } from "react-test-renderer";
-import type { Task } from "@t3tools/contracts";
+import type { Task } from "@cp/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({

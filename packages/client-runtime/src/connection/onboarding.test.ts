@@ -2,7 +2,7 @@ import {
   AuthStandardClientScopes,
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -24,7 +24,7 @@ const CLIENT_PRESENTATION_LAYER = Layer.succeed(
   ClientPresentation,
   ClientPresentation.of({
     metadata: {
-      label: "T3 Code Test",
+      label: "Control Plane Test",
       deviceType: "desktop",
       os: "Test OS",
     },
@@ -129,7 +129,7 @@ describe("connection onboarding", () => {
       const tokenParams = new URLSearchParams(tokenBody);
       expect(tokenParams.get("subject_token")).toBe("pairing-token");
       expect(tokenParams.get("scope")).toBe(AuthStandardClientScopes.join(" "));
-      expect(tokenParams.get("client_label")).toBe("T3 Code Test");
+      expect(tokenParams.get("client_label")).toBe("Control Plane Test");
     }),
   );
 
@@ -195,6 +195,39 @@ describe("connection onboarding", () => {
         message: "Enter a backend URL.",
       });
       expect(calls).toEqual([]);
+    }),
+  );
+
+  it.effect("rejects blank renames, replaced targets and unavailable credentials", () =>
+    Effect.gen(function* () {
+      const environmentId = EnvironmentId.make("saved");
+      const identity = { environmentId, connectionId: "saved-link", label: "Existing" };
+      const entry = Option.some({
+        target: new BearerConnectionTarget(identity),
+        profile: Option.some(
+          new BearerConnectionProfile({
+            ...identity,
+            httpBaseUrl: "https://example.test/",
+            wsBaseUrl: "wss://example.test/",
+          }),
+        ),
+        enabled: true,
+      });
+      const input = { environmentId, renameConnectionId: identity.connectionId, label: "Studio" };
+      const credential = Option.some(new BearerConnectionCredential({ token: "saved-token" }));
+      for (const invalid of [
+        { ...input, label: "  " },
+        { ...input, renameConnectionId: "old" },
+      ]) {
+        const error = yield* Effect.flip(
+          prepareBearerConnectionUpdate({ entry, credential, input: invalid }),
+        );
+        expect(error.reason).toBe("configuration");
+      }
+      const missing = yield* Effect.flip(
+        prepareBearerConnectionUpdate({ entry, credential: Option.none(), input }),
+      );
+      expect(missing.reason).toBe("authentication");
     }),
   );
 

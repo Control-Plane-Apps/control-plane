@@ -1,18 +1,38 @@
+import { statusOpening } from "../status/phoneStatus.logic";
+import type { StatusCardTarget } from "@cp/client-runtime/state/projectSummary";
+import type { CoordinatorActivity } from "@cp/client-runtime/state/coordinator-activity";
+import type { SessionActivityLabel } from "@cp/client-runtime/state/session-activity";
+import {
+  quietDraftChanged,
+  type QuietDecision,
+  type QuietThreadState,
+  type ProjectStatus,
+} from "@cp/contracts";
+import { useIsFocused } from "@react-navigation/native";
+import { AppText as Text } from "../../components/AppText";
+import { switchQuietDraft } from "../../state/use-composer-drafts";
+import { decisionDeckAttempt } from "../status/phoneStatus.logic";
+import { usePhoneStatus } from "../status/usePhoneStatus";
+import { statusReplyTagFor } from "../status/projectStatus.logic";
+import { setStatusReplyTag } from "./replyContextStore";
+import { useQuietRead } from "./useQuietRead";
 import { ShareDestinationControl } from "../sharing/ShareDestinationControl";
+import { useChatLoadingPresentation } from "../connection/useChatLoadingPresentation";
+import { ConnectionStatusLine } from "../connection/ConnectionStatusLine";
 import { useConnectionStatusVisible } from "../connection/useConnectionStatusVisible";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
-import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
+import { type EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
 import {
   appendCodexArtifactTemplateUsePrompt,
   type CodexArtifactTemplate,
-} from "@t3tools/client-runtime/codex-artifact-templates";
+} from "@cp/client-runtime/codex-artifact-templates";
 import type {
   CodexFeedbackSubmission,
   EnvironmentThreadStatus,
-} from "@t3tools/client-runtime/state/threads";
+} from "@cp/client-runtime/state/threads";
 import { useKeyboardChatComposerInset, useKeyboardScrollToEnd } from "@legendapp/list/keyboard";
-import { resolveProviderSkillsForCwd } from "@t3tools/client-runtime/providerSkills";
+import { resolveProviderSkillsForCwd } from "@cp/client-runtime/providerSkills";
 import type { LegendListRef } from "@legendapp/list/react-native";
 import { HeaderHeightContext } from "@react-navigation/elements";
 import type {
@@ -28,11 +48,12 @@ import type {
   ThreadId,
   UsageLimitsReport,
   UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Haptics from "expo-haptics";
 import {
   memo,
   useCallback,
+  useImperativeHandle,
   useContext,
   useEffect,
   useLayoutEffect,
@@ -40,10 +61,12 @@ import {
   useRef,
   useState,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import {
   Alert,
   AppState,
+  Pressable,
   Keyboard,
   Platform,
   useWindowDimensions,
@@ -69,11 +92,15 @@ import Animated, {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useWorkspaceContentWidth } from "../layout/workspace-content-width";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
-import { collectProviderUsageLimits } from "@t3tools/shared/usageLimits";
+import { collectProviderUsageLimits } from "@cp/shared/usageLimits";
 import type { ComposerEditorHandle } from "../../components/ComposerEditor";
 import type { StatusTone } from "../../components/StatusPill";
 import type { ComposerMediaSource, DraftComposerAttachment } from "../../lib/composerImages";
-import { CHAT_CONTENT_MAX_WIDTH, type LayoutVariant } from "../../lib/layout";
+import {
+  CHAT_CONTENT_MAX_WIDTH,
+  THREAD_FEED_COMPOSER_GAP,
+  type LayoutVariant,
+} from "../../lib/layout";
 import { IOS_NAV_BAR_HEIGHT } from "../../lib/layoutMetrics";
 import { editPendingThreadMessage } from "../../state/edit-pending-thread-message";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
@@ -87,8 +114,12 @@ import type {
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { ComposerFeedback } from "./ComposerFeedback";
 import { ComposerUsageLimits } from "./ComposerUsageLimits";
+import { ClaudeAccountOutCard } from "../claude-plans/ClaudeAccountOutCard";
+import { isIPhone } from "../../lib/isIPhone";
 import { PendingUserInputCard } from "./PendingUserInputCard";
 import { ThreadCreationFailedCard } from "./ThreadCreationFailedCard";
+import { awaitsEmptyFeedSync } from "./thread-feed-header-reveal";
+import { hasNewMessagesBelow, latestFeedMessageId } from "./thread-feed-new-below";
 import {
   FLOATING_WORKING_CONTROL_COVERAGE,
   FloatingWorkingControl,
@@ -102,17 +133,20 @@ import {
   USER_INPUT_TOGGLE_DURATION_MS,
 } from "./pendingUserInputLayout";
 import {
-  COMPOSER_COLLAPSED_CHROME,
-  COMPOSER_EXPANDED_CHROME,
   COMPOSER_LAYOUT_TRANSITION,
   COMPOSER_TRANSITION_DURATION_MS,
   ThreadComposer,
 } from "./ThreadComposer";
+import { estimateComposerChromeHeight } from "./composerChrome";
+import { chatComposerPlaceholder } from "./composerPlaceholder";
 import { ThreadFeed, type ThreadFeedProps } from "./ThreadFeed";
 import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-live-follow";
 
 export interface ThreadDetailScreenProps {
+  readonly statusOpener: React.RefObject<((target: StatusCardTarget) => void) | null>;
+  readonly statusTarget?: StatusCardTarget | undefined;
+  readonly consumeStatusTarget: () => void;
   readonly worktreeSetup?: WorktreeSetupCardProps | null;
   readonly setupWorkingStartedAt?: string | null;
   readonly selectedThread: OrchestrationThreadShell;
@@ -127,7 +161,8 @@ export interface ThreadDetailScreenProps {
   readonly checkpoints: ThreadFeedProps["checkpoints"];
   readonly proposedPlans: ThreadFeedProps["proposedPlans"];
   readonly activeWorkStartedAt: string | null;
-  readonly isCompacting: boolean;
+  readonly coordinatorActivity: CoordinatorActivity | null;
+  readonly sessionActivity: SessionActivityLabel;
   /**
    * The server has not created this thread yet. "preparing" runs while the
    * queued creation is delivered (a worktree may be checking out); "failed"
@@ -151,14 +186,32 @@ export interface ThreadDetailScreenProps {
   /** Non-null when older turns exist beyond the loaded window. */
   readonly loadEarlier?: { readonly loading: boolean; readonly onLoadEarlier: () => void } | null;
   readonly assistantTimeline?: ThreadFeedProps["assistantTimeline"];
+  /** This is the Assistant and its thread has messages, even if the feed shows none. */
+  readonly savedAssistantChat?: boolean;
   /** The Assistant's overview above the conversation. */
   readonly feedListHeader?: ThreadFeedProps["listHeader"];
   /** The Assistant's ask cards under their replies. */
+  readonly renderBeforeMessage?: ThreadFeedProps["renderBeforeMessage"];
   readonly renderFeedEntryAccessory?: ThreadFeedProps["renderEntryAccessory"];
-  /** Drawn right above the composer (the Assistant's Needs-you pill). */
   readonly composerPlaceholder?: string;
+  /** Drawn right above the composer: Make decisions and its deck on the Assistant and coordinators. */
+  readonly composerAccessory?: ReactNode;
+  readonly replaceComposer?: boolean;
+  /** iPhone: extra space under the composer for a bar drawn below it (the Assistant's tab bar). */
+  readonly composerBottomLift?: number;
   /** After the last message: a coordinator's proposed tasks, a thread's linked task. */
-  readonly feedFooter?: ReactElement | null;
+  readonly feedFooter?: (scrollCaretVisible: boolean) => ReactElement;
+  readonly quietDecisionContext?:
+    | {
+        state: QuietThreadState;
+        draftRevision: number | undefined;
+        statuses: readonly ProjectStatus[];
+        auto: { blocked: () => boolean; target: QuietDecision; open: () => void } | undefined;
+      }
+    | undefined;
+  readonly quietRevision?: number | undefined;
+  readonly quietUnread?: boolean;
+  readonly unreadRevision?: number | undefined;
   readonly environmentId: EnvironmentId;
   readonly projectWorkspaceRoot: string | null;
   readonly threadCwd: string | null;
@@ -177,6 +230,8 @@ export interface ThreadDetailScreenProps {
   readonly onRemoveDraftImage: (imageId: string) => void;
   readonly onStopThread: () => void;
   readonly onSendMessage: () => Promise<MessageId | null>;
+  readonly signInEnded: boolean;
+  /** Reconnects, or opens pairing when `signInEnded`. */
   readonly onReconnectEnvironment: () => void;
   readonly onUpdateThreadModelSelection: (modelSelection: ModelSelection) => void;
   readonly onUpdateThreadRuntimeMode: (runtimeMode: RuntimeMode) => void;
@@ -275,6 +330,9 @@ const USER_INPUT_TOGGLE_TIMING = {
   easing: Easing.out(Easing.cubic),
 };
 
+/** Space between the iPhone composer card and the top of the open keyboard. */
+const PHONE_COMPOSER_KEYBOARD_GAP = 8;
+
 export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: ThreadDetailScreenProps) {
   const insets = useSafeAreaInsets();
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
@@ -336,32 +394,47 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   const [submittedMessageId, setSubmittedMessageId] = useState<MessageId | null>(null);
   const [endFollowEnabled, setEndFollowEnabled] = useState(true);
   // On iPhone keep the safe area in the measured dock. Translate it below
-  // the keyboard as it opens, so the card follows the keyboard frame.
+  // the keyboard as it opens, so the card follows the keyboard frame, but
+  // keep PHONE_COMPOSER_KEYBOARD_GAP of it so the card does not sit flush on
+  // the keyboard (the composer has no bottom padding of its own on iPhone).
   const phoneComposer = Platform.OS === "ios" && !Platform.isPad;
-  const keyboardDockOffset = phoneComposer ? insets.bottom : 0;
+  const composerLift = phoneComposer ? (props.composerBottomLift ?? 0) : 0;
+  const keyboardDockOffset = phoneComposer
+    ? Math.max(0, insets.bottom + composerLift - PHONE_COMPOSER_KEYBOARD_GAP)
+    : 0;
   const { progress: keyboardProgress } = useReanimatedKeyboardAnimation();
   const composerBottomInset = phoneComposer
-    ? insets.bottom
+    ? insets.bottom + composerLift
     : (Platform.OS === "android" ? isKeyboardVisible : composerExpanded || composerFocused)
       ? 0
       : Math.max(insets.bottom, 12);
-  const contentPresentationKind = props.contentPresentation.kind;
-  // The raw sync status enters "synchronizing" on every full fetch, cached or
-  // not. Whether messages are already on screen decides the pill label: no
-  // data yet → "Loading messages", cached data reconciling → "Syncing".
-  const threadSyncLabel = (() => {
-    switch (props.threadSyncStatus) {
-      case "empty":
-      case "cached":
-      case "synchronizing":
-        if (contentPresentationKind === "ready") {
-          return "Syncing messages...";
-        }
-        return contentPresentationKind === "loading" ? "Loading messages..." : null;
-      default:
-        return null;
+  const focusedThread = useIsFocused();
+  const opening = statusOpening({
+    approval: !!props.activePendingApproval,
+    userInput: !!props.activePendingUserInput,
+    composerReplaced: !!props.replaceComposer,
+    syncing: props.threadSyncStatus === "synchronizing",
+    focused: focusedThread,
+  });
+  const statusCard = usePhoneStatus(
+    focusedThread ? props.assistantTimeline : null,
+    selectedThreadKey,
+    opening.notification === "open" ? props.statusTarget : undefined,
+    props.consumeStatusTarget,
+  );
+  useImperativeHandle(props.statusOpener, () => (target: StatusCardTarget) => {
+    if (opening.tap === "decline") {
+      Alert.alert(
+        "Status",
+        props.threadSyncStatus === "synchronizing"
+          ? "Wait for this conversation to sync, then try again."
+          : "Finish the current request, then open Status again.",
+      );
+      return;
     }
-  })();
+    statusCard.show(target);
+  });
+  const contentPresentationKind = props.contentPresentation.kind;
   // One floating pill above the composer: it reads the connection phase while
   // disconnected, the sync state while messages load, then the working timer
   // once the feed is settled.
@@ -370,11 +443,29 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     props.connectionStateLabel === "offline",
     props.environmentId,
   );
+  // Loading lines replace the sync pill; on iPhone the connection line takes the composer
+  // placeholder's place, so only iPad and Android keep it in the floating pill.
+  const chatLoading = useChatLoadingPresentation({
+    scope: selectedThreadKey,
+    contentKind: contentPresentationKind,
+    syncStatus: props.threadSyncStatus,
+    connectionPhase: props.connectionStateLabel,
+    environmentLabel: props.environmentLabel,
+    signInEnded: props.signInEnded,
+  });
+  const composerConnectionLine =
+    phoneComposer && chatLoading.connection !== null ? (
+      <ConnectionStatusLine line={chatLoading.connection} onRetry={props.onReconnectEnvironment} />
+    ) : null;
   const floatingStatus = ((): FloatingWorkingStatus | null => {
+    if (phoneComposer && props.connectionStateLabel !== "connected") {
+      return null;
+    }
     const connectionStatus = connectionFloatingStatus({
       connectionError: props.connectionError,
       connectionState: props.connectionStateLabel,
       environmentLabel: props.environmentLabel,
+      signInEnded: props.signInEnded,
       onReconnect: props.onReconnectEnvironment,
     });
     if (connectionStatus !== null) {
@@ -394,15 +485,11 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     if (props.creationState?.kind === "failed") {
       return null;
     }
-    if (threadSyncLabel !== null) {
-      return { kind: "syncing", label: threadSyncLabel };
+    if (props.sessionActivity && contentPresentationKind === "ready") {
+      return { kind: "session", label: props.sessionActivity };
     }
-    if (props.isCompacting && contentPresentationKind === "ready") {
-      return { kind: "compacting" };
-    }
-    if (props.activeWorkStartedAt !== null && contentPresentationKind === "ready") {
-      return { kind: "working", startedAt: props.activeWorkStartedAt };
-    }
+    // No "Working for" pill (Loading-Flow: Gone). The feed's live row says
+    // what the agent is doing.
     return null;
   })();
   const showWorkingControl = floatingStatus !== null;
@@ -410,7 +497,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // stable when reconnecting hands off to syncing and then to a running turn.
   const showFloatingStatus =
     showWorkingControl ||
-    props.connectionStateLabel !== "connected" ||
+    (!phoneComposer && props.connectionStateLabel !== "connected") ||
     props.queuedMessages.length > 0 ||
     props.selectedThreadFeed.some(
       (entry) => "acknowledged" in entry && entry.acknowledged === true,
@@ -425,12 +512,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
           entry.message.text.trim().toLowerCase() !== "/compact"),
     ) ||
     (Boolean(props.loadEarlier) && props.selectedThread.latestUserMessageAt !== null);
-  const composerChrome =
-    Platform.OS === "ios" && !Platform.isPad
-      ? 108
-      : composerExpanded
-        ? COMPOSER_EXPANDED_CHROME
-        : COMPOSER_COLLAPSED_CHROME;
+  const approvalInComposer =
+    phoneComposer &&
+    props.activePendingUserInput === null &&
+    props.creationState?.kind !== "failed";
+  const composerChrome = estimateComposerChromeHeight({
+    phoneComposer,
+    expanded: composerExpanded,
+    hasDraftContent: props.draftMessage.trim().length > 0 || props.draftAttachments.length > 0,
+    hasReplyBar: reply != null,
+    hasApprovalPanel: approvalInComposer && props.activePendingApproval !== null,
+  });
   const composerOverlapHeight = composerChrome + composerBottomInset;
   // While a user-input request is pending, the questionnaire owns the
   // composer slot outright: expanded it is the full card, collapsed it is a
@@ -572,11 +664,12 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
   // includes the card — the coverage extra is iOS-only.
   const userInputCoverageApplies = Platform.OS === "ios" && activeUserInputRequestId !== null;
   const combinedContentInsetEndAdjustment = useSharedValue(
-    Math.max(0, estimatedOverlayHeight - nativeInsetOvercount),
+    Math.max(0, estimatedOverlayHeight - nativeInsetOvercount) + THREAD_FEED_COMPOSER_GAP,
   );
   useAnimatedReaction(
     () =>
-      contentInsetEndAdjustment.value -
+      contentInsetEndAdjustment.value +
+      THREAD_FEED_COMPOSER_GAP -
       keyboardDockOffset * keyboardProgress.value +
       floatingControlCoverage.value +
       (userInputCoverageApplies ? userInputInsetProgress.value * userInputCardCoverage.value : 0),
@@ -686,6 +779,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
       : { width: undefined, right: 0 },
   );
   const selectedInstanceId = props.selectedThread.modelSelection.instanceId;
+  const selectedProviderDriver = props.serverConfig?.providers.find(
+    (candidate) => candidate.instanceId === selectedInstanceId,
+  )?.driver;
   useStreamingHaptics(props.selectedThread.id, props.selectedThreadFeed);
   const selectedProviderSkills = useMemo(() => {
     const provider = props.serverConfig?.providers.find(
@@ -846,7 +942,124 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     });
   }, [freeze, scrollMessageToEnd]);
 
+  const quietContext = props.quietDecisionContext;
+  const question = quietContext?.auto;
+  const attempted = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !question ||
+      !focusedThread ||
+      !showContent ||
+      contentPresentationKind !== "ready" ||
+      props.threadSyncStatus !== "live"
+    )
+      return;
+    const key = JSON.stringify([selectedThreadKey, question.target.id, question.target.version]);
+    const attempt = decisionDeckAttempt(
+      attempted.current,
+      key,
+      statusCard.open || !!props.statusTarget,
+    );
+    attempted.current = attempt.attempted;
+    if (!attempt.open) return;
+    if (
+      !question.blocked() &&
+      endFollowEnabled &&
+      AppState.currentState === "active" &&
+      !reply &&
+      !props.draftMessage.trim() &&
+      !props.draftAttachments.length &&
+      !props.activePendingApproval &&
+      !props.activePendingUserInput
+    )
+      question.open();
+  }, [
+    question,
+    statusCard.open,
+    props.statusTarget,
+    focusedThread,
+    showContent,
+    contentPresentationKind,
+    props.threadSyncStatus,
+    selectedThreadKey,
+    endFollowEnabled,
+    reply,
+    props.draftMessage,
+    props.draftAttachments,
+    props.activePendingApproval,
+    props.activePendingUserInput,
+  ]);
+  const updatedQuestion =
+    reply?.kind === "status" && reply.tag.openedAt
+      ? quietContext?.statuses.find(
+          (row) =>
+            row.id === reply.tag.statusId &&
+            row.decision &&
+            !row.decision.answeredAt &&
+            row.decision.openedAt !== reply.tag.openedAt,
+        )
+      : undefined;
+  const changedDraft =
+    !reply &&
+    !!props.draftMessage.trim() &&
+    quietDraftChanged(quietContext?.state, quietContext?.draftRevision);
+  const decisionWarning =
+    quietContext && (updatedQuestion || changedDraft) ? (
+      <View className="px-5">
+        <Text accessibilityLiveRegion="polite" className="text-[15px] text-foreground-muted">
+          {updatedQuestion
+            ? "This question changed."
+            : "The decision list changed while you were typing."}
+        </Text>
+        {updatedQuestion || quietContext.state.decisions.length ? (
+          <Pressable
+            accessibilityRole="button"
+            className="min-h-11 justify-center"
+            onPress={() => {
+              if (updatedQuestion)
+                setStatusReplyTag(selectedThreadKey, statusReplyTagFor(updatedQuestion, "answer"));
+              switchQuietDraft(selectedThreadKey, quietContext.state.revision);
+            }}
+          >
+            <Text>{updatedQuestion ? "Answer the new one" : "Use the current questions"}</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    ) : null;
+  useQuietRead(
+    props.environmentId,
+    props.selectedThread.id,
+    showContent &&
+      endFollowEnabled &&
+      contentPresentationKind === "ready" &&
+      props.threadSyncStatus === "live" &&
+      !props.activePendingApproval &&
+      !props.activePendingUserInput
+      ? props.unreadRevision
+      : undefined,
+  );
   const showScrollToEndButton = contentPresentationKind === "ready" && !endFollowEnabled;
+  const latestMessageId = useMemo(
+    () => latestFeedMessageId(props.selectedThreadFeed),
+    [props.selectedThreadFeed],
+  );
+  // The newest message the reader had at the end; anything newer while scrolled up earns the dot.
+  const [seenMessageId, setSeenMessageId] = useState(latestMessageId);
+  if (endFollowEnabled && seenMessageId !== latestMessageId) {
+    setSeenMessageId(latestMessageId);
+  }
+  const [seenRevision, setSeenRevision] = useState(props.quietRevision);
+  if (endFollowEnabled && seenRevision !== props.quietRevision) {
+    setSeenRevision(props.quietRevision);
+  }
+  const newMessagesBelow =
+    (!endFollowEnabled &&
+      (props.quietUnread || (props.quietRevision ?? 0) > (seenRevision ?? 0))) ||
+    hasNewMessagesBelow({
+      followingEnd: endFollowEnabled,
+      latestMessageId,
+      seenMessageId,
+    });
   const { themeAppearance } = useAppearancePreferences();
   const isDarkMode = themeAppearance === "dark";
 
@@ -880,11 +1093,6 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
     feedTouchStartRef.current = null;
   }, []);
 
-  const approvalInComposer =
-    Platform.OS === "ios" &&
-    !Platform.isPad &&
-    props.activePendingUserInput === null &&
-    props.creationState?.kind !== "failed";
   const approvalPanel = props.activePendingApproval ? (
     <PendingApprovalCard
       approval={props.activePendingApproval}
@@ -896,6 +1104,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
 
   return (
     <View className="flex-1">
+      {statusCard.screen(decisionWarning)}
       {showContent ? (
         <View
           style={{
@@ -937,6 +1146,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             agentLabel={agentLabel}
             latestTurn={props.selectedThread.latestTurn}
             activeWorkStartedAt={props.activeWorkStartedAt}
+            coordinatorActivity={props.coordinatorActivity}
             listRef={listRef}
             freeze={freeze}
             anchorMessageId={anchorMessageId}
@@ -944,7 +1154,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             contentInsetEndAdjustment={combinedContentInsetEndAdjustment}
             contentTopInset={0}
             contentBottomInset={
-              estimatedOverlayHeight + (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0)
+              estimatedOverlayHeight +
+              THREAD_FEED_COMPOSER_GAP +
+              (showFloatingStatus ? FLOATING_WORKING_CONTROL_COVERAGE : 0)
             }
             contentMaxWidth={contentMaxWidth}
             layoutVariant={layoutVariant}
@@ -956,14 +1168,15 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
             loadEarlier={props.loadEarlier ?? null}
             assistantTimeline={props.assistantTimeline ?? null}
             listHeader={props.feedListHeader}
-            awaitingEmptyFeedSync={
-              props.threadSyncStatus === "synchronizing" &&
-              (props.connectionStateLabel === "connected" ||
-                props.connectionStateLabel === "connecting" ||
-                props.connectionStateLabel === "reconnecting")
-            }
+            awaitingEmptyFeedSync={awaitsEmptyFeedSync({
+              syncStatus: props.threadSyncStatus,
+              connection: props.connectionStateLabel,
+              savedAssistantChat: props.savedAssistantChat === true,
+            })}
+            renderBeforeMessage={props.renderBeforeMessage}
             renderEntryAccessory={props.renderFeedEntryAccessory}
-            footer={props.feedFooter}
+            footer={props.feedFooter?.(showScrollToEndButton)}
+            loadingLines={chatLoading.lines}
           />
         </View>
       ) : (
@@ -997,6 +1210,7 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 colorScheme={isDarkMode ? "dark" : "light"}
                 status={floatingStatus}
                 showScrollToEnd={showScrollToEndButton}
+                newMessagesBelow={newMessagesBelow}
                 onScrollToEnd={handleScrollToEnd}
               />
               <View className="w-full self-center" style={{ maxWidth: contentMaxWidth }}>
@@ -1007,6 +1221,14 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                     onDismiss={() => props.onDismissFeedback(submission.id)}
                   />
                 ))}
+                {/* Phone-Accounts-Chat: when the Claude plan Projects run on is
+                    out, offer the plan with the most left just above the composer. */}
+                {isIPhone && activeUserInputRequestId === null ? (
+                  <ClaudeAccountOutCard
+                    providerDriver={selectedProviderDriver}
+                    style={{ marginHorizontal: 20, marginBottom: 10 }}
+                  />
+                ) : null}
                 {usageLimitsReport && activeUserInputRequestId === null ? (
                   <Animated.View
                     className="shrink-0 px-4 pb-3"
@@ -1032,6 +1254,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                       onEditTask={props.creationState.onEditTask}
                     />
                   </Animated.View>
+                ) : null}
+                {!statusCard.isCoordinator && decisionWarning}
+                {props.composerAccessory && activeUserInputRequestId === null ? (
+                  <View
+                    className="shrink-0 px-5 pb-1"
+                    style={
+                      props.replaceComposer ? { paddingBottom: composerBottomInset } : undefined
+                    }
+                  >
+                    {props.composerAccessory}
+                  </View>
                 ) : null}
                 {(!approvalInComposer && approvalPanel) || props.activePendingUserInput ? (
                   <Animated.View
@@ -1076,7 +1309,9 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                 owns the slot instead. */}
               <View
                 style={
-                  activeUserInputRequestId !== null || props.creationState?.kind === "failed"
+                  activeUserInputRequestId !== null ||
+                  props.replaceComposer ||
+                  props.creationState?.kind === "failed"
                     ? { display: "none" }
                     : undefined
                 }
@@ -1109,16 +1344,17 @@ export const ThreadDetailScreen = memo(function ThreadDetailScreen(props: Thread
                   placeholder={
                     props.composerPlaceholder ??
                     (Platform.OS === "ios" && !Platform.isPad
-                      ? "Ask anything"
+                      ? chatComposerPlaceholder(props.selectedThreadFeed)
                       : props.assistantTimeline?.role === "coordinator"
                         ? "Message the coordinator"
                         : "Ask anything")
                   }
                   contentMaxWidth={contentMaxWidth}
                   connectionState={props.connectionStateLabel}
+                  placeholderAccessory={composerConnectionLine}
                   environmentLabel={props.environmentLabel}
                   selectedThread={props.selectedThread}
-                  hasCompactableConversation={hasCompactableConversation && !props.isCompacting}
+                  hasCompactableConversation={hasCompactableConversation && !props.sessionActivity}
                   serverConfig={props.serverConfig}
                   queueCount={props.selectedThreadQueueCount}
                   environmentId={props.environmentId}

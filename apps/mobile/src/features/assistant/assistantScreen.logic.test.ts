@@ -1,16 +1,32 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
-import { EnvironmentId, statusDecisionButtonReplyText } from "@t3tools/contracts";
+import {
+  selectAssistantDecisions,
+  type AssistantAskCard,
+} from "@cp/client-runtime/state/assistant-home";
+import {
+  EnvironmentId,
+  IsoDateTime,
+  ProjectId,
+  ProjectStatusId,
+  ThreadId,
+  statusDecisionButtonReplyText,
+  type AssistantNeedsYouEntry,
+  type AssistantStatusBoard,
+  type ProjectStatus,
+} from "@cp/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   anchorAskCards,
+  assistantGreeting,
   latestAssistantBrief,
   needsYouAnswerLabel,
   needsYouKey,
   assistantOverviewVisible,
   isAssistantPending,
+  pendingAssistantDecisionCount,
   pickAssistantEnvironment,
   withoutAnsweredMessages,
+  summaryUnreachableLabels,
   withoutAskActivities,
 } from "./assistantScreen.logic";
 
@@ -44,6 +60,119 @@ describe("Needs You reply text", () => {
 
   it("keys one version of one question", () => {
     expect(needsYouKey(status, decision)).toBe(`payments-retry@${Date.parse(decision.openedAt)}`);
+  });
+});
+
+describe("pendingAssistantDecisionCount", () => {
+  const envA = EnvironmentId.make("env-a");
+  const envB = EnvironmentId.make("env-b");
+  const projA = ProjectId.make("proj-a");
+  const projB = ProjectId.make("proj-b");
+  const coordA = ThreadId.make("coord-a");
+  const coordB = ThreadId.make("coord-b");
+
+  const keyOf = (entry: Pick<AssistantNeedsYouEntry, "environmentId" | "projectId" | "status">) =>
+    JSON.stringify([
+      entry.environmentId,
+      entry.projectId,
+      entry.status.id,
+      entry.status.decision.openedAt,
+    ]);
+
+  const makeDecideStatus = (
+    id: string,
+    openedAt = "2026-12-19T10:00:00.000Z",
+    answeredAt?: string,
+  ): ProjectStatus => ({
+    id: ProjectStatusId.make(id),
+    title: `Decision ${id}`,
+    summary: "Needs a call",
+    state: "needs-you",
+    kind: "decide",
+    updatedAt: IsoDateTime.make(openedAt),
+    decision: {
+      question: `Ship ${id}?`,
+      recommendation: "Go ahead",
+      openedAt: IsoDateTime.make(openedAt),
+      ...(answeredAt !== undefined ? { answeredAt: IsoDateTime.make(answeredAt) } : {}),
+    },
+  });
+
+  const makeMoveStatus = (id: string): ProjectStatus => ({
+    id: ProjectStatusId.make(id),
+    title: `Move ${id}`,
+    summary: "Waiting on user action",
+    state: "needs-you",
+    kind: "your-move",
+    updatedAt: IsoDateTime.make("2026-12-19T10:00:00.000Z"),
+  });
+
+  const makeWorkingStatus = (id: string): ProjectStatus => ({
+    id: ProjectStatusId.make(id),
+    title: `Working ${id}`,
+    summary: "In flight",
+    state: "working",
+    kind: "in-progress",
+    updatedAt: IsoDateTime.make("2026-12-19T10:00:00.000Z"),
+  });
+
+  const makeBoard = (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    coordinatorThreadId: ThreadId,
+    statuses: ReadonlyArray<ProjectStatus>,
+  ): AssistantStatusBoard => ({
+    environmentId,
+    machineLabel: "Mac mini",
+    projectId,
+    projectTitle: String(projectId),
+    coordinatorThreadId,
+    stale: false,
+    statuses: [...statuses],
+  });
+
+  function count(boards: AssistantStatusBoard[], sentKeys = new Set<string>()) {
+    return pendingAssistantDecisionCount({
+      boards,
+      decisions: selectAssistantDecisions(boards),
+      sentKeys,
+      keyOf,
+    });
+  }
+
+  it("counts only open decisions across projects, excluding moves and answered rows", () => {
+    const closed = makeDecideStatus(
+      "closed",
+      "2026-12-19T09:00:00.000Z",
+      "2026-12-19T09:05:00.000Z",
+    );
+    const first = makeBoard(envA, projA, coordA, [
+      makeWorkingStatus("w"),
+      makeMoveStatus("m"),
+      closed,
+    ]);
+    expect(count([])).toBe(0);
+    expect(count([first])).toBe(0);
+    expect(
+      count([
+        first,
+        makeBoard(envB, projB, coordB, [makeDecideStatus("d1"), makeDecideStatus("d2")]),
+        makeBoard(envB, projA, coordA, [makeDecideStatus("d1")]),
+      ]),
+    ).toBe(3);
+  });
+
+  it("drops sent answers immediately and keeps reopened decisions and matching ids elsewhere", () => {
+    const first = makeBoard(envA, projA, coordA, [makeDecideStatus("d1")]);
+    const second = makeBoard(envB, projB, coordB, [makeDecideStatus("d1")]);
+    const sent = new Set(selectAssistantDecisions([first]).map(keyOf));
+    expect(count([first, second], sent)).toBe(1);
+    expect(count([first], sent)).toBe(0);
+    expect(count([second], sent)).toBe(1);
+    const reopened = makeBoard(envA, projA, coordA, [
+      makeDecideStatus("d1", "2026-12-19T11:00:00.000Z"),
+    ]);
+    expect(count([reopened, second], sent)).toBe(2);
   });
 });
 
@@ -270,5 +399,62 @@ describe("assistantOverviewVisible", () => {
   it("is only on the Assistant", () => {
     expect(assistantOverviewVisible({ ...ready, active: false })).toBe(false);
     expect(assistantOverviewVisible({ ...ready, hasEnvironment: false })).toBe(false);
+  });
+});
+
+describe("assistantGreeting", () => {
+  it("follows the local hour", () => {
+    expect(assistantGreeting(6)).toBe("Good morning");
+    expect(assistantGreeting(12)).toBe("Good afternoon");
+    expect(assistantGreeting(17)).toBe("Good afternoon");
+    expect(assistantGreeting(18)).toBe("Good evening");
+  });
+});
+
+describe("summaryUnreachableLabels", () => {
+  const home = EnvironmentId.make("home");
+  const peer = EnvironmentId.make("peer");
+  const direct = EnvironmentId.make("direct");
+
+  it("lists nothing when every machine answers", () => {
+    expect(
+      summaryUnreachableLabels({
+        homeLabel: "Mac mini",
+        homeUnavailable: false,
+        live: new Set([home]),
+        machines: [{ environmentId: peer, label: "Office-1", state: "online" }],
+        boards: [{ environmentId: peer, machineLabel: "Office-1", stale: false }],
+      }),
+    ).toEqual([]);
+  });
+
+  it("names an offline peer and an old board, but not one the phone reaches directly", () => {
+    expect(
+      summaryUnreachableLabels({
+        homeLabel: "Mac mini",
+        homeUnavailable: false,
+        live: new Set([home, direct]),
+        machines: [
+          { environmentId: peer, label: "Office-2", state: "offline" },
+          { environmentId: direct, label: "MacBook Pro", state: "error" },
+        ],
+        boards: [
+          { environmentId: peer, machineLabel: "Office-2", stale: true },
+          { environmentId: direct, machineLabel: "MacBook Pro", stale: true },
+        ],
+      }),
+    ).toEqual(["Office-2", "Office-2"]);
+  });
+
+  it("names the Assistant's machine when it can't be reached", () => {
+    expect(
+      summaryUnreachableLabels({
+        homeLabel: "Mac mini",
+        homeUnavailable: true,
+        live: new Set(),
+        machines: [],
+        boards: [],
+      }),
+    ).toEqual(["Mac mini"]);
   });
 });

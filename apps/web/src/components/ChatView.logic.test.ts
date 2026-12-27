@@ -11,16 +11,18 @@ import {
   ThreadId,
   TurnId,
   type WorktreeSetupSnapshot,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AsyncResult } from "effect/unstable/reactivity";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { useQueuedMessageStore } from "../queuedMessageStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
 
 import type { Thread, ThreadShell, TurnDiffSummary } from "../types";
 import { deriveProviderInstanceEntries, NO_PROVIDER_MODEL_SELECTION } from "../providerInstances";
-import type { CodexArtifactTemplate } from "@t3tools/client-runtime/codex-artifact-templates";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import type { CodexArtifactTemplate } from "@cp/client-runtime/codex-artifact-templates";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   type RightPanelSurface,
   pullRequestSurface,
@@ -45,6 +47,7 @@ import {
   deriveLockedProvider,
   dismissBranchMismatchForSession,
   ENVIRONMENT_RECONNECT_WARNING_GRACE_MS,
+  resolveChatConnectionNotice,
   getAntigravitySendBlockReason,
   getStartedThreadModelChangeBlockReason,
   hasEnvironmentReconnectWarningGraceElapsed,
@@ -58,6 +61,8 @@ import {
   resolveBackgroundDraftWorkspaceOptions,
   resolveComposerInteractionMode,
   restorePlanFollowUpComposer,
+  returnFailedPlanFollowUp,
+  composerIsFree,
   resolveComposerProviderSelection,
   resolveDraftPromotionNavigationTarget,
   findRecordedWorktreeSetup,
@@ -74,7 +79,6 @@ import {
   rememberReadyThreadTimeline,
   resetHeldThreadTimeline,
   resolveThreadSwitchTimeline,
-  threadKeysShareEnvironment,
   timelineHasEphemeralPreviewUrls,
   scheduleEnvironmentReconnectWarning,
   startNewThreadForProject,
@@ -91,6 +95,9 @@ import {
   toolGroupConsumesUpwardNavigation,
   waitForRevertedMessage,
   prepareRevertedMessageAttachments,
+  isComposerPromptEditorDisabled,
+  resolveEnvironmentUnavailableSubmit,
+  shouldEnvironmentExpandComposerChrome,
 } from "./ChatView.logic";
 
 describe("agent browser close confirmation", () => {
@@ -669,15 +676,15 @@ describe("resolveThreadSwitchTimeline", () => {
 
   const held = { threadKey: "env-1:thread-a", entries: ["a1", "a2"] };
 
-  it("keeps the previous thread's entries while the next thread is loading", () => {
+  it("never shows another thread's entries while the next thread is loading", () => {
+    rememberReadyThreadTimeline(held);
     expect(
       resolveThreadSwitchTimeline({
         loading: true,
         activeThreadKey: "env-1:thread-b",
         nextEntries: [],
-        lastReady: held,
       }),
-    ).toEqual({ entries: ["a1", "a2"], displayThreadKey: "env-1:thread-a" });
+    ).toEqual({ entries: [], displayThreadKey: "env-1:thread-b" });
   });
 
   it("shows the new thread once its detail is ready", () => {
@@ -686,7 +693,6 @@ describe("resolveThreadSwitchTimeline", () => {
         loading: false,
         activeThreadKey: "env-1:thread-b",
         nextEntries: ["b1"],
-        lastReady: held,
       }),
     ).toEqual({ entries: ["b1"], displayThreadKey: "env-1:thread-b" });
   });
@@ -697,7 +703,6 @@ describe("resolveThreadSwitchTimeline", () => {
         loading: true,
         activeThreadKey: "env-1:thread-a",
         nextEntries: [],
-        lastReady: null,
       }),
     ).toEqual({ entries: [], displayThreadKey: "env-1:thread-a" });
   });
@@ -718,13 +723,6 @@ describe("resolveThreadSwitchTimeline", () => {
   it("survives a ChatView remount by remembering the last ready timeline", () => {
     rememberReadyThreadTimeline(held);
     expect(peekHeldThreadTimeline<string[]>()).toEqual(held);
-    expect(
-      resolveThreadSwitchTimeline({
-        loading: true,
-        activeThreadKey: "env-1:thread-b",
-        nextEntries: [],
-      }),
-    ).toEqual({ entries: ["a1", "a2"], displayThreadKey: "env-1:thread-a" });
   });
 
   it("paints a remembered destination instead of the last-viewed thread", () => {
@@ -760,18 +758,6 @@ describe("resolveThreadSwitchTimeline", () => {
         nextEntries: [],
       }),
     ).toEqual({ entries: [], displayThreadKey: "env-1:thread-a" });
-  });
-
-  it("does not hold another environment's timeline across a jump", () => {
-    expect(threadKeysShareEnvironment("env-1:thread-a", "env-2:thread-b")).toBe(false);
-    expect(
-      resolveThreadSwitchTimeline({
-        loading: true,
-        activeThreadKey: "env-2:thread-b",
-        nextEntries: [],
-        lastReady: held,
-      }),
-    ).toEqual({ entries: [], displayThreadKey: "env-2:thread-b" });
   });
 
   it("treats a foreign held timeline as paint-only", () => {
@@ -940,6 +926,70 @@ describe("shouldReleaseTimelineAnchorForToolActivity", () => {
     expect(shouldReleaseTimelineAnchorForToolActivity({ ...input, runningTurnId: null })).toBe(
       false,
     );
+  });
+});
+
+describe("resolveChatConnectionNotice", () => {
+  it("stays silent while a reconnect is inside the grace period", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "reconnecting",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("names the machine once a reconnect outlasts the grace period", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "connecting",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: true,
+      }),
+    ).toEqual({ kind: "reconnecting", text: "Reconnecting", machine: "Office-1" });
+  });
+
+  it("says the network is gone without waiting", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "offline",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "You are offline" });
+  });
+
+  it("reports a failed or outdated machine and stays quiet when connected", () => {
+    expect(
+      resolveChatConnectionNotice({
+        phase: "error",
+        machineLabel: null,
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "unreachable", text: "Can’t reach this machine" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "error",
+        signInEnded: true,
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Your sign-in has ended" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "unsupported",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Update Control Plane to connect" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "connected",
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: true,
+      }),
+    ).toBeNull();
   });
 });
 
@@ -1611,6 +1661,13 @@ describe("buildRunningThreadTurnInterruptInput", () => {
 });
 
 describe("deriveComposerSendState", () => {
+  it("allows an image-only send with no text", () => {
+    const state = deriveComposerSendState({ prompt: "", imageCount: 1, terminalContexts: [] });
+
+    expect(state.trimmedPrompt).toBe("");
+    expect(state.hasSendableContent).toBe(true);
+  });
+
   it("treats expired terminal pills as non-sendable content", () => {
     const state = deriveComposerSendState({
       prompt: "[Terminal 1 line 4](t3-context://v1/terminal/ctx-expired)",
@@ -1878,6 +1935,10 @@ describe("reconcileMountedTerminalThreadIds", () => {
         maxHiddenThreadCount: 2,
       }),
     ).toEqual(["thread-b", "thread-c", "thread-a"]);
+  });
+
+  it("caps hidden mounted terminal drawers to 3 background threads by default", () => {
+    expect(MAX_HIDDEN_MOUNTED_TERMINAL_THREADS).toBe(3);
   });
 
   it("drops closed threads and enforces the hidden mounted cap", () => {
@@ -2506,6 +2567,91 @@ describe("restorePlanFollowUpComposer", () => {
   });
 });
 
+describe("a failed plan follow-up", () => {
+  const sentFrom = scopeThreadRef(EnvironmentId.make("plan-env"), ThreadId.make("plan-a"));
+  const other = scopeThreadRef(EnvironmentId.make("plan-env"), ThreadId.make("plan-b"));
+  const key = scopedThreadKey(sentFrom);
+  const drafts = () => useComposerDraftStore.getState();
+  const stored = (ref: typeof sentFrom) => drafts().getComposerDraft(ref)?.prompt ?? "";
+  const queue = () => useQueuedMessageStore.getState().queuesByThreadKey[key] ?? [];
+
+  /** Fails a reply sent from plan-a; `live` is the text in the composer on screen by then. */
+  const fail = (live: string, movedOn: boolean, reply = "Use tabs") => {
+    const screen = { text: live, cursorResets: 0 };
+    const snapshot = {
+      prompt: reply,
+      terminalContexts: [],
+      reviewComments: [],
+      previewAnnotations: [],
+    };
+    returnFailedPlanFollowUp({
+      threadKey: key,
+      composerMovedOn: movedOn,
+      composerFree: composerIsFree(
+        drafts().getComposerDraft(sentFrom),
+        movedOn ? null : { prompt: live, images: [], files: [], terminalContexts: [] },
+      ),
+      submitted: {
+        ...snapshot,
+        id: "plan-reply",
+        images: [],
+        files: [],
+        submissionIntent: "foreground",
+        createdAt: now,
+      },
+      snapshot,
+      writeLive: ({ prompt }) => {
+        screen.text = prompt;
+      },
+      writePrompt: (prompt) => drafts().setPrompt(sentFrom, prompt),
+      writeTerminalContexts: () => {},
+      writeReviewComments: () => {},
+      writePreviewAnnotations: () => {},
+      resetCursor: () => {
+        screen.cursorResets += 1;
+      },
+    });
+    return screen;
+  };
+
+  beforeEach(() => {
+    useQueuedMessageStore.getState().drain(key);
+    drafts().setPrompt(sentFrom, "");
+    drafts().setPrompt(other, "");
+  });
+
+  it("goes back into the composer it left", () => {
+    expect(fail("", false)).toEqual({ text: "Use tabs", cursorResets: 1 });
+    expect(stored(sentFrom)).toBe("Use tabs");
+    expect(queue()).toEqual([]);
+  });
+
+  it("goes back to its own thread after a switch, leaving the other draft alone", () => {
+    drafts().setPrompt(other, "Draft in B");
+    expect(fail("Draft in B", true)).toEqual({ text: "Draft in B", cursorResets: 0 });
+    expect(stored(other)).toBe("Draft in B");
+    expect(stored(sentFrom)).toBe("Use tabs");
+    expect(queue()).toEqual([]);
+  });
+
+  it.each([false, true])("is held when its thread has newer text (switched: %s)", (movedOn) => {
+    drafts().setPrompt(sentFrom, "Newer text");
+    const live = movedOn ? "" : "Newer text";
+    expect(fail(live, movedOn)).toEqual({ text: live, cursorResets: 0 });
+    expect(stored(sentFrom)).toBe("Newer text");
+    expect(queue()).toMatchObject([
+      { id: "plan-reply", prompt: "Use tabs", holdUntilUserAction: true },
+    ]);
+  });
+
+  it("holds nothing for Implement, which the plan still offers", () => {
+    drafts().setPrompt(sentFrom, "Newer text");
+    fail("Newer text", false, "");
+    expect(stored(sentFrom)).toBe("Newer text");
+    expect(queue()).toEqual([]);
+  });
+});
+
 describe("worktree setup visibility", () => {
   const stage = (
     id: "fetch" | "checkout" | "submodules" | "setup-script" | "agent",
@@ -2612,5 +2758,99 @@ describe("worktree setup visibility", () => {
       ...settledDone,
       sequence: 9,
     });
+  });
+});
+
+describe("resolveEnvironmentUnavailableSubmit", () => {
+  it("sends normally while the environment is connected", () => {
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: false,
+        isQueuedMessage: false,
+        hasDirectAnnotation: false,
+      }),
+    ).toBe("send");
+  });
+
+  it("queues the live draft instead of rejecting it while reconnecting", () => {
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: true,
+        isQueuedMessage: false,
+        hasDirectAnnotation: false,
+      }),
+    ).toBe("queue");
+  });
+
+  it("holds an already queued message and a direct annotation until reconnected", () => {
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: true,
+        isQueuedMessage: true,
+        hasDirectAnnotation: false,
+      }),
+    ).toBe("hold");
+    expect(
+      resolveEnvironmentUnavailableSubmit({
+        environmentUnavailable: true,
+        isQueuedMessage: false,
+        hasDirectAnnotation: true,
+      }),
+    ).toBe("hold");
+  });
+});
+
+describe("shouldEnvironmentExpandComposerChrome", () => {
+  it("does not resize the composer for a reconnect inside the warning grace", () => {
+    for (const phase of ["connecting", "reconnecting"] as const) {
+      expect(shouldEnvironmentExpandComposerChrome({ phase, reconnectGraceElapsed: false })).toBe(
+        false,
+      );
+      expect(shouldEnvironmentExpandComposerChrome({ phase, reconnectGraceElapsed: true })).toBe(
+        true,
+      );
+    }
+  });
+
+  it("expands for lasting failures and never while connected", () => {
+    expect(
+      shouldEnvironmentExpandComposerChrome({ phase: "connected", reconnectGraceElapsed: true }),
+    ).toBe(false);
+    expect(
+      shouldEnvironmentExpandComposerChrome({ phase: null, reconnectGraceElapsed: true }),
+    ).toBe(false);
+    for (const phase of ["offline", "error", "unsupported", "available"] as const) {
+      expect(shouldEnvironmentExpandComposerChrome({ phase, reconnectGraceElapsed: false })).toBe(
+        true,
+      );
+    }
+  });
+});
+
+describe("isComposerPromptEditorDisabled", () => {
+  it("keeps the editor typeable when only the workspace is missing", () => {
+    expect(
+      isComposerPromptEditorDisabled({
+        isConnecting: false,
+        isComposerApprovalState: false,
+        isChoiceOnlyPendingQuestion: false,
+        activePendingIsResponding: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("stays read-only for approvals, choice-only questions and in-flight answers", () => {
+    const base = {
+      isConnecting: false,
+      isComposerApprovalState: false,
+      isChoiceOnlyPendingQuestion: false,
+      activePendingIsResponding: false,
+    };
+    expect(isComposerPromptEditorDisabled({ ...base, isComposerApprovalState: true })).toBe(true);
+    expect(isComposerPromptEditorDisabled({ ...base, isChoiceOnlyPendingQuestion: true })).toBe(
+      true,
+    );
+    expect(isComposerPromptEditorDisabled({ ...base, activePendingIsResponding: true })).toBe(true);
+    expect(isComposerPromptEditorDisabled({ ...base, isConnecting: true })).toBe(true);
   });
 });

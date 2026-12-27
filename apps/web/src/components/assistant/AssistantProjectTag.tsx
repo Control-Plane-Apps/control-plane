@@ -1,4 +1,4 @@
-import type { ProjectSource } from "@t3tools/contracts";
+import type { ProjectSource } from "@cp/contracts";
 import { ProjectMark } from "../ProjectMark";
 
 export function AssistantProjectTag({

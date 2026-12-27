@@ -9,36 +9,18 @@
 import {
   isAgentPeerMessageId,
   isProviderAvailable,
-  isRunningAgent,
   type MessageId,
   type ModelSelection,
   type OrchestrationSession,
-  type OrchestrationThreadShell,
   type RuntimeMode,
   RuntimeMode as RuntimeModeSchema,
   type ServerProvider,
-} from "@t3tools/contracts";
-import { resolveSelectableModel } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { resolveSelectableModel } from "@cp/shared/model";
 
 import { agentSendId, capUtf8 } from "../../../orchestration/agentProtocol.ts";
-import { threadHasQueuedTurnStart } from "../../../orchestration/ThreadSettlementPolicy.ts";
 import type { ProjectionThreadMessage } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import type { ProjectionTurn } from "../../../persistence/Services/ProjectionTurns.ts";
-
-/**
- * Counts toward the Project's running cap: live work, work blocked on the
- * user, or a first message no turn has adopted yet (an agent created a moment
- * ago whose session has not started).
- */
-export function isAgentCountedRunning(
-  thread: Pick<
-    OrchestrationThreadShell,
-    "hasPendingApprovals" | "hasPendingUserInput" | "session" | "latestUserMessageAt" | "latestTurn"
-  >,
-  now: string,
-): boolean {
-  return isRunningAgent(thread) || threadHasQueuedTurnStart(thread, now);
-}
 
 interface AgentRefThread {
   readonly id: string;

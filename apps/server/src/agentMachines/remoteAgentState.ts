@@ -1,6 +1,6 @@
 /**
  * Pure rules for agents that run on a linked machine: when a request is done,
- * what phase an agent reads as, and how busy a machine is. Everything reads
+ * and what phase an agent reads as. Everything reads
  * the peer's own timestamps, never the home clock. Fork-owned; see
  * docs/internals/multi-machine-agents.md.
  *
@@ -8,19 +8,84 @@
  */
 import {
   isRunningAgent,
-  type OrchestrationShellSnapshot,
+  type OrchestrationThread,
   type OrchestrationThreadShell,
-} from "@t3tools/contracts";
+  type RemoteAgentRecord,
+} from "@cp/contracts";
 
-import { isAgentCountedRunning } from "../mcp/toolkits/agents/agentScope.ts";
+import { agentPushId } from "../orchestration/agentProtocol.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
+
+/**
+ * How far after the home reservation a legacy peer thread may have been
+ * stamped. Before linked creates kept the home time (December 17, 2026), the
+ * peer stamped its thread on receipt, a moment after the home reservation.
+ */
+export const LEGACY_PEER_CREATED_AT_WINDOW_MS = 60_000;
+
+/**
+ * Whether a peer thread's `createdAt` identifies this record's thread for a
+ * terminal Stop or Settle. A stored `peerCreatedAt` must match exactly. A
+ * record without one accepts its home time or a peer time shortly after it,
+ * never before. Anything that starts or resumes work keeps the exact check.
+ */
+export function matchesLifecyclePeerCreatedAt(
+  record: Pick<RemoteAgentRecord, "createdAt" | "peerCreatedAt">,
+  observed: string,
+): boolean {
+  if (record.peerCreatedAt != null) return observed === record.peerCreatedAt;
+  if (observed === record.createdAt) return true;
+  const home = Date.parse(record.createdAt);
+  const peer = Date.parse(observed);
+  return (
+    Number.isFinite(home) &&
+    Number.isFinite(peer) &&
+    peer >= home &&
+    peer - home <= LEGACY_PEER_CREATED_AT_WINDOW_MS
+  );
+}
+
+export const isActivePlacement = (record: RemoteAgentRecord) =>
+  record.state === "open" &&
+  record.endedAt === null &&
+  record.lastPhase !== "stale" &&
+  !record.waitId &&
+  !record.preservedMoveWaitId &&
+  !record.unreachableSince &&
+  !record.stoppingAt &&
+  !record.handoff &&
+  !record.inFlight?.suppressed;
+
+export const isActiveManager = (record: RemoteAgentRecord, coordinator: string) =>
+  record.manager === true && record.creatorThreadId === coordinator && isActivePlacement(record);
+
+// A result delivered to a placed manager retains the child as its sender.
+// Its home, not a predecessor guessed from the path, owns the return route.
+export function managerReport(record: RemoteAgentRecord, requestId: string) {
+  if (!record.manager || !record.firstMessageAccepted || !record.firstMessageId) return;
+  const prefix = `cp-remote-send:${record.threadId}:result:`;
+  if (!requestId.startsWith(prefix)) return;
+  const push = record.resultReceipts?.find((id) => prefix + encodeURIComponent(id) === requestId);
+  const binding = push && record.resultAssignments?.[push];
+  if (
+    !push ||
+    !binding ||
+    binding.assignment !== record.firstMessageId ||
+    !push.startsWith(agentPushId(binding.child, "")) ||
+    binding.child === record.creatorThreadId ||
+    binding.child === record.threadId
+  )
+    return;
+  return binding.child;
+}
 
 /** The slice of a peer thread's shell the bridge reads. */
 export type PeerThreadView = Pick<
   OrchestrationThreadShell,
   | "latestTurn"
   | "session"
+  | "sessionStop"
   | "hasPendingApprovals"
   | "hasPendingUserInput"
   | "latestUserMessageAt"
@@ -119,30 +184,6 @@ export function remotePhase(input: {
   return "idle";
 }
 
-/** How long a placement counts toward a machine's load before its snapshot must show it. */
-export const PLACEMENT_GRACE_MS = 120_000;
-
-/**
- * Running agents on a machine: every non-archived thread the snapshot counts
- * as running, judged at the snapshot's own time, plus this home's recent
- * placements the snapshot does not show running yet (so a burst of creates
- * spreads before the peer catches up).
- */
-export function machineLoad(input: {
-  readonly snapshot: Pick<OrchestrationShellSnapshot, "threads" | "updatedAt">;
-  readonly recentPlacements: ReadonlyArray<{ readonly threadId: string }>;
-}): number {
-  const { snapshot } = input;
-  const running = new Set<string>();
-  for (const thread of snapshot.threads) {
-    if (thread.archivedAt === null && isAgentCountedRunning(thread, snapshot.updatedAt)) {
-      running.add(thread.id);
-    }
-  }
-  const unseen = input.recentPlacements.filter((placement) => !running.has(placement.threadId));
-  return running.size + unseen.length;
-}
-
 /** For the local machine, whose threads carry the home clock. */
 export function isThreadBusy(thread: PeerThreadView): boolean {
   return isRunningAgent(thread);
@@ -201,9 +242,8 @@ export function remoteReadTurns(input: {
 }
 
 /**
- * The agent's last complete reply after the request, from a peer thread's
- * messages. Falls back to the last complete reply when the request is outside
- * the window the peer returned.
+ * Undefined means the page cannot establish the result. Null means we saw
+ * the request and its turn ended without a final message.
  */
 export function remoteResultText(input: {
   readonly messages: ReadonlyArray<{
@@ -211,16 +251,122 @@ export function remoteResultText(input: {
     readonly role: string;
     readonly text: string;
     readonly streaming: boolean;
+    readonly turnId?: string | null;
+    readonly source?: OrchestrationThread["messages"][number]["source"];
   }>;
   readonly requestMessageId: string;
-}): string | null {
-  const at = input.messages.findIndex((message) => message.id === input.requestMessageId);
-  const after = at === -1 ? input.messages : input.messages.slice(at + 1);
-  const reply = after.findLast(
-    (message) =>
-      message.role === "assistant" && !message.streaming && message.text.trim().length > 0,
+  readonly answers?: NonNullable<RemoteAgentRecord["inFlight"]>["answers"];
+  readonly latestTurn?: PeerThreadView["latestTurn"];
+  /** Exact historical association from the peer's bounded projection. */
+  readonly requestTurnId?: string | undefined;
+}): string | null | undefined {
+  const at = input.messages.findIndex(
+    (message) => message.role === "user" && message.id === input.requestMessageId,
   );
+  if (at === -1) return undefined;
+  // An answer to a worker's question steers the same running turn. Any
+  // other user message starts a separate response window.
+  const after = input.messages.slice(at + 1);
+  let index = 0;
+  const next = after.findIndex((m) => {
+    if (m.role !== "user") return false;
+    const receipt = input.answers?.[index++];
+    return (
+      !receipt ||
+      receipt.messageId !== m.id ||
+      receipt.turnId !== input.requestTurnId ||
+      m.source?.kind !== "agent" ||
+      m.source.threadId !== receipt.sender ||
+      m.source.answerTurnId !== receipt.turnId
+    );
+  });
+  if (
+    input.answers?.length &&
+    (index < input.answers.length || (next >= 0 && index <= input.answers.length))
+  )
+    return undefined;
+  const window = next < 0 ? after : after.slice(0, next);
+  // Some windows contain turn-linked assistant rows but omit the turnless
+  // user row between them. Their order alone cannot identify the reply.
+  const turns = new Set(
+    window.filter((m) => m.role === "assistant" && m.turnId).map((m) => m.turnId),
+  );
+  if (turns.size > 1) return undefined;
+  // Old peers expose only latestTurn. A later prompt makes the earlier
+  // outcome unknowable, even when we can see the earlier reply text.
+  if (next >= 0 && input.latestTurn && !input.requestTurnId) return undefined;
+  if (input.requestTurnId && turns.size && !turns.has(input.requestTurnId)) return undefined;
+  const latest =
+    next < 0 && (!input.requestTurnId || input.requestTurnId === input.latestTurn?.turnId)
+      ? input.latestTurn
+      : null;
+  if (latest?.assistantMessageId) {
+    // Older peers could name a guessed `assistant:<turnId>` that never
+    // became a message. The completed turn's own last reply is then the answer.
+    const final =
+      window.find((m) => m.role === "assistant" && m.id === latest.assistantMessageId) ??
+      window.findLast((m) => m.role === "assistant" && m.turnId === latest.turnId);
+    if (!final || final.streaming || (final.turnId && final.turnId !== latest.turnId)) {
+      return undefined;
+    }
+    return final.text.trim().length > 0 ? final.text : null;
+  }
+  const reply = window.findLast(
+    (m) => m.role === "assistant" && !m.streaming && m.text.trim().length > 0,
+  );
+  if (reply?.turnId && latest && reply.turnId !== latest.turnId) return undefined;
+  if (!reply && window.some((m) => m.role === "assistant" && m.streaming)) return undefined;
   return reply?.text ?? null;
+}
+
+/** Only an explicit pre-dispatch receipt can override a nonterminal shell.
+ * A previous turn, a later message or a second failure can make the window ambiguous. */
+export function assignedStartRefusal(record: RemoteAgentRecord, thread: OrchestrationThread) {
+  const request = record.inFlight;
+  const original = thread.messages.at(-1);
+  if (
+    !request ||
+    !record.requiredModel ||
+    request.answers?.length ||
+    request.quarantined ||
+    request.answeredPeerMessageId ||
+    request.suppressed ||
+    request.noResult ||
+    thread.session?.activeTurnId ||
+    thread.session?.status === "running" ||
+    (thread.latestTurn?.turnId ?? null) !== request.baselineTurnId ||
+    thread.latestTurn?.state === "running" ||
+    original?.id !== request.messageId ||
+    original.role !== "user" ||
+    original.turnId ||
+    original.source?.kind !== "agent" ||
+    original.source.answerTurnId ||
+    original.source.threadId !== request.replyTo ||
+    original.source.requiredModel !== record.requiredModel ||
+    (original.source.replyTo !== undefined && original.source.replyTo !== request.replyTo) ||
+    thread.messages.filter((m) => m.id === request.messageId).length !== 1
+  )
+    return null;
+  const failures = thread.activities.filter(
+    (a) =>
+      a.kind === "provider.turn.start.failed" &&
+      (a.payload as { requestId?: unknown } | null)?.requestId === request.messageId,
+  );
+  const failure = failures[0];
+  if (failures.length !== 1 || !failure || failure.turnId !== null) return null;
+  const payload = failure.payload as {
+    refusedBeforeSend?: unknown;
+    resultDelivery?: unknown;
+    deliveryHeld?: unknown;
+    detail?: unknown;
+  };
+  return payload.refusedBeforeSend === true &&
+    payload.resultDelivery === undefined &&
+    payload.deliveryHeld === undefined &&
+    typeof payload.detail === "string" &&
+    payload.detail.trim()
+    ? payload.detail
+    : null;
 }
 
 /** The detail the peer recorded when the provider could not start the request's turn. */
@@ -239,4 +385,68 @@ export function remoteStartFailureDetail(input: {
   });
   const detail = (failure?.payload as { readonly detail?: unknown } | undefined)?.detail;
   return typeof detail === "string" && detail.length > 0 ? detail : null;
+}
+
+// A restart join needs both the peer's private provider receipt and the
+// sender's exact acknowledgments. Reply-looking IDs alone prove neither.
+export function resumedResult(input: {
+  request: NonNullable<RemoteAgentRecord["inFlight"]>;
+  thread: OrchestrationThread;
+  previous: string;
+  resumed: string;
+}): string | undefined {
+  const { request, thread, previous, resumed } = input;
+  const end = thread.latestTurn;
+  if (
+    !end ||
+    end.state !== "completed" ||
+    end.turnId !== resumed ||
+    previous === resumed ||
+    previous === request.baselineTurnId ||
+    resumed === request.baselineTurnId
+  )
+    return;
+  const at = thread.messages.findIndex((m) => m.id === request.messageId);
+  const original = thread.messages[at];
+  if (
+    original?.role !== "user" ||
+    original.source?.kind !== "agent" ||
+    original.source.threadId !== request.replyTo ||
+    (original.source.replyTo !== undefined && original.source.replyTo !== request.replyTo)
+  )
+    return;
+  const answers = request.answers ?? [];
+  if (answers.at(-1)?.question !== request.answeredPeerMessageId) return;
+  let count = 0;
+  let resumedSeen = false;
+  const tail = thread.messages.slice(at + 1);
+  for (const m of tail) {
+    if (m.role === "user") {
+      const receipt = answers[count++];
+      if (
+        resumedSeen ||
+        !receipt ||
+        receipt.messageId !== m.id ||
+        receipt.sender !== request.replyTo ||
+        receipt.turnId !== previous ||
+        m.source?.kind !== "agent" ||
+        m.source.threadId !== receipt.sender ||
+        m.source.answerTurnId !== previous
+      )
+        return;
+    } else if (m.role === "assistant") {
+      if (m.turnId === resumed) resumedSeen = true;
+      else if (resumedSeen || m.turnId !== previous) return;
+    }
+  }
+  const final = tail.findLast((m) => m.role === "assistant");
+  if (
+    count === answers.length &&
+    final &&
+    final.turnId === resumed &&
+    final.id === end.assistantMessageId &&
+    !final.streaming &&
+    final.text.trim()
+  )
+    return final.text;
 }

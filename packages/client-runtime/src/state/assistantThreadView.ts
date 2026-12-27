@@ -6,7 +6,7 @@ import {
   type AssistantThreadRole,
   type OrchestrationMessageSource,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 // Fork-owned. How a thread in a Project renders, shared by the desktop chat
 // view and the mobile thread screen.
@@ -38,8 +38,7 @@ export function resolveAssistantThreadChrome(input: {
     showGitControls: showPullRequestControls && input.isGitRepo,
     showPullRequestControls,
     supportsMultipleModels: role === null,
-    // Coordinators and standing agents never settle; the server rejects it too.
-    keybindingSettle: role === null || (role === "agent" && !input.isStanding),
+    keybindingSettle: role !== "coordinator",
     keybindingPin: role !== "coordinator",
   };
 }

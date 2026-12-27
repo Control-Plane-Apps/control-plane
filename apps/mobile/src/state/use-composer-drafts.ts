@@ -16,7 +16,7 @@ import {
   type ProjectId,
   type ProviderInteractionMode,
   type RuntimeMode,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Schema from "effect/Schema";
 import { useEffect } from "react";
 import { Atom } from "effect/unstable/reactivity";
@@ -28,9 +28,9 @@ import {
   formatComposerContextReference,
   sanitizeComposerContextLabel,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
-import { imageMimeType } from "@t3tools/shared/image";
-import { videoMimeType } from "@t3tools/shared/video";
+} from "@cp/shared/composerContextReferences";
+import { imageMimeType } from "@cp/shared/image";
+import { videoMimeType } from "@cp/shared/video";
 import { DraftComposerAttachmentSchema } from "../lib/composer-image-schema";
 import {
   composerAttachmentFileReferenceKey,
@@ -48,6 +48,7 @@ import {
 import {
   decodeQueuedThreadMessage,
   encodeQueuedThreadMessage,
+  modelSelectionsEqual,
   QueuedThreadMessageSchema,
   type QueuedThreadMessage,
 } from "./thread-outbox-model";
@@ -318,12 +319,28 @@ export class ComposerDraftPersistenceError extends Schema.TaggedError<ComposerDr
   }
 }
 
+const ProgressQuote = Schema.Struct({
+  messageId: Schema.String,
+  text: Schema.String,
+  label: Schema.String,
+  displayLabel: Schema.String,
+});
+
 export interface ComposerDraft {
+  readonly progressQuote?: typeof ProgressQuote.Type | undefined;
+  readonly quietRevision?: number | undefined;
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly importedShareIds?: ReadonlyArray<string>;
   readonly modelSelection?: ModelSelection;
+  /**
+   * The thread's server model selection when `modelSelection` was picked on
+   * this device. The local pick only wins while the server still holds this
+   * value; once the server changes (this device's send landed, or another
+   * device sent with a different model) the server's selection wins.
+   */
+  readonly modelSelectionBaseline?: ModelSelection;
   readonly runtimeMode?: RuntimeMode;
   readonly interactionMode?: ProviderInteractionMode;
   readonly workspaceSelection?: ComposerDraftWorkspaceSelection;
@@ -342,6 +359,7 @@ export interface ComposerDraftProject {
 }
 
 export interface ComposerDraftContent {
+  readonly quietRevision?: number | undefined;
   readonly text: string;
   readonly context?: OrchestrationMessageContext;
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
@@ -357,7 +375,12 @@ export interface ComposerDraftWorkspaceSelection {
 
 export type ComposerDraftSettingsUpdate = Pick<
   ComposerDraft,
-  "modelSelection" | "runtimeMode" | "interactionMode" | "workspaceSelection" | "project"
+  | "modelSelection"
+  | "modelSelectionBaseline"
+  | "runtimeMode"
+  | "interactionMode"
+  | "workspaceSelection"
+  | "project"
 >;
 
 const ComposerDraftWorkspaceSelectionSchema = Schema.Struct({
@@ -381,11 +404,14 @@ const PersistedComposerContextSchema = Schema.Struct({
 });
 
 const ComposerDraftSchema = Schema.Struct({
+  progressQuote: Schema.optional(ProgressQuote),
+  quietRevision: Schema.optional(Schema.Number),
   text: Schema.String,
   context: Schema.optional(PersistedComposerContextSchema),
   attachments: Schema.Array(DraftComposerAttachmentSchema),
   importedShareIds: Schema.optional(Schema.Array(Schema.String)),
   modelSelection: Schema.optional(ModelSelectionSchema),
+  modelSelectionBaseline: Schema.optional(ModelSelectionSchema),
   runtimeMode: Schema.optional(RuntimeModeSchema),
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
   workspaceSelection: Schema.optional(ComposerDraftWorkspaceSelectionSchema),
@@ -467,6 +493,15 @@ export function resetComposerDraftsLoadState(): void {
   loadPromise = null;
   clearedBeforeHydration = new Set();
   persistRetryNeeded = false;
+}
+
+/** Pictures and videos preview as thumbnails above the composer instead of as inline chips. */
+function isComposerMediaAttachment(attachment: DraftComposerAttachment): boolean {
+  return (
+    attachment.type === "image" ||
+    imageMimeType(attachment) !== null ||
+    videoMimeType(attachment) !== null
+  );
 }
 
 function attachmentContextRecord(
@@ -560,6 +595,7 @@ export function isComposerDraftEmpty(draft: ComposerDraft): boolean {
 // else in it is still empty and gets dropped like any other.
 function isEmptyDraft(draft: ComposerDraft): boolean {
   return (
+    !draft.progressQuote &&
     draft.text.length === 0 &&
     draft.attachments.length === 0 &&
     draft.modelSelection === undefined &&
@@ -1272,12 +1308,38 @@ export function setStickyComposerModelSelection(modelSelection: ModelSelection):
   schedulePersistComposerState();
 }
 
-export function setComposerDraftText(draftKey: string, value: string): void {
+export function setProgressQuote(key: string, progressQuote: ComposerDraft["progressQuote"]) {
+  updateComposerDrafts((current) => {
+    if (current[key]?.progressQuote === progressQuote) return current;
+    return withComposerDraft(current, key, { ...normalizeDraft(current[key]), progressQuote });
+  });
+}
+
+export function switchQuietDraft(draftKey: string, revision: number) {
+  updateComposerDrafts((current) => {
+    const existing = normalizeDraft(current[draftKey]);
+    if (!existing.text.trim()) return current;
+    return withComposerDraft(current, draftKey, { ...existing, quietRevision: revision });
+  });
+}
+
+export function setComposerDraftText(
+  draftKey: string,
+  value: string,
+  quietRevision?: number,
+): void {
   let removed: ReadonlyArray<DraftComposerAttachment> = [];
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
     const context = referencedComposerContext(value, existing.context);
-    const draft = withReferencedContextFiles(existing, value, context);
+    const edited = withReferencedContextFiles(existing, value, context);
+    const revision = value.trim()
+      ? existing.text.trim()
+        ? (existing.quietRevision ?? 0)
+        : quietRevision
+      : undefined;
+    const draft =
+      edited.quietRevision === revision ? edited : { ...edited, quietRevision: revision };
     removed = existing.attachments.filter((attachment) => !draft.attachments.includes(attachment));
     return withComposerDraft(current, draftKey, draft);
   });
@@ -1336,9 +1398,11 @@ export function appendComposerDraftAttachments(
   let removed: ReadonlyArray<DraftComposerAttachment> = [];
   updateComposerDrafts((current) => {
     const existing = normalizeDraft(current[draftKey]);
-    const retained = options?.appendReference
-      ? draftWithoutInsertionSelection(draftKey, existing, options.insertion)
-      : existing;
+    // A chip replaces the selection it was pasted over, so that selection's chips free up room.
+    const retained =
+      options?.appendReference && !attachments.every(isComposerMediaAttachment)
+        ? draftWithoutInsertionSelection(draftKey, existing, options.insertion)
+        : existing;
     const remaining = options?.allowOverflow
       ? attachments.length
       : Math.max(
@@ -1348,26 +1412,43 @@ export function appendComposerDraftAttachments(
             options?.maxAttachments ?? PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
           ) - retained.attachments.length,
         );
-    const contextCapacity = options?.appendReference
+    // Only files that read as an inline chip take a context record. Media shows as its
+    // thumbnail above the composer, and a chip beside it would show the same item twice.
+    let contextCapacity = options?.appendReference
       ? Math.max(0, COMPOSER_CONTEXT_MAX_RECORDS - (retained.context?.records.length ?? 0))
       : attachments.length;
-    const accepted = attachments.slice(0, Math.min(remaining, contextCapacity));
+    let acceptedCount = 0;
+    while (acceptedCount < Math.min(remaining, attachments.length)) {
+      const next = attachments[acceptedCount]!;
+      if (options?.appendReference && !isComposerMediaAttachment(next)) {
+        if (contextCapacity === 0) break;
+        contextCapacity -= 1;
+      }
+      acceptedCount += 1;
+    }
+    const accepted = attachments.slice(0, acceptedCount);
     rejected = attachments.slice(accepted.length);
     if (accepted.length === 0) {
       return current;
     }
     let draft = { ...existing, attachments: [...existing.attachments, ...accepted] };
     if (options?.appendReference) {
-      const records = accepted.map((attachment) => attachmentContextRecord(attachment));
-      const inserted = draftWithInsertedContext(
-        draftKey,
-        draft,
-        {
-          text: records.map(formatComposerContextReference).join(" "),
-          context: { version: 1, records },
-        },
-        options?.insertion,
-      );
+      const records = accepted
+        .filter((attachment) => !isComposerMediaAttachment(attachment))
+        .map((attachment) => attachmentContextRecord(attachment));
+      // Media alone leaves the text, and any selection the paste was made over, untouched.
+      const inserted =
+        records.length > 0
+          ? draftWithInsertedContext(
+              draftKey,
+              draft,
+              {
+                text: records.map(formatComposerContextReference).join(" "),
+                context: { version: 1, records },
+              },
+              options?.insertion,
+            )
+          : draft;
       if (!inserted) {
         rejected = attachments;
         return current;
@@ -1477,6 +1558,26 @@ export function setComposerDraftAttachmentUpload(
   return previous !== undefined;
 }
 
+/**
+ * The model a thread composer should show and send. The server's thread
+ * selection is the source of truth; a local pick wins only while it is an
+ * unsent change made against the server value that is still current. Picks
+ * without a baseline (made before this rule existed) read as stale.
+ */
+export function resolveThreadComposerModelSelection(
+  draft: Pick<ComposerDraft, "modelSelection" | "modelSelectionBaseline"> | null | undefined,
+  threadModelSelection: ModelSelection,
+): ModelSelection {
+  if (
+    draft?.modelSelection === undefined ||
+    draft.modelSelectionBaseline === undefined ||
+    !modelSelectionsEqual(draft.modelSelectionBaseline, threadModelSelection)
+  ) {
+    return threadModelSelection;
+  }
+  return draft.modelSelection;
+}
+
 export function updateComposerDraftSettings(
   draftKey: string,
   settings: Partial<ComposerDraftSettingsUpdate>,
@@ -1507,15 +1608,23 @@ export function clearComposerDraftContentState(
   // draft leaves the store rather than lingering as a blank row.
   const {
     importedShareIds: _importedShareIds,
+    quietRevision: _quietRevision,
+    progressQuote: _progressQuote,
     context: _context,
     modelSelection,
+    modelSelectionBaseline,
     workspaceSelection,
     project: _project,
     ...retained
   } = existing;
   const draft = {
     ...retained,
-    ...(options?.clearModelSelection || modelSelection === undefined ? {} : { modelSelection }),
+    ...(options?.clearModelSelection || modelSelection === undefined
+      ? {}
+      : {
+          modelSelection,
+          ...(modelSelectionBaseline === undefined ? {} : { modelSelectionBaseline }),
+        }),
     ...(options?.clearWorkspaceSelection || workspaceSelection === undefined
       ? {}
       : { workspaceSelection }),
@@ -1618,6 +1727,9 @@ export function mergeComposerDraftContentState(
     ...current,
     [draftKey]: {
       ...existing,
+      ...(content.quietRevision !== undefined && existing.quietRevision === undefined
+        ? { quietRevision: content.quietRevision }
+        : {}),
       text,
       attachments,
       context,

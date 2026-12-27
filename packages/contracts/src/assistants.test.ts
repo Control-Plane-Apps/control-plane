@@ -7,6 +7,7 @@ import {
   assistantSlug,
   assistantThreadRole,
   canManageAgent,
+  DEFAULT_PEER_MESSAGE_LIMITS,
   isAgentPeerMessageId,
   isAgentPushMessageId,
   isArchivedAssistant,
@@ -20,7 +21,7 @@ import {
   withoutSchedulePrompts,
 } from "./assistants.ts";
 import { IsoDateTime, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { ClientOrchestrationCommand } from "./orchestration.ts";
+import { ClientOrchestrationCommand, OrchestrationShellSnapshot } from "./orchestration.ts";
 
 const decodeClientCommand = Schema.decodeUnknownEffect(ClientOrchestrationCommand);
 const decodeAgentChange = Schema.decodeUnknownEffect(ProjectScheduleAgentChange);
@@ -56,6 +57,21 @@ describe("projectSourceLabel", () => {
   });
 });
 
+it("distinguishes legacy linked servers from servers advertising a higher peer total", () => {
+  const decode = Schema.decodeUnknownSync(OrchestrationShellSnapshot);
+  const snapshot = {
+    snapshotSequence: 0,
+    projects: [],
+    threads: [],
+    updatedAt: "2026-12-17T00:00:00.000Z",
+  };
+  assert.deepStrictEqual(decode(snapshot), snapshot);
+  const legacy = { ...snapshot, projectPeerMessageLimits: true };
+  assert.deepStrictEqual(decode(legacy), legacy);
+  const current = { ...legacy, projectPeerMessageMaxTotal: 1000 };
+  assert.deepStrictEqual(decode(current), current);
+});
+
 describe("ProjectAssistantPatch", () => {
   it.effect("validates and round trips peer limits as one pair", () =>
     Effect.gen(function* () {
@@ -66,20 +82,34 @@ describe("ProjectAssistantPatch", () => {
           projectId: "project",
           assistant: { peerMessageLimits },
         });
-      for (const value of [null, { total: 1, perSender: 1 }, { total: 100, perSender: 100 }])
-        yield* patch(value);
+      assert.deepStrictEqual(DEFAULT_PEER_MESSAGE_LIMITS, { total: 6, perSender: 4 });
+      for (const value of [
+        null,
+        { total: 1, perSender: 1 },
+        { total: 100, perSender: 100 },
+        { total: 101, perSender: 1 },
+        { total: 1000, perSender: 100 },
+      ]) {
+        const result = yield* patch(value);
+        if (result.type !== "project.meta.update") throw new Error("Unexpected command");
+        assert.deepStrictEqual(result.assistant, { peerMessageLimits: value });
+      }
       for (const value of [
         { total: 3, perSender: 4 },
         { total: 1, perSender: 0 },
         { total: 1.2, perSender: 1 },
-        { total: 101, perSender: 1 },
+        { total: 3, perSender: 1.5 },
+        { total: 0, perSender: 1 },
+        { total: 1001, perSender: 1 },
+        { total: 1000, perSender: 101 },
+        { perSender: 1 },
         { total: 3 },
         { total: "6", perSender: 2 },
       ])
         yield* Effect.flip(patch(value));
       const marker = {
         coordinatorThreadId: COORDINATOR,
-        peerMessageLimits: { total: 40, perSender: 12 },
+        peerMessageLimits: { total: 1000, perSender: 100 },
       };
       assert.deepStrictEqual(yield* decodeAssistant(yield* encodeAssistant(marker)), marker);
       assert.deepStrictEqual(yield* decodeOlderAssistant(marker), project.assistant);

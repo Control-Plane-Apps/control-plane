@@ -11,7 +11,7 @@ import {
   findGlobalAssistantProject,
   ProjectId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

@@ -15,7 +15,7 @@
  *
  * @module ThreadBackgroundLivenessService
  */
-import { INERT_TASK_TYPES, MONITOR_TASK_TYPES } from "@t3tools/contracts";
+import { INERT_TASK_TYPES, MONITOR_TASK_TYPES } from "@cp/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -44,6 +44,7 @@ const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
 export class ThreadBackgroundLivenessService extends Context.Service<
   ThreadBackgroundLivenessService,
   {
+    readonly hasLiveWork: () => boolean;
     /**
      * Feed one task lifecycle transition. taskType may be absent on
      * synthesized rows (workflow members, Codex children) — those count as
@@ -102,6 +103,7 @@ export function make(): ThreadBackgroundLivenessService["Service"] {
   };
 
   return {
+    hasLiveWork: () => stateByThreadId.size > 0,
     recordTaskLiveness: (input) => {
       const taskType = input.taskType;
       if (taskType !== undefined && INERT_TASK_TYPES.has(taskType)) {

@@ -287,3 +287,30 @@ it("explains how to recover when a peer cannot list registered checkout choices"
   expect(buttons("Move coordinator to Destination")).toHaveLength(0);
   expect(run).toHaveBeenCalledTimes(2);
 });
+
+it("shows measured progress and rejoins a dropped check without replaying a move", async () => {
+  const working = {...idle,progress:{step:"Reading thread history",completed:23,total:257}};
+  let loseConnection: (error:Error) => void = () => {};
+  const run = vi.fn<Run>()
+    .mockResolvedValueOnce({...idle,supportsProgress:true})
+    .mockResolvedValueOnce(inventory)
+    .mockResolvedValueOnce(working)
+    .mockImplementationOnce(() => new Promise((_resolve,reject)=>{loseConnection=reject;}))
+    .mockResolvedValueOnce({...idle,supportsProgress:true})
+    .mockResolvedValueOnce({...idle,ready:true,approvalDigest:"reviewed"});
+  await render(run);
+  await select("Coordinator runs on", "peer");
+  const bar=renderer!.root.findByType("progress");
+  expect(bar.props.value).toBe(23);
+  expect(bar.props.max).toBe(257);
+  const progressId=run.mock.calls[2]![0].progressId;
+  expect(progressId).toBeTruthy();
+  await act(async()=>loseConnection(new Error("Disconnected")));
+  await act(async()=>renderer?.unmount());
+  await render(run);
+  expect(run).toHaveBeenLastCalledWith({operation:"status",progressId});
+  expect(renderer!.root.findByProps({"aria-label":"Destination Project"}).props.value).toBe(target.projectId);
+  expect(buttons("Move coordinator to Destination")).toHaveLength(1);
+  expect(run.mock.calls.filter(([r])=>r.operation==="preflight")).toHaveLength(1);
+  expect(run.mock.calls.some(([r])=>r.operation==="move")).toBe(false);
+});

@@ -36,7 +36,7 @@ vi.mock("../ui/toggle-group", () => ({
   }) => <div data-current={value.join(",")}>{children}</div>,
 }));
 
-import { ProjectIconPickerDialog } from "./ProjectIconPickerDialog";
+import { initialIconPickerMode, ProjectIconPickerDialog } from "./ProjectIconPickerDialog";
 
 describe("ProjectIconPickerDialog", () => {
   it("shows icons first and selects them for an automatic project", () => {
@@ -54,5 +54,47 @@ describe("ProjectIconPickerDialog", () => {
     expect(markup).toContain('data-current="lucide"');
     expect(markup.indexOf(">Icons<")).toBeLessThan(markup.indexOf(">Emoji<"));
     expect(markup).not.toContain('aria-label="Icon color"');
+  });
+
+  it("offers marks first and opens on the current mark when marks can be saved", () => {
+    const markup = renderToStaticMarkup(
+      <ProjectIconPickerDialog
+        current={null}
+        projectId="test-id"
+        projectName="Test"
+        mark="leaf"
+        open
+        onOpenChange={() => {}}
+        onSelect={() => {}}
+        onSelectMark={() => {}}
+      />,
+    );
+
+    expect(markup).toContain('data-current="mark"');
+    expect(markup.indexOf(">Marks<")).toBeLessThan(markup.indexOf(">Icons<"));
+    expect(markup).toContain('role="radiogroup" aria-label="Mark"');
+    expect(markup).toMatch(/aria-label="Leaf" aria-checked="true"/);
+    expect(markup).toMatch(/aria-label="Peak" aria-checked="false"/);
+  });
+
+  it("hides marks for callers that cannot save them", () => {
+    const markup = renderToStaticMarkup(
+      <ProjectIconPickerDialog
+        current={null}
+        projectId="test-id"
+        projectName="Test"
+        mark="leaf"
+        open
+        onOpenChange={() => {}}
+        onSelect={() => {}}
+      />,
+    );
+    expect(markup).not.toContain(">Marks<");
+  });
+
+  it("opens on the custom icon kind when one is set", () => {
+    expect(initialIconPickerMode({ kind: "emoji", emoji: "x" }, true)).toBe("emoji");
+    expect(initialIconPickerMode(null, true)).toBe("mark");
+    expect(initialIconPickerMode(null, false)).toBe("lucide");
   });
 });

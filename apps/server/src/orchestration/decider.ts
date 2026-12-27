@@ -1,3 +1,6 @@
+import { isProgressQuestion } from "./progressClarification.ts";
+import { clarificationDestinationMatches, quietRetryCommand } from "@cp/contracts";
+import { matchesAnswerVersion, numberedChoices } from "./quietStatus.ts";
 import * as NodeCrypto from "node:crypto";
 import {
   EventId,
@@ -14,20 +17,21 @@ import {
   isStatusAnswerMessageId,
   isStatusMessageId,
   type OrchestrationCommand,
+  type RemoteManagerIdentity,
   type OrchestrationEvent,
   type OrchestrationReadModel,
   type OrchestrationThread,
   type ThreadPullRequestKey,
   type ThreadPullRequestLink,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   legacyLinkedPullRequestOf,
   legacyThreadPullRequestKey,
   normalizeThreadPullRequestKey,
   threadPullRequestKeysEqual,
-} from "@t3tools/shared/threadPullRequests";
-import { compareDateTimeStrings } from "@t3tools/shared/dateTime";
+} from "@cp/shared/threadPullRequests";
+import { compareDateTimeStrings } from "@cp/shared/dateTime";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -35,7 +39,7 @@ import * as Schema from "effect/Schema";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import type * as PlatformError from "effect/PlatformError";
-import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
+import { pinOrderKeyBetween } from "@cp/shared/pinOrderKey";
 
 import {
   OrchestrationCommandInvariantError,
@@ -53,11 +57,12 @@ import {
   requireThreadNotArchived,
 } from "./commandInvariants.ts";
 import {
+  type VerifiedManager,
   decideAssistantMetaUpdate,
   requireAgentCreator,
   requireNotCoordinator,
   requireReplyTo,
-  requireSettleable,
+  resolveSettlementPinPolicy,
   resolveCoordinatorMetaUpdate,
 } from "./assistantDecider.ts";
 import { agentDeliveryStartId } from "./agentProtocol.ts";
@@ -90,7 +95,9 @@ import {
   decideTaskPropose,
   decideTaskSyncApply,
   decideTaskProposalRespond,
+  decideTaskUndoTurn,
   decideTaskUpdate,
+  withAssistantTaskLog,
 } from "./taskDecider.ts";
 import { threadHasQueuedTurnStart } from "./ThreadSettlementPolicy.ts";
 
@@ -136,6 +143,9 @@ function rejectUnavailablePeerDelivery(
           : readModel.projects.find((p) => p.id === thread.projectId)?.assistant?.peerMessageLimits,
       senderThreadId,
       text: command.message.text,
+      // Identity, not wording: an exact replay returned above, and a new
+      // delivery repeating an earlier handoff's text is a new message.
+      messageId: command.message.messageId,
       window: peerWindow(
         thread.messages.map((message) => ({
           messageId: message.id,
@@ -226,7 +236,12 @@ function hasQueuedTurnStartForThread(
   let latestUserMessageAt: string | null = null;
   let latestUserMessageAtMs = Number.NEGATIVE_INFINITY;
   for (const message of thread.messages) {
-    if (message.role !== "user" || isImportedAgentSessionMessageId(message.id)) continue;
+    if (
+      message.role !== "user" ||
+      isImportedAgentSessionMessageId(message.id) ||
+      isProgressQuestion(message.text)
+    )
+      continue;
     const messageAtMs = Date.parse(message.createdAt);
     latestUserMessageAtMs = Math.max(latestUserMessageAtMs, messageAtMs);
     if (messageAtMs === latestUserMessageAtMs) {
@@ -249,6 +264,23 @@ function findPullRequestLink(
 ): ThreadPullRequestLink | undefined {
   return thread.pullRequests.find((link) => threadPullRequestKeysEqual(link, key));
 }
+
+/**
+ * The pull request sweep works from a list of threads it read earlier. A thread archived
+ * or deleted since then keeps the pull request state it had.
+ */
+const requireLiveForPullRequestSync = (
+  command: OrchestrationCommand,
+  thread: Pick<OrchestrationThread, "id" | "archivedAt" | "deletedAt">,
+) =>
+  thread.archivedAt === null && thread.deletedAt === null
+    ? Effect.void
+    : Effect.fail(
+        new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `thread ${thread.id} was archived or deleted before pull request sync`,
+        }),
+      );
 
 type DecideOrchestrationCommandResult =
   | PlannedOrchestrationEvent
@@ -309,11 +341,19 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   readModel,
   userInputActivity,
   handoffActivities,
+  heldAnswers,
+  remoteManager,
+  managerSettlement,
   placements,
+  verifiedManager,
 }: {
+  readonly verifiedManager?: VerifiedManager | undefined;
   readonly command: OrchestrationCommand;
   readonly readModel: OrchestrationReadModel;
+  readonly remoteManager?: RemoteManagerIdentity;
+  readonly managerSettlement?: boolean;
   readonly placements?: readonly StatusPlacement[];
+  readonly heldAnswers?: readonly string[];
   readonly handoffActivities?: ReadonlyArray<OrchestrationThreadActivity>;
   readonly userInputActivity?: OrchestrationThreadActivity;
 }): Effect.fn.Return<
@@ -321,6 +361,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
   OrchestrationCommandRejection | PlatformError.PlatformError,
   Crypto.Crypto
 > {
+  if (remoteManager && command.type !== "thread.create")
+    return yield* new OrchestrationCommandInvariantError({
+      commandType: command.type,
+      detail: "Manager placement requires a new thread.",
+    });
   let replacesHeldDestination = false;
   if ("threadId" in command) {
     const thread = readModel.threads.find((entry) => entry.id === command.threadId);
@@ -696,6 +741,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
 
     case "project.status.action":
       return yield* decideStatusAction(readModel, command);
+    case "project.status.expire":
     case "project.status.dismiss":
       return yield* decideStatusDismiss(readModel, command);
 
@@ -719,7 +765,11 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           : yield* decideTaskAgentHandoff(readModel, command);
       // With `deliver`, the receiving thread also gets one handoff message.
       const append = handoffDeliveryCommand(readModel, command);
-      if (append === null) return handed;
+      if (append === null) {
+        return command.type === "task.agent.handoff"
+          ? yield* withAssistantTaskLog(readModel, command, handed)
+          : handed;
+      }
       if (typeof append === "string") {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -727,49 +777,91 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         });
       }
       const sent = yield* decideOrchestrationCommand({ command: append, readModel });
-      return [
+      const all = [
         ...(Array.isArray(handed) ? handed : [handed]),
         ...(Array.isArray(sent) ? sent : [sent]),
       ];
+      return command.type === "task.agent.handoff"
+        ? yield* withAssistantTaskLog(readModel, command, all)
+        : all;
     }
 
     case "task.intent.set":
       return yield* decideTaskIntentSet(readModel, command);
 
+    case "task.undo-turn":
+      return yield* decideTaskUndoTurn(readModel, command);
+
     case "task.propose":
       return yield* decideTaskPropose(readModel, command);
 
     case "task.agent.create":
-      return yield* decideTaskAgentCreate(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentCreate(readModel, command),
+      );
 
     case "task.agent.update":
-      return yield* decideTaskAgentUpdate(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentUpdate(readModel, command),
+      );
 
     case "task.agent.delete":
-      return yield* decideTaskAgentDelete(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentDelete(readModel, command),
+      );
 
     case "task.agent.restore":
-      return yield* decideTaskAgentRestore(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentRestore(readModel, command),
+      );
 
     case "task.agent.respond":
-      return yield* decideTaskAgentRespond(readModel, command);
+      return yield* withAssistantTaskLog(
+        readModel,
+        command,
+        yield* decideTaskAgentRespond(readModel, command),
+      );
 
     case "task.sync.apply":
       return yield* decideTaskSyncApply(readModel, command);
 
     case "thread.create": {
-      yield* requireProject({
+      const destination = yield* requireProject({
         readModel,
         command,
         projectId: command.projectId,
       });
+      if (remoteManager) {
+        const prefix = `cp-agent-create:${remoteManager.creatorThreadId}:`;
+        if (
+          destination.assistant != null ||
+          command.historyImport ||
+          command.handoffHold ||
+          command.replaceHolds ||
+          command.createdByThreadId !== undefined ||
+          !command.commandId.startsWith(prefix) ||
+          command.commandId.length === prefix.length
+        )
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "Invalid manager placement or destination workspace.",
+          });
+      }
       if (!replacesHeldDestination)
         yield* requireThreadAbsent({
           readModel,
           command,
           threadId: command.threadId,
         });
-      yield* requireAgentCreator(readModel, command);
+      yield* requireAgentCreator(readModel, command, verifiedManager);
       const created = {
         ...(yield* withEventBase({
           aggregateKind: "thread",
@@ -777,6 +869,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           occurredAt: command.createdAt,
           commandId: command.commandId,
           ...(command.historyImport === true ? { metadata: { historyImport: true } } : {}),
+          ...(remoteManager ? { metadata: { remoteManager } } : {}),
         })),
         type: "thread.created" as const,
         payload: {
@@ -795,6 +888,27 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             : {}),
         },
       };
+      if (remoteManager) {
+        const { threadId, createdAt, commandId } = command;
+        return [
+          created,
+          {
+            ...(yield* withEventBase({
+              aggregateKind: "thread",
+              aggregateId: threadId,
+              occurredAt: createdAt,
+              commandId,
+            })),
+            type: "thread.pinned" as const,
+            payload: {
+              threadId,
+              pinnedAt: createdAt,
+              updatedAt: createdAt,
+              ...freshPinOrderKey(readModel, undefined),
+            },
+          },
+        ];
+      }
       if (!command.handoffHold) return created;
       const { threadId, commandId, createdAt: occurredAt, handoffHold } = command;
       const base = () =>
@@ -965,6 +1079,142 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
       return marker ? [unarchived, marker] : unarchived;
     }
 
+    case "thread.quiet.retry": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = readModel.projects.find((p) => p.id === thread.projectId && !p.deletedAt);
+      const owner = project?.assistant;
+      const message = thread.messages.findLast(
+        (m) => m.role === "user" && m.source?.kind !== "agent",
+      );
+      const receipts = thread.quietThread?.answerReceipts?.filter(
+        (r) => r.messageId === command.messageId,
+      );
+      // Retry only the original persisted text. Never split a mixed reply or replay
+      // a superseded answer, an uncertain turn or a correction from another device.
+      if (
+        !project ||
+        !owner ||
+        owner.scope === "global" ||
+        owner.archivedAt ||
+        owner.retiredAt ||
+        owner.coordinatorThreadId !== thread.id ||
+        thread.session?.status === "running" ||
+        !message ||
+        message.id !== command.messageId ||
+        message.turnId !== null ||
+        command.commandId !==
+          quietRetryCommand(thread.id, command.messageId, command.createdAt).commandId ||
+        !receipts?.length ||
+        !receipts.every((r) => {
+          return (
+            r.projectId === project.id &&
+            r.coordinatorThreadId === thread.id &&
+            r.stage === "failed" &&
+            r.retryable &&
+            owner.statuses?.some((row) => matchesAnswerVersion(row, r))
+          );
+        }) ||
+        thread.activities.some(
+          (a) =>
+            [
+              "status.answer-held",
+              "status.answer-retried",
+              "provider.user-steer.accepted",
+            ].includes(a.kind) &&
+            a.payload &&
+            typeof a.payload === "object" &&
+            "requestId" in a.payload &&
+            a.payload.requestId === command.messageId,
+        )
+      )
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Check the latest question and delivery before retrying.",
+        });
+      const base = {
+        aggregateKind: "thread" as const,
+        aggregateId: thread.id,
+        occurredAt: command.createdAt,
+        commandId: command.commandId,
+      };
+      const marker = yield* withEventBase(base);
+      return [
+        {
+          ...marker,
+          type: "thread.activity-appended" as const,
+          payload: {
+            threadId: thread.id,
+            activity: {
+              id: marker.eventId,
+              kind: "status.answer-retried",
+              tone: "info" as const,
+              summary: "Answer queued again",
+              turnId: null,
+              createdAt: command.createdAt,
+              payload: { requestId: message.id },
+            },
+          },
+        },
+        {
+          ...(yield* withEventBase(base)),
+          type: "thread.turn-start-requested" as const,
+          payload: {
+            threadId: thread.id,
+            messageId: message.id,
+            runtimeMode: thread.runtimeMode,
+            interactionMode: thread.interactionMode,
+            createdAt: command.createdAt,
+          },
+        },
+      ];
+    }
+    case "thread.quiet.read":
+    case "thread.quiet.publish": {
+      const thread = yield* requireThreadNotArchived({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = readModel.projects.find((entry) => entry.id === thread.projectId);
+      const current = thread.quietThread;
+      if (
+        project?.assistant?.coordinatorThreadId !== thread.id ||
+        (command.type === "thread.quiet.read" &&
+          (!current || command.revision > current.revision)) ||
+        (command.type === "thread.quiet.publish" &&
+          current &&
+          command.quietThread.revision < current.revision)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Quiet thread revision is unavailable.",
+        });
+      }
+      const state = command.type === "thread.quiet.publish" ? command.quietThread : current!;
+      const readRevision = Math.max(
+        current?.readRevision ?? 0,
+        command.type === "thread.quiet.read" ? command.revision : state.readRevision,
+      );
+      return {
+        ...(yield* withEventBase({
+          aggregateKind: "thread",
+          aggregateId: thread.id,
+          occurredAt: command.createdAt,
+          commandId: command.commandId,
+        })),
+        type: "thread.meta-updated" as const,
+        payload: {
+          threadId: thread.id,
+          updatedAt: thread.updatedAt,
+          quietThread: { ...state, readRevision },
+        },
+      };
+    }
+
     case "thread.settle":
     case "thread.auto-settle": {
       const thread = yield* requireThreadNotArchived({
@@ -972,7 +1222,14 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
-      yield* requireSettleable(readModel, command.threadId, command.type);
+      if (managerSettlement && command.type === "thread.auto-settle")
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Linked managers do not settle automatically.",
+        });
+      const pinPolicy = managerSettlement
+        ? "preserve"
+        : yield* resolveSettlementPinPolicy(readModel, thread, command.type);
       if (command.type === "thread.auto-settle" && thread.settledOverride !== null) {
         return yield* Effect.fail(
           new OrchestrationCommandInvariantError({
@@ -1030,8 +1287,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           updatedAt: alreadySettled ? thread.updatedAt : occurredAt,
         },
       };
-      // Settling is "I'm done with this": clear states that would keep the
-      // row pinned or snoozed instead of showing the new settled state.
+      // A standing agent moves to Settled with its role and pin order intact.
       const companionEvents: Array<Omit<OrchestrationEvent, "sequence">> = [];
       for (const [requestId, request] of pendingRequests) {
         companionEvents.push({
@@ -1056,7 +1312,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      if (thread.pinnedAt != null) {
+      if (thread.pinnedAt != null && pinPolicy === "clear") {
         companionEvents.push({
           ...(yield* withEventBase({
             aggregateKind: "thread",
@@ -1533,6 +1789,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (command.source === "stack") yield* requireLiveForPullRequestSync(command, thread);
       const key = normalizeThreadPullRequestKey(command);
       const existing = findPullRequestLink(thread, key);
       // An explicit link on a dismissed stack member un-dismisses it; any
@@ -1633,6 +1890,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      yield* requireLiveForPullRequestSync(command, thread);
       const key = normalizeThreadPullRequestKey(command);
       if (findPullRequestLink(thread, key) === undefined) {
         return yield* new OrchestrationCommandInvariantError({
@@ -1870,6 +2128,18 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      const answerTurnId =
+        command.message.source?.kind === "agent" ? command.message.source.answerTurnId : undefined;
+      if (
+        answerTurnId &&
+        (targetThread.session?.status !== "running" ||
+          targetThread.session.activeTurnId !== answerTurnId)
+      ) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "The worker turn changed before the clarification could be delivered.",
+        });
+      }
       yield* rejectUnavailablePeerDelivery(readModel, command, targetThread);
       const sourceProposedPlan = command.sourceProposedPlan;
       const sourceThread = sourceProposedPlan
@@ -1908,7 +2178,72 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command.threadId,
         persistedUserMessage ? null : command.message,
         command.type,
+        verifiedManager,
       );
+      if (
+        !clarificationDestinationMatches(
+          command.message.text,
+          command.threadId,
+          targetThread.quietThread,
+        )
+      )
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail:
+            "This update is no longer available here. Select the update again before replying.",
+        });
+      if (isProgressQuestion(command.message.text)) {
+        if (
+          command.bootstrap ||
+          persistedUserMessage ||
+          command.message.source?.kind === "agent" ||
+          command.sourceProposedPlan ||
+          command.message.attachments.length ||
+          command.message.context
+        )
+          return yield* new OrchestrationCommandInvariantError({
+            commandType: command.type,
+            detail: "This clarification is no longer available or has already been submitted.",
+          });
+        // Commit the question without requesting a provider turn or steer.
+        return {
+          ...(yield* withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
+            commandId: command.commandId,
+          })),
+          type: "thread.message-sent",
+          payload: {
+            threadId: command.threadId,
+            messageId: command.message.messageId,
+            role: "user",
+            text: command.message.text,
+            turnId: null,
+            streaming: false,
+            createdAt: command.createdAt,
+            updatedAt: command.createdAt,
+          },
+        };
+      }
+      const numbered =
+        !persistedUserMessage &&
+        command.message.source === undefined &&
+        command.quietRevision !== undefined
+          ? numberedChoices(
+              command.message.text,
+              command.quietRevision,
+              targetThread.quietThread,
+              readModel.projects.find(
+                (p) => p.assistant?.coordinatorThreadId === targetThread.id && !p.deletedAt,
+              ),
+            )
+          : undefined;
+      if (numbered && "error" in numbered)
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: numbered.error ?? "Review the current decision list.",
+        });
       const userMessageEvent: Omit<OrchestrationEvent, "sequence"> | null = persistedUserMessage
         ? null
         : {
@@ -1923,7 +2258,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
               threadId: command.threadId,
               messageId: command.message.messageId,
               role: "user",
-              text: command.message.text,
+              text: numbered?.text ?? command.message.text,
               attachments: command.message.attachments,
               ...(command.message.context !== undefined
                 ? { context: command.message.context }
@@ -2000,15 +2335,47 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           },
         });
       }
-      const statusReplies = userMessageEvent
-        ? yield* statusReplyEvents(readModel, {
-            threadId: command.threadId,
-            text: command.message.text,
-            source: command.message.source,
+      const statusReplies: PlannedOrchestrationEvent[] = [];
+      if (userMessageEvent && heldAnswers?.length) {
+        for (const requestId of heldAnswers) {
+          const base = yield* withEventBase({
+            aggregateKind: "thread",
+            aggregateId: command.threadId,
+            occurredAt: command.createdAt,
             commandId: command.commandId,
-            createdAt: command.createdAt,
-          })
-        : [];
+          });
+          statusReplies.push({
+            ...base,
+            type: "thread.activity-appended",
+            payload: {
+              threadId: command.threadId,
+              activity: {
+                id: base.eventId,
+                kind: "status.answer-held",
+                summary: "Pending decision delivery held for clarification",
+                tone: "info",
+                turnId: null,
+                createdAt: command.createdAt,
+                payload: { requestId },
+              },
+            },
+          });
+        }
+      } else if (userMessageEvent) {
+        for (const text of numbered?.replies ?? [command.message.text]) {
+          statusReplies.push(
+            ...(yield* statusReplyEvents(readModel, {
+              hold: numbered?.holds.has(text) ?? false,
+              messageId: command.message.messageId,
+              threadId: command.threadId,
+              text,
+              source: command.message.source,
+              commandId: command.commandId,
+              createdAt: command.createdAt,
+            })),
+          );
+        }
+      }
       return [
         ...lifecycleResetEvents,
         ...(userMessageEvent ? [userMessageEvent] : []),
@@ -2030,8 +2397,20 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         threadId: command.threadId,
       });
       yield* rejectUnavailablePeerDelivery(readModel, command, thread);
+      if (isProgressQuestion(command.message.text))
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail:
+            "This update is no longer available here. Select the update again before replying.",
+        });
       yield* requireOpenStatusQuestion(readModel, command, thread);
-      yield* requireReplyTo(readModel, command.threadId, command.message, command.type);
+      yield* requireReplyTo(
+        readModel,
+        command.threadId,
+        command.message,
+        command.type,
+        verifiedManager,
+      );
       if (thread.messages.some((message) => message.id === command.message.messageId)) {
         return yield* new OrchestrationCommandInvariantError({
           commandType: command.type,
@@ -2062,6 +2441,8 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         },
       };
       const statusReplies = yield* statusReplyEvents(readModel, {
+        ...(command.statusAnswers ? { answers: command.statusAnswers } : {}),
+        messageId: command.message.messageId,
         threadId: command.threadId,
         text: command.message.text,
         source: command.message.source,

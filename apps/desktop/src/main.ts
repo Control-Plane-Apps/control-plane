@@ -15,10 +15,10 @@ import * as Option from "effect/Option";
 
 import * as Electron from "electron";
 
-import { T3_CONNECT_ENABLED } from "@t3tools/shared/forkFeatures";
-import * as NetService from "@t3tools/shared/Net";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
-import type { RemoteT3RunnerOptions } from "@t3tools/ssh/tunnel";
+import { T3_CONNECT_ENABLED } from "@cp/shared/forkFeatures";
+import * as NetService from "@cp/shared/Net";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
+import type { RemoteT3RunnerOptions } from "@cp/ssh/tunnel";
 import serverPackageJson from "../../server/package.json" with { type: "json" };
 
 import * as DesktopIpc from "./ipc/DesktopIpc.ts";
@@ -50,9 +50,12 @@ import * as DesktopShutdown from "./app/DesktopShutdown.ts";
 import * as DesktopObservability from "./app/DesktopObservability.ts";
 import * as DesktopServerExposure from "./backend/DesktopServerExposure.ts";
 import * as DesktopClientSettings from "./settings/DesktopClientSettings.ts";
+import * as DesktopBrowserBookmarks from "./settings/DesktopBrowserBookmarks.ts";
 import * as DesktopSavedEnvironments from "./settings/DesktopSavedEnvironments.ts";
 import * as DesktopSnapShot from "./snapShot/DesktopSnapShot.ts";
 import * as DesktopAppSettings from "./settings/DesktopAppSettings.ts";
+import { prepareStartupHome } from "@cp/shared/homeMigration";
+import * as DesktopEarlyElectronStartup from "./app/DesktopEarlyElectronStartup.ts";
 import * as DesktopPreReadyPlatform from "./app/DesktopPreReadyPlatform.ts";
 import * as DesktopShellEnvironment from "./shell/DesktopShellEnvironment.ts";
 import * as DesktopSshEnvironment from "./ssh/DesktopSshEnvironment.ts";
@@ -69,6 +72,16 @@ import * as DesktopWslBackend from "./wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "./wsl/DesktopWslEnvironment.ts";
 import * as DesktopWslServerTree from "./wsl/DesktopWslServerTree.ts";
 
+// Freeze one decision before Electron settings, Clerk and backend startup.
+const preparedHome = prepareStartupHome({
+  homeDirectory: NodeOS.homedir(),
+  env: process.env,
+  variant: DesktopEarlyElectronStartup.isDesktopDevelopmentEnvironment(process.env)
+    ? "dev"
+    : "userdata",
+  version: Electron.app.getVersion(),
+});
+
 const desktopEnvironmentLayer = Layer.unwrap(
   Effect.gen(function* () {
     const metadata = yield* Effect.service(ElectronApp.ElectronApp).pipe(
@@ -77,6 +90,7 @@ const desktopEnvironmentLayer = Layer.unwrap(
     const platform = yield* HostProcessPlatform;
     const processArch = yield* HostProcessArchitecture;
     return DesktopEnvironment.layer({
+      preparedHome,
       dirname: __dirname,
       homeDirectory: NodeOS.homedir(),
       platform,
@@ -131,6 +145,7 @@ const desktopFoundationLayer = Layer.mergeAll(
   DesktopShutdown.layer,
   DesktopAppSettings.layer,
   DesktopClientSettings.layer,
+  DesktopBrowserBookmarks.layer,
   DesktopConnectionCatalogStore.layer.pipe(Layer.provideMerge(DesktopSavedEnvironments.layer)),
   DesktopAssets.layer,
   DesktopObservability.layer,
@@ -226,7 +241,7 @@ const desktopRuntimeLayer = desktopClerkLayer.pipe(
   Layer.flatMap((clerkContext) =>
     desktopApplicationRuntimeLayer.pipe(Layer.provideMerge(Layer.succeedContext(clerkContext))),
   ),
-  Layer.provideMerge(DesktopPreReadyPlatform.layer),
+  Layer.provideMerge(DesktopPreReadyPlatform.layerForHome(preparedHome)),
 );
 
 DesktopApp.program.pipe(Effect.provide(desktopRuntimeLayer), NodeRuntime.runMain);

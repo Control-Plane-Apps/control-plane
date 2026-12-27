@@ -1,27 +1,27 @@
 import {
   rollupAssistantsStatus,
   type SidebarRollupStatus,
-} from "@t3tools/client-runtime/state/assistant-lists";
-import { resolveAssistantThreadChrome } from "@t3tools/client-runtime/state/assistant-thread-view";
+} from "@cp/client-runtime/state/assistant-lists";
+import { resolveAssistantThreadChrome } from "@cp/client-runtime/state/assistant-thread-view";
 import {
   countRunningAgents,
   sectionAssistantAgents,
   searchableAssistantAgents,
   type AssistantEntry,
   type AssistantPartition,
-} from "@t3tools/client-runtime/state/assistants";
-import { hasScheduleAttention } from "@t3tools/client-runtime/state/schedules";
+} from "@cp/client-runtime/state/assistants";
+import { hasScheduleAttention } from "@cp/client-runtime/state/schedules";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
-} from "@t3tools/client-runtime/state/shell";
+} from "@cp/client-runtime/state/shell";
 import {
   assistantThreadRole,
   projectSourceLabel,
   type EnvironmentId,
   type ProjectAssistant,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import { scopedProjectKey } from "../../lib/scopedEntities";
 
@@ -131,7 +131,6 @@ export type ContextualPaletteActionKey =
   | "newThread"
   | "projectSettings"
   | "projectSchedules"
-  | "convertToProject"
   | "files"
   | "terminal"
   | "review"
@@ -158,9 +157,8 @@ const THREAD_ACTIONS: ReadonlyArray<ContextualPaletteAction> = [
 /**
  * The palette's actions for the open thread. Inside a Project they target
  * the Project (a new agent, its settings and, where its server stores them,
- * its schedules); inside a workspace they offer a new thread and, where the
- * environment supports Projects, Convert. Review follows the thread's pull
- * request controls.
+ * its schedules); inside a workspace they offer a new thread. Review follows
+ * the thread's pull request controls.
  */
 export function resolveContextualPaletteActions(input: {
   /** The open thread's workspace or Project, once its shell is known. */
@@ -171,8 +169,6 @@ export function resolveContextualPaletteActions(input: {
   /** A thread route is open, even while its shell loads. */
   readonly hasActiveThread: boolean;
   readonly chrome: { readonly showPullRequestControls: boolean };
-  /** The active workspace's environment supports Projects. */
-  readonly assistantsCapability: boolean;
   /** The active workspace's environment stores Project schedules. */
   readonly schedulesCapability: boolean;
 }): {
@@ -220,16 +216,6 @@ export function resolveContextualPaletteActions(input: {
               title: `New thread in ${project.title}`,
               searchTerms: ["new task", "chat", "create"],
             },
-            ...(input.assistantsCapability
-              ? [
-                  {
-                    key: "convertToProject" as const,
-                    title: "Convert to Project…",
-                    detail: project.title,
-                    searchTerms: ["convert", "project", "coordinator", "agents", "workspace"],
-                  },
-                ]
-              : []),
           ];
   const thread = input.hasActiveThread
     ? THREAD_ACTIONS.filter(

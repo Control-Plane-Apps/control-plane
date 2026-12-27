@@ -1,9 +1,9 @@
-import type { ComposerContextId, ComposerContextKind } from "@t3tools/contracts";
+import type { ComposerContextId, ComposerContextKind } from "@cp/contracts";
 import {
   collectComposerContextReferences,
   formatComposerContextReference,
   replaceComposerContextReferences,
-} from "@t3tools/shared/composerContextReferences";
+} from "@cp/shared/composerContextReferences";
 
 /**
  * Prompt-string operations on inline context references, independent of kind. Each context
@@ -155,6 +155,22 @@ export function removeInlineContextReference(
     cursor = result.length;
   }
   return { prompt: result, cursor };
+}
+
+/**
+ * Drops the inline chips older composers generated for these images, which now show only as
+ * thumbnails. Used when a saved draft or stashed prompt is restored; typed text and every
+ * other reference stay.
+ */
+export function removeGeneratedImageReferences(
+  prompt: string,
+  images: ReadonlyArray<{ readonly id: string }>,
+): string {
+  return images.reduce(
+    (text, image) =>
+      removeInlineContextReference(text, toKindScopedComposerContextId("image", image.id)).prompt,
+    prompt,
+  );
 }
 
 /** Appends links for records the prompt does not reference yet, in the order given. */

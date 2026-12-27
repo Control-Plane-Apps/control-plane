@@ -5,7 +5,7 @@ import {
   statusRemoteAgentLabel,
   statusRemoteAgentOfflineAt,
   type StatusRemoteAgent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 
 export function isRemoteAgentOffline(agent: StatusRemoteAgent, nowMs: number): boolean {
@@ -27,6 +27,7 @@ export function remoteAgentConnectionHint(
 
 function remoteAgentState(agent: StatusRemoteAgent, nowMs: number) {
   if (isRemoteAgentOffline(agent, nowMs)) return "Offline";
+  if (agent.verificationRequired) return "needs verification";
   if (agent.state === "lost") return "failed";
   if (agent.state === "pending") return "working";
   if (agent.state !== "open") return "idle";
@@ -64,6 +65,16 @@ export function describeRemoteAgent(
   };
 }
 
+// The home's placement records who placed the agent; a linked destination
+// never stores it on its own thread, so prefer the placement.
+export function remoteAgentCreator(
+  agent: StatusRemoteAgent,
+  worker: EnvironmentThreadShell | undefined,
+) {
+  const createdByThreadId = agent.createdByThreadId ?? worker?.createdByThreadId;
+  return createdByThreadId ? { createdByThreadId } : {};
+}
+
 /** A list-only view. An actual thread and its commands always use the worker connection. */
 export function remoteProjectAgentRow(
   project: EnvironmentProject,
@@ -82,7 +93,7 @@ export function remoteProjectAgentRow(
     agent.lastActivityAt != null &&
     Date.parse(worker.updatedAt) > Date.parse(agent.lastActivityAt)
   ) {
-    return { ...worker, remoteAgent: agent };
+    return { ...worker, remoteAgent: agent, ...remoteAgentCreator(agent, worker) };
   }
   const settled = agent.state === "settled" || worker?.settledOverride === "settled";
   return {
@@ -101,6 +112,7 @@ export function remoteProjectAgentRow(
     id: agent.threadId,
     environmentId: agent.machineId,
     remoteAgent: agent,
+    ...remoteAgentCreator(agent, worker),
     title: worker?.title ?? agent.title,
     updatedAt: worker?.updatedAt ?? at,
     settledOverride: settled ? "settled" : (worker?.settledOverride ?? null),

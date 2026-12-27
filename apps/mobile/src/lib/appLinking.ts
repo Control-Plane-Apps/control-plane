@@ -1,3 +1,18 @@
+const schemes = [
+  "controlplane",
+  "controlplane-dev",
+  "controlplane-preview",
+  "t3code",
+  "t3code-dev",
+  "t3code-preview",
+];
+export const mobilePrefixes = schemes.map((scheme) => scheme + "://");
+
+export function registeredScheme(config: string | string[] | undefined) {
+  const registered = Array.isArray(config) ? config : [config];
+  return schemes.find((scheme) => registered.includes(scheme)) ?? "controlplane";
+}
+
 /**
  * The Expo dev client launches the app via
  * <scheme>://expo-development-client/?url=<packager> — that URL addresses

@@ -15,7 +15,9 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 
 const makeServerConfigLayer = (
-  overrides?: Partial<Pick<ServerConfig.ServerConfig["Service"], "desktopBootstrapToken">>,
+  overrides?: Partial<
+    Pick<ServerConfig.ServerConfig["Service"], "desktopBootstrapToken" | "registerDesktopGrant">
+  >,
 ) =>
   Layer.effect(
     ServerConfig.ServerConfig,
@@ -27,11 +29,13 @@ const makeServerConfigLayer = (
       } satisfies ServerConfig.ServerConfig["Service"];
     }),
   ).pipe(
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-bootstrap-test-" })),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-auth-bootstrap-test-" })),
   );
 
 const makePairingGrantStoreLayer = (
-  overrides?: Partial<Pick<ServerConfig.ServerConfig["Service"], "desktopBootstrapToken">>,
+  overrides?: Partial<
+    Pick<ServerConfig.ServerConfig["Service"], "desktopBootstrapToken" | "registerDesktopGrant">
+  >,
 ) =>
   PairingGrantStore.layer.pipe(
     Layer.provide(SqlitePersistenceMemory),
@@ -59,6 +63,29 @@ const makePairingGrantStoreTestLayer = (
   );
 
 it.layer(NodeServices.layer)("PairingGrantStore.layer", (it) => {
+  it.effect("rotates the desktop grant without losing a phone pairing", () => {
+    let rotate: ((token: string) => void) | undefined;
+    return Effect.gen(function* () {
+      const store = yield* PairingGrantStore.PairingGrantStore;
+      const phone = yield* store.issueOneTimeToken();
+      rotate!("replacement");
+      expect((yield* Effect.flip(store.consume("original")))._tag).toBe(
+        "UnknownBootstrapCredentialError",
+      );
+      expect((yield* store.consume("replacement")).method).toBe("desktop-bootstrap");
+      expect((yield* store.consume(phone.credential)).method).toBe("one-time-token");
+    }).pipe(
+      Effect.provide(
+        makePairingGrantStoreLayer({
+          desktopBootstrapToken: "original",
+          registerDesktopGrant: (issue) => {
+            rotate = issue;
+          },
+        }),
+      ),
+    );
+  });
+
   it.effect("issues pairing tokens in a short manual-entry format", () =>
     Effect.gen(function* () {
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;

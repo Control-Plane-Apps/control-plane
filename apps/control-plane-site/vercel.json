@@ -4,6 +4,7 @@
   "buildCommand": "node build.mjs",
   "outputDirectory": "dist",
   "installCommand": "echo \"No dependencies to install\"",
+  "ignoreCommand": "git diff --quiet ${VERCEL_GIT_PREVIOUS_SHA:-HEAD^} HEAD -- . && exit 0 || exit 1",
   "cleanUrls": true,
   "trailingSlash": false,
   "redirects": [

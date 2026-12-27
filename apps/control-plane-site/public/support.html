@@ -9,8 +9,8 @@
       content="Get connected, troubleshoot your environment, and contact Control Plane support."
     />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#faf8f5" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#13110f" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href="https://controlplane.work/support" />
     <meta property="og:title" content="Support · Control Plane" />
     <meta
@@ -19,6 +19,9 @@
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://controlplane.work/support" />
+    <meta property="og:image" content="https://controlplane.work/og.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://controlplane.work/og.png" />
     <link rel="icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/style.css" />
@@ -32,7 +35,7 @@
           ><img src="/mark.svg" width="38" height="38" alt="" />Control Plane</a
         >
         <nav aria-label="Main navigation">
-          <a href="/support">Support</a
+          <a href="/docs">Docs</a
           ><a href="https://github.com/Control-Plane-Apps/control-plane">GitHub ↗</a>
         </nav>
       </header>
@@ -43,7 +46,7 @@
         </p>
         <div class="callout">
           <p>
-            Email <a href="mailto:support@lucive.app">support@lucive.app</a> for help with Control
+            Email <a href="mailto:support@hometrace.co">support@hometrace.co</a> for help with Control
             Plane.
           </p>
         </div>
@@ -67,6 +70,27 @@
           reachable address or a configured VPN. Treat pairing links and tokens as credentials and
           never post them publicly.
         </p>
+        <h2 id="iphone">Connect your iPhone with Tailscale</h2>
+        <ol>
+          <li>
+            Install
+            <a href="https://tailscale.com/download">Tailscale</a> on your Mac and iPhone and sign
+            in to the same account.
+          </li>
+          <li>
+            In the Tailscale admin console, turn on MagicDNS and HTTPS certificates under
+            <strong>DNS</strong>.
+          </li>
+          <li>
+            In Control Plane on your Mac, open
+            <strong>Settings → Connections</strong> and turn on <strong>Tailscale HTTPS</strong>.
+          </li>
+          <li>
+            Create a pairing link on the same page and scan its QR code with the Control Plane
+            iPhone app.
+          </li>
+        </ol>
+        <p>The iPhone app can receive over-the-air updates between App Store releases.</p>
         <h2>If you can't connect</h2>
         <ul>
           <li>Check that the environment is running and its computer is awake.</li>
@@ -87,7 +111,7 @@
         <h2>Privacy and security</h2>
         <p>
           For privacy requests or a suspected security issue, contact
-          <a href="mailto:support@lucive.app">support@lucive.app</a>. Please report sensitive issues
+          <a href="mailto:support@hometrace.co">support@hometrace.co</a>. Please report sensitive issues
           privately. Read our <a href="/privacy-policy">privacy policy</a> and
           <a href="/security-policy">security guidance</a>.
         </p>
@@ -100,11 +124,11 @@
       </main>
       <footer>
         <span
-          >Control Plane by Lucive. Built on
+          >Open source from <a href="https://www.hometrace.co">Hometrace</a>. Built on
           <a href="https://github.com/pingdotgg/t3code">T3 Code</a>.</span
         >
         <nav aria-label="Footer navigation">
-          <a href="/support">Support</a><a href="/privacy-policy">Privacy</a
+          <a href="/docs">Docs</a><a href="/privacy-policy">Privacy</a
           ><a href="/terms-of-service">Terms</a><a href="/security-policy">Security</a>
         </nav>
       </footer>

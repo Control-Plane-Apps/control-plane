@@ -20,7 +20,7 @@ import {
   type RuntimeMode,
   type ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
@@ -28,14 +28,11 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
-import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
-import * as SynchronizedRef from "effect/SynchronizedRef";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/schema";
@@ -78,6 +75,12 @@ import {
 } from "../acp/CursorAcpExtension.ts";
 import { type CursorAdapterShape } from "../Services/CursorAdapter.ts";
 import { resolveCursorAcpBaseModelId } from "./CursorProvider.ts";
+import {
+  makeKeyedSemaphore,
+  pushBoundedTurn,
+  pushBoundedTurnItem,
+  slimAcpPromptTurnItem,
+} from "./adapterMemoryBounds.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
   discoverCursorSkills,
@@ -149,6 +152,8 @@ interface CursorSessionContext {
    * >0 means a turn is actively running, so a new sendTurn is a steer that
    * continues it, and only the last remaining prompt settles the turn. */
   promptsInFlight: number;
+  generation: number;
+  assigned: boolean;
   assistantReply: CursorTransportFailure;
   stopped: boolean;
   /**
@@ -352,7 +357,7 @@ export function makeCursorAdapter(
     const makeAcpNativeLoggers = yield* makeAcpNativeLoggerFactory();
 
     const sessions = new Map<ThreadId, CursorSessionContext>();
-    const threadLocksRef = yield* SynchronizedRef.make(new Map<string, Semaphore.Semaphore>());
+    const threadLocks = makeKeyedSemaphore<string>();
     const runtimeEventPubSub = yield* PubSub.unbounded<ProviderRuntimeEvent>();
 
     const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
@@ -383,26 +388,8 @@ export function makeCursorAdapter(
     const offerRuntimeEvent = (event: ProviderRuntimeEvent) =>
       PubSub.publish(runtimeEventPubSub, event).pipe(Effect.asVoid);
 
-    const getThreadSemaphore = (threadId: string) =>
-      SynchronizedRef.modifyEffect(threadLocksRef, (current) => {
-        const existing: Option.Option<Semaphore.Semaphore> = Option.fromNullishOr(
-          current.get(threadId),
-        );
-        return Option.match(existing, {
-          onNone: () =>
-            Semaphore.make(1).pipe(
-              Effect.map((semaphore) => {
-                const next = new Map(current);
-                next.set(threadId, semaphore);
-                return [semaphore, next] as const;
-              }),
-            ),
-          onSome: (semaphore) => Effect.succeed([semaphore, current] as const),
-        });
-      });
-
     const withThreadLock = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
-      Effect.flatMap(getThreadSemaphore(threadId), (semaphore) => semaphore.withPermit(effect));
+      threadLocks.withPermit(threadId, effect);
 
     const logNative = (
       threadId: ThreadId,
@@ -475,7 +462,7 @@ export function makeCursorAdapter(
       return Effect.succeed(ctx);
     };
 
-    const stopSessionInternal = (ctx: CursorSessionContext) =>
+    const stopSessionInternal = (ctx: CursorSessionContext, reason?: "rotation") =>
       Effect.gen(function* () {
         if (ctx.stopped) return;
         ctx.stopped = true;
@@ -485,13 +472,19 @@ export function makeCursorAdapter(
           yield* Fiber.interrupt(ctx.notificationFiber);
         }
         yield* Effect.ignore(Scope.close(ctx.scope, Exit.void));
+        ctx.turns.length = 0;
+        ctx.pendingApprovals.clear();
+        ctx.pendingUserInputs.clear();
         sessions.delete(ctx.threadId);
         yield* offerRuntimeEvent({
           type: "session.exited",
           ...(yield* makeEventStamp()),
           provider: PROVIDER,
           threadId: ctx.threadId,
-          payload: { exitKind: "graceful" },
+          payload: {
+            ...(reason === "rotation" ? { forRotation: true as const } : {}),
+            exitKind: "graceful",
+          },
         });
       });
 
@@ -808,6 +801,8 @@ export function makeCursorAdapter(
             activeTurnId: undefined,
             cursorSkillNames: undefined,
             promptsInFlight: 0,
+            generation: 0,
+            assigned: false,
             assistantReply: new CursorTransportFailure(),
             stopped: false,
           };
@@ -971,20 +966,58 @@ export function makeCursorAdapter(
         }).pipe(Effect.scoped),
       );
 
-    const sendTurn: CursorAdapterShape["sendTurn"] = (input) =>
-      Effect.gen(function* () {
+    const sendTurn: CursorAdapterShape["sendTurn"] = (input, beforeDispatch, requiredModel) => {
+      const owner = sessions.get(input.threadId);
+      const generation = owner?.generation;
+      const refused = (reason: string) =>
+        new ProviderAdapterValidationError({
+          provider: PROVIDER,
+          operation: "sendTurn",
+          ...(requiredModel !== undefined ? { modelRefusedBeforeSend: true as const } : {}),
+          issue: `Cursor ${reason}. No work was sent.`,
+        });
+      return Effect.gen(function* () {
+        if (beforeDispatch && !(yield* beforeDispatch))
+          return yield* refused("assignment authority changed");
         const ctx = yield* requireSession(input.threadId);
+        const assigned = requiredModel !== undefined;
+        const selections = input.modelSelection?.options ?? [];
+        const effort = selections[0]?.value;
+        const modelId = input.modelSelection?.model ?? ctx.session.model;
+        if (
+          assigned &&
+          (ctx !== owner ||
+            ctx.generation !== generation ||
+            ctx.session.providerInstanceId !== boundInstanceId ||
+            (input.modelSelection && input.modelSelection.instanceId !== boundInstanceId) ||
+            modelId !== requiredModel ||
+            resolveCursorAcpBaseModelId(modelId) !== requiredModel ||
+            requiredModel === "default" ||
+            requiredModel === "auto" ||
+            (selections.length &&
+              (selections.length !== 1 ||
+                selections[0]?.id !== "reasoning" ||
+                typeof effort !== "string" ||
+                !effort.trim())))
+        )
+          return yield* refused("cannot verify this exact session, model and effort");
+        if (ctx.assigned || (assigned && ctx.promptsInFlight > 0))
+          return yield* refused("cannot mix an assigned prompt with another active prompt");
         // A sendTurn while a prompt is in flight is a steer: the agent folds
         // the new prompt into the ongoing work, so the active turn id is
         // reused instead of opening a new turn.
         const steeringTurnId = ctx.promptsInFlight > 0 ? ctx.activeTurnId : undefined;
-        const turnId = steeringTurnId ?? TurnId.make(yield* randomUUIDv4);
+        const previousTurn = ctx.activeTurnId;
+        let admitted = false;
+        const activeGeneration = ++ctx.generation;
+        ctx.assigned = assigned;
         // Count this prompt immediately so a superseded in-flight prompt
         // resolving from here on does not settle the turn; the matching
         // decrement is the `ensuring` below.
         ctx.promptsInFlight += 1;
 
         return yield* Effect.gen(function* () {
+          const turnId = steeringTurnId ?? TurnId.make(yield* randomUUIDv4);
           const turnModelSelection =
             input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
           const model = turnModelSelection?.model ?? ctx.session.model;
@@ -1001,8 +1034,22 @@ export function makeCursorAdapter(
                     options: turnModelSelection?.options,
                   },
             mapError: ({ cause, method }) =>
-              mapAcpToAdapterError(PROVIDER, input.threadId, method, cause),
+              assigned
+                ? refused("could not apply the assigned model configuration")
+                : mapAcpToAdapterError(PROVIDER, input.threadId, method, cause),
           });
+          const native = parseCursorResume(ctx.session.resumeCursor);
+          const verify = ctx.acp.verifyAssignedModel;
+          const evidence =
+            assigned && verify && native
+              ? yield* verify(
+                  native.sessionId,
+                  requiredModel,
+                  typeof effort === "string" ? effort : undefined,
+                ).pipe(Effect.mapError(() => refused("could not read the active model from ACP")))
+              : undefined;
+          if (assigned && (!evidence || !(yield* evidence)))
+            return yield* refused("did not confirm the active model and effort");
           ctx.activeTurnId = turnId;
           if (steeringTurnId === undefined) {
             ctx.lastPlanFingerprint = undefined;
@@ -1014,16 +1061,15 @@ export function makeCursorAdapter(
             updatedAt: yield* nowIso,
           };
 
-          if (steeringTurnId === undefined) {
-            yield* offerRuntimeEvent({
-              type: "turn.started",
-              ...(yield* makeEventStamp()),
-              provider: PROVIDER,
-              threadId: input.threadId,
-              turnId,
-              payload: { model: resolvedModel },
-            });
-          }
+          const started = offerRuntimeEvent({
+            type: "turn.started",
+            ...(yield* makeEventStamp()),
+            provider: PROVIDER,
+            threadId: input.threadId,
+            turnId,
+            payload: { model: resolvedModel },
+          });
+          if (!assigned && steeringTurnId === undefined) yield* started;
 
           const promptParts: Array<EffectAcpSchema.ContentBlock> = [];
           const rawPrompt = input.input?.trim() ?? "";
@@ -1097,29 +1143,61 @@ export function makeCursorAdapter(
           // ACP commands parse the complete text. Extra context can turn an exact
           // command into an ordinary model prompt or change its arguments.
           const isCommand = /^\/[^\s/]+(?:\s|$)/.test(rawPrompt);
+          let refusal: ProviderAdapterValidationError | undefined;
+          const checkDispatch = Effect.gen(function* () {
+            if (
+              (beforeDispatch && !(yield* beforeDispatch)) ||
+              (evidence && !(yield* evidence)) ||
+              ctx.stopped ||
+              sessions.get(input.threadId) !== ctx ||
+              ctx.generation !== activeGeneration ||
+              ctx.activeTurnId !== turnId
+            ) {
+              refusal = refused("lost authority or active model confirmation before dispatch");
+              return yield* EffectAcpErrors.AcpRequestError.invalidRequest(refusal.issue);
+            }
+          });
           const result = yield* ctx.acp
-            .prompt({
-              prompt: isCommand
-                ? promptParts
-                : [
-                    ...promptParts,
-                    {
-                      type: "text",
-                      text: buildRuntimeInstructions({
-                        harness: "Cursor",
-                        model: resolvedModel,
-                        threadId: input.threadId,
-                        projectForm: ctx.projectBlockSent ? "pointer" : "inline",
-                      }),
-                    },
-                  ],
-            })
+            .prompt(
+              {
+                prompt: isCommand
+                  ? promptParts
+                  : [
+                      ...promptParts,
+                      {
+                        type: "text",
+                        text: buildRuntimeInstructions({
+                          harness: "Cursor",
+                          model: resolvedModel,
+                          threadId: input.threadId,
+                          projectForm: ctx.projectBlockSent ? "pointer" : "inline",
+                        }),
+                      },
+                    ],
+              },
+              beforeDispatch || assigned
+                ? {
+                    checkDispatch,
+                    ...(assigned
+                      ? {
+                          onDispatch: Effect.sync(() => {
+                            admitted = true;
+                          }).pipe(Effect.andThen(started)),
+                        }
+                      : {}),
+                  }
+                : undefined,
+            )
             .pipe(
-              Effect.mapError((error) =>
-                mapAcpToAdapterError(PROVIDER, input.threadId, "session/prompt", error),
+              Effect.mapError(
+                (error) =>
+                  refusal ??
+                  mapAcpToAdapterError(PROVIDER, input.threadId, "session/prompt", error),
               ),
             );
 
+          // ACP can return cancelled when Stop interrupts the final authorization check.
+          if (assigned && !admitted) return yield* refused("was stopped before prompt dispatch");
           if (!isCommand) ctx.projectBlockSent = true;
           yield* ctx.acp.drainEvents;
           const failure = ctx.assistantReply.failure;
@@ -1132,11 +1210,12 @@ export function makeCursorAdapter(
             });
           }
 
+          const retainedItem = slimAcpPromptTurnItem(promptParts, result);
           const turnRecord = ctx.turns.find((turn) => turn.id === turnId);
           if (turnRecord) {
-            turnRecord.items.push({ prompt: promptParts, result });
+            pushBoundedTurnItem(turnRecord.items, retainedItem);
           } else {
-            ctx.turns.push({ id: turnId, items: [{ prompt: promptParts, result }] });
+            pushBoundedTurn(ctx.turns, { id: turnId, items: [retainedItem] });
           }
           ctx.session = {
             ...ctx.session,
@@ -1170,15 +1249,24 @@ export function makeCursorAdapter(
         }).pipe(
           Effect.ensuring(
             Effect.sync(() => {
+              if (assigned) {
+                ctx.assigned = false;
+                if (!admitted) {
+                  ctx.activeTurnId = previousTurn;
+                  ctx.session = { ...ctx.session, activeTurnId: previousTurn };
+                }
+              }
               ctx.promptsInFlight = Math.max(0, ctx.promptsInFlight - 1);
             }),
           ),
         );
       });
+    };
 
     const interruptTurn: CursorAdapterShape["interruptTurn"] = (threadId) =>
       Effect.gen(function* () {
         const ctx = yield* requireSession(threadId);
+        ctx.generation++;
         yield* settlePendingApprovalsAsCancelled(ctx.pendingApprovals);
         yield* settlePendingUserInputsAsEmptyAnswers(ctx.pendingUserInputs);
         yield* Effect.ignore(
@@ -1249,12 +1337,12 @@ export function makeCursorAdapter(
         });
       });
 
-    const stopSession: CursorAdapterShape["stopSession"] = (threadId) =>
+    const stopSession: CursorAdapterShape["stopSession"] = (threadId, reason) =>
       withThreadLock(
         threadId,
         Effect.gen(function* () {
           const ctx = yield* requireSession(threadId);
-          yield* stopSessionInternal(ctx);
+          yield* stopSessionInternal(ctx, reason);
         }),
       );
 
@@ -1268,10 +1356,14 @@ export function makeCursorAdapter(
       });
 
     const stopAll: CursorAdapterShape["stopAll"] = () =>
-      Effect.forEach(sessions.values(), stopSessionInternal, { discard: true });
+      Effect.forEach(sessions.values(), (session) => stopSessionInternal(session), {
+        discard: true,
+      });
 
     yield* Effect.addFinalizer(() =>
-      Effect.forEach(sessions.values(), stopSessionInternal, { discard: true }).pipe(
+      Effect.forEach(sessions.values(), (session) => stopSessionInternal(session), {
+        discard: true,
+      }).pipe(
         Effect.catch((cause) =>
           Effect.logError("Failed to emit Cursor session shutdown event.", { cause }),
         ),
@@ -1284,6 +1376,7 @@ export function makeCursorAdapter(
 
     return {
       provider: PROVIDER,
+      verifiesAssignedModelAtDispatch: boundInstanceId,
       capabilities: { sessionModelSwitch: "in-session", supportsConversationRollback: false },
       compaction: { type: "slash-command", command: "/compress" },
       startSession,

@@ -1,11 +1,11 @@
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { scopeProjectRef } from "@cp/client-runtime/environment";
 import {
   buildScheduleInputs,
   scheduleRunNotice,
   type ScheduleDraft,
   type ScheduleListChange,
-} from "@t3tools/client-runtime/state/schedules";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+} from "@cp/client-runtime/state/schedules";
+import type { EnvironmentId, ProjectId } from "@cp/contracts";
 import { useMemo } from "react";
 import { Alert } from "react-native";
 

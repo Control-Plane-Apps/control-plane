@@ -13,6 +13,7 @@ describe("launchdCalendar", () => {
       { Minute: 30 },
       { Minute: 45 },
     ]);
+    expect(launchdCalendar(["* * * * *"])).toEqual([{}]);
     // A field listing every value is a wildcard, not 24 dicts.
     expect(launchdCalendar(["0 0-23 * * *"])).toEqual([{ Minute: 0 }]);
     expect(launchdCalendar(["0 9 1 * *"])).toEqual([{ Day: 1, Hour: 9, Minute: 0 }]);
@@ -58,6 +59,7 @@ describe("systemdOnCalendar", () => {
 
   it("renders steps as repetitions", () => {
     expect(systemdOnCalendar("0 */2 * * *", zone)).toBe("*-*-* 00/2:00:00 America/Denver");
+    expect(systemdOnCalendar("* * * * *", zone)).toBe("*-*-* *:*:00 America/Denver");
     expect(systemdOnCalendar("*/15 * * * *", zone)).toBe("*-*-* *:00/15:00 America/Denver");
     expect(systemdOnCalendar("30 9-17 * * *", zone)).toBe("*-*-* 09..17:30:00 America/Denver");
   });

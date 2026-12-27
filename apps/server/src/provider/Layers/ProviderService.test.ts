@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { registerDrain, serviceDrain } from "../../serviceDrain.ts";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -12,7 +13,7 @@ import type {
   ProviderTurnStartResult,
   ProviderUploadFeedbackInput,
   ProviderUploadFeedbackResult,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   ASSISTANT_CITATION_MAX_TEXT_LENGTH,
   AssistantCitation,
@@ -31,12 +32,12 @@ import {
   statusReplyText,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
   expandAssistantCitationsForProvider,
   serializeAssistantCitation,
-} from "@t3tools/shared/assistantCitations";
-import { createModelSelection } from "@t3tools/shared/model";
+} from "@cp/shared/assistantCitations";
+import { createModelSelection } from "@cp/shared/model";
 import { it, assert, describe, vi } from "@effect/vitest";
 import { afterAll } from "vite-plus/test";
 
@@ -174,6 +175,8 @@ function makeFakeCodexAdapter(
   const sendTurn = vi.fn(
     (
       input: ProviderSendTurnInput,
+      _beforeDispatch?: Effect.Effect<boolean>,
+      _requiredModel?: string,
     ): Effect.Effect<ProviderTurnStartResult, ProviderAdapterError> => {
       if (!sessions.has(input.threadId)) {
         return Effect.fail(
@@ -296,6 +299,11 @@ function makeFakeCodexAdapter(
     respondToUserInput,
     stopSession,
     listSessions,
+    ...(provider === CODEX_DRIVER
+      ? {
+          confirmedModel: (threadId: ThreadId) => Effect.sync(() => sessions.get(threadId)?.model),
+        }
+      : {}),
     hasSession,
     readThread,
     rollbackThread,
@@ -991,6 +999,95 @@ it.effect("ProviderServiceLive rejects new sessions for disabled custom instance
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+const staggered = makeProviderServiceLayer();
+staggered.layer("service drain staggered providers", (it) => {
+  it.effect("cannot report drained until both adapter sends and their binding writes return", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const close = registerDrain(async () => true);
+      try {
+        const gate = serviceDrain()!;
+        const probe = () => Effect.promise(() => gate.drain());
+        const send = Effect.fnUntraced(function* (name: string) {
+          const threadId = asThreadId(name);
+          yield* provider.startSession(threadId, {
+            threadId,
+            provider: CODEX_DRIVER,
+            providerInstanceId: codexInstanceId,
+            runtimeMode: "full-access",
+          });
+          const started = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          staggered.codex.sendTurn.mockImplementationOnce(() =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(started, undefined);
+              yield* Deferred.await(release);
+              return { threadId, turnId: asTurnId(name) };
+            }),
+          );
+          const fiber = yield* provider
+            .sendTurn({ threadId, input: "synthetic" })
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(started);
+          return Deferred.succeed(release, undefined).pipe(Effect.andThen(Fiber.join(fiber)));
+        });
+        const finishOne = yield* send("first");
+        const finishTwo = yield* send("second");
+        assert.equal(yield* probe(), "blocked");
+        yield* finishOne;
+        assert.equal(yield* probe(), "blocked");
+        yield* finishTwo;
+        assert.equal(yield* probe(), "drained");
+      } finally {
+        close();
+      }
+    }),
+  );
+});
+const draining = makeProviderServiceLayer();
+draining.layer("service drain", (it) => {
+  it.effect("checks every provider and refuses direct provider starts and sends while frozen", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("drain");
+      const input = {
+        threadId,
+        provider: CODEX_DRIVER,
+        providerInstanceId: codexInstanceId,
+        runtimeMode: "full-access" as const,
+      };
+      const close = registerDrain(async () => true);
+      try {
+        const gate = serviceDrain()!;
+        const session = yield* provider.startSession(threadId, input);
+        draining.claude.listSessions.mockReturnValueOnce(
+          Effect.succeed([{ ...session, claudeHasBackgroundWork: true }]),
+        );
+        assert.isFalse(yield* provider.idleForDrain!);
+        draining.cursor.listSessions.mockReturnValueOnce(
+          Effect.succeed([{ ...session, activeTurnId: asTurnId("busy") }]),
+        );
+        assert.isFalse(yield* provider.idleForDrain!);
+        assert.isTrue(yield* provider.idleForDrain!);
+        const reply = yield* Effect.promise(() => gate.drain());
+        assert.equal(reply, "drained");
+        assert.instanceOf(
+          yield* provider.startSession(threadId, input).pipe(Effect.flip),
+          ProviderValidationError,
+        );
+        assert.instanceOf(
+          yield* provider.sendTurn({ threadId, input: "hello" }).pipe(Effect.flip),
+          ProviderValidationError,
+        );
+        assert.equal(draining.codex.sendTurn.mock.calls.length, 0);
+        assert.equal(draining.codex.startSession.mock.calls.length, 1);
+      } finally {
+        close();
+      }
+    }),
+  );
+});
+
 const routing = makeProviderServiceLayer();
 
 const customCompactionDriver = ProviderDriverKind.make("custom-compaction-provider");
@@ -1059,6 +1156,16 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
         threadId,
         runtimeMode: "full-access",
       });
+      const started = yield* provider.streamEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.threadId === threadId &&
+            event.type === "item.started" &&
+            event.payload.itemType === "context_compaction",
+        ),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
       const compactedEventFiber = yield* provider.streamEvents.pipe(
         Stream.filter(
           (event) => event.threadId === threadId && event.type === "thread.state.changed",
@@ -1070,6 +1177,16 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
         .compactThread(threadId, modelSelection, requestId)
         .pipe(Effect.forkChild);
       yield* advanceTestClock(50);
+      customSlashCompaction.emit({
+        type: "turn.started",
+        eventId: asEventId("slash-start"),
+        provider: customCompactionDriver,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        threadId,
+        turnId: asTurnId(`turn-${threadId}`),
+        payload: {},
+      });
+      assert.equal(Option.getOrThrow(yield* Fiber.join(started)).requestId, String(requestId));
       customSlashCompaction.emit({
         type: "turn.completed",
         eventId: asEventId("custom-slash-completed"),
@@ -1112,12 +1229,51 @@ declaredCompaction.layer("ProviderService declared compaction", (it) => {
   );
 });
 
+for (const [name, reason] of [
+  ["grok", "setup only"],
+  ["opencode", "in the prompt"],
+  ["muse", "saved model metadata"],
+  ["antigravity", "could not verify"],
+  ["cursor", "could not verify"],
+] as const) {
+  const driver = ProviderDriverKind.make(name);
+  const fake = makeFakeCodexAdapter(driver);
+  const registry = makeAdapterRegistryMock({
+    [driver]: { ...fake.adapter, confirmedModel: () => Effect.succeed("requested") },
+  });
+  makeProviderServiceLayer({ registry }).layer(`unverified ${name} assignments`, (it) => {
+    it.effect("refuses even a matching model echo without dispatch proof", () =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("unverified-" + name);
+        yield* provider.startSession(threadId, {
+          provider: driver,
+          providerInstanceId: ProviderInstanceId.make(name),
+          threadId,
+          cwd: fixtureCwd("unverified"),
+          runtimeMode: "full-access",
+        });
+        const failure = yield* Effect.flip(
+          provider.sendTurn({ threadId, input: "work" }, { requiredModel: "requested" }),
+        );
+        assert.instanceOf(failure, ProviderValidationError);
+        assert.equal(failure.modelRefusedBeforeSend, true);
+        assert.include(failure.message, reason);
+        assert.equal(fake.sendTurn.mock.calls.length, 0);
+      }),
+    );
+  });
+}
+
 const antigravityDriver = ProviderDriverKind.make("antigravity");
 const replacementAntigravity = makeFakeCodexAdapter(antigravityDriver);
 const originalAntigravityInstanceId = ProviderInstanceId.make("antigravity-personal");
 const replacementAntigravityInstanceId = ProviderInstanceId.make("antigravity");
 const antigravityRegistry = makeAdapterRegistryMock({
-  [antigravityDriver]: replacementAntigravity.adapter,
+  [antigravityDriver]: {
+    ...replacementAntigravity.adapter,
+    verifiesAssignedModelAtDispatch: replacementAntigravityInstanceId,
+  },
 });
 let originalAntigravityInstanceAvailable = true;
 const antigravityInstanceRouting = makeProviderServiceLayer({
@@ -1139,6 +1295,40 @@ const antigravityInstanceRouting = makeProviderServiceLayer({
   },
 });
 antigravityInstanceRouting.layer("ProviderServiceLive instance-owned conversations", (it) => {
+  it.effect("passes the exact assignment model only to the verifying Antigravity instance", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("neon-assignment");
+      const instanceId = replacementAntigravityInstanceId;
+      yield* provider.startSession(threadId, {
+        provider: antigravityDriver,
+        providerInstanceId: instanceId,
+        threadId,
+        cwd: fixtureCwd("neon"),
+        runtimeMode: "full-access",
+      });
+      const requiredModel = "gemini-4-neon-high";
+      replacementAntigravity.sendTurn.mockClear();
+      const failure = yield* Effect.flip(
+        provider.sendTurn(
+          { threadId, input: "work", modelSelection: { instanceId, model: "gemini-4-neon-low" } },
+          { requiredModel },
+        ),
+      );
+      assert.instanceOf(failure, ProviderValidationError);
+      assert.equal(failure.modelRefusedBeforeSend, true);
+      assert.equal(replacementAntigravity.sendTurn.mock.calls.length, 0);
+      yield* provider.sendTurn(
+        { threadId, input: "work", modelSelection: { instanceId, model: requiredModel } },
+        { requiredModel },
+      );
+      assert.equal(replacementAntigravity.sendTurn.mock.calls.length, 1);
+      assert.deepStrictEqual(replacementAntigravity.sendTurn.mock.calls[0]?.slice(1), [
+        undefined,
+        requiredModel,
+      ]);
+    }),
+  );
   it.effect(
     "does not replace a native conversation with another instance or a removed-instance fallback",
     () =>
@@ -1348,7 +1538,7 @@ it.effect("ProviderServiceLive writes canonical events to the emitting thread se
 
 it.effect("ProviderServiceLive keeps persisted resumable sessions on startup", () =>
   Effect.gen(function* () {
-    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-provider-service-"));
+    const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-provider-service-"));
     const dbPath = NodePath.join(tempDir, "orchestration.sqlite");
 
     const codex = makeFakeCodexAdapter();
@@ -1421,7 +1611,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const tempDir = NodeFS.mkdtempSync(
-        NodePath.join(NodeOS.tmpdir(), "t3-provider-service-restart-"),
+        NodePath.join(NodeOS.tmpdir(), "cp-provider-service-restart-"),
       );
       const dbPath = NodePath.join(tempDir, "orchestration.sqlite");
       const persistenceLayer = makeSqlitePersistenceLive(dbPath);
@@ -2466,7 +2656,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
                 kind: "snap-shot",
                 capturedAt: "2026-09-01T11:00:00.000Z",
                 appName: "Ghostty",
-                windowTitle: "~/Developer/t3code",
+                windowTitle: "~/Developer/cp",
                 accessibility: {
                   format: "element-tree",
                   coordinateSpace: "captured-image",
@@ -2474,7 +2664,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
                   truncated: false,
                   root: {
                     role: "window",
-                    name: "~/Developer/t3code",
+                    name: "~/Developer/cp",
                     bounds: { x: 0, y: 0, width: 2367, height: 1600 },
                     state: { active: true },
                     children: [
@@ -2544,12 +2734,12 @@ routing.layer("ProviderServiceLive routing", (it) => {
           windowData,
           encodeJson({
             appName: "Ghostty",
-            windowTitle: "~/Developer/t3code",
+            windowTitle: "~/Developer/cp",
             accessibility: {
               format: "element-tree",
               root: {
                 role: "window",
-                name: "~/Developer/t3code",
+                name: "~/Developer/cp",
                 state: { active: true },
                 children: [
                   {
@@ -2775,6 +2965,23 @@ routing.layer("ProviderServiceLive routing", (it) => {
     }),
   );
 
+  it.effect("routes a rotation stop only to the outgoing adapter", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const threadId = asThreadId("thread-rotation-stop");
+      yield* provider.startSession(threadId, {
+        provider: ProviderDriverKind.make("codex"),
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: fixtureCwd("project-rotation-stop"),
+        runtimeMode: "approval-required",
+      });
+      routing.codex.stopSession.mockClear();
+      yield* provider.stopSession({ threadId }, "rotation");
+      assert.deepEqual(routing.codex.stopSession.mock.calls, [[threadId, "rotation"]]);
+    }),
+  );
+
   it.effect("stops stale sessions in other providers after a successful replacement start", () =>
     Effect.gen(function* () {
       const provider = yield* ProviderService.ProviderService;
@@ -2812,6 +3019,152 @@ routing.layer("ProviderServiceLive routing", (it) => {
         ["claudeAgent"],
       );
     }),
+  );
+
+  it.effect("rechecks phase session stop after refreshing the binding", () =>
+    Effect.gen(function* () {
+      const provider = yield* ProviderService.ProviderService;
+      const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
+      const threadId = asThreadId("phase-stop-binding");
+      yield* provider.startSession(threadId, {
+        provider: CODEX_DRIVER,
+        providerInstanceId: codexInstanceId,
+        threadId,
+        cwd: fixtureCwd("phase-stop"),
+        runtimeMode: "full-access",
+      });
+      const original = Option.getOrThrow(yield* directory.getBinding(threadId));
+      routing.codex.updateSession(threadId, (session) => ({ ...session, resumeCursor: "updated" }));
+      routing.codex.stopSession.mockClear();
+      // Withdraw authority as soon as the new cursor becomes visible.
+      const beforeDispatch = directory.getBinding(threadId).pipe(
+        Effect.map((binding) => Option.getOrThrow(binding).resumeCursor !== "updated"),
+        Effect.orDie,
+      );
+      const error = yield* Effect.flip(
+        provider.stopSession({ threadId }, undefined, beforeDispatch),
+      );
+      assert.instanceOf(error, ProviderValidationError);
+      const binding = Option.getOrThrow(yield* directory.getBinding(threadId));
+      assert.equal(binding.resumeCursor, "updated");
+      assert.equal(binding.status, original.status);
+      assert.equal(routing.codex.stopSession.mock.calls.length, 0);
+      assert.isTrue(yield* routing.codex.hasSession(threadId));
+    }),
+  );
+
+  it.effect.each(["routing", "listing", "human", "authorized"] as const)(
+    "guards phase session stop during %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const directory = yield* ProviderSessionDirectory.ProviderSessionDirectory;
+        const threadId = asThreadId("phase-stop-" + mode);
+        const session = yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("phase-stop"),
+          runtimeMode: "full-access",
+        });
+        const original = yield* directory.getBinding(threadId);
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const stopped = yield* Deferred.make<void>();
+        const beforeDispatch = Deferred.isDone(stopped).pipe(Effect.map((done) => !done));
+        const pause = Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        if (mode === "routing") {
+          routing.codex.hasSession.mockImplementationOnce(() => pause.pipe(Effect.as(true)));
+        } else {
+          // A changed cursor makes an unauthorized binding refresh observable.
+          routing.codex.listSessions.mockImplementationOnce(() =>
+            pause.pipe(Effect.as([{ ...session, resumeCursor: { opaque: "late" } }])),
+          );
+        }
+        routing.codex.stopSession.mockClear();
+        const pending = yield* provider
+          .stopSession({ threadId }, undefined, mode === "human" ? undefined : beforeDispatch)
+          .pipe(Effect.result, Effect.forkChild);
+        yield* Deferred.await(entered);
+        if (mode !== "authorized") yield* Deferred.succeed(stopped, undefined);
+        yield* Deferred.succeed(release, undefined);
+        const result = yield* Fiber.join(pending);
+        const binding = yield* directory.getBinding(threadId);
+        if (mode === "human" || mode === "authorized") {
+          assert.equal(result._tag, "Success");
+          assert.deepStrictEqual(routing.codex.stopSession.mock.calls, [
+            mode === "human" ? [threadId] : [threadId, undefined, beforeDispatch],
+          ]);
+          assert.equal(Option.getOrThrow(binding).status, "stopped");
+        } else {
+          assert.equal(result._tag, "Failure");
+          assert.equal(routing.codex.stopSession.mock.calls.length, 0);
+          assert.deepStrictEqual(binding, original);
+          assert.isTrue(yield* routing.codex.hasSession(threadId));
+        }
+      }),
+  );
+
+  it.effect.each(["same turn", "missing session", "human turn", "idle"] as const)(
+    "guards a clarification at the adapter boundary with %s",
+    (mode) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("guarded-answer-" + mode.replaceAll(" ", "-"));
+        const original = asTurnId("original");
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("guarded-answer"),
+          runtimeMode: "full-access",
+        });
+        if (mode === "missing session") yield* routing.codex.stopSession(threadId);
+        else
+          routing.codex.updateSession(threadId, (current) => ({
+            ...current,
+            status: mode === "idle" ? "ready" : "running",
+            activeTurnId: mode === "human turn" ? asTurnId("human-t2") : original,
+          }));
+        routing.codex.startSession.mockClear();
+        routing.codex.sendTurn.mockClear();
+        const send = provider.sendTurn(
+          { threadId, input: "The annual plan" },
+          { expectedTurnId: original },
+        );
+        if (mode === "same turn") yield* send;
+        else assert.instanceOf(yield* Effect.flip(send), ProviderValidationError);
+        assert.equal(routing.codex.startSession.mock.calls.length, 0);
+        assert.equal(routing.codex.sendTurn.mock.calls.length, mode === "same turn" ? 1 : 0);
+      }),
+  );
+
+  it.effect.each(["required", "wrong", undefined] as const)(
+    "checks the live adapter before sending an assignment with model %s",
+    (actual) =>
+      Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        const threadId = asThreadId("required-model-" + (actual ?? "unknown"));
+        yield* provider.startSession(threadId, {
+          provider: CODEX_DRIVER,
+          providerInstanceId: codexInstanceId,
+          threadId,
+          cwd: fixtureCwd("required-model"),
+          runtimeMode: "full-access",
+        });
+        routing.codex.updateSession(threadId, (current) => ({ ...current, model: actual }));
+        routing.codex.sendTurn.mockClear();
+        const send = provider.sendTurn({ threadId, input: "work" }, { requiredModel: "required" });
+        if (actual === "required") yield* send;
+        else {
+          const failure = yield* Effect.flip(send);
+          assert.instanceOf(failure, ProviderValidationError);
+          assert.equal(failure.modelRefusedBeforeSend, true);
+        }
+        assert.equal(routing.codex.sendTurn.mock.calls.length, actual === "required" ? 1 : 0);
+      }),
   );
 
   it.effect("recovers stale sessions for sendTurn using persisted cwd", () =>
@@ -3042,7 +3395,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
   it.effect("reuses persisted resume cursor when startSession is called after a restart", () =>
     Effect.gen(function* () {
       const tempDir = NodeFS.mkdtempSync(
-        NodePath.join(NodeOS.tmpdir(), "t3-provider-service-start-"),
+        NodePath.join(NodeOS.tmpdir(), "cp-provider-service-start-"),
       );
       const dbPath = NodePath.join(tempDir, "orchestration.sqlite");
       const persistenceLayer = makeSqlitePersistenceLive(dbPath);
@@ -3143,6 +3496,23 @@ routing.layer("ProviderServiceLive routing", (it) => {
         assert.equal(startPayload.threadId, initial.threadId);
       }
 
+      // Rotation bypasses the registry fallback without deleting the recovery cursor first.
+      yield* Effect.gen(function* () {
+        const provider = yield* ProviderService.ProviderService;
+        yield* provider.startSession(
+          initial.threadId,
+          {
+            provider: initial.provider,
+            providerInstanceId: claudeAgentInstanceId,
+            threadId: initial.threadId,
+            cwd: fixtureCwd("project-claude-start"),
+            runtimeMode: "full-access",
+          },
+          { fresh: true },
+        );
+      }).pipe(Effect.provide(secondProviderLayer));
+      assert.notProperty(secondClaude.startSession.mock.calls[1]?.[0] ?? {}, "resumeCursor");
+
       NodeFS.rmSync(tempDir, { recursive: true, force: true });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -3152,7 +3522,7 @@ routing.layer("ProviderServiceLive routing", (it) => {
     () =>
       Effect.gen(function* () {
         const tempDir = NodeFS.mkdtempSync(
-          NodePath.join(NodeOS.tmpdir(), "t3-provider-service-cwd-"),
+          NodePath.join(NodeOS.tmpdir(), "cp-provider-service-cwd-"),
         );
         const dbPath = NodePath.join(tempDir, "orchestration.sqlite");
         const persistenceLayer = makeSqlitePersistenceLive(dbPath);
@@ -5022,6 +5392,7 @@ describe("agent browser access", () => {
         getEventReplayStats: () => Effect.die("unused"),
         getActiveProjectByWorkspaceRoot: () => Effect.die("unused"),
         getProjectShells: () => Effect.die("unused"),
+        getProjectRepositories: () => Effect.die("unused"),
         // Every session start reads the project for its Project role block.
         getProjectShellById: () => Effect.succeedNone,
         getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),
@@ -5305,13 +5676,14 @@ describe("agents capability", () => {
     readonly threadId: ThreadId;
     readonly pinnedAt?: string;
     readonly assistant: boolean;
+    readonly placement?: "verified" | "pin-only";
   }) =>
     Effect.gen(function* () {
       const thread = {
         ...(yield* decodeBrowserAccessThreadShell({
           id: options.threadId,
           projectId,
-          title: "Agents capability",
+          title: options.placement ? "manager: Reports" : "Agents capability",
           modelSelection: createModelSelection(codexInstanceId, "gpt-5.4"),
           runtimeMode: "full-access",
           branch: null,
@@ -5336,6 +5708,17 @@ describe("agents capability", () => {
         scripts: [],
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
+      };
+      const placementHome = { machineId: "home", projectId: ProjectId.make("home-project") };
+      const first = {
+        id: MessageId.make(`cp-agent-message:${coordinatorId}:reports`),
+        role: "user" as const,
+        source: { kind: "agent" as const, threadId: coordinatorId, placementHome },
+        text: "Coordinate reports",
+        turnId: null,
+        streaming: false,
+        createdAt: thread.createdAt,
+        updatedAt: thread.createdAt,
       };
       const issued: Array<ReadonlyArray<string>> = [];
       const codex = makeFakeCodexAdapter();
@@ -5363,6 +5746,15 @@ describe("agents capability", () => {
           Layer.mock(ProjectionSnapshotQuery.ProjectionSnapshotQuery)({
             getThreadShellById: () => Effect.succeedSome(thread),
             getProjectShellById: () => Effect.succeedSome(project),
+            getThreadDetailById: () =>
+              Effect.succeedSome({
+                ...thread,
+                deletedAt: null,
+                messages: options.placement ? [first] : [],
+                activities: [],
+                checkpoints: [],
+                proposedPlans: [],
+              }),
           }),
         ),
         Layer.provide(defaultServerSettingsLayer),
@@ -5374,21 +5766,73 @@ describe("agents capability", () => {
             ProviderEventLoggers.NoOpProviderEventLoggers,
           ),
         ),
+        Layer.provideMerge(SqlitePersistenceMemory),
       );
       yield* Effect.gen(function* () {
         const provider = yield* ProviderService.ProviderService;
+        const sql = yield* SqlClient.SqlClient;
+        if (options.placement) {
+          const identity = { ...placementHome, creatorThreadId: coordinatorId };
+          const metadata = options.placement === "verified" ? { remoteManager: identity } : {};
+          yield* sql`INSERT INTO projection_projects
+            (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+            VALUES (${projectId}, 'Acme', '/fixture', '[]', ${thread.createdAt}, ${thread.createdAt})`;
+          yield* sql`INSERT INTO projection_threads
+            (thread_id, project_id, title, model_selection_json, created_at, updated_at, pinned_at)
+            VALUES (${thread.id}, ${projectId}, ${thread.title}, ${encodeJson(thread.modelSelection)},
+              ${thread.createdAt}, ${thread.createdAt}, ${thread.pinnedAt})`;
+          yield* sql`INSERT INTO orchestration_events
+            (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id,
+             actor_kind, payload_json, metadata_json)
+            VALUES ('creation', 'thread', ${thread.id}, 1, 'thread.created', ${thread.createdAt},
+              ${`cp-agent-create:${coordinatorId}:reports`}, 'system',
+              ${encodeJson({ projectId, createdAt: thread.createdAt })}, ${encodeJson(metadata)})`;
+          yield* sql`INSERT INTO projection_thread_messages
+            (message_id, thread_id, role, text, is_streaming, created_at, updated_at, source_json)
+            VALUES (${first.id}, ${thread.id}, 'user', ${first.text}, 0, ${first.createdAt},
+              ${first.updatedAt}, ${encodeJson(first.source)})`;
+        }
         yield* provider.startSession(options.threadId, {
           provider: CODEX_DRIVER,
           providerInstanceId: codexInstanceId,
           threadId: options.threadId,
           runtimeMode: "full-access",
         });
+        if (options.placement === "verified") {
+          // Recover a lost adapter twice. The second recovery must consult
+          // durable evidence even if the mocked shell still has the old pin.
+          yield* codex.stopAll();
+          yield* provider.sendTurn({ threadId: thread.id, input: "resume", attachments: [] });
+          yield* sql`UPDATE projection_threads SET pinned_at = NULL WHERE thread_id = ${thread.id}`;
+          yield* codex.stopAll();
+          yield* provider.sendTurn({ threadId: thread.id, input: "recheck", attachments: [] });
+        }
         yield* provider.stopSession({ threadId: options.threadId });
       }).pipe(Effect.provide(providerLayer));
       return issued;
     });
 
-  it.effect("grants agents to the coordinator and standing agents only", () =>
+  it.effect("rechecks a linked manager's durable grant before each credential", () =>
+    Effect.gen(function* () {
+      const options = {
+        threadId: asThreadId("linked-manager"),
+        assistant: false,
+        pinnedAt: "2026-01-02T00:00:00.000Z",
+      };
+      const verified = yield* capabilitiesFor({ ...options, placement: "verified" });
+      assert.deepEqual(
+        verified.map((caps) => caps.includes("agents")),
+        [true, true, false],
+      );
+      const ordinary = yield* capabilitiesFor({ ...options, placement: "pin-only" });
+      assert.deepEqual(
+        ordinary.map((caps) => caps.includes("agents")),
+        [false],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("grants local agents capability only to coordinators and standing agents", () =>
     Effect.gen(function* () {
       const coordinator = yield* capabilitiesFor({ threadId: coordinatorId, assistant: true });
       const standing = yield* capabilitiesFor({

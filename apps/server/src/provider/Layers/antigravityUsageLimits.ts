@@ -2,8 +2,7 @@ import type {
   AntigravityAuthMethod,
   ServerProviderUsageLimits,
   ServerProviderUsageWindow,
-  ServerProviderUsageWindowKind,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -197,7 +196,7 @@ function classifySummaryWindow(
   bucketId: string | undefined,
   displayName: string | undefined,
 ): {
-  readonly kind: ServerProviderUsageWindowKind;
+  readonly kind: ServerProviderUsageWindow["kind"];
   readonly prefix: string;
   readonly windowDurationMins?: number;
 } {
@@ -587,15 +586,19 @@ export function makeAntigravityUsageLimitsReader(input: {
         )
         .pipe(
           Effect.mapError(() => new AntigravityProbeFailureError()),
-          Effect.flatMap((response) => {
-            if (response.status === 401) {
-              return Effect.fail(new AntigravityUnauthorizedError());
-            }
-            return HttpClientResponse.filterStatusOk(response).pipe(
-              Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
-              Effect.mapError(() => new AntigravityProbeFailureError()),
-            );
-          }),
+          Effect.flatMap(
+            (
+              response,
+            ): Effect.Effect<A, AntigravityUnauthorizedError | AntigravityProbeFailureError> => {
+              if (response.status === 401) {
+                return Effect.fail(new AntigravityUnauthorizedError());
+              }
+              return HttpClientResponse.filterStatusOk(response).pipe(
+                Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
+                Effect.mapError(() => new AntigravityProbeFailureError()),
+              );
+            },
+          ),
         );
 
     const [quotaResult, summaryResult] = yield* Effect.all(

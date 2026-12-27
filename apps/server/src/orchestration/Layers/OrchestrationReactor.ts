@@ -1,3 +1,5 @@
+import { StatusModelReactor } from "../StatusModelReactor.ts";
+import { QuietThreadReactor } from "../QuietThreadReactor.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -13,12 +15,14 @@ import * as ThreadSettlementReactor from "../ThreadSettlementReactor.ts";
 import * as AgentCompletionReactor from "../AgentCompletionReactor.ts";
 import * as PullRequestSyncReactor from "../PullRequestSyncReactor.ts";
 import * as ThreadPullRequestReactor from "../ThreadPullRequestReactor.ts";
+import { SWEEP_OFFSETS } from "../sweepSchedule.ts";
 import * as AgentAwarenessRelay from "../../relay/AgentAwarenessRelay.ts";
 import { ScheduleHost } from "../../schedules/ScheduleHost.ts";
 import { ScheduleRunner } from "../../schedules/ScheduleRunner.ts";
 import * as StatusDeadlineReactor from "../StatusDeadlineReactor.ts";
 import * as StorageCleanup from "../../storageCleanup.ts";
 import { PushNotifier } from "../../push/PushNotifier.ts";
+import { DatabaseRetention } from "../../persistence/DatabaseRetention.ts";
 
 export const makeOrchestrationReactor = Effect.gen(function* () {
   const providerRuntimeIngestion = yield* ProviderRuntimeIngestionService;
@@ -34,27 +38,52 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
   const threadPullRequestReactor = yield* ThreadPullRequestReactor.ThreadPullRequestReactor;
   const agentAwarenessRelay = yield* AgentAwarenessRelay.AgentAwarenessRelay;
   const storageCleanup = yield* StorageCleanup.StorageCleanup;
+  const startQuietThreads = yield* QuietThreadReactor;
+  const startStatusModel = yield* StatusModelReactor;
   const pushNotifier = yield* PushNotifier;
+  const databaseRetention = yield* DatabaseRetention;
 
   const start: OrchestrationReactorShape["start"] = Effect.fn("start")(function* () {
     yield* providerRuntimeIngestion.start();
     yield* providerCommandReactor.start();
     yield* checkpointReactor.start();
     yield* threadDeletionReactor.start();
-    yield* threadPullRequestReactor.start();
-    yield* threadSettlementReactor.start();
+    yield* threadPullRequestReactor.start({ offset: SWEEP_OFFSETS.threadPullRequests });
+    yield* threadSettlementReactor.start({ offset: SWEEP_OFFSETS.threadSettlement });
     yield* agentCompletionReactor.start();
     yield* scheduleRunner.start();
     yield* scheduleHost.start();
     yield* statusDeadlineReactor.start();
+    yield* startStatusModel;
     yield* pushNotifier.start();
-    yield* pullRequestSyncReactor.start();
+    yield* startQuietThreads.pipe(
+      Effect.catchCause((cause) => Effect.logWarning("Quiet thread storage unavailable", cause)),
+    );
+    yield* pullRequestSyncReactor.start({ offset: SWEEP_OFFSETS.pullRequestSync });
     yield* agentAwarenessRelay.start();
     yield* storageCleanup.start();
+    yield* databaseRetention.start;
   });
 
   return {
     start,
+    drain: (sequence: number) =>
+      Effect.gen(function* () {
+        yield* providerCommandReactor.drain;
+        yield* providerRuntimeIngestion.drain;
+        yield* checkpointReactor.drain;
+        yield* agentCompletionReactor.drain;
+        yield* statusDeadlineReactor.drain;
+        yield* scheduleHost.drain;
+        yield* scheduleRunner.drain;
+        yield* threadDeletionReactor.drainThrough(sequence);
+        yield* threadSettlementReactor.drain;
+        yield* threadPullRequestReactor.drain;
+        yield* pullRequestSyncReactor.drain;
+        yield* storageCleanup.drain;
+        yield* pushNotifier.drain;
+        return scheduleRunner.hasHeldRuns?.() === false;
+      }),
   } satisfies OrchestrationReactorShape;
 });
 

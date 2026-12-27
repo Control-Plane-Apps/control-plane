@@ -11,13 +11,16 @@ import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   type AuthEnvironmentScope,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Duration from "effect/Duration";
 
 /** Path a holder posts its current token to for a fresh one. */
 export const LINK_RENEW_ROUTE_PATH = "/api/agent-machine/renew";
 /** Path a holder posts a token to once it no longer needs it; revokes that token only. */
 export const LINK_RETIRE_ROUTE_PATH = "/api/agent-machine/retire";
+
+/** Distinguish a link scope failure from a route's own permission check. */
+export const LINK_SCOPE_DENIED_HEADER = "x-t3-link-scope-denied";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** How long one link token lasts. Matches the session default, so links from 0.0.91 behave the same. */
@@ -75,7 +78,7 @@ export const linkTokenSubject = (holderEnvironmentId: string): string =>
 const LINK_SUBJECT_PREFIX = "agent-machine:";
 /**
  * Subject of a link token minted for "a machine" before the holder is known:
- * a machine link created in Settings or with `t3 pair --machine-link`, and
+ * a machine link created in Settings or with `cplane pair --machine-link`, and
  * links from 0.0.91 tagged by migration 59. Its first renewal names the holder.
  */
 export const UNTAGGED_LINK_SUBJECT = "agent-machine-link";

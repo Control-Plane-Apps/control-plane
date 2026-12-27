@@ -9,8 +9,19 @@ import * as Mime from "effect/unstable/http/Mime";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import * as Electron from "electron";
+
+import { openSignedUi, type DesktopUiConfig } from "../updates/DesktopUiSignature.ts";
+import { openUiEvidence } from "../updates/DesktopUiEvidence.ts";
+import { createUiWindows } from "../updates/DesktopUiWindow.ts";
+
+let uiWindows: ReturnType<typeof createUiWindows> | undefined;
+
+export function attachDesktopUi(contents: Electron.WebContents, home: string) {
+  return uiWindows?.attach(contents, home);
+}
 
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "t3code";
@@ -55,6 +66,7 @@ export class ElectronProtocolUnregistrationError extends Schema.TaggedError<Elec
 // The scheme either proxies to a dev server (`targetOrigin`) or serves the
 // built client from disk (`assetDirectory`).
 export type DesktopProtocolRegistrationInput = {
+  readonly ui?: DesktopUiConfig;
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
 } & ({ readonly targetOrigin: URL } | { readonly assetDirectory: string });
@@ -66,7 +78,7 @@ export class ElectronProtocol extends Context.Service<
       input: DesktopProtocolRegistrationInput,
     ) => Effect.Effect<void, ElectronProtocolRegistrationError, Scope.Scope>;
   }
->()("@t3tools/desktop/electron/ElectronProtocol") {}
+>()("@cp/desktop/electron/ElectronProtocol") {}
 
 export function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInput): string {
   const clerkOrigin = input.clerkFrontendApiHostname
@@ -207,6 +219,22 @@ const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response(null, { status: 405 });
   }
+  const windows = uiWindows;
+  if (windows) {
+    const asset = yield* Effect.promise(() => windows.serve(url));
+    if (asset) {
+      if (!asset.bytes) return new Response(null, { status: 404 });
+      return new Response(request.method === "HEAD" ? null : new Uint8Array(asset.bytes), {
+        headers: {
+          "content-type": Option.getOrElse(
+            Mime.getType(asset.file),
+            () => "application/octet-stream",
+          ),
+          "cache-control": "no-store",
+        },
+      });
+    }
+  }
   const pathname = yield* Effect.try(() => decodeURIComponent(url.pathname)).pipe(
     Effect.orElseSucceed(() => null),
   );
@@ -254,6 +282,8 @@ async function fetchWithTransientRetry(url: string, init: RequestInit): Promise<
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const registered = yield* Ref.make(false);
   const context = yield* Effect.context<FileSystem.FileSystem | Path.Path>();
   const runPromise = Effect.runPromiseWith(context);
@@ -262,11 +292,25 @@ export const make = Effect.gen(function* () {
     function* (input: DesktopProtocolRegistrationInput) {
       if (yield* Ref.get(registered)) return;
 
+      const config = input.ui;
+      const loader =
+        config &&
+        (yield* openSignedUi(config).pipe(
+          Effect.provideContext(context),
+          Effect.catchCause(() => Effect.succeed(null)),
+        ));
+      const evidence =
+        loader && config && "assetDirectory" in input
+          ? yield* Effect.promise(() =>
+              openUiEvidence(config, input.assetDirectory, loader).catch(() => undefined),
+            )
+          : undefined;
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
 
       yield* Effect.acquireRelease(
         Effect.try({
           try: () => {
+            uiWindows = loader ? createUiWindows(loader, evidence) : undefined;
             Electron.protocol.handle(input.scheme, async (request) => {
               if ("assetDirectory" in input) {
                 return withContentSecurityPolicy(
@@ -281,7 +325,10 @@ export const make = Effect.gen(function* () {
         }).pipe(Effect.andThen(Ref.set(registered, true))),
         () =>
           Effect.try({
-            try: () => Electron.protocol.unhandle(input.scheme),
+            try: () => {
+              uiWindows = undefined;
+              Electron.protocol.unhandle(input.scheme);
+            },
             catch: (cause) =>
               new ElectronProtocolUnregistrationError({
                 scheme: input.scheme,
@@ -289,6 +336,21 @@ export const make = Effect.gen(function* () {
               }),
           }).pipe(Effect.andThen(Ref.set(registered, false)), Effect.orDie),
       );
+      if (loader && config) {
+        // Stage publishes by atomic rename. Watch the directory so replacement
+        // never detaches the listener. Polling covers missed events and errors.
+        yield* fs.makeDirectory(config.root, { recursive: true }).pipe(
+          Effect.andThen(
+            fs.watch(config.root).pipe(
+              Stream.filter((event) => path.basename(event.path) === "candidate.json"),
+              Stream.debounce(100),
+              Stream.runForEach(() => Effect.sync(() => uiWindows?.staged())),
+            ),
+          ),
+          Effect.ignoreCause({ log: true }),
+          Effect.forkScoped,
+        );
+      }
     },
   );
 

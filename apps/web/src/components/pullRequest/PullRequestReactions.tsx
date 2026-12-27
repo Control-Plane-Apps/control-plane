@@ -3,8 +3,8 @@ import type {
   PullRequestReaction,
   PullRequestReactionContent,
   PullRequestRef,
-} from "@t3tools/contracts";
-import { SmilePlusIcon } from "lucide-react";
+} from "@cp/contracts";
+import { SmilePlusIcon } from "~/icons";
 import { useState } from "react";
 
 import { cn } from "~/lib/utils";

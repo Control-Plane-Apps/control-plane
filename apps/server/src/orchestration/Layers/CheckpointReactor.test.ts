@@ -11,8 +11,10 @@ import {
   ProviderRuntimeEvent,
   ProviderSession,
   ProviderInstanceId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import {
+  pulseReplyId,
+  quoteReplyText,
   CommandId,
   CheckpointRef,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -21,7 +23,7 @@ import {
   ProjectId,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -142,6 +144,8 @@ function createProviderServiceHarness(
           continuationKey: `${providerName}:instance:${instanceId}`,
         },
       }),
+    isSessionBusy: () => Effect.succeed(false),
+    stopIdleSession: () => Effect.die("unused"),
     rollbackConversation,
     uploadFeedback: () => unsupported(),
     get streamEvents() {
@@ -228,7 +232,7 @@ function runGit(cwd: string, args: ReadonlyArray<string>) {
 }
 
 function createGitRepository() {
-  const cwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-checkpoint-handler-"));
+  const cwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "cp-checkpoint-handler-"));
   runGit(cwd, ["init", "--initial-branch=main"]);
   runGit(cwd, ["config", "user.email", "test@example.com"]);
   runGit(cwd, ["config", "user.name", "Test User"]);
@@ -316,6 +320,7 @@ describe("CheckpointReactor", () => {
     readonly pullRequestRefreshCalls?: Array<string>;
     readonly pullRequestRefresh?: Effect.Effect<void>;
   }) {
+    const capture = vi.fn();
     const cwd = createGitRepository();
     if (options?.initializeGit === false) {
       NodeFS.rmSync(NodePath.join(cwd, ".git"), { recursive: true });
@@ -345,7 +350,7 @@ describe("CheckpointReactor", () => {
     );
 
     const ServerConfigLayer = ServerConfig.layerTest(process.cwd(), {
-      prefix: "t3-checkpoint-reactor-test-",
+      prefix: "cp-checkpoint-reactor-test-",
     });
     const pullRequestRefreshes: number[] = [];
     const refreshAfterTurn = () => Effect.sync(() => void pullRequestRefreshes.push(1));
@@ -393,6 +398,10 @@ describe("CheckpointReactor", () => {
           CheckpointStore.make.pipe(
             Effect.map((store) => ({
               ...store,
+              captureCheckpoint: (input) => {
+                capture(input);
+                return store.captureCheckpoint(input);
+              },
               hasCheckpointRef: (input) => {
                 const failure = options?.checkpointLookupFailure?.(input.cwd);
                 return failure ? Effect.fail(failure) : store.hasCheckpointRef(input);
@@ -526,6 +535,7 @@ describe("CheckpointReactor", () => {
       provider,
       cwd,
       drain,
+      capture,
       nextReceipt: Queue.take(receipts),
       pullRequestRefreshes,
       sessionDirectory,
@@ -947,6 +957,103 @@ describe("CheckpointReactor", () => {
     }),
   );
 
+  effectIt.effect("names the turn's actual reply, not a mid-turn placeholder's guessed id", () =>
+    Effect.gen(function* () {
+      const harness = yield* Effect.promise(() =>
+        createHarness({ seedFilesystemCheckpoints: false }),
+      );
+      const threadId = ThreadId.make("thread-1");
+      const turnId = asTurnId("turn-1");
+      const reply = MessageId.make("assistant:item-final");
+      const createdAt = "2026-01-01T00:00:00.000Z";
+      const session = (status: "running" | "ready") => ({
+        threadId,
+        status,
+        providerName: "codex",
+        runtimeMode: "approval-required" as const,
+        activeTurnId: status === "running" ? turnId : null,
+        lastError: null,
+        updatedAt: createdAt,
+      });
+      yield* harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-guess-running"),
+        threadId,
+        session: session("running"),
+        createdAt,
+      });
+      harness.provider.emit({
+        type: "turn.started",
+        eventId: EventId.make("evt-guess-start"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId,
+      });
+      expect(yield* harness.nextReceipt).toMatchObject({ type: "checkpoint.baseline.captured" });
+      yield* harness.engine.dispatch({
+        type: "thread.message.assistant.delta",
+        commandId: CommandId.make("cmd-guess-delta"),
+        threadId,
+        messageId: reply,
+        delta: "Done.",
+        turnId,
+        createdAt,
+      });
+      yield* harness.engine.dispatch({
+        type: "thread.message.assistant.complete",
+        commandId: CommandId.make("cmd-guess-complete"),
+        threadId,
+        messageId: reply,
+        turnId,
+        createdAt,
+      });
+      // The provider reports the turn diff after its final reply. The placeholder
+      // checkpoint can only guess the reply id.
+      NodeFS.writeFileSync(NodePath.join(harness.cwd, "early.ts"), "export const early = 1;\n");
+      yield* harness.engine.dispatch({
+        type: "thread.turn.diff.complete",
+        commandId: CommandId.make("cmd-guess-diff"),
+        threadId,
+        turnId,
+        completedAt: createdAt,
+        checkpointRef: CheckpointRef.make("provider-diff:guess"),
+        assistantMessageId: MessageId.make(`assistant:${turnId}`),
+        status: "missing",
+        files: [],
+        checkpointTurnCount: 1,
+        createdAt,
+      });
+      yield* harness.engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make("cmd-guess-ready"),
+        threadId,
+        session: session("ready"),
+        createdAt,
+      });
+      harness.provider.emit({
+        type: "turn.completed",
+        eventId: EventId.make("evt-guess-complete"),
+        provider: ProviderDriverKind.make("codex"),
+        createdAt,
+        threadId,
+        turnId,
+        payload: { state: "completed" },
+      });
+      yield* Effect.promise(harness.drain);
+      expect(yield* harness.nextReceipt).toMatchObject({
+        type: "checkpoint.diff.finalized",
+        turnId,
+      });
+      yield* Effect.promise(harness.drain);
+      const thread = (yield* Effect.promise(harness.readModel)).threads.find(
+        (entry) => entry.id === threadId,
+      );
+      expect(thread?.checkpoints[0]?.assistantMessageId).toBe(reply);
+      expect(thread?.latestTurn?.assistantMessageId).toBe(reply);
+    }),
+  );
+
   effectIt.effect.each(["turn.completed", "turn.aborted"] as const)(
     "captures every edit after a mid-turn diff update on %s",
     (terminalEventType) =>
@@ -1134,8 +1241,8 @@ describe("CheckpointReactor", () => {
     const pullRequestRefreshCalls: string[] = [];
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/feature",
-      localStatusRefName: "t3code/feature",
+      threadBranch: "cp/feature",
+      localStatusRefName: "cp/feature",
       pullRequestRefreshCalls,
     });
 
@@ -1161,8 +1268,8 @@ describe("CheckpointReactor", () => {
       const harness = yield* Effect.promise(() =>
         createHarness({
           seedFilesystemCheckpoints: false,
-          threadBranch: "t3code/feature",
-          localStatusRefName: "t3code/feature",
+          threadBranch: "cp/feature",
+          localStatusRefName: "cp/feature",
           pullRequestRefresh: Deferred.succeed(lookupStarted, undefined).pipe(
             Effect.andThen(Deferred.await(finishLookup)),
           ),
@@ -1201,8 +1308,8 @@ describe("CheckpointReactor", () => {
     const pullRequestRefreshCalls: string[] = [];
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/original-branch",
-      localStatusRefName: "t3code/renamed-by-agent",
+      threadBranch: "cp/original-branch",
+      localStatusRefName: "cp/renamed-by-agent",
       pullRequestRefreshCalls,
     });
 
@@ -1248,8 +1355,8 @@ describe("CheckpointReactor", () => {
   it("adopts a drifted checkout as the thread branch on a dedicated worktree", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/original-branch",
-      localStatusRefName: "t3code/renamed-by-agent",
+      threadBranch: "cp/original-branch",
+      localStatusRefName: "cp/renamed-by-agent",
     });
 
     harness.provider.emit({
@@ -1268,12 +1375,12 @@ describe("CheckpointReactor", () => {
       (event) =>
         event.type === "thread.meta-updated" &&
         (event as unknown as { payload: { branch?: string } }).payload.branch ===
-          "t3code/renamed-by-agent",
+          "cp/renamed-by-agent",
     );
 
     const snapshot = await harness.readModel();
     const thread = snapshot.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-    expect(thread?.branch).toBe("t3code/renamed-by-agent");
+    expect(thread?.branch).toBe("cp/renamed-by-agent");
   });
 
   it("follows a checkout from a saved placeholder branch and refreshes its pull request", async () => {
@@ -1304,14 +1411,14 @@ describe("CheckpointReactor", () => {
     expect(pullRequestRefreshCalls).toEqual([harness.cwd]);
   });
 
-  it.each(["t3code/original-branch", "t3code/fd9cbe0e"])(
+  it.each(["cp/original-branch", "t3code/fd9cbe0e"])(
     "does not adopt a drifted checkout from %s when the worktree is shared by another thread",
     async (threadBranch) => {
       const pullRequestRefreshCalls: string[] = [];
       const harness = await createHarness({
         seedFilesystemCheckpoints: false,
         threadBranch,
-        localStatusRefName: "t3code/renamed-by-agent",
+        localStatusRefName: "cp/renamed-by-agent",
         secondThreadSharingWorktree: true,
         pullRequestRefreshCalls,
       });
@@ -1338,7 +1445,7 @@ describe("CheckpointReactor", () => {
   it("does not adopt a temporary placeholder checkout as the thread branch", async () => {
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/original-branch",
+      threadBranch: "cp/original-branch",
       localStatusRefName: "t3code/0a1b2c3d",
     });
 
@@ -1356,15 +1463,15 @@ describe("CheckpointReactor", () => {
 
     const snapshot = await harness.readModel();
     const thread = snapshot.threads.find((entry) => entry.id === ThreadId.make("thread-1"));
-    expect(thread?.branch).toBe("t3code/original-branch");
+    expect(thread?.branch).toBe("cp/original-branch");
   });
 
   it("ignores auxiliary thread turn completion while primary turn is active", async () => {
     const pullRequestRefreshCalls: string[] = [];
     const harness = await createHarness({
       seedFilesystemCheckpoints: false,
-      threadBranch: "t3code/feature",
-      localStatusRefName: "t3code/feature",
+      threadBranch: "cp/feature",
+      localStatusRefName: "cp/feature",
       pullRequestRefreshCalls,
     });
     const createdAt = "2026-01-01T00:00:00.000Z";
@@ -1691,6 +1798,91 @@ describe("CheckpointReactor", () => {
     ).toBe("v1\n");
   });
 
+  it("skips a progress exchange in a Git workspace missing its baseline", async () => {
+    const harness = await createHarness({
+      hasSession: false,
+      seedFilesystemCheckpoints: false,
+      threadWorktreePath: null,
+    });
+    const ref = checkpointRefForThreadTurn(ThreadId.make("thread-1"), 0);
+    expect(gitRefExists(harness.cwd, ref)).toBe(false);
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread-1");
+        const projectId = ProjectId.make("project-1");
+        const createdAt = "2026-01-01T00:00:02.000Z";
+        const item = {
+          id: "agent:pulse",
+          statusId: "agent:pulse",
+          projectId,
+          kind: "progress",
+          text: "Checking deployment.",
+          updatedAt: createdAt,
+        };
+        yield* harness.engine.dispatch({
+          type: "project.meta.update",
+          projectId,
+          commandId: CommandId.make("set-owner"),
+          assistant: { coordinatorThreadId: threadId },
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.quiet.publish",
+          threadId,
+          createdAt,
+          commandId: CommandId.make("publish-update"),
+          quietThread: {
+            revision: 1,
+            updatedAt: createdAt,
+            items: [item],
+            decisions: [],
+            history: [],
+            activity: [],
+            alertIds: [],
+            readRevision: 0,
+            activeCount: 1,
+          },
+        });
+        yield* harness.engine.dispatch({
+          type: "thread.turn.start",
+          threadId,
+          createdAt,
+          commandId: CommandId.make("ask-update"),
+          message: {
+            messageId: MessageId.make("progress-question"),
+            role: "user",
+            attachments: [],
+            text: quoteReplyText(
+              {
+                messageId: pulseReplyId(1, createdAt, threadId),
+                label: "coordinator update",
+                text: item.text,
+              },
+              "Which region?",
+            ),
+          },
+          interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+          runtimeMode: "approval-required",
+        });
+        yield* harness.engine.dispatch(
+          {
+            type: "thread.message.assistant.complete",
+            threadId,
+            createdAt: "2026-01-01T00:00:03.000Z",
+            commandId: CommandId.make("clarification-answer:progress-question"),
+            messageId: MessageId.make("clarification:progress-question"),
+          },
+          { clarificationText: "Western region." },
+        );
+      }),
+    );
+    await harness.drain();
+    expect((await harness.readModel()).threads[0]?.messages.map((message) => message.role)).toEqual(
+      ["user", "assistant"],
+    );
+    expect(harness.capture).not.toHaveBeenCalled();
+    expect(gitRefExists(harness.cwd, ref)).toBe(false);
+  });
+
   it("does not create checkpoints while importing historical user messages", async () => {
     const harness = await createHarness({
       hasSession: false,
@@ -1816,7 +2008,7 @@ describe("CheckpointReactor", () => {
 
   it("continues processing runtime events after a single checkpoint runtime failure", async () => {
     const nonRepositorySessionCwd = NodeFS.mkdtempSync(
-      NodePath.join(NodeOS.tmpdir(), "t3-checkpoint-runtime-non-repo-"),
+      NodePath.join(NodeOS.tmpdir(), "cp-checkpoint-runtime-non-repo-"),
     );
     tempDirs.push(nonRepositorySessionCwd);
 

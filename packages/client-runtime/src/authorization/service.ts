@@ -2,11 +2,12 @@ import {
   type ClientConnectionMethod,
   EnvironmentId,
   type ExecutionEnvironmentDescriptor,
-} from "@t3tools/contracts";
-import { RelayEnvironmentConnectScope } from "@t3tools/contracts/relay";
-import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
+} from "@cp/contracts";
+import { RelayEnvironmentConnectScope } from "@cp/contracts/relay";
+import { withRelayClientTracing } from "@cp/shared/relayTracing";
 import {
   exchangeRemoteDpopAccessToken,
+  remoteWebSocketUrl,
   type RemoteEnvironmentAuthError,
   resolveRemoteDpopWebSocketConnectionUrl,
   resolveRemoteWebSocketConnectionUrl,
@@ -18,6 +19,7 @@ import {
   mapRemoteEnvironmentError,
 } from "../connection/errors.ts";
 import {
+  type BearerSocketUpgrade,
   ConnectionBlockedError,
   ConnectionTransientError,
   type ConnectionAttemptError,
@@ -50,6 +52,31 @@ export interface AuthorizedRemoteEnvironment {
   readonly httpBaseUrl: string;
   readonly socketUrl: string;
   readonly httpAuthorization: PreparedHttpAuthorization;
+  readonly descriptor?: ExecutionEnvironmentDescriptor;
+  readonly socketUpgrade?: BearerSocketUpgrade;
+}
+
+/**
+ * True when this platform's WebSocket constructor can set headers on the
+ * upgrade. React Native can; browsers and Electron's renderer cannot.
+ */
+export const SocketUpgradeHeaders = Context.Reference<boolean>(
+  "@cp/client-runtime/authorization/service/SocketUpgradeHeaders",
+  { defaultValue: () => false },
+);
+
+/**
+ * The environment check covers the HTTP address. The credential may only go to
+ * a socket address on that same host and port, with the same transport security.
+ */
+function isCheckedSocketAddress(httpBaseUrl: string, wsBaseUrl: string): boolean {
+  const http = new URL(httpBaseUrl);
+  const ws = new URL(wsBaseUrl);
+  return (
+    http.host === ws.host &&
+    ((http.protocol === "https:" && ws.protocol === "wss:") ||
+      (http.protocol === "http:" && ws.protocol === "ws:"))
+  );
 }
 
 export interface AuthorizedRemoteHttpEnvironment {
@@ -68,20 +95,28 @@ export class RemoteEnvironmentAuthorization extends Context.Service<
       readonly wsBaseUrl: string;
       readonly bearerToken: string;
       readonly connectionMethod: ClientConnectionMethod;
+      /** The caller handles `socketUpgrade` in the result, including its fallback. */
+      readonly allowSocketUpgrade?: boolean;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpop: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
+      readonly includeDescriptor?: boolean;
     }) => Effect.Effect<AuthorizedRemoteEnvironment, ConnectionAttemptError>;
     readonly authorizeDpopHttp: (input: {
       readonly expectedEnvironmentId: EnvironmentId;
       readonly rejectedAccessToken?: string;
     }) => Effect.Effect<AuthorizedRemoteHttpEnvironment, ConnectionAttemptError>;
   }
->()("@t3tools/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
+>()("@cp/client-runtime/authorization/service/RemoteEnvironmentAuthorization") {}
 
 const CACHED_ENDPOINT_SOCKET_TIMEOUT_MS = 3_000;
 const BEARER_DESCRIPTOR_CACHE_TTL_MS = 10_000;
 const DPOP_AUTHORIZATION_TIMEOUT_MS = 30_000;
+
+interface ResolvedDpopToken {
+  readonly token: TokenStore.RemoteDpopAccessToken;
+  readonly descriptor?: ExecutionEnvironmentDescriptor;
+}
 
 function mapDpopSocketError(error: RemoteEnvironmentAuthError | ConnectionAttemptError) {
   return error._tag === "ConnectionTransientError" || error._tag === "ConnectionBlockedError"
@@ -92,10 +127,12 @@ function mapDpopSocketError(error: RemoteEnvironmentAuthError | ConnectionAttemp
 const fetchDescriptor = Effect.fn("clientRuntime.connection.remote.fetchDescriptor")(function* (
   httpBaseUrl: string,
   connectionMethod: ClientConnectionMethod,
+  timeoutMs?: number,
 ) {
-  return yield* fetchRemoteEnvironmentDescriptor({ httpBaseUrl }).pipe(
-    Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)),
-  );
+  return yield* fetchRemoteEnvironmentDescriptor({
+    httpBaseUrl,
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  }).pipe(Effect.mapError((error) => mapRemoteEnvironmentError(error, connectionMethod)));
 });
 
 export const make = Effect.gen(function* () {
@@ -107,6 +144,7 @@ export const make = Effect.gen(function* () {
   const presentation = yield* ClientCapabilities.ClientPresentation;
   const tokenStore = yield* TokenStore.RemoteDpopAccessTokenStore;
   const httpClient = yield* HttpClient.HttpClient;
+  const socketUpgradeHeaders = yield* SocketUpgradeHeaders;
   const tokenLock = yield* Semaphore.make(1);
   const tokenOwners = new Map<
     EnvironmentId,
@@ -118,7 +156,7 @@ export const make = Effect.gen(function* () {
       readonly id: object;
       readonly identity: ClientCapabilities.CloudSessionIdentity;
       readonly thumbprint: string;
-      readonly token: Effect.Effect<TokenStore.RemoteDpopAccessToken, ConnectionAttemptError>;
+      readonly token: Effect.Effect<ResolvedDpopToken, ConnectionAttemptError>;
     }
   >();
   const bearerDescriptors = yield* Ref.make<
@@ -132,65 +170,79 @@ export const make = Effect.gen(function* () {
     >
   >(new Map());
 
-  const authorizeBearer = Effect.fn("clientRuntime.connection.remote.authorizeBearer")(
-    function* (input: {
-      readonly expectedEnvironmentId: Parameters<
-        RemoteEnvironmentAuthorization["Service"]["authorizeBearer"]
-      >[0]["expectedEnvironmentId"];
-      readonly httpBaseUrl: string;
-      readonly wsBaseUrl: string;
-      readonly bearerToken: string;
-      readonly connectionMethod: ClientConnectionMethod;
-    }) {
-      const now = yield* Clock.currentTimeMillis;
-      const cachedDescriptor = (yield* Ref.get(bearerDescriptors)).get(input.expectedEnvironmentId);
-      const canReuseDescriptor =
-        cachedDescriptor?.httpBaseUrl === input.httpBaseUrl &&
-        cachedDescriptor.validatedAtEpochMs + BEARER_DESCRIPTOR_CACHE_TTL_MS > now;
-      const descriptor = canReuseDescriptor
-        ? cachedDescriptor.descriptor
-        : yield* fetchDescriptor(input.httpBaseUrl, input.connectionMethod).pipe(
-            Effect.provideService(HttpClient.HttpClient, httpClient),
-          );
-      if (descriptor.environmentId !== input.expectedEnvironmentId) {
-        return yield* environmentMismatchError({
-          expected: input.expectedEnvironmentId,
-          actual: descriptor.environmentId,
+  const authorizeBearer: RemoteEnvironmentAuthorization["Service"]["authorizeBearer"] = Effect.fn(
+    "clientRuntime.connection.remote.authorizeBearer",
+  )(function* (input) {
+    const now = yield* Clock.currentTimeMillis;
+    const cachedDescriptor = (yield* Ref.get(bearerDescriptors)).get(input.expectedEnvironmentId);
+    const canReuseDescriptor =
+      cachedDescriptor?.httpBaseUrl === input.httpBaseUrl &&
+      cachedDescriptor.validatedAtEpochMs + BEARER_DESCRIPTOR_CACHE_TTL_MS > now;
+    const descriptor = canReuseDescriptor
+      ? cachedDescriptor.descriptor
+      : yield* fetchDescriptor(input.httpBaseUrl, input.connectionMethod).pipe(
+          Effect.provideService(HttpClient.HttpClient, httpClient),
+        );
+    if (descriptor.environmentId !== input.expectedEnvironmentId) {
+      return yield* environmentMismatchError({
+        expected: input.expectedEnvironmentId,
+        actual: descriptor.environmentId,
+      });
+    }
+    if (!canReuseDescriptor) {
+      yield* Ref.update(bearerDescriptors, (current) => {
+        const next = new Map(current);
+        next.set(input.expectedEnvironmentId, {
+          httpBaseUrl: input.httpBaseUrl,
+          descriptor,
+          validatedAtEpochMs: now,
         });
-      }
-      if (!canReuseDescriptor) {
-        yield* Ref.update(bearerDescriptors, (current) => {
-          const next = new Map(current);
-          next.set(input.expectedEnvironmentId, {
-            httpBaseUrl: input.httpBaseUrl,
-            descriptor,
-            validatedAtEpochMs: now,
-          });
-          return next;
-        });
-      }
-      const socketUrl = yield* resolveRemoteWebSocketConnectionUrl({
-        wsBaseUrl: input.wsBaseUrl,
-        httpBaseUrl: input.httpBaseUrl,
-        bearerToken: input.bearerToken,
-        clientMetadata: presentation.metadata,
-        connectionMethod: input.connectionMethod,
-      }).pipe(
-        Effect.mapError(mapRemoteEnvironmentError),
-        Effect.provideService(HttpClient.HttpClient, httpClient),
-      );
+        return next;
+      });
+    }
+    const authorized = {
+      environmentId: descriptor.environmentId,
+      label: descriptor.label,
+      httpBaseUrl: input.httpBaseUrl,
+      httpAuthorization: {
+        _tag: "Bearer" as const,
+        token: input.bearerToken,
+      },
+      descriptor,
+    };
+    if (
+      input.allowSocketUpgrade === true &&
+      socketUpgradeHeaders &&
+      isCheckedSocketAddress(input.httpBaseUrl, input.wsBaseUrl)
+    ) {
       return {
-        environmentId: descriptor.environmentId,
-        label: descriptor.label,
-        httpBaseUrl: input.httpBaseUrl,
-        socketUrl,
-        httpAuthorization: {
-          _tag: "Bearer" as const,
-          token: input.bearerToken,
+        ...authorized,
+        socketUrl: remoteWebSocketUrl({
+          wsBaseUrl: input.wsBaseUrl,
+          clientMetadata: presentation.metadata,
+          connectionMethod: input.connectionMethod,
+        }),
+        socketUpgrade: {
+          bearerToken: input.bearerToken,
+          // Runs the environment check again if it expired during the upgrade.
+          ticketSocketUrl: authorizeBearer({ ...input, allowSocketUpgrade: false }).pipe(
+            Effect.map((ticketed) => ticketed.socketUrl),
+          ),
         },
       };
-    },
-  );
+    }
+    const socketUrl = yield* resolveRemoteWebSocketConnectionUrl({
+      wsBaseUrl: input.wsBaseUrl,
+      httpBaseUrl: input.httpBaseUrl,
+      bearerToken: input.bearerToken,
+      clientMetadata: presentation.metadata,
+      connectionMethod: input.connectionMethod,
+    }).pipe(
+      Effect.mapError(mapRemoteEnvironmentError),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+    );
+    return { ...authorized, socketUrl };
+  });
 
   const createDpopSocketUrl = Effect.fn("clientRuntime.connection.remote.createDpopSocketUrl")(
     function* (token: TokenStore.RemoteDpopAccessToken, timeoutMs?: number) {
@@ -283,7 +335,7 @@ export const make = Effect.gen(function* () {
       environmentId: EnvironmentId,
       thumbprint: string,
       identity: ClientCapabilities.CloudSessionIdentity,
-    ) {
+    ): Effect.fn.Return<ResolvedDpopToken, ConnectionAttemptError> {
       const bootstrap = yield* obtainBootstrap(environmentId, identity);
       const descriptor = yield* fetchDescriptor(bootstrap.endpoint.httpBaseUrl, "relay").pipe(
         Effect.provideService(HttpClient.HttpClient, httpClient),
@@ -322,36 +374,50 @@ export const make = Effect.gen(function* () {
         Effect.withSpan("environment.authorization.accessToken.exchange"),
       );
       const issuedAt = yield* Clock.currentTimeMillis;
-      return new TokenStore.RemoteDpopAccessToken({
-        environmentId: descriptor.environmentId,
-        accountId: identity.accountId,
-        label: descriptor.label,
-        endpoint: bootstrap.endpoint,
-        accessToken: access.access_token,
-        expiresAtEpochMs: issuedAt + access.expires_in * 1_000,
-        dpopThumbprint: thumbprint,
-      });
+      return {
+        token: new TokenStore.RemoteDpopAccessToken({
+          environmentId: descriptor.environmentId,
+          accountId: identity.accountId,
+          label: descriptor.label,
+          endpoint: bootstrap.endpoint,
+          accessToken: access.access_token,
+          expiresAtEpochMs: issuedAt + access.expires_in * 1_000,
+          dpopThumbprint: thumbprint,
+        }),
+        descriptor,
+      };
     },
   );
 
   const getDpopToken = Effect.fn("clientRuntime.connection.remote.getDpopToken")(function* (
     input: Parameters<RemoteEnvironmentAuthorization["Service"]["authorizeDpopHttp"]>[0],
   ) {
-    const session = yield* cloudSession.identity;
+    // Load the DPoP key thumbprint concurrently while cloudSession.identity may
+    // be awaiting cold-start auth hydration, without masking sessionChanged().
+    const [session, thumbprintResult] = yield* Effect.all(
+      [
+        cloudSession.identity,
+        signer.thumbprint.pipe(
+          Effect.mapError(
+            () =>
+              new ConnectionBlockedError({
+                reason: "configuration",
+                detail: "Could not load the environment authorization key.",
+              }),
+          ),
+          Effect.withSpan("environment.authorization.dpopKey.resolve"),
+          Effect.result,
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
     if (Option.isNone(session)) {
       return yield* sessionChanged();
     }
     const identity = session.value;
-    const thumbprint = yield* signer.thumbprint.pipe(
-      Effect.mapError(
-        () =>
-          new ConnectionBlockedError({
-            reason: "configuration",
-            detail: "Could not load the environment authorization key.",
-          }),
-      ),
-      Effect.withSpan("environment.authorization.dpopKey.resolve"),
-    );
+    const thumbprint = yield* Result.isSuccess(thumbprintResult)
+      ? Effect.succeed(thumbprintResult.success)
+      : Effect.fail(thumbprintResult.failure);
     const selected = yield* tokenLock.withPermits(1)(
       Effect.gen(function* () {
         yield* assertSession(identity);
@@ -373,7 +439,10 @@ export const make = Effect.gen(function* () {
             accessToken: cached.value.accessToken,
             identity,
           });
-          return { token: Effect.succeed(cached.value), fromCache: true };
+          return {
+            token: Effect.succeed<ResolvedDpopToken>({ token: cached.value }),
+            fromCache: true,
+          };
         }
         if (input.rejectedAccessToken !== undefined) {
           yield* removeRejectedToken(input.expectedEnvironmentId, input.rejectedAccessToken);
@@ -389,26 +458,29 @@ export const make = Effect.gen(function* () {
           thumbprint,
           identity,
         ).pipe(
-          Effect.flatMap((token) =>
+          Effect.flatMap((resolved) =>
             tokenLock.withPermits(1)(
               Effect.gen(function* () {
                 yield* assertSession(identity);
                 yield* tokenStore
-                  .put(token)
+                  .put(resolved.token)
                   .pipe(Effect.withSpan("environment.authorization.accessToken.persist"));
                 const current = yield* cloudSession.identity;
                 if (Option.isNone(current) || current.value !== identity) {
-                  yield* removeRejectedToken(input.expectedEnvironmentId, token.accessToken);
+                  yield* removeRejectedToken(
+                    input.expectedEnvironmentId,
+                    resolved.token.accessToken,
+                  );
                   return yield* sessionChanged();
                 }
                 tokenOwners.set(input.expectedEnvironmentId, {
-                  accessToken: token.accessToken,
+                  accessToken: resolved.token.accessToken,
                   identity,
                 });
                 if (pendingTokens.get(input.expectedEnvironmentId)?.id === id) {
                   pendingTokens.delete(input.expectedEnvironmentId);
                 }
-                return token;
+                return resolved;
               }),
             ),
           ),
@@ -442,9 +514,14 @@ export const make = Effect.gen(function* () {
     yield* Effect.annotateCurrentSpan({
       "connection.remote_token_cache": selected.fromCache ? "hit" : "miss",
     });
-    const token = yield* selected.token;
+    const resolved = yield* selected.token;
     yield* assertSession(identity);
-    return { token, fromCache: selected.fromCache, identity };
+    return {
+      token: resolved.token,
+      ...(resolved.descriptor === undefined ? {} : { descriptor: resolved.descriptor }),
+      fromCache: selected.fromCache,
+      identity,
+    };
   });
 
   const httpAuthorization = (
@@ -465,21 +542,69 @@ export const make = Effect.gen(function* () {
   ) {
     let selected = yield* getDpopToken(input);
     if (selected.fromCache) {
-      const cachedSocket = yield* createDpopSocketUrl(
-        selected.token,
-        CACHED_ENDPOINT_SOCKET_TIMEOUT_MS,
-      ).pipe(Effect.result);
-      if (Result.isSuccess(cachedSocket)) {
-        yield* assertSession(selected.identity);
-        return { ...httpAuthorization(selected.token), socketUrl: cachedSocket.success };
+      if (input.includeDescriptor) {
+        // Run descriptor discovery in parallel with websocket ticket issuance
+        // on a cold descriptor cache so connect pays one HTTP RTT instead of two.
+        const [cachedSocket, descriptorResult] = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const descriptorFiber = yield* fetchDescriptor(
+              selected.token.endpoint.httpBaseUrl,
+              "relay",
+              CACHED_ENDPOINT_SOCKET_TIMEOUT_MS,
+            ).pipe(
+              Effect.provideService(HttpClient.HttpClient, httpClient),
+              Effect.withSpan("environment.authorization.descriptor"),
+              Effect.result,
+              Effect.forkScoped,
+            );
+            const socket = yield* createDpopSocketUrl(
+              selected.token,
+              CACHED_ENDPOINT_SOCKET_TIMEOUT_MS,
+            ).pipe(Effect.result);
+            if (Result.isFailure(socket)) {
+              yield* Fiber.interrupt(descriptorFiber);
+              return [socket, null] as const;
+            }
+            return [socket, yield* Fiber.join(descriptorFiber)] as const;
+          }),
+        );
+        if (Result.isSuccess(cachedSocket)) {
+          yield* assertSession(selected.identity);
+          if (descriptorResult !== null && Result.isFailure(descriptorResult)) {
+            return yield* descriptorResult.failure;
+          }
+          return {
+            ...httpAuthorization(selected.token),
+            socketUrl: cachedSocket.success,
+            ...(descriptorResult !== null && Result.isSuccess(descriptorResult)
+              ? { descriptor: descriptorResult.success }
+              : {}),
+          };
+        }
+        if (cachedSocket.failure._tag === "ConnectionBlockedError") {
+          return yield* mapDpopSocketError(cachedSocket.failure);
+        }
+        selected = yield* getDpopToken({
+          ...input,
+          rejectedAccessToken: selected.token.accessToken,
+        });
+      } else {
+        const cachedSocket = yield* createDpopSocketUrl(
+          selected.token,
+          CACHED_ENDPOINT_SOCKET_TIMEOUT_MS,
+        ).pipe(Effect.result);
+        if (Result.isSuccess(cachedSocket)) {
+          yield* assertSession(selected.identity);
+          return { ...httpAuthorization(selected.token), socketUrl: cachedSocket.success };
+        }
+        if (cachedSocket.failure._tag === "ConnectionBlockedError") {
+          return yield* mapDpopSocketError(cachedSocket.failure);
+        }
+        selected = yield* getDpopToken({
+          ...input,
+          rejectedAccessToken: selected.token.accessToken,
+        });
       }
-      if (cachedSocket.failure._tag === "ConnectionBlockedError") {
-        return yield* mapDpopSocketError(cachedSocket.failure);
-      }
-      selected = yield* getDpopToken({
-        ...input,
-        rejectedAccessToken: selected.token.accessToken,
-      });
     }
     const socket = yield* createDpopSocketUrl(selected.token).pipe(Effect.result);
     if (Result.isFailure(socket)) {
@@ -489,7 +614,11 @@ export const make = Effect.gen(function* () {
       return yield* mapDpopSocketError(socket.failure);
     }
     yield* assertSession(selected.identity);
-    return { ...httpAuthorization(selected.token), socketUrl: socket.success };
+    return {
+      ...httpAuthorization(selected.token),
+      socketUrl: socket.success,
+      ...(selected.descriptor === undefined ? {} : { descriptor: selected.descriptor }),
+    };
   });
 
   return RemoteEnvironmentAuthorization.of({

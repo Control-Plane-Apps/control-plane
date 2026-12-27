@@ -1,8 +1,15 @@
 import * as Effect from "effect/Effect";
 
 import * as DesktopIpc from "./DesktopIpc.ts";
+import { getBrowserSearchSuggestions } from "./methods/browserSearchSuggestions.ts";
 import { installNotificationBadge } from "./methods/notificationBadge.ts";
 import { getClientSettings, setClientSettings } from "./methods/clientSettings.ts";
+import {
+  getBrowserBookmarks,
+  importBrowserBookmarks,
+  listBrowserBookmarkImportSources,
+  setBrowserBookmarks,
+} from "./methods/browserBookmarks.ts";
 import {
   clearConnectionCatalog,
   getConnectionCatalog,
@@ -148,6 +155,11 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   for (const previewMethod of PreviewIpc.methods) {
     yield* ipc.handle(previewMethod);
   }
+  yield* ipc.handle(getBrowserSearchSuggestions);
   yield* ipc.handle(PreviewIpc.listBrowserImportSources);
   yield* ipc.handle(PreviewIpc.importBrowserCookies);
+  yield* ipc.handle(getBrowserBookmarks);
+  yield* ipc.handle(setBrowserBookmarks);
+  yield* ipc.handle(listBrowserBookmarkImportSources);
+  yield* ipc.handle(importBrowserBookmarks);
 });

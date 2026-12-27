@@ -1,4 +1,4 @@
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import type { ExecutionEnvironmentDescriptor } from "@cp/contracts";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import {

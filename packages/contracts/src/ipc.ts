@@ -92,6 +92,11 @@ import { SnapShotSource } from "./orchestration.ts";
 import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 import type {
+  BrowserBookmarkImportInput,
+  BrowserBookmarkImportSource,
+  BrowserBookmarks,
+} from "./browserBookmarks.ts";
+import type {
   BrowserImportResult,
   BrowserImportSource,
   BrowserImportSourceId,
@@ -751,6 +756,12 @@ export const DesktopPreviewNavStatusSchema = Schema.Union([
   }),
 ]);
 
+/** A browser shortcut the page had focus for, forwarded to the window that hosts it. */
+export interface DesktopPreviewGuestShortcut {
+  tabId: string;
+  action: "bookmark" | "bookmarks";
+}
+
 export interface DesktopPreviewPointerEvent {
   tabId: string;
   /**
@@ -1392,6 +1403,12 @@ export interface DesktopPreviewBridge {
   /** Drop the HTTP cache for the preview partition (all tabs). */
   clearCache: (environmentId: EnvironmentId, profileId?: string) => Promise<void>;
   /**
+   * Up to four live search suggestions for address bar text, fetched by the
+   * desktop app with no cookies or credentials. Empty when the text looks like
+   * an address or the request fails.
+   */
+  getSearchSuggestions: (query: string) => Promise<ReadonlyArray<string>>;
+  /**
    * One-shot config for mounting a preview `<webview>`. Replaces three
    * earlier round-trip calls (`getBrowserPartition`, `getWebviewPreferences`,
    * `getPickPreloadPath`) so adding a new field here only requires touching
@@ -1409,6 +1426,13 @@ export interface DesktopPreviewBridge {
     readonly sourceProfileDirectory: string;
     readonly targetProfileId: string;
   }) => Promise<BrowserImportResult>;
+  /** The in-app browser's bookmarks, shared by every Project and environment. */
+  getBookmarks: () => Promise<BrowserBookmarks>;
+  setBookmarks: (bookmarks: BrowserBookmarks) => Promise<void>;
+  /** Browsers on this machine whose bookmarks can be imported. */
+  listBookmarkImportSources: () => Promise<ReadonlyArray<BrowserBookmarkImportSource>>;
+  /** Reads a browser profile's bookmarks. The caller merges them into its own. */
+  importBookmarks: (input: BrowserBookmarkImportInput) => Promise<BrowserBookmarks>;
   setAnnotationTheme: (theme: DesktopPreviewAnnotationTheme) => Promise<void>;
   /**
    * Activate the in-page element picker for the given tab. Resolves with
@@ -1448,6 +1472,8 @@ export interface DesktopPreviewBridge {
   };
   onStateChange: (listener: (tabId: string, state: DesktopPreviewTabState) => void) => () => void;
   onPointerEvent: (listener: (event: DesktopPreviewPointerEvent) => void) => () => void;
+  /** A browser shortcut pressed while the page itself had focus. */
+  onGuestShortcut: (listener: (shortcut: DesktopPreviewGuestShortcut) => void) => () => void;
 }
 
 export type ConfirmDialogVariant = "default" | "destructive";

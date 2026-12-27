@@ -2,11 +2,11 @@
  * The device host that is this machine.
  *
  * Runs expo-device-hub as a supervised child on a loopback port and starts the
- * agent-device daemon in HTTP mode under a T3-owned state directory. Both are
+ * agent-device daemon in HTTP mode under a Control Plane-owned state directory. Both are
  * lazy: the device service requires explicit setup consent before it calls
  * ensureReady to install tools or start helper processes.
  *
- * The hub runs in its standalone mode (origin root). The T3 proxy strips its
+ * The hub runs in its standalone mode (origin root). The Control Plane proxy strips its
  * own prefix, and the Device panel derives stream and socket URLs from the
  * prefix itself rather than from anything the hub prints.
  */
@@ -15,15 +15,15 @@ import {
   type DevicePlatform,
   type DevicePlatformAvailability,
   LOCAL_DEVICE_HOST_ID,
-} from "@t3tools/contracts";
-import { waitForHttpReady } from "@t3tools/shared/httpReadiness";
-import { HostProcessEnvironment, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { waitForHttpReady } from "@cp/shared/httpReadiness";
+import { HostProcessEnvironment, HostProcessPlatform } from "@cp/shared/hostProcess";
 import {
   resolveNodeExecutable,
   type NodeRuntimeUnavailableError,
-} from "@t3tools/shared/nodeRuntime";
-import * as NetService from "@t3tools/shared/Net";
-import { isCommandAvailable } from "@t3tools/shared/shell";
+} from "@cp/shared/nodeRuntime";
+import * as NetService from "@cp/shared/Net";
+import { isCommandAvailable } from "@cp/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -273,6 +273,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       .readFileString(hubStatePath())
       .pipe(Effect.flatMap(decodeHubStateFile), Effect.option);
     if (previous._tag === "None") return;
+    // pid 0 or -1 would signal our own process group or every user process.
+    if (previous.value.pid <= 1 || previous.value.pid === process.pid) return;
     const alive = yield* isProcessAlive(previous.value.pid);
     if (alive) {
       const commandLine = yield* runner

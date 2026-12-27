@@ -17,7 +17,7 @@ import {
   TaskId,
   ThreadId,
   type Task,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import type {
   ChangesPage,
   PushBatch,
@@ -25,8 +25,8 @@ import type {
   WireMembershipFull,
   WirePeriodFull,
   WireTaskWithSeq,
-} from "@t3tools/shared/taskSync/cloudClient";
-import { emptyTaskSyncState, TaskSyncEngine } from "@t3tools/shared/taskSync/engine";
+} from "@cp/shared/taskSync/cloudClient";
+import { emptyTaskSyncState, TaskSyncEngine } from "@cp/shared/taskSync/engine";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -54,6 +54,7 @@ import { ServerSettingsService } from "../../../serverSettings.ts";
 import { TaskSyncService } from "../../../taskSync/TaskSyncService.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import {
   AgentsToolkit,
   TaskBulkResult,
@@ -157,6 +158,7 @@ class FakeCloud implements TaskSyncCloudClient {
 let engine: TaskSyncEngine | null = null;
 
 const TestLayer = AgentsToolkitHandlersLive.pipe(
+  Layer.provideMerge(AgentCreateLockLive),
   Layer.provideMerge(makeProviderRegistryLayer()),
   Layer.provideMerge(RemoteAgentsLocalOnly),
   Layer.provideMerge(
@@ -192,7 +194,7 @@ const TestLayer = AgentsToolkitHandlersLive.pipe(
       Layer.provide(OrchestrationCommandReceiptRepositoryLive),
       Layer.provide(RepositoryIdentityResolver.layer),
       Layer.provideMerge(SqlitePersistenceMemory),
-      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-task-sync-tools-" })),
+      Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-task-sync-tools-" })),
       Layer.provideMerge(NodeServices.layer),
     ),
   ),

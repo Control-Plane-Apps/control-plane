@@ -1,11 +1,12 @@
 import { readClaudePlanOwner } from "../claudePlans/owner.ts";
 import {
   EnvironmentId,
+  EnvironmentOrchestrationHttpApi,
   ORCHESTRATION_PROTOCOL_VERSION,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   type ExecutionEnvironmentDescriptor,
-} from "@t3tools/contracts";
-import { HostProcessArchitecture, HostProcessPlatform } from "@t3tools/shared/hostProcess";
+} from "@cp/contracts";
+import { HostProcessArchitecture, HostProcessPlatform } from "@cp/shared/hostProcess";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -225,6 +226,7 @@ export const make = Effect.gen(function* () {
       repositoryIdentity: true,
       connectionProbe: true,
       claudePlanSelection: true,
+      claudePlanGlobalChoice: true,
       attachmentUploads: true,
       questionAttachments: true,
       fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
@@ -248,8 +250,14 @@ export const make = Effect.gen(function* () {
       assistants: true,
       projectSchedules: { scheduler: scheduleBackend.scheduler, timeZone: hostTimeZone.zone },
       projectStatus: true,
+      statusCard: true,
+      statusLineReply: true,
       assistantStatusActions: true,
+      managerPhaseApprovals: true,
       assistantStatusQuestions: true,
+      ...("remoteManagerCreate" in EnvironmentOrchestrationHttpApi.endpoints
+        ? { remoteManagerV1: true }
+        : {}),
       tasks: true,
       threadTitleRegeneration: true,
       threadPullRequests: true,

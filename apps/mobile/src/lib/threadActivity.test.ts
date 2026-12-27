@@ -1,4 +1,4 @@
-import { derivePendingRequests } from "@t3tools/client-runtime/pending-requests";
+import { derivePendingRequests } from "@cp/client-runtime/pending-requests";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
 import {
@@ -11,7 +11,7 @@ import {
   TurnId,
   type OrchestrationThread,
   type OrchestrationThreadActivity,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 
 import {
   agentSpawnSummary,
@@ -464,6 +464,14 @@ describe("buildThreadFeed", () => {
       projectId: ProjectId.make("project-1"),
       title: "Context compaction",
       activities: [
+        makeActivity({
+          id: EventId.make("context-compaction-start"),
+          kind: "context-compaction.started",
+          tone: "info",
+          summary: "Compacting context…",
+          createdAt: "2026-08-31T23:59:00.000Z",
+          turnId: TurnId.make("turn-context-compaction"),
+        }),
         makeActivity({
           id: EventId.make("context-compaction"),
           kind: "context-compaction",
@@ -1317,8 +1325,8 @@ describe("buildThreadFeed", () => {
       title: "Call MCP tool",
       item: { server: "cplane", tool: "cp_thread_send" },
       status: "inProgress",
-      displayName: "messaging agent",
-      icon: "message-circle",
+      displayName: "Messaging an agent",
+      icon: "agent-messages",
     },
     {
       source: "renamed provider-qualified title",
@@ -1688,8 +1696,8 @@ describe("buildThreadFeed", () => {
   );
 
   it.each([
-    [0, "Used browser 3 times", "browser"],
-    [2, "Ran 2 commands and used browser 3 times", "mixed"],
+    [0, "Used the browser", "browser"],
+    [2, "Ran 2 commands and used the browser", "mixed"],
   ] as const)(
     "separates browser counts from %s completed commands",
     (commandCount, summary, summaryKind) => {
@@ -1725,6 +1733,74 @@ describe("buildThreadFeed", () => {
       ).toMatchObject([{ type: "work-toggle", summary, summaryKind, live: false }]);
     },
   );
+
+  it.each([
+    [
+      "a Claude Grep call with a path",
+      {
+        itemType: "dynamic_tool_call",
+        title: "Tool call",
+        detail: 'Grep: {"pattern":"settings-row","path":"apps/web/src"}',
+        data: { toolName: "Grep", input: { pattern: "settings-row", path: "apps/web/src" } },
+      },
+    ],
+    [
+      "an rg command",
+      {
+        itemType: "command_execution",
+        data: { item: { command: "/bin/zsh -lc 'rg -n settings-row apps/web/src'" } },
+      },
+    ],
+  ] as const)("shows %s as Searched code with the search glyph", (_case, payload) => {
+    const thread = makeThread({
+      id: ThreadId.make("thread-code-search"),
+      projectId: ProjectId.make("project-1"),
+      title: "Code search",
+      activities: [
+        makeActivity({
+          id: EventId.make("code-search-1"),
+          createdAt: "2026-04-01T00:00:01.000Z",
+          kind: "tool.completed",
+          tone: "tool",
+          summary: "Tool call",
+          payload: { toolCallId: "code-search-1", status: "completed", ...payload },
+        }),
+      ],
+    });
+    const feed = buildThreadFeed(thread);
+    const group = feed[0];
+    expect(group?.type === "activity-group" ? group.activities[0]?.icon : null).toBe("search");
+    expect(deriveThreadFeedPresentation(feed, null, new Set(), new Set())).toMatchObject([
+      { type: "work-toggle", summary: "Searched code", summaryKind: "code-search" },
+    ]);
+  });
+
+  it("keeps the Browser glyph instead of the page favicon on a browser group", () => {
+    const thread = makeThread({
+      id: ThreadId.make("thread-browser-favicon"),
+      projectId: ProjectId.make("project-1"),
+      title: "Browser favicon",
+      activities: [0, 1].map((index) =>
+        makeActivity({
+          id: EventId.make(`browser-favicon-${index}`),
+          createdAt: new Date(Date.UTC(2026, 3, 1, 0, 0, index)).toISOString(),
+          kind: "tool.completed",
+          tone: "tool",
+          summary: "MCP tool call",
+          payload: {
+            toolCallId: `browser-favicon-${index}`,
+            status: "completed",
+            itemType: "mcp_tool_call",
+            toolIcon: { _tag: "website", pageUrl: "http://localhost:5173/" },
+            data: { item: { server: "cplane", tool: "preview_navigate" } },
+          },
+        }),
+      ),
+    });
+    const [row] = deriveThreadFeedPresentation(buildThreadFeed(thread), null, new Set(), new Set());
+    expect(row).toMatchObject({ type: "work-toggle", summary: "Used the browser" });
+    expect(row).not.toHaveProperty("toolIcon");
+  });
 
   it("defers large tool output expansion until a work row is opened or copied", () => {
     let serializedToolOutputs = 0;
@@ -2103,7 +2179,7 @@ describe("buildThreadFeed", () => {
       createdAt: string,
       status: ThreadFeedActivity["status"] = "success",
       toolSurface?: "browser" | "computer",
-      toolIcon?: import("@t3tools/contracts").ToolActivityIcon,
+      toolIcon?: import("@cp/contracts").ToolActivityIcon,
     ): ThreadFeedActivity => ({
       id,
       createdAt,
@@ -2361,7 +2437,13 @@ describe("buildThreadFeed", () => {
     const feed = buildThreadFeed(thread);
     const rows = deriveThreadFeedPresentation(feed, thread.latestTurn, new Set(), new Set(), "now");
     expect(rows).toMatchObject([
-      { type: "work-toggle", id: "live-activity-row", summary: "Thinking", hiddenCount: 4 },
+      {
+        type: "work-toggle",
+        id: "live-activity-row",
+        summary: "Thinking",
+        summaryToolIcon: "none",
+        hiddenCount: 4,
+      },
     ]);
     expect(rows).toHaveLength(1);
     expect(
@@ -2375,7 +2457,7 @@ describe("buildThreadFeed", () => {
     };
     // Reasoning alone stays visible, including a streaming flag left behind on settlement.
     expect(deriveThreadFeedPresentation(feed, settledTurn, new Set())).toMatchObject([
-      { type: "work-toggle", summary: "Thought (×4)", hiddenCount: 4 },
+      { type: "work-toggle", summary: "Thought (×4)", summaryToolIcon: "none", hiddenCount: 4 },
     ]);
     const completedMessages = messages.map((message) => ({ ...message, streaming: false }));
     const waiting = deriveThreadFeedPresentation(
@@ -2643,9 +2725,22 @@ describe("buildThreadFeed", () => {
     const rows = deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), "now");
     expect(rows.map((entry) => entry.type)).toEqual(["message", "thinking"]);
     expect(rows[1]).toMatchObject({ id: "live-activity-row", createdAt: "now", turnId });
+    // A coordinator's step replaces the text in the same row, and leaves nothing behind.
+    const step = { id: "a", label: "Checking agents", startedAt: "now", running: true };
+    const present = (since: string | null, activity: typeof step | null) =>
+      deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), since, activity);
+    const busy = present("now", step);
+    expect(busy).toHaveLength(2);
+    expect(busy[1]).toMatchObject({ type: "thinking", id: "live-activity-row", activity: step });
+    expect(present("now", step)[1]).toBe(busy[1]);
+    expect(present("now", { ...step, label: "Running tests" })[1]).not.toBe(busy[1]);
+    expect(present("now", null)[1]).toMatchObject({ activity: null });
+    expect(present(null, null).map((entry) => entry.type)).toEqual(["message"]);
+    present("now", null);
     // The row identity is stable across re-derivations so the list can reuse it.
+    const again = deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), "now");
     expect(deriveThreadFeedPresentation(feed, latestTurn, new Set(), new Set(), "now")[1]).toBe(
-      rows[1],
+      again[1],
     );
     // Idle threads show no live activity.
     expect(
@@ -3765,4 +3860,37 @@ it("keeps attachment-only question answers expandable outside mobile work groups
   expect(running[0]?.type).toBe("work-toggle");
   expect(running[1]).toBe(group);
   expect(running[2]?.type).toBe("work-toggle");
+});
+
+describe("Assistant task log activities", () => {
+  it("stay out of the chat feed", () => {
+    const feed = buildThreadFeed({
+      messages: [],
+      activities: [
+        makeActivity({
+          id: EventId.make("task-change"),
+          kind: "assistant.task-change",
+          summary: "Moved 4 tasks",
+          createdAt: "2026-12-19T12:00:01.000Z",
+        }),
+        makeActivity({
+          id: EventId.make("task-undo"),
+          kind: "assistant.task-undo",
+          summary: "Undid 4 task changes",
+          createdAt: "2026-12-19T12:00:02.000Z",
+        }),
+        makeActivity({
+          id: EventId.make("tool"),
+          kind: "tool.completed",
+          summary: "Run checks",
+          createdAt: "2026-12-19T12:00:03.000Z",
+          payload: { itemType: "command_execution", command: "vp test" },
+        }),
+      ],
+    });
+    const ids = feed.flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities.map((activity) => activity.id) : [],
+    );
+    expect(ids).toEqual(["tool"]);
+  });
 });

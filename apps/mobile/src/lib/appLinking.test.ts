@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { shouldHandleAppLink } from "./appLinking";
+import { registeredScheme, shouldHandleAppLink } from "./appLinking";
 
 describe("shouldHandleAppLink", () => {
   it.each([
@@ -29,4 +29,18 @@ describe("shouldHandleAppLink", () => {
       expect(shouldHandleAppLink(url)).toBe(false);
     },
   );
+});
+
+describe("registeredScheme", () => {
+  it.each(["", "-dev", "-preview"])("uses the installed variant %s", (suffix) => {
+    const current = "controlplane" + suffix;
+    const legacy = "t3code" + suffix;
+    expect(registeredScheme(current)).toBe(current);
+    expect(registeredScheme([legacy, current])).toBe(current);
+    expect(registeredScheme([legacy])).toBe(legacy);
+  });
+  it("defaults to production without a recognized scheme", () => {
+    expect(registeredScheme(undefined)).toBe("controlplane");
+    expect(registeredScheme(["unknown"])).toBe("controlplane");
+  });
 });

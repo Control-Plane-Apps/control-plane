@@ -4,9 +4,9 @@ import {
   summarizeTaskProposalBlock,
   type TaskProposalBlockSummary,
   type TaskProposeCall,
-} from "@t3tools/client-runtime/state/projects";
+} from "@cp/client-runtime/state/projects";
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronRightIcon, ListTodoIcon } from "lucide-react";
+import { ChevronRightIcon, ListTodoIcon } from "~/icons";
 import { useMemo } from "react";
 
 import { cn } from "../../lib/utils";

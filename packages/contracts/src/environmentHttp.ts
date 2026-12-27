@@ -28,14 +28,22 @@ import {
   DpopFailureReason,
   AuthSessionId,
   CommandId,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { AgentWorkspaceProbe, HandoffFingerprint } from "./agentPlacement.ts";
+import {
+  AgentExecutionCapabilities,
+  AgentWorkloadEstimate,
+  AgentWorkspaceProbe,
+  HandoffFingerprint,
+} from "./agentPlacement.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
 import {
   ClientOrchestrationCommand,
+  RemoteManagerIdentity,
+  ClientThreadTurnStartCommand,
   DispatchResult,
   ModelSelection,
   OrchestrationReadModel,
@@ -293,6 +301,16 @@ export class EnvironmentTurnRefusedError extends Schema.TaggedError<EnvironmentT
   }
 }
 
+export class EnvironmentCapacityDeferredError extends Schema.TaggedError<EnvironmentCapacityDeferredError>()(
+  "EnvironmentCapacityDeferredError",
+  { commandId: CommandId, threadId: ThreadId, detail: Schema.String },
+  { httpApiStatus: 409 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(EnvironmentCapacityDeferredError)(this, { status: 409 });
+  }
+}
+
 export class EnvironmentHttpConflictError extends Schema.TaggedError<EnvironmentHttpConflictError>()(
   "EnvironmentHttpConflictError",
   {
@@ -352,6 +370,7 @@ const EnvironmentOrchestrationThreadSnapshotErrors = [
 ] as const;
 const EnvironmentOrchestrationDispatchErrors = [
   EnvironmentTurnRefusedError,
+  EnvironmentCapacityDeferredError,
   EnvironmentRequestInvalidError,
   EnvironmentScopeRequiredError,
   EnvironmentInternalError,
@@ -369,7 +388,7 @@ export interface EnvironmentSessionPrincipalShape {
 export class EnvironmentAuthenticatedPrincipal extends Context.Service<
   EnvironmentAuthenticatedPrincipal,
   EnvironmentSessionPrincipalShape
->()("@t3tools/contracts/environmentHttp/EnvironmentAuthenticatedPrincipal") {}
+>()("@cp/contracts/environmentHttp/EnvironmentAuthenticatedPrincipal") {}
 
 export class EnvironmentAuthenticatedAuth extends HttpApiMiddleware.Service<
   EnvironmentAuthenticatedAuth,
@@ -517,12 +536,17 @@ const EnvironmentOrchestrationThreadSnapshotParams = Schema.Struct({
 // to strings). Both fields optional: omitting them keeps the full-snapshot
 // behavior, so pagination stays opt-in per request.
 const EnvironmentOrchestrationThreadSnapshotQuery = {
+  decisionRequest: Schema.optional(Schema.String),
+  includeArchived: Schema.optional(Schema.Literal("true")),
+  agentTurns: Schema.optional(Schema.Literal("true")),
   reasoningMessages: Schema.optional(Schema.Literal("true")),
   turnLimit: Schema.optional(
     Schema.FiniteFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1)),
   ),
   beforeCursor: Schema.optional(TrimmedNonEmptyString),
 };
+
+const PlacementResources = Schema.Struct({ bytes: PositiveInt, millicores: PositiveInt });
 
 export const AgentProjectReadiness = Schema.Struct({
   checkout: Schema.Boolean,
@@ -583,9 +607,46 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
     HttpApiEndpoint.get("projectReadiness", "/api/orchestration/projects/:projectId/readiness", {
       headers: OptionalBearerHeaders,
       params: { projectId: ProjectId },
-      payload: { instanceId: TrimmedNonEmptyString, model: Schema.optional(TrimmedNonEmptyString) },
+      payload: {
+        instanceId: TrimmedNonEmptyString,
+        model: Schema.optional(TrimmedNonEmptyString),
+        purpose: Schema.optional(Schema.Literal("model")),
+        linkedRequestId: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(4096))),
+        estimate: Schema.optional(Schema.fromJsonString(AgentWorkloadEstimate)),
+      },
       success: Schema.Struct({
         ...AgentProjectReadiness.fields,
+        boundHomeEnvironmentId: Schema.optionalKey(
+          Schema.String.check(Schema.isPattern(/^[A-Za-z0-9._:-]{1,128}$/)),
+        ),
+        estimate: Schema.optionalKey(AgentWorkloadEstimate),
+        capacity: Schema.optionalKey(
+          Schema.Struct({
+            environmentId: Schema.String,
+            expiresAt: Schema.Int,
+            headroom: Schema.Number,
+            resources: Schema.optionalKey(
+              Schema.Struct({ available: PlacementResources, peak: PlacementResources }),
+            ),
+            platform: Schema.optionalKey(Schema.String),
+            architecture: Schema.optionalKey(Schema.String),
+            execution: Schema.optionalKey(AgentExecutionCapabilities),
+            machine: Schema.optionalKey(Schema.String),
+            // Damped ranking readings. Optional both ways: older homes drop it.
+            load: Schema.optionalKey(
+              Schema.Struct({
+                cpuBusy: Schema.optionalKey(Schema.Number),
+                ioSome: Schema.optionalKey(Schema.Number),
+                diskFreeGiB: Schema.optionalKey(Schema.Number),
+                headroomGiB: Schema.optionalKey(Schema.Number),
+              }),
+            ),
+          }),
+        ),
+        capacityReason: Schema.optionalKey(Schema.String),
+        capacityMeasurement: Schema.optionalKey(
+          Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(512)),
+        ),
         modelSelection: Schema.optionalKey(ModelSelection),
       }),
       error: EnvironmentOrchestrationThreadSnapshotErrors,
@@ -612,6 +673,63 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
       payload: EnvironmentOrchestrationThreadSnapshotQuery,
       success: OrchestrationThreadDetailSnapshot,
       error: EnvironmentOrchestrationThreadSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("remoteManagerCreate", "/api/orchestration/remote-manager-create", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        command: ClientOrchestrationCommand,
+        manager: RemoteManagerIdentity,
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    /**
+     * Creates an automatically placed agent thread and starts its first turn
+     * under one fresh launch check on this machine, serialized with other
+     * admitted launches here. A capacity refusal commits nothing, so the home
+     * may place the agent elsewhere. Older servers answer 404 and the home
+     * sends the plain create and first turn.
+     */
+    HttpApiEndpoint.post("admittedAgentLaunch", "/api/orchestration/admitted-agent-launch", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        create: ClientOrchestrationCommand,
+        turn: ClientThreadTurnStartCommand,
+        estimate: Schema.optionalKey(AgentWorkloadEstimate),
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("estimatedAgentStart", "/api/orchestration/estimated-agent-start", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        command: ClientThreadTurnStartCommand,
+        estimate: AgentWorkloadEstimate,
+      }),
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("agentStart", "/api/orchestration/agent-start", {
+      headers: OptionalBearerHeaders,
+      payload: ClientOrchestrationCommand,
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("agentLifecycle", "/api/orchestration/agent-lifecycle", {
+      headers: OptionalBearerHeaders,
+      payload: ClientOrchestrationCommand,
+      success: DispatchResult,
+      error: EnvironmentOrchestrationDispatchErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

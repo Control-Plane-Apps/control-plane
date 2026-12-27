@@ -2,10 +2,32 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   resolveThreadFeedLiveFollow,
+  restoreThreadFeedOnFocus,
   resolveThreadFeedSubmissionAnchor,
   resolveThreadWorkGroupInitialScroll,
   shouldFollowThreadWorkGroupAppend,
 } from "./thread-feed-live-follow";
+
+describe("thread feed focus", () => {
+  it("returns a retained list to the latest message on every revisit", () => {
+    let offset = 20;
+    const list = {
+      getState: () => ({ isAtEnd: offset === 500 }),
+      scrollToEnd({ animated }: { animated: boolean }) {
+        expect(animated).toBe(false);
+        offset = 500;
+      },
+    };
+    restoreThreadFeedOnFocus(null, "a", { current: list });
+    restoreThreadFeedOnFocus("a", "b", { current: list });
+    expect(offset).toBe(20);
+    restoreThreadFeedOnFocus("b", "b", { current: list });
+    expect(offset).toBe(500);
+    offset = 120;
+    restoreThreadFeedOnFocus("b", "b", { current: list });
+    expect(offset).toBe(500);
+  });
+});
 
 describe("tool-group scroll restoration", () => {
   const position = {

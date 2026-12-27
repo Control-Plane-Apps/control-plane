@@ -1,4 +1,4 @@
-import type { SidebarTitleState } from "@t3tools/client-runtime/state/thread-status";
+import type { SidebarTitleState } from "@cp/client-runtime/state/thread-status";
 import { useEffect, useState } from "react";
 import { AccessibilityInfo, Animated, Easing, useWindowDimensions, View } from "react-native";
 import { AppText } from "../../components/AppText";
@@ -76,9 +76,9 @@ export function HomeStateTitle({
           project ? "text-[16px]" : "text-[15px]",
           state === "failed"
             ? "font-t3-medium text-danger-foreground"
-            : state === "needs-you" || state === "finished"
+            : state === "needs-you"
               ? "font-t3-bold text-foreground"
-              : state === "working"
+              : state === "working" || state === "finished"
                 ? "text-foreground"
                 : project
                   ? "font-t3-medium text-foreground"

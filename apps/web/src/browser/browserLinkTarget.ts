@@ -8,8 +8,8 @@
  *
  * @module browserLinkTarget
  */
-import type { BrowserLinkTarget } from "@t3tools/contracts";
-import { claudeArtifactDeepLink } from "@t3tools/shared/claudeArtifact";
+import type { BrowserLinkTarget } from "@cp/contracts";
+import { claudeArtifactDeepLink } from "@cp/shared/claudeArtifact";
 
 import { ensureClientSettingsHydrated, getClientSettings } from "~/hooks/useSettings";
 import { isPreviewSupportedInRuntime } from "~/previewStateStore";

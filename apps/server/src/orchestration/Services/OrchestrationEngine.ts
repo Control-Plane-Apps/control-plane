@@ -10,20 +10,33 @@
  *
  * @module OrchestrationEngineService
  */
+import { CommandId, MessageId, DEFAULT_PROVIDER_INTERACTION_MODE } from "@cp/contracts";
+import type { Handoff } from "../handoffRecovery.ts";
+import { resumeAssignment } from "../agentProtocol.ts";
+import type { ManagedAnswer } from "../managedClarification.ts";
 import type {
+  AgentWorkloadEstimate,
+  ManagerPhaseApproval,
+  RemoteManagerIdentity,
   OrchestrationClientOrigin,
   OrchestrationCommand,
   OrchestrationEvent,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
+import type { PhaseDelivery } from "../managerPhaseDelivery.ts";
 import type { OrchestrationDispatchError } from "../Errors.ts";
 import type { OrchestrationEventStoreError } from "../../persistence/Errors.ts";
 import type { OrchestrationAggregateReplayStats } from "../../persistence/Services/OrchestrationEventStore.ts";
+
+export interface OrchestrationDispatchMetadata {
+  /** Live server event identity only. Never decoded from command input. */
+  readonly phaseDelivery?: PhaseDelivery;
+}
 
 export interface OrchestrationThreadReplayRange {
   readonly threadId: ThreadId;
@@ -72,7 +85,52 @@ export interface OrchestrationEngineShape {
    */
   readonly dispatch: (
     command: OrchestrationCommand,
-    options?: { readonly origin?: OrchestrationClientOrigin },
+    options?: {
+      /** Server-only authority from an authenticated administrative client. */
+      readonly managerPhaseApproval?: ManagerPhaseApproval;
+      readonly localAgentSender?: ThreadId;
+      readonly clarificationText?: string;
+      /** Only the completion reactor can attest to an empty local stopped notice. */
+      readonly emptyStoppedNotice?: { readonly worker: ThreadId; readonly request: MessageId };
+      readonly interruptedRecovery?: InterruptedRecovery;
+      readonly managedAnswer?: ManagedAnswer;
+      /** Only the completion reactor can consume a previously bound route. */
+      readonly managerPhaseStart?: boolean;
+      readonly metadata?: OrchestrationDispatchMetadata;
+      /** Server-only reader for current linked Status results. */
+      readonly statusPeer?: Pick<
+        import("../../agentMachines/AgentMachines.ts").AgentMachinesShape,
+        "thread" | "shell"
+      >;
+      /** Authenticated machine link only. Never decoded as an orchestration command field. */
+      readonly remoteManager?: RemoteManagerIdentity;
+      readonly agentExecutionRole?: "standing" | "manager" | "worker";
+      readonly agentEstimate?: AgentWorkloadEstimate;
+      /** Authenticated link holder for a first turn, never supplied by command payloads. */
+      readonly linkedStartHomeId?: string;
+      /**
+       * Server-only. The admitted launch route already took this first turn's
+       * one capacity reading, under its lock, just before committing the create.
+       */
+      readonly launchMeasured?: true;
+      readonly origin?: OrchestrationClientOrigin;
+      /** Server-only. Commit these result deliveries in the head command's transaction. */
+      readonly additionalAgentResults?: readonly MessageId[];
+      /** Server-only. Take the start receipt of the waiting result this append replaces. */
+      readonly handedOver?: { readonly from: ThreadId; readonly claim: string };
+      /** Server-only. Release a canceled startup only while it still owns the session. */
+      readonly canceledPushSequence?: number;
+      /** Local startup only. Persist the directory marker inside the session write transaction. */
+      readonly restartPreparation?: {
+        readonly previousTurnId?: string;
+        readonly snapshotSequence: number;
+        readonly status: string;
+        readonly activeTurnId: string | null;
+        readonly updatedAt: string;
+        readonly createdAt: string;
+        readonly persist: Effect.Effect<void, OrchestrationDispatchError>;
+      };
+    },
   ) => Effect.Effect<{ sequence: number }, OrchestrationDispatchError, never>;
 
   /**
@@ -115,3 +173,45 @@ export class OrchestrationEngineService extends Context.Service<
   OrchestrationEngineService,
   OrchestrationEngineShape
 >()("t3/orchestration/Services/OrchestrationEngine/OrchestrationEngineService") {}
+
+export interface InterruptedRecovery {
+  readonly row: Handoff;
+  readonly turnId: string;
+}
+
+export const stoppedNoticePrefix = "cp-empty-interruption:";
+export const recoveryPrefix = "cp-interrupted-resume:";
+
+// A server wake is neither a user instruction nor a message from the manager.
+// Keep the original return address without granting sender authority.
+export function recoverInterruptedAssignment(
+  engine: Pick<OrchestrationEngineShape, "dispatch">,
+  row: Handoff,
+  turnId: string,
+  createdAt: string,
+) {
+  const id = recoveryPrefix + row.request;
+  return engine.dispatch(
+    {
+      type: "thread.turn.start",
+      commandId: CommandId.make(id),
+      threadId: row.target,
+      message: {
+        messageId: MessageId.make(id),
+        role: "user",
+        text: resumeAssignment,
+        attachments: [],
+        source: {
+          kind: "agent",
+          hidden: true,
+          replyTo: row.target === row.manager ? row.coordinator : row.manager,
+        },
+      },
+      // The decider takes both modes from the existing thread.
+      runtimeMode: "approval-required",
+      interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+      createdAt,
+    },
+    { interruptedRecovery: { row, turnId } },
+  );
+}

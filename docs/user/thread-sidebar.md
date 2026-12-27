@@ -31,7 +31,7 @@ and mode selections, unless the destination workspace has its own model default.
 Its branch and checkout come from your configured defaults. To continue in
 an existing worktree, use **New thread in this worktree** from the branch toolbar.
 
-When you change a new thread's workspace, T3 Code stays in the current environment
+When you change a new thread's workspace, Control Plane stays in the current environment
 if that workspace exists there. Otherwise it selects an environment that has it.
 
 ### Start in the background
@@ -65,8 +65,8 @@ files directly; see [Attach files](./composer.md#attach-files).
 On web and desktop, pinning or unpinning a thread keeps the sidebar at your current
 scroll position instead of following the thread to its new place in the list.
 
-Pinning does not prevent automatic settlement. Settling a thread removes its pin. In a
-[Project](./projects.md#agents), a pinned agent is a standing agent and never settles.
+In a Tasks folder, settling a thread removes its pin. In a [Project](./projects.md#agents),
+a pinned agent keeps its pin when you settle it and returns to its pinned position when it wakes.
 
 On web and desktop, expand a workspace folder and drag a thread up or down to change
 its order within that workspace. Pinned threads reorder among pins, and active threads
@@ -91,7 +91,7 @@ position, so using **Un-settle** returns it to the top. Pinning and snoozing pre
 position until you move it again. Thread activity does not change the order. The settled shelf
 continues to use settlement time.
 
-If dragging is unavailable for one environment, update the T3 Code server running in that
+If dragging is unavailable for one environment, update the Control Plane server running in that
 environment. Pinned and active reordering require server support. Threads from older servers keep
 their default order until the server is updated.
 
@@ -132,7 +132,8 @@ sending an answer or restarting the agent.
 By default, environments settle inactive threads after three days and settle
 threads whose pull request merged. A closed pull request can also settle an idle
 thread. Work in progress, pending questions or approvals, and live background work
-prevent automatic settlement. A Project's coordinator and standing agents never settle. An open pull request does not prevent inactivity
+prevent automatic settlement. Project coordinators cannot settle. Standing agents settle only by
+explicit choice. An open pull request does not prevent inactivity
 settlement, but an old closed or merged pull request does not settle work you
 resumed after it closed.
 

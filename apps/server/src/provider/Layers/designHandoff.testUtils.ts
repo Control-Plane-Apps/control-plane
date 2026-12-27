@@ -1,5 +1,5 @@
 import { assert } from "@effect/vitest";
-import type { ThreadId } from "@t3tools/contracts";
+import type { ThreadId } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
 import { clearAssistantRuntime, setAssistantRuntime } from "../assistantRuntime.ts";

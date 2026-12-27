@@ -35,8 +35,8 @@ import {
   type ThreadTokenUsageSnapshot,
   TurnId,
   type TurnTokenUsage,
-} from "@t3tools/contracts";
-import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { getModelSelectionStringOptionValue } from "@cp/shared/model";
 import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -86,6 +86,7 @@ import {
 import { buildRuntimeInstructions } from "../RuntimeInstructions.ts";
 import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
 import type { ProviderAdapterError } from "../Errors.ts";
+import { pushBoundedTurn } from "./adapterMemoryBounds.ts";
 import type { EventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
 const PROVIDER = ProviderDriverKind.make("muse");
@@ -122,7 +123,7 @@ interface MuseTurn {
   /** Turns Muse started on its own while this one ran, which this turn shows. */
   readonly joined: Set<string>;
   readonly items: Map<string, MuseItem>;
-  /** Items whose lifecycle started in T3, and how much of their text was streamed. */
+  /** Items whose lifecycle started in Control Plane, and how much of their text was streamed. */
   readonly streamed: Map<string, number>;
   readonly started: Set<string>;
   interruptRequested: boolean;
@@ -349,7 +350,10 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       const settled = status !== "inProgress";
       if (item.kind === "subagent" || item.kind === "workflow") {
         if (!settled) ctx.children.set(item.itemId, turn);
-        else ctx.children.delete(item.itemId);
+        else {
+          ctx.children.delete(item.itemId);
+          if (ctx.active !== turn) turn.items.delete(item.itemId);
+        }
       }
       const itemId = RuntimeItemId.make(item.itemId);
       const first = !turn.started.has(item.itemId);
@@ -443,7 +447,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
     Effect.gen(function* () {
       if (ctx.active !== turn) return;
       ctx.active = undefined;
-      for (const item of turn.items.values()) {
+      for (const [itemId, item] of turn.items) {
         // Workflows and subagents outlive a completed turn; a stopped or failed one ends them.
         if (
           (item.kind === "subagent" || item.kind === "workflow") &&
@@ -453,10 +457,12 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           continue;
         if (item.status === "inProgress")
           yield* publishItem(ctx, turn, item, state === "failed" ? "failed" : "declined");
+        turn.items.delete(itemId);
       }
+      turn.streamed.clear();
       for (const [requestId, entry] of ctx.pending)
         if (entry.turnId === turn.turnId) yield* resolvePending(ctx, requestId, entry, {});
-      ctx.turns.push({ id: turn.turnId, items: [...turn.items.values()] });
+      pushBoundedTurn(ctx.turns, { id: turn.turnId, items: [] });
       yield* setSessionState(ctx, state === "failed" ? "error" : "ready", errorMessage);
       ctx.session = { ...ctx.session, activeTurnId: undefined };
       if (ctx.contextUsage)
@@ -520,7 +526,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       yield* setSessionState(ctx, "running");
       if (native.type === "approval") {
         // Muse does not give workflow children the session's allowAll mode, so in full
-        // access T3 approves for them.
+        // access Control Plane approves for them.
         if (native.value.subagentOrigin !== undefined && ctx.runtimeMode === "full-access") {
           yield* decideApproval(ctx, requestId, entry, "accept").pipe(Effect.ignore);
           return;
@@ -561,7 +567,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       });
     });
 
-  /** Sends T3's decision for a pending approval to Muse. */
+  /** Sends Control Plane's decision for a pending approval to Muse. */
   const decideApproval = (
     ctx: MuseSessionContext,
     requestId: ApprovalRequestId,
@@ -632,7 +638,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
           const requestId = ApprovalRequestId.make(`${isApproval ? "approval" : "question"}:${id}`);
           const entry = ctx.pending.get(requestId);
           if (!entry) return;
-          // An approval settled outside T3 still shows Muse's own decision.
+          // An approval settled outside Control Plane still shows Muse's own decision.
           const decision =
             entry.decided ??
             (isApproval && typeof params.decision === "string"
@@ -815,6 +821,9 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       for (const [requestId, entry] of ctx.pending)
         yield* resolvePending(ctx, requestId, entry, {});
       yield* setSessionState(ctx, "error", detail);
+      ctx.children.clear();
+      ctx.pending.clear();
+      ctx.turns.length = 0;
       sessions.delete(ctx.threadId);
       yield* publish(ctx, {
         type: "runtime.error",
@@ -827,16 +836,25 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       yield* Effect.forkDetach(Scope.close(ctx.scope, Exit.void));
     });
 
-  const stopSessionInternal = (ctx: MuseSessionContext) =>
+  const stopSessionInternal = (ctx: MuseSessionContext, reason?: "rotation") =>
     Effect.gen(function* () {
       if (ctx.stopped) return;
       ctx.stopped = true;
       if (ctx.active) yield* finishTurn(ctx, ctx.active, "interrupted", "Muse session stopped");
       for (const [requestId, entry] of ctx.pending)
         yield* resolvePending(ctx, requestId, entry, {});
+      ctx.children.clear();
+      ctx.pending.clear();
+      ctx.turns.length = 0;
       sessions.delete(ctx.threadId);
       yield* Scope.close(ctx.scope, Exit.void).pipe(Effect.ignore);
-      yield* publish(ctx, { type: "session.exited", payload: { exitKind: "graceful" } });
+      yield* publish(ctx, {
+        type: "session.exited",
+        payload: {
+          ...(reason === "rotation" ? { forRotation: true as const } : {}),
+          exitKind: "graceful",
+        },
+      });
     });
 
   const startSession: MuseAdapterShape["startSession"] = (input) =>
@@ -1292,8 +1310,8 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
       );
     });
 
-  const stopSession: MuseAdapterShape["stopSession"] = (threadId) =>
-    Effect.flatMap(requireSession(threadId), stopSessionInternal);
+  const stopSession: MuseAdapterShape["stopSession"] = (threadId, reason) =>
+    Effect.flatMap(requireSession(threadId), (ctx) => stopSessionInternal(ctx, reason));
 
   const listSessions: MuseAdapterShape["listSessions"] = () =>
     Effect.sync(() => Array.from(sessions.values(), (ctx) => ({ ...ctx.session })));
@@ -1305,13 +1323,14 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
     });
 
   const stopAll: MuseAdapterShape["stopAll"] = () =>
-    Effect.forEach([...sessions.values()], stopSessionInternal, { discard: true });
+    Effect.forEach([...sessions.values()], (session) => stopSessionInternal(session), {
+      discard: true,
+    });
 
   yield* Effect.addFinalizer(() =>
-    Effect.forEach([...sessions.values()], stopSessionInternal, { discard: true }).pipe(
-      Effect.ignore,
-      Effect.andThen(PubSub.shutdown(runtimeEvents)),
-    ),
+    Effect.forEach([...sessions.values()], (session) => stopSessionInternal(session), {
+      discard: true,
+    }).pipe(Effect.ignore, Effect.andThen(PubSub.shutdown(runtimeEvents))),
   );
 
   return {

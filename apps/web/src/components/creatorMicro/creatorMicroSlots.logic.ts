@@ -2,10 +2,10 @@
 // the first six thread jumps (Cmd+3..Cmd+8) in the sidebar's default view,
 // with each chat's row status.
 
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { resolveThreadIndicatorStatus } from "@t3tools/client-runtime/state/thread-status";
-import type { CreatorMicroSlot } from "@t3tools/contracts";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@cp/client-runtime/state/shell";
+import { resolveThreadIndicatorStatus } from "@cp/client-runtime/state/thread-status";
+import type { CreatorMicroSlot } from "@cp/contracts";
 
 export const CREATOR_MICRO_SLOT_COUNT = 6;
 

@@ -1,6 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { HostProcessHomeDirectory, HostProcessUserId } from "@t3tools/shared/hostProcess";
+import { HostProcessHomeDirectory, HostProcessUserId } from "@cp/shared/hostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -162,7 +162,7 @@ const withBackend = <A, E>(
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-systemd-backend-" });
+    const home = yield* fs.makeTempDirectoryScoped({ prefix: "cp-systemd-backend-" });
     const systemd = makeSystemd();
     const backend = yield* makeSystemdBackend.pipe(
       Effect.provideService(ProcessRunner, systemd.runner),

@@ -1,4 +1,4 @@
-import { formatDuration } from "@t3tools/shared/orchestrationTiming";
+import { formatDuration } from "@cp/shared/orchestrationTiming";
 import { useRef, useEffect } from "react";
 
 function formatWorkingTimer(startIso: string, endIso: string): string | null {

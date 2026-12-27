@@ -1,9 +1,6 @@
-import type {
-  EnvironmentPresentation,
-  PreparedConnection,
-} from "@t3tools/client-runtime/connection";
-import { connectionCatalogDisplayUrl } from "@t3tools/client-runtime/connection";
-import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
+import type { EnvironmentPresentation, PreparedConnection } from "@cp/client-runtime/connection";
+import { connectionCatalogDisplayUrl } from "@cp/client-runtime/connection";
+import type { EnvironmentId, ServerConfig } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/unstable/reactivity";
 
@@ -99,6 +96,7 @@ export function createRemoteEnvironmentProjectionAtoms(input: {
         connection.phase === previousConnection?.phase &&
         connection.error === previousConnection?.error &&
         connection.traceId === previousConnection?.traceId &&
+        connection.signInEnded === previousConnection?.signInEnded &&
         serverConfig === previousServerConfig
       ) {
         return previous;
@@ -110,6 +108,7 @@ export function createRemoteEnvironmentProjectionAtoms(input: {
         connectionState: connection.phase,
         connectionError: connection.error,
         connectionErrorTraceId: connection.traceId,
+        ...(connection.signInEnded ? { signInEnded: true as const } : {}),
         serverConfig,
       };
       return previous;

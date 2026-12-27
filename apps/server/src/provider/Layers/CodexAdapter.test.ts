@@ -17,8 +17,8 @@ import {
   type ProviderUserInputAnswers,
   ThreadId,
   TurnId,
-} from "@t3tools/contracts";
-import { createModelSelection } from "@t3tools/shared/model";
+} from "@cp/contracts";
+import { createModelSelection } from "@cp/shared/model";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, vi } from "@effect/vitest";
 
@@ -26,6 +26,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -438,6 +439,73 @@ sessionErrorLayer("CodexAdapterLive session errors", (it) => {
       const event = Option.getOrThrow(yield* Fiber.join(compactedEventFiber));
       NodeAssert.ok(event.type === "thread.state.changed");
       NodeAssert.equal(event.payload.state, "compacted");
+      yield* adapter.stopSession(threadId);
+    }),
+  );
+
+  it.effect("keeps one automatic compaction when Codex mirrors the legacy boundary", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CodexAdapter;
+      const threadId = asThreadId("auto-compact");
+      yield* adapter.startSession({
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        runtimeMode: "full-access",
+      });
+      const runtime = sessionRuntimeFactory.lastRuntime!;
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((e) => e.type === "thread.state.changed" && e.payload.state === "closed"),
+        Stream.runCollect,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      const base = {
+        kind: "notification",
+        provider: ProviderDriverKind.make("codex"),
+        threadId,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      } as const;
+      const turnId = asTurnId("compact-turn");
+      const item = { type: "contextCompaction", id: "boundary" };
+      const native = { threadId: "provider-thread", turnId };
+      const identity = { turnId, itemId: ProviderItemId.make(item.id) };
+      yield* runtime.emit({
+        ...base,
+        ...identity,
+        id: asEventId("start"),
+        method: "item/started",
+        payload: { ...native, item, startedAtMs: 1 },
+      });
+      yield* runtime.emit({
+        ...base,
+        ...identity,
+        id: asEventId("done"),
+        method: "item/completed",
+        payload: { ...native, item, completedAtMs: 2 },
+      });
+      yield* runtime.emit({
+        ...base,
+        id: asEventId("mirror"),
+        method: "thread/compacted",
+        payload: native,
+      });
+      yield* runtime.emit({
+        ...base,
+        id: asEventId("end"),
+        method: "thread/closed",
+        payload: { threadId: native.threadId },
+      });
+      const observed = Array.from(yield* Fiber.join(events));
+      NodeAssert.equal(
+        observed.filter(
+          (e) => e.type === "item.started" && e.payload.itemType === "context_compaction",
+        ).length,
+        1,
+      );
+      NodeAssert.equal(
+        observed.filter((e) => e.type === "thread.state.changed" && e.payload.state === "compacted")
+          .length,
+        1,
+      );
       yield* adapter.stopSession(threadId);
     }),
   );
@@ -1782,6 +1850,38 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("tags only the graceful close from the rotating Codex runtime", () =>
+    Effect.gen(function* () {
+      const { adapter, runtime } = yield* startLifecycleRuntime();
+      const threadId = asThreadId("thread-1");
+      const observed = yield* Deferred.make<void>();
+      const first = yield* Stream.runHead(adapter.streamEvents).pipe(
+        Effect.tap(() => Deferred.succeed(observed, undefined)),
+        Effect.forkChild,
+      );
+      runtime.close = runtime
+        .emit({
+          id: asEventId("rotating-close"),
+          kind: "session",
+          provider: ProviderDriverKind.make("codex"),
+          threadId,
+          createdAt: "2026-01-01T00:00:00.000Z",
+          method: "session/closed",
+          message: "Session stopped",
+        })
+        .pipe(Effect.andThen(Deferred.await(observed)), Effect.as(undefined));
+      yield* adapter.stopSession(threadId, "rotation");
+      const event = Option.getOrThrow(yield* Fiber.join(first));
+      NodeAssert.equal(event.type, "session.exited");
+      if (event.type === "session.exited")
+        NodeAssert.deepEqual(event.payload, {
+          reason: "Session stopped",
+          exitKind: "graceful",
+          forRotation: true,
+        });
+    }),
+  );
+
   it.effect("maps session/closed lifecycle events to canonical session.exited runtime events", () =>
     Effect.gen(function* () {
       const { adapter, runtime } = yield* startLifecycleRuntime();
@@ -1810,6 +1910,7 @@ lifecycleLayer("CodexAdapterLive lifecycle", (it) => {
       }
       NodeAssert.equal(firstEvent.value.threadId, "thread-1");
       NodeAssert.equal(firstEvent.value.payload.reason, "Session stopped");
+      NodeAssert.equal(firstEvent.value.payload.forRotation, undefined);
     }),
   );
 
@@ -2744,7 +2845,7 @@ scopedFailureLayer("CodexAdapterLive scoped startup failure", (it) => {
 it.effect("flushes managed native logs when the adapter layer shuts down", () =>
   Effect.gen(function* () {
     const tempDir = NodeFS.mkdtempSync(
-      NodePath.join(NodeOS.tmpdir(), "t3-codex-adapter-native-log-"),
+      NodePath.join(NodeOS.tmpdir(), "cp-codex-adapter-native-log-"),
     );
     const basePath = NodePath.join(tempDir, "provider-native.ndjson");
     const runtimeFactory = makeRuntimeFactory();

@@ -1,14 +1,17 @@
-import type { AssistantAskCard } from "@t3tools/client-runtime/state/assistant-home";
+import type { AssistantAskCard } from "@cp/client-runtime/state/assistant-home";
+import { summaryDecisionCountAcrossProjects } from "@cp/client-runtime/state/projectSummary";
 import {
   ASSISTANT_BRIEF_SCHEDULE_ID,
   SCHEDULE_MESSAGE_PREFIX,
   findGlobalAssistantProject,
   recommendedAnswerLabel,
+  type AssistantStatusBoard,
   type EnvironmentId,
   type OrchestrationProjectShell,
   type ProjectStatus,
   type ProjectStatusDecision,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
+import { pendingDecisionCount } from "../projects/projectPhoneChrome.logic";
 
 // Fork-owned. Pure view logic of the iPhone Assistant screen: which
 // environment hosts it, the morning brief card, where ask cards sit in the
@@ -22,6 +25,19 @@ export function needsYouKey(
   decision: Pick<ProjectStatusDecision, "openedAt">,
 ): string {
   return `${status.id}@${Date.parse(decision.openedAt)}`;
+}
+
+// The overview already selects the same queue as the shared Summary count.
+// Match sent keys only against that queue so stale answers never reduce the count.
+export function pendingAssistantDecisionCount<T>(input: {
+  readonly boards: ReadonlyArray<AssistantStatusBoard>;
+  readonly decisions: ReadonlyArray<T>;
+  readonly sentKeys: ReadonlySet<string>;
+  readonly keyOf: (item: T) => string;
+}): number {
+  return input.sentKeys.size === 0
+    ? summaryDecisionCountAcrossProjects(input.boards)
+    : pendingDecisionCount(input.decisions, input.sentKeys, input.keyOf);
 }
 
 interface BriefMessage {
@@ -210,4 +226,43 @@ export function briefTimeLabel(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+/** The iPhone Assistant's greeting for a local hour: morning before noon, evening from 6 PM. */
+export function assistantGreeting(hour: number): string {
+  if (hour < 12) return "Good morning";
+  if (hour < 18) return "Good afternoon";
+  return "Good evening";
+}
+
+/**
+ * Machines Summary on the Assistant is missing, for its one "Can't reach"
+ * line: the Assistant's own when it can't be reached, peers it reports
+ * offline, and boards only seen as old copies. A machine the phone reaches
+ * directly is never listed.
+ */
+export function summaryUnreachableLabels(input: {
+  readonly homeLabel: string | null;
+  readonly homeUnavailable: boolean;
+  readonly live: ReadonlySet<EnvironmentId>;
+  readonly machines: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+    readonly state: string;
+  }>;
+  readonly boards: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly machineLabel: string;
+    readonly stale: boolean;
+  }>;
+}): ReadonlyArray<string> {
+  return [
+    ...(input.homeUnavailable ? [input.homeLabel ?? ""] : []),
+    ...input.machines
+      .filter((machine) => machine.state !== "online" && !input.live.has(machine.environmentId))
+      .map((machine) => machine.label),
+    ...input.boards
+      .filter((board) => board.stale && !input.live.has(board.environmentId))
+      .map((board) => board.machineLabel),
+  ];
 }

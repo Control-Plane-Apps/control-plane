@@ -1,19 +1,25 @@
+import { groupedReplyLabel, isPulseReply } from "@cp/client-runtime/state/coordinatorPulse";
 import { useIsFocused } from "@react-navigation/native";
 import {
   composerReplyLabel,
   statusReplyDisplayTitle,
   type ProjectStatus,
+  type QuietAnswerReceipt,
   type EnvironmentId,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import { createContext, use, useCallback, useMemo, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import { AppText as Text } from "../../components/AppText";
-import { SymbolView } from "../../components/AppSymbol";
+import { AppGlyph } from "../../components/AppSymbolGlyph";
 import { useThreadShells } from "../../state/entities";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
 import { clearReplyContext, type ReplyContext } from "./replyContextStore";
 
-type StatusSource = { readonly title: string; readonly statusId?: string };
+type StatusSource = {
+  readonly title: string;
+  readonly revision?: number | undefined;
+  readonly statusId?: string;
+};
 
 const ReplyTitleContext = createContext<(status?: StatusSource | null) => string>(
   (status) => status?.title ?? "",
@@ -23,6 +29,7 @@ export function ReplyTitleProvider(props: {
   readonly environmentId: EnvironmentId;
   readonly threadTitle: string;
   readonly statuses?: readonly ProjectStatus[];
+  readonly receipts?: readonly QuietAnswerReceipt[] | undefined;
   readonly children: ReactNode;
 }) {
   const threads = useThreadShells();
@@ -31,15 +38,23 @@ export function ReplyTitleProvider(props: {
       threads.filter((t) => t.environmentId === props.environmentId).map((t) => [t.id, t.title]),
     );
     const statuses = new Map(props.statuses?.map((s) => [s.id, s]));
-    return (source?: StatusSource | null) =>
-      source
+    return (source?: StatusSource | null) => {
+      const question =
+        source?.statusId && source.revision !== undefined
+          ? props.receipts?.find(
+              (r) => r.statusId === source.statusId && Date.parse(r.version) === source.revision,
+            )?.question
+          : undefined;
+      if (question) return question;
+      return source
         ? statusReplyDisplayTitle(
             source.title,
             source.statusId ? statuses.get(source.statusId) : undefined,
             (id) => titles.get(id) ?? null,
           )
         : props.threadTitle;
-  }, [props.environmentId, props.statuses, props.threadTitle, threads]);
+    };
+  }, [props.receipts, props.environmentId, props.statuses, props.threadTitle, threads]);
   return (
     <ReplyTitleContext.Provider value={resolveTitle}>{props.children}</ReplyTitleContext.Provider>
   );
@@ -61,10 +76,16 @@ export function ComposerReplyBar(props: {
   const clear = useCallback(() => clearReplyContext(threadKey), [threadKey]);
   useHardwareKeyboardCommand(focused && empty ? "paletteDismiss" : NO_COMMANDS, clear);
   const title = useReplyTitle(reply.kind === "status" ? reply.tag : null);
-  const label = composerReplyLabel(
-    reply.kind === "status" && reply.tag.asking ? reply.tag.title : title,
-    reply.kind === "status" ? "Coordinator" : reply.quote.displayLabel,
-  );
+  const label =
+    (reply.kind === "quote" ? groupedReplyLabel(reply.quote) : undefined) ??
+    composerReplyLabel(
+      reply.kind === "quote" && isPulseReply(reply.quote)
+        ? reply.quote.text
+        : reply.kind === "status" && reply.tag.asking
+          ? reply.tag.title
+          : title,
+      reply.kind === "status" ? "Coordinator" : reply.quote.displayLabel,
+    );
   return (
     <ReplyBar
       label={label}
@@ -91,12 +112,7 @@ export function ReplyBar({
       className="h-11 flex-row items-center gap-2 border-b border-border bg-secondary pl-3"
       onAccessibilityEscape={empty ? onClear : undefined}
     >
-      <SymbolView
-        name="arrowshape.turn.up.left"
-        size={14}
-        tintColorClassName="accent-icon-muted"
-        type="monochrome"
-      />
+      <AppGlyph name="reply" size={16} colorClassName="accent-icon-muted" />
       <Text className="min-w-0 flex-1 text-[13px] text-foreground-muted" numberOfLines={1}>
         {asking ? "Asking about" : "Replying to"}{" "}
         <Text className="font-t3-medium text-foreground">{label}</Text>
@@ -108,12 +124,7 @@ export function ReplyBar({
         className="size-11 items-center justify-center"
         onPress={onClear}
       >
-        <SymbolView
-          name="xmark"
-          size={13}
-          tintColorClassName="accent-icon-muted"
-          type="monochrome"
-        />
+        <AppGlyph name="close" size={16} colorClassName="accent-icon-muted" />
       </Pressable>
     </View>
   );

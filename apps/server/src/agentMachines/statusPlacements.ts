@@ -4,7 +4,7 @@ import {
   type ProjectStatus,
   type RemoteAgentRecord,
   type StatusRemoteAgent,
-} from "@t3tools/contracts";
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -28,6 +28,8 @@ export function projectRemoteAgent(record: RemoteAgentRecord): StatusRemoteAgent
     createdAt: record.createdAt,
     lastActivityAt: record.lastActivityAt,
     endedAt: record.endedAt,
+    ...(record.creatorThreadId ? { createdByThreadId: ThreadId.make(record.creatorThreadId) } : {}),
+    ...(record.waitId && record.state === "open" ? { verificationRequired: true } : {}),
     ...(record.unreachableSince ? { unreachableSince: record.unreachableSince } : {}),
   };
 }
@@ -37,6 +39,17 @@ export function withStatusPlacements(
   remoteAgents: readonly StatusRemoteAgent[],
 ): ProjectStatus {
   const agents = remoteAgents.filter((agent) => status.agents?.includes(agent.threadId));
+  const working = remoteAgents.some(
+    (agent) =>
+      agent.state === "open" &&
+      !agent.unreachableSince &&
+      (agent.phase === "starting" || agent.phase === "running") &&
+      (status.agents?.includes(agent.threadId) ||
+        (agent.createdByThreadId && status.agents?.includes(agent.createdByThreadId))),
+  );
+  if (working && status.state === "queued" && status.kind !== "waiting") {
+    return { ...status, state: "working", kind: "in-progress", remoteAgents: agents };
+  }
   if (agents.length) return { ...status, remoteAgents: agents };
   if (!status.remoteAgents) return status;
   const { remoteAgents: _, ...row } = status;
