@@ -686,7 +686,7 @@ const makeOrchestrationEngine = Effect.gen(function* () {
           new OrchestrationCommandInvariantError({
             commandType: "project.status.set",
             detail: revision
-              ? "Cannot verify this result. The Status revision, assignment or active delivery changed. Preserve the current row and reconcile the original assignment."
+              ? "Cannot verify this result. The Status revision, assignment or active delivery changed, or no assignment was recorded when this manager was linked to the line. Preserve the current row and reconcile the original assignment. If the question still stands, ask it in a turn the user started."
               : "Cannot verify this result against the current request and unchanged Status row. Check the assignment, delivery receipt, linked machine and row history. Leave newer edits and outstanding approvals in place.",
           });
         if (typeof statusGuard === "string")

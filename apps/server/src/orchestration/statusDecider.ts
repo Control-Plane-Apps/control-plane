@@ -20,6 +20,7 @@ import {
   PROJECT_STATUS_WHY_MAX,
   agentManagerRole,
   isAssistantChannel,
+  type OrchestrationEvent,
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type OrchestrationThread,
@@ -1055,11 +1056,16 @@ export function withoutLapsedOptIns(
   });
 }
 
-/** The marker with one record written (in place, or appended) or removed (`null`). */
+/** Rewording by the retired status model and hiding on a timer are not edits a writer must have read. */
+const isAutomaticStatusEvent = (commandId: string | null) =>
+  /^status-(?:model|expire):/.test(commandId ?? "");
+
+/** The marker with one record written (in place, or appended) or removed (`null`) by `event`. */
 export function withStatus(
   assistant: ProjectAssistant,
   statusId: string,
   status: ProjectStatus | null,
+  event: Pick<OrchestrationEvent, "eventId" | "commandId">,
 ): ProjectAssistant {
   const stored = assistant.statuses ?? [];
   const normalized = status && withStatusKind(status);
@@ -1069,7 +1075,12 @@ export function withStatus(
       : stored.some((entry) => entry.id === statusId)
         ? stored.map((entry) => (entry.id === statusId ? normalized : entry))
         : [...stored, normalized];
-  const { statuses: _statuses, ...marker } = assistant;
+  const { statuses: _statuses, statusEvents, ...marker } = assistant;
+  const { [statusId]: prior, ...events } = statusEvents ?? {};
+  if (normalized !== null) {
+    const edit = isAutomaticStatusEvent(event.commandId) ? prior?.edit : event.eventId;
+    events[statusId] = { last: event.eventId, ...(edit ? { edit } : {}) };
+  }
   const removedStatusVersion =
     normalized === null
       ? latestVersion(
@@ -1080,6 +1091,7 @@ export function withStatus(
   return {
     ...marker,
     ...(removedStatusVersion ? { removedStatusVersion } : {}),
+    ...(Object.keys(events).length ? { statusEvents: events } : {}),
     ...(next.length ? { statuses: next } : {}),
   };
 }

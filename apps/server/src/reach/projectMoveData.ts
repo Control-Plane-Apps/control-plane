@@ -9,6 +9,7 @@ import {
   ProjectMoveBundle,
   HistoricalOrchestrationEvent,
   type ChatAttachment,
+  type ProjectAssistant,
 } from "@cp/contracts";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -298,6 +299,13 @@ async function finishAttachments(directory: string, cleanup: boolean) {
 }
 
 export type ProjectMoveSnapshot = MoveManifest;
+
+// A board's own events do not move, so their ids mean nothing on the other
+// machine, and an older one that drops the field would compute another digest.
+function withoutStatusEvents(assistant: ProjectAssistant): ProjectAssistant {
+  const { statusEvents: _events, ...rest } = assistant;
+  return rest;
+}
 
 export const projectMoveDigest = (bundle: MoveManifest) =>
   hash({
@@ -661,7 +669,10 @@ export const makeProjectMoveData = Effect.gen(function* () {
         orderKey,
         scripts,
         assistant: project.assistant
-          ? { ...project.assistant, scheduleProjectId: project.assistant.scheduleProjectId ?? id }
+          ? {
+              ...withoutStatusEvents(project.assistant),
+              scheduleProjectId: project.assistant.scheduleProjectId ?? id,
+            }
           : null,
         updatedAt,
       },

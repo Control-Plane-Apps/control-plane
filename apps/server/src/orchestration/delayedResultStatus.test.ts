@@ -34,6 +34,7 @@ import {
   statusStallMessageId,
   taskHandoffDeliveryId,
   CommandId,
+  EnvironmentId,
   EventId,
   ProviderDriverKind,
   type ProviderSession,
@@ -46,6 +47,7 @@ import {
   TurnId,
   type OrchestrationAgentMessageSource,
   type OrchestrationCommand,
+  type OrchestrationReadModel,
   type OrchestrationSessionStatus,
   type RemoteAgentRecord,
   statusLineMessageId,
@@ -70,7 +72,7 @@ import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import { agentDeliveryStartId, agentPushId } from "./agentProtocol.ts";
 import { reportAssignment } from "./assignmentReceipts.ts";
-import { permitsStatusWrite } from "./statusResultGuard.ts";
+import { permitsStatusWrite, statusAssignmentAtWrite } from "./statusResultGuard.ts";
 import { currentHandoffs, recoveryPrefix, recoveryWake } from "./handoffRecovery.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
@@ -786,8 +788,13 @@ for (const variant of [
   "bridge finishing",
   "follow-up",
   "follow-up stale",
+  "follow-up stale, then saved",
+  "follow-up edited",
+  "user turn",
   "follow-up implicit",
   "follow-up relinked",
+  "follow-up saved twice",
+  "follow-up unlinked",
   "child",
   "ABA",
   "recreated",
@@ -809,8 +816,12 @@ for (const variant of [
       variant !== "bridge finishing" &&
       variant !== "direct" &&
       variant !== "follow-up" &&
+      variant !== "follow-up edited" &&
+      variant !== "user turn" &&
       variant !== "follow-up implicit" &&
       variant !== "follow-up relinked" &&
+      variant !== "follow-up saved twice" &&
+      variant !== "follow-up unlinked" &&
       !child &&
       variant !== "single retry";
     const peer = makeFakePeer({ agentTurns: true });
@@ -932,6 +943,20 @@ for (const variant of [
           },
           id,
         );
+      /** The user's Assistant on another machine edits the line. */
+      const assistantEdit = f.dispatch({
+        type: "project.status.set",
+        commandId: CommandId.make("mcp-status:assistant-edit"),
+        projectId: PROJECT,
+        actorThreadId: A("mini-assistant"),
+        remoteActor: {
+          environmentId: EnvironmentId.make("mini"),
+          label: "Mac mini",
+          threadId: A("mini-assistant"),
+        },
+        change: { kind: "upsert", id: "work", summary: "Reviewed by the Assistant" },
+        createdAt: NOW,
+      });
       const ask = (id: string) =>
         core.set(
           { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
@@ -945,7 +970,15 @@ for (const variant of [
       );
       const initial = Option.getOrThrow(yield* store.get(manager));
       if (variant === "no metadata") yield* store.put({ ...initial, firstMessageAccepted: false });
+      if (variant === "user turn") {
+        yield* f.startTurn(COORDINATOR, M("user-asks"));
+        yield* f.beginTurn(COORDINATOR, T("user-asks"));
+      }
       yield* write("initial");
+      if (variant === "user turn") {
+        yield* write("saved-again", true);
+        yield* f.endTurn(COORDINATOR, T("user-asks"), "");
+      }
       if (variant === "no metadata") yield* store.put(initial);
       if (variant.startsWith("follow-up")) {
         const idle = { ...initial, inFlight: null, lastPhase: "completed" as const };
@@ -962,7 +995,11 @@ for (const variant of [
           });
         }).pipe(Effect.provide(RemoteAgentsLive));
         request = M(Option.getOrThrow(yield* store.get(manager)).inFlight!.messageId);
-        if (variant === "follow-up stale") yield* write("edit", true);
+        if (variant.startsWith("follow-up stale")) yield* assistantEdit;
+        // Saving again after someone else's edit does not bring the assignment back.
+        if (variant === "follow-up stale, then saved") yield* write("edit", true);
+        // The coordinator's own edit keeps the assignment, in any turn.
+        if (variant === "follow-up edited") yield* write("edit", true);
       }
       if (variant === "ambiguous linked")
         yield* core.set(
@@ -1073,10 +1110,32 @@ for (const variant of [
         manager,
         variant === "before append" ||
         variant === "after append edit" ||
-        variant === "follow-up stale"
+        variant === "follow-up stale, then saved" ||
+        variant === "follow-up edited" ||
+        variant === "user turn"
           ? reviewer
           : writer,
       ]);
+      if (
+        variant === "before append" ||
+        variant === "before append ABA" ||
+        variant === "follow-up edited" ||
+        variant === "user turn"
+      ) {
+        // The coordinator's own saves came before the report, so it still counts, once.
+        yield* ask("question");
+        const asked = yield* core.list(PROJECT);
+        assert.strictEqual(asked.statuses[0]?.decision?.question, "Ship?");
+        yield* Effect.flip(
+          core.set(
+            { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+            { id: "work", kind: "your-move", action: "Sign in" },
+            "second-verified",
+          ),
+        );
+        assert.deepStrictEqual(yield* core.list(PROJECT), asked);
+        return;
+      }
       if (delayed) {
         assert.include(
           String(yield* Effect.flip(ask("stale"))),
@@ -1085,7 +1144,11 @@ for (const variant of [
         assert.deepStrictEqual(yield* core.list(PROJECT), before);
         return;
       }
-      if (variant === "follow-up relinked") {
+      if (
+        variant === "follow-up relinked" ||
+        variant === "follow-up saved twice" ||
+        variant === "follow-up unlinked"
+      ) {
         // The report answers the accepted follow-up, not a later or unrelated request.
         const reported = Option.getOrThrow(yield* store.get(manager));
         assert.deepStrictEqual(reported.statusFollowUp, {
@@ -1127,7 +1190,7 @@ for (const variant of [
               },
             }),
           );
-        const link = (id: string, summary: string) =>
+        const link = (id: string, summary: string, linked = [manager, ...workers]) =>
           core.set(
             { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
             {
@@ -1135,11 +1198,18 @@ for (const variant of [
               title: "Review",
               summary,
               kind: "in-progress" as const,
-              agents: [manager, ...workers],
+              agents: linked,
             },
             id,
           );
         yield* link("relinked", "Workers verify the review.");
+        // Routine saves later in the turn keep the assignment only while the
+        // manager stays linked. Linking it again does not bring it back.
+        if (variant === "follow-up saved twice") yield* link("saved-again", "Two workers verify.");
+        if (variant === "follow-up unlinked") {
+          yield* link("unlinked", "Two workers verify.", workers);
+          yield* link("linked-again", "Workers verify the review.");
+        }
         assert.deepStrictEqual((yield* core.list(PROJECT)).statuses[0]?.agents, [
           manager,
           ...workers,
@@ -1222,6 +1292,26 @@ for (const variant of [
         peer.threads.set(manager, { ...shell, hasPendingApprovals: true });
         yield* Effect.flip(ask(f.nextId("approval")));
         peer.threads.set(manager, shell);
+
+        if (variant === "follow-up unlinked") {
+          assert.include(String(yield* Effect.flip(ask("question"))), "Cannot verify this result");
+          return;
+        }
+        if (variant === "follow-up saved twice") {
+          yield* ask("question");
+          const asked = yield* core.list(PROJECT);
+          assert.strictEqual(asked.statuses[0]?.decision?.question, "Ship?");
+          // The report is spent, so it cannot carry a second verified write.
+          yield* Effect.flip(
+            core.set(
+              { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+              { id: "work", kind: "your-move", action: "Sign in" },
+              "second-verified",
+            ),
+          );
+          assert.deepStrictEqual(yield* core.list(PROJECT), asked);
+          return;
+        }
 
         yield* core.set(
           { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
@@ -1946,6 +2036,7 @@ describe("Status writes in turns the server starts", () => {
   const check = (
     f: Turns,
     change: Extract<OrchestrationCommand, { type: "project.status.set" }>["change"],
+    alter = (model: OrchestrationReadModel) => model,
   ) =>
     Effect.gen(function* () {
       const run: Array<readonly [string, ReadonlyArray<unknown>]> = [];
@@ -1957,7 +2048,7 @@ describe("Status writes in turns the server starts", () => {
           return statement;
         },
       });
-      const model = yield* (yield* ProjectionSnapshotQuery).getCommandReadModel();
+      const model = alter(yield* (yield* ProjectionSnapshotQuery).getCommandReadModel());
       const answer = yield* permitsStatusWrite(
         recording,
         model,
@@ -2144,6 +2235,144 @@ describe("Status writes in turns the server starts", () => {
           createdAt: NOW,
         });
         yield* f.set("plan");
+      }),
+    );
+
+  /** Status events of another row. Only the 550 newest can be read without failing. */
+  const otherEdits = (f: Turns, author: string | null = null) =>
+    f.sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<600)
+      INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,
+        occurred_at,command_id,actor_kind,payload_json,metadata_json)
+      SELECT 'other'||i,'project',${PROJECT},(SELECT max(stream_version) FROM orchestration_events
+          WHERE aggregate_kind='project' AND stream_id=${PROJECT})+i,
+        'project.status-updated',${NOW},'other:'||i,'server',
+        CASE WHEN i<=50 THEN 'unreadable' ELSE '{"statusId":"other"}' END,
+        CASE WHEN ${author} IS NULL THEN '{}' ELSE json_object('statusAuthor',${author}) END FROM n`;
+  const withoutStatusEvents = (model: OrchestrationReadModel): OrchestrationReadModel => ({
+    ...model,
+    projects: model.projects.map((project) => {
+      if (!project.assistant) return project;
+      const { statusEvents: _events, ...assistant } = project.assistant;
+      return { ...project, assistant };
+    }),
+  });
+
+  test(
+    "reads a fixed number of old Status events, and never takes a missing one for permission",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+      yield* f.set("plan");
+      yield* f.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("marker-again"),
+        projectId: PROJECT,
+        assistant: { coordinatorThreadId: COORDINATOR },
+      });
+      yield* otherEdits(f);
+      yield* f.startTurn(COORDINATOR, PEER_ROOT, PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      const line = (id: string) => ({
+        kind: "upsert" as const,
+        id,
+        title: id,
+        statusKind: "in-progress" as const,
+      });
+      // The board records the row's newest event, however old it is.
+      assert.strictEqual((yield* check(f, line("plan"))).answer, true);
+      assert.strictEqual((yield* check(f, line("brand-new"))).answer, true);
+      // An older version drops the record. The row then has to be read again.
+      assert.include(
+        String((yield* check(f, line("plan"), withoutStatusEvents)).answer),
+        "Read it with cp_status_list",
+      );
+      const [plan] = yield* f.sql<{ at: string }>`
+        SELECT json_extract(assistant_json,'$.statuses[0].updatedAt') AS at
+        FROM projection_projects WHERE project_id=${PROJECT}`;
+      yield* f.set("plan", {}, false, plan!.at);
+      // Without its message, the turn cannot show a new id was not removed since.
+      yield* f.sql`UPDATE orchestration_events SET command_id='lost'
+        WHERE event_type='thread.message-sent' AND stream_id=${COORDINATOR}`;
+      assert.include(
+        String((yield* check(f, line("brand-new"))).answer),
+        "Too much changed on this board",
+      );
+    }),
+  );
+
+  test(
+    "saves a new row without the turn's message while the whole board history is in reach",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+      yield* f.set("plan");
+      yield* f.startTurn(COORDINATOR, PEER_ROOT, PEER);
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.sql`UPDATE orchestration_events SET command_id='lost'
+        WHERE event_type='thread.message-sent' AND stream_id=${COORDINATOR}`;
+      const change = { kind: "upsert" as const, id: "brand-new", title: "New" };
+      assert.strictEqual((yield* check(f, change)).answer, true);
+    }),
+  );
+
+  for (const [name, author, created, linked, records] of [
+    [
+      "the manager is newer than the events in reach",
+      "coordinator",
+      "2026-09-28T12:00:01.000Z",
+      false,
+      true,
+    ],
+    ["the manager may have been linked out of reach", "coordinator", NOW, false, false],
+    ["the events in reach carry no server clock", null, "2026-09-28T12:00:01.000Z", false, false],
+    ["the manager was linked in reach", "coordinator", "2026-09-28T12:00:01.000Z", true, false],
+  ] as const)
+    test(
+      `${records ? "records" : "records no"} first link evidence on a long board when ${name}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        const manager = makeRecord({
+          createdAt: created,
+          homeProjectId: PROJECT,
+          manager: true,
+          firstMessageId: "first",
+          firstMessageAccepted: true,
+          inFlight: {
+            messageId: "first",
+            replyTo: COORDINATOR,
+            sentAt: NOW,
+            baselineTurnId: null,
+            suppressed: false,
+          },
+        });
+        yield* otherEdits(f, author);
+        if (linked)
+          yield* f.sql`UPDATE orchestration_events SET payload_json=json_object('statusId','earlier',
+            'status',json_object('agents',json_array(${manager.threadId}))) WHERE event_id='other600'`;
+        const agents = [ThreadId.make(manager.threadId)];
+        const assignment = yield* statusAssignmentAtWrite(
+          f.sql,
+          yield* (yield* ProjectionSnapshotQuery).getCommandReadModel(),
+          {
+            type: "project.status.set",
+            actorThreadId: COORDINATOR,
+            projectId: PROJECT,
+            commandId: CommandId.make("link"),
+            createdAt: NOW,
+            change: { kind: "upsert", id: "work", title: "Work", agents },
+          },
+          {
+            id: "work",
+            title: "Work",
+            kind: "in-progress",
+            state: "working",
+            agents,
+            createdAt: NOW,
+            updatedAt: NOW,
+          },
+          [manager],
+        );
+        assert.strictEqual(assignment?.manager, records ? manager.threadId : undefined);
       }),
     );
 
@@ -2490,14 +2719,13 @@ describe("Status writes in turns the server starts", () => {
         f.sql`UPDATE orchestration_events SET metadata_json=${metadata}
           WHERE command_id=${commandId}`;
       // The Assistant's edit carries no text, so only its author tells it apart.
+      yield* f.set("plan");
       yield* f.finish("plan", "done");
       const [edit] = yield* f.sql<{ id: string; author: string }>`
         SELECT command_id AS id, json_extract(metadata_json,'$.statusAuthor') AS author
         FROM orchestration_events
         WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
       assert.strictEqual(edit!.author, COORDINATOR);
-      yield* f.set("plan");
-      yield* f.finish("plan", "done");
       yield* other(edit!.id, '{"statusAuthor":"assistant-thread"}');
       yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
       const { updatedAt } = yield* f.row;

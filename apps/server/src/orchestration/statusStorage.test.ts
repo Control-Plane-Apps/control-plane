@@ -1,5 +1,6 @@
 import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
+  EventId,
   CommandId,
   EnvironmentId,
   isStatusProgress,
@@ -114,6 +115,7 @@ it.effect(
         { coordinatorThreadId: threadId, statuses: [status] },
         status.id,
         payload.status,
+        { eventId: EventId.make("answered"), commandId: null },
       );
       const partial = marker.statuses![0]!;
       expect(partial.decision?.question).toBe("Archive?");
@@ -357,4 +359,25 @@ it("filters old diagnostics on both card surfaces without losing authored progre
   expect(
     statusDisplayUpdates(status, [{ text: "Receipt received.", at: now, actor: "coordinator" }]),
   ).toEqual([{ text: status.summary, at: status.updatedAt }]);
+});
+
+it("records each row's newest event and newest edit until the row is removed", () => {
+  const status = create();
+  const write = (eventId: string, command: string, removed = false) =>
+    [
+      removed ? null : status,
+      { eventId: EventId.make(eventId), commandId: CommandId.make(command) },
+    ] as const;
+  let marker = withStatus(
+    { coordinatorThreadId: threadId },
+    "ship",
+    ...write("e1", "mcp-status:1"),
+  );
+  marker = withStatus(marker, "ship", ...write("e2", "status-model:ship"));
+  marker = withStatus(marker, "ship", ...write("e3", "status-expire:ship"));
+  // Automatic writes are newer events, but nothing a writer must have read.
+  expect(marker.statusEvents).toEqual({ ship: { last: "e3", edit: "e1" } });
+  marker = withStatus(marker, "ship", ...write("e4", "user"));
+  expect(marker.statusEvents).toEqual({ ship: { last: "e4", edit: "e4" } });
+  expect(withStatus(marker, "ship", ...write("e5", "remove", true)).statusEvents).toBeUndefined();
 });
