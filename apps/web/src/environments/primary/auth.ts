@@ -196,6 +196,23 @@ export async function requestSessionState(): Promise<AuthSessionState> {
   }
 }
 
+const SESSION_CHECK_TIMEOUT_MS = 5_000;
+
+/**
+ * Asks the server once whether this browser is still signed in, which also
+ * renews its cookie. Answers true when the server cannot be reached or fails:
+ * only a definite "no" means the sign-in ended.
+ */
+export function hasPrimarySession(): Promise<boolean> {
+  return runPrimaryHttp(
+    PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.auth.session({ headers: {} })),
+      Effect.map((session) => session.authenticated),
+      Effect.timeout(SESSION_CHECK_TIMEOUT_MS),
+    ),
+  ).catch(() => true);
+}
+
 function readHttpApiStatus(error: unknown): number | null {
   if (isEnvironmentHttpCommonError(error)) {
     return readEnvironmentHttpErrorStatus(error);

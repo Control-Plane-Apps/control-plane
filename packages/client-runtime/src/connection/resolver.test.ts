@@ -26,6 +26,7 @@ import {
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
   BearerConnectionTarget,
+  ConnectionBlockedError,
   ConnectionTransientError,
   PrimaryConnectionTarget,
   RelayConnectionTarget,
@@ -80,6 +81,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly authorizeBearer?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"];
   readonly authorizeDpop?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeDpop"];
   readonly primaryBearerToken?: string;
+  readonly primaryHasSession?: Effect.Effect<boolean>;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
   readonly descriptorProtocolVersion?: number | null | undefined;
   readonly onDescriptorFetch?: (url: string) => void;
@@ -174,6 +176,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
       ClientCapabilities.PrimaryEnvironmentAuth,
       ClientCapabilities.PrimaryEnvironmentAuth.of({
         bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
+        ...(options?.primaryHasSession ? { hasSession: options.primaryHasSession } : {}),
       }),
     ),
     Layer.succeed(
@@ -313,6 +316,73 @@ describe("ConnectionResolver", () => {
         (yield* broker.prepare(catalogEntry(target, Option.some(profile)))).socketUrl,
       ).toContain("wsTicket=ticket");
       expect(yield* Ref.get(bearerInputs)).toEqual([{ token: "secret-bearer", method: "direct" }]);
+    }),
+  );
+
+  for (const [name, connectionId, reason, expected] of [
+    ["a paired device", `bearer:${ENVIRONMENT_ID}`, "authentication", "sign-in-ended"],
+    ["a desktop-local backend", "local:wsl", "authentication", "authentication"],
+    ["missing permission", `bearer:${ENVIRONMENT_ID}`, "permission", "permission"],
+  ] as const) {
+    it.effect(`reports a refused bearer token as ${expected} for ${name}`, () =>
+      Effect.gen(function* () {
+        const brokerLayer = yield* makeDependencies({
+          credentials: [[connectionId, new BearerConnectionCredential({ token: "old" })]],
+          authorizeBearer: () =>
+            Effect.fail(new ConnectionBlockedError({ reason, detail: "Refused", traceId: "t-1" })),
+        });
+        const broker = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.provide(brokerLayer),
+        );
+        const error = yield* Effect.flip(
+          broker.prepare(
+            catalogEntry(
+              new BearerConnectionTarget({
+                environmentId: ENVIRONMENT_ID,
+                label: "Mini",
+                connectionId,
+              }),
+              Option.some(
+                new BearerConnectionProfile({
+                  connectionId,
+                  environmentId: ENVIRONMENT_ID,
+                  label: "Mini",
+                  ...ENDPOINT,
+                }),
+              ),
+            ),
+          ),
+        );
+        expect(error).toMatchObject({ reason: expected, traceId: "t-1" });
+      }),
+    );
+  }
+
+  it.effect("checks the browser's sign-in only when reconnecting to the primary", () =>
+    Effect.gen(function* () {
+      const signedIn = yield* Ref.make(true);
+      const checks = yield* Ref.make(0);
+      const brokerLayer = yield* makeDependencies({
+        primaryHasSession: Ref.update(checks, (count) => count + 1).pipe(
+          Effect.andThen(Ref.get(signedIn)),
+        ),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(brokerLayer));
+      const entry = catalogEntry(
+        new PrimaryConnectionTarget({
+          environmentId: ENVIRONMENT_ID,
+          label: "Primary",
+          httpBaseUrl: "http://127.0.0.1:3777",
+          wsBaseUrl: "ws://127.0.0.1:3777",
+        }),
+      );
+
+      yield* broker.prepare(entry);
+      expect(yield* Ref.get(checks)).toBe(0);
+      yield* broker.prepare(entry);
+      expect(yield* Ref.get(checks)).toBe(1);
+      yield* Ref.set(signedIn, false);
+      expect(yield* Effect.flip(broker.prepare(entry))).toMatchObject({ reason: "sign-in-ended" });
     }),
   );
 

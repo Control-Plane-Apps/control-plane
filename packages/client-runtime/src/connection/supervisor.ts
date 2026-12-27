@@ -766,10 +766,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
       const droppedStableSession = outcome.established && outcome.stable;
       if (outcome.established) {
         generation = nextGeneration;
-        if (outcome.stable) {
-          resetRetryLadder();
-          latestFailure = null;
-        }
+        latestFailure = null;
+        if (outcome.stable) resetRetryLadder();
       }
       if (outcome._tag === "Interrupted") {
         if (outcome.resetRetry) {

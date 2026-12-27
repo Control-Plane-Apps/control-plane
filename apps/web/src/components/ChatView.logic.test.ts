@@ -966,6 +966,14 @@ describe("resolveChatConnectionNotice", () => {
     ).toEqual({ kind: "unreachable", text: "Can’t reach this machine" });
     expect(
       resolveChatConnectionNotice({
+        phase: "error",
+        signInEnded: true,
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Your sign-in has ended" });
+    expect(
+      resolveChatConnectionNotice({
         phase: "unsupported",
         machineLabel: "Office-1",
         reconnectGraceElapsed: false,

@@ -2347,7 +2347,11 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
         const body = yield* responseJsonEffect<{ readonly authenticated: boolean }>(response);
 
         assert.equal(body.authenticated, true);
-        assert.isUndefined(response.headers["set-cookie"]);
+        // A cookie session gets its own cookie back; the stale one is never carried over.
+        assert.equal(
+          response.headers["set-cookie"]?.split(";")[0],
+          source === "cookie" ? sessionCookie : undefined,
+        );
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 
@@ -4918,6 +4922,87 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
       assert.equal(revokeResponse.status, 200);
       assert.equal(pairedClientPairingResponse.status, 401);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("closes a paired device's open socket when it is revoked", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({}),
+      });
+      const { credential } = (yield* pairing.json) as { readonly credential: string };
+      const { body: access } = yield* exchangeAccessToken(credential, {
+        scope: AuthStandardClientScopes.join(" "),
+        clientMetadata: { label: "Test phone", deviceType: "mobile" },
+      });
+      const authorization = `Bearer ${access.access_token ?? ""}`;
+      const ticketResponse = yield* HttpClient.post("/api/auth/websocket-ticket", {
+        headers: { authorization },
+      });
+      const { ticket } = (yield* ticketResponse.json) as { readonly ticket: string };
+      const wsUrl = `${yield* getWsServerUrl("/ws", { authenticated: false })}?wsTicket=${encodeURIComponent(ticket)}`;
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(() => new WebSocket(wsUrl)),
+        (open) => Effect.sync(() => open.close()),
+      );
+      const closed = yield* Effect.callback<void>((resume) => {
+        socket.addEventListener("close", () => resume(Effect.void), { once: true });
+      }).pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Effect.callback<void>((resume) => {
+        socket.addEventListener("open", () => resume(Effect.void), { once: true });
+      });
+
+      const clientsResponse = yield* HttpClient.get("/api/auth/clients", {
+        headers: { cookie: ownerCookie },
+      });
+      const clients = (yield* clientsResponse.json) as ReadonlyArray<{
+        readonly sessionId: string;
+        readonly client: { readonly label?: string };
+      }>;
+      const phone = clients.find((entry) => entry.client.label === "Test phone");
+      const revoked = yield* HttpClient.post("/api/auth/clients/revoke", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({ sessionId: phone?.sessionId }),
+      });
+      assert.equal(revoked.status, 200);
+      yield* Fiber.join(closed);
+
+      const refused = yield* HttpClient.post("/api/auth/websocket-ticket", {
+        headers: { authorization },
+      });
+      assert.equal(refused.status, 401);
+    }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("lets the browser keep a paired session's cookie as long as the session", () =>
+    Effect.gen(function* () {
+      yield* buildAppUnderTest({ config: { host: "0.0.0.0" } });
+      const ownerCookie = yield* getAuthenticatedSessionCookieHeader();
+      const pairing = yield* HttpClient.post("/api/auth/pairing-token", {
+        headers: { cookie: ownerCookie },
+        body: yield* HttpBody.json({}),
+      });
+      const { credential } = (yield* pairing.json) as { readonly credential: string };
+      const paired = yield* bootstrapBrowserSession(credential);
+      const cookie = (paired.cookie ?? "").split(";")[0]!;
+
+      const sessionUrl = yield* getHttpServerUrl("/api/auth/session");
+      const response = yield* fetchEffect(sessionUrl, { headers: { cookie } });
+      const body = yield* responseJsonEffect<{ readonly expiresAt: string }>(response);
+      const renewed = response.headers["set-cookie"] ?? "";
+      assert.equal(renewed.split(";")[0], cookie);
+      assert.include(
+        renewed,
+        `Expires=${DateTime.toDateUtc(DateTime.makeUnsafe(body.expiresAt)).toUTCString()}`,
+      );
+      assert.include(renewed, "HttpOnly");
+
+      // A signed-out browser is never handed its cookie back.
+      const signedOut = yield* fetchEffect(sessionUrl, { headers: { cookie: `${cookie}x` } });
+      assert.isUndefined(signedOut.headers["set-cookie"]);
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

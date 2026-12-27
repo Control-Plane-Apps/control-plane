@@ -28,6 +28,8 @@ export function connectionFloatingStatus(input: {
   readonly connectionError: string | null;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly environmentLabel: string | null;
+  readonly signInEnded?: boolean;
+  /** Runs on tap: reconnects, or opens pairing when the sign-in ended. */
   readonly onReconnect: () => void;
 }): FloatingWorkingStatus | null {
   const environmentLabel = input.environmentLabel ?? "Environment";
@@ -55,6 +57,7 @@ export function connectionFloatingStatus(input: {
     case "unsupported":
       return unavailable("Client not supported");
     case "error":
+      if (input.signInEnded) return unavailable("Sign-in ended. Pair again");
       return unavailable(
         input.connectionError
           ? `Failed to connect to ${environmentLabel}: ${input.connectionError}`
