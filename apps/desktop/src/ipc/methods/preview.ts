@@ -8,6 +8,7 @@ import {
   DesktopPreviewAutomationStatusSchema,
   DesktopPreviewAutomationTypeInputSchema,
   DesktopPreviewAutomationWaitForInputSchema,
+  DesktopPreviewAwaitTurnInputSchema,
   DesktopPreviewConfigInputSchema,
   DesktopPreviewNavigateInputSchema,
   DesktopPreviewRecordingArtifactSchema,
@@ -493,6 +494,26 @@ export const automationWaitFor = makePreviewIpcMethod({
   }),
 });
 
+export const automationAwaitTurn = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_AUTOMATION_AWAIT_TURN_CHANNEL,
+  payload: DesktopPreviewAwaitTurnInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.automationAwaitTurn")(function* ({ tabId, input }) {
+    const manager = yield* PreviewManager.PreviewManager;
+    yield* manager.awaitAgentTurn(tabId, input.operation, input.timeoutMs);
+  }),
+});
+
+export const automationLetAgentContinue = makePreviewIpcMethod({
+  channel: IpcChannels.PREVIEW_AUTOMATION_LET_CONTINUE_CHANNEL,
+  payload: DesktopPreviewTabInputSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.preview.automationLetAgentContinue")(function* ({ tabId }) {
+    const manager = yield* PreviewManager.PreviewManager;
+    yield* manager.letAgentContinue(tabId);
+  }),
+});
+
 export const saveRecording = makePreviewIpcMethod({
   channel: IpcChannels.PREVIEW_RECORDING_SAVE_CHANNEL,
   payload: DesktopPreviewRecordingSaveInputSchema,
@@ -537,6 +558,8 @@ export const methods = [
   automationScroll,
   automationEvaluate,
   automationWaitFor,
+  automationAwaitTurn,
+  automationLetAgentContinue,
   startRecording,
   stopRecording,
   saveRecording,

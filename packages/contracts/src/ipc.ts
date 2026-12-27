@@ -68,6 +68,7 @@ import {
   PreviewAutomationEvaluateInput,
   PreviewAutomationHost,
   PreviewAutomationHostFocus,
+  PreviewAutomationOperation,
   PreviewAutomationPressInput,
   PreviewAutomationResponse,
   PreviewAutomationScrollInput,
@@ -89,7 +90,7 @@ import type {
   OrchestrationThreadStreamItem,
 } from "./orchestration.ts";
 import { SnapShotSource } from "./orchestration.ts";
-import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { BrowserProfileId } from "./browserProfile.ts";
 import type {
   BrowserBookmarkImportInput,
@@ -721,6 +722,11 @@ export interface DesktopPreviewTabState {
    */
   audible: boolean;
   controller: "human" | "agent" | "none";
+  /**
+   * Set while agent actions wait for the person using this tab. "secret" means
+   * a password or one-time code field has focus, so agents cannot look either.
+   */
+  agentHold?: "input" | "secret";
   favicon?: DesktopPreviewFavicon;
   updatedAt: string;
 }
@@ -1199,6 +1205,17 @@ export const DesktopPreviewAutomationEvaluateInputSchema = Schema.Struct({
   input: PreviewAutomationEvaluateInput,
 });
 
+export const DesktopPreviewAwaitTurnInput = Schema.Struct({
+  operation: PreviewAutomationOperation,
+  timeoutMs: NonNegativeInt,
+});
+export type DesktopPreviewAwaitTurnInput = typeof DesktopPreviewAwaitTurnInput.Type;
+
+export const DesktopPreviewAwaitTurnInputSchema = Schema.Struct({
+  tabId: DesktopPreviewTabIdSchema,
+  input: DesktopPreviewAwaitTurnInput,
+});
+
 export const DesktopPreviewAutomationWaitForInputSchema = Schema.Struct({
   tabId: DesktopPreviewTabIdSchema,
   input: PreviewAutomationWaitForInput,
@@ -1469,6 +1486,10 @@ export interface DesktopPreviewBridge {
     scroll: (tabId: string, input: PreviewAutomationScrollInput) => Promise<void>;
     evaluate: (tabId: string, input: PreviewAutomationEvaluateInput) => Promise<unknown>;
     waitFor: (tabId: string, input: PreviewAutomationWaitForInput) => Promise<void>;
+    /** Resolves once no person is using the tab. Rejects when `timeoutMs` runs out. */
+    awaitTurn: (tabId: string, input: DesktopPreviewAwaitTurnInput) => Promise<void>;
+    /** Ends the wait early, until the person uses the tab again. */
+    letAgentContinue: (tabId: string) => Promise<void>;
   };
   onStateChange: (listener: (tabId: string, state: DesktopPreviewTabState) => void) => () => void;
   onPointerEvent: (listener: (event: DesktopPreviewPointerEvent) => void) => () => void;

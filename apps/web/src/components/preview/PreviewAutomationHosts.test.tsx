@@ -49,6 +49,9 @@ const mocks = vi.hoisted(() => ({
     >(),
   focus: vi.fn<() => Promise<AtomCommandResult<void, Error>>>(),
   bridgeStatus: vi.fn(async () => ({ available: true })),
+  bridgeAwaitTurn: vi.fn<
+    (tabId: string, input: { operation: string; timeoutMs: number }) => Promise<void>
+  >(async () => undefined),
 }));
 
 vi.mock("~/localApi", () => ({
@@ -75,7 +78,12 @@ vi.mock("~/state/use-atom-query-runner", () => ({
   useAtomQueryRunner: () => mocks.list,
 }));
 vi.mock("./previewBridge", () => ({
-  previewBridge: { automation: { status: mocks.bridgeStatus } },
+  previewBridge: {
+    automation: {
+      status: mocks.bridgeStatus,
+      awaitTurn: mocks.bridgeAwaitTurn,
+    },
+  },
 }));
 
 const environmentId = EnvironmentId.make("automation-environment");
@@ -504,5 +512,25 @@ describe("PreviewAutomationHosts resize", () => {
     // Once the user hides the tab, the agent's size takes over.
     setBrowserViewportShownInPanel(runtimeTabId, false);
     expect(agentBrowserViewportApplies(runtimeTabId)).toBe(true);
+  });
+
+  it("leaves the tab alone and passes on why while a person is using it", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    mocks.bridgeAwaitTurn.mockRejectedValueOnce(
+      new Error("A person is using the browser, so nothing was done (resize)."),
+    );
+
+    const response = await runResize("resize-held");
+
+    expect(mocks.bridgeAwaitTurn).toHaveBeenCalledExactlyOnceWith(runtimeTabId, {
+      operation: "resize",
+      timeoutMs: expect.any(Number),
+    });
+    const waited = mocks.bridgeAwaitTurn.mock.calls[0]![1].timeoutMs;
+    expect(waited).toBeGreaterThan(0);
+    expect(waited).toBeLessThan(2_000);
+    expect(response).toMatchObject({ ok: false });
+    expect(JSON.stringify(response)).toContain("nothing was done");
+    expect(readAgentBrowserViewport(runtimeTabId)).toBeNull();
   });
 });
