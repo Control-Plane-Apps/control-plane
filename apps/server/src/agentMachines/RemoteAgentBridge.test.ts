@@ -2102,6 +2102,104 @@ describe("RemoteAgentBridge delivery", () => {
     );
   }
 
+  // Each failed poll starts the wait for a start again, but not without end.
+  for (const requiredModel of [undefined, "claude-opus-5-6"])
+    for (const status of ["error", "stopped"] as const)
+      for (const [link, end, from, to] of [
+        ["fails every 3 minutes", "leaves nothing", 2, 3],
+        ["fails every minute", "leaves nothing", 10, 11],
+        ["fails every minute", "runs after 5 minutes", 7, 8],
+        // The machine may have restarted, so it gets its full time again.
+        ["fails every minute and is down from minute 8 to 11", "leaves nothing", 13, 14],
+      ] as const)
+        it.effect(
+          `ends a request to an agent whose session is ${status}${requiredModel ? " and has a model" : ""}, on a link that ${link}: ${end}`,
+          () => {
+            const h = harness();
+            return h.run(
+              Effect.gen(function* () {
+                const { pollOnce } = yield* RemoteAgentBridge;
+                const store = yield* RemoteAgentStore;
+                const id = request().messageId;
+                const asked = {
+                  id,
+                  role: "user",
+                  text: "Compare plans.",
+                  turnId: null,
+                  source: { kind: "agent", threadId: "coordinator", requiredModel },
+                };
+                const session = {
+                  threadId: ThreadId.make("remote-1"),
+                  status,
+                  providerName: "claudeAgent",
+                  runtimeMode: "approval-required" as const,
+                  activeTurnId: null,
+                  lastError: null,
+                  updatedAt: TEST_NOW,
+                };
+                yield* seed(
+                  h,
+                  {
+                    ...(requiredModel ? { requiredModel } : {}),
+                    inFlight: request({ baselineTurnId: "earlier" }),
+                  },
+                  { latestTurn: completedTurn("earlier"), session, sessionStop: "idle" },
+                );
+                h.peer.details.set("remote-1", { messages: [asked] as never });
+                const every = link === "fails every 3 minutes" ? 60 : 20;
+                let reportedAt: number | null = null;
+                for (let poll = 1; poll <= 20 * 20; poll++) {
+                  yield* TestClock.adjust("3 seconds");
+                  const minute = poll / 20;
+                  h.peer.state.reachable =
+                    link.includes("is down") && minute >= 8 ? minute >= 11 : poll % every !== 0;
+                  if (end === "runs after 5 minutes" && minute === 5.5)
+                    h.peer.threads.set(
+                      "remote-1",
+                      makePeerThread("remote-1", {
+                        latestTurn: {
+                          ...completedTurn("turn-2"),
+                          state: "running",
+                          completedAt: null,
+                        },
+                        session: {
+                          ...session,
+                          status: "running",
+                          activeTurnId: TurnId.make("turn-2"),
+                        },
+                      }),
+                    );
+                  if (end === "runs after 5 minutes" && minute === 7.5) {
+                    h.peer.threads.set(
+                      "remote-1",
+                      makePeerThread("remote-1", {
+                        latestTurn: completedTurn("turn-2"),
+                        session: { ...session, status: "ready" },
+                      }),
+                    );
+                    h.peer.details.set("remote-1", {
+                      messages: [
+                        asked,
+                        { id: "a2", role: "assistant", text: "Plan B wins.", turnId: "turn-2" },
+                      ] as never,
+                    });
+                  }
+                  yield* pollOnce;
+                  if (reportedAt === null && h.pushes().length > 0) reportedAt = minute;
+                }
+                const texts = h.pushes().map((push) => push.message.text);
+                expect(texts).toHaveLength(1);
+                expect(texts[0]).toContain(
+                  end === "leaves nothing" ? "failed to start" : "finished\n\nPlan B wins.",
+                );
+                expect(reportedAt).toBeGreaterThanOrEqual(from);
+                expect(reportedAt).toBeLessThan(to);
+                expect(Option.getOrThrow(yield* store.get("remote-1")).inFlight).toBeNull();
+              }),
+            );
+          },
+        );
+
   // An agent whose last session failed or went to sleep looks the same as one
   // that could not start, until its machine starts the new turn.
   for (const requiredModel of [undefined, "claude-opus-5-6"])

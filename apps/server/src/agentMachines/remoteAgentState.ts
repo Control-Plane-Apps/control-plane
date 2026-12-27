@@ -115,6 +115,9 @@ export const REMOTE_START_GRACE_MS = 15_000;
  */
 export const UNRECORDED_START_FAILURE_MS = 2 * 60_000;
 
+/** The most it waits in all while short link failures keep starting that time again. */
+export const UNRECORDED_START_LIMIT_MS = 10 * 60_000;
+
 /** How long a repeated request waits for a turn that the peer's thread no longer shows. */
 export const REPEATED_REQUEST_GRACE_MS = 2 * 60_000;
 

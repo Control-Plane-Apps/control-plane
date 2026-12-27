@@ -81,6 +81,7 @@ import {
   isThreadBusy,
   judgeRequest,
   UNRECORDED_START_FAILURE_MS,
+  UNRECORDED_START_LIMIT_MS,
   remotePhase,
   remoteResultText,
   resumedResult,
@@ -616,8 +617,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
 
   // Start the grace period at the first missed read, even for a long-running turn.
   const detailWaits = new Map<string, { since: number; notified: boolean; cursor?: string }>();
-  /** By agent: since when its request looks as if it failed to start, with nothing recorded. */
-  const startWaits = new Map<string, { messageId: string; since: number }>();
+  /**
+   * By agent: since when its request looks as if it failed to start, with nothing recorded.
+   * `since` begins again at the first answer after a failed poll, `first` only after an outage.
+   */
+  const startWaits = new Map<string, { messageId: string; first: number; since: number | null }>();
 
   const finishRequest = Effect.fn("RemoteAgentBridge.finishRequest")(function* (
     record: RemoteAgentRecord,
@@ -1647,7 +1651,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       nextPollAt.set(machineId, now + wait);
       for (const record of records) {
         // It may come back from a restart, with the request still to start.
-        startWaits.delete(record.threadId);
+        const wait = startWaits.get(record.threadId);
+        if (wait) wait.since = null;
+        if (
+          record.unreachableSince &&
+          now - toMs(record.unreachableSince) >= REMOTE_AGENT_OUTAGE_GRACE_MS
+        )
+          startWaits.delete(record.threadId);
         if (record.handoff || record.stoppingAt) continue;
         yield* Effect.yieldNow;
         const outageConfirmed = (current: RemoteAgentRecord) =>
@@ -1835,9 +1845,11 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         verdict.startFailure &&
         !request?.suppressed &&
         !request?.noResult;
+      const startWait = startWaits.get(record.threadId);
       if (!unstarted || !request) startWaits.delete(record.threadId);
-      else if (startWaits.get(record.threadId)?.messageId !== request.messageId)
-        startWaits.set(record.threadId, { messageId: request.messageId, since: now });
+      else if (startWait?.messageId !== request.messageId)
+        startWaits.set(record.threadId, { messageId: request.messageId, first: now, since: now });
+      else startWait.since ??= now;
       // The shell just answered, so the machine is reachable. A reply that cannot
       // be verified yet stays in flight and is reported to the recipient by
       // finishRequest; it must not read as "stale", which every client shows as Offline.
@@ -1890,8 +1902,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               (!verdict.startFailure || current.inFlight.suppressed || current.inFlight.noResult)
             )
               return yield* finishRequest(current, thread, verdict);
-            const since = startWaits.get(current.threadId)?.since ?? now;
-            const expired = now - since >= UNRECORDED_START_FAILURE_MS;
+            const wait = startWaits.get(current.threadId);
+            const expired =
+              now - (wait?.since ?? now) >= UNRECORDED_START_FAILURE_MS ||
+              now - (wait?.first ?? now) >= UNRECORDED_START_LIMIT_MS;
             const detail = Option.getOrNull(
               yield* machines
                 .thread(current.machineId, current.threadId, 2)
