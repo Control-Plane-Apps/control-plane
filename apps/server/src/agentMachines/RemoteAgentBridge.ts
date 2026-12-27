@@ -900,6 +900,90 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }));
   });
 
+  /**
+   * Tells the launcher once that a start got no answer in time. The record stays
+   * pending, so a thread or first message that shows up later is still adopted by
+   * `recoverStart` and its result follows. Records from before `startUnconfirmedAt`
+   * existed stay silent.
+   */
+  const reportUnconfirmedStart = Effect.fn("RemoteAgentBridge.reportUnconfirmedStart")(function* (
+    record: RemoteAgentRecord,
+    waitMs = PENDING_LIMIT_MS,
+  ) {
+    const since = record.startUnconfirmedAt;
+    if (since === undefined || (yield* nowMs) - toMs(since) < waitMs) return;
+    const route = yield* resolveRecipient(record, record.creatorThreadId, false, true);
+    if (!route) return;
+    const createdAt = yield* nowIso;
+    const pushId = `${agentPushId(record.threadId, record.firstMessageId ?? "start")}:${record.machineId}@${peerCreatedAt(record)}:start-unconfirmed`;
+    const title = `${record.title} (on ${record.machineLabel})`;
+    const text = `Launch of agent "${title}" (threadId ${record.threadId}) is not confirmed. Control Plane does not know whether it started. Check ${record.machineLabel} before launching it again, or the same work may run twice. If it did start, you can still use it and its result will still arrive.`;
+    const replyPath = [ThreadId.make(record.threadId)];
+    const holds = store.get(record.threadId).pipe(
+      Effect.map((found) => {
+        const current = Option.getOrNull(found);
+        return (
+          current !== null &&
+          samePlacement(current, record) &&
+          current.state === "pending" &&
+          current.startUnconfirmedAt === since &&
+          !current.stoppingAt &&
+          !current.waitId &&
+          !current.handoff &&
+          !current.preservedMoveWaitId
+        );
+      }),
+    );
+    const reported = update(record, (current) =>
+      current.startUnconfirmedAt === since ? Struct.omit(current, ["startUnconfirmedAt"]) : current,
+    );
+    if (route.manager && !managerResultBlocked(route.manager, pushId)) {
+      const queued = yield* queueManagerResult(store, engine, route.manager, {
+        pushId,
+        condition: { threadId: record.threadId, holds },
+        replyPath,
+        sender: { id: record.threadId, title },
+        text,
+        createdAt,
+      });
+      if (queued) yield* reported;
+      return;
+    }
+    yield* withRemoteAgentLock(
+      record.threadId,
+      Effect.gen(function* () {
+        if (!(yield* holds)) return;
+        yield* engine.dispatch({
+          type: "thread.message.user.append",
+          commandId: CommandId.make(pushId),
+          threadId: route.target,
+          message: {
+            messageId: MessageId.make(pushId),
+            text,
+            attachments: [],
+            source: {
+              kind: "agent",
+              threadId: ThreadId.make(record.threadId),
+              threadTitle: title,
+              replyPath,
+            },
+          },
+          createdAt,
+        });
+        yield* reported;
+        yield* reactor.enqueueProject(route.project.id);
+      }),
+    ).pipe(
+      Effect.catchIf(isOrchestrationCommandRejection, (error) =>
+        Effect.logWarning("unconfirmed launch not reported", {
+          agentThreadId: record.threadId,
+          targetThreadId: route.target,
+          detail: error.message,
+        }),
+      ),
+    );
+  });
+
   // A settle or the owner's later message ended these. Tell each sender once.
   const dropSuperseded = (record: RemoteAgentRecord) =>
     withRemoteAgentLock(
@@ -1419,6 +1503,12 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           held.waitId
         )
           yield* notifyWait(held, held.waitId);
+        // One missed answer proves nothing, so wait until the outage is confirmed.
+        if (
+          held.unreachableSince &&
+          now - toMs(held.unreachableSince) >= REMOTE_AGENT_OUTAGE_GRACE_MS
+        )
+          yield* reportUnconfirmedStart(held);
       }
       return;
     }
@@ -1491,14 +1581,40 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (record.waitId) yield* notifyWait(record, record.waitId);
       }
       if (record.createAttempted !== false && record.state === "pending") {
-        if (!thread || thread.latestUserMessageAt === null || !record.firstMessageId) continue;
-        const recovered = yield* remote
-          .recoverStart(record, record.firstMessageId, snapshot.success)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (!recovered) continue;
+        const recovered =
+          thread && thread.latestUserMessageAt !== null && record.firstMessageId
+            ? yield* remote
+                .recoverStart(record, record.firstMessageId, snapshot.success)
+                .pipe(Effect.orElseSucceed(() => "unread" as const))
+            : null;
+        if (recovered === null || recovered === "unread") {
+          // The first message may be there. Give a failed read longer to succeed.
+          yield* reportUnconfirmedStart(record, recovered ? UNVERIFIED_RELEASE_MS : undefined);
+          continue;
+        }
         record = recovered;
       }
       const age = now - toMs(record.createdAt);
+      if (record.state === "pending" && record.inFlight === null) {
+        // Nothing was sent, and no retry finished it. A retry may be under way.
+        if (age >= PENDING_LIMIT_MS)
+          yield* withRemoteAgentLock(
+            record.threadId,
+            Effect.gen(function* () {
+              const current = Option.getOrNull(yield* store.get(record.threadId));
+              if (
+                current?.state === "pending" &&
+                current.createAttempted === false &&
+                samePlacement(current, record)
+              )
+                yield* markLost(current, {
+                  kind: "failed-to-start",
+                  detail: "The agent never started.",
+                });
+            }),
+          );
+        continue;
+      }
       if (thread === undefined) {
         if (record.state === "pending" && age < PENDING_LIMIT_MS) continue;
         // The thread vanished with a request in flight: its outcome is unknown.
@@ -1507,12 +1623,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           reported: null,
           detail: `${record.title} is gone from ${record.machineLabel}.`,
         });
-        continue;
-      }
-      if (record.state === "pending" && record.inFlight === null) {
-        // The start never landed and no retry finished it.
-        if (age >= PENDING_LIMIT_MS)
-          yield* markLost(record, { kind: "failed-to-start", detail: "The agent never started." });
         continue;
       }
       if (

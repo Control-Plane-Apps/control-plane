@@ -43,6 +43,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Struct from "effect/Struct";
 
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import { CREATE_REFUSED, PeerError, type PeerCommand } from "./AgentMachineClient.ts";
@@ -101,6 +102,15 @@ export class RemoteAgentError extends Schema.TaggedError<RemoteAgentError>()("Re
   override get message(): string {
     return this.detail;
   }
+}
+
+/** What one start did, so a failed one leaves only true marks on the record. */
+interface StartAttempt {
+  marked: boolean;
+  /** Set immediately before the first command leaves for the other machine. */
+  sent: boolean;
+  /** A check here or the other machine definitely refused, and the caller hears that. */
+  refused: boolean;
 }
 
 const REMOTE_SEND_PREFIX = "cp-remote-send:";
@@ -1315,7 +1325,7 @@ const make = Effect.gen(function* () {
               return reconcileDecision(current, queued, true);
           }
           return {
-            ...current,
+            ...Struct.omit(current, ["startUnconfirmedAt"]),
             state: "open",
             endedAt: null,
             inFlight: request,
@@ -1593,7 +1603,7 @@ const make = Effect.gen(function* () {
               !pending(current)
                 ? current
                 : {
-                    ...current,
+                    ...Struct.omit(current, ["startUnconfirmedAt"]),
                     state: "open",
                     firstMessageAccepted: true,
                     inFlight: {
@@ -1628,7 +1638,63 @@ const make = Effect.gen(function* () {
     recheckCaller?: Effect.Effect<void, RemoteAgentError>,
     beforeFirstTurn?: Effect.Effect<void, RemoteAgentError>,
   ) =>
+    Effect.suspend(() => {
+      const attempt: StartAttempt = { marked: false, sent: false, refused: false };
+      const noted = (check: Effect.Effect<void, RemoteAgentError> | undefined) =>
+        check?.pipe(
+          Effect.tapError(() =>
+            Effect.sync(() => {
+              attempt.refused = true;
+            }),
+          ),
+        );
+      return runStart(attempt, input, record, noted(recheckCaller), noted(beforeFirstTurn)).pipe(
+        Effect.onError(() => unmark(record, attempt)),
+      );
+    });
+
+  /**
+   * Takes back the marks a failed start set without cause: both if nothing was
+   * sent, only the unconfirmed time if it was refused. A send without an
+   * answer keeps them. Starts hold the agent's lock, so `record` still has the
+   * marks of earlier attempts, and those stay.
+   */
+  const unmark = (record: RemoteAgentRecord, { marked, sent, refused }: StartAttempt) =>
+    marked && (!sent || refused)
+      ? store
+          .update(record.threadId, (current) => {
+            if (!samePlacement(current, record) || current.state !== "pending") return current;
+            const { createAttempted, startUnconfirmedAt } = record;
+            return {
+              ...Struct.omit(current, [
+                "startUnconfirmedAt",
+                ...(sent ? [] : (["createAttempted"] as const)),
+              ]),
+              ...(sent || createAttempted === undefined ? {} : { createAttempted }),
+              ...(startUnconfirmedAt === undefined ? {} : { startUnconfirmedAt }),
+            };
+          })
+          .pipe(Effect.ignore)
+      : Effect.void;
+
+  const runStart = (
+    attempt: StartAttempt,
+    input: CreateRemoteInput,
+    record: RemoteAgentRecord,
+    recheckCaller?: Effect.Effect<void, RemoteAgentError>,
+    beforeFirstTurn?: Effect.Effect<void, RemoteAgentError>,
+  ) =>
     Effect.gen(function* () {
+      // Read before the error is reworded for the caller.
+      const noteRefusal = (error: RemoteAgentError) =>
+        Effect.sync(() => {
+          attempt.refused ||= !!(
+            error.capacityDeferred ||
+            error.turnRefused ||
+            error.lifecycleRefused ||
+            error.firstTurnUnsent
+          );
+        });
       if (
         (input.manager === true) !== (record.manager === true) ||
         (record.manager && !input.home.machineId) ||
@@ -1743,10 +1809,13 @@ const make = Effect.gen(function* () {
         );
 
       if (recheckCaller) yield* recheckCaller;
+      const startUnconfirmedAt = yield* nowIso;
       const marked = yield* store
-        .update(record.threadId, (current) =>
-          pending(current) ? { ...current, createAttempted: true } : current,
-        )
+        .update(record.threadId, (current) => {
+          if (!pending(current)) return current;
+          attempt.marked = true;
+          return { ...current, createAttempted: true, startUnconfirmedAt };
+        })
         .pipe(Effect.mapError(storeFailed));
       if (Option.isNone(marked) || !pending(marked.value)) return yield* placementChanged();
       if (recheckCaller) {
@@ -1778,6 +1847,7 @@ const make = Effect.gen(function* () {
       const bundled = input.automatic === true && !possiblyDispatched && !record.manager;
       // A deferred first turn can already have a verified peer shell.
       if (!bundled && (!possiblyDispatched || !livePlacement(peerShell, record))) {
+        attempt.sent = true;
         yield* send(
           createCommand,
           record,
@@ -1790,6 +1860,7 @@ const make = Effect.gen(function* () {
               }
             : undefined,
         ).pipe(
+          Effect.tapError(noteRefusal),
           // A lost response can follow a successful create. Keep the original placement.
           Effect.mapError(
             (error) => new RemoteAgentError({ detail: error.detail, stage: "start" }),
@@ -1827,6 +1898,9 @@ const make = Effect.gen(function* () {
         beforeFirstTurn,
         requireEmpty: !!beforeFirstTurn && possiblyDispatched,
         origin: "create",
+        onDispatch: () => {
+          attempt.sent = true;
+        },
         recheckCaller,
         ...(input.home.machineId
           ? {
@@ -1844,6 +1918,7 @@ const make = Effect.gen(function* () {
         baselineTurnId: null,
         createdAt: input.createdAt,
       }).pipe(
+        Effect.tapError(noteRefusal),
         Effect.catch((error) =>
           bundled && error.createRefused
             ? // Proven uncreated on the peer: drop the reservation so the caller can
@@ -1939,7 +2014,16 @@ const make = Effect.gen(function* () {
   const read: RemoteAgentsShape["read"] = (record, turns) =>
     Effect.gen(function* () {
       const detail = yield* readView(record, turns);
-      if (Option.isNone(detail)) return yield* lostError(record);
+      if (Option.isNone(detail))
+        return yield* record.createAttempted === false
+          ? new RemoteAgentError({
+              detail: `${record.title} never started on ${record.machineLabel}: nothing was sent.`,
+            })
+          : record.state === "pending"
+            ? new RemoteAgentError({
+                detail: `Control Plane does not know whether ${record.title} started. Its thread is not on ${record.machineLabel} now. Check ${record.machineLabel} before launching it again.`,
+              })
+            : lostError(record);
       const thread = detail.value.thread;
       const view = viewOf(thread);
       const failedStart =
