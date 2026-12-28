@@ -5,6 +5,7 @@
  * and the same filters.
  */
 import {
+  type AgentPhase,
   canManageAgent,
   agentManagerRole,
   isStandingAgent,
@@ -232,7 +233,7 @@ const seed = Effect.gen(function* () {
       assistant: { coordinatorThreadId: ThreadId.make(id) },
     });
   // A finished turn, a session and a pull request, in both Projects.
-  for (const id of ["z-first", "resume", "other-research", COORDINATOR]) {
+  for (const id of ["z-first", "resume", "other-research", COORDINATOR, "other-coordinator"]) {
     const threadId = ThreadId.make(id);
     yield* dispatch({
       type: "thread.turn.start",
@@ -265,7 +266,7 @@ const seed = Effect.gen(function* () {
         },
         createdAt: LATER,
       });
-    const repository = id === "other-research" ? "made-up/other" : "made-up/acme";
+    const repository = id.startsWith("other-") ? "made-up/other" : "made-up/acme";
     yield* sql`INSERT INTO projection_thread_pull_requests
       (thread_id, host, repository, number, url, source, linked_at)
       VALUES (${id}, 'github.com', ${repository}, 7,
@@ -425,7 +426,11 @@ const fixture = Effect.gen(function* () {
         }),
     };
   };
-  const oldList = (id: string, includeSettled: boolean) =>
+  const oldList = (
+    id: string,
+    includeSettled: boolean,
+    phases: Readonly<Record<string, AgentPhase>>,
+  ) =>
     Effect.gen(function* () {
       const manager = yield* callerOf(id);
       const listed = (yield* oldThreads).filter(
@@ -439,6 +444,7 @@ const fixture = Effect.gen(function* () {
             threadId: t.id as string,
             title: t.title,
             standing: isStandingAgent(project, t),
+            phase: phases[t.id] ?? "idle",
             settled: t.settledAt !== null,
             lastActivityAt: t.updatedAt,
             machine: null as string | null,
@@ -452,6 +458,7 @@ const fixture = Effect.gen(function* () {
             threadId: r.threadId,
             title: r.title,
             standing: r.manager === true,
+            phase: r.lastPhase,
             settled: r.state === "settled" || r.state === "lost",
             lastActivityAt: r.lastActivityAt ?? r.createdAt,
             machine: r.machineLabel,
@@ -561,28 +568,94 @@ compare("reads the same threads as the full shell list, in its order", (f) =>
   }),
 );
 
+compare("reads the same quiet turns and approvals of each Project's coordinator", (f) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const sameAsFull = Effect.gen(function* () {
+      const all = yield* f.oldThreads;
+      for (const projectId of [ACME, OTHER]) {
+        const own = all.filter((t) => t.projectId === projectId);
+        expect(yield* f.snapshots.getActiveThreadShells({ projectId })).toEqual(own);
+      }
+      for (const thread of all)
+        expect(Option.getOrNull(yield* f.snapshots.getThreadShellById(thread.id))).toEqual(thread);
+      return all;
+    });
+    const coordinators = [COORDINATOR, "other-coordinator"];
+
+    // Every latest turn answers an agent. Only a coordinator's is quiet.
+    yield* sql`UPDATE projection_thread_messages
+      SET source_json = '{"kind":"agent","threadId":"z-first","title":"Research","quietOrigin":true}'
+      WHERE role = 'user'`;
+    const quiet = yield* sameAsFull;
+    expect(quiet.filter((t) => t.latestTurn !== null).length).toBeGreaterThan(2);
+    expect(
+      quiet
+        .filter((t) => t.latestTurn?.quiet === true)
+        .map((t) => t.id as string)
+        .toSorted(),
+    ).toEqual(coordinators);
+
+    // Every latest turn waits for approval. Only a coordinator's has a notice.
+    yield* sql`UPDATE projection_threads SET pending_approval_count = 1
+      WHERE latest_turn_id IS NOT NULL`;
+    yield* sql`INSERT INTO projection_thread_activities
+      (activity_id, thread_id, turn_id, tone, kind, summary, payload_json, created_at)
+      SELECT 'approval-' || thread_id, thread_id, latest_turn_id, 'approval', 'approval.requested',
+        'Approval', json_object('requestId', 'request-' || thread_id, 'detail', 'May I?'), ${LATER}
+      FROM projection_threads WHERE latest_turn_id IS NOT NULL`;
+    yield* sql`INSERT INTO projection_pending_approvals
+      (request_id, thread_id, turn_id, status, created_at)
+      SELECT 'request-' || thread_id, thread_id, latest_turn_id, 'pending', ${LATER}
+      FROM projection_threads WHERE latest_turn_id IS NOT NULL`;
+    const waiting = yield* sameAsFull;
+    expect(waiting.filter((t) => t.hasPendingApprovals).length).toBeGreaterThan(2);
+    expect(
+      waiting
+        .flatMap((t) => (t.noticePreview ? [{ id: t.id as string, ...t.noticePreview }] : []))
+        .toSorted((a, b) => a.id.localeCompare(b.id)),
+    ).toEqual(
+      coordinators.map((id) => ({ id, turnId: `turn-${id}`, kind: "approval", text: "May I?" })),
+    );
+  }),
+);
+
 compare("lists the same agents for every manager, with the same creator lookups", (f) =>
   Effect.gen(function* () {
-    for (const caller of CALLERS)
-      for (const includeSettled of [false, true]) {
-        const old = yield* f.oldList(caller, includeSettled);
-        f.lookups.length = 0;
-        const { agents } = yield* f
-          .as(caller, f.last(f.toolkit.handle("cp_agent_list", { includeSettled })))
-          .pipe(Effect.map((result) => decodeList(result)));
-        expect(
-          agents.map(({ threadId, title, standing, settled, lastActivityAt, machine }) => ({
-            threadId,
-            title,
-            standing,
-            settled,
-            lastActivityAt,
-            machine,
-          })),
-        ).toEqual(old.agents);
-        expect(agents.length).toBeGreaterThan(1);
-        expect(f.lookups).toEqual(old.looked);
-      }
+    const sql = yield* SqlClient.SqlClient;
+    const seen = new Set<AgentPhase>();
+    const check = Effect.fnUntraced(function* (phases: Readonly<Record<string, AgentPhase>>) {
+      for (const caller of CALLERS)
+        for (const includeSettled of [false, true]) {
+          const old = yield* f.oldList(caller, includeSettled, phases);
+          f.lookups.length = 0;
+          const { agents } = yield* f
+            .as(caller, f.last(f.toolkit.handle("cp_agent_list", { includeSettled })))
+            .pipe(Effect.map((result) => decodeList(result)));
+          expect(
+            agents.map(({ threadId, title, standing, phase, settled, lastActivityAt, machine }) => ({
+              threadId,
+              title,
+              standing,
+              phase,
+              settled,
+              lastActivityAt,
+              machine,
+            })),
+          ).toEqual(old.agents);
+          expect(agents.length).toBeGreaterThan(1);
+          expect(f.lookups).toEqual(old.looked);
+          for (const { phase } of agents) seen.add(phase);
+        }
+    });
+    // Agents that never had a turn are idle.
+    yield* check({ "z-first": "completed", resume: "completed" });
+    yield* sql`UPDATE projection_thread_sessions
+      SET status = 'running', active_turn_id = 'turn-z-first' WHERE thread_id = 'z-first'`;
+    yield* sql`UPDATE projection_thread_sessions
+      SET status = 'error', last_error = 'It broke.' WHERE thread_id = 'resume'`;
+    yield* check({ "z-first": "running", resume: "failed" });
+    expect([...seen].toSorted()).toEqual(["completed", "failed", "idle", "running"]);
   }),
 );
 
