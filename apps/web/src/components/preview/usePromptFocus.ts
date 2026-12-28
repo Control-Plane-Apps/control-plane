@@ -19,12 +19,13 @@ export function usePromptFocus(
   /** False while only someone else can answer. */
   answerable: boolean,
 ): { readonly onKeyDownCapture: (event: KeyboardEvent) => void } {
-  const settledAtRef = useRef(0);
+  const settledAtRef = useRef({ button: 0, field: 0 });
 
   useLayoutEffect(() => {
     const card = cardRef.current;
     if (!card || !answerable) return;
-    settledAtRef.current = Date.now() + SETTLE_MS;
+    const settledAt = Date.now() + SETTLE_MS;
+    settledAtRef.current = { button: settledAt, field: settledAt };
     const { activeElement } = document;
     const typingElsewhere =
       isEditableElement(activeElement) && !activeElement.matches("[data-shared-browser-field]");
@@ -50,11 +51,14 @@ export function usePromptFocus(
 
   return {
     onKeyDownCapture: (event) => {
-      if (event.key !== "Enter" && event.key !== " ") return;
+      const on = isEditableElement(event.target as Element) ? "field" : "button";
+      // In a field, a space is part of the answer.
+      if (event.key !== "Enter" && (event.key !== " " || on === "field")) return;
       const now = Date.now();
-      if (now >= settledAtRef.current && !event.repeat) return;
+      const settledAt = settledAtRef.current;
+      if (now >= settledAt[on] && !event.repeat) return;
       // Meant for the page, so it must not answer the question.
-      settledAtRef.current = Math.max(settledAtRef.current, now + SETTLE_MS);
+      if (on === "button") settledAt.button = Math.max(settledAt.button, now + SETTLE_MS);
       event.preventDefault();
       event.stopPropagation();
     },

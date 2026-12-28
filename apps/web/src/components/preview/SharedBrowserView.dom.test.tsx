@@ -248,6 +248,34 @@ describe("the panel for a browser on another machine", () => {
   it("keeps the last picture under a note while the line drops", async () => {
     const { sockets } = await open();
     await act(async () => sockets[0]!.onClose(BROWSER_STREAM_CLOSE.silent.code));
+    it("takes every space in a field, and Enter there after a moment", async () => {
+      const { owner } = await open();
+      const focused = () => document.activeElement?.getAttribute("aria-label");
+      const typing = async () => {
+        for (let count = 0; count < 6; count += 1) {
+          expect(await press(" ", count % 2 === 1)).toBe(true);
+          if (count === 0) expect(await press("Enter")).toBe(false);
+          await wait(120);
+        }
+        // Blocked twice, which does not make the wait longer.
+        expect(await press("Enter")).toBe(true);
+        expect(await press("Enter", true)).toBe(false);
+      };
+      let id = "";
+      await act(async () => void (id = owner.ask({ ...confirm, style: "prompt" })));
+      expect(focused()).toBe("Answer");
+      await typing();
+      await act(async () =>
+        owner.send({ type: "prompt-closed", promptId: id, reason: "answered" }),
+      );
+      await act(async () => void owner.ask({ kind: "site-login", realm: "Harbour", proxy: false }));
+      document.querySelector<HTMLElement>('[aria-label="Password"]')!.focus();
+      await typing();
+      // The same keys on a button could answer.
+      button("Cancel")!.focus();
+      expect(await press(" ", true)).toBe(false);
+    });
+
     expect(document.querySelector("canvas")).not.toBeNull();
     expect(document.body.textContent).toContain("Reconnecting to");
   });
