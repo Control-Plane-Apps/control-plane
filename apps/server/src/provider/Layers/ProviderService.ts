@@ -1944,6 +1944,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     let metricProvider = "unknown";
     let metricModel = input.modelSelection?.model;
     let sentTo: string | undefined;
+    let waited = false;
     const sessionEnded = toValidationError(
       "ProviderService.sendTurn",
       "The session ended before this message was sent. Send it again to continue.",
@@ -1989,9 +1990,20 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         // Only the same session gets a message again, never the one after it.
         const sessions =
           routed.adapter.provider === "claudeAgent" ? yield* routed.adapter.listSessions() : [];
-        const startedAt = sessions.find(({ threadId }) => threadId === input.threadId)?.createdAt;
+        const live = sessions.find(({ threadId }) => threadId === input.threadId);
+        const startedAt = live?.createdAt;
         if (again && startedAt !== sentTo) return yield* sessionEnded;
         sentTo = startedAt;
+        if (
+          guard?.isTracked &&
+          (again || (waited && !live?.activeTurnId)) &&
+          !(yield* guard.isTracked)
+        )
+          return yield* new ProviderValidationError({
+            operation: "ProviderService.sendTurn",
+            modelRefusedBeforeSend: true,
+            issue: "The turn this request was sent into ended first. Nothing was sent. Ask again.",
+          });
         metricProvider = routed.adapter.provider;
         metricModel = input.modelSelection?.model;
         yield* Effect.annotateCurrentSpan({
@@ -2213,6 +2225,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
             ),
           )
           .pipe(Effect.ignore, Effect.forkChild({ startImmediately: true }));
+        waited = !(yield* Deferred.isDone(ready));
         yield* Effect.raceFirst(Deferred.await(ready), stopped);
         return yield* sending.pipe(Effect.ensuring(Deferred.succeed(sent, undefined)));
       });

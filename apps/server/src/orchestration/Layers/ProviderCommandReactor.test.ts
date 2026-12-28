@@ -2446,6 +2446,7 @@ describe("ProviderCommandReactor", () => {
         expect(harness.sendTurn).toHaveBeenCalledTimes(1);
         expect(harness.sendTurn).toHaveBeenCalledWith(
           expect.objectContaining({ input: canceled ? "independent" : first }),
+          ...(scenario === "unrelated" ? [expect.anything()] : []),
         );
       }),
   );

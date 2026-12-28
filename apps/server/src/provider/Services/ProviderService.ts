@@ -59,6 +59,8 @@ export interface ProviderServiceShape {
       readonly requiredModel?: string;
       readonly expectedTurnId?: TurnId;
       readonly phaseAuthorized?: Effect.Effect<boolean>;
+      /** Whether a late start can still be matched to its request. If not, it is refused. */
+      readonly isTracked?: Effect.Effect<boolean>;
     },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 

@@ -3223,8 +3223,17 @@ const make = Effect.gen(function* () {
         markedSent = yield* markRotationSent(thread.id);
         dispatched = true;
         if (linked) resultDelivery = "uncertain";
-        return yield* phaseAuthorized || requiredModel !== undefined
+        // A turn that starts late, with no row left that names this request, would
+        // answer nobody. Its sender is told that it did not start instead.
+        const isTracked = sql`
+          SELECT 1 FROM projection_turns
+          WHERE thread_id = ${thread.id} AND pending_message_id = ${message.id} LIMIT 1`.pipe(
+          Effect.map((rows) => rows.length > 0),
+          Effect.orElseSucceed(() => false),
+        );
+        return yield* phaseAuthorized || requiredModel !== undefined || owner
           ? providerService.sendTurn(input, {
+              ...(owner ? { isTracked } : {}),
               ...(requiredModel !== undefined ? { requiredModel } : {}),
               ...(phaseAuthorized ? { phaseAuthorized } : {}),
               ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
