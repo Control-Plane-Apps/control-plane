@@ -238,7 +238,7 @@ describe("tabs", () => {
     expect(viewer.latest("tabs")?.tabs.map(({ tabId }) => tabId)).toEqual(["c"]);
   });
 
-  it("prefers the page's own title and address over the list", () => {
+  it("prefers the page's own title and address over the list", async () => {
     const { join, report, owner, states } = setup();
     const viewer = join();
     report({ [ONE]: ["a"] });
@@ -247,11 +247,34 @@ describe("tabs", () => {
       canGoBack: true,
     });
     owner.tabChanged("a:a");
+    await vi.advanceTimersByTimeAsync(200);
     expect(viewer.latest("tabs")?.tabs[0]).toMatchObject({
       url: "https://new.example.test/",
       title: "New",
       canGoBack: true,
     });
+  });
+
+  it("sends at most five lists a second for changing titles, and always the last one", async () => {
+    const { join, report, owner, states } = setup();
+    const viewer = join();
+    report({ [ONE]: ["a"] });
+    await flush();
+    const before = messages(viewer, "tabs").length;
+    for (let at = 0; at < 1_000; at += 1) {
+      states.set("a:a", {
+        navStatus: { kind: "Success", url: "https://a.example.test/", title: `t${at}` } as never,
+      });
+      owner.tabChanged("a:a");
+      report({ [ONE]: ["a"] }, "a", { a: `listed ${at}` });
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    await vi.advanceTimersByTimeAsync(200);
+    expect(messages(viewer, "tabs").length - before).toBeLessThanOrEqual(7);
+    expect(viewer.latest("tabs")?.tabs[0]?.title).toBe("t999");
+    // A tab that comes or goes is never late.
+    report({ [ONE]: ["a", "b"] });
+    expect(viewer.latest("tabs")?.tabs).toHaveLength(2);
   });
 
   it("shows a pop-up behind its opener, shares control and closes it", async () => {
@@ -728,6 +751,22 @@ describe("prompts and files", () => {
     ]);
     emit("a:a", { type: "prompt-closed", promptId: "p1", reason: "answered" });
     expect(second.latest("prompt-closed")).toMatchObject({ promptId: "p1", reason: "answered" });
+  });
+
+  it("removes the files of an answer the page did not take", async () => {
+    const { join, report, engine, emit, uploads } = setup();
+    const viewer = join();
+    report({ [ONE]: ["a"] });
+    await flush();
+    emit("a:a", filesPrompt("p1"));
+    const file = viewer.upload("p1", "made-up.txt", new Uint8Array(3));
+    await flush();
+    engine.answer.mockResolvedValueOnce(false);
+    const answer = { kind: "files" as const, transferIds: [file] };
+    viewer.send({ type: "prompt-answer", promptId: "p1", answer });
+    await flush();
+    expect(failures(viewer)).toEqual(["failed"]);
+    expect(uploads[0]?.discard).toHaveBeenCalledOnce();
   });
 
   it("gives an upload to its own question only and removes it afterwards", async () => {

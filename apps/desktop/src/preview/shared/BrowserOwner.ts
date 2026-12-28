@@ -120,6 +120,8 @@ interface Thread {
   known: boolean;
   profiles: ReadonlyArray<BrowserProfile>;
   saidTabs: string;
+  saidTabsAt: number;
+  tabsTimer: ReturnType<typeof setTimeout> | undefined;
   readonly opening: Map<string, () => void>;
 }
 
@@ -142,6 +144,8 @@ interface Offer {
 
 const LOW_EVERY_MS = 125;
 const CONTROL_SOON_MS = 50;
+/** Tab lists that differ only in what the pages say about themselves. */
+const TABS_EVERY_MS = 200;
 const REFUSE_EVERY_MS = 500;
 const REOPEN_AFTER_MS = 500;
 const PAGE_READY_MS = 10_000;
@@ -283,12 +287,25 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
       .slice(0, 32)
       .map(({ id, name, kind }) => ({ id, name: name.slice(0, 256), kind })),
   });
-  const syncTabs = (thread: Thread) => {
+  const tabIds = (thread: Thread) => [...thread.tabs.keys()].join();
+  /** `now` when tabs came or went. Pages may change their titles as often as they like. */
+  const syncTabs = (thread: Thread, when: "now" | "soon" = "soon") => {
     if (!thread.known) return;
+    const wait = when === "now" ? 0 : thread.saidTabsAt + TABS_EVERY_MS - now();
+    if (wait > 0) {
+      thread.tabsTimer ??= setTimeout(() => {
+        thread.tabsTimer = undefined;
+        if (threads.get(thread.threadId) === thread) syncTabs(thread, "now");
+      }, wait);
+      return;
+    }
+    clearTimeout(thread.tabsTimer);
+    thread.tabsTimer = undefined;
     const message = tabsMessage(thread);
     const said = JSON.stringify(message);
     if (said === thread.saidTabs) return;
     thread.saidTabs = said;
+    thread.saidTabsAt = now();
     tellThread(thread, message);
   };
 
@@ -383,9 +400,10 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
   };
 
   const refreshTabs = (tab: OwnerTab) => {
+    const before = tabIds(tab.thread);
     syncPopups(rootOf(tab));
     syncOrder(tab.thread);
-    syncTabs(tab.thread);
+    syncTabs(tab.thread, tabIds(tab.thread) === before ? "soon" : "now");
     for (const each of groupOf(tab)) syncControl(each);
   };
 
@@ -850,6 +868,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
     const { tab } = question;
     const problem = mayAct(viewer, tab);
     if (problem !== null) return refuse(viewer, problem);
+    const uploads: Upload[] = [];
     let plain: PagePromptAnswer;
     switch (answer.kind) {
       case "dialog":
@@ -867,7 +886,6 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
         break;
       case "files": {
         const paths: string[] = [];
-        const uploads: Upload[] = [];
         for (const transferId of new Set(answer.transferIds)) {
           const upload = viewer.uploads.get(transferId);
           const path = upload?.promptId === promptId ? upload.path() : null;
@@ -880,7 +898,16 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
       }
     }
     const answered = await engine.answer(tab.engineId, promptId, plain).catch(() => false);
-    if (!answered && questions.has(promptId)) refuse(viewer, "failed");
+    if (answered) return;
+    // The page did not get them, so nothing else would remove them soon.
+    for (const [transferId, upload] of viewer.uploads) {
+      if (uploads.includes(upload)) viewer.uploads.delete(transferId);
+    }
+    for (const upload of uploads) {
+      usedUploads.delete(upload);
+      upload.discard();
+    }
+    if (questions.has(promptId)) refuse(viewer, "failed");
   };
 
   // -------------------------------------------------------------------------
@@ -1102,6 +1129,8 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
         known: false,
         profiles: [],
         saidTabs: "",
+        saidTabsAt: Number.NEGATIVE_INFINITY,
+        tabsTimer: undefined,
         opening: new Map(),
       };
       threads.set(threadId, thread);
@@ -1157,6 +1186,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
     }
     if (!last) return;
     threads.delete(viewer.threadId);
+    clearTimeout(thread.tabsTimer);
     for (const [promptId, { tab }] of questions) {
       if (tab.thread === thread) questions.delete(promptId);
     }
@@ -1198,6 +1228,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
       for (const { threadId, tabs } of report.threads) {
         const thread = threads.get(threadId);
         if (!thread) continue;
+        const before = thread.known ? tabIds(thread) : null;
         thread.known = true;
         thread.profiles = report.profiles;
         for (const { runtimeTabId, snapshot } of tabs) {
@@ -1234,7 +1265,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
           else removeTab(tab);
         }
         syncOrder(thread);
-        syncTabs(thread);
+        syncTabs(thread, tabIds(thread) === before ? "soon" : "now");
         for (const tab of thread.tabs.values()) syncControl(tab);
         for (const [tabId, opened] of thread.opening) {
           if (!thread.tabs.has(tabId)) continue;
