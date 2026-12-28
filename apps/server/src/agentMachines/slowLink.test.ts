@@ -1,5 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentId, ExecutionEnvironmentDescriptor, ProjectId, ThreadId } from "@cp/contracts";
+import {
+  EnvironmentId,
+  EventId,
+  ExecutionEnvironmentDescriptor,
+  type OrchestrationCommand,
+  ProjectId,
+  ThreadId,
+} from "@cp/contracts";
 import {
   HostProcessEnvironment,
   HostProcessHomeDirectory,
@@ -15,6 +22,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
@@ -60,6 +68,10 @@ interface Peer {
   threadMs: number;
   /** How long its answer to a start takes. It has the message at once. */
   startMs: number;
+  /** How much longer the identity check takes: it opens the connection. */
+  connectMs: number;
+  /** What its agents wrote and were told. */
+  messages: Record<string, ReadonlyArray<object>>;
   /** How long the shell's body takes after its first bytes. */
   bodyMs: number;
   /** Where the peer stops: refuses connections, never answers, or goes silent this far into a body. */
@@ -79,6 +91,8 @@ const makePeer = (id: string): Peer => ({
   delayMs: LINK_DELAY_MS,
   threadMs: 0,
   startMs: 0,
+  connectMs: 0,
+  messages: {},
   bodyMs: 0,
   gone: null,
   status: 200,
@@ -114,6 +128,8 @@ const slowLink = <A, E>(
     readonly mini: Peer;
     readonly mac: Peer;
     readonly stall: { ms: number };
+    /** Texts passed on to the thread that asked. */
+    readonly pushes: () => ReadonlyArray<string>;
     /** Polls as the server does for this long and returns when `mini` was first marked, in ms. */
     readonly poll: (ms: number) => Effect.Effect<number | null>;
   }) => Effect.Effect<
@@ -125,6 +141,11 @@ const slowLink = <A, E>(
   Effect.gen(function* () {
     const peers: Record<string, Peer> = { mini: makePeer("mini"), mac: makePeer("mac") };
     const stall = { ms: 0 };
+    const appended: Array<OrchestrationCommand> = [];
+    const pushes = () =>
+      appended.flatMap((command) =>
+        command.type === "thread.message.user.append" ? [command.message.text] : [],
+      );
     const scope = yield* Effect.scope;
     const http = HttpClient.make((request, url) =>
       Effect.gen(function* () {
@@ -139,8 +160,10 @@ const slowLink = <A, E>(
             request,
             new Response(body, { status, headers: { "content-type": peer.contentType } }),
           );
-        if (url.pathname === "/.well-known/t3/environment")
+        if (url.pathname === "/.well-known/t3/environment") {
+          yield* Effect.sleep(peer.connectMs);
           return answer(encodeJson(descriptor(peer.environmentId)));
+        }
         if (url.pathname.endsWith("/workspace"))
           return answer(
             encodeJson({
@@ -163,12 +186,21 @@ const slowLink = <A, E>(
               thread: {
                 ...read,
                 deletedAt: null,
-                messages: [],
+                messages: peer.messages[read.id] ?? [],
                 proposedPlans: [],
                 activities: [],
                 checkpoints: [],
               },
-              page: { snapshotSequence: 1, beforeCursor: null, hasMore: false, agentTurns: [] },
+              page: {
+                snapshotSequence: 1,
+                beforeCursor: null,
+                hasMore: false,
+                agentTurns: (peer.messages[read.id] ?? []).flatMap((message: any) =>
+                  message.role === "user"
+                    ? [{ requestId: message.id, turnId: message.turnId, state: "completed" }]
+                    : [],
+                ),
+              },
             }),
           );
         if (!isShell) return answer("{}", 404);
@@ -257,13 +289,48 @@ const slowLink = <A, E>(
               updatedAt: TEST_NOW,
             }),
           getProjectShellById: () => Effect.succeed(Option.some(home)),
-          getThreadShellById: () => Effect.succeed(Option.none()),
+          getThreadShellById: (id) =>
+            Effect.succeed(
+              id === "coordinator"
+                ? Option.some(makePeerThread(id, { projectId: home.id }))
+                : Option.none(),
+            ),
         }),
       ),
       Layer.provide(
         Layer.mock(OrchestrationEngineService)({
-          latestSequence: Effect.succeed(0),
-          dispatch: () => Effect.succeed({ sequence: 1 }),
+          latestSequence: Effect.sync(() => appended.length),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              const prior = appended.findIndex((item) => item.commandId === command.commandId);
+              return { sequence: prior < 0 ? appended.push(command) : prior + 1 };
+            }),
+          readEvents: (after) => {
+            const command = appended[after];
+            return command?.type !== "thread.message.user.append"
+              ? Stream.empty
+              : Stream.succeed({
+                  sequence: after + 1,
+                  type: "thread.message-sent" as const,
+                  commandId: command.commandId,
+                  aggregateId: command.threadId,
+                  aggregateKind: "thread" as const,
+                  eventId: EventId.make("push-event"),
+                  occurredAt: command.createdAt,
+                  correlationId: null,
+                  causationEventId: null,
+                  metadata: { deferredTurn: true },
+                  payload: {
+                    ...command.message,
+                    threadId: command.threadId,
+                    role: "user" as const,
+                    createdAt: command.createdAt,
+                    updatedAt: command.createdAt,
+                    streaming: false,
+                    turnId: null,
+                  },
+                });
+          },
         }),
       ),
       Layer.provide(Layer.mock(AgentCompletionReactor)({ enqueueProject: () => Effect.void })),
@@ -294,7 +361,7 @@ const slowLink = <A, E>(
         });
       // Starts from a link that works.
       expect(yield* poll(5_000)).toBeNull();
-      return yield* use({ mini: peers.mini!, mac: peers.mac!, stall, poll });
+      return yield* use({ mini: peers.mini!, mac: peers.mac!, stall, pushes, poll });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.scoped);
 
@@ -461,11 +528,138 @@ describe("a machine that answers slowly", () => {
   );
 });
 
+describe("a poll that has to connect first", () => {
+  /** Two round trips of 1.5 s to connect and ask, then one for each request. */
+  const farAway = (peer: Peer) => Object.assign(peer, { delayMs: 1_500, connectMs: 1_600 });
+  const finished = (id: string, n = 1) => {
+    const turnId = `turn-${n}` as never;
+    const messageId = `cp-remote-send:${id}:m1`;
+    return {
+      thread: makePeerThread(id, {
+        latestTurn: {
+          turnId,
+          state: "completed",
+          requestedAt: TEST_NOW,
+          startedAt: TEST_NOW,
+          completedAt: TEST_NOW,
+          assistantMessageId: null,
+        },
+      }),
+      messages: [
+        { role: "user", id: messageId, text: "Check the total" },
+        { role: "assistant", id: `${id}-reply`, text: `Done by ${id}.` },
+      ].map((message) => ({
+        ...message,
+        turnId,
+        streaming: false,
+        createdAt: TEST_NOW,
+        updatedAt: TEST_NOW,
+        ...(message.role === "user"
+          ? { source: { kind: "agent", threadId: "coordinator", threadTitle: "Acme" } }
+          : {}),
+      })),
+      record: makeRecord({
+        threadId: id,
+        machineId: "mini",
+        inFlight: {
+          messageId,
+          replyTo: "coordinator",
+          sentAt: TEST_NOW,
+          baselineTurnId: null,
+          suppressed: false,
+        },
+      }),
+    };
+  };
+
+  it.effect("passes on every result once over a round trip of 1.5 s", () =>
+    slowLink(({ mini, pushes, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        // The identity last confirmed is forgotten after a minute, and after a miss.
+        farAway(mini);
+        yield* poll(61_000);
+        const agents = [1, 2, 3, 4, 5].map((n) => finished(`mini-worker-${n}`));
+        for (const { thread, messages, record } of agents) {
+          mini.threads = [...mini.threads, thread];
+          mini.messages[thread.id] = messages;
+          yield* store.put(record);
+        }
+        expect(yield* poll(60_000)).toBeNull();
+        expect(pushes()).toHaveLength(5);
+        for (const { thread } of agents)
+          expect(pushes().filter((text) => text.includes(`Done by ${thread.id}.`))).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("keeps the machine up although other requests are cut at 3 s", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        farAway(mini);
+        mini.threadMs = 5_000;
+        const read = yield* bound(Effect.result(machines.thread("mini", "mini-agent", 1)));
+        yield* read.pipe(Effect.andThen(Effect.sleep(1_000)), Effect.forever, Effect.forkScoped);
+        expect(yield* poll(120_000)).toBeNull();
+        expect(yield* machines.isReachable("mini")).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("does not delay the polls of another machine", () =>
+    slowLink(({ mini, mac, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        yield* store.put(makeRecord({ threadId: "mac-agent", machineId: "mac" }));
+        yield* poll(3_000);
+        Object.assign(mini, { delayMs: 5_500, bodyMs: 8_000 });
+        const before = mac.shells.length;
+        yield* poll(60_000);
+        const gaps = mac.shells.slice(before).map((at, i, all) => (i ? at - all[i - 1]! : 0));
+        expect(gaps.length).toBeGreaterThan(5);
+        // One pass waits up to 5 s for a slow machine, then the usual 3 s follow.
+        expect(Math.max(...gaps)).toBeLessThanOrEqual(8_500);
+      }),
+    ),
+  );
+
+  it.effect("ends within 21 s at the slowest, so its answer is still used", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        Object.assign(mini, { delayMs: 5_900, bodyMs: 9_000 });
+        // Past the minute after which the identity is asked for again.
+        expect(yield* poll(130_000)).toBeNull();
+        const updatedAt = "2026-09-01T10:00:00.000Z";
+        mini.threads = [makePeerThread("mini-agent", { updatedAt })];
+        yield* poll(50_000);
+        expect((yield* agent).lastActivityAt).toBe(updatedAt);
+      }),
+    ),
+  );
+
+  for (const lag of [0.1, 0.15])
+    it.effect(`marks a silent machine while this one lags by ${lag * 100} %`, () =>
+      slowLink(({ mini, stall, poll }) =>
+        Effect.gen(function* () {
+          mini.gone = "silent";
+          let marked: number | null = null;
+          for (let ms = 0; ms < 90_000 && marked === null; ms += STEP_MS) {
+            stall.ms += STEP_MS * lag;
+            if ((yield* poll(STEP_MS)) !== null) marked = ms + STEP_MS;
+          }
+          expect(marked).not.toBeNull();
+          expect(marked).toBeLessThanOrEqual(30_000);
+        }),
+      ),
+    );
+});
+
 describe("a machine that is gone", () => {
   // Before slow answers were waited for, the same cases took 12, 18 and 20 seconds.
   for (const [name, gone, bodyMs, limitMs] of [
     ["refuses connections", "refused", 0, 12_000],
-    ["never answers", "silent", 0, 18_500],
+    ["never answers", "silent", 0, 22_500],
     ["goes silent after the first bytes", CHUNK_MS, 8_000, 23_000],
     ["goes silent in the middle of a slow body", 4_000, 8_000, 32_000],
   ] as const)
