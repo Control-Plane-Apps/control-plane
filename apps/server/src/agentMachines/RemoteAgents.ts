@@ -251,11 +251,14 @@ const replaced = (record: RemoteAgentRecord) => {
 /**
  * Queues the message that wakes a settled agent ahead of whatever waited through
  * the settle, such as a result that may not reopen it. Only an attempt that may
- * have arrived stays in front.
+ * have arrived stays in front, and what was sent since the same settle. A user's decision
+ * goes ahead of that too, because newer work ends the assignment it belongs to.
  */
 const enqueueWaking = (record: RemoteAgentRecord, item: QueuedSend) => {
   const at = record.queuedSends.findIndex(
-    (send) => send.baselineTurnId === undefined && send.wakes !== item.wakes,
+    (send) =>
+      send.baselineTurnId === undefined &&
+      (send.wakes !== item.wakes || (item.decision && !send.decision)),
   );
   return at < 0 ? [...record.queuedSends, item] : record.queuedSends.toSpliced(at, 0, item);
 };

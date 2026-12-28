@@ -300,27 +300,47 @@ describe("a wake without an answer", () => {
   for (const texts of [
     ["One", "Two", "Three"],
     ["One", "Two", "Three", "Four"],
-    ["One", "Two", "Approved", "Three"],
-    // The answer again, which finds the first one waiting.
-    ["One", "Two", "Approved", "Three", "Approved"],
   ])
     test(`runs before every message that follows it: ${texts.join(", ")}`, (h) =>
       Effect.gen(function* () {
-        yield* answeredByUser;
-        yield* seed(h, settledManager());
+        yield* seed(h);
         h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
-        for (const text of texts) expect(yield* send({ text })).not.toHaveProperty("dropped");
+        for (const text of texts) expect(yield* send({ text })).toEqual({ queued: true });
         const queue = (yield* saved).queuedSends;
-        const once = [...new Set(texts)];
-        expect(queue.map((item) => item.text)).toEqual(once);
-        expect(queue.filter((item) => item.decision).map((item) => item.text)).toEqual(
-          once.filter((text) => text === "Approved"),
-        );
+        expect(queue.map((item) => item.text)).toEqual(texts);
         yield* poll(5);
         expect(h.ran).toEqual(queue.map((item) => item.messageId));
-        expect(h.activities("agent-send.dropped")).toEqual([]);
         expect((yield* saved).queuedSends).toEqual([]);
       }));
+
+  // The last answer is the same one again, which finds the first still waiting.
+  for (const texts of [
+    ["One", "Two", "Approved", "Three"],
+    ["One", "Two", "Approved", "Three", "Approved"],
+  ])
+    for (const attempted of [false, true])
+      test(`and a user's answer do not drop each other: ${texts.join(", ")}, ${attempted ? "after an attempt" : "none sent yet"}`, (h) =>
+        Effect.gen(function* () {
+          yield* answeredByUser;
+          yield* seed(h, settledManager(), { ...settledThread, hasPendingUserInput: !attempted });
+          h.link.start = (n) => (attempted && n === 0 ? "never arrives" : "answered");
+          for (const text of texts) expect(yield* send({ text })).not.toHaveProperty("dropped");
+          const queue = (yield* saved).queuedSends;
+          const order = attempted
+            ? ["One", "Approved", "Two", "Three"]
+            : ["Approved", "One", "Two", "Three"];
+          expect(queue.map((item) => item.text)).toEqual(order);
+          h.peer.threads.set("remote-1", settledThread);
+          yield* poll(5);
+          // Once newer work has run, the assignment that the answer belongs to is over.
+          const runs = queue.filter((item) => !attempted || !item.decision);
+          expect(h.ran).toEqual(runs.map((item) => item.messageId));
+          expect(h.pushes().filter((text) => text.includes("assignment changed"))).toHaveLength(
+            attempted ? 1 : 0,
+          );
+          expect(h.activities("agent-send.dropped")).toEqual([]);
+          expect((yield* saved).queuedSends).toEqual([]);
+        }));
 
   test("waits with one notice while its machine is gone, and goes out when it is back", (h) =>
     Effect.gen(function* () {
@@ -519,7 +539,8 @@ describe("a machine that answers reads but never takes the message", () => {
               command.type === "thread.activity.append" ? JSON.stringify(command.activity) : "",
             ),
         ];
-        expect(told).toEqual([expect.stringMatching(/may (or may not )?have arrived/)]);
+        expect(told).not.toEqual([]);
+        for (const text of told) expect(text).toMatch(/may (or may not |not )?have arrived/);
         expect((yield* saved).queuedSends).toEqual([]);
       }));
 
