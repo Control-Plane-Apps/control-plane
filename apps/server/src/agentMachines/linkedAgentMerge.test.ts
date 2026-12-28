@@ -3,7 +3,7 @@ import type { RemoteAgentQueuedSend, RemoteAgentRecord } from "@cp/contracts";
 import * as Struct from "effect/Struct";
 
 import { pausedRecord } from "./linkedAgentCopy.ts";
-import { mergeAgent } from "./linkedAgentMerge.ts";
+import { type Copies, mergeAgent } from "./linkedAgentMerge.ts";
 import { makeRecord, TEST_NOW } from "./testFixtures.ts";
 
 const send = (messageId: string, extra: Partial<RemoteAgentQueuedSend> = {}) => ({
@@ -27,6 +27,8 @@ const resultSend = `cp-remote-send:remote-1:result:${resultId}`;
 /** The older version found a paused copy of `copied`; the database had gone on to `saved`. */
 const merge = (options: {
   copied?: Partial<RemoteAgentRecord>;
+  /** Which copies the file may have been, when it was not surely the paused one. */
+  copies?: (copied: RemoteAgentRecord) => Copies;
   saved?: Partial<RemoteAgentRecord>;
   older?: (file: RemoteAgentRecord) => RemoteAgentRecord;
   lateResults?: readonly string[];
@@ -34,8 +36,7 @@ const merge = (options: {
   const copied = makeRecord(options.copied);
   const saved = { ...copied, ...options.saved };
   const { record, differences } = mergeAgent({
-    copied,
-    kind: "paused",
+    copies: options.copies?.(copied) ?? [{ kind: "paused", record: copied }],
     saved,
     file: (options.older ?? ((file) => file))(pausedRecord(copied, 7)),
     lateResults: new Set(options.lateResults),
@@ -153,6 +154,105 @@ describe("joining an agent after an older version", () => {
     });
     assert.deepEqual(collected.record.queuedSends, []);
     assert.deepEqual(collected.record.resultReceipts, [resultId]);
+  });
+
+  it("passes a waiting result on that the copy already listed as received", () => {
+    const waiting = send(resultSend, { sender: { id: "w", title: "Worker" } });
+    const had = { resultReceipts: [resultId], queuedSends: [waiting] };
+    // The receipt came from our own copy, so it does not mean the older version passed it on.
+    const { record, told } = merge({ copied: had, older: cleared });
+    assert.deepEqual(record.queuedSends, [waiting]);
+    assert.match(told[0]!, /^sent-now A result from "Worker"/);
+  });
+
+  it("never sends a listed message again that the older version finished", () => {
+    const { record, told } = merge({
+      copied: { queuedSends: [send("m1"), send("m2")] },
+      copies: (copied) => [{ kind: "complete", record: copied }],
+      older: (file) => ({ ...cleared(file), queuedSends: [send("m2")] }),
+    });
+    assert.deepEqual(record.queuedSends, [send("m2")]);
+    assert.deepEqual(told, []);
+  });
+
+  it("keeps a message only the older version queued", () => {
+    const { record } = merge({
+      saved: { queuedSends: [send("ours")] },
+      older: (file) => ({ ...cleared(file), queuedSends: [send("theirs")] }),
+    });
+    assert.deepEqual(record.queuedSends, [send("ours"), send("theirs")]);
+  });
+
+  it("takes the older version's value where both changed one", () => {
+    const { record } = merge({
+      copied: { title: "Before" },
+      saved: { title: "Ours" },
+      older: (file) => ({ ...cleared(file), title: "Theirs" }),
+    });
+    assert.strictEqual(record.title, "Theirs");
+  });
+
+  it("keeps a real outage hold of the older version", () => {
+    const waitId = "remote-1:1798372800000";
+    const { record } = merge({
+      older: (file) => ({ ...cleared(file), waitId, unreachableSince: TEST_NOW }),
+    });
+    assert.include(record, { waitId, unreachableSince: TEST_NOW });
+  });
+
+  describe("when the file may have been either of two copies", () => {
+    const either = (next: Partial<RemoteAgentRecord> = {}) => ({
+      copies: (copied: RemoteAgentRecord): Copies => [
+        { kind: "complete", record: copied },
+        { kind: "paused", record: { ...copied, ...next } },
+      ],
+    });
+
+    it("asks for a check of a message only one of them listed, and sends nothing", () => {
+      const waiting = send(resultSend, { sender: { id: "w", title: "Worker" } });
+      const { record, told } = merge({
+        ...either(),
+        copied: { queuedSends: [send("m1"), waiting], peerReceipts: [receipt("m1")] },
+        older: cleared,
+      });
+      assert.deepEqual(record.queuedSends, []);
+      // It stays, so that its sender cannot repeat the same words by itself.
+      assert.deepEqual(record.peerReceipts, [receipt("m1")]);
+      assert.lengthOf(told, 2);
+      assert.match(told[0]!, /^needs-check .*may have sent it.*"Text of m1"/);
+      assert.match(told[1]!, /^needs-check A result from "Worker"/);
+    });
+
+    it("still sends a message that neither listed", () => {
+      const { record, told } = merge({
+        ...either(),
+        saved: { queuedSends: [send("new")] },
+        older: cleared,
+      });
+      assert.deepEqual(record.queuedSends, [send("new")]);
+      assert.match(told[0]!, /^sent-now/);
+    });
+
+    it("takes a value for an edit only when neither had it", () => {
+      const title = (inFile: string) =>
+        merge({
+          ...either({ title: "Next" }),
+          copied: { title: "Last" },
+          saved: { title: "Ours" },
+          older: (file) => ({ ...cleared(file), title: inFile }),
+        }).record.title;
+      assert.deepEqual(["Last", "Next", "Theirs"].map(title), ["Ours", "Ours", "Theirs"]);
+    });
+
+    it("drops a receipt only when both had it", () => {
+      const { record } = merge({
+        ...either({ peerReceipts: [receipt("both"), receipt("next")] }),
+        copied: { peerReceipts: [receipt("both")] },
+        saved: { peerReceipts: [receipt("both"), receipt("next")] },
+        older: (file) => ({ ...cleared(file), peerReceipts: [] }),
+      });
+      assert.deepEqual(record.peerReceipts, [receipt("next")]);
+    });
   });
 
   it("joins receipts of both sides and never loses one", () => {

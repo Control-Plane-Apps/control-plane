@@ -678,8 +678,9 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
           const overhead = (yield* changes) - bare;
           const before = yield* changes;
           yield* store.update("m", (agent) => ({ ...agent, ...withResults([...many, "new"]) }));
-          // The result, the agent and the revision. Then the note that a copy was written.
-          assert.strictEqual((yield* changes) - before - overhead, 4);
+          // The result, the revision, and the agent with what the last copy had of it. Then the
+          // copy: one note before the file is replaced, one after, and the agent is as it has it.
+          assert.strictEqual((yield* changes) - before - overhead, 7);
           assert.deepEqual(
             Option.getOrThrow(yield* store.get("m")),
             record("m", withResults([...many, "new"])),

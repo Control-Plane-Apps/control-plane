@@ -43,3 +43,33 @@ it.effect("counts the copies a server on the file would have made, one line an h
     assert.notInclude(JSON.stringify(found), "Secret");
   }),
 );
+
+it.effect("counts one copy a minute after a quiet time, not one for every save", () =>
+  Effect.gen(function* () {
+    const lines: unknown[] = [];
+    const logger = Logger.make(({ message }) => {
+      lines.push(message);
+    });
+    yield* Effect.gen(function* () {
+      const counter = makeCopyCounter("would-write");
+      let agent = makeRecord();
+      const save = (title: string) => {
+        const before = agent;
+        agent = { ...agent, title };
+        return counter.onFileSave([before], [agent], 100);
+      };
+      yield* save("first");
+      yield* save("waits");
+      yield* TestClock.adjust("30 minutes");
+      for (let second = 0; second < 25; second++) {
+        yield* save(`${second}`);
+        yield* TestClock.adjust("1 second");
+      }
+      yield* counter.report;
+    }).pipe(Effect.provide(Logger.layer([logger])));
+    const [, found] = lines[0] as [string, Record<string, unknown>];
+    assert.deepInclude(found, {
+      reasons: { start: { copies: 1, bytes: 100 }, minute: { copies: 1, bytes: 100 } },
+    });
+  }),
+);

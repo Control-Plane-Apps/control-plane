@@ -333,7 +333,12 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   (`linkedAgentCopies.ts`). An older release sends every waiting message it finds as soon as it starts. So
   a running server's copy leaves waiting messages out and puts open agents on hold, and only a normal quit
   writes a full one. A save returns only once the copy has it when an older release would otherwise repeat
-  or lose something (`urgentChange` in `linkedAgentCopy.ts`). Callers may rely on that before they send.
+  or lose something (`urgentChange` in `linkedAgentCopy.ts`). That does not hold for a save inside a
+  transaction its caller opened: the copy follows the commit, so nothing may be sent in between unless
+  repeating it is harmless.
+- **The database notes a copy before the file is replaced** (`next_copy_*`), and the file itself decides what
+  it is. A kill can leave either of two copies. While our mark is in the file that is no question. Once an
+  older release has saved over it, a message only one of the two listed is reported for a check, never sent.
 - **Our own copies carry a `copy` field that older releases drop when they save.** A file without it was
   changed by an older release and is merged. A new field on `RemoteAgentRecord` must be added to the lists
   in `linkedAgentMerge.ts`, or a file saved by a release that does not know it looks like an edit.

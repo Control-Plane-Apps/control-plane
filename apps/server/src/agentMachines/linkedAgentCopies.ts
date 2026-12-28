@@ -97,7 +97,10 @@ export const makeLinkedAgentCopies = (options: {
   const filePath = `${stateDir}/remote-agents.json`;
   const writing = Semaphore.makeUnsafe(1);
   const wake = Latch.makeUnsafe(false);
-  /** The file as it was when it was last known to be the copy in `copy_*`. */
+  /**
+   * The file and the `copy_*` it was last known to be. Both, because a caller can undo the save
+   * that wrote `copy_*` while the file stays as it is.
+   */
   let seen: string | null = null;
   let hold: number | null = null;
   /** Between start and quit, when a first save may need a paused copy at any moment. */
@@ -109,13 +112,19 @@ export const makeLinkedAgentCopies = (options: {
     const stat = NodeFS.statSync(filePath, { bigint: true, throwIfNoEntry: false });
     return stat ? `${stat.ino}:${stat.size}:${stat.mtimeNs}` : "missing";
   };
-  const readState = sql<CopyState>`SELECT revision, copy_kind, copy_revision, copy_hash,
+  const seenAs = (file: string, state: CopyState) =>
+    `${file} ${state.copy_kind} ${state.copy_revision} ${state.copy_hash}`;
+  const selectState = sql<CopyState>`SELECT revision, copy_kind, copy_revision, copy_hash,
     next_copy_kind, next_copy_revision FROM linked_agent_store WHERE id = 1`.pipe(
     Effect.flatMap((found) =>
       found[0]
         ? Effect.succeed(found[0])
         : Effect.fail(new RemoteAgentStoreError({ detail: "The linked-agent store is missing." })),
     ),
+  );
+  // On its own it could run inside another caller's open transaction, like the read of the rows.
+  const readState = Effect.flatMap(Effect.serviceOption(sql.transactionService), (nested) =>
+    Option.isSome(nested) ? selectState : sql.withTransaction(selectState),
   );
 
   /** What the file is. The file itself decides, never only what the database says about it. */
@@ -124,7 +133,7 @@ export const makeLinkedAgentCopies = (options: {
       try: (): Found => {
         const now = signature();
         if (now === "missing") return { is: "missing" };
-        if (now === seen) return { is: "current" };
+        if (seenAs(now, state) === seen) return { is: "current" };
         const bytes = NodeFS.readFileSync(filePath);
         const mark = readCopyMark(bytes);
         const isMark = (kind: CopyKind | null, revision: number | null) =>
@@ -134,7 +143,7 @@ export const makeLinkedAgentCopies = (options: {
             ? isMark(state.copy_kind, state.copy_revision)
             : fileDigest(bytes) === state.copy_hash;
         if (current) {
-          seen = now;
+          seen = seenAs(now, state);
           return { is: "current" };
         }
         if (!mark) return { is: "foreign", bytes };
@@ -188,17 +197,18 @@ export const makeLinkedAgentCopies = (options: {
     // The first save after a complete copy replaces it before it commits, and its caller may
     // still undo that save. So what it may write is noted here, where nothing can undo it.
     const state = yield* readState;
+    const saved = yield* rows.read;
     const expected = running && state.copy_kind !== "paused" ? "paused" : null;
     if (
       state.next_copy_kind !== expected ||
-      (expected && state.next_copy_revision !== state.revision)
+      (expected && state.next_copy_revision !== saved.revision)
     )
-      yield* setNext(expected ? { kind: expected, saved: yield* rows.read } : null);
+      yield* setNext(expected ? { kind: expected, saved } : null);
   });
 
-  /** Takes in what an older release wrote. Only a stat call when nothing did. */
-  const settle = Effect.suspend(() =>
-    signature() === seen ? Effect.void : registryWrite(settleFile),
+  /** Takes in what an older release wrote. Cheap when nothing did. */
+  const settle = Effect.flatMap(readState, (state) =>
+    seenAs(signature(), state) === seen ? Effect.void : registryWrite(settleFile),
   );
 
   const tempPath = Effect.map(
@@ -250,8 +260,10 @@ export const makeLinkedAgentCopies = (options: {
         found.is === "ahead" ||
         state.next_copy_kind !== "paused" ||
         state.next_copy_revision !== saved.revision
-      )
+      ) {
+        changed = true;
         return yield* wake.open;
+      }
       const parts = yield* copyBytes({
         records: saved.records,
         revision: saved.revision,
@@ -580,7 +592,8 @@ const mergeFile = Effect.fn("linkedAgents.merge")(function* (options: {
     next.push(adopted);
   }
 
-  const { revision } = yield* rows.save(next);
+  const after = yield* rows.save(next);
+  const revision = Math.max(after.revision, state.revision);
   // The next merge compares with this file, so remember how it has each agent. Whatever is not
   // in it as it is here counts as changed after it, so the next copy has something to write.
   yield* sql`UPDATE linked_agents SET copied = NULL, next_copied = NULL
@@ -645,9 +658,9 @@ const keepNewer = Effect.fnUntraced(function* (options: {
   const hash = fileDigest(bytes);
   yield* sql`UPDATE linked_agents SET copied = NULL, next_copied = NULL
     WHERE copied IS NOT NULL OR next_copied IS NOT NULL`;
-  yield* sql`UPDATE linked_agent_store SET copy_kind = 'complete', copy_revision = revision,
-    copy_hash = ${hash}, next_copy_kind = NULL, next_copy_revision = NULL,
-    revision = revision + 1 WHERE id = 1`;
+  // Nothing here is as that file has it, so the next copy always replaces it.
+  yield* sql`UPDATE linked_agent_store SET copy_kind = 'complete', copy_revision = -1,
+    copy_hash = ${hash}, next_copy_kind = NULL, next_copy_revision = NULL WHERE id = 1`;
   yield* addLinkedAgentReports(
     sql,
     [

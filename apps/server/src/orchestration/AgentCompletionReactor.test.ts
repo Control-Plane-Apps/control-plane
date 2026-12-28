@@ -45,6 +45,7 @@ import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import * as Option from "effect/Option";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { linkedAgentReportMessage } from "../agentMachines/linkedAgentReports.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 import { makeScriptedReach } from "../reach/testReach.ts";
 import { makePlacedAgentPeerHost } from "../reach/placedAgentPeers.ts";
@@ -2192,6 +2193,30 @@ describe("AgentCompletionReactor", () => {
       assert.strictEqual(yield* f.turnStartsOf(pushId), 2);
       // A plain workspace owes no new results.
       assert.deepStrictEqual(yield* f.receipts(`cp-push:${standing}`), []);
+    }),
+  );
+
+  test(
+    "wakes the coordinator once for what an older version changed",
+    Effect.gen(function* () {
+      const f = yield* makeFixture;
+      yield* f.createProject;
+      const report = linkedAgentReportMessage(COORDINATOR, [
+        {
+          id: "worker:needs-check:m1",
+          at: NOW,
+          outcome: "needs-check",
+          title: "Worker",
+          detail: "Read its thread.",
+          threadId: "worker",
+          projectId: PROJECT,
+        },
+      ]);
+      for (let start = 0; start < 2; start++) {
+        yield* f.dispatch(report);
+        yield* f.withReactor(() => Effect.void);
+        assert.strictEqual(yield* f.turnStartsOf(report.message.messageId), 1);
+      }
     }),
   );
 

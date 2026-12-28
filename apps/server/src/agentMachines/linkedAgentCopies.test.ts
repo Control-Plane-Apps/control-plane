@@ -20,6 +20,7 @@ import * as ServerConfig from "../config.ts";
 import { layerConfig } from "../persistence/Layers/Sqlite.ts";
 import { backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import type { UrgentChange } from "./linkedAgentCopy.ts";
+import { januarySave } from "./linkedAgentJanuary.testHelper.ts";
 import { writeLinkedAgentFile } from "./linkedAgentRepair.ts";
 import { RemoteAgentRecord, RemoteAgentStore, remoteAgentStoreLayer } from "./RemoteAgentStore.ts";
 import { makeRecord } from "./testFixtures.ts";
@@ -54,6 +55,7 @@ const setup = Effect.gen(function* () {
   const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
   yield* TestClock.setTime(NOW);
   const file = `${stateDir}/remote-agents.json`;
+  const dbPath = `${stateDir}/state.sqlite`;
   const inFile = () => decodeWhole(NodeFS.readFileSync(file, "utf8")).agents;
   const server = <A, E, R>(
     body: (server: {
@@ -80,9 +82,10 @@ const setup = Effect.gen(function* () {
     baseDir,
     stateDir,
     file,
+    dbPath,
     server,
-    repair: writeLinkedAgentFile(stateDir).pipe(
-      Effect.provide(NodeSqliteClient.layer({ filename: `${stateDir}/state.sqlite` })),
+    repair: writeLinkedAgentFile({ stateDir, dbPath }).pipe(
+      Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
     ),
     inFile,
     seed: (agents: readonly RemoteAgentRecord[]) =>
@@ -102,6 +105,37 @@ const killedAt = (baseDir: string, step: string) =>
     child.on("error", reject);
     child.on("close", (_code, signal) => resolve(signal));
   });
+
+/** Stops the next copy once it has its content, before anything is written or noted. */
+const holdNextCopy = () => {
+  const { promises } = NodeFS;
+  const { open } = promises;
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const opened = Promise.withResolvers<void>();
+  promises.open = async (...args) => {
+    promises.open = open;
+    reached.resolve();
+    await release.promise;
+    const file = await open(...args);
+    opened.resolve();
+    return file;
+  };
+  return {
+    reached: Effect.promise(() => reached.promise),
+    /** Returns once its temp file is there. */
+    release: Effect.promise(() => {
+      release.resolve();
+      return opened.promise;
+    }),
+  };
+};
+/** Lets files and other fibers go on until `ready`. The clock of the test stands still. */
+const until = <E, R>(ready: Effect.Effect<boolean, E, R>) =>
+  Effect.promise(() => new Promise((resolve) => setImmediate(resolve))).pipe(
+    Effect.andThen(ready),
+    Effect.repeat({ until: (done) => done }),
+  );
 
 const differences = (store: RemoteAgentStore["Service"]) =>
   Effect.map(store.notebook!.read, (notices) =>
@@ -315,8 +349,7 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
 
   it.effect("writes everything into the file without a server, and joins what was there", () =>
     Effect.gen(function* () {
-      const { baseDir, inFile, older, repair, seed, server } = yield* setup;
-      assert.isNull(yield* repair);
+      const { baseDir, file, inFile, older, repair, seed, server } = yield* setup;
       seed([record("a"), record("b", { queuedSends: [send("m1")] })]);
       yield* server(() => Effect.void);
       assert.strictEqual(
@@ -332,7 +365,20 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
         ],
       );
       older((agents) => [...agents, record("theirs")]);
-      assert.deepEqual(yield* repair, { agents: 3, unreadable: 0 });
+      const replaced = NodeFS.readFileSync(file);
+      const written = (yield* repair)!;
+      assert.include(written, { agents: 3, unreadable: 0 });
+      assert.deepEqual(NodeFS.readFileSync(`${written.backup}.json`), replaced);
+      const backup = new NodeSqlite.DatabaseSync(`${written.backup}.sqlite`, { readOnly: true });
+      assert.deepEqual(
+        backup
+          .prepare("SELECT thread_id FROM linked_agents ORDER BY position")
+          .all()
+          .map((row) => row.thread_id),
+        ["a", "b"],
+      );
+      assert.strictEqual(backup.prepare("SELECT active FROM linked_agent_store").get()!.active, 1);
+      backup.close();
       assert.deepEqual(inFile(), [
         record("a", { title: "Urgent", peerReceipts: [receipt("p1")] }),
         record("b", { queuedSends: [send("m1")] }),
@@ -345,9 +391,238 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
     }),
   );
 
-  it.effect.each([false, true])(
-    "lets a failed service update go back only if the trial changed nothing (changed: %s)",
-    (changed) =>
+  it.effect("repairs nothing while the file is in charge, or while a server has the database", () =>
+    Effect.gen(function* () {
+      const { baseDir, file, repair, seed, server } = yield* setup;
+      seed([record("a")]);
+      // A server of the version before the switch: it has the tables and does not use them.
+      yield* Layer.build(
+        layerConfig.pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir))),
+      ).pipe(Effect.scoped);
+      assert.isNull(yield* repair);
+      yield* server(({ store }) =>
+        Effect.gen(function* () {
+          yield* store.update("a", (agent) => ({ ...agent, title: "One" }));
+          const before = NodeFS.readFileSync(file);
+          assert.match(String(yield* Effect.flip(repair)), /in use/);
+          assert.deepEqual(NodeFS.readFileSync(file), before);
+        }),
+      );
+    }),
+  );
+
+  it.effect("writes the file again when it is gone, with a repair or a normal quit", () =>
+    Effect.gen(function* () {
+      const { file, inFile, repair, seed, server } = yield* setup;
+      const agents = [record("a"), record("b", { queuedSends: [send("m1")] })];
+      seed(agents);
+      yield* server(({ store }) => store.update("a", (agent) => ({ ...agent, title: "One" })));
+      const expected = [record("a", { title: "One" }), agents[1]!];
+      NodeFS.rmSync(file);
+      assert.include(yield* repair, { agents: 2 });
+      assert.deepEqual(inFile(), expected);
+      NodeFS.rmSync(file);
+      yield* server(() => Effect.void);
+      assert.deepEqual(inFile(), expected);
+    }),
+  );
+
+  it.effect("writes the complete copy on quit after a caller undid the first save", () =>
+    Effect.gen(function* () {
+      const { inFile, older, seed, server } = yield* setup;
+      seed([record("a"), record("b", { queuedSends: [send("m1")] })]);
+      yield* server(({ sql, store }) =>
+        Effect.gen(function* () {
+          const undone = sql.withTransaction(
+            store
+              .update("a", (agent) => ({ ...agent, title: "Undone" }))
+              // Reading the file in the same transaction must not make it look like the old copy.
+              .pipe(
+                Effect.andThen(store.update("a", (agent) => ({ ...agent, title: "Undone too" }))),
+                Effect.andThen(Effect.fail("undone")),
+              ),
+          );
+          assert.strictEqual(yield* Effect.flip(undone), "undone");
+          assert.strictEqual((yield* store.list)[0]!.title, "a");
+        }),
+      );
+      assert.deepEqual(inFile(), [record("a"), record("b", { queuedSends: [send("m1")] })]);
+      // So an older version that saves something else leaves the message waiting.
+      older((agents) => agents.map((agent) => ({ ...agent, title: `${agent.title}!` })));
+      yield* server(({ store }) =>
+        Effect.gen(function* () {
+          assert.deepEqual((yield* store.list)[1]!.queuedSends, [send("m1")]);
+          assert.deepEqual(yield* differences(store), []);
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps a file that is newer than the database, and says so once", () =>
+    Effect.gen(function* () {
+      const { dbPath, file, inFile, seed, server, stateDir } = yield* setup;
+      seed([record("a")]);
+      yield* server(({ store }) => store.update("a", (agent) => ({ ...agent, title: "Old" })));
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      db.exec(`VACUUM INTO '${stateDir}/backup.sqlite'`);
+      db.close();
+      yield* server(({ store }) =>
+        Effect.andThen(
+          store.put(record("b")),
+          store.update("a", (agent) => ({ ...agent, title: "New" })),
+        ),
+      );
+      const newer = NodeFS.readFileSync(file);
+      for (const end of ["-wal", "-shm"]) NodeFS.rmSync(`${dbPath}${end}`, { force: true });
+      NodeFS.renameSync(`${stateDir}/backup.sqlite`, dbPath);
+      for (let start = 0; start < 2; start++) {
+        yield* server(({ store }) =>
+          Effect.gen(function* () {
+            assert.deepEqual(yield* store.list, [record("a", { title: "Old" })]);
+            assert.deepEqual(yield* differences(store), ["needs-check Linked agents"]);
+          }),
+        );
+        assert.deepEqual(NodeFS.readFileSync(`${file}.newer`), newer);
+        assert.deepEqual(inFile(), [record("a", { title: "Old" })]);
+      }
+    }),
+  );
+
+  it.effect("compares with what a copy really has when an agent changed while it was made", () =>
+    Effect.gen(function* () {
+      const { inFile, older, seed, server } = yield* setup;
+      seed([record("a"), record("b")]);
+      yield* server(({ sql, store }) =>
+        Effect.gen(function* () {
+          yield* store.update("a", (agent) => ({ ...agent, title: "One" }));
+          yield* store.update("a", (agent) => ({ ...agent, title: "Two" }));
+          const copy = holdNextCopy();
+          yield* TestClock.adjust("1 minute");
+          yield* copy.reached;
+          yield* store.update("b", (agent) => ({ ...agent, title: "During" }));
+          yield* copy.release;
+          yield* until(
+            Effect.map(
+              sql`SELECT 1 FROM linked_agent_store
+                WHERE next_copy_kind IS NULL AND copy_revision < revision`,
+              (rows) => rows.length === 1 && inFile()[0]!.title === "Two",
+            ),
+          );
+          assert.strictEqual(inFile()[1]!.title, "b");
+          older((agents) => [...agents.map(cleared), record("theirs")]);
+          yield* TestClock.adjust("1 minute");
+          yield* until(Effect.map(store.list, (agents) => agents.length === 3));
+          assert.deepEqual(
+            (yield* store.list).map((agent) => agent.title),
+            ["Two", "During", "theirs"],
+          );
+          assert.deepEqual(yield* differences(store), []);
+        }),
+      );
+    }),
+  );
+
+  it.effect("never puts an older copy over a newer one from another server", () =>
+    Effect.gen(function* () {
+      const { inFile, leftovers, seed, server } = yield* setup;
+      seed([record("a"), record("b")]);
+      yield* server(({ sql, store }) =>
+        Effect.gen(function* () {
+          yield* store.update("a", (agent) => ({ ...agent, title: "One" }));
+          yield* store.update("a", (agent) => ({ ...agent, title: "Two" }));
+          const copy = holdNextCopy();
+          yield* TestClock.adjust("1 minute");
+          yield* copy.reached;
+          yield* server((other) =>
+            other.store.update("b", (agent) => ({ ...agent, stoppingAt: iso(NOW) })),
+          );
+          const [newest] = yield* sql<{ revision: number }>`SELECT copy_revision AS revision
+            FROM linked_agent_store`;
+          yield* copy.release;
+          // The held copy is over once its temp file is gone.
+          yield* until(Effect.sync(() => leftovers().length === 0));
+          const [now] = yield* sql<{ revision: number }>`SELECT copy_revision AS revision
+            FROM linked_agent_store`;
+          assert.isAtLeast(now!.revision, newest!.revision);
+          assert.strictEqual(inFile()[1]!.stoppingAt, iso(NOW));
+        }),
+      );
+    }),
+  );
+
+  // January: the release that has the tables and saves to them, but writes no copies.
+  it.effect("goes back to the January version and forward again without losing anything", () =>
+    Effect.gen(function* () {
+      const { dbPath, file, inFile, seed, server } = yield* setup;
+      seed([record("a", { queuedSends: [send("m1")] }), record("b")]);
+      yield* server(({ store }) => store.update("b", (agent) => ({ ...agent, title: "B" })));
+      const before = NodeFS.readFileSync(file);
+      const expected = [
+        record("a", { title: "January" }),
+        record("b", { title: "B", resultReceipts: ["r1"] }),
+        record("c", { queuedSends: [send("m2")] }),
+      ];
+      for (const agent of expected) januarySave(dbPath, agent);
+      assert.deepEqual(NodeFS.readFileSync(file), before);
+      yield* server(({ store }) =>
+        Effect.gen(function* () {
+          assert.deepEqual(yield* store.list, expected);
+          assert.deepEqual(yield* differences(store), []);
+          // And this version saves over what January wrote.
+          yield* store.update("a", (agent) => ({ ...agent, title: "Again" }));
+        }),
+      );
+      assert.deepEqual(inFile(), [record("a", { title: "Again" }), ...expected.slice(1)]);
+    }),
+  );
+
+  it.effect("joins an older version that ran after January with the file from before it", () =>
+    Effect.gen(function* () {
+      const { dbPath, older, seed, server } = yield* setup;
+      seed([record("a", { queuedSends: [send("m1")] }), record("b"), record("d")]);
+      yield* server(({ store }) => store.update("b", (agent) => ({ ...agent, title: "B" })));
+      // January sends m1, gets a result and starts an agent. The file shows none of it.
+      januarySave(dbPath, record("a", { peerReceipts: [receipt("p1")] }));
+      januarySave(dbPath, record("b", { title: "January", resultReceipts: ["r1"] }));
+      januarySave(dbPath, record("c", { queuedSends: [send("m2")] }));
+      older((agents) => [
+        ...agents.map((agent) =>
+          agent.threadId === "a"
+            ? { ...agent, queuedSends: [], title: "Older" }
+            : agent.threadId === "d"
+              ? { ...agent, state: "settled" as const, endedAt: iso(NOW) }
+              : agent,
+        ),
+        record("theirs"),
+      ]);
+      yield* server(({ store }) =>
+        Effect.gen(function* () {
+          assert.sameDeepMembers(
+            [...(yield* store.list)],
+            [
+              record("a", { title: "Older", peerReceipts: [receipt("p1")] }),
+              record("b", { title: "January", resultReceipts: ["r1"] }),
+              record("c", { queuedSends: [send("m2")] }),
+              record("d", { state: "settled", endedAt: iso(NOW) }),
+              record("theirs"),
+            ],
+          );
+          // The older version sent m1 a second time, and nothing here can tell.
+          assert.deepEqual(yield* differences(store), ["kept c"]);
+        }),
+      );
+    }),
+  );
+
+  // January's launcher does not read the tables, so for it only the file can tell.
+  it.effect.each([
+    [false, "this"],
+    [true, "this"],
+    [false, "January"],
+    [true, "January"],
+  ] as const)(
+    "lets a failed service update go back only if the trial changed nothing (changed: %s, launcher: %s)",
+    ([changed, launcher]) =>
       Effect.gen(function* () {
         const { baseDir, file, seed, server, stateDir } = yield* setup;
         const pending = {
@@ -373,6 +648,13 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
             changed ? store.update("a", (agent) => ({ ...agent, title })) : Effect.void,
           );
           const text = NodeFS.readFileSync(file, "utf8");
+          const setActive = (active: number) => {
+            if (launcher === "this") return;
+            const db = new NodeSqlite.DatabaseSync(pending.dbPath);
+            db.exec(`UPDATE linked_agent_store SET active = ${active}`);
+            db.close();
+          };
+          setActive(0);
           const restored = yield* Effect.promise(() =>
             restoreDatabaseBackup(baseDir, update).then(
               () => "restored",
@@ -381,6 +663,8 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
           );
           if (changed) assert.match(restored, /rollback blocked: placement registry changed/);
           else assert.strictEqual(restored, "restored");
+          // A restored database already says what it said before the trial.
+          if (changed) setActive(1);
           assert.strictEqual(NodeFS.readFileSync(file, "utf8"), text);
           yield* server(({ store }) =>
             Effect.map(store.list, (agents) =>
@@ -437,6 +721,7 @@ it.live.each([
   ["quit/half-written", "Urgent", "Urgent"],
   ["quit/before-rename", "Urgent", "Urgent"],
   ["quit/after-rename", "Urgent", "Urgent"],
+  ["quit/before-commit", "Urgent", "Urgent"],
   ["quit/after-commit", "Urgent", "Urgent"],
 ] as const)(
   "a server killed at %s leaves a file an older version can use, and loses nothing",
@@ -478,6 +763,75 @@ it.live.each([
       // The quit above wrote the complete copy, or found it in place.
       assert.strictEqual(inFile()[0]!.title, inDatabase);
       assert.lengthOf(inFile()[1]!.queuedSends, 1);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, TestClock.layer()))),
+  60_000,
+);
+
+// What happened to the message that waited for "b". One of two copies: nobody can tell whether
+// the older release had it, so it is reported and never sent by itself.
+it.live.each([
+  ["merge/before-commit", "sent there"],
+  ["first/half-written", "unclear"],
+  ["first/before-rename", "unclear"],
+  ["first/after-rename", "unclear"],
+  ["first/before-commit", "unclear"],
+  ["first/after-commit", "sent here"],
+  ["urgent/half-written", "sent here"],
+  ["urgent/before-rename", "sent here"],
+  ["urgent/after-rename", "sent here"],
+  ["urgent/before-commit", "sent here"],
+  ["urgent/after-commit", "sent here"],
+  ["urgent/saved", "sent here"],
+  ["quit/half-written", "sent here"],
+  ["quit/before-rename", "unclear"],
+  ["quit/after-rename", "unclear"],
+  ["quit/before-commit", "unclear"],
+  ["quit/after-commit", "sent there"],
+] as const)(
+  "a server killed at %s, then an older version that saves: the message was %s",
+  ([step, outcome]) =>
+    Effect.gen(function* () {
+      const { baseDir, inFile, older, seed, server } = yield* setup;
+      seed([record("a"), record("b", { queuedSends: [send("m1")] })]);
+      yield* server(({ store }) => store.put(record("c")));
+      older((agents) =>
+        agents.map((agent) => (agent.threadId === "a" ? { ...agent, title: "Theirs" } : agent)),
+      );
+      assert.strictEqual(yield* Effect.promise(() => killedAt(baseDir, step)), "SIGKILL");
+
+      // The older release clears our holds, sends what is listed, and saves.
+      const sentThere = inFile()[1]!.queuedSends.length;
+      older((agents) =>
+        agents.map(cleared).map((agent) => ({
+          ...agent,
+          queuedSends: [],
+          ...(agent.threadId === "a" ? { title: "After" } : {}),
+        })),
+      );
+      for (let start = 0; start < 2; start++)
+        yield* server(({ store }) =>
+          Effect.gen(function* () {
+            const [a, b, c] = yield* store.list;
+            assert.strictEqual(a!.title, "After");
+            assert.strictEqual(a!.peerReceipts?.length ?? 0, /^(urgent|quit)/.test(step) ? 1 : 0);
+            assert.deepEqual(c, record("c"));
+            const waiting = outcome === "sent here" ? [send("m1")] : [];
+            assert.deepEqual(b, record("b", { queuedSends: waiting }));
+            assert.isAtMost(sentThere + waiting.length, 1);
+            assert.deepEqual(
+              yield* differences(store),
+              {
+                "sent there": [],
+                "sent here": ["sent-now b"],
+                unclear: ["needs-check b"],
+              }[outcome],
+            );
+          }),
+        );
+      assert.deepEqual(
+        inFile()[1],
+        record("b", { queuedSends: outcome === "sent here" ? [send("m1")] : [] }),
+      );
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, TestClock.layer()))),
   60_000,
 );

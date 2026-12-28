@@ -30,6 +30,7 @@ import {
   type RemoteAgentQueuedSend,
 } from "@cp/contracts";
 import * as Context from "effect/Context";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -2173,11 +2174,13 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         yield* notebook.markTold(reports.map((report) => report.id));
       }).pipe(
         // The other Projects still hear theirs. This one is tried again in the next pass.
-        Effect.catchCause((cause) =>
-          Effect.logWarning("differences after an older version not reported", {
-            projectId: reports[0]!.projectId,
-            cause: String(cause),
-          }),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          (cause) =>
+            Effect.logWarning("differences after an older version not reported", {
+              projectId: reports[0]!.projectId,
+              cause: Cause.squash(cause),
+            }),
         ),
       );
   });

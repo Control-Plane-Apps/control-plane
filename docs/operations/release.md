@@ -483,7 +483,12 @@ Then `remote-agents.json` is a copy for older versions.
 - **After a normal quit** the copy is complete. Install the older version and start it.
 - **After a crash or a kill** the copy puts open agents on hold and leaves out waiting messages. With the
   server stopped, run the newer version's `linked-agents-file --offline` command first (add `--base-dir`
-  for another data folder). It writes everything into the file.
-- **After restoring `state.sqlite` from a backup by hand**, move `remote-agents.json` out of the state
-  folder before the start. Otherwise changes that only the file has can come back: those an older
-  version saved, and everything if the backup is from before the switch.
+  for another data folder). It writes everything into the file, and keeps what it replaces as
+  `linked-agents.before-repair.<time>.json` and `.sqlite`.
+- **Going back over a version that has the tables but writes no copies** (the first one with them): go
+  directly to the older version instead. That one in between leaves the file as it found it, so the older
+  version would send messages again that were sent meanwhile.
+- **After restoring `state.sqlite` from a backup by hand**, start the server as usual. It uses the
+  database, keeps a newer `remote-agents.json` as `remote-agents.json.newer`, and reports that. If an older
+  version saved the file since, or the backup is from before the switch, move the file out of the state
+  folder first. Otherwise changes that only the file has come back.
