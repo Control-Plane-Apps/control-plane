@@ -121,7 +121,9 @@ export const reconcileAssignments = (
     const pushes = makeAgentPushQueries(sql);
     const ready = yield* sql.withTransaction(
       Effect.gen(function* () {
-        const current = yield* currentHandoffs(sql, [], project);
+        const current = yield* currentHandoffs(sql, [], project, {
+          agents: new Set(candidates.map((row) => row.target)),
+        });
         const owed = yield* pushes.listOwedResults(project);
         for (const row of candidates) {
           if (

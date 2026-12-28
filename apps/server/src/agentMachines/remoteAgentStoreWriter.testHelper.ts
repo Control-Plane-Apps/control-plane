@@ -2,7 +2,7 @@
 /**
  * A separate process that keeps saving to a linked-agent registry until it is killed.
  * It counts up in `own-<name>` and `shared`, and prints a count only after its save returned.
- * Usage: node remoteAgentStoreWriter.testHelper.ts <baseDir> <name>
+ * Usage: node remoteAgentStoreWriter.testHelper.ts <baseDir> <name> <file|database>
  */
 import * as NodeFS from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,9 +12,9 @@ import * as Option from "effect/Option";
 
 import * as ServerConfig from "../config.ts";
 import { layerConfig } from "../persistence/Layers/Sqlite.ts";
-import { RemoteAgentStore, RemoteAgentStoreLive } from "./RemoteAgentStore.ts";
+import { RemoteAgentStore, remoteAgentStoreLayer } from "./RemoteAgentStore.ts";
 
-const [, , baseDir, name] = process.argv;
+const [, , baseDir, name, kind] = process.argv;
 
 const program = Effect.gen(function* () {
   const store = yield* RemoteAgentStore;
@@ -32,7 +32,7 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(
   program.pipe(
     Effect.provide(
-      RemoteAgentStoreLive.pipe(
+      remoteAgentStoreLayer({ switchOn: kind === "database" }).pipe(
         Layer.provide(layerConfig),
         Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir!)),
         Layer.provide(NodeServices.layer),

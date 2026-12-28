@@ -29,12 +29,14 @@ import {
   type OrchestrationThreadShell,
   type RemoteAgentQueuedSend,
 } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import * as Stream from "effect/Stream";
 import * as Random from "effect/Random";
@@ -54,7 +56,12 @@ import {
   supersededId,
 } from "../orchestration/resultHandover.ts";
 import { haltDetail, sessionHalt } from "../orchestration/sessionStop.ts";
-import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
+import {
+  isOrchestrationCommandRejection,
+  OrchestrationCommandIdConflictError,
+  OrchestrationCommandPreviouslyRejectedError,
+  OrchestrationCommandRejection,
+} from "../orchestration/Errors.ts";
 import { agentDeliveryStartId, agentPushId, answerPrefix } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
@@ -95,6 +102,15 @@ export const BRIDGE_IDLE_INTERVAL = Duration.seconds(15);
 const BACKOFF_MAX_MS = 60_000;
 /** A record whose start never landed is dropped after this. */
 const PENDING_LIMIT_MS = 2 * 60 * 1000;
+
+/** The engine will never accept this command id for this thread. Anything else may pass later. */
+const isFinalRefusal = Schema.is(
+  Schema.Union([
+    OrchestrationCommandRejection,
+    OrchestrationCommandPreviouslyRejectedError,
+    OrchestrationCommandIdConflictError,
+  ]),
+);
 
 export class RemoteAgentBridge extends Context.Service<
   RemoteAgentBridge,
@@ -180,26 +196,32 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       )
       .pipe(Effect.ignore);
 
+  /** Saves what a check observed. `observed` is applied first, in the same save as the phase. */
   const setPhase = (
     record: RemoteAgentRecord,
     phase: RemoteAgentRecord["lastPhase"],
     at: string | null,
-  ) =>
-    phase === record.lastPhase && (at === null || at === record.lastActivityAt)
-      ? Effect.void
-      : nowIso.pipe(
-          Effect.flatMap((now) =>
-            update(record, (current) => ({
-              ...current,
-              // Background work ends without a turn time, so note when it was seen to end.
-              ...(WORKING_PHASES.has(current.lastPhase) && !WORKING_PHASES.has(phase)
-                ? { availableSince: now }
-                : {}),
-              lastPhase: phase,
-              lastActivityAt: at ?? current.lastActivityAt,
-            })),
-          ),
-        );
+    observed: ((current: RemoteAgentRecord) => RemoteAgentRecord) | null,
+  ) => {
+    if (phase === record.lastPhase && (at === null || at === record.lastActivityAt))
+      return observed ? update(record, observed) : Effect.void;
+    return nowIso.pipe(
+      Effect.flatMap((now) =>
+        update(record, (latest) => {
+          const current = observed ? observed(latest) : latest;
+          return {
+            ...current,
+            // Background work ends without a turn time, so note when it was seen to end.
+            ...(WORKING_PHASES.has(current.lastPhase) && !WORKING_PHASES.has(phase)
+              ? { availableSince: now }
+              : {}),
+            lastPhase: phase,
+            lastActivityAt: at ?? current.lastActivityAt,
+          };
+        }),
+      ),
+    );
+  };
 
   /** The recipient the reactor would pick: the asker if live and allowed, else the coordinator. */
   const resolveRecipient = Effect.fn("RemoteAgentBridge.resolveRecipient")(function* (
@@ -902,25 +924,25 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     yield* complete;
   });
 
+  /**
+   * Call it under the agent's lock: a Stop or Settle in progress archives the thread
+   * first and saves the close after. Does nothing if the agent changed since `record`.
+   * Returns what is left to run once the lock is released, as `finishRequest` does.
+   */
   const markLost = Effect.fn("RemoteAgentBridge.markLost")(function* (
     record: RemoteAgentRecord,
     outcome: AgentResultOutcome,
   ) {
     const createdAt = yield* nowIso;
     const request = record.inFlight;
-    if (request !== null && !request.suppressed && !request.noResult) {
-      // Its own id: a real result that arrives if the machine returns still lands.
-      const recipient = yield* resolveRecipient(
-        record,
-        request.replyTo,
-        isRemotePeerRequestId(request.messageId),
-        true,
-      );
-      if (!recipient) return;
-      const delivered = yield* deliver(record, request, recipient, outcome, null, ":lost");
-      if (!delivered) return;
-    }
-    yield* update(record, (current) => {
+    const unchanged = (current: RemoteAgentRecord) =>
+      samePlacement(current, record) &&
+      current.state === record.state &&
+      !current.stoppingAt &&
+      !current.handoff &&
+      current.inFlight?.messageId === request?.messageId;
+    const save = update(record, (current) => {
+      if (!unchanged(current)) return current;
       // The next poll passes results it never read to the coordinator and tells
       // every other sender that its message was not delivered.
       const unsent = current.queuedSends.filter(
@@ -947,7 +969,139 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         lastPhase: "failed",
       };
     });
+    const latest = Option.getOrNull(yield* store.get(record.threadId));
+    if (!latest || !unchanged(latest)) return;
+    if (request !== null && !request.suppressed && !request.noResult) {
+      // Its own id: a real result that arrives if the machine returns still lands.
+      const recipient = yield* resolveRecipient(
+        record,
+        request.replyTo,
+        isRemotePeerRequestId(request.messageId),
+        true,
+      );
+      if (!recipient) return;
+      // Sent before the save, so a restart in between repeats it under the same id.
+      const delivery = deliver(record, request, recipient, outcome, null, ":lost");
+      // Queueing for a linked manager takes both locks itself and checks this agent again.
+      if (recipient.manager)
+        return delivery.pipe(Effect.flatMap((delivered) => (delivered ? save : Effect.void)));
+      if (!(yield* delivery)) return;
+    }
+    yield* save;
   });
+
+  /**
+   * Tells the launcher once that a start got no answer in time. The record stays
+   * pending, so a thread or first message that shows up later is still adopted by
+   * `recoverStart` and its result follows. Records from before `startUnconfirmedAt`
+   * existed stay silent. A failure here never ends the poll: a temporary one is
+   * tried again on the next pass, and a refused report goes to the coordinator once.
+   */
+  const reportUnconfirmedStart = Effect.fn("RemoteAgentBridge.reportUnconfirmedStart")(
+    function* (record: RemoteAgentRecord, waitMs: number) {
+      const since = record.startUnconfirmedAt;
+      if (since === undefined || (yield* nowMs) - toMs(since) < waitMs) return;
+      const route = yield* resolveRecipient(record, record.creatorThreadId, false, true);
+      if (!route) return;
+      const createdAt = yield* nowIso;
+      const pushId = `${agentPushId(record.threadId, record.firstMessageId ?? "start")}:${record.machineId}@${peerCreatedAt(record)}:${since}:start-unconfirmed`;
+      const title = `${record.title} (on ${record.machineLabel})`;
+      const text = `Launch of agent "${title}" (threadId ${record.threadId}) is not confirmed. Control Plane does not know whether it started. Check ${record.machineLabel} before launching it again, or the same work may run twice. If it did start, you can still use it and its result will still arrive.`;
+      const replyPath = [ThreadId.make(record.threadId)];
+      const holds = store.get(record.threadId).pipe(
+        Effect.map((found) => {
+          const current = Option.getOrNull(found);
+          return (
+            current !== null &&
+            samePlacement(current, record) &&
+            current.state === "pending" &&
+            current.startUnconfirmedAt === since &&
+            !current.stoppingAt &&
+            !current.waitId &&
+            !current.handoff &&
+            !current.preservedMoveWaitId
+          );
+        }),
+      );
+      const reported = update(record, (current) =>
+        current.startUnconfirmedAt === since
+          ? Struct.omit(current, ["startUnconfirmedAt"])
+          : current,
+      );
+      const refused = (targetThreadId: string) => (error: { readonly message: string }) =>
+        Effect.logWarning("unconfirmed launch report refused", {
+          agentThreadId: record.threadId,
+          targetThreadId,
+          detail: error.message,
+        });
+      if (route.manager && !managerResultBlocked(route.manager, pushId)) {
+        const queued = yield* queueManagerResult(store, engine, route.manager, {
+          pushId,
+          condition: { threadId: record.threadId, holds },
+          replyPath,
+          sender: { id: record.threadId, title },
+          text,
+          createdAt,
+        }).pipe(
+          // The manager's queue already has it. Only the coordinator's notice was refused.
+          Effect.catchIf(isFinalRefusal, (error) =>
+            refused(route.manager!.creatorThreadId)(error).pipe(Effect.as(true)),
+          ),
+        );
+        if (queued) yield* reported;
+        return;
+      }
+      const send = (threadId: ThreadId, id: string) =>
+        engine
+          .dispatch({
+            type: "thread.message.user.append",
+            commandId: CommandId.make(id),
+            threadId,
+            message: {
+              messageId: MessageId.make(id),
+              text,
+              attachments: [],
+              source: {
+                kind: "agent",
+                threadId: ThreadId.make(record.threadId),
+                threadTitle: title,
+                replyPath,
+              },
+            },
+            createdAt,
+          })
+          .pipe(Effect.asVoid);
+      const coordinatorId = route.project.assistant!.coordinatorThreadId;
+      yield* withRemoteAgentLock(
+        record.threadId,
+        Effect.gen(function* () {
+          if (!(yield* holds)) return;
+          yield* send(route.target, pushId).pipe(
+            // The receiver closed, now or before a restart, so the coordinator takes it.
+            Effect.catchIf(isFinalRefusal, (error) =>
+              refused(route.target)(error).pipe(
+                Effect.andThen(send(coordinatorId, `${pushId}:coordinator`)),
+              ),
+            ),
+            Effect.catchIf(isFinalRefusal, refused(coordinatorId)),
+          );
+          yield* reported;
+          yield* reactor.enqueueProject(route.project.id);
+        }),
+      );
+    },
+    (effect, record) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("unconfirmed launch not reported", {
+                agentThreadId: record.threadId,
+                cause: Cause.pretty(cause),
+              }),
+        ),
+      ),
+  );
 
   // A settle or the owner's later message ended these. Tell each sender once.
   const dropSuperseded = (record: RemoteAgentRecord) =>
@@ -1700,6 +1854,12 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           held.waitId
         )
           yield* notifyWait(held, held.waitId);
+        // One missed answer proves nothing, so wait until the outage is confirmed.
+        if (
+          held.unreachableSince &&
+          now - toMs(held.unreachableSince) >= REMOTE_AGENT_OUTAGE_GRACE_MS
+        )
+          yield* reportUnconfirmedStart(held, PENDING_LIMIT_MS);
       }
       return;
     }
@@ -1731,6 +1891,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       const thread = candidate?.archivedAt === null ? candidate : undefined;
       if (record.unreachableSince) {
+        // On its own and first: the agent refuses instructions until this is saved.
         const availableSince = yield* nowIso;
         yield* update(record, (current) => ({
           ...Struct.omit(current, ["unreachableSince"]),
@@ -1776,30 +1937,59 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         if (record.waitId) yield* notifyWait(record, record.waitId);
       }
       if (record.createAttempted !== false && record.state === "pending") {
-        if (!thread || thread.latestUserMessageAt === null || !record.firstMessageId) continue;
-        const recovered = yield* remote
-          .recoverStart(record, record.firstMessageId, snapshot.success)
-          .pipe(Effect.orElseSucceed(() => null));
-        if (!recovered) continue;
+        const recovered =
+          thread && thread.latestUserMessageAt !== null && record.firstMessageId
+            ? yield* remote
+                .recoverStart(record, record.firstMessageId, snapshot.success)
+                .pipe(Effect.orElseSucceed(() => "unread" as const))
+            : null;
+        if (recovered === null || recovered === "unread") {
+          // The first message may be there. Give a failed read longer to succeed.
+          yield* reportUnconfirmedStart(
+            record,
+            recovered ? UNVERIFIED_RELEASE_MS : PENDING_LIMIT_MS,
+          );
+          continue;
+        }
         record = recovered;
       }
       const age = now - toMs(record.createdAt);
+      if (record.state === "pending" && record.inFlight === null) {
+        // Nothing was sent, and no retry finished it. A retry may be under way.
+        if (age >= PENDING_LIMIT_MS)
+          yield* withRemoteAgentLock(
+            record.threadId,
+            Effect.gen(function* () {
+              const current = Option.getOrNull(yield* store.get(record.threadId));
+              if (
+                current?.state === "pending" &&
+                current.createAttempted === false &&
+                samePlacement(current, record)
+              )
+                yield* markLost(current, {
+                  kind: "failed-to-start",
+                  detail: "The agent never started.",
+                });
+            }),
+          );
+        continue;
+      }
       if (thread === undefined) {
         if (record.state === "pending" && age < PENDING_LIMIT_MS) continue;
         // The thread vanished with a request in flight: its outcome is unknown.
-        yield* markLost(record, {
-          kind: "unverified",
-          reported: null,
-          detail: `${record.title} is gone from ${record.machineLabel}.`,
-        });
+        const deferredDelivery = yield* withRemoteAgentLock(
+          record.threadId,
+          markLost(record, {
+            kind: "unverified",
+            reported: null,
+            detail: `${record.title} is gone from ${record.machineLabel}.`,
+          }),
+        );
+        if (deferredDelivery) yield* deferredDelivery;
         continue;
       }
-      if (record.state === "pending" && record.inFlight === null) {
-        // The start never landed and no retry finished it.
-        if (age >= PENDING_LIMIT_MS)
-          yield* markLost(record, { kind: "failed-to-start", detail: "The agent never started." });
-        continue;
-      }
+      // Saved together with the phase below. Nothing in between saves, sends or waits.
+      let observation: ((current: RemoteAgentRecord) => RemoteAgentRecord) | null = null;
       if (
         record.state === "open" &&
         !record.waitId &&
@@ -1808,8 +1998,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         const checkpoint = yield* machines
           .workspace(record.machineId, record.peerProjectId, record.threadId)
           .pipe(Effect.orElseSucceed(() => null));
-        if (checkpoint) {
-          yield* update(record, (current) =>
+        if (checkpoint)
+          observation = (current) =>
             current.waitId ||
             current.stoppingAt ||
             current.state !== "open" ||
@@ -1826,9 +2016,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                   workspacePosition: checkpoint.position ?? checkpoint.workspace,
                   workspaceCheckpoint: checkpoint.workspace,
                   workspaceObservedFor: thread.updatedAt,
-                },
-          );
-        }
+                };
       }
       const request = record.inFlight;
       const verdict =
@@ -1866,6 +2054,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               requestPending: verdict !== null && (verdict.kind === "waiting" || unstarted),
             }),
         thread.updatedAt,
+        observation,
       );
       // Session events can overwrite the error with "starting". Probe just
       // the newest page for assigned requests without a provider turn.
@@ -2149,8 +2338,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // Clearing a lost Stop response updates the registry without a local
   // orchestration event. Recheck owed local results once when it resolves.
   let pendingStops = new Set<string>();
+  // Whether there were agents to watch when a pass last read the list. The loop picks its
+  // pace from it, so one failed read does not slow it down.
+  let busy = false;
   const pollOnce = Effect.gen(function* () {
-    const records = yield* store.list;
+    let records = yield* store.list;
+    busy = records.some(isBusyRecord);
+    // Read the list again only when this pass may have changed it.
+    let changed = false;
     if (pendingStops.size) {
       const projects = new Set(
         records
@@ -2158,6 +2353,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           .map((r) => r.homeProjectId),
       );
       for (const id of projects) yield* reactor.enqueueProject(ProjectId.make(id));
+      changed = projects.size > 0;
     }
     pendingStops = new Set(
       records.filter((r) => r.manager === true && r.stoppingAt).map((r) => r.threadId),
@@ -2168,7 +2364,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         record.queuedSends.some(
           (send) => send.handover || (!isBusyRecord(record) && isAttemptedResult(record, send)),
         )
-      )
+      ) {
+        changed = true;
         yield* handOverQueued(record.threadId).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("waiting results not handed over", {
@@ -2177,7 +2374,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             }),
           ),
         );
-      if (record.queuedSends.some((send) => send.failure))
+      }
+      if (record.queuedSends.some((send) => send.failure)) {
+        changed = true;
         yield* reportFailed(record).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("undeliverable messages not reported", {
@@ -2186,7 +2385,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             }),
           ),
         );
-      if (record.queuedSends.some((send) => send.superseded && !send.failure))
+      }
+      if (record.queuedSends.some((send) => send.superseded && !send.failure)) {
+        changed = true;
         yield* dropSuperseded(record).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("replaced messages not reported", {
@@ -2195,10 +2396,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             }),
           ),
         );
-      if (record.state === "lost" && record.queuedSends.length > 0)
+      }
+      if (record.state === "lost" && record.queuedSends.length > 0) {
+        changed = true;
         yield* dropDismissedQueue(record);
+      }
     }
-    const open = (yield* store.list).filter(isBusyRecord);
+    if (changed) records = yield* store.list;
+    const open = records.filter(isBusyRecord);
+    busy = open.length > 0;
     if (detailWaits.size > 0) {
       const pending = new Set(
         open.flatMap((r) => (r.inFlight ? [agentPushId(r.threadId, r.inFlight.messageId)] : [])),
@@ -2226,8 +2432,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     while (true) {
       yield* wakeBacklog;
       yield* pollOnce;
-      const any = (yield* store.list.pipe(Effect.orElseSucceed(() => []))).some(isBusyRecord);
-      const base = any ? BRIDGE_ACTIVE_INTERVAL : BRIDGE_IDLE_INTERVAL;
+      const base = busy ? BRIDGE_ACTIVE_INTERVAL : BRIDGE_IDLE_INTERVAL;
       // Jitter, so several homes do not poll a machine in step.
       const jitter = yield* Random.next;
       const delay = Duration.toMillis(base) * (0.8 + jitter * 0.4);

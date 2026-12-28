@@ -14,6 +14,7 @@ import {
   readAssignments,
   readEach,
   readInPieces,
+  type ClosedAssignment,
 } from "./assignmentReceipts.ts";
 import {
   recoveryPrefix as resumePrefix,
@@ -140,15 +141,26 @@ export function withLinkedOwner(row: Handoff, records: readonly RemoteAgentRecor
     : row;
 }
 
-// All three consumers use the same evidence, including when rechecking a
+interface HandoffRead {
+  /** Reads only the assignments of these agents, and of workers whose manager is one of them. */
+  readonly agents?: ReadonlySet<string>;
+  /** Which verified assignments the caller needs. Without it, none. */
+  readonly verified?: (target: string, assignment: string) => boolean;
+  /**
+   * Leaves out ordinary assignments of agents that are settled, archived, deleted or lost.
+   * `recoveryWake` never acts on one, and nothing can continue it.
+   */
+  readonly activeOnly?: boolean;
+}
+
+// All consumers use the same evidence, including when rechecking a
 // notification after the coordinator was busy. This path never dispatches work.
-// With `agents`, it reads only the assignments `handoffStatus` can use for those agents.
+// Assignments closed by their owner are left out before their history is read.
 export const currentHandoffs = (
   sql: SqlClient.SqlClient,
   records: readonly RemoteAgentRecord[] | null,
   project?: ProjectId,
-  includeVerified = false,
-  agents?: ReadonlySet<string>,
+  options: HandoffRead = {},
 ): ReturnType<typeof readCurrent> =>
   project === undefined
     ? // One Project at a time, so a write in between repeats only that Project's read.
@@ -156,26 +168,21 @@ export const currentHandoffs = (
         id: ProjectId;
       }>`SELECT project_id AS id FROM projection_projects WHERE deleted_at IS NULL`.pipe(
         Effect.flatMap((projects) =>
-          readEach(sql, projects, ({ id }) =>
-            currentHandoffs(sql, records, id, includeVerified, agents),
-          ),
+          readEach(sql, projects, ({ id }) => currentHandoffs(sql, records, id, options)),
         ),
         Effect.map((rows) => rows.flat()),
       )
-    : readInPieces(sql, (pause) =>
-        readCurrent(sql, records, project, includeVerified, agents, pause),
-      );
+    : readInPieces(sql, (pause) => readCurrent(sql, records, project, options, pause));
 
 const readCurrent = (
   sql: SqlClient.SqlClient,
   records: readonly RemoteAgentRecord[] | null,
   project: ProjectId,
-  includeVerified: boolean,
-  agents: ReadonlySet<string> | undefined,
+  { agents, verified, activeOnly }: HandoffRead,
   pause: Effect.Effect<void> | null,
 ) =>
   Effect.gen(function* () {
-    const phases = yield* readHandoffs(sql, project, includeVerified);
+    const phases = yield* readHandoffs(sql, project, !!verified);
     const rows = phases
       .filter((row) => !row.machine || records)
       .map((row) => withLinkedOwner(row, records ?? []));
@@ -192,18 +199,21 @@ const readCurrent = (
     for (const home of homes) {
       const wanted = (target: string, manager: string) =>
         !agents || agents.has(target) || (manager !== home.coordinator && agents.has(manager));
-      const ordinary = yield* readAssignments(
-        sql,
-        home.project,
-        home.coordinator,
-        records ?? [],
-        true,
+      const unneeded = (closed: ClosedAssignment) =>
+        closed.state === "not-needed" || !verified?.(closed.target, closed.assignment);
+      const ordinary = yield* readAssignments(sql, home.project, home.coordinator, records ?? [], {
+        recovery: true,
         pause,
         wanted,
-      );
+        unneeded,
+        activeOnly,
+      });
       for (const q of ordinary) {
         if (!wanted(q.targetId, q.managerId)) continue;
-        if (q.receiptState === "not-needed" || (q.receiptState === "verified" && !includeVerified))
+        if (
+          (q.receiptState === "not-needed" || q.receiptState === "verified") &&
+          unneeded({ state: q.receiptState, target: q.targetId, assignment: q.assignmentId })
+        )
           continue;
         // An approved phase bound to the same worker owns its recovery clock.
         if (
@@ -248,6 +258,16 @@ const readCurrent = (
 
 export const recoveryPrefix = STATUS_MESSAGE_PREFIX + "handoff:";
 
+/** The request a notice id names, or undefined when it cannot be read from the id. */
+const noticeRequest = (id: string) => {
+  try {
+    const parts: unknown = JSON.parse(decodeURIComponent(id.slice(recoveryPrefix.length)));
+    return Array.isArray(parts) && typeof parts[2] === "string" ? parts[2] : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 // The notice id names its request and scope. Resolve them against the receipts
 // that produced it, so the notice's text is never read as evidence. A replaced
 // scope or a request with no single owner resolves to nothing.
@@ -259,7 +279,14 @@ export const noticeHandoff = Effect.fnUntraced(function* (
   coordinator: ThreadId,
 ) {
   const phases = yield* readHandoffs(sql, project, true);
-  const ordinary = yield* assignmentEvidence(sql, project, coordinator, records, true);
+  const ordinary = yield* assignmentEvidence(
+    sql,
+    project,
+    coordinator,
+    records,
+    true,
+    noticeRequest(id),
+  );
   const [match, extra] = [
     ...phases,
     ...ordinary.map((q) => ({
@@ -365,6 +392,18 @@ const followsHandoffs = (status: ProjectStatus) =>
 /** The agents whose assignments can change what `handoffStatus` returns for this board. */
 export const handoffAgents = (statuses: readonly ProjectStatus[]): ReadonlySet<string> =>
   new Set(statuses.filter(followsHandoffs).flatMap((status) => status.agents ?? []));
+
+/** What a board reads to run `handoffStatus` on each of its rows, or null when it needs nothing. */
+export const boardHandoffs = (statuses: readonly ProjectStatus[]) => {
+  const agents = handoffAgents(statuses);
+  if (!agents.size) return null;
+  const ids = new Set<string>(statuses.map((status) => status.id));
+  // A verified assignment counts only for its own row or its own agent, not for its manager's.
+  return {
+    agents,
+    verified: (target: string, assignment: string) => agents.has(target) || ids.has(assignment),
+  };
+};
 
 export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): ProjectStatus {
   if (!followsHandoffs(status)) return status;

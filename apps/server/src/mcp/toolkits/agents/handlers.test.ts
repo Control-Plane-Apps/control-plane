@@ -38,6 +38,7 @@ import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "../../../orchestration/Services/OrchestrationEngine.ts";
+import { activeThreadReads } from "../../../orchestration/activeThreads.testHelper.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionProjectRepository } from "../../../persistence/Services/ProjectionProjects.ts";
 import {
@@ -350,6 +351,7 @@ const makeHarness = Effect.fn("makeAgentsToolkitHarness")(function* (input: Harn
         Effect.succeed(Option.fromNullishOr(projects.find((entry) => entry.id === projectId))),
       getShellSnapshot: () =>
         Effect.succeed({ snapshotSequence: 1, projects, threads: live(), updatedAt: LONG_AGO }),
+      ...activeThreadReads(live),
     }),
     Layer.mock(ProjectionTurnRepository)({
       listByThreadId: ({ threadId }) => Effect.succeed(turns.get(threadId) ?? []),

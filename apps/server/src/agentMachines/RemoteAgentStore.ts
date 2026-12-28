@@ -4,12 +4,15 @@
  * the state dir, written atomically: a fork migration would renumber on every
  * upstream sync. Settled managers never expire and records carry briefs, queued
  * messages and receipts, so the file can reach several megabytes.
+ * `linkedAgentDatabase.ts` can hold the same records in the database instead. It is switched off:
+ * only a database that a later version switched on uses it.
  * Fork-owned; see docs/internals/multi-machine-agents.md.
  *
  * @module RemoteAgentStore
  */
 import { hasReturnedWorkerRoute } from "../reach/projectMoveAgentRoutes.ts";
 import { RemoteAgentRecord } from "@cp/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -18,11 +21,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as Struct from "effect/Struct";
 
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeFS from "node:fs";
 import { projectMoveFenceOwner, withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as ServerConfig from "../config.ts";
+import { openLinkedAgentDatabase } from "./linkedAgentDatabase.ts";
+import { freeze } from "./linkedAgentRows.ts";
+import { isRemoteAgentStoreError, RemoteAgentStoreError } from "./remoteAgentStoreError.ts";
 
 /** Settled managers remain addressable. Lost agents and settled workers expire. */
 export const REMOTE_AGENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -40,23 +47,14 @@ const RecordJson = Schema.fromJsonString(RemoteAgentRecord);
 const decodeRecord = Schema.decodeUnknownOption(RecordJson);
 const encodeRecord = Schema.encodeSync(RecordJson);
 
+/** What `persist` names the file it writes before moving it into place. */
+const TEMP_NAME = /^remote-agents\.json\.\d+\.\d+\.tmp$/;
+
 const FILE_START = Buffer.from('{"version":1,"agents":[');
 const COMMA = Buffer.from(",");
 const FILE_END = Buffer.from("]}");
 
-/** Shared records are read-only: a caller must not change what the store believes is on disk. */
-const freeze = <A>(value: A): A => {
-  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const child of Object.values(value)) freeze(child);
-  }
-  return value;
-};
-
-export class RemoteAgentStoreError extends Schema.TaggedError<RemoteAgentStoreError>()(
-  "RemoteAgentStoreError",
-  { detail: Schema.String, cause: Schema.optional(Schema.Defect()) },
-) {}
+export { RemoteAgentStoreError };
 
 export interface RemoteAgentStoreShape {
   readonly list: Effect.Effect<ReadonlyArray<RemoteAgentRecord>, RemoteAgentStoreError>;
@@ -88,9 +86,7 @@ export class RemoteAgentStore extends Context.Service<RemoteAgentStore, RemoteAg
   "t3/agentMachines/RemoteAgentStore",
 ) {}
 
-const isRemoteAgentStoreError = Schema.is(RemoteAgentStoreError);
-
-const make = Effect.gen(function* () {
+const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean }) {
   const sql = yield* SqlClient.SqlClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const config = yield* ServerConfig.ServerConfig;
@@ -111,6 +107,14 @@ const make = Effect.gen(function* () {
           isRemoteAgentStoreError(cause) ? cause : fail("write registry")(cause),
         ),
       );
+  /** Null while the file is in charge, which is decided once, at start. */
+  const database = yield* openLinkedAgentDatabase({
+    sql,
+    stateDir: config.stateDir,
+    registryWrite,
+    switchOn: options.switchOn,
+  });
+
   // Registry reads and writes run while registryWrite holds the server's only SQLite
   // connection. Keep them synchronous: async fs waits on libuv's small thread pool, and
   // a busy pool (slow DNS, slow disk) would then stall every query on the server.
@@ -169,7 +173,7 @@ const make = Effect.gen(function* () {
     try: () => decode(NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath) : null),
     catch: fail("read"),
   });
-  const load = Effect.gen(function* () {
+  const loadFile = Effect.gen(function* () {
     const records = yield* read;
     if (Option.isSome(records)) return records.value;
     // Re-read under the shared writer lock before setting aside a legacy unreadable file.
@@ -187,6 +191,8 @@ const make = Effect.gen(function* () {
       }),
     );
   });
+
+  const load = database ? database.load : loadFile;
 
   const prune = (
     records: ReadonlyArray<RemoteAgentRecord>,
@@ -214,6 +220,7 @@ const make = Effect.gen(function* () {
       const kept = preserveAll
         ? next
         : prune(next, DateTime.toEpochMillis(now), new Set(fences.map((row) => row.project_id)));
+      if (database) return yield* database.save(kept);
       const contents = encode(kept);
       // The caller read the file under this same lock, so identical bytes are already in place.
       if (seen?.bytes.equals(contents.bytes)) return;
@@ -232,9 +239,43 @@ const make = Effect.gen(function* () {
       remember(kept, contents);
     });
 
-  const list = lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));
+  // A server killed inside `persist` leaves its temp file behind. That file only ever exists
+  // while its writer holds the write lock, so one still there once this server has the lock is
+  // a leftover, whichever server made it. Nothing here may keep the server from starting.
+  const leftoverFailed = (path: string) => (cause: unknown) =>
+    Effect.logWarning("could not remove leftover linked-agent temp files", { path, cause });
+  const removeLeftovers = Effect.gen(function* () {
+    // List before locking, so a start with nothing to remove never waits for another server.
+    const names = yield* Effect.try(() =>
+      NodeFS.readdirSync(config.stateDir).filter((name) => TEMP_NAME.test(name)),
+    );
+    if (names.length === 0) return;
+    yield* registryWrite(
+      Effect.forEach(
+        names.map((name) => `${config.stateDir}/${name}`),
+        (path) =>
+          Effect.try(() => {
+            // lstat reports a link as a link. A finished save has already moved its file away.
+            if (NodeFS.lstatSync(path, { throwIfNoEntry: false })?.isFile()) NodeFS.rmSync(path);
+          }).pipe(Effect.catch(leftoverFailed(path))),
+        { discard: true },
+      ),
+    );
+  }).pipe(
+    // A failed COMMIT is a defect, not a typed error.
+    Effect.catchCauseIf(
+      (cause) => !Cause.hasInterrupts(cause),
+      (cause) => leftoverFailed(config.stateDir)(Cause.squash(cause)),
+    ),
+  );
+  yield* removeLeftovers;
 
-  const loadForMove = Effect.gen(function* () {
+  // A database read waits for the connection anyway, so it does not queue behind writers here.
+  const list = database
+    ? database.load
+    : lock.withPermits(1)(load.pipe(Effect.map((records) => [...records])));
+
+  const loadFileForMove = Effect.gen(function* () {
     const unreadable = new RemoteAgentStoreError({
       detail: "Recover the unreadable linked-agent registry before moving a coordinator.",
     });
@@ -248,6 +289,7 @@ const make = Effect.gen(function* () {
     if (Option.isNone(records)) return yield* unreadable;
     return records.value;
   });
+  const loadForMove = database ? database.loadForMove : loadFileForMove;
   const listForMove = lock.withPermits(1)(loadForMove);
   const checkRemoteClaim = (threadId: string, projectId: string) =>
     Effect.gen(function* () {
@@ -294,7 +336,8 @@ const make = Effect.gen(function* () {
             occupied.add(agent.threadId);
           }
           const next = [...other, ...agents];
-          if (!verifyOnly && !encode(records).bytes.equals(encode(next).bytes))
+          // The database compares agent by agent when it saves.
+          if (!verifyOnly && (database || !encode(records).bytes.equals(encode(next).bytes)))
             yield* persist(next, true);
         }),
       ).pipe(
@@ -342,7 +385,13 @@ const make = Effect.gen(function* () {
           const records = yield* load;
           const current = records.find((r) => r.threadId === threadId);
           if (current === undefined) return Option.none<RemoteAgentRecord>();
-          const next = change(current);
+          const changed = change(current);
+          // An ended record has no start to report. An older version drops the field, so
+          // keeping it would change the checksum of a Project move.
+          const next =
+            changed.endedAt === null || changed.startUnconfirmedAt === undefined
+              ? changed
+              : Struct.omit(changed, ["startUnconfirmedAt"]);
           if (threadId !== next.threadId || current.homeProjectId !== next.homeProjectId)
             return yield* new RemoteAgentStoreError({
               detail: "An agent update must preserve its thread and home Project.",
@@ -379,15 +428,18 @@ const make = Effect.gen(function* () {
     list,
     // Writers take the registry semaphore before SQLite. Shell readers already
     // hold SQLite, so read the complete old or new file without that semaphore.
-    listForStatus: read.pipe(
-      Effect.flatMap((records) =>
-        Option.isSome(records)
-          ? Effect.succeed(records.value)
-          : Effect.fail(
-              new RemoteAgentStoreError({ detail: "Could not read linked agent placements." }),
-            ),
-      ),
-    ),
+    // The database store needs no semaphore either: it reads on the caller's own connection.
+    listForStatus: database
+      ? database.load
+      : read.pipe(
+          Effect.flatMap((records) =>
+            Option.isSome(records)
+              ? Effect.succeed(records.value)
+              : Effect.fail(
+                  new RemoteAgentStoreError({ detail: "Could not read linked agent placements." }),
+                ),
+          ),
+        ),
     listForMove,
     replaceForMove,
     get,
@@ -397,4 +449,11 @@ const make = Effect.gen(function* () {
   } satisfies RemoteAgentStoreShape;
 });
 
-export const RemoteAgentStoreLive = Layer.effect(RemoteAgentStore, make);
+/**
+ * `switchOn` moves the registry into the database at start. It is a constant in the code, not a
+ * setting: only tests pass true until the release that switches every server over.
+ */
+export const remoteAgentStoreLayer = (options: { readonly switchOn: boolean }) =>
+  Layer.effect(RemoteAgentStore, make(options));
+
+export const RemoteAgentStoreLive = remoteAgentStoreLayer({ switchOn: false });
