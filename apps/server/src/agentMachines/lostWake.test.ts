@@ -51,6 +51,8 @@ const settledThread = makePeerThread("remote-1", {
   latestTurn: turn("turn-0"),
   latestUserMessageAt: TEST_NOW,
 });
+/** Someone woke it on its own machine, so a lookup there can prove a message absent. */
+const awakeThread = makePeerThread("remote-1", { latestTurn: turn("turn-0") });
 const lost = new PeerError({
   kind: "timeout",
   detail: "The linked machine did not answer in time.",
@@ -373,21 +375,22 @@ describe("a machine that answers reads but never takes the message", () => {
   test("ends an instruction too, although each check proves it did not arrive", (h) =>
     Effect.gen(function* () {
       yield* turnAtHome;
-      yield* seed(h);
+      yield* seed(h, settledRecord(), awakeThread);
       const messageId = "cp-remote-send:remote-1:instruction-one";
       h.link.uncommitted = messageId;
       h.link.start = () => "never arrives";
       yield* send({ receiptId: "instruction-one" });
       yield* poll(12);
       expect(new Set(h.asked)).toEqual(new Set([messageId]));
-      expect(h.pushes()).toHaveLength(1);
+      expect(h.asked.length).toBeGreaterThan(2);
+      expect(h.pushes()).toEqual([expect.stringMatching(/may or may not have arrived/)]);
       expect((yield* saved).queuedSends).toEqual([]);
     }));
 
   test("never says that nothing was sent after an attempt that left no trace", (h) =>
     Effect.gen(function* () {
       yield* turnAtHome;
-      yield* seed(h);
+      yield* seed(h, settledRecord(), awakeThread);
       const messageId = "cp-remote-send:remote-1:instruction-one";
       h.link.uncommitted = messageId;
       h.link.start = () => "never arrives";
