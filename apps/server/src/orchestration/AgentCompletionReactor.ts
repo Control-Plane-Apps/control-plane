@@ -285,25 +285,35 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   protectedThreads: ReadonlySet<ThreadId>,
   /** Threads with a provider session here. The others may only be marked to continue a turn. */
   live: ReadonlySet<ThreadId> = protectedThreads,
+  /** Looks at this one start of an exited process alone, in a server that already runs. */
+  only?: { readonly threadId: ThreadId; readonly messageId: MessageId },
 ) {
+  const skips = (threadId: ThreadId, messageId: string) =>
+    only
+      ? threadId !== only.threadId || messageId !== only.messageId
+      : protectedThreads.has(threadId);
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
   // Read before the recovery below releases any pending slot.
   const lost = yield* lostUserMessages(sql);
-  yield* reportUnconfirmedStarts({
-    sql,
-    engine,
-    messages: yield* ProjectionThreadMessageRepository.pipe(
-      Effect.provide(ProjectionThreadMessageRepositoryLive),
-    ),
-    tellLinkedManager: tellLinkedManager(
+  if (!only)
+    yield* reportUnconfirmedStarts({
+      sql,
       engine,
-      Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
-    ),
-    live,
-  }).pipe(
-    Effect.ignoreCause({ log: true, message: "Could not report messages that may have been sent" }),
-  );
+      messages: yield* ProjectionThreadMessageRepository.pipe(
+        Effect.provide(ProjectionThreadMessageRepositoryLive),
+      ),
+      tellLinkedManager: tellLinkedManager(
+        engine,
+        Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
+      ),
+      live,
+    }).pipe(
+      Effect.ignoreCause({
+        log: true,
+        message: "Could not report messages that may have been sent",
+      }),
+    );
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -322,7 +332,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   `;
   for (const { threadId, requestId } of canceled) {
     const target = ThreadId.make(threadId);
-    if (protectedThreads.has(target)) continue;
+    if (skips(target, requestId)) continue;
     const id = `cp-stopped-start:${requestId}`;
     const createdAt = DateTime.formatIso(yield* DateTime.now);
     yield* engine.dispatch({
@@ -361,7 +371,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   `;
   for (const row of interrupted) {
     const threadId = ThreadId.make(row.threadId);
-    if (protectedThreads.has(threadId)) continue;
+    if (skips(threadId, row.requestId)) continue;
     // A linked provider may have accepted the first send just before exit.
     // Missing adoption alone cannot authorize a replay of the batch.
     const members = yield* resultBatch(sql)({ messageId: MessageId.make(row.requestId) });
@@ -436,7 +446,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   for (const ask of asks) {
     const threadId = ThreadId.make(ask.threadId);
     if (
-      protectedThreads.has(threadId) ||
+      skips(threadId, ask.requestId) ||
       isScheduleMessageId(ask.requestId) ||
       isStatusMessageId(ask.requestId)
     )
@@ -471,7 +481,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   for (const { threadId: thread, requestId } of lost) {
     const threadId = ThreadId.make(thread);
     if (
-      protectedThreads.has(threadId) ||
+      skips(threadId, requestId) ||
       isScheduleMessageId(requestId) ||
       isStatusMessageId(requestId)
     )
@@ -503,7 +513,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   for (const stop of yield* unfinishedUserStops(sql)) {
     const threadId = ThreadId.make(stop.threadId);
     if (
-      protectedThreads.has(threadId) ||
+      skips(threadId, stop.requestId) ||
       isScheduleMessageId(stop.requestId) ||
       isStatusMessageId(stop.requestId)
     )
@@ -1492,8 +1502,8 @@ export const make = Effect.gen(function* () {
   const ran = new Set<ThreadId>();
   // Projects with a thread that closed while it had a question to answer.
   const closing = new Set<ProjectId>();
-  // When this server first saw a delivery wait behind another start.
-  const heldBehindStart = new Map<MessageId, number>();
+  // When this server first saw a delivery wait behind another start, by Project.
+  const heldBehindStart = new Map<ProjectId, Map<MessageId, number>>();
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
     projectId: ProjectId,
@@ -1502,6 +1512,8 @@ export const make = Effect.gen(function* () {
     deliveries: ReadonlyArray<AgentDelivery>,
   ) {
     const createdAt = yield* nowIso;
+    const heldSince = heldBehindStart.get(projectId) ?? new Map<MessageId, number>();
+    let leftover: MessageId | undefined;
     /** Null once a delivery may start, else whether only a start that waits is in its way. */
     const inTheWay = Effect.gen(function* () {
       const session = Option.getOrNull(yield* sessions.getByThreadId({ threadId: recipientId }));
@@ -1515,21 +1527,22 @@ export const make = Effect.gen(function* () {
       const waitedLong =
         now - Date.parse(start.requestedAt) > AGENT_QUEUED_START_GRACE_MS &&
         deliveries.some(
-          ({ messageId }) =>
-            now - (heldBehindStart.get(messageId) ?? now) > AGENT_QUEUED_START_GRACE_MS,
+          ({ messageId }) => now - (heldSince.get(messageId) ?? now) > AGENT_QUEUED_START_GRACE_MS,
         );
-      return waitedLong && (yield* isAbandonedStart(sql, recipientId, start.messageId))
-        ? null
-        : ("start" as const);
+      if (!waitedLong || !(yield* isAbandonedStart(sql, recipientId, start.messageId)))
+        return "start" as const;
+      leftover = start.messageId;
+      return null;
     });
     const blocked = yield* inTheWay;
     if (blocked) {
       // The end of a turn starts a pass. Nothing may follow a start that no turn takes.
       if (blocked === "start") {
         parkedDeliveries.add(projectId);
+        heldBehindStart.set(projectId, heldSince);
         for (const { messageId, handled } of deliveries) {
-          if (handled || heldBehindStart.has(messageId)) continue;
-          heldBehindStart.set(messageId, Date.parse(createdAt));
+          if (handled || heldSince.has(messageId)) continue;
+          heldSince.set(messageId, Date.parse(createdAt));
           yield* Effect.logInfo("agent delivery waits behind another start", {
             threadId: recipientId,
             messageId,
@@ -1543,6 +1556,20 @@ export const make = Effect.gen(function* () {
     if (!ran.has(recipientId) && (yield* resumesAfterRestart(sql, recipientId, earlierAttempts))) {
       parkedDeliveries.add(projectId);
       return;
+    }
+    if (leftover) {
+      parkedDeliveries.add(projectId);
+      // From a release that kept no record of it. What takes its place would hide it from
+      // the next start, so it gets now what that start would do: a retry or a report.
+      yield* recoverUnadoptedAsks(new Set(), new Set(), {
+        threadId: recipientId,
+        messageId: leftover,
+      }).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+        Effect.provideService(OrchestrationEngineService, engine),
+      );
+      const start = yield* turns.getPendingTurnStartByThreadId({ threadId: recipientId });
+      if (Option.isNone(start)) return yield* enqueueOther(projectId);
     }
     // Reconcile the whole recipient before selecting the FIFO prefix. A
     // handled result between two new ones must not force a second wake.
@@ -1669,7 +1696,7 @@ export const make = Effect.gen(function* () {
           parkedDeliveries.add(projectId);
           return;
         }
-        for (const messageId of [head.messageId, ...followers]) heldBehindStart.delete(messageId);
+        for (const messageId of [head.messageId, ...followers]) heldSince.delete(messageId);
         if (head.started) {
           cooling.add(head.messageId);
           yield* Effect.sleep("5 seconds").pipe(
@@ -1769,6 +1796,7 @@ export const make = Effect.gen(function* () {
   ) {
     const row = Option.getOrNull(yield* projects.getById({ projectId }));
     if (row === null) {
+      heldBehindStart.delete(projectId);
       parkedDeliveries.delete(projectId);
       return;
     }
@@ -1789,6 +1817,7 @@ export const make = Effect.gen(function* () {
       );
     }
     if (row.deletedAt !== null) {
+      heldBehindStart.delete(projectId);
       parkedDeliveries.delete(projectId);
       return;
     }
@@ -1829,6 +1858,13 @@ export const make = Effect.gen(function* () {
     // already held still starts, so a queued send is never stranded.
     const deliveries = yield* queries.listDeliveries(projectId);
     parkedDeliveries.delete(projectId);
+    const heldSince = heldBehindStart.get(projectId);
+    if (heldSince) {
+      const open = new Set(deliveries.filter((d) => !d.handled).map((d) => d.messageId));
+      for (const messageId of heldSince.keys())
+        if (!open.has(messageId)) heldSince.delete(messageId);
+      if (!heldSince.size) heldBehindStart.delete(projectId);
+    }
     for (const [recipientId, pending] of Map.groupBy(deliveries, (delivery) => delivery.threadId)) {
       yield* startNextDelivery(
         projectId,

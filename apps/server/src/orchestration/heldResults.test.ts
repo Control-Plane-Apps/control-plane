@@ -137,6 +137,11 @@ const makeProvider = Effect.gen(function* () {
     layer,
     hooks,
     sentTo: (threadId: ThreadId) => sent.filter((turn) => turn.threadId === threadId),
+    /** As if what was sent to this thread never reached the provider. */
+    forget: (threadId: ThreadId) => {
+      open.delete(threadId);
+      sent.splice(0, sent.length, ...sent.filter((turn) => turn.threadId !== threadId));
+    },
     started: (threadId: ThreadId) =>
       report(threadId, open.get(threadId)!, "turn.started", {}).pipe(Effect.asVoid),
     finish: (threadId: ThreadId, text?: string) =>
@@ -478,6 +483,39 @@ describe("a worker's result in a quiet Project", () => {
         assert.lengthOf(results(fake), 1);
       }).pipe(Effect.scoped, Effect.provide(server(fake, database)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("does not lose a result whose start an older release left without a record", () =>
+    withTeam((fake) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* fake.finish(COORDINATOR, "Planned.");
+        yield* settle;
+        yield* fake.finish(WORKER, "The work is done.");
+        yield* settle;
+        // The older release ended before its provider took the result.
+        fake.forget(COORDINATOR);
+        yield* sql`DELETE FROM waiting_turn_starts`;
+        yield* sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL
+          WHERE thread_id = ${COORDINATOR}`;
+        yield* send(WORKER, "mcp-agent-message:next", ask);
+        yield* settle;
+        yield* fake.started(WORKER);
+        yield* fake.finish(WORKER, "More is done.");
+        yield* settle;
+        yield* wait(60);
+        assert.lengthOf(results(fake), 0);
+        yield* wait(90);
+        assert.lengthOf(results(fake), 1);
+        yield* fake.started(COORDINATOR);
+        yield* fake.finish(COORDINATOR, "Read.");
+        yield* settle;
+        yield* wait(150);
+        assert.lengthOf(results(fake), 1);
+        const more = fake.sentTo(COORDINATOR).filter(({ text }) => text.includes("More is done."));
+        assert.lengthOf(more, 1);
+      }),
+    ),
   );
 
   it.effect("leaves a message the user stopped alone, and starts once after it", () =>
