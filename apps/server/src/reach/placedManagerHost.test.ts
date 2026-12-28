@@ -11,9 +11,11 @@ import {
   type OrchestrationCommand,
 } from "@cp/contracts";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { TestClock } from "effect/testing";
 import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { RemoteAgents } from "../agentMachines/RemoteAgents.ts";
@@ -73,9 +75,20 @@ const request = (operation: PlacedManagerOperation): PlacedManagerRequest => ({
   operation,
 });
 
+/** Runs the clock until the effect is over. */
+const overTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const running = yield* Effect.forkChild(effect);
+    const clock = yield* Effect.forkChild(
+      TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow), Effect.forever),
+    );
+    return yield* Fiber.join(running).pipe(Effect.ensuring(Fiber.interrupt(clock)));
+  });
+
 const fixture = Effect.gen(function* () {
   let record = makeRecord({ threadId: manager.id, manager: true });
   let live = manager;
+  let assistant: Record<string, unknown> = project.assistant;
   let timeouts = 0;
   let linked = makeRecord({
     threadId: "linked-child",
@@ -91,6 +104,7 @@ const fixture = Effect.gen(function* () {
     AgentCreateLockLive,
     Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(EnvironmentId.make("home")) }),
     Layer.mock(AgentMachines)({
+      isReachable: () => Effect.succeed(true),
       shell: (id) =>
         Effect.gen(function* () {
           if (timeouts > 0) {
@@ -126,7 +140,11 @@ const fixture = Effect.gen(function* () {
     }),
     Layer.mock(ProjectionSnapshotQuery)({
       getProjectShellById: (id) =>
-        Effect.succeed(id === project.id ? Option.some(project) : Option.none()),
+        Effect.sync(() =>
+          id === project.id
+            ? Option.some({ ...project, assistant } as unknown as typeof project)
+            : Option.none(),
+        ),
       getThreadShellById: (id) =>
         Effect.succeed(Option.fromNullishOr(local.find((thread) => thread.id === id))),
       getShellSnapshot: () =>
@@ -232,6 +250,15 @@ const fixture = Effect.gen(function* () {
     pinWorker: () => {
       worker = { ...worker, pinnedAt: TEST_NOW };
     },
+    changeWorker: (patch: Partial<typeof worker>) => {
+      worker = { ...worker, ...patch };
+    },
+    changeLinked: (patch: Partial<typeof linked>) => {
+      linked = { ...linked, ...patch };
+    },
+    changeChild: (patch: Partial<typeof child>) => {
+      local[0] = { ...child, ...patch };
+    },
     startChild: () => {
       local[0] = {
         ...child,
@@ -245,6 +272,12 @@ const fixture = Effect.gen(function* () {
           updatedAt: TEST_NOW,
         },
       };
+    },
+    changeManager: (patch: Partial<typeof live>) => {
+      live = { ...live, ...patch };
+    },
+    changeAssistant: (patch: Record<string, unknown>) => {
+      assistant = { ...assistant, ...patch };
     },
     unpin: () => {
       live = { ...live, pinnedAt: null };
@@ -502,10 +535,10 @@ it.effect("rechecks a transient shell timeout without replaying a manager comman
     const { call, failReads, commands } = yield* fixture;
     const create = request({ op: "create", input: { title: "Agent", message: "Inspect" } });
     failReads(1);
-    yield* call(create);
+    yield* overTime(call(create));
     expect(commands.map((command) => command.type)).toEqual(["thread.create", "thread.turn.start"]);
-    failReads(2);
-    const result = yield* Effect.result(call(create));
+    failReads(100);
+    const result = yield* overTime(Effect.result(call(create)));
     expect(result).toMatchObject({ failure: { message: expect.stringContaining("timed out") } });
     expect(commands).toHaveLength(2);
   }),
@@ -603,6 +636,107 @@ it.effect("a linked follow-up returns to the manager and a newly pinned worker i
     pinWorker();
     expect((yield* Effect.result(call(input)))._tag).toBe("Failure");
     expect(sent).toEqual(["linked-child"]);
+  }),
+);
+
+it.effect("a refused send says who created the agent only when that is the reason", () =>
+  Effect.gen(function* () {
+    const linked = ThreadId.make("linked-child");
+    type Fixture = Effect.Success<typeof fixture>;
+    const notCreated = "You do not manage this agent";
+    const cases: ReadonlyArray<[string, ThreadId, ((f: Fixture) => void) | null]> = [
+      ["your own thread", manager.id, null],
+      ["your coordinator", project.assistant.coordinatorThreadId, null],
+      ["no active agent with that ID", ThreadId.make("unknown"), null],
+      ["no active agent with that ID", linked, (f) => f.changeLinked({ homeProjectId: "another" })],
+      [notCreated, sibling.id, null],
+      [notCreated, linked, (f) => f.changeLinked({ creatorThreadId: "another" })],
+      ["is archived", child.id, (f) => f.changeChild({ archivedAt: TEST_NOW })],
+      ["no longer a one-off", child.id, (f) => f.changeChild({ pinnedAt: TEST_NOW })],
+      ["no longer a one-off", linked, (f) => f.changeLinked({ manager: true })],
+      ["still being created", linked, (f) => f.changeLinked({ state: "pending" })],
+      ["will not come back", linked, (f) => f.changeLinked({ state: "lost" })],
+      ["is archived", linked, (f) => f.changeWorker({ archivedAt: TEST_NOW })],
+      ["no longer a one-off", linked, (f) => f.changeWorker({ pinnedAt: TEST_NOW })],
+      ["you created", linked, (f) => f.changeWorker({ createdAt: "2026-01-01T00:00:00.000Z" })],
+      ["still yours", linked, (f) => f.changeWorker({ id: ThreadId.make("moved") })],
+    ];
+    for (const [reason, threadId, change] of cases) {
+      const f = yield* fixture;
+      change?.(f);
+      const error = yield* f
+        .call(
+          request({
+            op: "send",
+            input: { threadId, message: "New work", replyPath: [manager.id] },
+          }),
+        )
+        .pipe(Effect.asVoid, Effect.flip);
+      expect(error.message).toContain(reason);
+      expect(error.message).toMatch(/Nothing was sent\.$/);
+      expect(error.message.includes(notCreated)).toBe(reason === notCreated);
+      expect(error).toMatchObject({ unsent: true });
+      expect([...f.sent, ...f.commands]).toEqual([]);
+    }
+  }),
+);
+
+it.effect("a valid manager that cannot work now is told why and that nothing was sent", () =>
+  Effect.gen(function* () {
+    type Fixture = Effect.Success<typeof fixture>;
+    const cases: ReadonlyArray<[string, (f: Fixture) => unknown]> = [
+      ["still confirming your own state", (f) => f.change({ unreachableSince: TEST_NOW })],
+      ["still confirming your own state", (f) => f.change({ lastPhase: "stale" })],
+      ["still confirming your own state", (f) => f.change({ state: "pending" })],
+      ["on hold", (f) => f.change({ waitId: "hold" })],
+      [
+        "Your Project moved to another machine",
+        (f) => f.change({ waitId: "hold", preservedMoveWaitId: "hold" }),
+      ],
+      ["no longer tracks your thread", (f) => f.change({ state: "lost", endedAt: TEST_NOW })],
+      ["stopped or settled", (f) => f.change({ stoppingAt: TEST_NOW })],
+      ["stopped or settled", (f) => f.change({ state: "settled", endedAt: TEST_NOW })],
+      ["thread is moving", (f) => f.change({ handoff: {} as never })],
+      ["archived or settled", (f) => f.changeManager({ settledAt: TEST_NOW })],
+      ["archived or settled", (f) => f.changeManager({ archivedAt: TEST_NOW })],
+      ["no longer a manager's", (f) => f.unpin()],
+      ["does not list your own thread", (f) => f.changeManager({ id: ThreadId.make("gone") })],
+      ["another coordinator", (f) => f.changeAssistant({ coordinatorThreadId: "newer" })],
+      ["Project is archived", (f) => f.changeAssistant({ archivedAt: TEST_NOW })],
+      ["Project is moving", () => undefined],
+      ["Shell timed out", (f) => f.failReads(100)],
+    ];
+    const temporary = [
+      "still confirming your own state",
+      "on hold",
+      "thread is moving",
+      "Project is moving",
+      "does not list your own",
+    ];
+    for (const [reason, change] of cases) {
+      const f = yield* fixture;
+      change(f);
+      if (reason === "Project is moving")
+        yield* f.sql`INSERT INTO project_move_fences(project_id,move_id) VALUES (${project.id},'move')`;
+      const error = yield* overTime(
+        f
+          .call(
+            request({
+              op: "send",
+              input: { threadId: child.id, message: "New work", replyPath: [manager.id] },
+            }),
+          )
+          .pipe(Effect.asVoid, Effect.flip),
+      );
+      expect(error.message).toContain(reason);
+      expect(error.message).toContain("Nothing was sent.");
+      expect(error.message).not.toContain("Only an active Project's coordinator");
+      expect(/temporary|Try again/.test(error.message)).toBe(
+        temporary.some((text) => reason.startsWith(text)) || reason === "Shell timed out",
+      );
+      expect(error).toMatchObject({ unsent: true });
+      expect([...f.sent, ...f.commands]).toEqual([]);
+    }
   }),
 );
 
