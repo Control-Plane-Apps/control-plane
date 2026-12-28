@@ -205,9 +205,62 @@ function checkRegistry(raw: string | null) {
   return protectedResults;
 }
 
+/**
+ * The linked agents in the database, as the text of a registry file, or null while the file is in
+ * charge. A trial that only imported this very file changed nothing, so the file still counts.
+ */
+function agentRows(db: NodeSqlite.DatabaseSync, file: string | null) {
+  if (
+    !db
+      .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='linked_agent_store'")
+      .get()
+  )
+    return null;
+  const store = db.prepare("SELECT * FROM linked_agent_store WHERE id=1").get();
+  if (store?.active !== 1) return null;
+  if (
+    store.copy_kind === "complete" &&
+    store.copy_revision === store.revision &&
+    store.copy_hash === store.imported_hash &&
+    store.imported_hash ===
+      (file === null ? null : NodeCrypto.createHash("sha256").update(file).digest("hex"))
+  )
+    return null;
+  if (store.unreadable !== "[]") throw blocked("unreadable linked agents");
+  const results = db.prepare(
+    "SELECT result_id,assignment,placement FROM linked_agent_results WHERE thread_id=? ORDER BY position",
+  );
+  const agents = db
+    .prepare(
+      "SELECT thread_id,record FROM linked_agents WHERE removed_at IS NULL ORDER BY position",
+    )
+    .all()
+    .map((row) => {
+      const agent = JSON.parse(String(row.record)) as Record<string, unknown>;
+      const received = results.all(row.thread_id!);
+      if (received.length === 0) return agent;
+      const column = (name: "assignment" | "placement") => {
+        const entries = received.flatMap((result) =>
+          result[name] === null
+            ? []
+            : [[String(result.result_id), JSON.parse(String(result[name])) as unknown] as const],
+        );
+        return entries.length === 0 ? undefined : Object.fromEntries(entries);
+      };
+      const [assignments, placements] = [column("assignment"), column("placement")];
+      return {
+        ...agent,
+        resultReceipts: received.map((result) => result.result_id),
+        ...(assignments ? { resultAssignments: assignments } : {}),
+        ...(placements ? { resultPlacements: placements } : {}),
+      };
+    });
+  return JSON.stringify({ version: 1, agents });
+}
+
 // Compare all receipts, including changed payloads under an existing command ID.
 // Iterate instead of loading the command history into launcher memory.
-function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
+function evidence(file: string, registryText: string | null, locked?: NodeSqlite.DatabaseSync) {
   const db = locked ?? new NodeSqlite.DatabaseSync(file, { readOnly: true });
   try {
     const has = (table: string) =>
@@ -515,7 +568,11 @@ function evidence(file: string, locked?: NodeSqlite.DatabaseSync) {
          ORDER BY project_id`,
         );
     }
-    return { digest: hash.digest("hex"), protectedState };
+    return {
+      digest: hash.digest("hex"),
+      protectedState,
+      agents: agentRows(db, registryText),
+    };
   } finally {
     if (!locked) db.close();
   }
@@ -529,12 +586,12 @@ function fingerprint(
   agents: string | null,
   locked?: NodeSqlite.DatabaseSync,
 ) {
-  const protectedResults = checkRegistry(agents);
-  const state = evidence(file, locked);
+  const state = evidence(file, agents, locked);
+  const protectedResults = checkRegistry(state.agents ?? agents);
   return {
     protectedState: protectedResults || state.protectedState,
     digest: NodeCrypto.createHash("sha256")
-      .update(JSON.stringify([id, state.digest, agents]))
+      .update(JSON.stringify([id, state.digest, agents, ...(state.agents ? [state.agents] : [])]))
       .digest("hex"),
   };
 }

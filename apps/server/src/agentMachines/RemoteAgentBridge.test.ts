@@ -18,6 +18,7 @@ import {
   type OrchestrationThreadShell,
 } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -58,6 +59,7 @@ import {
   RemoteAgentRecord,
   RemoteAgentStoreLive,
   type RemoteAgentStoreShape,
+  remoteAgentStoreLayer,
 } from "./RemoteAgentStore.ts";
 import {
   MemoryRemoteAgentStore,
@@ -337,6 +339,74 @@ const finishedMessages = [
   { id: "cp-agent-message:coordinator:r1", role: "user", text: "Compare plans." },
   { id: "a1", role: "assistant", text: "Plan B wins." },
 ];
+
+describe("RemoteAgentBridge after an older version", () => {
+  for (const archived of [false, true])
+    it.effect(`tells the coordinator each difference once (archived: ${archived})`, () =>
+      Effect.gen(function* () {
+        const report = (id: string, at: string) => ({
+          id,
+          at,
+          outcome: "needs-check" as const,
+          title: `Agent ${id}`,
+          detail: "Read its thread.",
+          threadId: id,
+          projectId: HOME_PROJECT,
+          machineLabel: "Mac Mini",
+        });
+        let untold = [report("a", TEST_NOW), report("b", TEST_NOW), report("c", "2099-01-01")];
+        let failMark = true;
+        const h = harness({
+          replayPush: true,
+          project: homeProject({
+            coordinatorThreadId: COORDINATOR,
+            ...(archived ? { archivedAt: TEST_NOW } : {}),
+          }),
+          storeLayer: Layer.effect(
+            RemoteAgentStore,
+            Effect.map(makeMemoryRemoteAgentStore, (store) => ({
+              ...store,
+              notebook: {
+                read: Effect.succeed(null),
+                dismiss: () => Effect.void,
+                untold: Effect.sync(() => untold),
+                markTold: (ids: readonly string[]) =>
+                  Effect.suspend(() => {
+                    // Stopped between telling and noting it.
+                    if (failMark) {
+                      failMark = false;
+                      return Effect.die("stopped");
+                    }
+                    untold = untold.filter((item) => !ids.includes(item.id));
+                    return Effect.void;
+                  }),
+              },
+            })),
+          ),
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            yield* bridge.pollOnce;
+            // The first report failed. The second one is told all the same.
+            expect(h.pushes()).toHaveLength(archived ? 0 : 2);
+            for (let pass = 0; pass < 2; pass++) yield* bridge.pollOnce;
+          }),
+        );
+        if (archived) {
+          expect(h.pushes()).toEqual([]);
+          expect(untold).toHaveLength(3);
+          return;
+        }
+        const texts = h.pushes().map((push) => push.message.text);
+        expect(texts).toHaveLength(2);
+        expect(texts[0]).toContain("- Needs a check: Agent a on Mac Mini (a). Read its thread.");
+        expect(texts[0]).toContain("Agent b");
+        expect(texts[1]).toContain("Agent c");
+        expect(untold).toEqual([]);
+      }),
+    );
+});
 
 describe("RemoteAgentBridge delivery", () => {
   for (const scenario of ["resume", "Stop", "unknown"] as const) {
@@ -3465,6 +3535,220 @@ describe("RemoteAgentBridge routing", () => {
         }
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  describe("after a kill, an older version, and this version again", () => {
+    // Three folders: the server that is killed, the older version, which only gets the file, and
+    // what the kill left, for the start of this version once the older one has saved.
+    const folders = Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const make = Effect.gen(function* () {
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "linked-agents-older-" });
+        const config = ServerConfig.layerTest(process.cwd(), baseDir);
+        const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
+        const open = (switchOn: boolean) =>
+          remoteAgentStoreLayer({ switchOn }).pipe(
+            Layer.provideMerge(layerConfig),
+            Layer.provide(config),
+            Layer.provide(NodeServices.layer),
+            Layer.orDie,
+          );
+        return { stateDir, file: `${stateDir}/remote-agents.json`, open };
+      });
+      const [running, older, killed] = [yield* make, yield* make, yield* make];
+      return {
+        running,
+        older,
+        killed,
+        /** The copy of the minute lists these agents, as it would long before a kill. */
+        listed: (id: string) =>
+          TestClock.adjust(Duration.minutes(1)).pipe(
+            Effect.andThen(
+              Effect.promise(() => new Promise((resolve) => setImmediate(resolve))).pipe(
+                Effect.andThen(fs.readFileString(running.file)),
+                Effect.repeat({ until: (text) => text.includes(`"threadId":"${id}"`) }),
+              ),
+            ),
+            Effect.orDie,
+          ),
+        /** What a kill right now leaves behind. */
+        kill: Effect.gen(function* () {
+          for (const name of yield* fs.readDirectory(running.stateDir))
+            if (/^(state\.sqlite.*|remote-agents\.json)$/.test(name))
+              yield* fs.copyFile(`${running.stateDir}/${name}`, `${killed.stateDir}/${name}`);
+          yield* fs.copyFile(running.file, older.file);
+        }).pipe(Effect.orDie),
+        /** Going forward, the older version's file is the one that is there. */
+        forward: fs.copyFile(older.file, killed.file).pipe(Effect.orDie),
+      };
+    });
+    /** One server: the store and everything around it on one database, as in the app. */
+    const server = (
+      layer: Layer.Layer<RemoteAgentStore | SqlClient.SqlClient>,
+      options: HarnessOptions = {},
+    ) =>
+      Effect.gen(function* () {
+        const context = yield* Layer.build(layer);
+        return harness({
+          ...options,
+          registry: {
+            store: Context.get(context, RemoteAgentStore),
+            sql: Context.get(context, SqlClient.SqlClient),
+          },
+        });
+      });
+    const startsWith = (h: ReturnType<typeof harness>, text: string) =>
+      [
+        ...h.peer.commands.filter((command) => command.type === "thread.turn.start"),
+        ...h.pushes(),
+      ].filter((command) => command.message.text.includes(text)).length;
+    const samePeer = (from: ReturnType<typeof harness>, to: ReturnType<typeof harness>) => {
+      for (const [id, thread] of from.peer.threads) to.peer.threads.set(id, thread);
+      for (const [id, detail] of from.peer.details) to.peer.details.set(id, detail);
+    };
+    const poll = Effect.gen(function* () {
+      const bridge = yield* RemoteAgentBridge;
+      for (let pass = 0; pass < 3; pass++) {
+        yield* bridge.pollOnce;
+        yield* TestClock.adjust(Duration.seconds(10));
+      }
+    });
+
+    it.effect("sends a message between agents once, though its sender repeats it", () =>
+      Effect.gen(function* () {
+        const at = yield* folders;
+        const text = "Review the plans.";
+        const send = Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = Option.getOrThrow(yield* store.get("remote-1"));
+          return yield* remote.send(record, {
+            peer: true,
+            sender: { id: STANDING, title: "Standing" },
+            replyTo: null,
+            runtimeMode: record.runtimeMode,
+            text,
+          });
+        });
+        const first = yield* server(at.running.open(true));
+        const { messageId } = yield* first.run(
+          Effect.gen(function* () {
+            yield* seed(first, { inFlight: null });
+            yield* at.listed("remote-1");
+            const sent = yield* send;
+            yield* at.kill;
+            return sent;
+          }),
+        );
+        expect(startsWith(first, text)).toBe(1);
+
+        // Its machine has it and is done with it.
+        first.peer.threads.set(
+          "remote-1",
+          makePeerThread("remote-1", { latestTurn: completedTurn() }),
+        );
+        first.peer.details.set("remote-1", {
+          messages: [
+            { id: messageId, role: "user", text, streaming: false },
+            { id: "a1", role: "assistant", text: "Reviewed.", streaming: false },
+          ] as never,
+        });
+        const older = yield* server(at.older.open(false));
+        samePeer(first, older);
+        yield* older.run(
+          Effect.gen(function* () {
+            yield* poll;
+            expect(yield* send).toMatchObject({ duplicate: true, messageId });
+            yield* poll;
+          }),
+        );
+        expect(startsWith(older, text)).toBe(0);
+
+        yield* at.forward;
+        const again = yield* server(at.killed.open(true));
+        samePeer(first, again);
+        yield* again.run(
+          Effect.gen(function* () {
+            yield* poll;
+            expect(yield* send).toMatchObject({ duplicate: true, messageId });
+            yield* poll;
+          }),
+        );
+        expect(startsWith(again, text)).toBe(0);
+      }).pipe(Effect.provide(NodeServices.layer)),
+    );
+
+    for (const [arrived, settled] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ] as const)
+      it.effect(`passes a manager's result on once (had it: ${arrived}, settled: ${settled})`, () =>
+        Effect.gen(function* () {
+          const at = yield* folders;
+          const manager = "linked-manager";
+          const text = "Plan B wins.";
+          const queued = yield* Deferred.make<void>();
+          const first = yield* server(at.running.open(true), {
+            queuedReply: Deferred.succeed(queued, undefined).pipe(Effect.andThen(Effect.never)),
+          });
+          yield* first.run(
+            Effect.gen(function* () {
+              const store = yield* RemoteAgentStore;
+              yield* seed(
+                first,
+                { creatorThreadId: manager, inFlight: request({ replyTo: manager }) },
+                { latestTurn: completedTurn() },
+                assignmentMessages(manager),
+              );
+              yield* store.put(makeRecord({ threadId: manager, manager: true }));
+              first.peer.threads.set(
+                manager,
+                makePeerThread(manager, { pinnedAt: TEST_NOW, hasPendingApprovals: true }),
+              );
+              yield* at.listed(manager);
+              // The manager has it, and the worker's request is not cleared yet.
+              const polling = yield* Effect.forkChild((yield* RemoteAgentBridge).pollOnce);
+              yield* Deferred.await(queued);
+              yield* Fiber.interrupt(polling);
+              const owner = Option.getOrThrow(yield* store.get(manager));
+              expect(owner.queuedSends).toHaveLength(1);
+              if (arrived) {
+                const idle = makePeerThread(manager, { pinnedAt: TEST_NOW });
+                first.peer.threads.set(manager, idle);
+                yield* (yield* RemoteAgents).startQueued(owner, idle);
+              }
+              yield* at.kill;
+            }),
+          );
+          first.peer.threads.set(
+            manager,
+            makePeerThread(manager, {
+              pinnedAt: settled ? null : TEST_NOW,
+              ...(settled ? { settledAt: TEST_NOW } : {}),
+            }),
+          );
+          const older = yield* server(at.older.open(false));
+          samePeer(first, older);
+          yield* older.run(poll);
+          yield* at.forward;
+          const again = yield* server(at.killed.open(true));
+          samePeer(first, again);
+          const reported = yield* again.run(
+            Effect.gen(function* () {
+              const { notebook } = yield* RemoteAgentStore;
+              yield* poll;
+              return (yield* notebook!.read)?.differences.length ?? 0;
+            }),
+          );
+          const sent = [first, older, again].map((h) => startsWith(h, text));
+          expect(sent[0]).toBe(arrived ? 1 : 0);
+          expect(sent.reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(1);
+          // Not sent at all is only right when someone hears about it.
+          expect(sent.includes(1) || reported > 0).toBe(true);
+        }).pipe(Effect.provide(NodeServices.layer)),
+      );
+  });
 
   for (const action of ["consumption", "Stop"] as const) {
     it.effect(`does not replay a linked child's completion after ${action} and restart`, () =>

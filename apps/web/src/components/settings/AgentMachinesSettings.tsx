@@ -69,6 +69,7 @@ import { loadPreferences } from "./LoadBalancingSettings";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { searchableSetting } from "./settingsSearch";
 import { MachineActivityView } from "./MachineActivityView";
+import { LinkedAgentNoticesSettings } from "./LinkedAgentNoticesSettings";
 import { WaitingAgentsSettings } from "./WaitingAgentsSettings";
 
 /**
@@ -269,6 +270,7 @@ export interface AgentMachinesCheckState {
   /** When `statuses` arrived; token expiry is measured from here, not from render. */
   readonly checkedAt: number;
   readonly waitingAgents?: AgentMachinesResult["waitingAgents"];
+  readonly agentNotices?: AgentMachinesResult["agentNotices"];
   readonly error?: string;
 }
 
@@ -277,6 +279,7 @@ function checkedState(result: AgentMachinesResult): AgentMachinesCheckState {
     phase: "done",
     statuses: agentMachineStatusesById(result.machines),
     waitingAgents: result.waitingAgents,
+    agentNotices: result.agentNotices,
     checkedAt: Date.now(),
   };
 }
@@ -365,6 +368,7 @@ function AgentMachinesBody({
       ...checkedState(result),
       phase: "checking",
       waitingAgents: previous.waitingAgents,
+      agentNotices: previous.agentNotices,
     }));
     void requestCheck();
   };
@@ -433,6 +437,24 @@ function AgentMachinesBody({
       }
     } finally {
       setResumingId(null);
+    }
+  };
+
+  const dismissNotices = async (ids: readonly string[]) => {
+    if (check.phase !== "done") return;
+    const result = await agentMachines({
+      environmentId,
+      input: { action: "dismissNotices", ids },
+    });
+    if (result._tag === "Success") {
+      latestCheck.current++;
+      setCheck(checkedState(result.value));
+    } else if (!isAtomCommandInterrupted(result)) {
+      toastManager.add({
+        type: "error",
+        title: "Could not dismiss these notices",
+        description: agentMachinesErrorMessage(squashAtomCommandFailure(result)),
+      });
     }
   };
 
@@ -534,6 +556,7 @@ function AgentMachinesBody({
         resumingId={resumingId}
         onResume={(agent, id) => void resume(agent, id)}
         onDismiss={(agent) => void dismiss(agent)}
+        onDismissNotices={(ids) => void dismissNotices(ids)}
         unlinking={unlinking}
         update={update}
         onRefresh={refresh}
@@ -593,6 +616,7 @@ export function AgentMachinesView({
   resumingId = null,
   onResume,
   onDismiss,
+  onDismissNotices,
   unlinking,
   update,
   onRefresh,
@@ -613,6 +637,7 @@ export function AgentMachinesView({
   readonly resumingId?: string | null;
   readonly onResume?: (agent: WaitingAgent, destinationId?: string) => void;
   readonly onDismiss?: (agent: WaitingAgent) => void;
+  readonly onDismissNotices?: (ids: readonly string[]) => void;
   readonly unlinking: string | null;
   readonly update: (patch: AgentPlacementSettingsPatch | null) => void;
   readonly onRefresh: () => void;
@@ -658,6 +683,9 @@ export function AgentMachinesView({
         </p>
       ) : null}
       <MachineActivityView machines={machines} placement={placement} check={check} />
+      {check.agentNotices ? (
+        <LinkedAgentNoticesSettings notices={check.agentNotices} onDismiss={onDismissNotices} />
+      ) : null}
       {check.waitingAgents?.length ? (
         <WaitingAgentsSettings
           agents={check.waitingAgents}

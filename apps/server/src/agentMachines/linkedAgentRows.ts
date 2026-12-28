@@ -84,6 +84,9 @@ const split = (record: RemoteAgentRecord): RecordRows => {
   };
 };
 
+/** SQLite keeps text as UTF-8, so an id with half a character would not be found again. */
+export const canKeep = (record: RemoteAgentRecord) => record.threadId.isWellFormed();
+
 const known = new WeakMap<RemoteAgentRecord, RecordRows>();
 
 /** What to save for a record. Remembered for the store's own records, which never change. */

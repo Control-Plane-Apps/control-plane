@@ -1359,7 +1359,15 @@ const make = Effect.gen(function* () {
         }),
       { concurrency: 2 },
     );
-    return { machines, waitingAgents: waitingAgents.flat() };
+    // Nothing about these notices may hide the machines themselves.
+    const agentNotices = store.notebook
+      ? yield* store.notebook.read.pipe(Effect.orElseSucceed(() => null))
+      : null;
+    return {
+      machines,
+      waitingAgents: waitingAgents.flat(),
+      ...(agentNotices ? { agentNotices } : {}),
+    };
   });
   const resume = (threadId: string, waitId: string) =>
     Effect.gen(function* () {
@@ -2011,6 +2019,10 @@ const make = Effect.gen(function* () {
             input.threadId,
             withRemoteAgentLock(input.threadId, dismiss(input.threadId, input.waitId)),
           );
+          return yield* checkedMachines;
+        case "dismissNotices":
+          if (store.notebook)
+            yield* store.notebook.dismiss(input.ids).pipe(Effect.mapError(storeFailure));
           return yield* checkedMachines;
         case "check":
           return yield* checkedMachines;

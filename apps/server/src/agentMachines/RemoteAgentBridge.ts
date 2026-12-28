@@ -30,6 +30,7 @@ import {
   type RemoteAgentQueuedSend,
 } from "@cp/contracts";
 import * as Context from "effect/Context";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -88,7 +89,12 @@ import {
   remoteStartFailureDetail,
   startError,
 } from "./remoteAgentState.ts";
-import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
+import { linkedAgentReportMessage } from "./linkedAgentReports.ts";
+import {
+  RemoteAgentStore,
+  type RemoteAgentRecord,
+  type RemoteAgentStoreShape,
+} from "./RemoteAgentStore.ts";
 
 export const BRIDGE_ACTIVE_INTERVAL = Duration.seconds(3);
 export const BRIDGE_IDLE_INTERVAL = Duration.seconds(15);
@@ -2146,6 +2152,39 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     }
   });
 
+  /** One message per Project and merge. */
+  const tellCoordinators = Effect.fn("RemoteAgentBridge.tellCoordinators")(function* (
+    notebook: NonNullable<RemoteAgentStoreShape["notebook"]>,
+  ) {
+    const groups = Map.groupBy(
+      yield* notebook.untold,
+      (report) => `${report.projectId}\n${report.at}`,
+    );
+    for (const reports of groups.values())
+      yield* Effect.gen(function* () {
+        const project = Option.getOrNull(
+          yield* snapshots.getProjectShellById(ProjectId.make(reports[0]!.projectId!)),
+        );
+        // An archived Project hears it once it is back.
+        if (!project?.assistant || project.assistant.archivedAt != null) return;
+        yield* engine.dispatch(
+          linkedAgentReportMessage(project.assistant.coordinatorThreadId, reports),
+        );
+        yield* reactor.enqueueProject(project.id);
+        yield* notebook.markTold(reports.map((report) => report.id));
+      }).pipe(
+        // The other Projects still hear theirs. This one is tried again in the next pass.
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterrupts(cause),
+          (cause) =>
+            Effect.logWarning("differences after an older version not reported", {
+              projectId: reports[0]!.projectId,
+              cause: Cause.squash(cause),
+            }),
+        ),
+      );
+  });
+
   // Clearing a lost Stop response updates the registry without a local
   // orchestration event. Recheck owed local results once when it resolves.
   let pendingStops = new Set<string>();
@@ -2163,6 +2202,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       records.filter((r) => r.manager === true && r.stoppingAt).map((r) => r.threadId),
     );
     yield* refreshProjectShells(records);
+    if (store.notebook)
+      yield* tellCoordinators(store.notebook).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("differences after an older version not reported", {
+            cause: String(cause),
+          }),
+        ),
+      );
     for (const record of records) {
       if (
         record.queuedSends.some(

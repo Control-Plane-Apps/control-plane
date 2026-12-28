@@ -211,6 +211,12 @@ export const AgentMachinesInput = Schema.Union([
   }),
   Schema.Struct({
     ...turnoverCapability,
+    action: Schema.Literal("dismissNotices"),
+    /** The differences a person has seen. */
+    ids: Schema.Array(Schema.String),
+  }),
+  Schema.Struct({
+    ...turnoverCapability,
     action: Schema.Literal("resume"),
     destinationId: Schema.optional(AgentMachineId),
     threadId: TrimmedNonEmptyString,
@@ -409,9 +415,44 @@ export const WaitingAgent = Schema.Struct({
 });
 export type WaitingAgent = typeof WaitingAgent.Type;
 
+/** One thing that happened to a linked agent while an older version ran this home. */
+export const LinkedAgentDifference = Schema.Struct({
+  /** The same difference always has the same id, so it is told once. */
+  id: Schema.String,
+  at: Schema.String,
+  outcome: Schema.Literals([
+    "sent-now",
+    "result-collected",
+    "needs-check",
+    "on-hold",
+    "removed",
+    "kept",
+  ]),
+  title: Schema.String,
+  detail: Schema.String,
+  threadId: Schema.optionalKey(Schema.String),
+  projectId: Schema.optionalKey(Schema.String),
+  machineLabel: Schema.optionalKey(Schema.String),
+});
+export type LinkedAgentDifference = typeof LinkedAgentDifference.Type;
+
+/** What a person should know about this home's saved list of linked agents. */
+export const LinkedAgentNotices = Schema.Struct({
+  differences: Schema.Array(LinkedAgentDifference),
+  /** The list could not be moved into the database. It is tried again at each start. */
+  importError: Schema.optionalKey(Schema.String),
+  /** The copy that an older version would need could not be written several times in a row. */
+  copyFailing: Schema.optionalKey(Schema.Boolean),
+  /** Agents that are kept but that this version cannot read. */
+  unreadable: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+export type LinkedAgentNotices = typeof LinkedAgentNotices.Type;
+
 export const AgentMachinesResult = Schema.Struct({
   coordinatorMove: Schema.optionalKey(CoordinatorMoveStatus),
   waitingAgents: Schema.optionalKey(Schema.Array(WaitingAgent)),
+  /** Missing when there is nothing to say, and from older servers. */
+  agentNotices: Schema.optionalKey(LinkedAgentNotices),
   /** The entry `link` added. */
   linked: Schema.optionalKey(Schema.Struct({ id: AgentMachineId, label: Schema.String })),
   machines: Schema.Array(AgentMachineStatus),
