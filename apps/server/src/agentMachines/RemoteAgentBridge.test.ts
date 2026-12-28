@@ -28,6 +28,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -341,8 +342,9 @@ const harness = (options: HarnessOptions = {}) => {
       | OrchestrationEngineService
       | ProjectionSnapshotQuery
       | AgentCompletionReactor
+      | Scope.Scope
     >,
-  ) => effect.pipe(Effect.provide(layer));
+  ) => effect.pipe(Effect.scoped, Effect.provide(layer));
   const pushes = () => appended.filter((command) => command.type === "thread.message.user.append");
   return { peer, detail, run, appended, enqueued, pushes, threads };
 };

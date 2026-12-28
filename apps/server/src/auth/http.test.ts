@@ -153,7 +153,7 @@ const remoteConfigLayer = Layer.effect(
 ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-auth-http-test-" })));
 const remoteServerLayer = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(SqlitePersistenceMemory),
-  Layer.provide(ServerSecretStore.layer),
+  Layer.provideMerge(ServerSecretStore.layer),
   Layer.provide(ServerEnvironment.identityLayer),
   Layer.provideMerge(remoteConfigLayer),
   Layer.provideMerge(
