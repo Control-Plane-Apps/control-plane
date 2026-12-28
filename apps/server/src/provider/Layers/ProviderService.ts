@@ -80,6 +80,7 @@ import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
   type ProviderAdapterError,
+  type ProviderServiceError,
   ProviderValidationError,
   ProviderWorkspaceMissingError,
 } from "../Errors.ts";
@@ -251,6 +252,8 @@ const COMPACTION_COMPLETION_TIMEOUT = "10 minutes";
  * it only ends an agent that will never answer.
  */
 const SESSION_START_TIMEOUT_MINUTES = 5;
+/** How often one message is prepared again. The waits add up to about five seconds. */
+const SEND_ATTEMPTS = 20;
 
 interface PendingCompaction {
   readonly completion: Deferred.Deferred<string>;
@@ -1027,6 +1030,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   // it is gone, so interleaving two of these leaves a live agent holding a
   // revoked credential.
   const sessionLocks = makeKeyedSemaphore<ThreadId>();
+  // Claude sends of one thread, in the order they came. A send that has to be
+  // prepared again keeps its place. Take this before `sessionLocks`.
+  const sendOrder = makeKeyedSemaphore<ThreadId>();
   // Starts and sends in progress. While a thread has entries it is never idle.
   // Completing `stop` tells an entry that a stop has taken over the thread.
   interface SessionWork {
@@ -1938,7 +1944,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
     let metricProvider = "unknown";
     let metricModel = input.modelSelection?.model;
-    const send = (checkStopped: Effect.Effect<void, ProviderValidationError>) =>
+    let sentTo: ProviderInstanceId | undefined;
+    const send = (
+      checkStopped: Effect.Effect<void, ProviderValidationError>,
+      refusal?: ProviderServiceError,
+    ) =>
       Effect.gen(function* () {
         const routed = yield* changeSession(
           input.threadId,
@@ -1961,6 +1971,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 `Provider '${current.adapter.provider}' requires an explicit continuation prompt`,
               );
             }
+            // Only a session that is still there gets the message again.
+            if (refusal && (!current.isActive || current.instanceId !== sentTo))
+              return yield* refusal;
+            sentTo = current.instanceId;
             if (current.isActive) return current;
             if (guard?.expectedTurnId)
               return yield* toValidationError(
@@ -2042,6 +2056,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   ? new ProviderValidationError({
                       operation: "ProviderService.sendTurn",
                       modelRefusedBeforeSend: true,
+                      ...(error.superseded ? { superseded: true as const } : {}),
                       issue: error.issue,
                     })
                   : error;
@@ -2150,11 +2165,42 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         });
         return turn;
       });
+    /**
+     * Prepares a message again when the turn or session it was meant for changed
+     * before anything was sent. An answer belongs to one turn, so it never moves on.
+     */
+    const sendUntilCurrent = (
+      checkStopped: Effect.Effect<void, ProviderValidationError>,
+      attempt = 1,
+      refusal?: ProviderServiceError,
+    ): ReturnType<typeof send> =>
+      send(checkStopped, refusal).pipe(
+        Effect.catchIf(
+          (error) =>
+            "superseded" in error &&
+            error.superseded === true &&
+            !guard?.expectedTurnId &&
+            attempt < SEND_ATTEMPTS,
+          (error) =>
+            Effect.sleep(attempt * 25).pipe(
+              Effect.andThen(sendUntilCurrent(checkStopped, attempt + 1, error)),
+            ),
+        ),
+      );
     // The agent this send routes to must not be reaped before the turn reaches it.
     return yield* withSessionWork(
       input.threadId,
       "ProviderService.sendTurn",
-      ({ checkStopped }) => send(checkStopped),
+      ({ checkStopped }) =>
+        directory
+          .getBinding(input.threadId)
+          .pipe(
+            Effect.flatMap((binding) =>
+              Option.getOrUndefined(binding)?.provider === "claudeAgent"
+                ? sendOrder.withPermit(input.threadId, sendUntilCurrent(checkStopped))
+                : send(checkStopped),
+            ),
+          ),
       true,
     ).pipe(
       withMetrics({

@@ -640,12 +640,15 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly detail: string;
     readonly createdAt: string;
+    readonly refused?: boolean;
   }) {
     const thread = yield* resolveThreadShell(input.threadId);
     if (!thread) {
       return;
     }
     const session = thread.session;
+    // The agent never saw this message, so a turn it is working on goes on.
+    if (input.refused && session?.status === "running" && session.activeTurnId) return;
     yield* setThreadSession({
       threadId: input.threadId,
       session: {
@@ -2664,6 +2667,7 @@ const make = Effect.gen(function* () {
         threadId: event.payload.threadId,
         detail,
         createdAt: event.payload.createdAt,
+        refused: refusedBeforeDispatch(cause),
       }).pipe(
         Effect.flatMap(() => appendTurnStartFailure("Provider turn start failed", detail)),
         Effect.asVoid,

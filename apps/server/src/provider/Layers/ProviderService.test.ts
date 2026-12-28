@@ -60,6 +60,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import {
   ProviderAdapterRequestError,
   ProviderAdapterSessionNotFoundError,
+  ProviderAdapterValidationError,
   ProviderUnsupportedError,
   ProviderValidationError,
   ProviderWorkspaceMissingError,
@@ -3620,6 +3621,124 @@ routing.layer("ProviderServiceLive routing", (it) => {
         NodeFS.rmSync(tempDir, { recursive: true, force: true });
       }).pipe(Effect.provide(NodeServices.layer)),
   );
+});
+
+const resending = makeProviderServiceLayer();
+resending.layer("ProviderServiceLive messages prepared again", (it) => {
+  const claude = resending.claude;
+  const refusal = (superseded: boolean) =>
+    new ProviderAdapterValidationError({
+      provider: CLAUDE_AGENT_DRIVER,
+      operation: "sendTurn",
+      issue: "No work was sent.",
+      modelRefusedBeforeSend: true,
+      ...(superseded ? { superseded: true as const } : {}),
+    });
+  const start = Effect.fn(function* (name: string) {
+    const provider = yield* ProviderService.ProviderService;
+    const threadId = asThreadId(`resend-${name}`);
+    yield* provider.startSession(threadId, {
+      provider: CLAUDE_AGENT_DRIVER,
+      providerInstanceId: claudeAgentInstanceId,
+      threadId,
+      runtimeMode: "full-access",
+    });
+    claude.sendTurn.mockClear();
+    return { provider, threadId };
+  });
+  /** Refuses the next send and returns once the service has seen the refusal. */
+  const refuseNext = (superseded = true) => {
+    const refused = Deferred.makeUnsafe<void>();
+    claude.sendTurn.mockImplementationOnce(() =>
+      Deferred.succeed(refused, undefined).pipe(Effect.andThen(Effect.fail(refusal(superseded)))),
+    );
+    return Deferred.await(refused).pipe(Effect.andThen(advanceTestClock(1)));
+  };
+  const texts = () => claude.sendTurn.mock.calls.map(([input]) => input.input);
+
+  it.effect("sends messages once each and in order when the first is prepared again", () =>
+    Effect.gen(function* () {
+      const { provider, threadId } = yield* start("order");
+      const refused = refuseNext();
+      const send = (input: string) =>
+        provider.sendTurn({ threadId, input }).pipe(Effect.forkChild({ startImmediately: true }));
+      const first = yield* send("first");
+      yield* refused;
+      const second = yield* send("second");
+      const third = yield* send("third");
+      yield* advanceTestClock(10);
+      assert.deepEqual(texts(), ["first"]);
+      yield* advanceTestClock(1_000);
+      yield* Fiber.joinAll([first, second, third]);
+      yield* advanceTestClock(10_000);
+      assert.deepEqual(texts(), ["first", "first", "second", "third"]);
+    }),
+  );
+
+  it.effect("gives up when the session never settles", () =>
+    Effect.gen(function* () {
+      const { provider, threadId } = yield* start("bounded");
+      const ordinary = claude.sendTurn.getMockImplementation()!;
+      claude.sendTurn.mockImplementation(() => Effect.fail(refusal(true)));
+      const sending = yield* provider
+        .sendTurn({ threadId, input: "work" })
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      for (let step = 0; step < 25; step++) yield* advanceTestClock(500);
+      const failure = yield* Fiber.join(sending);
+      claude.sendTurn.mockImplementation(ordinary);
+      assert.instanceOf(failure, ProviderAdapterValidationError);
+      assert.equal(texts().length, 20);
+    }),
+  );
+
+  for (const reason of [
+    "a real refusal",
+    "an answer to one turn",
+    "a stop",
+    "an interrupt",
+    "lost authority",
+    "a session that is gone",
+  ] as const)
+    it.effect(`never sends again after ${reason}`, () =>
+      Effect.gen(function* () {
+        const { provider, threadId } = yield* start(reason.replaceAll(" ", "-"));
+        const turn = asTurnId("asked");
+        claude.updateSession(threadId, (session) => ({
+          ...session,
+          status: "running",
+          activeTurnId: turn,
+        }));
+        let authorized = true;
+        const refused = refuseNext(reason !== "a real refusal");
+        const sending = yield* provider
+          .sendTurn(
+            { threadId, input: "work" },
+            reason === "an answer to one turn"
+              ? { expectedTurnId: turn }
+              : { phaseAuthorized: Effect.sync(() => authorized) },
+          )
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        yield* refused;
+        if (reason === "a stop") yield* provider.stopSession({ threadId });
+        if (reason === "an interrupt") yield* provider.interruptTurn({ threadId });
+        if (reason === "a session that is gone") yield* claude.stopSession(threadId);
+        authorized = reason !== "lost authority";
+        yield* advanceTestClock(10_000);
+        const failure = yield* Fiber.join(sending);
+        assert.deepEqual(texts(), ["work"]);
+        assert.equal(
+          failure._tag === "ProviderValidationError" && failure.stoppedWhileStarting === true,
+          reason === "a stop" || reason === "an interrupt",
+        );
+        if (reason === "a session that is gone") {
+          assert.include(failure.message, "No work was sent.");
+          assert.equal(
+            claude.startSession.mock.calls.filter(([i]) => i.threadId === threadId).length,
+            1,
+          );
+        }
+      }),
+    );
 });
 
 const fanout = makeProviderServiceLayer();

@@ -1128,13 +1128,49 @@ describe("ClaudeAdapterLive", () => {
         session.say("woken");
         yield* session.settle;
         hold.release();
-        assert.instanceOf(yield* Fiber.join(failure), ProviderAdapterValidationError);
+        // The service prepares it again, for the thread as it is then.
+        assert.include(yield* Fiber.join(failure), {
+          _tag: "ProviderAdapterValidationError",
+          superseded: true,
+        });
         const active = (yield* session.adapter.listSessions())[0]?.activeTurnId;
         assert.equal(active, wakeTurnId(session.events));
         assert.equal((yield* session.finish).prompts.length, 1);
       }).pipe(Effect.provide(harness.layer));
     });
   }
+
+  it.effect("tells a message overtaken in a running turn from one for another model", () => {
+    const harness = makeHarness({ catalog: assignmentCatalog });
+    return Effect.gen(function* () {
+      const session = yield* startWakeSession(harness);
+      const turn = yield* session.adapter.sendTurn(assignedPrompt, undefined, opus);
+      const mismatch = yield* Effect.flip(
+        session.adapter.sendTurn({
+          ...assignedPrompt,
+          modelSelection: createModelSelection(
+            ProviderInstanceId.make("claudeAgent"),
+            "claude-sonnet-5-5",
+          ),
+        }),
+      );
+      assert.include(mismatch, { modelRefusedBeforeSend: true });
+      assert.notProperty(mismatch, "superseded");
+
+      const hold = holdNextSend(harness);
+      const joining = yield* session.adapter.sendTurn(hold.input).pipe(Effect.forkChild);
+      yield* hold.preparing;
+      const overtaken = yield* Effect.flip(
+        session.adapter.sendTurn(assignedPrompt, Effect.succeed(true)),
+      ).pipe(Effect.forkChild({ startImmediately: true }));
+      hold.release();
+      assert.equal((yield* Fiber.join(joining)).turnId, turn.turnId);
+      assert.include(yield* Fiber.join(overtaken), { superseded: true });
+      // Neither refusal ended the turn.
+      assert.equal((yield* session.adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+      assert.equal((yield* session.finish).prompts.length, 2);
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   for (const change of ["reroute", "other session"] as const) {
     it.effect(`refuses an assigned message after a woken turn's ${change}`, () => {
@@ -1202,6 +1238,7 @@ describe("ClaudeAdapterLive", () => {
         ),
       );
       assert.instanceOf(failure, ProviderAdapterValidationError);
+      assert.notProperty(failure, "superseded");
       assert.deepEqual(harness.query.setModelCalls, []);
       assert.deepEqual((yield* session.finish).prompts, []);
     }).pipe(Effect.provide(harness.layer));

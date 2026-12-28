@@ -23,11 +23,11 @@ import {
 } from "./OrchestrationEngineHarness.integration.ts";
 
 /**
- * Two starts for one Claude thread, close together, through the real reactor,
+ * Starts for one Claude thread, close together, through the real reactor,
  * ProviderService and Claude adapter. Only the SDK is a stand-in.
  *
- * These describe what happens today. A message that is refused before it was
- * sent is saved in its thread and never reaches the agent.
+ * A message whose turn or session changed before it was sent reaches Claude
+ * once, in the order the messages came.
  */
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
@@ -38,9 +38,6 @@ const selection: ModelSelection = {
   model: MODEL,
 };
 const AT = "2026-05-01T00:00:00.000Z";
-const REFUSED =
-  "Claude could not verify the assigned model, session or ownership. No work was sent.";
-
 type CreateQuery = NonNullable<ClaudeAdapterLiveOptions["createQuery"]>;
 
 /** One Claude process. `gate` holds the next permission-mode request a send makes. */
@@ -51,10 +48,11 @@ class StandIn {
   wake: (() => void) | undefined;
   closed = false;
   modeCalls = 0;
-  usageCalls = 0;
   gate: Promise<void> | undefined;
+  /** Closing the SDK's query rejects the requests that are still open. */
+  private readonly closing = Promise.withResolvers<never>();
 
-  constructor(readonly input: Parameters<CreateQuery>[0]) {
+  constructor(input: Parameters<CreateQuery>[0]) {
     this.sessionId = (input.options.resume ?? input.options.sessionId)!;
     void (async () => {
       for await (const prompt of input.prompt) this.prompts.push(prompt);
@@ -105,17 +103,18 @@ class StandIn {
     return {
       initializationResult: async () => ({ account: { apiProvider: "firstParty" } }),
       getContextUsage: async () => {
-        self.usageCalls++;
         return { model: MODEL };
       },
       setModel: async () => {},
       setPermissionMode: async () => {
         self.modeCalls++;
-        await self.gate;
+        await Promise.race([self.gate, self.closing.promise]);
       },
       setMaxThinkingTokens: async () => {},
       close: () => {
         self.closed = true;
+        self.closing.promise.catch(() => {});
+        self.closing.reject(new Error("Query closed before response received"));
         self.wake?.();
       },
       async *[Symbol.asyncIterator]() {
@@ -131,31 +130,14 @@ class StandIn {
 
 const until = (what: string, done: () => boolean) =>
   Effect.gen(function* () {
-    for (let left = 1_000; left > 0; left--) {
+    for (let left = 500; left > 0; left--) {
       if (done()) return;
       yield* Effect.sleep(10);
     }
     return yield* Effect.die(new Error(`Timed out waiting for ${what}`));
   });
 
-type Kind = "user" | "agent" | "assigned";
-
-/**
- * The recorded text tells the two apart: a message with a required model gets
- * the wrapped error and the mark, any other one the bare sentence and no mark.
- */
-const assertRefused = (
-  failures: ReadonlyArray<{ message: string; detail: string; flagged: boolean }>,
-  kind: Kind,
-) => {
-  assert.deepEqual(
-    failures.map(({ message, flagged }) => ({ message, flagged })),
-    [{ message: "second", flagged: kind === "assigned" }],
-  );
-  if (kind === "assigned")
-    assert.include(failures[0]!.detail, `ProviderService.sendTurn: ${REFUSED}`);
-  else assert.equal(failures[0]!.detail, REFUSED);
-};
+type Kind = "user" | "agent" | "assigned" | "mismatched";
 
 const scenario = <A, E>(
   use: (world: {
@@ -233,6 +215,7 @@ const scenario = <A, E>(
                           threadId: ThreadId.make("sender"),
                           threadTitle: "Sender",
                           ...(kind === "assigned" ? { requiredModel: MODEL } : {}),
+                          ...(kind === "mismatched" ? { requiredModel: "claude-other" } : {}),
                         },
                       }),
                 },
@@ -275,8 +258,23 @@ const warmUp = (world: Parameters<Parameters<typeof scenario>[0]>[0]) =>
     return process;
   });
 
-for (const first of ["user", "agent", "assigned"] as const)
-  for (const second of ["user", "agent", "assigned"] as const) {
+const KINDS = ["user", "agent", "assigned"] as const;
+
+/** A thread with one running turn, and a second message held while it prepares. */
+const holdSecond = (world: Parameters<Parameters<typeof scenario>[0]>[0], kind: Kind) =>
+  Effect.gen(function* () {
+    const claude = yield* warmUp(world);
+    yield* world.send("first", "user");
+    yield* until("the first prompt", () => claude.prompts.length === 2);
+    yield* until("the turn to run", () => world.session().status === "running");
+    const release = claude.hold();
+    yield* world.send("second", kind);
+    yield* until("the second send", () => claude.modeCalls === 3);
+    return { claude, release, endFirst: () => claude.end(String(claude.prompts[1]!.uuid)) };
+  });
+
+for (const first of KINDS)
+  for (const second of KINDS)
     it.live(`first turn starting: ${first}, then ${second}`, () =>
       scenario((world) =>
         Effect.gen(function* () {
@@ -284,87 +282,89 @@ for (const first of ["user", "agent", "assigned"] as const)
           const release = claude.hold();
           yield* world.send("first", first);
           yield* until("the first send", () => claude.modeCalls === 2);
-          const checks = claude.usageCalls;
           yield* world.send("second", second);
-          if (second === "assigned")
-            yield* until("the second model check", () => claude.usageCalls > checks);
           yield* Effect.sleep(300);
           release();
-          yield* until("the first prompt", () => claude.texts().includes("first"));
-          const refused = second === "assigned";
-          yield* until("the second outcome", () =>
-            refused ? world.failures().length === 1 : claude.texts().includes("second"),
-          );
+          yield* until("the second prompt", () => claude.texts().includes("second"));
           yield* Effect.sleep(200);
-          assert.deepEqual(
-            claude.texts(),
-            refused ? ["warm-up", "first"] : ["warm-up", "first", "second"],
-          );
+          assert.deepEqual(claude.texts(), ["warm-up", "first", "second"]);
+          assert.deepEqual(world.failures(), []);
           assert.equal(world.processes.length, 1);
-          if (refused) assertRefused(world.failures(), second);
-          else assert.deepEqual(world.failures(), []);
-          // The second start overwrote the only waiting row, so the first turn
-          // never carries its own message. It has the second one, or none if the
-          // refusal was recorded before the turn was.
-          const running = String(claude.prompts[1]!.uuid);
-          const row = world.turns().find((turn) => turn.turn === running)!;
-          if (refused) assert.notEqual(row.message, "first");
-          else assert.equal(row.message, "second");
-          claude.end(running);
-          yield* until(
-            "the turn to end",
-            () => world.turns().find((turn) => turn.turn === running)?.state === "completed",
-          );
-          yield* Effect.sleep(200);
-          // Nothing starts the refused message again, even once the thread is idle.
-          assert.equal(claude.texts().includes("second"), !refused);
         }),
       ),
     );
-  }
 
-for (const second of ["user", "agent", "assigned"] as const) {
+for (const second of KINDS) {
   it.live(`first turn running: a later ${second} message joins it`, () =>
     scenario((world) =>
       Effect.gen(function* () {
-        const claude = yield* warmUp(world);
-        yield* world.send("first", "user");
-        yield* until("the first prompt", () => claude.prompts.length === 2);
-        yield* until("the turn to run", () => world.session().status === "running");
-        yield* world.send("second", second);
+        const { claude, release } = yield* holdSecond(world, second);
+        release();
         yield* until("the second prompt", () => claude.prompts.length === 3);
         assert.deepEqual(world.failures(), []);
       }),
     ),
   );
 
-  it.live(`first turn ending while a ${second} message prepares: refused`, () =>
+  it.live(`first turn ending while a ${second} message prepares: sent once`, () =>
     scenario((world) =>
       Effect.gen(function* () {
-        const claude = yield* warmUp(world);
-        yield* world.send("first", "user");
-        yield* until("the first prompt", () => claude.prompts.length === 2);
-        yield* until("the turn to run", () => world.session().status === "running");
-        const release = claude.hold();
-        yield* world.send("second", second);
-        yield* until("the second send", () => claude.modeCalls === 3);
-        claude.end(String(claude.prompts[1]!.uuid));
+        const { claude, release, endFirst } = yield* holdSecond(world, second);
+        endFirst();
         yield* until("the turn to end", () => world.session().status === "ready");
         release();
-        yield* until("the refusal", () => world.failures().length === 1);
-        assertRefused(world.failures(), second);
-        yield* Effect.sleep(200);
-        assert.deepEqual(claude.texts(), ["warm-up", "first"]);
-        assert.equal(world.session().status, "error");
+        yield* until("the second prompt", () => claude.prompts.length === 3);
+        yield* until("its turn", () => world.session().status === "running");
+        yield* Effect.sleep(300);
+        assert.deepEqual(claude.texts(), ["warm-up", "first", "second"]);
+        assert.deepEqual(world.failures(), []);
+        // It has a turn of its own, not the one that ended.
+        assert.equal(world.session().activeTurn, String(claude.prompts[2]!.uuid));
       }),
     ),
   );
 }
 
+// Here the refusal can come before the end of the first turn is recorded.
+for (const ticks of [0, 4, 16, 64])
+  it.live(`first turn just ending, ${ticks} steps in: sent once`, () =>
+    scenario((world) =>
+      Effect.gen(function* () {
+        const { claude, release, endFirst } = yield* holdSecond(world, "user");
+        endFirst();
+        yield* Effect.promise(async () => {
+          for (let step = 0; step < ticks; step++) await Promise.resolve();
+        });
+        release();
+        yield* until("the second prompt", () => claude.prompts.length === 3);
+        yield* Effect.sleep(300);
+        assert.deepEqual(claude.texts(), ["warm-up", "first", "second"]);
+        assert.deepEqual(world.failures(), []);
+      }),
+    ),
+  );
+
+it.live("five messages close together while a turn ends: all sent once, in order", () =>
+  scenario((world) =>
+    Effect.gen(function* () {
+      const { claude, release, endFirst } = yield* holdSecond(world, "user");
+      const more = ["third", "fourth", "fifth"];
+      for (const [index, id] of more.entries()) yield* world.send(id, KINDS[index]!);
+      yield* Effect.sleep(200);
+      endFirst();
+      yield* until("the turn to end", () => world.session().status === "ready");
+      release();
+      yield* until("the last prompt", () => claude.texts().includes("fifth"));
+      yield* Effect.sleep(300);
+      assert.deepEqual(claude.texts(), ["warm-up", "first", "second", ...more]);
+      assert.deepEqual(world.failures(), []);
+    }),
+  ),
+);
+
 // Both messages join a turn that is just ending. The first is in time and
-// Claude answers it next, in a turn of its own. The second is refused, and that
-// turn carries its id.
-it.live("two messages join an ending turn: the first runs, the second is refused", () =>
+// Claude answers it next, in a turn of its own.
+it.live("two messages join an ending turn: both are sent", () =>
   scenario((world) =>
     Effect.gen(function* () {
       const claude = yield* warmUp(world);
@@ -386,53 +386,37 @@ it.live("two messages join an ending turn: the first runs, the second is refused
       });
       yield* until("the next turn", () => world.session().status === "running");
       release();
-      yield* until("the refusal", () => world.failures().length === 1);
-      assertRefused(world.failures(), "user");
-      // Claude is answering the first message, and the thread says it failed.
-      assert.include(world.session(), { status: "error", activeTurn: null });
-      claude.emit({ type: "result", subtype: "success", is_error: false, errors: [], uuid: "end" });
-      yield* until("the next turn to end", () => world.turns().at(-1)?.state === "completed");
-      assert.equal(world.turns().at(-1)!.message, "second");
-      assert.deepEqual(claude.texts(), ["warm-up", "earlier", "first"]);
+      yield* until("the second prompt", () => claude.prompts.length === 4);
+      yield* Effect.sleep(300);
+      assert.deepEqual(claude.texts(), ["warm-up", "earlier", "first", "second"]);
+      assert.deepEqual(world.failures(), []);
+      assert.equal(world.session().status, "running");
     }),
   ),
 );
 
-// The reactor remembers a thread's last model choice in memory only. After a
-// server restart an agent message starts the session without one, and the next
-// user message then looks like a model change and replaces the session.
-for (const moment of ["starting", "running"] as const) {
-  it.live(`session replaced under a ${moment} first turn by a user message`, () =>
-    scenario((world) =>
-      Effect.gen(function* () {
-        // No warm-up: this is the first start the reactor sees.
-        yield* world.send("first", "agent");
-        yield* until("the session", () => world.processes.length === 1);
-        const old = world.processes[0]!;
-        const release = moment === "starting" ? old.hold() : () => {};
-        if (moment === "starting") yield* until("the first send", () => old.modeCalls === 1);
-        else {
-          yield* until("the first prompt", () => old.prompts.length === 1);
-          yield* until("the turn to run", () => world.session().status === "running");
-        }
-        yield* world.send("second", "user");
-        yield* until("the replacement", () => world.processes.length === 2);
-        release();
-        const next = world.processes[1]!;
-        yield* until("the second prompt", () => next.prompts.length === 1);
-        yield* Effect.sleep(300);
-        assert.equal(old.closed, true);
-        assert.deepEqual(next.texts(), ["second"]);
-        const lost = moment === "starting";
-        // While it starts, the first message is the one refused. Once it runs,
-        // its process is closed mid-turn and the turn is recorded as completed.
-        assert.deepEqual(old.texts(), lost ? [] : ["first"]);
-        assert.deepEqual(
-          world.failures(),
-          lost ? [{ message: "first", detail: REFUSED, flagged: false }] : [],
-        );
-        if (!lost) assert.include(world.turns()[0], { message: "first", state: "completed" });
-      }),
-    ),
-  );
-}
+it.live("a message for another model fails once and leaves the running turn alone", () =>
+  scenario((world) =>
+    Effect.gen(function* () {
+      const claude = yield* warmUp(world);
+      yield* world.send("first", "user");
+      yield* until("the first prompt", () => claude.prompts.length === 2);
+      yield* until("the turn to run", () => world.session().status === "running");
+      const running = world.session();
+      yield* world.send("second", "mismatched");
+      yield* until("the failure", () => world.failures().length === 1);
+      yield* Effect.sleep(300);
+      assert.deepEqual(world.session(), running);
+      assert.include(world.failures()[0], { message: "second", flagged: true });
+      assert.equal(world.failures().length, 1);
+      assert.deepEqual(claude.texts(), ["warm-up", "first"]);
+      claude.end(String(claude.prompts[1]!.uuid));
+      yield* until("the turn to end", () => world.session().status === "ready");
+      // No waiting row is left behind for the message that failed.
+      assert.deepEqual(
+        world.turns().map((turn) => turn.state),
+        ["completed", "completed"],
+      );
+    }),
+  ),
+);
