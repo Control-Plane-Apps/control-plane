@@ -2661,6 +2661,14 @@ const make = Effect.gen(function* () {
         return appendTurnStartFailure("Worker clarification was not sent", detail).pipe(
           Effect.asVoid,
         );
+      // The session is fine, and "error" would end the messages that still wait for it.
+      if (
+        only &&
+        Cause.isFailReason(only) &&
+        isProviderValidationError(only.error) &&
+        only.error.untracked
+      )
+        return appendTurnStartFailure("Provider turn start failed", detail).pipe(Effect.asVoid);
       return setThreadSessionErrorOnTurnStartFailure({
         threadId: event.payload.threadId,
         detail,

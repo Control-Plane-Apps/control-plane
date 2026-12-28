@@ -114,6 +114,8 @@ export class ProviderValidationError extends Schema.TaggedError<ProviderValidati
     superseded: Schema.optional(Schema.Literal(true)),
     /** A stop took over the thread. Retrying the start would undo it. */
     stoppedWhileStarting: Schema.optional(Schema.Literal(true)),
+    /** Nothing names the request any more, so its answer would reach nobody. */
+    untracked: Schema.optional(Schema.Literal(true)),
     operation: Schema.String,
     issue: Schema.String,
     cause: Schema.optional(Schema.Defect()),

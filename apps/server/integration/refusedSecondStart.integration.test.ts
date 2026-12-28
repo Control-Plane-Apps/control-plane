@@ -80,12 +80,12 @@ class StandIn {
     this.wake?.();
   }
 
-  end(turnId: string) {
+  end(turnId: string, text = "ok") {
     this.emit({
       type: "assistant",
       uuid: `answer-${turnId}`,
       parent_tool_use_id: null,
-      message: { id: `answer-${turnId}`, model: MODEL, content: [{ type: "text", text: "ok" }] },
+      message: { id: `answer-${turnId}`, model: MODEL, content: [{ type: "text", text }] },
     });
     this.emit({
       type: "result",
@@ -743,5 +743,56 @@ it.live("an owed request close behind another start is still sent once", () =>
         assert.deepEqual(world.failures(), []);
       }),
     true,
+  ),
+);
+
+// The refusal of one request must not end the one that still waits.
+it.live("two owed requests, one still tracked: one is refused, the other answered", () =>
+  scenario(
+    (world) =>
+      Effect.gen(function* () {
+        const { claude, release, endFirst } = yield* holdSecond(world, "owed", true);
+        yield* world.send("third", "owed");
+        yield* Effect.sleep(200);
+        endFirst();
+        yield* until("the turn to end", () => world.session().status === "ready");
+        const { modeCalls } = claude;
+        release();
+        const releaseThird = claude.hold();
+        yield* failureOf(world, "second");
+        yield* until("the third send", () => claude.modeCalls > modeCalls);
+        assert.equal(world.session().status, "ready");
+        assert.isTrue(waitingRow(world, "third"));
+        releaseThird();
+        yield* until("the third prompt", () => claude.texts().includes("third"));
+        yield* until("its turn", () => world.session().status === "running");
+        claude.end(String(claude.prompts.at(-1)!.uuid), "answer to third");
+        yield* until("the answer", () => world.session().status === "ready");
+        const refusal = (yield* toldSender(world, "second"))?.outcome;
+        if (refusal?.kind !== "failed-to-start") assert.fail("the second request was not refused");
+        assert.include(refusal.detail, "The turn this request was sent into ended first");
+        assert.deepInclude(yield* toldSender(world, "third"), {
+          outcome: { kind: "finished" },
+          text: "answer to third",
+        });
+        assert.deepEqual(
+          world.failures().map(({ message }) => message),
+          ["second"],
+        );
+        assert.deepEqual(claude.texts(), ["first", "third"]);
+      }),
+    true,
+  ),
+);
+
+it.live("another refusal on an idle thread still shows as an error", () =>
+  scenario((world) =>
+    Effect.gen(function* () {
+      const claude = yield* warmUp(world);
+      yield* world.send("second", "mismatched");
+      yield* failureOf(world, "second");
+      assert.equal(world.session().status, "error");
+      assert.deepEqual(claude.texts(), ["warm-up"]);
+    }),
   ),
 );

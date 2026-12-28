@@ -2002,6 +2002,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           return yield* new ProviderValidationError({
             operation: "ProviderService.sendTurn",
             modelRefusedBeforeSend: true,
+            untracked: true,
             issue: "The turn this request was sent into ended first. Nothing was sent. Ask again.",
           });
         metricProvider = routed.adapter.provider;
