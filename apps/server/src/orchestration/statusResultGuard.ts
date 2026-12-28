@@ -129,17 +129,20 @@ interface StatusEventRow {
   readonly assignment: string | null;
   /** `updatedAt` of the row this event stored, or null when it removed the row. */
   readonly revision: string | null;
+  readonly dismissedAt: string | null;
 }
 const statusEventColumns = (sql: SqlClient.SqlClient) => sql`sequence, command_id AS "commandId",
   occurred_at AS "occurredAt", json_extract(metadata_json,'$.statusAuthor') AS author,
   json_extract(payload_json,'$.update.actor') AS actor,
   json_extract(metadata_json,'$.statusAssignment') AS assignment,
-  json_extract(payload_json,'$.status.updatedAt') AS revision`;
+  json_extract(payload_json,'$.status.updatedAt') AS revision,
+  json_extract(payload_json,'$.status.dismissedAt') AS "dismissedAt"`;
 
 /**
  * An event found by searching, if it stored the row as the board has it now. A
  * Project move that is rolled back returns the board with edits made on the
  * other machine, which left no event here, beside the events from before it.
+ * Checking a row off or undoing that keeps `updatedAt`, so its mark must match too.
  */
 const ifCurrent = (
   model: OrchestrationReadModel,
@@ -149,7 +152,9 @@ const ifCurrent = (
 ) => {
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   const row = board?.statuses?.find((s) => s.id === statusId);
-  return found && row && found.revision === row.updatedAt ? found : undefined;
+  return found?.revision === row?.updatedAt && found?.dismissedAt === (row?.dismissedAt ?? null)
+    ? found
+    : undefined;
 };
 
 /**

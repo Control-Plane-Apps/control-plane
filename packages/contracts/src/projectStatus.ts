@@ -203,7 +203,7 @@ export function statusRemoteAgentLabel(
 export const ProjectStatusClosedAs = Schema.Literals(["shipped", "closed"]);
 export type ProjectStatusClosedAs = typeof ProjectStatusClosedAs.Type;
 
-/** `release` is the app recording a release it confirmed. */
+/** Only the coordinator closes work today. `release` keeps boards from a later version readable. */
 export const ProjectStatusClosed = Schema.Struct({
   at: IsoDateTime,
   as: ProjectStatusClosedAs,

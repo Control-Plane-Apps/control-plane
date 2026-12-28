@@ -58,10 +58,7 @@ type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.se
 type StatusDeadlineCommand = Extract<OrchestrationCommand, { type: "project.status.deadline" }>;
 type StatusAutomateCommand = Extract<OrchestrationCommand, { type: "project.status.automate" }>;
 type StatusActionCommand = Extract<OrchestrationCommand, { type: "project.status.action" }>;
-type StatusDismissCommand = Extract<
-  OrchestrationCommand,
-  { type: "project.status.dismiss" | "project.status.close" }
->;
+type StatusDismissCommand = Extract<OrchestrationCommand, { type: "project.status.dismiss" }>;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
 function invariant(commandType: string, detail: string) {
@@ -506,7 +503,7 @@ export function applyStatusUpsert(input: {
   // The user's own check-off is theirs to undo.
   const hiddenByClose = stored !== undefined && isHiddenByClose(stored);
   if (change.close === "reopen" && !hiddenByClose)
-    return "Only a row you or a release closed can be reopened.";
+    return "Only a shipped or closed row can be reopened.";
   const closed =
     change.close === "shipped" || change.close === "closed"
       ? stored?.closed?.as === change.close
@@ -815,7 +812,6 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
 });
 
 /**
- * `project.status.close`: a confirmed release takes a finished row off.
  * `project.status.dismiss`: the user checks a finished row off, or undoes it.
  * Dismissing needs the record to still be done at the version the user saw.
  * Undo only clears the mark, keeping every coordinator edit made since.
@@ -835,33 +831,6 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       : undefined;
   if (status === undefined) {
     return yield* invariant(command.type, "That workstream is no longer on the board.");
-  }
-  if (command.type === "project.status.close") {
-    if (
-      project?.assistant?.retiredAt != null ||
-      status.updatedAt !== command.updatedAt ||
-      statusKindOf(status) !== "done" ||
-      waitsOnAnswer(status) ||
-      status.dismissedAt !== undefined ||
-      status.scheduleId !== undefined ||
-      // The user finished this one themselves, so a release leaves it alone.
-      status.userDoneFrom !== undefined ||
-      status.taskAddedFrom !== undefined
-    ) {
-      return yield* invariant(command.type, "This workstream cannot be closed by a release.");
-    }
-    return yield* statusEvent(
-      command,
-      status.id,
-      {
-        ...status,
-        updatedAt: nextStatusVersion(rowVersion(status), command.createdAt),
-        dismissedAt: command.createdAt,
-        closed: { at: command.createdAt, as: command.as, by: "release" },
-      },
-      // Older clients cannot read a new history actor. `closed.by` names the app.
-      { actor: "status-model", at: command.createdAt, text: command.text },
-    );
   }
   if (command.dismissed) {
     if (status.dismissedAt !== undefined) {

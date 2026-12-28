@@ -2916,6 +2916,90 @@ describe("Status writes in turns the server starts", () => {
     }),
   );
 
+  const closedElsewhere = (by: "coordinator" | "release") => (row: ProjectStatus) => ({
+    ...row,
+    dismissedAt: LATER,
+    closed: { at: LATER, as: "shipped" as const, by },
+    updatedAt: LATER,
+  });
+  const reopened = ({ dismissedAt: _hidden, closed: _closed, ...row }: ProjectStatus) => row;
+  for (const { name, closed, alter, next } of [
+    {
+      name: "changed",
+      closed: false,
+      alter: (row: ProjectStatus) => ({ ...row, summary: "Elsewhere", updatedAt: LATER }),
+      next: "shipped",
+    },
+    { name: "closed", closed: false, alter: closedElsewhere("coordinator"), next: "reopen" },
+    // A later version may close work itself.
+    {
+      name: "closed by a release",
+      closed: false,
+      alter: closedElsewhere("release"),
+      next: "reopen",
+    },
+    {
+      name: "reopened",
+      closed: true,
+      alter: (row: ProjectStatus) => ({ ...reopened(row), updatedAt: LATER }),
+      next: "shipped",
+    },
+    // The user's Undo keeps the revision.
+    { name: "put back by the user", closed: true, alter: reopened, next: "shipped" },
+    {
+      name: "checked off",
+      closed: false,
+      alter: (row: ProjectStatus) => ({ ...row, dismissedAt: LATER }),
+      next: "shipped",
+    },
+    { name: "left closed", closed: true, alter: undefined, next: "reopen" },
+  ] as const)
+    test(
+      `closing and reopening a line ${name} on another machine before its Project came back`,
+      Effect.gen(function* () {
+        const f = yield* makeResultTurn((turn) =>
+          Effect.gen(function* () {
+            yield* turn.startTurn(COORDINATOR, M("user"));
+            yield* turn.beginTurn(COORDINATOR, T("user-turn"));
+            for (const close of closed ? ([undefined, "shipped"] as const) : [undefined])
+              yield* turn.dispatch({
+                type: "project.status.set",
+                commandId: CommandId.make(`mcp-status:${turn.nextId("before")}`),
+                projectId: PROJECT,
+                actorThreadId: COORDINATOR,
+                change: {
+                  kind: "upsert",
+                  id: "plan",
+                  title: "Plan",
+                  summary: "Built",
+                  statusKind: "done",
+                  state: "done",
+                  ...(close ? { close } : {}),
+                },
+                createdAt: NOW,
+              });
+            yield* turn.endTurn(COORDINATOR, T("user-turn"), "Finished");
+            yield* moveBack(turn, alter);
+          }),
+        );
+        const before = yield* f.row;
+        if (alter) {
+          yield* f.refusedWith(
+            f.finish("plan", "done", { close: next }),
+            "changed since you last wrote it",
+          );
+          yield* f.refusedWith(f.finish("plan", "done"), "changed since you last wrote it");
+          assert.deepStrictEqual(yield* f.row, before);
+        }
+        yield* f.finish("plan", "done", {
+          close: next,
+          ...(alter ? { revision: before.updatedAt } : {}),
+        });
+        assert.strictEqual((yield* f.row).closed?.as, next === "reopen" ? undefined : next);
+        yield* f.finish("plan", "done");
+      }),
+    );
+
   test(
     "holds closing and reopening to the same checks as other lines",
     Effect.gen(function* () {
@@ -2932,25 +3016,9 @@ describe("Status writes in turns the server starts", () => {
       yield* f.sql`UPDATE manager_phases SET receipt_state='verified'`;
       yield* close("shipped");
       yield* close("reopen");
-      // A release that closed the row meanwhile is a newer change, whoever sent it.
       const stale = (yield* f.row).updatedAt;
-      yield* f.dispatch({
-        type: "project.status.close",
-        commandId: CommandId.make("release-close:plan"),
-        projectId: PROJECT,
-        statusId: "plan",
-        updatedAt: stale,
-        as: "shipped",
-        text: "Shipped.",
-        createdAt: NOW,
-      });
-      yield* f.refusedWith(close("reopen"), "changed since you last wrote it");
-      yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
+      yield* close("shipped", stale);
       yield* f.refusedWith(close("reopen", stale), "since you read");
-      // Having read it, the coordinator can undo a wrong release close.
-      yield* close("reopen", (yield* f.row).updatedAt);
-      assert.isUndefined((yield* f.row).closed);
-      yield* close("shipped", (yield* f.row).updatedAt);
       yield* f.dispatch({
         type: "thread.turn.interrupt",
         commandId: CommandId.make("interrupt-close"),

@@ -741,7 +741,6 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
 
     case "project.status.action":
       return yield* decideStatusAction(readModel, command);
-    case "project.status.close":
     case "project.status.dismiss":
       return yield* decideStatusDismiss(readModel, command);
 

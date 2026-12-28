@@ -64,7 +64,7 @@ import { OrchestrationProjectionSnapshotQueryLive } from "../../../orchestration
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as StatusDeadlineReactor from "../../../orchestration/StatusDeadlineReactor.ts";
-import { decideStatusDismiss, statusReplyEvents } from "../../../orchestration/statusDecider.ts";
+import { statusReplyEvents } from "../../../orchestration/statusDecider.ts";
 import * as ThreadBackgroundLiveness from "../../../orchestration/ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../../../orchestration/ThreadPlanProgress.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../../../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -1920,20 +1920,6 @@ describe("checking off finished workstreams", () => {
     });
     return updates.map((update) => update.text);
   });
-  const closeByRelease = (updatedAt: string) =>
-    Effect.flatMap(DateTime.now, (now) =>
-      dispatch({
-        type: "project.status.close",
-        commandId: nextCommandId(),
-        projectId: PROJECT_ID,
-        statusId: "payouts",
-        updatedAt,
-        as: "shipped",
-        text: "Shipped in the release now running everywhere.",
-        createdAt: DateTime.formatIso(now),
-      }),
-    );
-
   it.effect("keeps finished work listed until it is shipped, and can undo that", () =>
     withSeededEngine(
       Effect.gen(function* () {
@@ -1983,7 +1969,7 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("closes only finished work, and only for its coordinator or a confirmed release", () =>
+  it.effect("closes only finished work, and the user can undo it", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -1996,22 +1982,13 @@ describe("checking off finished workstreams", () => {
         expect((yield* early.pipe(Effect.flip)).message).toContain(
           "Only work already saved as done",
         );
-        expect(
-          (yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip)).message,
-        ).toContain("cannot be closed by a release");
         yield* TestClock.adjust("1 minute");
         yield* tools.set(COORDINATOR, DONE);
         const done = yield* payouts;
-        yield* closeByRelease(NOW).pipe(Effect.flip);
-        expect(yield* payouts).toEqual(done);
-
-        yield* closeByRelease(done.updatedAt);
+        yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
         const closed = yield* payouts;
-        expect(closed.closed).toMatchObject({ as: "shipped", by: "release" });
         expect(Date.parse(closed.updatedAt)).toBeGreaterThan(Date.parse(done.updatedAt));
-        expect((yield* historyOf)[0]).toBe("Shipped in the release now running everywhere.");
-        yield* closeByRelease(closed.updatedAt).pipe(Effect.flip);
-        // The user's Undo puts the row back without the release's record.
+        // The user's Undo puts the row back without the record of closing it.
         yield* dismiss(false, closed.updatedAt);
         expect((yield* payouts).closed).toBeUndefined();
         expect((yield* payouts).dismissedAt).toBeUndefined();
@@ -2157,7 +2134,6 @@ describe("checking off finished workstreams", () => {
         const version = (yield* payouts).kindSince!;
         yield* TestClock.adjust("1 minute");
         yield* act("done", version);
-        yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip);
         yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
         // An edit after closing keeps it too.
         yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Live everywhere." });
@@ -2196,7 +2172,6 @@ describe("checking off finished workstreams", () => {
             taskId,
             createdAt: version,
           });
-        yield* closeByRelease((yield* payouts).updatedAt).pipe(Effect.flip);
         yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", close: "shipped" });
         yield* tools.set(COORDINATOR, { id: "payouts", kind: "done", detail: "Live everywhere." });
         const closed = yield* payouts;
@@ -2204,56 +2179,6 @@ describe("checking off finished workstreams", () => {
         expect(closed).not.toHaveProperty("userDoneFrom");
       }),
     ),
-  );
-
-  it.effect("skips scheduled rows, retired boards and rows the user finished on a release", () =>
-    Effect.gen(function* () {
-      const row: ProjectStatus = {
-        id: "payouts",
-        title: "Payouts",
-        summary: "Ready",
-        state: "done",
-        kind: "done",
-        updatedAt: NOW,
-      };
-      const release = (status: ProjectStatus, retiredAt?: string) =>
-        decideStatusDismiss(
-          {
-            projects: [
-              {
-                id: PROJECT_ID,
-                deletedAt: null,
-                assistant: {
-                  coordinatorThreadId: COORDINATOR,
-                  statuses: [status],
-                  ...(retiredAt ? { retiredAt } : {}),
-                },
-              },
-            ],
-            threads: [],
-          } as unknown as OrchestrationReadModel,
-          {
-            type: "project.status.close",
-            commandId: nextCommandId(),
-            projectId: PROJECT_ID,
-            statusId: "payouts",
-            updatedAt: NOW,
-            as: "shipped",
-            text: "Shipped.",
-            createdAt: NOW,
-          },
-        );
-      yield* release(row);
-      for (const skipped of [
-        release({ ...row, scheduleId: "daily" }),
-        release({ ...row, userDoneFrom: NOW }),
-        release({ ...row, taskId: TaskId.make("added"), taskAddedFrom: NOW }),
-        release(row, NOW),
-      ])
-        expect((yield* skipped.pipe(Effect.flip)).message).toContain(
-          "cannot be closed by a release",
-        );
-    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("hides closed work from older clients, whose writes keep the record", () =>
