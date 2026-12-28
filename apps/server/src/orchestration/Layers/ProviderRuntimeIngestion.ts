@@ -686,6 +686,22 @@ export function runtimeEventToActivities(
       ];
     }
 
+    case "thread.metadata.updated": {
+      if (!event.payload.metadata?.answeredLate || !event.requestId) return [];
+      return [
+        {
+          id: event.eventId,
+          createdAt: event.createdAt,
+          tone: "info",
+          kind: REQUEST_ANSWERED_LATE_KIND,
+          summary: "Request answered in a later turn",
+          payload: { requestId: event.requestId },
+          turnId: toTurnId(event.turnId) ?? null,
+          ...maybeSequence,
+        },
+      ];
+    }
+
     case "runtime.warning": {
       return [
         {

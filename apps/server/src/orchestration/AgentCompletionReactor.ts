@@ -1847,6 +1847,12 @@ export const make = Effect.gen(function* () {
           }),
         );
       }
+      for (const late of yield* queries.listLateAnswers(projectId)) {
+        yield* undelivered
+          .reportLateAnswer(late)
+          .pipe(warnOnFailure("late answer not reported", { requestId: late.requestId }));
+        if (late.targetProjectId !== projectId) yield* enqueueOther(late.targetProjectId);
+      }
       yield* Effect.yieldNow;
     }
     yield* reportSettledRequests(

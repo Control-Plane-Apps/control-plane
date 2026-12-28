@@ -59,6 +59,7 @@ export interface ProviderServiceShape {
       readonly requiredModel?: string;
       readonly expectedTurnId?: TurnId;
       readonly phaseAuthorized?: Effect.Effect<boolean>;
+      readonly requestId?: MessageId;
     },
   ) => Effect.Effect<ProviderTurnStartResult, ProviderServiceError>;
 

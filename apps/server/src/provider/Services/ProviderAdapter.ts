@@ -89,6 +89,8 @@ export interface ProviderAdapterShape<TError> {
     input: ProviderSendTurnInput,
     beforeDispatch?: Effect.Effect<boolean>,
     requiredModel?: string,
+    /** The agent request this sends, for an adapter that can tell when it was read. */
+    requestId?: MessageId,
   ) => Effect.Effect<ProviderTurnStartResult, TError>;
 
   /** Omitted when this adapter does not support manual context compaction. */

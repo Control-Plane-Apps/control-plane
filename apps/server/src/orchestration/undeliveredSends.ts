@@ -11,8 +11,14 @@ import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { peerAnswerBody, peerMessageBody } from "./agentPeers.ts";
-import { agentDeliveryStartId, agentPushId, agentSendId, answerPrefix } from "./agentProtocol.ts";
-import type { AgentDelivery } from "./agentPushes.ts";
+import {
+  agentDeliveryStartId,
+  agentPushId,
+  agentSendId,
+  answerPrefix,
+  LATE_ANSWER_REPORT,
+} from "./agentProtocol.ts";
+import type { AgentDelivery, LateAnswer } from "./agentPushes.ts";
 import { instructionRefusal, managerTurnUndone } from "./coordinatorInstruction.ts";
 import { holdEndedAt, outdatedReason, type ServerStart } from "./instructionAge.ts";
 import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
@@ -355,6 +361,19 @@ export const makeUndeliveredSends = (
     );
   });
 
+  /** Tells the asker that the answer came after the result it got. */
+  const reportLateAnswer = ({ requestId, text, target, ...agent }: LateAnswer) =>
+    report(
+      agent,
+      {
+        target,
+        noticeId: MessageId.make(agentPushId(agent.threadId, requestId) + LATE_ANSWER_REPORT),
+        text: `About your request to agent "${agent.title}" (threadId ${agent.threadId}): ${quote(writtenBody(text), 200)}\n\nThe agent answered your request in a later turn, after this result. Read its thread for that answer.`,
+        messageIds: [],
+      },
+      "",
+    );
+
   /** Ends what a Stop from before this version left behind. It is old work, so no one is told. */
   const endQuietly = (agent: Recipient, messageId: MessageId) =>
     report(
@@ -364,5 +383,5 @@ export const makeUndeliveredSends = (
       "The Stop came before an update of Control Plane, so its sender was not told.",
     );
 
-  return { resume, dropRefused, dropStopped, endQuietly };
+  return { resume, dropRefused, dropStopped, reportLateAnswer, endQuietly };
 };

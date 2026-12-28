@@ -50,6 +50,8 @@ import {
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   capUtf8,
+  LATE_ANSWER_REPORT,
+  REQUEST_ANSWERED_LATE_KIND,
   REQUEST_JOINED_KIND,
 } from "./agentProtocol.ts";
 import { resultMayWake } from "./agentResultReconciliation.ts";
@@ -60,6 +62,16 @@ export interface OwedResult {
   readonly requestId: MessageId;
   readonly replyTo: ThreadId;
   readonly replyPath: ReadonlyArray<ThreadId> | null;
+}
+
+/** A request answered in a later turn, and the asker (`target`) to tell. */
+export interface LateAnswer {
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly requestId: MessageId;
+  readonly text: string;
+  readonly target: ThreadId;
+  readonly targetProjectId: ProjectId;
 }
 
 export type AgentResultOutcome =
@@ -180,6 +192,12 @@ const joinedTurn = (sql: SqlClient.SqlClient, threadId: Fragment, requestId: Fra
   JOIN projection_turns t ON t.thread_id = j.thread_id AND t.turn_id = j.turn_id
   WHERE j.thread_id = ${threadId} AND j.kind = ${REQUEST_JOINED_KIND}
     AND json_extract(j.payload_json, '$.requestId') = ${requestId}`;
+
+/** Whether `turnId` is a later turn that answered a request of an earlier one. */
+const answersLate = (sql: SqlClient.SqlClient, threadId: Fragment, turnId: Fragment) => sql`EXISTS (
+  SELECT 1 FROM projection_thread_activities late
+  WHERE late.thread_id = ${threadId} AND late.turn_id = ${turnId}
+    AND late.kind = ${REQUEST_ANSWERED_LATE_KIND})`;
 
 /**
  * For a queued request, a newer message can already have finished before
@@ -363,6 +381,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         ON rm.message_id = r.pending_message_id AND rm.thread_id = c.thread_id
       WHERE a.project_id = ${projectId} AND a.deleted_at IS NULL AND a.archived_at IS NULL
         AND c.turn_id IS NOT NULL AND c.pending_message_id IS NULL AND c.state = 'completed'
+        AND NOT ${answersLate(sql, sql`c.thread_id`, sql`c.turn_id`)}
         AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
         AND rm.role = 'user' AND json_extract(rm.source_json, '$.replyTo') IS NOT NULL
         AND rm.message_id NOT GLOB ${pushPattern}
@@ -514,7 +533,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         WHERE t.thread_id = ${agentThreadId} AND t.turn_id IS NOT NULL
           AND NOT EXISTS (
             SELECT 1 FROM projection_turns boundary
-            WHERE boundary.thread_id = t.thread_id AND boundary.pending_message_id IS NOT NULL
+            WHERE boundary.thread_id = t.thread_id AND (boundary.pending_message_id IS NOT NULL
+                OR ${answersLate(sql, sql`boundary.thread_id`, sql`boundary.turn_id`)})
               AND boundary.row_id > request.turn_row AND boundary.row_id <= t.row_id
           )
       )
@@ -954,6 +974,30 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       ),
     );
 
+  /**
+   * Requests that were answered in a turn after the one they joined, for askers on this
+   * server that got the result of the first and were not told yet.
+   */
+  const listLateAnswers = (projectId: ProjectId) =>
+    sql<LateAnswer>`
+      SELECT a.thread_id AS "threadId", a.title, m.message_id AS "requestId", m.text,
+             sender.thread_id AS target, sender.project_id AS "targetProjectId"
+      FROM projection_threads a
+      LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
+      CROSS JOIN projection_thread_activities late
+        ON late.thread_id = a.thread_id AND late.kind = ${REQUEST_ANSWERED_LATE_KIND}
+      JOIN projection_turns t ON t.thread_id = a.thread_id AND t.turn_id = late.turn_id
+      JOIN projection_thread_messages m ON m.message_id = json_extract(late.payload_json, '$.requestId')
+      JOIN projection_threads sender ON sender.thread_id = json_extract(m.source_json, '$.replyTo')
+      WHERE a.project_id = ${projectId} AND a.deleted_at IS NULL AND a.archived_at IS NULL
+        AND sender.deleted_at IS NULL AND sender.archived_at IS NULL AND t.state = 'completed'
+        AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
+        AND EXISTS (SELECT 1 FROM orchestration_command_receipts told WHERE told.command_id =
+          ${AGENT_PUSH_MESSAGE_PREFIX} || a.thread_id || ':' || m.message_id)
+        AND NOT EXISTS (SELECT 1 FROM orchestration_command_receipts told WHERE told.command_id =
+          ${AGENT_PUSH_MESSAGE_PREFIX} || a.thread_id || ':' || m.message_id || ${LATE_ANSWER_REPORT})
+    `.pipe(Effect.mapError(toRepositoryError("listLateAnswers")));
+
   /** Results `threadId` had not started when the event `closedAt` closed it. */
   const listWaitingResults = (
     threadId: ThreadId,
@@ -1038,6 +1082,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   return {
     listOwedResults,
     listOwedContinuations,
+    listLateAnswers,
     readAgentReplies,
     readAgentResult,
     listDeliveries,

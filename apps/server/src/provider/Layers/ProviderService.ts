@@ -2101,10 +2101,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               yield* checkStopped;
               const turn = yield* guard?.requiredModel !== undefined
                 ? routed.adapter
-                    .sendTurn(input, beforeDispatch, guard.requiredModel)
+                    .sendTurn(input, beforeDispatch, guard.requiredModel, guard.requestId)
                     .pipe(Effect.mapError(mapAssignmentError))
-                : beforeDispatch
-                  ? routed.adapter.sendTurn(input, beforeDispatch)
+                : beforeDispatch || guard?.requestId
+                  ? routed.adapter.sendTurn(input, beforeDispatch, undefined, guard?.requestId)
                   : routed.adapter.sendTurn(input);
               yield* associateTurnAnalytics({
                 providerInstanceId: routed.instanceId,

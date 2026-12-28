@@ -478,6 +478,8 @@ interface ClaudeSessionContext {
   session: ProviderSession;
   startInput: Parameters<ClaudeAdapterShape["startSession"]>[0];
   readonly turnStartMessageIds: Array<string | null>;
+  /** Agent requests sent into a running turn, by the id Claude names when it has read them. */
+  readonly joinedRequests: Map<string, { readonly requestId: MessageId; readonly turnId: TurnId }>;
   readonly promptQueue: Queue.Queue<PromptQueueItem>;
   readonly sends: Semaphore.Semaphore;
   readonly querySessionId: string | undefined;
@@ -3607,6 +3609,30 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     yield* updateResumeCursor(context);
   });
 
+  /** Claude can end a turn before it reads a request that joined it, and answer it in a later one. */
+  const noteLateAnswers = Effect.fn("noteLateAnswers")(function* (
+    context: ClaudeSessionContext,
+    message: SDKAssistantMessage | SDKResultMessage,
+  ) {
+    const read = message.user_message_uuids ?? [];
+    for (const uuid of read) {
+      const joined = context.joinedRequests.get(uuid);
+      if (!joined) continue;
+      context.joinedRequests.delete(uuid);
+      if (read.includes(joined.turnId) || !context.turnState) continue;
+      const stamp = yield* makeEventStamp();
+      yield* offerRuntimeEvent({
+        type: "thread.metadata.updated",
+        ...stamp,
+        provider: PROVIDER,
+        threadId: context.session.threadId,
+        turnId: context.turnState.turnId,
+        requestId: RuntimeRequestId.make(joined.requestId),
+        payload: { metadata: { answeredLate: true } },
+      });
+    }
+  });
+
   const handleResultMessage = Effect.fn("handleResultMessage")(function* (
     context: ClaudeSessionContext,
     message: SDKMessage,
@@ -4373,8 +4399,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         return;
       case "assistant":
         yield* handleAssistantMessage(context, message);
+        yield* noteLateAnswers(context, message);
         return;
       case "result":
+        yield* noteLateAnswers(context, message);
         yield* handleResultMessage(context, message);
         return;
       case "system":
@@ -5392,6 +5420,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             turnStartMessageIds: resumeState?.turnStartMessageIds
               ? [...resumeState.turnStartMessageIds]
               : Array.from({ length: resumeState?.turnCount ?? 0 }, () => null),
+            joinedRequests: new Map(),
             promptQueue,
             sends: Semaphore.makeUnsafe(1),
             dispatchGeneration: 0,
@@ -5569,7 +5598,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     });
 
   const sendTurn: ClaudeAdapterShape["sendTurn"] = Effect.fn("sendTurn")(
-    function* (input, beforeDispatch, requiredModel) {
+    function* (input, beforeDispatch, requiredModel, requestId) {
       const context = yield* requireSession(input.threadId);
       return yield* context.sends.withPermit(
         sendLocked(
@@ -5579,6 +5608,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           input,
           beforeDispatch,
           requiredModel,
+          requestId,
         ),
       );
     },
@@ -5591,6 +5621,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     input: ProviderSendTurnInput,
     beforeDispatch?: Effect.Effect<boolean>,
     requiredModel?: string,
+    requestId?: MessageId,
   ) {
     if (
       sessions.get(input.threadId) !== context ||
@@ -5675,6 +5706,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     }
 
     const turnId = steeringTurnState?.turnId ?? TurnId.make(yield* randomUUIDv4);
+    const steerId = yield* randomUUIDv4;
     let startStamp = yield* makeEventStamp();
     // Repeat until no synthetic turn is left. The stamp is renewed so this turn
     // never predates the one it ended. A steer skips this: if a synthetic turn is
@@ -5763,10 +5795,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ((beforeDispatch || requiredModel) && context.dispatchGeneration !== generation)
     )
       return yield* refused();
-    const outgoing =
-      steeringTurnState === null
-        ? { ...message, uuid: turnId as NonNullable<SDKUserMessage["uuid"]> }
-        : message;
+    // Always a new id for a message that joins a turn: Claude skips one it has seen.
+    const uuid = steeringTurnState === null ? turnId : steerId;
+    if (steeringTurnState && requestId) context.joinedRequests.set(uuid, { requestId, turnId });
+    const outgoing = { ...message, uuid: uuid as NonNullable<SDKUserMessage["uuid"]> };
     if (requiredModel !== undefined || beforeDispatch) {
       const proof = requiredModel ? yield* confirmedModel(input.threadId) : undefined;
       if (requiredModel && !proof) return yield* refused();

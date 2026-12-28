@@ -51,6 +51,8 @@ export const AGENT_QUEUED_START_GRACE_MS = 120_000;
 
 /** A request that a provider put into a turn that ran before it. The activity names that turn. */
 export const REQUEST_JOINED_KIND = "agent-request.joined";
+/** The provider answered a joined request in a later turn instead. The activity names that turn. */
+export const REQUEST_ANSWERED_LATE_KIND = "agent-request.answered-late";
 
 /** Both local and linked creates use this first-message ID for destination admission. */
 export const AGENT_FIRST_MESSAGE_PREFIX = "cp-agent-message:";
@@ -110,6 +112,8 @@ export function deliveryReportId(threadId: string, sendId: string): string {
 }
 const DELIVERY_REPORT = "reach-report:";
 
+/** Ends the id of the report that a request was answered after its result. */
+export const LATE_ANSWER_REPORT = ":undelivered:late";
 /** Message id of a report about messages that were not delivered, from here or a linked agent. */
 export const isUndeliveredReport = (messageId: string) =>
   messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) && /:undelivered(:|$)/.test(messageId);

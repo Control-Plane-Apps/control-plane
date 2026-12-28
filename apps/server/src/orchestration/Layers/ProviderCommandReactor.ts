@@ -3253,6 +3253,10 @@ const make = Effect.gen(function* () {
         }
         yield* handOver;
         if (isStopped(thread.id, stoppable)) return yield* stoppedBeforeSend;
+        const asked =
+          message.source?.kind === "agent" && message.source.replyTo
+            ? { requestId: message.id }
+            : undefined;
         markedSent = yield* markRotationSent(thread.id);
         dispatched = true;
         if (linked) resultDelivery = "uncertain";
@@ -3261,9 +3265,13 @@ const make = Effect.gen(function* () {
               ...(requiredModel !== undefined ? { requiredModel } : {}),
               ...(phaseAuthorized ? { phaseAuthorized } : {}),
               ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
+              ...asked,
             })
-          : answerTurnId
-            ? providerService.sendTurn(input, { expectedTurnId: answerTurnId })
+          : answerTurnId || asked
+            ? providerService.sendTurn(input, {
+                ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
+                ...asked,
+              })
             : providerService.sendTurn(input);
       }).pipe(
         // An error after dispatch may still have delivered the turn. Keep the
