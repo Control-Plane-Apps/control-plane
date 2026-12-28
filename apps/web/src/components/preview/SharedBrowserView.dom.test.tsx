@@ -211,6 +211,8 @@ describe("the panel for a browser on another machine", () => {
       );
       expect(document.activeElement).toBe(message);
       message.remove();
+      const message = document.getElementById(dialog.getAttribute("aria-describedby")!);
+      expect(message?.textContent).toBe("Leave the harbour?");
     });
 
     it("waits for control before it takes the focus", async () => {

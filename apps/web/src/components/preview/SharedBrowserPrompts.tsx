@@ -32,6 +32,8 @@ const CARD_CLASS =
 /** A question that stops the page until it is answered. */
 function Question(props: {
   readonly title: string;
+  /** The element that says what is asked, for someone who does not see it. */
+  readonly messageId: string | undefined;
   readonly disabled: boolean;
   readonly children: ReactNode;
 }) {
@@ -43,6 +45,7 @@ function Question(props: {
       ref={cardRef}
       role="dialog"
       aria-labelledby={titleId}
+      aria-describedby={props.messageId}
       className={CARD_CLASS}
       onKeyDownCapture={keys.onKeyDownCapture}
     >
@@ -62,6 +65,7 @@ export function SharedBrowserPromptCard(props: {
   readonly answeredBy: string | null;
 }) {
   const { client, prompt: asked, answeredBy } = props;
+  const messageId = useId();
   const { promptId, prompt, tabId } = asked;
   const site = siteName(asked.origin);
   const disabled = answeredBy !== null;
@@ -102,10 +106,13 @@ export function SharedBrowserPromptCard(props: {
     return (
       <Question
         title={prompt.proxy ? `Sign in to the proxy ${site}` : `Sign in to ${site}`}
+        messageId={prompt.realm ? messageId : undefined}
         disabled={disabled}
       >
         {prompt.realm ? (
-          <p className="mt-1 break-words text-muted-foreground">{prompt.realm}</p>
+          <p id={messageId} className="mt-1 break-words text-muted-foreground">
+            {prompt.realm}
+          </p>
         ) : null}
         <form className="mt-3 flex flex-col gap-2" autoComplete="off" onSubmit={submit}>
           <Input
@@ -149,7 +156,11 @@ export function SharedBrowserPromptCard(props: {
 
   const leaving = prompt.style === "leave-page";
   return (
-    <Question title={leaving ? "Leave this page?" : `${site} says`} disabled={disabled}>
+    <Question
+      title={leaving ? "Leave this page?" : `${site} says`}
+      messageId={messageId}
+      disabled={disabled}
+    >
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -161,7 +172,10 @@ export function SharedBrowserPromptCard(props: {
           });
         }}
       >
-        <p className="mt-1 max-h-60 overflow-y-auto break-words whitespace-pre-wrap text-muted-foreground">
+        <p
+          id={messageId}
+          className="mt-1 max-h-60 overflow-y-auto break-words whitespace-pre-wrap text-muted-foreground"
+        >
           {leaving ? "Changes you made may not be saved." : prompt.message}
         </p>
         {prompt.style === "prompt" ? (
@@ -214,6 +228,7 @@ function FilePicker(props: {
   readonly onCancel: () => void;
 }) {
   const { client, asked, multiple, accept, site, disabled, note, onCancel } = props;
+  const messageId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [percent, setPercent] = useState<number | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -243,9 +258,10 @@ function FilePicker(props: {
   return (
     <Question
       title={multiple ? `${site} asks for files` : `${site} asks for a file`}
+      messageId={messageId}
       disabled={disabled}
     >
-      <p className="mt-1 text-muted-foreground">
+      <p id={messageId} className="mt-1 text-muted-foreground">
         {percent === null ? "Choose from this computer." : `Sending ${percent}%`}
       </p>
       {problem ? <p className="mt-2 text-xs text-destructive">{problem}</p> : null}
