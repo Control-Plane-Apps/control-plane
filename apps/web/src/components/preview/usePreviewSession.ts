@@ -42,7 +42,9 @@ const previewSessionSyncAtom = Atom.family((threadKey: string) => {
     let eventsVersion = 0;
 
     const reconcileSessions = (result: Atom.Type<typeof sessionsAtom>) => {
-      if (!AsyncResult.isSuccess(result)) return;
+      // While the list is asked for again this is the old one. A tab opened since
+      // then would be dropped, and its page destroyed and loaded again.
+      if (!AsyncResult.isSuccess(result) || result.waiting) return;
       reconcilePreviewServerSessions(threadRef, result.value);
     };
 
