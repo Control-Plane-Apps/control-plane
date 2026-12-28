@@ -323,6 +323,12 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
                     AND halt.event_type IN
                       ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
                     AND halt.sequence > w.sequence
+                    -- Settling and moving a thread also stop its session. Neither is a Stop, and
+                    -- the message can still be sent; see stoppedBy in waitingStarts.ts. A Stop that
+                    -- names a turn does count: once it cuts that turn off, this message's own turn
+                    -- is no longer tied to it, so the sender would hear nothing at all.
+                    AND (halt.command_id GLOB 'session-stop-for-settle:*'
+                      OR halt.command_id GLOB 'cp-handoff-stop:*') IS NOT 1
                 )
             )
             AND NOT EXISTS (

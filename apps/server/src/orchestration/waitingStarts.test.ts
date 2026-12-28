@@ -2706,6 +2706,115 @@ describe("messages waiting when the server is killed", () => {
           },
         );
 
+  /** The results the coordinator got, whether or not it has read them. */
+  const results = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    return (yield* sql<{ text: string }>`SELECT text FROM projection_thread_messages
+      WHERE thread_id = ${COORDINATOR} AND message_id GLOB 'cp-push:*' ORDER BY rowid`).map(
+      (row) => row.text,
+    );
+  });
+
+  /** The agent answers the request, and that is the one result its sender gets. */
+  const expectRealAnswer = (fake: FakeProvider, id: string) =>
+    Effect.gen(function* () {
+      yield* settle;
+      assert.lengthOf(
+        sentTo(fake, WORKER).filter((text) => text === `text of ${id}`),
+        1,
+      );
+      assert.deepStrictEqual(yield* results, []);
+      // The turn this provider answered with.
+      const turn = `turn-${WORKER}-${fake.sent.findIndex(({ text }) => text === `text of ${id}`)}`;
+      yield* setSession(WORKER, "running", turn);
+      yield* say(WORKER, turn, "the real answer");
+      yield* setSession(WORKER, "ready");
+      yield* settle;
+      const told = yield* results;
+      assert.lengthOf(told, 1);
+      assert.include(told[0], "the real answer");
+    });
+
+  /** Settling and moving an agent stop its session. Neither is a Stop. */
+  const stopFor = (name: "settles" | "moves") =>
+    Effect.gen(function* () {
+      yield* (yield* OrchestrationEngineService).dispatch({
+        type: "thread.session.stop",
+        commandId: CommandId.make(
+          name === "settles" ? "session-stop-for-settle:one" : "cp-handoff-stop:one",
+        ),
+        threadId: WORKER,
+        createdAt,
+      });
+    });
+
+  for (const name of ["settles", "moves"] as const)
+    it.effect(`owes no result yet for a request that waits when a stop ${name} its agent`, () => {
+      const id = instructionId("direct");
+      return killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* send(WORKER, "earlier");
+            yield* began(WORKER, "earlier", "earlier-turn");
+            yield* instruct("direct");
+            yield* stopFor(name);
+            yield* canContinue(COORDINATOR, "sending");
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* readyToContinue(fake, COORDINATOR);
+            yield* settle;
+            assert.deepStrictEqual(yield* results, []);
+            yield* setSession(COORDINATOR, "running", "resumed");
+            yield* expectRealAnswer(fake, id);
+          }),
+      });
+    });
+
+  for (const name of ["settles", "moves"] as const)
+    it.effect(
+      `tells the sender once of a request sent again and still being prepared when a stop ${name} its agent`,
+      () => {
+        const id = "mcp-agent-message:ask";
+        let resumed = false;
+        const preparing = Deferred.makeUnsafe<void>();
+        return killAndRestart({
+          reactors: false,
+          before: () =>
+            Effect.gen(function* () {
+              yield* send(WORKER, "earlier");
+              yield* began(WORKER, "earlier", "earlier-turn");
+              yield* canContinue(WORKER, "earlier-turn");
+              // Another permission mode, so it needs a session of its own.
+              yield* send(WORKER, id, undefined, ask, { runtimeMode: "approval-required" });
+            }),
+          hangAfter: (step, threadId) => {
+            if (step !== "start" || threadId !== WORKER || !resumed) return false;
+            Deferred.doneUnsafe(preparing, Effect.void);
+            return true;
+          },
+          after: (fake) =>
+            Effect.gen(function* () {
+              yield* readyToContinue(fake, WORKER);
+              yield* settle;
+              resumed = true;
+              yield* setSession(WORKER, "running", "resumed");
+              yield* Deferred.await(preparing);
+              yield* stopFor(name);
+              yield* setSession(WORKER, "interrupted");
+              yield* (yield* AgentCompletionReactor.AgentCompletionReactor).drain;
+              // These end a start in this server, so it is never sent.
+              yield* settle;
+              yield* fake.release;
+              yield* settle;
+              assert.deepStrictEqual(sentTo(fake, WORKER), [CONTINUE]);
+              assert.lengthOf(yield* results, 1);
+            }),
+        });
+      },
+    );
+
   for (const gone of ["archived", "deleted"] as const)
     it.live(`gives up an instruction once its former coordinator is ${gone}`, () => {
       const id = instructionId("direct");
