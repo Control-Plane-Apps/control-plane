@@ -27,10 +27,14 @@ import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 
 import type { PhaseDelivery } from "../managerPhaseDelivery.ts";
 import type { OrchestrationDispatchError } from "../Errors.ts";
-import type { OrchestrationEventStoreError } from "../../persistence/Errors.ts";
+import type {
+  OrchestrationEventStoreError,
+  ProjectionRepositoryError,
+} from "../../persistence/Errors.ts";
 import type { OrchestrationAggregateReplayStats } from "../../persistence/Services/OrchestrationEventStore.ts";
 
 export interface OrchestrationDispatchMetadata {
@@ -120,6 +124,18 @@ export interface OrchestrationEngineShape {
       readonly handedOver?: { readonly from: ThreadId; readonly claim: string };
       /** Server-only. Release a canceled startup only while it still owns the session. */
       readonly canceledPushSequence?: number;
+      /**
+       * Server-only. Asked in the transaction that writes. When it says no, nothing is
+       * written, not even a receipt, because what the caller read before no longer holds.
+       */
+      readonly onlyIf?: Effect.Effect<boolean, SqlError | ProjectionRepositoryError>;
+      /**
+       * Server-only. This start was accepted before the last restart and never
+       * reached a provider: its message is stored and its send limits are spent.
+       */
+      readonly resendsWaitingStart?: true;
+      /** Server-only. A linked home that never looks this start up still waits for the answer. */
+      readonly unansweredStart?: true;
       /** Local startup only. Persist the directory marker inside the session write transaction. */
       readonly restartPreparation?: {
         readonly previousTurnId?: string;
