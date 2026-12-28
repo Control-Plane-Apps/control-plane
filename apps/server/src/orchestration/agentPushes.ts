@@ -50,6 +50,7 @@ import {
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   capUtf8,
+  REQUEST_JOINED_KIND,
 } from "./agentProtocol.ts";
 import { resultMayWake } from "./agentResultReconciliation.ts";
 
@@ -173,6 +174,13 @@ export const DROPPED_REQUEST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /** How far back a folded request (answered inside another turn) is still owed its result. */
 export const FOLDED_RESULT_WINDOW_MS = 6 * 60 * 60 * 1000;
 
+/** The turn that request `m` joined, as `t`. */
+const joinedTurn = (sql: SqlClient.SqlClient, threadId: Fragment, requestId: Fragment) => sql`
+  projection_thread_activities j
+  JOIN projection_turns t ON t.thread_id = j.thread_id AND t.turn_id = j.turn_id
+  WHERE j.thread_id = ${threadId} AND j.kind = ${REQUEST_JOINED_KIND}
+    AND json_extract(j.payload_json, '$.requestId') = ${requestId}`;
+
 /**
  * For a queued request, a newer message can already have finished before
  * the request actually starts. Require a later start event for candidate
@@ -241,6 +249,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             SELECT 1 FROM projection_turns t
             WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
               AND t.turn_id IS NOT NULL AND t.state IN ('completed', 'error', 'interrupted')
+          )
+          OR EXISTS (
+            SELECT 1 FROM ${joinedTurn(sql, sql`m.thread_id`, sql`m.message_id`)}
+              AND t.state IN ('completed', 'error', 'interrupted')
           )
           OR EXISTS (
             SELECT 1 FROM projection_thread_activities f
@@ -446,13 +458,15 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     execute: ({ agentThreadId, requestId, containing }) => sql`
       WITH own AS (
         SELECT rowid AS message_row,
-               (
+               COALESCE((
                  SELECT t.row_id FROM projection_turns t
                  WHERE t.thread_id = ${agentThreadId} AND t.pending_message_id = ${requestId}
                    AND t.turn_id IS NOT NULL
                  ORDER BY t.row_id DESC
                  LIMIT 1
-               ) AS own_row
+               ), (
+                 SELECT t.row_id FROM ${joinedTurn(sql, sql`${agentThreadId}`, sql`${requestId}`)}
+               )) AS own_row
         FROM projection_thread_messages
         WHERE message_id = ${requestId} AND thread_id = ${agentThreadId}
       ),

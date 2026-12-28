@@ -49,6 +49,9 @@ export const AGENT_RESULT_CAP_BYTES = 16_384;
 /** How long a sent message counts as a queued start. Mirrors ThreadSettlementPolicy. */
 export const AGENT_QUEUED_START_GRACE_MS = 120_000;
 
+/** A request that a provider put into a turn that ran before it. The activity names that turn. */
+export const REQUEST_JOINED_KIND = "agent-request.joined";
+
 /** Both local and linked creates use this first-message ID for destination admission. */
 export const AGENT_FIRST_MESSAGE_PREFIX = "cp-agent-message:";
 /** Message id prefix of a `cp_thread_send` held until its busy target goes idle. */

@@ -149,6 +149,7 @@ import {
   MANAGER_PHASE_PREFIX,
   agentPushId,
   agentStopId,
+  REQUEST_JOINED_KIND,
 } from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
@@ -3293,24 +3294,39 @@ const make = Effect.gen(function* () {
           accepted.threadId === thread.id &&
           message.source?.kind !== "agent";
         return Effect.gen(function* () {
+          const replyTo = message.source?.kind === "agent" ? message.source.replyTo : undefined;
+          const [joined] =
+            replyTo && accepted.threadId === thread.id
+              ? yield* sql<{ sameSender: number }>`
+                  SELECT json_extract(own.source_json, '$.replyTo') IS ${replyTo} AS "sameSender"
+                  FROM projection_turns t
+                  LEFT JOIN projection_thread_messages own ON own.message_id = t.pending_message_id
+                  WHERE t.thread_id = ${thread.id} AND t.turn_id = ${accepted.turnId}
+                    AND t.pending_message_id IS NOT ${message.id}`
+              : [];
           yield* markAccepted(
             sql,
             { threadId: thread.id, messageId: message.id, sequence: receivedEvent.sequence },
             accepted.turnId,
-            userSteer,
+            userSteer || !!joined,
           ).pipe(Effect.ignore({ log: true, message: "failed to note an accepted message" }));
-          if (!userSteer) return;
+          if (!userSteer && !joined) return;
           const createdAt = DateTime.formatIso(yield* DateTime.now);
           yield* orchestrationEngine.dispatch({
             type: "thread.activity.append",
-            commandId: yield* serverCommandId("user-steer"),
+            // The result of the turn answers both requests of one sender: this one is handled.
+            commandId: joined?.sameSender
+              ? CommandId.make(agentPushId(thread.id, message.id))
+              : yield* serverCommandId(joined ? "request-joined" : "user-steer"),
             threadId: thread.id,
             createdAt,
             activity: {
               id: yield* serverEventId(),
-              kind: "provider.user-steer.accepted",
+              kind: joined ? REQUEST_JOINED_KIND : "provider.user-steer.accepted",
               tone: "info",
-              summary: "User message delivered to the active turn",
+              summary: joined
+                ? "Request added to the running turn"
+                : "User message delivered to the active turn",
               turnId: accepted.turnId,
               createdAt,
               payload: { requestId: message.id },

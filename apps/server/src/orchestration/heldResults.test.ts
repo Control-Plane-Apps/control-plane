@@ -451,6 +451,42 @@ describe("a worker's result in a quiet Project", () => {
     );
   });
 
+  it.effect("forgets a result that no longer waits", () => {
+    const lines: string[] = [];
+    return withTeam((fake) =>
+      Effect.gen(function* () {
+        yield* fake.finish(COORDINATOR, "Planned.");
+        yield* settle;
+        yield* leaveStart("left", undefined);
+        yield* fake.finish(WORKER, "The work is done.");
+        yield* settle;
+        // Taken out of the list and put back, it counts as newly held.
+        const sql = yield* SqlClient.SqlClient;
+        const setStart = (id: string, to: string) =>
+          sql`UPDATE projection_thread_messages SET message_id = ${to} WHERE message_id = ${id}`;
+        const push = "cp-push:worker:mcp-agent-message:ask";
+        yield* setStart(push, "elsewhere");
+        yield* wait(10);
+        yield* setStart("elsewhere", push);
+        yield* send(WORKER, "mcp-agent-message:next", ask);
+        yield* settle;
+        yield* fake.started(WORKER);
+        yield* fake.finish(WORKER, "More is done.");
+        yield* settle;
+        assert.lengthOf(
+          lines.filter(
+            (line) => line.includes("waits behind another start") && line.includes(`"${push}"`),
+          ),
+          2,
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        Logger.layer([Logger.make(({ message }) => void lines.push(JSON.stringify(message)))]),
+      ),
+    );
+  });
+
   it.effect("starts by itself, once, after the server restarted while it waited", () =>
     Effect.gen(function* () {
       const database = yield* (yield* FileSystem.FileSystem).makeTempFileScoped({
@@ -541,4 +577,165 @@ describe("a worker's result in a quiet Project", () => {
       }),
     ),
   );
+});
+
+describe("a request that joins the running turn of its agent", () => {
+  const PEER = ThreadId.make("peer");
+  const createPeer = Effect.gen(function* () {
+    yield* (yield* OrchestrationEngineService).dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(nextId("create")),
+      threadId: PEER,
+      projectId: PROJECT,
+      title: PEER,
+      modelSelection: { instanceId: providerInstanceId, model: "gpt-5-codex" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdAt: yield* now,
+      createdByThreadId: COORDINATOR,
+    });
+  });
+  const told = Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ id: string; threadId: string; text: string }>`
+      SELECT message_id AS id, thread_id AS "threadId", text FROM projection_thread_messages
+      WHERE message_id GLOB 'cp-push:worker:*' ORDER BY rowid`;
+    return rows.map(({ id, threadId, text }) => ({
+      to: threadId,
+      request: id.slice("cp-push:worker:".length),
+      done: text.includes("): finished") && text.includes("The work is done."),
+    }));
+  });
+  const temporaryDatabase = Effect.flatMap(FileSystem.FileSystem, (files) =>
+    files.makeTempFileScoped({ prefix: "cp-held-results-", suffix: ".sqlite" }),
+  );
+  /** The next start of the server, with what it does about unfinished requests. */
+  const afterRestart = <E, R>(database: string, use: Effect.Effect<void, E, R>) =>
+    Effect.gen(function* () {
+      const fake = yield* makeProvider;
+      yield* Effect.gen(function* () {
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* startServer;
+        yield* settle;
+        yield* wait(150);
+        yield* use;
+      }).pipe(Effect.scoped, Effect.provide(server(fake, database)));
+    });
+  const own = { to: COORDINATOR, request: "mcp-agent-message:ask", done: true };
+
+  it.effect(
+    "shares one result with the first request of the same sender, also after a restart",
+    () =>
+      Effect.gen(function* () {
+        const database = yield* temporaryDatabase;
+        yield* withTeam(
+          (fake) =>
+            Effect.gen(function* () {
+              yield* fake.finish(COORDINATOR, "Planned.");
+              yield* send(WORKER, "mcp-agent-message:second", ask);
+              yield* settle;
+              yield* fake.finish(WORKER, "The work is done.");
+              yield* settle;
+              assert.deepStrictEqual(yield* told, [own]);
+            }),
+          database,
+        );
+        yield* afterRestart(
+          database,
+          Effect.gen(function* () {
+            assert.deepStrictEqual(yield* told, [own]);
+          }),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("owes another sender a result of its own, once", () =>
+    Effect.gen(function* () {
+      const database = yield* temporaryDatabase;
+      // It goes to the coordinator, because the other sender does not manage this agent.
+      const both = [own, { to: COORDINATOR, request: "mcp-agent-message:second", done: true }];
+      yield* withTeam(
+        (fake) =>
+          Effect.gen(function* () {
+            yield* createPeer;
+            yield* fake.finish(COORDINATOR, "Planned.");
+            yield* send(WORKER, "mcp-agent-message:second", {
+              kind: "agent",
+              threadId: PEER,
+              replyTo: PEER,
+            });
+            yield* settle;
+            yield* fake.finish(WORKER, "The work is done.");
+            yield* settle;
+            assert.sameDeepMembers(yield* told, both);
+          }),
+        database,
+      );
+      yield* afterRestart(
+        database,
+        Effect.gen(function* () {
+          assert.sameDeepMembers(yield* told, both);
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  for (const sender of [COORDINATOR, PEER])
+    it.effect(
+      `is not called failed to start when a restart cuts off the turn (from ${sender})`,
+      () =>
+        Effect.gen(function* () {
+          const database = yield* temporaryDatabase;
+          yield* withTeam(
+            () =>
+              Effect.gen(function* () {
+                if (sender === PEER) yield* createPeer;
+                yield* send(WORKER, "mcp-agent-message:second", {
+                  ...ask,
+                  threadId: sender,
+                  replyTo: sender,
+                });
+                yield* settle;
+                const createdAt = yield* now;
+                yield* (yield* OrchestrationEngineService).dispatch({
+                  type: "thread.session.set",
+                  commandId: CommandId.make(nextId("cut-off")),
+                  threadId: WORKER,
+                  session: {
+                    threadId: WORKER,
+                    status: "ready",
+                    providerName: provider,
+                    providerInstanceId,
+                    runtimeMode: "full-access",
+                    activeTurnId: null,
+                    lastError: null,
+                    updatedAt: createdAt,
+                  },
+                  createdAt,
+                });
+              }),
+            database,
+          );
+          yield* afterRestart(
+            database,
+            Effect.gen(function* () {
+              const cutOff = { ...own, done: false };
+              assert.deepStrictEqual(
+                yield* told,
+                sender === COORDINATOR
+                  ? [cutOff]
+                  : [cutOff, { ...cutOff, request: "mcp-agent-message:second" }],
+              );
+              const sql = yield* SqlClient.SqlClient;
+              assert.lengthOf(
+                yield* sql`SELECT 1 FROM projection_thread_activities
+              WHERE kind = 'provider.turn.start.failed'`,
+                0,
+              );
+            }),
+          );
+        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
 });

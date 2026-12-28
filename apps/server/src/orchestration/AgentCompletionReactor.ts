@@ -106,6 +106,7 @@ import {
   isDeliveryReport,
   isUndeliveredReport,
   AGENT_QUEUED_START_GRACE_MS,
+  REQUEST_JOINED_KIND,
 } from "./agentProtocol.ts";
 import {
   followsDeliveryStart,
@@ -431,6 +432,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
         SELECT 1 FROM projection_thread_activities a WHERE a.thread_id = m.thread_id AND (
           (a.kind = 'provider.turn.start.failed' AND json_extract(a.payload_json, '$.requestId') = m.message_id)
           OR (a.kind = 'agent-send.dropped' AND json_extract(a.payload_json, '$.messageId') = m.message_id)
+          OR (a.kind = ${REQUEST_JOINED_KIND} AND json_extract(a.payload_json, '$.requestId') = m.message_id)
         )
       )
       -- Direct sends, creates and held messages use different command ids.

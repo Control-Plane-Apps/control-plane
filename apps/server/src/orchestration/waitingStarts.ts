@@ -54,6 +54,7 @@ import {
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   MANAGER_PHASE_PREFIX,
+  REQUEST_JOINED_KIND,
 } from "./agentProtocol.ts";
 import { instructionBlock, managerTurnUndone } from "./coordinatorInstruction.ts";
 import { resumingTurn } from "./projectQuestions.ts";
@@ -122,6 +123,7 @@ const OUTCOMES = new Set([
   "agent-send.dropped",
   "provider.user-steer.accepted",
   "context-compaction",
+  REQUEST_JOINED_KIND,
 ]);
 
 /** The message has its outcome, or nothing will send it any more. */
@@ -182,7 +184,6 @@ export const markAccepted = (
     const own = sql`thread_id = ${start.threadId} AND message_id = ${start.messageId}
       AND sequence = ${start.sequence}`;
     yield* sql`UPDATE waiting_turn_starts SET accepted_turn = ${turnId} WHERE ${own}`;
-    if (receiptFollows) return;
     // A turn takes its message when it starts to run. One that still waits then joined
     // a turn that was running, so none will ever take it. It must not hold up others.
     yield* sql`DELETE FROM projection_turns WHERE thread_id = ${start.threadId}
@@ -193,6 +194,7 @@ export const markAccepted = (
           AND (ran.state <> 'running' OR EXISTS (SELECT 1 FROM projection_thread_sessions s
             WHERE s.thread_id = ran.thread_id AND s.status = 'running'
               AND s.active_turn_id = ran.turn_id)))`;
+    if (receiptFollows) return;
     yield* sql`DELETE FROM waiting_turn_starts WHERE ${own} AND EXISTS (
       SELECT 1 FROM projection_turns WHERE thread_id = ${start.threadId} AND turn_id = ${turnId})`;
   });
