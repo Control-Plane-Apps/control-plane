@@ -493,7 +493,9 @@ describe("ProviderCommandReactor", () => {
             continuationKey:
               driverKind === ProviderDriverKind.make("codex")
                 ? "codex:home:/shared-codex"
-                : `${driverKind}:instance:${instanceId}`,
+                : raw === "claudeAgent" || raw === "claude_shared"
+                  ? "claude:home:/shared"
+                  : `${driverKind}:instance:${instanceId}`,
           },
         });
       },
@@ -4516,6 +4518,83 @@ describe("ProviderCommandReactor", () => {
       ),
     });
   });
+
+  for (const status of ["starting", "running", "error"] as const) {
+    it(`does not run a message for another Claude instance in the live turn (${status})`, async () => {
+      const claude = ProviderInstanceId.make("claudeAgent");
+      const selection = { instanceId: claude, model: "claude-sonnet-4-6" };
+      const other = { ...selection, instanceId: ProviderInstanceId.make("claude_shared") };
+      const harness = await createHarness({ threadModelSelection: selection });
+      const threadId = ThreadId.make("thread-1");
+      const now = "2026-01-01T00:00:00.000Z";
+      const send = (id: string, modelSelection?: ModelSelection) =>
+        harness.runEffect(
+          harness.engine.dispatch({
+            type: "thread.turn.start",
+            commandId: CommandId.make(`cmd-${id}`),
+            threadId,
+            message: { messageId: asMessageId(id), role: "user", text: id, attachments: [] },
+            ...(modelSelection ? { modelSelection } : {}),
+            interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
+            runtimeMode: "approval-required",
+            createdAt: now,
+          }),
+        );
+      const show = (id: string, next: "starting" | "running" | "error" | "ready") =>
+        harness.runEffect(
+          harness.engine.dispatch({
+            type: "thread.session.set",
+            commandId: CommandId.make(`cmd-session-${id}`),
+            threadId,
+            session: {
+              threadId,
+              status: next,
+              providerName: "claudeAgent",
+              providerInstanceId: claude,
+              runtimeMode: "approval-required",
+              activeTurnId: null,
+              lastError: null,
+              updatedAt: now,
+            },
+            createdAt: now,
+          }),
+        );
+      const failures = async () =>
+        (await harness.readModel()).threads
+          .find((entry) => entry.id === threadId)!
+          .activities.filter((entry) => entry.kind === "provider.turn.start.failed");
+      await send("first");
+      await waitFor(() => harness.sendTurn.mock.calls.length === 1);
+      const live = harness.runtimeSessions[0]!;
+      harness.runtimeSessions[0] = { ...live, activeTurnId: asTurnId("live-turn") };
+      await show("busy", status);
+
+      await send("second", other);
+      await waitFor(async () => (await failures()).length > 0);
+      const thread = (await harness.readModel()).threads.find((entry) => entry.id === threadId)!;
+      expect(thread.session?.status).toBe(status);
+      expect(await failures()).toMatchObject([
+        {
+          payload: {
+            requestId: "second",
+            detail: "The message was not sent. Send it again after this turn to use claude_shared.",
+          },
+        },
+      ]);
+      expect(harness.startSession).toHaveBeenCalledTimes(1);
+      expect(harness.stopSession).not.toHaveBeenCalled();
+      expect(harness.sendTurn).toHaveBeenCalledTimes(1);
+
+      // Once the turn is over the same choice is used.
+      harness.runtimeSessions[0] = live;
+      await show("idle", "ready");
+      await send("third", other);
+      await waitFor(() => harness.sendTurn.mock.calls.length === 2);
+      expect(harness.startSession).toHaveBeenCalledTimes(2);
+      expect(harness.startSession.mock.calls[1]?.[1]).toMatchObject({ modelSelection: other });
+      expect(harness.sendTurn).toHaveBeenCalledTimes(2);
+    });
+  }
 
   it("restarts the provider session when runtime mode is updated on the thread", async () => {
     const harness = await createHarness();

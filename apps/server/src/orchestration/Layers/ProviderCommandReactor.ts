@@ -329,6 +329,10 @@ class LinkedRegistryUnavailable extends Data.TaggedError("LinkedRegistryUnavaila
   message: string;
 }> {}
 
+/** A refused message can leave the thread on "error" while the live turn goes on. */
+const hasTurn = (session: OrchestrationSession | null, live: ProviderSession | undefined) =>
+  session?.status === "starting" || session?.status === "running" || Boolean(live?.activeTurnId);
+
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
   const sql = yield* SqlClient.SqlClient;
@@ -841,12 +845,23 @@ const make = Effect.gen(function* () {
   const describeSwitchBlockedByRunningTurn = Effect.fnUntraced(function* (input: {
     readonly session: OrchestrationSession | null;
     readonly modelSelection: ModelSelection;
+    /** The live Claude session, when the message itself names the selection. */
+    readonly claude: ProviderSession | undefined;
   }) {
-    if (input.session?.status !== "running") return undefined;
+    const { claude } = input;
+    // Another instance can be another account, even one that shares its history.
+    const otherClaude =
+      claude !== undefined &&
+      claude.providerInstanceId !== input.modelSelection.instanceId &&
+      hasTurn(input.session, claude);
+    if (input.session?.status !== "running" && !otherClaude) return undefined;
     const desiredInfo = yield* providerService
       .getInstanceInfo(input.modelSelection.instanceId)
       .pipe(Effect.option);
     if (Option.isNone(desiredInfo)) return undefined;
+    if (otherClaude && desiredInfo.value.driverKind === "claudeAgent")
+      return `The message was not sent. Send it again after this turn to use ${desiredInfo.value.displayName ?? input.modelSelection.instanceId}.`;
+    if (input.session?.status !== "running") return undefined;
     const providerName = input.session.providerName;
     const source = yield* resolveProviderHandoffSource({
       boundInstanceId: input.session.providerInstanceId,
@@ -1137,8 +1152,10 @@ const make = Effect.gen(function* () {
     }
 
     const desiredRuntimeMode = thread.runtimeMode;
+    const postponed = postponedModelSelections.get(threadId);
     const requestedModelSelection =
-      options?.modelSelection ?? postponedModelSelections.get(threadId);
+      options?.modelSelection ??
+      (Equal.equals(postponed, thread.modelSelection) ? postponed : undefined);
     const resolveActiveSession = (threadId: ThreadId) =>
       providerService
         .listSessions()
@@ -1759,6 +1776,9 @@ const make = Effect.gen(function* () {
       const modelChanged =
         requestedModelSelection !== undefined &&
         requestedModelSelection.model !== activeSession?.model;
+      const instanceChanged =
+        requestedModelSelection !== undefined &&
+        activeSession?.providerInstanceId !== requestedModelSelection.instanceId;
       const shouldRestartForModelChange = modelChanged && sessionModelSwitch === "unsupported";
       // The binding records what the live session runs. The map is empty after a
       // server restart and does not see sessions started without a choice.
@@ -1773,13 +1793,8 @@ const make = Effect.gen(function* () {
         !Equal.equals(liveModelSelection, requestedModelSelection);
       // Replacing the session would cut off a turn that is starting or running.
       const postponeModelSelection =
-        modelSelectionChanged &&
-        (thread.session?.status === "starting" || thread.session?.status === "running");
+        modelSelectionChanged && !instanceChanged && hasTurn(thread.session, activeSession);
       const shouldRestartForModelSelectionChange = modelSelectionChanged && !postponeModelSelection;
-      const instanceChanged =
-        requestedModelSelection !== undefined &&
-        !postponeModelSelection &&
-        activeSession?.providerInstanceId !== requestedModelSelection.instanceId;
 
       if (
         !accountChanged &&
@@ -2988,6 +3003,11 @@ const make = Effect.gen(function* () {
     }
     const blockedSwitch = yield* describeSwitchBlockedByRunningTurn({
       session: thread.session,
+      claude: event.payload.modelSelection
+        ? (yield* providerService.listSessions()).find(
+            (live) => live.threadId === thread.id && live.provider === "claudeAgent",
+          )
+        : undefined,
       modelSelection: event.payload.modelSelection ?? thread.modelSelection,
     });
     if (blockedSwitch !== undefined) {

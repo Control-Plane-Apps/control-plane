@@ -199,32 +199,45 @@ const scenario = <A, E>(
           processes,
           onProcess: (run) => void (started = run),
           send: (id, choice) =>
-            harness.engine
-              .dispatch({
-                type: "thread.turn.start",
-                commandId: CommandId.make(`start-${id}`),
-                threadId: THREAD_ID,
-                message: {
-                  messageId: MessageId.make(id),
-                  role: "user",
-                  text: id,
-                  attachments: [],
-                  ...(choice
-                    ? {}
-                    : {
-                        source: {
-                          kind: "agent" as const,
-                          threadId: ThreadId.make("sender"),
-                          threadTitle: "Sender",
-                        },
-                      }),
-                },
-                ...(choice ? { modelSelection: choice } : {}),
-                interactionMode: "default",
-                runtimeMode: "full-access",
-                createdAt: AT,
-              })
-              .pipe(Effect.asVoid, Effect.orDie),
+            // Clients save the choice on the thread before they send.
+            (choice
+              ? harness.engine.dispatch({
+                  type: "thread.meta.update",
+                  commandId: CommandId.make(`choice-${id}`),
+                  threadId: THREAD_ID,
+                  modelSelection: choice,
+                })
+              : Effect.void
+            ).pipe(
+              Effect.andThen(
+                harness.engine.dispatch({
+                  type: "thread.turn.start",
+                  commandId: CommandId.make(`start-${id}`),
+                  threadId: THREAD_ID,
+                  message: {
+                    messageId: MessageId.make(id),
+                    role: "user",
+                    text: id,
+                    attachments: [],
+                    ...(choice
+                      ? {}
+                      : {
+                          source: {
+                            kind: "agent" as const,
+                            threadId: ThreadId.make("sender"),
+                            threadTitle: "Sender",
+                          },
+                        }),
+                  },
+                  ...(choice ? { modelSelection: choice } : {}),
+                  interactionMode: "default",
+                  runtimeMode: "full-access",
+                  createdAt: AT,
+                }),
+              ),
+              Effect.asVoid,
+              Effect.orDie,
+            ),
           turns: () =>
             read(
               "SELECT pending_message_id AS message, turn_id AS turn, state FROM projection_turns ORDER BY rowid",
@@ -282,8 +295,8 @@ for (const moment of ["starting", "running"] as const) {
         Effect.gen(function* () {
           const { claude, release } = yield* begin(world, moment);
           yield* world.send("second", choice);
-          // Long enough for the second message to replace the session.
-          yield* Effect.sleep(300);
+          // Nothing shows that the second message waits behind a held first one.
+          if (moment === "starting") yield* Effect.sleep(300);
           release();
           yield* until("the second prompt", () =>
             world.processes.some((process) => process.texts().includes("second")),
@@ -333,6 +346,52 @@ it.live("a postponed change is dropped when the next message names the live mode
       yield* until("the third prompt", () => claude.prompts.length === 3);
       assert.equal(world.processes.length, 1);
       assert.deepEqual(world.failures(), []);
+    }),
+  ),
+);
+
+it.live("a postponed change is dropped when the thread is set back without a message", () =>
+  scenario((world) =>
+    Effect.gen(function* () {
+      const { claude } = yield* begin(world, "running");
+      yield* world.send("second", otherEffort);
+      yield* until("the second prompt", () => claude.prompts.length === 2);
+      yield* world.harness.engine.dispatch({
+        type: "thread.meta.update",
+        commandId: CommandId.make("set-back"),
+        threadId: THREAD_ID,
+        modelSelection: selection,
+      });
+      yield* endTurn(world, claude);
+      yield* world.send("third");
+      yield* until("the third prompt", () =>
+        world.processes.some((process) => process.texts().includes("third")),
+      );
+      assert.equal(world.processes.length, 1);
+    }),
+  ),
+);
+
+it.live("a refused message leaves the running turn alone, and so does the next change", () =>
+  scenario((world) =>
+    Effect.gen(function* () {
+      const { claude } = yield* begin(world, "running");
+      yield* world.send("second", { ...selection, instanceId: ProviderInstanceId.make("missing") });
+      yield* until("the refusal", () => world.failures().length === 1);
+      assert.equal(world.status(), "error");
+      yield* world.send("third", otherEffort);
+      yield* until("the third prompt", () =>
+        world.processes.some((process) => process.texts().includes("third")),
+      );
+      assert.equal(world.processes.length, 1);
+      assert.equal(claude.closed, false);
+      assert.deepEqual(claude.texts(), ["first", "third"]);
+      assert.deepEqual(world.failures(), [{ message: "second" }]);
+
+      yield* endTurn(world, claude);
+      yield* world.send("fourth");
+      yield* until("the fourth prompt", () => world.processes[1]?.prompts.length === 1);
+      assert.equal(effortOf(world.processes[1]!), "max");
     }),
   ),
 );
