@@ -2271,6 +2271,8 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
     options: LifecycleOptions,
     settling: boolean,
+    /** Without the thread list, only the machine's own check of the command applies. */
+    listed = true,
   ) {
     if (options.oneOffOnly && record.manager)
       return yield* new RemoteAgentError({ detail: "Only the coordinator can manage this role." });
@@ -2279,7 +2281,11 @@ const make = Effect.gen(function* () {
     // commands must name that time; the record's identity stays unchanged.
     let observedPeerCreatedAt: string | undefined;
     // The registry owns lineage. The peer owns current pins and live requests.
-    if (options.oneOffOnly && !(record.state === "pending" && record.createAttempted === false)) {
+    if (
+      listed &&
+      options.oneOffOnly &&
+      !(record.state === "pending" && record.createAttempted === false)
+    ) {
       const shell = yield* machines
         .shell(record.machineId, { fresh: true })
         .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
@@ -4021,49 +4027,62 @@ const make = Effect.gen(function* () {
             }),
         ),
       ),
-    stop: (record, options) =>
-      write(
+    stop: (record, options) => {
+      const attempt = (listed: boolean) =>
+        lifecycleTarget(record, options, false, listed).pipe(
+          Effect.flatMap(({ current, lifecycle, reconcileArchive }) => {
+            if (reconcileArchive)
+              return Effect.gen(function* () {
+                yield* sendLifecycle(
+                  options,
+                  {
+                    type: "thread.archive",
+                    archiveReceiptOnly: true,
+                    commandId: CommandId.make(
+                      `cp-remote-archive:${current.threadId}:${current.stoppingAt}`,
+                    ),
+                    threadId: ThreadId.make(current.threadId),
+                  },
+                  current,
+                );
+                const endedAt = yield* nowIso;
+                yield* store
+                  .update(current.threadId, (latest) => ({
+                    ...handOver(latest, "stopped"),
+                    stoppingAt: null,
+                    state: "settled",
+                    archiveConfirmed: true,
+                    endedAt,
+                    inFlight: null,
+                  }))
+                  .pipe(Effect.mapError(storeFailed));
+                return { stopped: true, archived: true };
+              });
+            return stop(lifecycle, options).pipe(
+              Effect.catch((error) =>
+                !listed
+                  ? Effect.fail(error)
+                  : retireRefused(current, error).pipe(
+                      Effect.as({ stopped: true, archived: false }),
+                    ),
+              ),
+            );
+          }),
+        );
+      // The machine checks placement, pin and role again before it stops anything, so a
+      // manager's Stop does not wait for the thread list. A refusal is looked into with it.
+      return write(
         record.homeProjectId,
         withRemoteAgentLock(
           record.threadId,
-          lifecycleTarget(record, options, false).pipe(
-            Effect.flatMap(({ current, lifecycle, reconcileArchive }) => {
-              if (reconcileArchive)
-                return Effect.gen(function* () {
-                  yield* sendLifecycle(
-                    options,
-                    {
-                      type: "thread.archive",
-                      archiveReceiptOnly: true,
-                      commandId: CommandId.make(
-                        `cp-remote-archive:${current.threadId}:${current.stoppingAt}`,
-                      ),
-                      threadId: ThreadId.make(current.threadId),
-                    },
-                    current,
-                  );
-                  const endedAt = yield* nowIso;
-                  yield* store
-                    .update(current.threadId, (latest) => ({
-                      ...handOver(latest, "stopped"),
-                      stoppingAt: null,
-                      state: "settled",
-                      archiveConfirmed: true,
-                      endedAt,
-                      inFlight: null,
-                    }))
-                    .pipe(Effect.mapError(storeFailed));
-                  return { stopped: true, archived: true };
-                });
-              return stop(lifecycle, options).pipe(
-                Effect.catch((error) =>
-                  retireRefused(current, error).pipe(Effect.as({ stopped: true, archived: false })),
-                ),
-              );
-            }),
-          ),
+          options.oneOffOnly && !options.archive
+            ? attempt(false).pipe(
+                Effect.catch((error) => (error.turnRefused ? attempt(true) : Effect.fail(error))),
+              )
+            : attempt(true),
         ),
-      ),
+      );
+    },
     settle: (record, options) =>
       write(
         record.homeProjectId,

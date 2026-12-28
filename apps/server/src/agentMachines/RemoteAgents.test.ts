@@ -3752,6 +3752,68 @@ describe("remote lifecycle identity", () => {
     }),
   );
 
+  it.effect("a manager's Stop goes out without waiting for the thread list", () =>
+    Effect.gen(function* () {
+      let lists = 0;
+      const { peer, run } = harness({ duringShell: () => Effect.sync(() => void lists++) });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord({
+            inFlight: {
+              messageId: "cp-remote-send:remote-1:m1",
+              replyTo: "coordinator",
+              sentAt: TEST_NOW,
+              baselineTurnId: null,
+              suppressed: false,
+            },
+          });
+          yield* store.put(record);
+          peer.threads.set(record.threadId, makePeerThread(record.threadId));
+          expect(yield* remote.stop(record, { archive: false, oneOffOnly: true })).toEqual({
+            stopped: true,
+            archived: false,
+          });
+          expect(lists).toBe(0);
+          expect(peer.commands).toMatchObject([
+            { type: "thread.turn.interrupt", agentLifecycle: { oneOffOnly: true } },
+            { type: "thread.session.stop", agentLifecycle: { oneOffOnly: true } },
+          ]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("a manager's Stop that the machine refuses changes nothing for a pinned agent", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      Object.assign(peer.service, {
+        dispatch: () => Effect.fail(new PeerError({ kind: "turn-refused", detail: "Refused." })),
+      });
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const record = makeRecord();
+          yield* store.put(record);
+          peer.threads.set(
+            record.threadId,
+            makePeerThread(record.threadId, { pinnedAt: TEST_NOW }),
+          );
+          const error = yield* Effect.flip(
+            remote.stop(record, { archive: false, oneOffOnly: true }),
+          );
+          expect(error.detail).toBe("This is no longer a managed one-off agent.");
+          expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
+            state: "open",
+            stoppingAt: null,
+          });
+        }),
+      );
+    }),
+  );
+
   it.effect("refuses a recreated linked worker before issuing a command", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
