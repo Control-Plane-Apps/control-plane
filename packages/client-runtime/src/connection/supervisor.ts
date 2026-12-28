@@ -43,14 +43,17 @@ const CONNECTION_ESTABLISHMENT_TIMEOUT = "30 seconds";
 const CONNECTION_PROBE_TIMEOUT = "25 seconds";
 // Mobile OSes routinely freeze sockets while backgrounded without delivering a
 // close event. Silence alone does not tell a dead socket from a slow link or a
-// busy server, so after this long the server is also asked over plain HTTP.
-const MOBILE_ASK_SERVER_AFTER_MS = 2_000;
-// Once the server has answered there, the socket gets as long as that answer
-// took, and at least this long so one lost packet does not decide.
+// busy server, so the server is asked over plain HTTP at the same moment. Once
+// it has answered there, the socket gets as long again as that answer took, and
+// at least this long so one lost packet does not decide.
 const MOBILE_MIN_GRACE_MS = 2_000;
-// Silence on both paths, or during a connection setup the user came back to,
-// means a stalled server or no route. Long enough to sit out a 12 s stall.
+// Silence on both paths means a stalled server or no route. Long enough to sit
+// out a 12 s stall.
 const MOBILE_SILENCE_LIMIT_MS = 15_000;
+// A connection setup the user came back to is stuck when the server answered
+// over HTTP and no new stage came within three such answers, and at least this
+// long. One stage takes up to two round trips.
+const MOBILE_MIN_SETUP_WAIT_MS = 3_000;
 // A list is one large frame that holds back everything behind it, and only
 // shows once it is complete. An answer over HTTP then says nothing about the
 // socket.
@@ -235,25 +238,33 @@ export class EnvironmentSupervisor extends Context.Service<
   }
 >()("@cp/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
+/** Asks in the background. Resolves with how long the answer took, or never. */
+const timeServerAnswer = Effect.fnUntraced(function* (ask: Effect.Effect<void, unknown>) {
+  const askedAt = yield* Clock.currentTimeMillis;
+  const answerTook = yield* Deferred.make<number>();
+  yield* ask.pipe(
+    Effect.andThen(Clock.currentTimeMillis),
+    Effect.flatMap((at) => Deferred.succeed(answerTook, at - askedAt)),
+    // No answer decides nothing: the silence limit covers it.
+    Effect.ignore,
+    Effect.forkChild,
+  );
+  return Deferred.await(answerTook);
+});
+
 /**
  * Fails once a silent mobile socket has to be given up. Race it with the
  * session's probe, whose answer is what proves the socket works. A frame only
  * moves the deadline: it may have been waiting on the phone since before the
  * socket died.
  */
-const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (session: RpcSession.RpcSession) {
+const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
+  session: RpcSession.RpcSession,
+  askServer: Effect.Effect<void, unknown>,
+) {
   const startedAt = yield* Clock.currentTimeMillis;
-  yield* Effect.sleep(MOBILE_ASK_SERVER_AFTER_MS);
-  const askedAt = yield* Clock.currentTimeMillis;
-  const answer = yield* Deferred.make<number>();
-  yield* (session.askServer ?? Effect.never).pipe(
-    Effect.andThen(Clock.currentTimeMillis),
-    Effect.flatMap((at) => Deferred.succeed(answer, at)),
-    // No answer decides nothing: the silence limit covers it.
-    Effect.ignore,
-    Effect.forkChild,
-  );
-  let answeredAt: number | undefined;
+  const answer = yield* timeServerAnswer(askServer);
+  let answerTook: number | undefined;
   for (;;) {
     const lastInboundAt = yield* session.lastInboundAt ?? Effect.succeed(null);
     const lastSignAt = Math.max(startedAt, lastInboundAt ?? startedAt);
@@ -261,17 +272,18 @@ const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (session: RpcSess
     const silenceLimit = lastSignAt + MOBILE_SILENCE_LIMIT_MS;
     const deadline = loadingList
       ? lastSignAt + MOBILE_LIST_LIMIT_MS
-      : answeredAt === undefined
+      : answerTook === undefined
         ? silenceLimit
         : Math.min(
-            Math.max(answeredAt, lastSignAt) + Math.max(MOBILE_MIN_GRACE_MS, answeredAt - askedAt),
-            Math.max(silenceLimit, answeredAt + MOBILE_MIN_GRACE_MS),
+            Math.max(startedAt + answerTook, lastSignAt) +
+              Math.max(MOBILE_MIN_GRACE_MS, answerTook),
+            Math.max(silenceLimit, startedAt + answerTook + MOBILE_MIN_GRACE_MS),
           );
     const remaining = deadline - (yield* Clock.currentTimeMillis);
     if (remaining <= 0) return;
-    answeredAt = yield* Effect.raceFirst(
-      Effect.sleep(remaining).pipe(Effect.as(answeredAt)),
-      answeredAt === undefined ? Deferred.await(answer) : Effect.never,
+    answerTook = yield* Effect.raceFirst(
+      Effect.sleep(remaining).pipe(Effect.as(answerTook)),
+      answerTook === undefined ? answer : Effect.never,
     );
   }
 });
@@ -449,25 +461,44 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   });
 
+  const askServer = SubscriptionRef.get(prepared).pipe(
+    Effect.flatMap((current) => driver.askServer?.(entry, current) ?? Effect.never),
+  );
+
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
-    // The first wake counts. Later ones neither extend nor shorten the wait.
-    let wokenAt: number | undefined;
+    // The first wake counts. Later ones neither extend nor shorten the wait,
+    // and do not ask the server again.
+    let wake: { at: number; answer: Effect.Effect<number>; answerTook?: number } | undefined;
     for (;;) {
-      const remaining =
-        wokenAt === undefined
-          ? undefined
-          : Math.max(wokenAt, yield* Ref.get(setupProgressAt)) +
-            MOBILE_SILENCE_LIMIT_MS -
-            (yield* Clock.currentTimeMillis);
-      if (remaining !== undefined && remaining <= 0) return true;
-      const next =
-        remaining === undefined
-          ? yield* Queue.take(signals)
-          : yield* Queue.take(signals).pipe(
-              Effect.timeoutOption(remaining),
-              Effect.map(Option.getOrUndefined),
-            );
-      // Progress may have moved the deadline meanwhile.
+      let next: SupervisorSignal | undefined;
+      if (wake === undefined) {
+        next = yield* Queue.take(signals);
+      } else {
+        const current = wake;
+        const wait =
+          current.answerTook === undefined
+            ? MOBILE_SILENCE_LIMIT_MS
+            : Math.min(
+                MOBILE_SILENCE_LIMIT_MS,
+                Math.max(MOBILE_MIN_SETUP_WAIT_MS, 3 * current.answerTook),
+              );
+        const lastSignAt = Math.max(current.at, yield* Ref.get(setupProgressAt));
+        const remaining = lastSignAt + wait - (yield* Clock.currentTimeMillis);
+        if (remaining <= 0) return true;
+        next = yield* Effect.raceAllFirst([
+          Queue.take(signals),
+          Effect.sleep(remaining).pipe(Effect.as(undefined)),
+          current.answerTook === undefined
+            ? current.answer.pipe(
+                Effect.map((took) => {
+                  current.answerTook = took;
+                  return undefined;
+                }),
+              )
+            : Effect.never,
+        ]);
+      }
+      // Progress or the answer may have moved the deadline meanwhile.
       if (next === undefined) continue;
       switch (next._tag) {
         case "DisconnectRequested":
@@ -488,7 +519,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             next.reason === "application-active-probe" ||
             next.reason === "network-path-changed"
           ) {
-            wokenAt ??= yield* Clock.currentTimeMillis;
+            wake ??= {
+              at: yield* Clock.currentTimeMillis,
+              answer: yield* timeServerAnswer(askServer),
+            };
           }
           if (next.reason === "credentials-changed" && target._tag === "RelayConnectionTarget") {
             yield* logManagedRelayAccountChange;
@@ -549,7 +583,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             const probe = yield* Effect.raceFirst(
               lease.session.probe,
               (isMobileWakeProbe
-                ? giveUpOnSilentMobileSocket(lease.session)
+                ? giveUpOnSilentMobileSocket(lease.session, askServer)
                 : Effect.sleep(CONNECTION_PROBE_TIMEOUT)
               ).pipe(
                 Effect.andThen(

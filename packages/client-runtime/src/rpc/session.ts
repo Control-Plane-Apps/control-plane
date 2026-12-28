@@ -19,7 +19,6 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import { HttpClient } from "effect/unstable/http";
 import type * as Rpc from "effect/unstable/rpc/Rpc";
 import * as RpcClient from "effect/unstable/rpc/RpcClient";
 import * as RpcClientError from "effect/unstable/rpc/RpcClientError";
@@ -44,12 +43,8 @@ import {
   withoutEnvironmentThemes,
 } from "../state/serverConfigProjection.ts";
 import { environmentMismatchError } from "../connection/errors.ts";
-import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
-
-// The caller stops asking as soon as its question is settled.
-const ASK_SERVER_TIMEOUT_MS = 30_000;
 
 /** Requests whose first answer can be a whole list or conversation in one frame. */
 const LIST_METHODS: ReadonlySet<string> = new Set([
@@ -82,11 +77,6 @@ export interface RpcSession {
    * of it has arrived. It can hold back every other frame until it is complete.
    */
   readonly loadingList?: Effect.Effect<boolean>;
-  /**
-   * Succeeds when the server answers a small public request outside this
-   * socket. It says nothing about the sign-in or the server's identity.
-   */
-  readonly askServer?: Effect.Effect<void, unknown>;
 }
 
 export interface RpcSessionOptions {
@@ -187,7 +177,6 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
   options: RpcSessionOptions = {},
 ) {
   const webSocketConstructor = yield* Socket.WebSocketConstructor;
-  const httpClient = yield* HttpClient.HttpClient;
   const serverConfigInput: ServerConfigSubscriptionInput = {
     ...(options.environmentThemes === true ? { environmentThemes: true } : {}),
     ...(options.usageLimitSources === true ? { usageLimitSources: true } : {}),
@@ -481,10 +470,6 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
       ),
       lastInboundAt: liveness.lastInboundAt,
       loadingList: Effect.sync(() => listRequests.size > 0),
-      askServer: fetchRemoteEnvironmentDescriptor({
-        httpBaseUrl: connection.httpBaseUrl,
-        timeoutMs: ASK_SERVER_TIMEOUT_MS,
-      }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.asVoid),
     } satisfies RpcSession;
   });
 

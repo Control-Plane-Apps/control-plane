@@ -38,7 +38,6 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
-import { remoteHttpClientLayer } from "./http.ts";
 import * as RpcSession from "./session.ts";
 import { makeEnvironmentServerConfigState } from "../state/server.ts";
 import { applyServerConfigProjection } from "../state/serverConfigProjection.ts";
@@ -225,7 +224,6 @@ const LEGACY_SERVER_CONFIG = {
 
 const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
   options: RpcSession.RpcSessionOptions = {},
-  fetchFn: typeof fetch = () => Promise.reject(new Error("Unexpected HTTP request.")),
 ) {
   const sockets: TestWebSocket[] = [];
   const socketOptions: Array<Socket.WebSocketConstructorOptions | undefined> = [];
@@ -235,9 +233,7 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
     sockets.push(socket);
     return socket as unknown as globalThis.WebSocket;
   });
-  const layer = RpcSession.layerWithOptions(options).pipe(
-    Layer.provide(Layer.merge(constructorLayer, remoteHttpClientLayer(fetchFn))),
-  );
+  const layer = RpcSession.layerWithOptions(options).pipe(Layer.provide(constructorLayer));
   const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
   return { factory, sockets, socketOptions };
 });
@@ -1257,28 +1253,6 @@ describe("RpcSessionFactory", () => {
         yield* Effect.yieldNow;
       }
       expect(yield* session.loadingList!).toBe(false);
-    }).pipe(Effect.scoped),
-  );
-
-  it.effect("asks the server outside the socket and without the sign-in", () =>
-    Effect.gen(function* () {
-      const requests: Array<{ readonly url: string; readonly authorization: string | null }> = [];
-      const { factory } = yield* makeFactory({}, (input, init) => {
-        const request = new Request(input, init);
-        requests.push({ url: request.url, authorization: request.headers.get("authorization") });
-        return Promise.resolve(
-          requests.length === 1
-            ? Response.json(ENCODED_SERVER_CONFIG.environment)
-            : new Response("Bad gateway", { status: 502 }),
-        );
-      });
-      const session = yield* factory.connect(PREPARED);
-      yield* session.askServer!;
-      expect(requests).toEqual([
-        { url: `${PREPARED.httpBaseUrl}/.well-known/t3/environment`, authorization: null },
-      ]);
-      // A proxy answering for a missing server is not an answer.
-      expect((yield* Effect.exit(session.askServer!))._tag).toBe("Failure");
     }).pipe(Effect.scoped),
   );
 

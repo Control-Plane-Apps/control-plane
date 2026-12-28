@@ -4,9 +4,11 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as HttpClient from "effect/unstable/http/HttpClient";
 
-import type { ConnectionCatalogEntry } from "./catalog.ts";
+import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
 import type {
   ConnectionAttemptError,
   ConnectionAttemptStage,
@@ -14,6 +16,12 @@ import type {
 } from "./model.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as RpcSession from "../rpc/session.ts";
+import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+
+// The caller stops asking as soon as its question is settled.
+const ASK_SERVER_TIMEOUT_MS = 30_000;
+
+const isBearerProfile = Schema.is(BearerConnectionProfile);
 
 export type ConnectionDriverProgress =
   | {
@@ -36,6 +44,16 @@ export class ConnectionDriver extends Context.Service<
       entry: ConnectionCatalogEntry,
       reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
     ) => Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope>;
+    /**
+     * Succeeds when the server answers a small public request outside the
+     * socket. It says nothing about the sign-in or the server's identity.
+     * Never answers while the address is unknown, or without a real server.
+     * Optional so test doubles can omit it.
+     */
+    readonly askServer?: (
+      entry: ConnectionCatalogEntry,
+      prepared: Option.Option<PreparedConnection>,
+    ) => Effect.Effect<void, unknown>;
   }
 >()("@cp/client-runtime/connection/driver/ConnectionDriver") {}
 
@@ -68,6 +86,7 @@ export const make = Effect.gen(function* () {
   const resolver = yield* ConnectionResolver.ConnectionResolver;
   const sessions = yield* RpcSession.RpcSessionFactory;
   const override = yield* ConnectionDriverOverride;
+  const httpClient = yield* HttpClient.HttpClient;
   const failedUpgrades = new Map<string, number>();
 
   const openSession = Effect.fnUntraced(function* (prepared: PreparedConnection) {
@@ -128,7 +147,22 @@ export const make = Effect.gen(function* () {
     return { prepared, session } satisfies EnvironmentConnectionLease;
   });
 
-  return ConnectionDriver.of({ connect });
+  const askServer = (
+    entry: ConnectionCatalogEntry,
+    prepared: Option.Option<PreparedConnection>,
+  ) => {
+    if (Option.isSome(override.connect(entry))) return Effect.never;
+    const httpBaseUrl = Option.isSome(prepared)
+      ? prepared.value.httpBaseUrl
+      : Option.getOrUndefined(Option.filter(entry.profile, isBearerProfile))?.httpBaseUrl;
+    if (httpBaseUrl === undefined) return Effect.never;
+    return fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl,
+      timeoutMs: ASK_SERVER_TIMEOUT_MS,
+    }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.asVoid);
+  };
+
+  return ConnectionDriver.of({ connect, askServer });
 });
 
 export const layer = Layer.effect(ConnectionDriver, make);
