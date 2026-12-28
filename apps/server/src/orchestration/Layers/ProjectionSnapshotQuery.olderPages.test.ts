@@ -61,8 +61,8 @@ const FIRST_PAGE = { turnLimit: 10 };
 const T0 = "2026-01-01T00:00:00.000Z";
 
 /**
- * Turn i is `turn-000i`. Two neighbours share each start time, so page
- * boundaries fall between equal times. Every seventh turn has no checkpoint
+ * Turn i is `turn-000i`. An odd turn starts at the same time as the next one,
+ * so page boundaries fall between equal times. Every seventh turn has no checkpoint
  * and every fifth has a plan. `subagentsFrom` makes all turns after it
  * subagent turns. Two extra plans have no turn, or one that does not exist.
  */
@@ -86,7 +86,7 @@ const seed = Effect.fnUntraced(function* (turns: number, subagentsFrom = turns) 
       'default', ${turns === 0 ? null : turnId(turns - 1)}, ${T0}, ${T0})`;
   const numbers = sql`WITH RECURSIVE n(i) AS (SELECT 0 WHERE ${turns} > 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ${turns}),
     t AS (SELECT i, printf('turn-%04d', i) AS id,
-      strftime('%Y-%m-%dT%H:%M:%S.000Z', ${T0}, printf('+%d minutes', i / 2)) AS at FROM n)`;
+      strftime('%Y-%m-%dT%H:%M:%S.000Z', ${T0}, printf('+%d minutes', (i + 1) / 2)) AS at FROM n)`;
   yield* sql`${numbers} INSERT INTO projection_turns (thread_id, turn_id, pending_message_id, assistant_message_id,
       state, requested_at, started_at, completed_at, checkpoint_turn_count, checkpoint_ref, checkpoint_status,
       checkpoint_files_json)
@@ -395,6 +395,32 @@ layer("older pages of a thread", (it) => {
       assert.deepStrictEqual(empty.thread.checkpoints, []);
       assert.deepStrictEqual(empty.thread.proposedPlans, []);
       assert.isFalse(empty.page?.hasMore);
+    }),
+  );
+
+  it.effect("a turn without a reply still brings its checkpoint and plan", () =>
+    Effect.gen(function* () {
+      yield* seed(200);
+      const beforeCursor = (yield* read(FIRST_PAGE)).page!.beforeCursor!;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`DELETE FROM projection_thread_messages WHERE turn_id = ${turnId(180)}`;
+      const { thread } = yield* read({ turnLimit: 20, beforeCursor });
+      assert.isTrue(thread.checkpoints.some((row) => row.turnId === turnId(180)));
+      assert.isTrue(thread.proposedPlans.some((plan) => plan.turnId === turnId(180)));
+    }),
+  );
+
+  it.effect("a damaged checkpoint fails the first page and the older page that holds it", () =>
+    Effect.gen(function* () {
+      yield* seed(200);
+      const beforeCursor = (yield* read(FIRST_PAGE)).page!.beforeCursor!;
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE projection_turns SET checkpoint_files_json =
+        '[{"path":"a.ts","kind":"modified","additions":-1,"deletions":0}]' WHERE turn_id = ${turnId(180)}`;
+      for (const window of [FIRST_PAGE, { turnLimit: 20, beforeCursor }]) {
+        const error = yield* Effect.flip(read(window));
+        assert.strictEqual(error._tag, "PersistenceDecodeError");
+      }
     }),
   );
 

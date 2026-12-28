@@ -324,9 +324,11 @@ export interface ProjectionSnapshotQueryShape {
    * exactly matches the state reflected in `thread` (no interleaving projector
    * update between the two reads).
    *
-   * When `window` is provided, the thread's messages, activities, proposed
-   * plans, and checkpoints are bounded to a page of recent turns and the
-   * response carries `page` metadata (see `OrchestrationThreadDetailWindow`).
+   * When `window` is provided, the thread's messages and activities are
+   * bounded to a page of recent turns and the response carries `page` metadata
+   * (see `OrchestrationThreadDetailWindow`). The first page still has every
+   * proposed plan and checkpoint of the thread. A page behind a cursor has only
+   * those of its own turns.
    * Without a window the full thread is returned with no `page` field —
    * pagination is strictly opt-in.
    *
