@@ -52,7 +52,10 @@ const settledThread = makePeerThread("remote-1", {
   latestUserMessageAt: TEST_NOW,
 });
 /** Someone woke it on its own machine, so a lookup there can prove a message absent. */
-const awakeThread = makePeerThread("remote-1", { latestTurn: turn("turn-0") });
+const awakeThread = makePeerThread("remote-1", {
+  latestTurn: turn("turn-0"),
+  latestUserMessageAt: TEST_NOW,
+});
 const lost = new PeerError({
   kind: "timeout",
   detail: "The linked machine did not answer in time.",
@@ -200,6 +203,8 @@ const turnAtHome = Effect.gen(function* () {
     VALUES ('project-1','Acme','/tmp','[]','{"coordinatorThreadId":"coordinator"}',${TEST_NOW},${TEST_NOW})`;
   yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
     VALUES ('coordinator','project-1','Acme','{}',${TEST_NOW},${TEST_NOW})`;
+  yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at)
+    VALUES ('coordinator','ready',${TEST_NOW})`;
   yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
     VALUES ('coordinator','turn-one','completed',${TEST_NOW},'[]')`;
   yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
