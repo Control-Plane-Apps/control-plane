@@ -539,6 +539,46 @@ describe("a machine that answers reads but never takes the message", () => {
         expect((yield* saved).queuedSends).toEqual([]);
       }));
 
+  test("a newer message does not call such an attempt dropped", (h) =>
+    Effect.gen(function* () {
+      yield* turnAtHome;
+      yield* seed(h, settledRecord(), awakeThread);
+      const messageId = "cp-remote-send:remote-1:instruction-one";
+      h.link.uncommitted = messageId;
+      h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
+      yield* send({ receiptId: "instruction-one" });
+      yield* poll(0.1);
+      const untried: Send = {
+        messageId: "cp-remote-send:remote-1:untried",
+        text: "Never tried",
+        replyTo: COORDINATOR,
+        sender: { id: COORDINATOR, title: "Acme" },
+        queuedAt: TEST_NOW,
+      };
+      yield* (yield* RemoteAgentStore).update("remote-1", (record) => ({
+        ...record,
+        queuedSends: [...record.queuedSends, untried],
+      }));
+      h.peer.threads.set("remote-1", { ...awakeThread, settledAt: "1970-01-01T00:01:05.000Z" });
+      expect(yield* send({ text: "Newer" })).toMatchObject({ dropped: ["Never tried"] });
+      yield* poll(3);
+      expect(h.ran).toHaveLength(1);
+      expect(h.ran).not.toContain(messageId);
+      expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+      expect(h.activities("agent-send.failed")).toMatchObject([
+        {
+          activity: {
+            summary: "A message to Pricing may not have arrived",
+            payload: { messageId, detail: expect.stringContaining("it may have arrived") },
+          },
+        },
+      ]);
+      expect(h.activities("agent-send.dropped")).toMatchObject([
+        { activity: { payload: { messageId: untried.messageId } } },
+      ]);
+      expect((yield* saved).queuedSends).toEqual([]);
+    }));
+
   test("a message that did arrive is recognised instead of reported as doubtful", (h) =>
     Effect.gen(function* () {
       yield* seed(h);

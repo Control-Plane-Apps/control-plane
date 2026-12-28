@@ -238,10 +238,10 @@ const supersede = (
   };
 };
 
-/** What a waking message replaced. A failed send has its own report. */
-const replaced = (record: RemoteAgentRecord) => {
+/** What a waking message replaced. One that failed or may have arrived has its own report. */
+const replaced = (record: RemoteAgentRecord, inDoubt: (send: QueuedSend) => boolean) => {
   const dropped = record.queuedSends
-    .filter((send) => send.superseded && !send.failure)
+    .filter((send) => send.superseded && !send.failure && !inDoubt(send))
     .map(({ text }) =>
       (text.startsWith(answerPrefix) ? text.slice(answerPrefix.length) : text).trim(),
     );
@@ -3107,7 +3107,7 @@ const make = Effect.gen(function* () {
           !saved.value.queuedSends.some((entry) => entry.messageId === messageId)
         )
           return yield* placementChanged();
-        return { queued: true, ...(wakes ? replaced(saved.value) : {}) };
+        return { queued: true, ...(wakes ? replaced(saved.value, attempts.inDoubt) : {}) };
       }
       let handedOver = false;
       const kept = yield* startRequest(latest, {
@@ -3167,13 +3167,16 @@ const make = Effect.gen(function* () {
       if (kept)
         return {
           queued: true,
-          ...(wakes && Option.isSome(kept) ? replaced(kept.value) : {}),
+          ...(wakes && Option.isSome(kept) ? replaced(kept.value, attempts.inDoubt) : {}),
         };
       if (wakes && latest.queuedSends.length) {
         const saved = yield* store
           .update(record.threadId, (current) => supersede(current, latest, wakes))
           .pipe(Effect.mapError(storeFailed));
-        return { queued: false, ...(Option.isSome(saved) ? replaced(saved.value) : {}) };
+        return {
+          queued: false,
+          ...(Option.isSome(saved) ? replaced(saved.value, attempts.inDoubt) : {}),
+        };
       }
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
