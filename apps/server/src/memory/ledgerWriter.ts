@@ -687,12 +687,32 @@ export class LedgerWriter {
       const date = `${Math.max(own.date, other.date)} +0000`;
       target = (
         await this.git(
-          ["commit-tree", files, ...parents, "-m", "memory: join histories with the same files"],
-          { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+          [
+            "-c",
+            "i18n.commitEncoding=UTF-8",
+            "commit-tree",
+            files,
+            ...parents,
+            "-m",
+            "memory: join histories with the same files",
+          ],
+          // The environment outranks every name a machine may have in its git config.
+          {
+            GIT_AUTHOR_NAME: LEDGER_GIT_NAME,
+            GIT_AUTHOR_EMAIL: LEDGER_GIT_EMAIL,
+            GIT_AUTHOR_DATE: date,
+            GIT_COMMITTER_NAME: LEDGER_GIT_NAME,
+            GIT_COMMITTER_EMAIL: LEDGER_GIT_EMAIL,
+            GIT_COMMITTER_DATE: date,
+          },
         )
       ).trim();
     }
-    await this.git(["reset", "-q", "--hard", target]);
+    // The folder already holds these files, so only HEAD moves and a hand edit made
+    // meanwhile stays. Git refuses if HEAD is no longer the commit read above, and the
+    // next round tries again.
+    await this.git(["update-ref", "HEAD", target, own.commit]);
+    await this.git(["merge", "--quit"]);
     return target;
   }
 

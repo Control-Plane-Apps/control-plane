@@ -282,6 +282,85 @@ describe("ledger sync", () => {
     expect(await ids(mac.rootDir)).toEqual(["from-mac", "from-pc"]);
   });
 
+  /** Runs `during` just before `writer` moves to the shared history. */
+  const beforeSettling = (writer: LedgerWriter, during: (git: any) => Promise<void>) => {
+    const git = (writer as any).git.bind(writer);
+    (writer as any).git = async (args: string[], env?: Record<string, string>) => {
+      if (args[0] === "update-ref" && args[1] === "HEAD") {
+        (writer as any).git = git;
+        await during(git);
+      }
+      return git(args, env);
+    };
+  };
+
+  it("keeps a hand edit made while it settles", async () => {
+    await save(mac, "edited");
+    const file = NodePath.join(pc.rootDir, "global", "edited.md");
+    beforeSettling(pc, () => NodeFSP.appendFile(file, "By hand\n"));
+    await exchange(mac, pc, "MacBook");
+    expect(await head(pc.rootDir)).toBe(await head(mac.rootDir));
+    expect(await NodeFSP.readFile(file, "utf8")).toContain("By hand");
+    expect(gitStatus(pc.rootDir)).toBe(" M global/edited.md\n");
+    await save(pc, "next");
+    await syncRound();
+    expect(
+      await NodeFSP.readFile(NodePath.join(mac.rootDir, "global/edited.md"), "utf8"),
+    ).toContain("By hand");
+  });
+
+  it("leaves a commit made while it settles, and settles in the next round", async () => {
+    await save(mac, "from-mac");
+    beforeSettling(pc, async (git) => {
+      await git(["commit", "-q", "--allow-empty", "-m", "someone else"]);
+    });
+    await expect(exchange(mac, pc, "MacBook")).rejects.toThrow();
+    const log = NodeChildProcess.execFileSync("git", ["log", "-1", "--format=%s"], {
+      cwd: pc.rootDir,
+      encoding: "utf8",
+    });
+    expect(log).toBe("someone else\n");
+    await syncRound();
+    expect(await ids(pc.rootDir)).toEqual(["from-mac"]);
+    expect(await head(pc.rootDir)).toBe(await head(mac.rootDir));
+  });
+
+  it("joins histories in the same commit whatever each machine's git settings are", async () => {
+    await save(mac, "from-mac");
+    await save(pc, "from-pc");
+    const cross = async () => {
+      const [macBundle, pcBundle] = [await mac.createBundle(), await pc.createBundle()];
+      await mac.mergeBundle(pcBundle, "NickPC");
+      const names = [
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+      ];
+      const before = names.map((name) => process.env[name]);
+      for (const name of names) process.env[name] = "someone@example.invalid";
+      try {
+        await pc.mergeBundle(macBundle, "MacBook");
+      } finally {
+        for (const [index, name] of names.entries()) {
+          if (before[index] === undefined) delete process.env[name];
+          else process.env[name] = before[index];
+        }
+      }
+    };
+    await pc.withExclusiveGit(async (git) => {
+      for (const who of ["author", "committer"]) {
+        await git(["config", `${who}.name`, "Someone"]);
+        await git(["config", `${who}.email`, "someone@example.invalid"]);
+      }
+      await git(["config", "i18n.commitEncoding", "ISO-8859-1"]);
+    });
+    await cross();
+    expect(await head(mac.rootDir)).not.toBe(await head(pc.rootDir));
+    await cross();
+    expect(await head(mac.rootDir)).toBe(await head(pc.rootDir));
+  });
+
   it("settles after a round that stopped halfway, keeping saves made since", async () => {
     await save(mac, "first");
     await exchange(mac, pc, "MacBook");
