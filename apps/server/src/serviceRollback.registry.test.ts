@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it, vi } from "@effect/vitest";
@@ -48,7 +49,20 @@ const registry = Schema.fromJsonString(
 const encode = Schema.encodeSync(registry);
 const decode = Schema.decodeUnknownSync(registry);
 
-const fixture = (fromVersion: string, record: RemoteAgentRecord) =>
+const encodeAgent = Schema.encodeSync(Schema.fromJsonString(RemoteAgentRecord));
+type Linked = readonly [
+  agents: readonly RemoteAgentRecord[],
+  store: Readonly<Record<string, string | number | null>>,
+];
+
+const fixture = (
+  fromVersion: string,
+  record: RemoteAgentRecord,
+  change: {
+    readonly before?: (db: NodeSqlite.DatabaseSync) => void;
+    readonly trial?: (db: NodeSqlite.DatabaseSync, raw: string) => void;
+  } = {},
+) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -70,6 +84,7 @@ const fixture = (fromVersion: string, record: RemoteAgentRecord) =>
       db.exec(
         "CREATE TABLE orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status,error)",
       );
+      change.before?.(db);
     } finally {
       db.close();
     }
@@ -77,6 +92,7 @@ const fixture = (fromVersion: string, record: RemoteAgentRecord) =>
     const trial = new NodeSqlite.DatabaseSync(dbPath);
     try {
       trial.exec("PRAGMA user_version=122");
+      change.trial?.(trial, raw);
     } finally {
       trial.close();
     }
@@ -159,6 +175,103 @@ it.layer(NodeServices.layer)("registry rollback", (it) => {
           state: "open",
           endedAt: null,
           queuedSends: [send],
+        });
+        yield* Effect.promise(() =>
+          refusal
+            ? expect(test.restore()).rejects.toThrow(refusal)
+            : expect(test.restore()).resolves.toBeUndefined(),
+        );
+        assert.strictEqual(yield* test.fs.readFileString(test.file), test.raw);
+      }),
+    );
+
+  // The store is switched on by hand here: a launcher cannot use the server's own code either.
+  const linkedAgents = (
+    db: NodeSqlite.DatabaseSync,
+    agents: readonly RemoteAgentRecord[],
+    store: Readonly<Record<string, string | number | null>>,
+  ) => {
+    db.exec(`CREATE TABLE IF NOT EXISTS linked_agents(thread_id,position,removed_at,record);
+      CREATE TABLE IF NOT EXISTS linked_agent_results(thread_id,result_id,position,assignment,placement);
+      CREATE TABLE IF NOT EXISTS linked_agent_store(id,active,revision,copy_revision,copy_kind,copy_hash,
+        imported_hash,unreadable);
+      DELETE FROM linked_agents; DELETE FROM linked_agent_store;`);
+    for (const [position, agent] of agents.entries())
+      db.prepare("INSERT INTO linked_agents VALUES (?,?,NULL,?)").run(
+        agent.threadId,
+        position,
+        encodeAgent(agent),
+      );
+    db.prepare("INSERT INTO linked_agent_store VALUES (1,1,?,?,?,?,?,?)").run(
+      store.revision ?? 1,
+      store.copy_revision ?? 1,
+      store.copy_kind ?? "complete",
+      store.copy_hash ?? null,
+      store.imported_hash ?? null,
+      store.unreadable ?? "[]",
+    );
+  };
+  const other = { ...manager, threadId: "other", homeProjectId: "unrelated" };
+  const changed = { ...other, title: "Changed" };
+  const sha = (text: string) => NodeCrypto.createHash("sha256").update(text).digest("hex");
+  for (const [name, before, trial, refusal] of [
+    [
+      "allows going back from a trial that only imported the file",
+      null,
+      (raw: string) => [[manager, other], { copy_hash: sha(raw), imported_hash: sha(raw) }],
+      null,
+    ],
+    [
+      "blocks when the trial imported another file",
+      null,
+      () => [[manager, other], { copy_hash: sha("x"), imported_hash: sha("x") }],
+      /evidence changed/,
+    ],
+    [
+      "blocks when the trial changed an agent after the import",
+      null,
+      (raw: string) => [
+        [manager, changed],
+        { revision: 2, copy_hash: sha(raw), imported_hash: sha(raw) },
+      ],
+      /evidence changed/,
+    ],
+    [
+      "allows going back when both versions used the database and nothing changed",
+      [[manager, changed], { revision: 9, copy_revision: 9 }],
+      () => [[manager, changed], { revision: 9, copy_revision: 9 }],
+      null,
+    ],
+    [
+      "blocks when both used the database and an agent changed",
+      [[manager, other], { revision: 9, copy_revision: 9 }],
+      () => [[manager, changed], { revision: 10, copy_revision: 9 }],
+      /evidence changed/,
+    ],
+    [
+      "reads a request in the database that the file does not show",
+      [
+        [{ ...manager, state: "open", endedAt: null, waitId: "wait" }, other],
+        { revision: 9, copy_revision: 8 },
+      ],
+      () => [
+        [{ ...manager, state: "open", endedAt: null, waitId: "wait" }, other],
+        { revision: 9, copy_revision: 8 },
+      ],
+      /unresolved/,
+    ],
+    [
+      "blocks while the database holds agents nobody could read",
+      null,
+      () => [[manager, other], { revision: 2, unreadable: '["{}"]' }],
+      /unreadable/,
+    ],
+  ] as readonly (readonly [string, Linked | null, (raw: string) => Linked, RegExp | null])[])
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const test = yield* fixture("0.0.121", manager, {
+          before: (db) => before && linkedAgents(db, ...before),
+          trial: (db, raw) => linkedAgents(db, ...trial(raw)),
         });
         yield* Effect.promise(() =>
           refusal

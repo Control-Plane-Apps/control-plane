@@ -338,6 +338,71 @@ const finishedMessages = [
   { id: "a1", role: "assistant", text: "Plan B wins." },
 ];
 
+describe("RemoteAgentBridge after an older version", () => {
+  for (const archived of [false, true])
+    it.effect(`tells the coordinator each difference once (archived: ${archived})`, () =>
+      Effect.gen(function* () {
+        const report = (id: string, at: string) => ({
+          id,
+          at,
+          outcome: "needs-check" as const,
+          title: `Agent ${id}`,
+          detail: "Read its thread.",
+          threadId: id,
+          projectId: HOME_PROJECT,
+          machineLabel: "Mac Mini",
+        });
+        let untold = [report("a", TEST_NOW), report("b", TEST_NOW), report("c", "2099-01-01")];
+        let failMark = true;
+        const h = harness({
+          replayPush: true,
+          project: homeProject({
+            coordinatorThreadId: COORDINATOR,
+            ...(archived ? { archivedAt: TEST_NOW } : {}),
+          }),
+          storeLayer: Layer.effect(
+            RemoteAgentStore,
+            Effect.map(makeMemoryRemoteAgentStore, (store) => ({
+              ...store,
+              notebook: {
+                read: Effect.succeed(null),
+                dismiss: () => Effect.void,
+                untold: Effect.sync(() => untold),
+                markTold: (ids: readonly string[]) =>
+                  Effect.suspend(() => {
+                    // Stopped between telling and noting it.
+                    if (failMark) {
+                      failMark = false;
+                      return Effect.die("stopped");
+                    }
+                    untold = untold.filter((item) => !ids.includes(item.id));
+                    return Effect.void;
+                  }),
+              },
+            })),
+          ),
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            const bridge = yield* RemoteAgentBridge;
+            for (let pass = 0; pass < 3; pass++) yield* bridge.pollOnce;
+          }),
+        );
+        if (archived) {
+          expect(h.pushes()).toEqual([]);
+          expect(untold).toHaveLength(3);
+          return;
+        }
+        const texts = h.pushes().map((push) => push.message.text);
+        expect(texts).toHaveLength(2);
+        expect(texts[0]).toContain("- Needs a check: Agent a on Mac Mini (a). Read its thread.");
+        expect(texts[0]).toContain("Agent b");
+        expect(texts[1]).toContain("Agent c");
+        expect(untold).toEqual([]);
+      }),
+    );
+});
+
 describe("RemoteAgentBridge delivery", () => {
   for (const scenario of ["resume", "Stop", "unknown"] as const) {
     it.effect(`handles pressure after durable enqueue to an idle peer: ${scenario}`, () =>
