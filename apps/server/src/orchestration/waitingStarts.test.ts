@@ -80,7 +80,12 @@ import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
-import { judgeRequest, remoteResultText } from "../agentMachines/remoteAgentState.ts";
+import {
+  assignedStartRefusal,
+  judgeRequest,
+  remoteResultText,
+  remoteStartFailureDetail,
+} from "../agentMachines/remoteAgentState.ts";
 import { ProviderCommandReactorLive } from "./Layers/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionLive } from "./Layers/ProviderRuntimeIngestion.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
@@ -345,7 +350,11 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   ) => Effect.Effect<
     unknown,
     SqlError,
-    SqlClient.SqlClient | OrchestrationEngineService | ProviderSessionDirectory
+    | SqlClient.SqlClient
+    | OrchestrationEngineService
+    | ProviderSessionDirectory
+    | ProviderCommandReactor
+    | AgentCompletionReactor.AgentCompletionReactor
   >;
   /** Threads that already have a provider session when the server recovers. */
   readonly live?: ReadonlySet<ThreadId>;
@@ -420,13 +429,13 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
 let commands = 0;
 const commandId = (label: string) => CommandId.make(`${label}-${++commands}`);
 
-const createThread = (threadId: ThreadId, createdByThreadId?: ThreadId) =>
+const createThread = (threadId: ThreadId, createdByThreadId?: ThreadId, projectId = PROJECT) =>
   Effect.gen(function* () {
     yield* (yield* OrchestrationEngineService).dispatch({
       type: "thread.create",
       commandId: commandId("create"),
       threadId,
-      projectId: PROJECT,
+      projectId,
       title: threadId,
       modelSelection: { instanceId: providerInstanceId, model: "gpt-5-codex" },
       runtimeMode: "full-access",
@@ -915,6 +924,449 @@ describe("messages waiting when the server is killed", () => {
         }),
     );
   }
+
+  const HANDED_OVER = "it may have arrived";
+  const handedOver = (id: string) =>
+    change(
+      (sql) =>
+        sql`UPDATE waiting_turn_starts SET handed_over_at = ${createdAt} WHERE message_id = ${id}`,
+    );
+  /** The agent has run a turn before, so its session is ready. */
+  const ranBefore = Effect.gen(function* () {
+    yield* send(WORKER, "earlier");
+    yield* began(WORKER, "earlier", "earlier-turn");
+    yield* setSession(WORKER, "ready");
+  });
+  const session = Effect.gen(function* () {
+    const shell = yield* (yield* ProjectionSnapshotQuery).getThreadShellById(WORKER);
+    return Option.getOrThrow(shell).session;
+  });
+
+  for (const [form, id] of [
+    ["direct", `cp-remote-send:${WORKER}:one`],
+    ["queued", `cp-remote-send:${WORKER}:instruction-one`],
+    ["first", `cp-agent-message:${linkedHome}:one`],
+  ] as const)
+    for (const needsModel of [true, false])
+      for (const [cause, reason, left] of [
+        ["another release ran", "it may or may not have been sent", olderRelease()],
+        ["it was being handed over", HANDED_OVER, handedOver(id)],
+        [
+          "it waited too long",
+          "It was not sent",
+          change((sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}`),
+        ],
+      ] as const)
+        it.live(
+          `tells a linked home that a ${form} message ${needsModel ? "to an agent with a required model " : ""}failed when ${cause}`,
+          () => {
+            let read: ShellRoute;
+            const baselineTurnId = form === "first" ? null : "earlier-turn";
+            return killAndRestart({
+              reactors: false,
+              route: (route) => void (read = route),
+              before: () =>
+                Effect.gen(function* () {
+                  if (form !== "first") yield* ranBefore;
+                  yield* send(WORKER, id, undefined, {
+                    ...linkedAsk,
+                    ...(needsModel ? { requiredModel: "gpt-5-codex" } : {}),
+                  });
+                  // The agent's latest message, as its home expects.
+                  yield* change(
+                    (sql) => sql`UPDATE projection_thread_messages
+                      SET created_at = '2026-01-01T00:00:01.000Z' WHERE message_id = ${id}`,
+                  );
+                }),
+              whileDown: left,
+              after: (fake) =>
+                Effect.gen(function* () {
+                  yield* expectReported(fake, WORKER, id);
+                  const thread = yield* read(WORKER);
+                  assert.isDefined(thread);
+                  const verdict = judgeRequest({ baselineTurnId, thread, sentAgeMs: 0 });
+                  assert.deepInclude(verdict, { kind: "done", startFailure: true });
+                  assert.nestedInclude(verdict, { "outcome.kind": "failed-to-start" });
+                  const { thread: full } = yield* read.detail(WORKER);
+                  const detail = remoteStartFailureDetail({
+                    activities: full.activities,
+                    requestMessageId: id,
+                  });
+                  const record = makeRecord({
+                    requiredModel: "gpt-5-codex",
+                    inFlight: {
+                      messageId: id,
+                      replyTo: linkedHome,
+                      sentAt: createdAt,
+                      baselineTurnId,
+                      suppressed: false,
+                    },
+                  });
+                  assert.strictEqual(
+                    assignedStartRefusal(record, full),
+                    needsModel ? detail : null,
+                  );
+                  assert.include(detail, reason);
+                  assert.strictEqual(thread.session?.lastError, detail);
+                  // The agent takes the next message as usual.
+                  yield* send(WORKER, "next");
+                  yield* settle;
+                  assert.deepStrictEqual(sentTo(fake, WORKER), ["text of next"]);
+                }),
+            });
+          },
+        );
+
+  const MOVED = ProjectId.make("moved");
+  /** The thread that a coordinator leaves behind here when its Project moves to another machine. */
+  const oldCopy = (state: "fenced" | "archived" | "open") =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: commandId("project"),
+        projectId: MOVED,
+        title: "Moved",
+        workspaceRoot: "/synthetic/moved",
+        createdAt,
+      });
+      yield* createThread(linkedHome, undefined, MOVED);
+      if (state === "fenced")
+        yield* change(
+          (sql) =>
+            sql`INSERT INTO project_move_fences (project_id, move_id) VALUES (${MOVED}, 'm')`,
+        );
+      if (state === "archived")
+        yield* change(
+          (sql) => sql`UPDATE projection_threads SET archived_at = ${createdAt}
+            WHERE thread_id = ${linkedHome}`,
+        );
+    });
+  const linkedSend = `cp-remote-send:${WORKER}`;
+
+  for (const [who, sender, prepare] of [
+    ["its home", linkedHome, Effect.void],
+    ["a coordinator that moved away", linkedHome, oldCopy("fenced")],
+    ["a coordinator that moved away and is archived here", linkedHome, oldCopy("archived")],
+    ["a coordinator that moved away and is open here", linkedHome, oldCopy("open")],
+    ["a linked agent on this machine", OTHER, Effect.void],
+    ["a linked agent on another machine", ThreadId.make("elsewhere"), Effect.void],
+  ] as const)
+    for (const [form, id] of [
+      ["direct", `${linkedSend}:one`],
+      ["peer", `${linkedSend}:peer:one`],
+      ["first", `cp-agent-message:${sender}:one`],
+      ["one-way", `${linkedSend}:peer:${agentPeerMessageId(WORKER, sender, "one")}`],
+    ] as const)
+      for (const needsModel of [false, true])
+        for (const [cause, lose] of [
+          ["a restart", handedOver(id)],
+          ["an update to a later release", handedOver(id)],
+          ["going back and forward again", olderRelease()],
+        ] as const)
+          it.live(
+            `reports a ${form} message of ${who} once after ${cause}${needsModel ? ", with a required model" : ""}`,
+            () => {
+              let read: ShellRoute;
+              const baselineTurnId = form === "first" ? null : "earlier-turn";
+              const oneWay = form === "one-way";
+              return killAndRestart({
+                reactors: false,
+                route: (route) => void (read = route),
+                before: () =>
+                  Effect.gen(function* () {
+                    yield* prepare;
+                    if (form !== "first") yield* ranBefore;
+                    yield* send(WORKER, id, undefined, {
+                      kind: "agent",
+                      threadId: sender,
+                      ...(needsModel ? { requiredModel: "gpt-5-codex" } : {}),
+                    });
+                    // The agent's latest message, as its home expects.
+                    yield* change(
+                      (sql) => sql`UPDATE projection_thread_messages
+                        SET created_at = '2026-01-01T00:00:01.000Z' WHERE message_id = ${id}`,
+                    );
+                  }),
+                whileDown:
+                  cause === "an update to a later release"
+                    ? lose.pipe(
+                        // A later release brings tables that this one does not know.
+                        Effect.andThen(change((sql) => sql`CREATE TABLE later (id TEXT)`)),
+                      )
+                    : lose,
+                // Nothing is told again when the server starts once more.
+                killedAgain: () => settle,
+                after: (fake, second) =>
+                  Effect.gen(function* () {
+                    yield* settle;
+                    assert.deepStrictEqual(
+                      [sentTo(second, WORKER), sentTo(fake, WORKER), yield* waitingRows],
+                      [[], [], []],
+                    );
+                    assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id]);
+                    // The home stops waiting in every case, or its queue would be stuck.
+                    const thread = (yield* read(WORKER))!;
+                    assert.deepInclude(judgeRequest({ baselineTurnId, thread, sentAgeMs: 0 }), {
+                      kind: "done",
+                      startFailure: true,
+                    });
+                    const { thread: full } = yield* read.detail(WORKER);
+                    const detail = remoteStartFailureDetail({
+                      activities: full.activities,
+                      requestMessageId: id,
+                    });
+                    assert.isNotNull(detail);
+                    const inFlight = {
+                      messageId: id,
+                      replyTo: sender,
+                      sentAt: createdAt,
+                      baselineTurnId,
+                      suppressed: false,
+                      ...(oneWay ? { noResult: true as const } : {}),
+                    };
+                    const record = makeRecord({ requiredModel: "gpt-5-codex", inFlight });
+                    assert.strictEqual(
+                      assignedStartRefusal(record, full),
+                      needsModel && !oneWay ? detail : null,
+                    );
+                    // The home tells who is owed a result. Otherwise the sender hears it here,
+                    // or this machine's coordinator if the sender cannot be reached.
+                    const listener = !oneWay
+                      ? null
+                      : who === "a linked agent on this machine" || who.endsWith("open here")
+                        ? sender
+                        : COORDINATOR;
+                    for (const threadId of new Set([sender, OTHER, COORDINATOR]))
+                      assert.deepStrictEqual(
+                        [threadId, yield* notices(threadId)],
+                        [threadId, threadId === listener ? [id] : []],
+                      );
+                    assert.deepStrictEqual(toldAboutWorker(fake), []);
+                    assert.deepStrictEqual(toldAboutWorker(second), []);
+                  }),
+              });
+            },
+          );
+
+  for (const [name, id, source, before, status] of [
+    [
+      "a message that still waits",
+      `cp-remote-send:${WORKER}:one`,
+      linkedAsk,
+      (id: string) => handedOver(id).pipe(Effect.andThen(send(WORKER, "later"))),
+      "sent",
+    ],
+    [
+      "a later turn",
+      `cp-remote-send:${WORKER}:one`,
+      linkedAsk,
+      (id: string) =>
+        handedOver(id).pipe(
+          Effect.andThen(send(WORKER, "later")),
+          Effect.andThen(began(WORKER, "later", "later-turn")),
+          Effect.andThen(setSession(WORKER, "ready")),
+        ),
+      "ready",
+    ],
+    [
+      "a turn that is continued",
+      `cp-remote-send:${WORKER}:one`,
+      linkedAsk,
+      (id: string) =>
+        setSession(WORKER, "running", "earlier-turn").pipe(
+          Effect.andThen(canContinue(WORKER, "earlier-turn")),
+          Effect.andThen(handedOver(id)),
+        ),
+      "continued",
+    ],
+    ["an agent of this machine", "cp-agent-message:first", ask, handedOver, "ready"],
+  ] as const)
+    it.live(`leaves the session to ${name} when it reports an earlier one`, () =>
+      killAndRestart({
+        reactors: false,
+        before: () =>
+          Effect.gen(function* () {
+            yield* ranBefore;
+            yield* send(WORKER, id, undefined, source);
+            yield* before(id);
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* settle;
+            assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id]);
+            assert.deepStrictEqual(
+              sentTo(fake, WORKER),
+              status === "sent" ? ["text of later"] : status === "continued" ? [CONTINUE] : [],
+            );
+            const now = yield* session;
+            assert.notStrictEqual(now?.status, "error");
+            assert.isNull(now?.lastError);
+            if (source === ask) assert.lengthOf(toldAboutWorker(fake), 1);
+          }),
+      }),
+    );
+
+  for (const step of ["hangs", "has answered"] as const)
+    it.live(`tells a linked home that a message failed whose provider ${step}`, () => {
+      const id = `cp-remote-send:${WORKER}:one`;
+      return killAndRestart({
+        hangAt: (at) => step === "hangs" && at === "send",
+        before: (fake) =>
+          Effect.gen(function* () {
+            yield* send(WORKER, id, undefined, linkedAsk);
+            yield* fake.reached("send", WORKER);
+            if (step === "has answered") yield* settle;
+          }),
+        after: (fake) =>
+          Effect.gen(function* () {
+            yield* expectReported(fake, WORKER, id);
+            const query = yield* ProjectionSnapshotQuery;
+            const thread = Option.getOrThrow(yield* query.getThreadShellById(WORKER));
+            assert.deepInclude(judgeRequest({ baselineTurnId: null, thread, sentAgeMs: 0 }), {
+              kind: "done",
+              startFailure: true,
+            });
+          }),
+      });
+    });
+
+  for (const [name, source] of [
+    ["the user", undefined],
+    ["an agent of this machine", ask],
+    ["the home", linkedAsk],
+  ] as const)
+    for (const [cause, lose] of [
+      ["may have arrived", handedOver],
+      [
+        "was not sent",
+        (id: string) =>
+          change(
+            (sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}
+              WHERE message_id = ${id}`,
+          ),
+      ],
+    ] as const)
+      for (const killed of [false, true])
+        it.live(
+          `tells a linked home that a message ${cause} when a later one of ${name} is held back${killed ? " and the server is killed in between" : ""}`,
+          () => {
+            const id = `cp-remote-send:${WORKER}:one`;
+            const later = source === linkedAsk ? `cp-remote-send:${WORKER}:two` : "later";
+            return killAndRestart({
+              reactors: false,
+              before: () =>
+                Effect.gen(function* () {
+                  yield* ranBefore;
+                  yield* send(WORKER, id, undefined, linkedAsk);
+                  yield* send(WORKER, later, undefined, source);
+                  yield* lose(id);
+                  yield* change(
+                    (sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}
+                      WHERE message_id = ${later}`,
+                  );
+                  if (killed)
+                    yield* change(
+                      (sql) => sql`CREATE TRIGGER killed BEFORE INSERT ON orchestration_events
+                        WHEN NEW.command_id GLOB 'cp-waiting-failed:*'
+                          AND json_extract(NEW.payload_json, '$.activity.payload.requestId')
+                            <> 'cp-remote-send:worker:one'
+                        BEGIN SELECT RAISE(ABORT, 'killed'); END`,
+                    );
+                }),
+              ...(killed
+                ? {
+                    killedAgain: () =>
+                      Effect.gen(function* () {
+                        assert.deepStrictEqual(yield* waitingRows, [later]);
+                        yield* change((sql) => sql`DROP TRIGGER killed`);
+                      }),
+                  }
+                : {}),
+              after: (fake) =>
+                Effect.gen(function* () {
+                  yield* settle;
+                  assert.deepStrictEqual(sentTo(fake, WORKER), []);
+                  assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id, later]);
+                  const query = yield* ProjectionSnapshotQuery;
+                  const thread = Option.getOrThrow(yield* query.getThreadShellById(WORKER));
+                  assert.deepInclude(
+                    judgeRequest({ baselineTurnId: "earlier-turn", thread, sentAgeMs: 0 }),
+                    { kind: "done", startFailure: true },
+                  );
+                  // It says what became of the message that its home waits for.
+                  if (source !== linkedAsk)
+                    assert.include(
+                      thread.session?.lastError,
+                      cause === "may have arrived" ? HANDED_OVER : "It was not sent",
+                    );
+                  if (source === ask) assert.lengthOf(toldAboutWorker(fake), 1);
+                }),
+            });
+          },
+        );
+
+  it.live("leaves the session alone when a message is held back long after a home was told", () => {
+    const id = `cp-remote-send:${WORKER}:one`;
+    return killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* ranBefore;
+          yield* send(WORKER, id, undefined, linkedAsk);
+          yield* handedOver(id);
+        }),
+      killedAgain: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "next");
+          yield* began(WORKER, "next", "next-turn");
+          yield* setSession(WORKER, "ready");
+          yield* send(WORKER, "later");
+          yield* change((sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}`);
+        }).pipe(Effect.orDie),
+      after: () =>
+        Effect.gen(function* () {
+          yield* settle;
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id, "later"]);
+          assert.strictEqual((yield* session)?.status, "ready");
+        }),
+    });
+  });
+
+  it.live("reports a message of a linked home once when it is killed during the report", () => {
+    const id = `cp-remote-send:${WORKER}:one`;
+    return killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* ranBefore;
+          yield* send(WORKER, id, undefined, linkedAsk);
+          yield* handedOver(id);
+          yield* change(
+            (sql) => sql`CREATE TRIGGER killed BEFORE INSERT ON orchestration_events
+              WHEN NEW.command_id GLOB 'cp-waiting-failed:*'
+              BEGIN SELECT RAISE(ABORT, 'killed'); END`,
+          );
+        }),
+      killedAgain: () =>
+        Effect.gen(function* () {
+          assert.deepStrictEqual(yield* waitingRows, [id]);
+          yield* change((sql) => sql`DROP TRIGGER killed`);
+        }),
+      after: (fake) =>
+        Effect.gen(function* () {
+          yield* expectReported(fake, WORKER, id);
+          assert.deepStrictEqual(yield* waitingRows, []);
+          assert.include((yield* session)?.lastError, HANDED_OVER);
+          const sql = yield* SqlClient.SqlClient;
+          const set = yield* sql`SELECT 1 FROM orchestration_events
+            WHERE command_id GLOB 'cp-waiting-session:*'`;
+          assert.lengthOf(set, 1);
+          // Its home tells the sender, so nobody here does as well.
+          assert.deepStrictEqual(yield* notices(COORDINATOR), []);
+        }),
+    });
+  });
 
   for (const session of ["ready", "stopped", "running"] as const)
     it.live(`runs a compaction that a linked home asked for (session ${session})`, () =>
