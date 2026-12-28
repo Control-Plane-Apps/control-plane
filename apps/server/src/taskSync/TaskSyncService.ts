@@ -30,7 +30,8 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
-import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { listTaskIntents, listTasks } from "../persistence/ProjectionTasks.ts";
+import { TASK_SYNC_UNCHANGED } from "../orchestration/taskDecider.ts";
 import { forkParked } from "../serverActivation.ts";
 import { makeTaskSyncCloudClient, TaskSyncCloudError } from "@cp/shared/taskSync/cloudClient";
 import { readTaskSyncConfig } from "./config.ts";
@@ -95,6 +96,42 @@ function withAuthority(status: TaskSyncStatus): TaskSyncStatus {
   return authority === null ? status : { ...status, authority };
 }
 
+/** This server's tasks and intents, as the command read model lists them. */
+export const readLocalTasks = (sql: SqlClient.SqlClient) =>
+  Effect.all({ tasks: listTasks(sql), intents: listTaskIntents(sql) });
+
+/**
+ * The engine's saved state. Saves run one after another and each writes the
+ * state as it is when its turn comes, so the file always ends on the newest
+ * one. A failed save rejects for its own caller only.
+ */
+export function makeTaskSyncStateFile(statePath: string) {
+  let lastSave: Promise<void> = Promise.resolve();
+  const write = async (state: TaskSyncPersistedState) => {
+    await NodeFSP.mkdir(NodePath.dirname(statePath), { recursive: true, mode: 0o700 });
+    const temporary = `${statePath}.${process.pid}.tmp`;
+    await NodeFSP.writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
+    await NodeFSP.rename(temporary, statePath);
+  };
+  return {
+    load: async (): Promise<TaskSyncPersistedState> => {
+      try {
+        const parsed = JSON.parse(
+          await NodeFSP.readFile(statePath, "utf8"),
+        ) as TaskSyncPersistedState;
+        return parsed.version === 1 ? parsed : emptyTaskSyncState();
+      } catch {
+        return emptyTaskSyncState();
+      }
+    },
+    save: (state: TaskSyncPersistedState): Promise<void> => {
+      const saved = lastSave.then(() => write(state));
+      lastSave = saved.catch(() => undefined);
+      return saved;
+    },
+  };
+}
+
 function toTaskSyncError(error: unknown): TaskSyncError {
   if (error instanceof TaskSyncCloudError) return new TaskSyncError({ reason: error.reason });
   return new TaskSyncError({ reason: "server" });
@@ -105,14 +142,15 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const orchestration = yield* OrchestrationEngineService;
-  const snapshots = yield* ProjectionSnapshotQuery;
   const hostPlatform = yield* HostProcessPlatform;
   const context = yield* Effect.context<never>();
   const runPromise = Effect.runPromiseWith(context);
   // Only "something changed" matters, so one pending signal is enough.
   const appliedSignals = yield* PubSub.sliding<void>(1);
 
-  const statePath = NodePath.join(config.stateDir, "task-sync", "state.json");
+  const stateFile = makeTaskSyncStateFile(
+    NodePath.join(config.stateDir, "task-sync", "state.json"),
+  );
   const syncConfig = readTaskSyncConfig();
   const client =
     syncConfig === null
@@ -134,22 +172,8 @@ const make = Effect.gen(function* () {
     },
     log: (message, detail) =>
       void runPromise(Effect.logWarning(message, { detail: String(detail) })),
-    loadState: async () => {
-      try {
-        const parsed = JSON.parse(
-          await NodeFSP.readFile(statePath, "utf8"),
-        ) as TaskSyncPersistedState;
-        return parsed.version === 1 ? parsed : emptyTaskSyncState();
-      } catch {
-        return emptyTaskSyncState();
-      }
-    },
-    saveState: async (state) => {
-      await NodeFSP.mkdir(NodePath.dirname(statePath), { recursive: true, mode: 0o700 });
-      const temporary = `${statePath}.${process.pid}.tmp`;
-      await NodeFSP.writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
-      await NodeFSP.rename(temporary, statePath);
-    },
+    loadState: stateFile.load,
+    saveState: stateFile.save,
     getToken: () =>
       runPromise(
         secrets.get(TOKEN_SECRET).pipe(
@@ -165,13 +189,7 @@ const make = Effect.gen(function* () {
           ? secrets.remove(TOKEN_SECRET).pipe(Effect.ignore)
           : secrets.set(TOKEN_SECRET, new TextEncoder().encode(token)).pipe(Effect.orDie),
       ),
-    readLocal: () =>
-      runPromise(
-        snapshots.getCommandReadModel().pipe(
-          Effect.map((model) => ({ tasks: model.tasks ?? [], intents: model.taskIntents ?? [] })),
-          Effect.orDie,
-        ),
-      ),
+    readLocal: () => runPromise(readLocalTasks(sql).pipe(Effect.orDie)),
     apply: async (changes) => {
       // The projection drops deleted tasks. Recover their version from
       // the event stream, including edits made by older offline builds.
@@ -207,8 +225,16 @@ const make = Effect.gen(function* () {
             removedIntents: changes.removedIntents,
             createdAt: new Date(Date.now()).toISOString(),
           })
-          // "Nothing changed" is the quiet case.
-          .pipe(Effect.ignore),
+          // Any other refusal or failure means the records were not stored:
+          // the sync fails and the engine applies them again.
+          .pipe(
+            Effect.catchIf(
+              (error) =>
+                error._tag === "OrchestrationCommandInvariantError" &&
+                error.detail === TASK_SYNC_UNCHANGED,
+              () => Effect.void,
+            ),
+          ),
       );
     },
   });
