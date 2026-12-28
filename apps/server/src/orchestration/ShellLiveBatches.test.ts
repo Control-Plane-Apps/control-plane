@@ -133,7 +133,7 @@ describe("makeUnchangedThreadFilter", () => {
 });
 
 describe("makeUnchangedThreadFilter while a session runs", () => {
-  const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+  const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}.000Z`;
   const row = (
     status: OrchestrationSessionStatus | null,
     second: number,
