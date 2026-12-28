@@ -25,7 +25,7 @@ import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { AGENT_MACHINE_PROTOCOL_VERSION, STILL_ANSWERING } from "./AgentMachineClient.ts";
-import { AgentMachines, AgentMachinesLive } from "./AgentMachines.ts";
+import { AgentMachines, AgentMachinesLive, type AgentMachinesShape } from "./AgentMachines.ts";
 import { LocalStallMeter } from "./linkLiveness.ts";
 import { encodeTokenSecret } from "./machineToken.ts";
 import { makeRemoteAgentBridge, RemoteAgentBridge } from "./RemoteAgentBridge.ts";
@@ -252,6 +252,22 @@ const agent = Effect.gen(function* () {
   return Option.getOrThrow(yield* store.get("mini-agent"));
 });
 
+/** Asks `mini` twice with the short limit, `afterMs` from now, and lists how the calls ended. */
+const cutOffCalls = (machines: AgentMachinesShape, afterMs = 0) =>
+  Effect.gen(function* () {
+    const codes: Array<string | undefined> = [];
+    yield* Effect.sleep(afterMs).pipe(
+      Effect.andThen(
+        Effect.flip(machines.shell("mini", { fresh: true })).pipe(
+          Effect.tap((error) => Effect.sync(() => codes.push(error.code))),
+          Effect.repeat({ times: 1 }),
+        ),
+      ),
+      Effect.forkScoped,
+    );
+    return codes;
+  });
+
 describe("a machine that answers slowly", () => {
   for (const bodyMs of [2_000, 4_000, 8_000])
     it.effect(`is polled to the end and never marked: ${bodyMs} ms body`, () =>
@@ -338,6 +354,54 @@ describe("a machine that answers slowly", () => {
         expect(kinds).toEqual(Array.from({ length: 6 }, () => `timeout ${STILL_ANSWERING}`));
         expect(waits).toEqual(Array.from({ length: 6 }, () => 3_000));
         expect(yield* machines.isReachable("mini")).toBe(true);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  // Callers with the short limit are cut off earlier than the poll, with a code of their own.
+  it.effect("keeps a lost link lost when a short caller's answer is cut off", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        mini.gone = "silent";
+        expect(yield* poll(30_000)).not.toBeNull();
+        expect(yield* machines.isReachable("mini")).toBe(false);
+        mini.gone = null;
+        mini.bodyMs = 600_000;
+        const codes = yield* cutOffCalls(machines);
+        yield* poll(10_000);
+        expect(codes).toEqual([STILL_ANSWERING, STILL_ANSWERING]);
+        expect(yield* machines.isReachable("mini")).toBe(false);
+        // It still takes two whole answers.
+        mini.bodyMs = 0;
+        const reachable: Array<boolean> = [];
+        const asked = mini.shells.length;
+        yield* machines.shell("mini", { fresh: true }).pipe(
+          Effect.andThen(machines.isReachable("mini")),
+          Effect.tap((up) => Effect.sync(() => reachable.push(up))),
+          Effect.repeat({ times: 1 }),
+          Effect.forkScoped,
+        );
+        yield* poll(4_000);
+        expect(mini.shells.length - asked).toBe(2);
+        expect(reachable).toEqual([false, true]);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("keeps counting earlier misses when a short caller's answer is cut off", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const codes = yield* cutOffCalls(yield* AgentMachines, 10_000);
+        mini.gone = "silent";
+        expect(yield* poll(10_000)).toBeNull();
+        mini.gone = null;
+        mini.bodyMs = 600_000;
+        expect(yield* poll(18_000)).toBeNull();
+        expect(codes).toContain(STILL_ANSWERING);
+        // Too short for an outage that starts from nothing.
+        mini.gone = "silent";
+        expect(yield* poll(16_000)).not.toBeNull();
       }).pipe(Effect.scoped),
     ),
   );
