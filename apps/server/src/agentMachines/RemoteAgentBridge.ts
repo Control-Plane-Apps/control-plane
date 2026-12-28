@@ -1412,7 +1412,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     poll.reading = false;
     // Agents can have changed, come or gone while a slow answer was under way.
     const late = (yield* nowMs) - now > LATE_ANSWER_MS;
-    const current = late
+    const records = late
       ? (yield* store.list).filter(
           (record) => record.machineId === machineId && isBusyRecord(record),
         )
@@ -1429,7 +1429,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         : Math.min((backoffMs.get(machineId) ?? 3_000) * 2, BACKOFF_MAX_MS);
       backoffMs.set(machineId, wait);
       nextPollAt.set(machineId, now + wait);
-      for (const record of current) {
+      for (const record of records) {
         if (record.handoff || record.stoppingAt) continue;
         yield* Effect.yieldNow;
         const outageConfirmed = (current: RemoteAgentRecord) =>
@@ -1479,15 +1479,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     nextPollAt.delete(machineId);
 
     const before = new Map(listed.map((record) => [record.threadId, record]));
-    const records = late
-      ? current.filter((record) => answerFits(before.get(record.threadId), record))
+    const judged = late
+      ? records.filter((record) => answerFits(before.get(record.threadId), record))
       : listed;
     const first = Math.max(
-      records.findIndex((record) => record.threadId === resumeAt.get(machineId)),
+      judged.findIndex((record) => record.threadId === resumeAt.get(machineId)),
       0,
     );
     resumeAt.delete(machineId);
-    for (const observed of [...records.slice(first), ...records.slice(0, first)]) {
+    for (const observed of [...judged.slice(first), ...judged.slice(0, first)]) {
       let record = observed;
       if ((yield* nowMs) - now > ANSWER_MAX_AGE_MS) {
         resumeAt.set(machineId, record.threadId);
