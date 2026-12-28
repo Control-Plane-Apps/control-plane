@@ -484,6 +484,28 @@ describe("tabs people watch from elsewhere", () => {
     expect(events.at(-1)).toMatchObject({ type: "download" });
   });
 
+  it("ends a download that receives nothing for minutes, and no slow one", async () => {
+    const { shared, watcher, events, download } = setup();
+    await shared.watch("tab", watcher);
+    const [slow, ...stuck] = Array.from({ length: 5 }, () => download(0));
+    expect(download().refused).toHaveBeenCalled();
+    for (let minute = 0; minute < 6; minute += 1) {
+      await vi.advanceTimersByTimeAsync(59_000);
+      slow!.received.bytes += 1;
+      for (const item of [slow!, ...stuck]) item.emit("updated", {}, "progressing");
+    }
+    expect(slow!.cancel).not.toHaveBeenCalled();
+    for (const item of stuck) {
+      expect(item.cancel).toHaveBeenCalledOnce();
+      item.emit("done", {}, "cancelled");
+    }
+    expect(events.at(-1)).toEqual({ type: "download-failed", reason: "failed" });
+    expect(download().refused).not.toHaveBeenCalled();
+    slow!.emit("done", {}, "completed");
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(slow!.cancel).not.toHaveBeenCalled();
+  });
+
   it("counts downloads of pop-ups with the page that opened them", async () => {
     const { shared, contents, watcher, download } = setup();
     await shared.watch("tab", watcher);

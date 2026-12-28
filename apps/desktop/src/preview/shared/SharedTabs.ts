@@ -141,6 +141,8 @@ const FOCUS_REPORT_MS = 120;
  */
 const RESIZE_AFTER_MS = 300;
 const DOWNLOAD_KEPT_MS = 600_000;
+/** A download that receives nothing for this long gives its place to another. */
+const DOWNLOAD_STALLED_MS = 180_000;
 /**
  * Downloads are saved without a question, so a page could fill the disk. These
  * count running downloads and kept ones of a tab together with its pop-ups.
@@ -217,6 +219,8 @@ interface Download {
   readonly path: string;
   readonly item: Electron.DownloadItem;
   bytes: number;
+  /** Ends a running one that receives nothing. */
+  stalled: ReturnType<typeof setTimeout> | undefined;
   /** Set once it finished. */
   timer: ReturnType<typeof setTimeout> | undefined;
 }
@@ -538,6 +542,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
   const forgetDownload = (owner: Tab, transferId: string) => {
     const download = owner.downloads.get(transferId);
     if (!download) return;
+    clearTimeout(download.stalled);
     clearTimeout(download.timer);
     owner.downloads.delete(transferId);
     void options.files.remove(download.path).catch(() => undefined);
@@ -548,7 +553,14 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     const transferId = NodeCrypto.randomUUID();
     const name = safeFileName(item.getFilename());
     const path = options.files.reserve(owner.tabId, name);
-    const download: Download = { tabId: tab.tabId, path, item, bytes: 0, timer: undefined };
+    const download: Download = {
+      tabId: tab.tabId,
+      path,
+      item,
+      bytes: 0,
+      stalled: undefined,
+      timer: undefined,
+    };
     owner.downloads.set(transferId, download);
     let refused: "too-large" | "failed" | undefined;
     const checkSize = () => {
@@ -560,8 +572,19 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
       else return;
       item.cancel();
     };
-    item.on("updated", checkSize);
+    let received = 0;
+    const expectMore = () => {
+      clearTimeout(download.stalled);
+      download.stalled = setTimeout(() => item.cancel(), DOWNLOAD_STALLED_MS);
+    };
+    item.on("updated", () => {
+      checkSize();
+      if (item.getReceivedBytes() === received) return;
+      received = item.getReceivedBytes();
+      expectMore();
+    });
     item.once("done", (_event, state) => {
+      clearTimeout(download.stalled);
       checkSize();
       if (state !== "completed" || refused || !tabs.has(tab.tabId)) {
         forgetDownload(owner, transferId);
@@ -584,6 +607,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
       forgetDownload(owner, transferId);
       throw error;
     }
+    expectMore();
     checkSize();
   };
 
