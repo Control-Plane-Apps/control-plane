@@ -3559,6 +3559,17 @@ describe("RemoteAgentBridge routing", () => {
         running,
         older,
         killed,
+        /** The copy of the minute lists these agents, as it would long before a kill. */
+        listed: (id: string) =>
+          TestClock.adjust(Duration.minutes(1)).pipe(
+            Effect.andThen(
+              Effect.promise(() => new Promise((resolve) => setImmediate(resolve))).pipe(
+                Effect.andThen(fs.readFileString(running.file)),
+                Effect.repeat({ until: (text) => text.includes(`"threadId":"${id}"`) }),
+              ),
+            ),
+            Effect.orDie,
+          ),
         /** What a kill right now leaves behind. */
         kill: Effect.gen(function* () {
           for (const name of yield* fs.readDirectory(running.stateDir))
@@ -3622,6 +3633,7 @@ describe("RemoteAgentBridge routing", () => {
         const { messageId } = yield* first.run(
           Effect.gen(function* () {
             yield* seed(first, { inFlight: null });
+            yield* at.listed("remote-1");
             const sent = yield* send;
             yield* at.kill;
             return sent;
@@ -3694,6 +3706,7 @@ describe("RemoteAgentBridge routing", () => {
                 manager,
                 makePeerThread(manager, { pinnedAt: TEST_NOW, hasPendingApprovals: true }),
               );
+              yield* at.listed(manager);
               // The manager has it, and the worker's request is not cleared yet.
               const polling = yield* Effect.forkChild((yield* RemoteAgentBridge).pollOnce);
               yield* Deferred.await(queued);
