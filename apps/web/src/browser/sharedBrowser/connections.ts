@@ -183,6 +183,8 @@ export function useExistingSharedBrowser(threadRef: ScopedThreadRef | null): {
  */
 export function useSharedBrowserTabs(threadRef: ScopedThreadRef | null): {
   readonly tabs: SharedBrowserState["tabs"];
+  /** Access ended, so the server's saved list may not be shown either. */
+  readonly cleared: boolean;
   readonly profiles: SharedBrowserState["profiles"];
   readonly agentTabIds: ReadonlySet<string>;
 } {
@@ -194,8 +196,10 @@ export function useSharedBrowserTabs(threadRef: ScopedThreadRef | null): {
   const tabs = useSyncExternalStore(subscribe, () => {
     const state = client?.getState();
     const kind = state?.connection.kind;
-    return kind === "connected" || kind === "reconnecting" ? (state?.tabs ?? null) : null;
+    const known = kind === "connected" || kind === "reconnecting" || state?.cleared;
+    return known ? (state?.tabs ?? null) : null;
   });
+  const cleared = useSyncExternalStore(subscribe, () => client?.getState().cleared ?? false);
   const profiles = useSyncExternalStore(
     subscribe,
     () => client?.getState().profiles ?? NO_PROFILES,
@@ -208,10 +212,11 @@ export function useSharedBrowserTabs(threadRef: ScopedThreadRef | null): {
   return useMemo(
     () => ({
       tabs,
+      cleared,
       profiles,
       agentTabIds: new Set(agentTabs === "" ? [] : agentTabs.split("\n")),
     }),
-    [agentTabs, profiles, tabs],
+    [agentTabs, cleared, profiles, tabs],
   );
 }
 

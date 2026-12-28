@@ -82,6 +82,8 @@ export interface SharedBrowserState {
   readonly features: ReadonlyArray<string>;
   /** null until the first list arrives. Kept while reconnecting. */
   readonly tabs: ReadonlyArray<BrowserStreamTab> | null;
+  /** Access ended: nothing of the browser is known until a new list arrives. */
+  readonly cleared: boolean;
   readonly profiles: OwnerMessage<"tabs">["profiles"];
   readonly controlByTabId: Readonly<Record<string, SharedBrowserControl>>;
   readonly cursorByTabId: Readonly<Record<string, string>>;
@@ -146,10 +148,24 @@ const INITIAL_STATE: SharedBrowserState = {
   machine: null,
   features: [],
   tabs: null,
+  cleared: false,
   profiles: [],
   page: null,
   ...DISCONNECTED,
 };
+
+/** A tab without anything of its page. Its place in the panel says that access ended. */
+const emptied = ({ tabId, openerTabId, profileId }: BrowserStreamTab): BrowserStreamTab => ({
+  tabId,
+  openerTabId,
+  profileId,
+  url: "",
+  title: "",
+  loading: false,
+  canGoBack: false,
+  canGoForward: false,
+  loadError: null,
+});
 
 interface Attachment {
   readonly tabId: string;
@@ -483,7 +499,14 @@ export class SharedBrowserClient {
   }
 
   #end(reason: BrowserStreamCloseReason): void {
-    this.#update({ connection: { kind: "ended", reason } });
+    this.#update({
+      ...DISCONNECTED,
+      connection: { kind: "ended", reason },
+      tabs: this.#state.tabs?.map(emptied) ?? null,
+      cleared: true,
+      profiles: [],
+      page: null,
+    });
   }
 
   #retryLater(kind: "reconnecting" | "not-running"): void {
@@ -643,7 +666,7 @@ export class SharedBrowserClient {
     const before = this.#tabsKnown ? this.#state.tabs : null;
     this.#tabsKnown = true;
     const shown = this.#attachments.at(-1)?.tabId;
-    this.#update({ tabs, profiles });
+    this.#update({ tabs, profiles, cleared: false });
     this.#syncWatch();
     if (!before || shown === undefined) return;
     const has = (list: ReadonlyArray<BrowserStreamTab>, tabId: string) =>

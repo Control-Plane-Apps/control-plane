@@ -300,7 +300,7 @@ function SharedBrowserMiniPlayer({
           className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]"
           style={{ zIndex: PREVIEW_MINI_PLAYER_WEBVIEW_Z_INDEX }}
         >
-          {client && state ? (
+          {client && state && !state.cleared ? (
             <SharedBrowserSurface
               client={client}
               state={state}

@@ -303,7 +303,17 @@ describe("a lost connection", () => {
     expect(session.phase).toBe("stopped");
     expect(session.notice?.title).toBe(title);
     expect(session.hasPicture).toBe(false);
+    // Also no address, title or open question.
+    expect(session).toMatchObject({ tabs: [], tabId: null, tab: null, prompt: null });
     expect(waiting).toEqual([]);
+  });
+
+  it("shows the browser again when trying again is allowed", async () => {
+    const { session, closeWith } = await startPhone();
+    await closeWith("not-allowed");
+    session.retry();
+    await settle();
+    expect(session).toMatchObject({ phase: "live", tabId: SAMPLE_TAB_ID, hasPicture: true });
   });
 
   it("lets go of everything in the background and gets a new picture afterwards", async () => {

@@ -1,6 +1,8 @@
 import type { PreviewSessionSnapshot } from "@cp/contracts";
 import type { BrowserStreamTab } from "@cp/shared/browserStream";
 
+import type { ThreadPreviewState } from "~/previewStateStore";
+
 const isEmptyPage = (url: string) => url === "" || url === "about:blank";
 
 /**
@@ -40,4 +42,31 @@ export function sharedBrowserSessions(
       return [tabId, snapshot];
     }),
   );
+}
+
+/** The server's saved tabs after access ended: their places, and nothing of their pages. */
+export function withoutPages(state: ThreadPreviewState): ThreadPreviewState {
+  const sessions = Object.fromEntries(
+    Object.entries(state.sessions).map(([tabId, { threadId, viewport, profileId, updatedAt }]) => {
+      const snapshot: PreviewSessionSnapshot = {
+        threadId,
+        tabId,
+        navStatus: { _tag: "Idle" },
+        canGoBack: false,
+        canGoForward: false,
+        ...(viewport ? { viewport } : {}),
+        ...(profileId ? { profileId } : {}),
+        updatedAt,
+      };
+      return [tabId, snapshot];
+    }),
+  );
+  return {
+    ...state,
+    sessions,
+    snapshot: state.activeTabId === null ? null : (sessions[state.activeTabId] ?? null),
+    desktopOverlay: null,
+    desktopByTabId: {},
+    recentlySeenUrls: [],
+  };
 }

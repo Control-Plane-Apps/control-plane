@@ -111,6 +111,48 @@ describe("connecting", () => {
     expect(sockets).toHaveLength(1);
   });
 
+  it("forgets the picture, tabs and questions at once when access ends", async () => {
+    const { client, server, owner, attach, drawn } = start();
+    attach();
+    await settle();
+    owner.ask({ kind: "dialog", style: "alert", message: "Hello", defaultText: sensitive("") });
+    owner.offerDownload("chart.pdf", new Uint8Array(5));
+    expect(client.getState().page).not.toBeNull();
+    server.revoke(client.getState().viewerId!);
+    const gone = {
+      cleared: true,
+      page: null,
+      profiles: [],
+      prompts: [],
+      downloads: [],
+      tabs: [{ tabId, url: "", title: "" }],
+    };
+    expect(client.getState()).toMatchObject(gone);
+    expect(JSON.stringify(client.getState())).not.toMatch(/Paper Boat|boats\.example/);
+    // Trying again brings nothing back until the machine agrees.
+    client.retryNow();
+    expect(client.getState()).toMatchObject({ ...gone, connection: { kind: "connecting" } });
+    const before = drawn.length;
+    await settle();
+    expect(client.getState().cleared).toBe(false);
+    expect(client.getState().tabs?.[0]?.title).toBe("Paper Boat Club");
+    expect(drawn.length).toBeGreaterThan(before);
+  });
+
+  it("keeps the last picture and tabs while a line drops", async () => {
+    const { client, sockets, attach } = start();
+    attach();
+    await settle();
+    sockets[0]!.close(1006, "");
+    sockets[0]!.onClose(1006);
+    expect(client.getState()).toMatchObject({
+      connection: { kind: "reconnecting" },
+      cleared: false,
+      page: { tabId },
+      tabs: [{ title: "Paper Boat Club" }],
+    });
+  });
+
   it("stops when no ticket is given any more, and retries a lost line", async () => {
     const refused = start(() => Promise.reject(new SharedBrowserAccessEndedError()));
     await settle();

@@ -124,7 +124,9 @@ export function SharedBrowserView({
   const url = navStatus._tag === "Idle" ? "" : navStatus.url;
   const pageTitle = navStatus._tag === "Success" ? navStatus.title : null;
   const isUnreachable = navStatus._tag === "LoadFailed";
-  const showEmptyState = shouldShowPreviewEmptyState(snapshot);
+  // After access ended only the message is left, not even an empty page.
+  const cleared = state?.cleared ?? false;
+  const showEmptyState = !cleared && shouldShowPreviewEmptyState(snapshot);
   const viewport = snapshot?.viewport ?? FILL_PREVIEW_VIEWPORT;
   const viewportKey = `shared:${threadKey}:${tabId ?? ""}`;
   const control = tabId ? state?.controlByTabId[tabId] : undefined;
@@ -274,6 +276,8 @@ export function SharedBrowserView({
 
   const saveScreenshot = () => {
     canvasRef.current?.toBlob((image) => {
+      // Access can end while the picture is made.
+      if (client?.getState().cleared !== false) return;
       if (!image) {
         toastManager.add({ type: "error", title: "Unable to capture screenshot" });
         return;
@@ -330,7 +334,8 @@ export function SharedBrowserView({
     ? (state?.prompts ?? []).filter((prompt) => prompt.tabId === tabId)
     : [];
   const downloads = connected ? (state?.downloads ?? []) : [];
-  const pageShown = client !== null && tabId !== null && snapshot !== null && !showEmptyState;
+  const pageShown =
+    client !== null && tabId !== null && snapshot !== null && !cleared && !showEmptyState;
   const emptyState = (
     <PreviewEmptyState
       threadRef={threadRef}
@@ -441,7 +446,7 @@ export function SharedBrowserView({
             nativePictureInPicture={false}
             onNativePictureInPicture={() => undefined}
             onCapture={saveScreenshot}
-            captureDisabled={!hasPicture || isUnreachable || showEmptyState}
+            captureDisabled={!pageShown || !hasPicture || isUnreachable}
             recording={false}
             onFloat={toggleFloating}
             floating={miniPlayerTabId !== null && miniPlayerTabId === tabId}

@@ -6,7 +6,7 @@ import type { SharedBrowserControl } from "./client";
 import { connectionText, controlNote, otherInControl } from "./controlText";
 import { mayHostHere, resolveSharedBrowserMode, type SharedBrowserEnvironments } from "./mode";
 import { pageBox, viewportFor } from "./surfaceLayout";
-import { sharedBrowserSessions } from "./tabs";
+import { sharedBrowserSessions, withoutPages } from "./tabs";
 
 type ModeInput = Parameters<typeof resolveSharedBrowserMode>[0];
 const server = (capabilities: Record<string, unknown>) =>
@@ -70,6 +70,23 @@ describe("tabs from the other machine", () => {
       "LoadFailed",
       "Loading",
     ]);
+  });
+});
+
+describe("after access ended", () => {
+  it("keeps the place of the server's saved tabs without their addresses and titles", () => {
+    const navStatus = { _tag: "Success", url: "https://a.test/reset/made-up", title: "Inbox" };
+    const saved = { threadId: "thread", tabId: "tab-1", navStatus, canGoBack: true, updatedAt: "" };
+    const shown = withoutPages({
+      sessions: { "tab-1": saved },
+      snapshot: saved,
+      activeTabId: "tab-1",
+      desktopByTabId: { "tab-1": {} },
+      recentlySeenUrls: ["https://a.test/reset/made-up"],
+    } as never);
+    expect(Object.keys(shown.sessions)).toEqual(["tab-1"]);
+    expect(shown.snapshot?.navStatus).toEqual({ _tag: "Idle" });
+    expect(JSON.stringify(shown)).not.toMatch(/made-up|Inbox/);
   });
 });
 

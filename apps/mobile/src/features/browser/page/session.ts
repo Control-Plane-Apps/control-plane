@@ -360,6 +360,12 @@ export class BrowserSession {
   #stop(notice: SessionNotice): void {
     this.phase = "stopped";
     this.notice = notice;
+    // Nothing of the browser stays on this device: no address, no title.
+    this.tabs = [];
+    this.tabId = null;
+    this.agentAt = null;
+    this.#openedTab = null;
+    this.#opening = null;
     this.#host.changed();
   }
 

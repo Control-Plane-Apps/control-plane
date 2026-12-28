@@ -5,7 +5,7 @@ import type { DesktopPreviewOverlay, ThreadPreviewState } from "~/previewStateSt
 
 import { useSharedBrowserTabs } from "./connections";
 import { useSharedBrowserEnvironment } from "./mode";
-import { sharedBrowserSessions } from "./tabs";
+import { sharedBrowserSessions, withoutPages } from "./tabs";
 
 const AGENT_AT_WORK: DesktopPreviewOverlay = {
   hasWebContents: false,
@@ -32,10 +32,11 @@ export function useShownPreviewState(
 ): ThreadPreviewState {
   const { mode } = useSharedBrowserEnvironment(threadRef?.environmentId);
   const sharedThreadRef = mode === "shared" ? threadRef : null;
-  const { tabs, agentTabIds } = useSharedBrowserTabs(sharedThreadRef);
+  const { tabs, cleared, agentTabIds } = useSharedBrowserTabs(sharedThreadRef);
   const threadId = sharedThreadRef?.threadId;
   return useMemo(() => {
-    if (threadId === undefined || tabs === null) return previewState;
+    if (threadId === undefined) return previewState;
+    if (tabs === null) return cleared ? withoutPages(previewState) : previewState;
     const sessions = sharedBrowserSessions(threadId, tabs, previewState.sessions);
     const activeTabId =
       previewState.activeTabId !== null && sessions[previewState.activeTabId]
@@ -48,5 +49,5 @@ export function useShownPreviewState(
       snapshot: activeTabId === null ? null : (sessions[activeTabId] ?? null),
       desktopByTabId: Object.fromEntries([...agentTabIds].map((tabId) => [tabId, AGENT_AT_WORK])),
     };
-  }, [agentTabIds, previewState, tabs, threadId]);
+  }, [agentTabIds, cleared, previewState, tabs, threadId]);
 }

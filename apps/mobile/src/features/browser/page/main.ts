@@ -964,6 +964,11 @@ function render(): void {
     if (!session) return;
     if (!session.hasPicture) forgetPicture();
     if (session.phase !== "live") keyboard.close();
+    if (session.phase === "stopped") {
+      // Copied text and an address being edited go too.
+      sheet = null;
+      if (bar.firstChild !== backButton) bar.replaceChildren(...mainBar);
+    }
     renderStrip(session);
     renderOverlay(session);
     renderBar(session);
