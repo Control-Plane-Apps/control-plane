@@ -47,7 +47,7 @@ import {
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
 const decodeCommand = Schema.decodeUnknownSync(
-  Schema.fromJsonString(Schema.Struct({ command: Schema.Struct({ commandId: Schema.String }) })),
+  Schema.fromJsonString(Schema.Struct({ commandId: Schema.String })),
 );
 const LINK_DELAY_MS = 750;
 const CHUNK_MS = 500;
@@ -146,7 +146,7 @@ const slowLink = <A, E>(
             }),
           );
         if (request.method === "POST" && request.body._tag === "Uint8Array") {
-          const { command } = decodeCommand(new TextDecoder().decode(request.body.body));
+          const command = decodeCommand(new TextDecoder().decode(request.body.body));
           if (!peer.took.includes(command.commandId)) peer.took.push(command.commandId);
           return answer(encodeJson({ sequence: peer.took.length }));
         }
