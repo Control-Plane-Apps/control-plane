@@ -5778,7 +5778,7 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
         readonly lists: () => number;
         /** The next list read fails, as a busy database would. */
         readonly failNextList: () => void;
-      }) => Effect.Effect<A, E, RemoteAgentBridge>,
+      }) => Effect.Effect<A, E, RemoteAgentBridge | RemoteAgents>,
       options: HarnessOptions = {},
     ) =>
       Effect.gen(function* () {
