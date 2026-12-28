@@ -8,12 +8,13 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import { emptyTaskSyncState } from "@cp/shared/taskSync/engine";
-import { type Task, type TaskIntent } from "@cp/contracts";
+import { CommandId, TaskId, type Task, type TaskIntent } from "@cp/contracts";
 import { describe, vi } from "vite-plus/test";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../orchestration/ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
@@ -24,7 +25,12 @@ import { upsertTaskIntentRow, upsertTaskRow } from "../persistence/ProjectionTas
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as TaskSync from "./TaskSyncService.ts";
 
-const feed = vi.hoisted(() => ({ onlyFirstPage: false }));
+const feed = vi.hoisted(() => ({
+  onlyFirstPage: false,
+  /** Repeats every so many days; Control Plane stores 365 at most. */
+  repeatEvery: null as number | null,
+  sent: [] as string[],
+}));
 vi.mock("./config.ts", () => ({ readTaskSyncConfig: () => ({}) }));
 vi.mock("@cp/shared/taskSync/cloudClient", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@cp/shared/taskSync/cloudClient")>()),
@@ -33,6 +39,10 @@ vi.mock("@cp/shared/taskSync/cloudClient", async (importOriginal) => ({
     verify: async () => ({ email: "test@example.com", token: "test" }),
     subscription: async () => ({ status: "active" }),
     revoke: async () => undefined,
+    push: async (_token: string, batch: { tasks: ReadonlyArray<Record<string, unknown>> }) => {
+      feed.sent.push(...batch.tasks.map((task) => `${task.id}: ${task.title}`));
+      return {};
+    },
     changes: async (_token: string, since: number) => {
       if (feed.onlyFirstPage && since > 0) {
         return { nextSince: since, hasMore: false, tasks: [], periods: [], memberships: [] };
@@ -51,12 +61,13 @@ vi.mock("@cp/shared/taskSync/cloudClient", async (importOriginal) => ({
             title: "item",
             notes: null,
             status: "todo",
-            scheduledDate: null,
+            scheduledDate: feed.repeatEvery === null ? null : "2026-11-14",
             completedAt: null,
             sortOrder: 0,
             isTemplate: false,
             templateId: null,
-            recurrence: null,
+            recurrence:
+              feed.repeatEvery === null ? null : { frequency: "daily", interval: feed.repeatEvery },
             createdAt: initial,
             updatedAt: [initial, deleted, initial, deleted, restored][since],
             deletedAt: since === 1 ? deleted : null,
@@ -125,6 +136,36 @@ it.effect("shows a pulled task after the database refused it the first time", ()
     expect(yield* tasks).toHaveLength(1);
   }).pipe(
     Effect.ensuring(Effect.sync(() => void (feed.onlyFirstPage = false))),
+    Effect.provide(testLayer),
+  ),
+);
+
+it.effect("still sends local tasks when a cloud task can never be stored here", () =>
+  Effect.gen(function* () {
+    Object.assign(feed, { onlyFirstPage: true, repeatEvery: 400, sent: [] });
+    const sync = yield* TaskSync.TaskSyncService;
+    const orchestration = yield* OrchestrationEngineService;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    yield* sync.setPreview(true);
+    yield* orchestration.dispatch({
+      type: "task.create",
+      commandId: CommandId.make("create-mine"),
+      taskId: TaskId.make("mine"),
+      title: "only here",
+      home: { kind: "backlog", horizon: null },
+      createdAt: "2026-11-01T12:00:00.000Z",
+    });
+    expect((yield* sync.verify("test@example.com", "123456")).state).toBe("error");
+    expect(feed.sent).toEqual(["mine: only here"]);
+    // It stays an error, and nothing is sent twice.
+    expect((yield* sync.syncNow).state).toBe("error");
+    expect(feed.sent).toEqual(["mine: only here"]);
+    const tasks = (yield* snapshots.getCommandReadModel()).tasks ?? [];
+    expect(tasks.map((task) => task.id)).toEqual(["mine"]);
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => void Object.assign(feed, { onlyFirstPage: false, repeatEvery: null })),
+    ),
     Effect.provide(testLayer),
   ),
 );

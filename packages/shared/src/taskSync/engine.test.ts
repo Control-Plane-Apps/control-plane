@@ -917,6 +917,7 @@ interface Disk {
   writes: number;
   token: string | null;
   tasks: Task[];
+  intents?: TaskIntent[];
 }
 
 const emptyDisk = (tasks: Task[] = []): Disk => ({ file: null, writes: 0, token: null, tasks });
@@ -948,7 +949,7 @@ function launch(
       const gone = new Set([...changes.removedTaskIds, ...changes.tasks.map((t) => t.id)]);
       disk.tasks = [...disk.tasks.filter((t) => !gone.has(t.id)), ...changes.tasks];
     },
-    readLocal: async () => ({ tasks: disk.tasks, intents: [] }),
+    readLocal: async () => ({ tasks: disk.tasks, intents: disk.intents ?? [] }),
     deviceName: "Test Mac",
     now: () => new Date((deviceClock += 1000)),
     newId: () => `device-${(deviceIds += 1)}`,
@@ -1199,6 +1200,83 @@ describe("TaskSyncEngine on a bad connection", () => {
       expect(saved(each).applyPending).toBeUndefined();
     }
     expect((await engine.status()).state).toBe("synced");
+  });
+
+  it("sends an edit made after the first pull could not be stored", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1", title: "newer in the cloud", scheduledDate: "2026-11-13" });
+    // Signed in again: t1 is still here from last time, "mine" never went up.
+    const disk = emptyDisk([localTask("t1", { title: "older here" }), inWeek("mine")]);
+    let failing = true;
+    const engine = launch(cloud, disk, () => {
+      if (failing) throw new Error("database is locked");
+    });
+    await engine.verify("fixture@example.invalid", "123456");
+    expect((await engine.status()).state).toBe("error");
+    expect(saved(disk)).toMatchObject({ initialMergeDone: true, applyPending: true });
+    expect(cloud.tasks.get("t1")?.title).toBe("newer in the cloud");
+    expect(cloud.pushes.flatMap((b) => b.tasks.map((t) => t.id))).toEqual(["mine"]);
+
+    await edit(engine, disk, localTask("t1", { title: "edited" }));
+    failing = false;
+    await engine.sync();
+    expect((await engine.status()).state).toBe("synced");
+    expect(saved(disk).applyPending).toBeUndefined();
+    expect(cloud.tasks.get("t1")?.title).toBe("edited");
+    expect(cloud.pushes.flatMap((b) => b.tasks.map((t) => t.id))).toEqual(["mine", "t1"]);
+    expect(cloud.memberships.size).toBe(1);
+    expect(disk.tasks.map((t) => [t.id, t.title]).sort()).toEqual([
+      ["mine", "mine"],
+      ["t1", "edited"],
+    ]);
+  });
+
+  it("keeps the cloud's week intent when the first pull could not be stored", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedPeriod("this-week", "week", "2026-11-09", "2026-11-15", { focus: "newer" });
+    const disk = emptyDisk([
+      localTask("mine", {
+        home: { kind: "period", horizon: "week", startsOn: "2026-11-16", endsOn: "2026-11-22" },
+      } as Partial<Task>),
+    ]);
+    disk.intents = [
+      { horizon: "week", startsOn: "2026-11-09", text: "older", updatedAt: T0 },
+      { horizon: "week", startsOn: "2026-11-16", text: "only here", updatedAt: T0 },
+    ] as TaskIntent[];
+    const engine = launch(cloud, disk, () => {
+      throw new Error("database is locked");
+    });
+    await engine.verify("fixture@example.invalid", "123456");
+    expect([...cloud.periods.values()].map((p) => [p.startsOn, p.focus])).toEqual([
+      ["2026-11-09", "newer"],
+      ["2026-11-16", "only here"],
+    ]);
+  });
+
+  it("sends local tasks once when the app stops between a failed store and their upload", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1", scheduledDate: "2026-11-13" });
+    const disk = emptyDisk([inWeek("mine")]);
+    const refuse = () => {
+      throw new Error("database is locked");
+    };
+    // Stopped before the merge was saved: only the pulled rows are on disk.
+    const stopped = launch(cloud, disk, () => new Promise<void>(() => undefined));
+    void stopped.verify("fixture@example.invalid", "123456");
+    await vi.waitFor(() => expect(disk.file !== null && saved(disk).applyPending).toBe(true));
+    expect(saved(disk).initialMergeDone).toBeUndefined();
+
+    // Restarted, the store fails again and the upload's answer is lost.
+    loseNextPushAnswer(cloud);
+    await launch(cloud, disk, refuse).sync();
+    expect(saved(disk)).toMatchObject({ initialMergeDone: true, applyPending: true });
+    const restarted = launch(cloud, disk);
+    await restarted.sync();
+    expect((await restarted.status()).state).toBe("synced");
+    expect(saved(disk).outbox).toEqual({ tasks: {}, periods: {}, memberships: {} });
+    expect([...cloud.tasks.keys()].sort()).toEqual(["mine", "t1"]);
+    expect([cloud.periods.size, cloud.memberships.size]).toEqual([1, 1]);
+    expect(disk.tasks.map((t) => t.id).sort()).toEqual(["mine", "t1"]);
   });
 
   it("applies a rolled commitment again after the task list could not store it", async () => {

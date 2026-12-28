@@ -602,7 +602,18 @@ export class TaskSyncEngine {
     const requeued = this.requeueLostFocus(state, pulledPeriodIds);
     if (unsaved) await this.save();
     if (state.applyPending === true) {
-      await this.applyMirror();
+      try {
+        await this.applyMirror();
+      } catch (error) {
+        // The records stay marked for the next sync. Finish the first merge
+        // anyway: until then edits made here are not queued, and one cloud
+        // record that never stores would hold back everything local.
+        if (state.initialMergeDone !== true && this.state === state) {
+          await this.uploadLocalOnly();
+          await this.push(token);
+        }
+        throw error;
+      }
       this.appliedSinceNotify = true;
     }
     return requeued;
@@ -751,15 +762,26 @@ export class TaskSyncEngine {
     };
   }
 
-  /** After the first pull: tasks that exist only here go up to the account. */
+  /**
+   * After the first pull: tasks that exist only here go up to the account.
+   * Where the cloud has a record it wins, also when it could not be stored
+   * here yet and the local list still shows an older one.
+   */
   private async uploadLocalOnly(): Promise<void> {
     const state = await this.load();
     const local = await this.deps.readLocal();
+    // Read before the tasks below add periods of their own.
+    const unstoredPeriods = new Set(
+      state.applyPending === true
+        ? Object.values(state.mirror.periods).map((p) => `${p.horizon}:${p.startsOn}`)
+        : [],
+    );
     for (const task of local.tasks) {
       if (isProposedTask(task) || state.mirror.tasks[task.id] !== undefined) continue;
       await this.recordLocalTask(task, local.tasks, false);
     }
     for (const intent of local.intents) {
+      if (unstoredPeriods.has(`${intent.horizon}:${intent.startsOn}`)) continue;
       await this.recordLocalIntent(intent.horizon, intent.startsOn, intent.text, false);
     }
     // Saved together with the queued uploads: edits made after a restart must
