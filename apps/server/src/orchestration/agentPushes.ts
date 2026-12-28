@@ -213,7 +213,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     Result: OwedResultRow,
     execute: ({ projectId, foldedSince, putAside }) => sql`
       -- Rule out reported, stopped and busy requests by key first. Few remain,
-      -- and only their threads' dropped messages are read below.
+      -- and only their threads' dropped and joined messages are read below.
       WITH unreported AS MATERIALIZED (
         SELECT m.rowid AS id, m.thread_id
         FROM projection_thread_messages m
@@ -245,6 +245,14 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         SELECT d.thread_id, json_extract(d.payload_json, '$.messageId') AS message_id
         FROM projection_thread_activities d
         WHERE d.thread_id IN (SELECT thread_id FROM unreported) AND d.kind = 'agent-send.dropped'
+      ),
+      -- Requests that joined a turn that has ended. Read once, for the same reason.
+      joined AS MATERIALIZED (
+        SELECT j.thread_id, json_extract(j.payload_json, '$.requestId') AS message_id
+        FROM projection_thread_activities j
+        JOIN projection_turns t ON t.thread_id = j.thread_id AND t.turn_id = j.turn_id
+        WHERE j.thread_id IN (SELECT thread_id FROM unreported) AND j.kind = ${REQUEST_JOINED_KIND}
+          AND t.state IN ('completed', 'error', 'interrupted')
       )
       SELECT m.thread_id AS "agentThreadId", m.message_id AS "requestId",
              json_extract(m.source_json, '$.replyTo') AS "replyTo",
@@ -265,8 +273,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
               AND t.turn_id IS NOT NULL AND t.state IN ('completed', 'error', 'interrupted')
           )
           OR EXISTS (
-            SELECT 1 FROM ${joinedTurn(sql, sql`m.thread_id`, sql`m.message_id`)}
-              AND t.state IN ('completed', 'error', 'interrupted')
+            SELECT 1 FROM joined
+            WHERE joined.thread_id = m.thread_id AND joined.message_id = m.message_id
           )
           OR EXISTS (
             SELECT 1 FROM projection_thread_activities f

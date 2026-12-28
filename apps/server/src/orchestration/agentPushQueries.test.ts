@@ -107,7 +107,7 @@ const planOf = Effect.fn("planOf")(function* <A, E>(query: Effect.Effect<A, E>) 
   return rows.map((row) => row.detail);
 });
 
-it.effect("owed results read each dropped message once, and scan no table", () =>
+it.effect("owed results read each dropped and joined message once, and scan no table", () =>
   Effect.gen(function* () {
     yield* prepare;
     const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
@@ -121,6 +121,11 @@ it.effect("owed results read each dropped message once, and scan no table", () =
     assert.strictEqual(times("MATERIALIZE dropped"), 1);
     assert.strictEqual(
       times("SEARCH d USING INDEX idx_projection_thread_activities_thread_kind"),
+      1,
+    );
+    assert.strictEqual(times("MATERIALIZE joined"), 1);
+    assert.strictEqual(
+      times("SEARCH j USING INDEX idx_projection_thread_activities_thread_kind"),
       1,
     );
     const scans = plan.filter((line) => line.startsWith("SCAN"));
