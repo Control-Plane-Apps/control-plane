@@ -338,6 +338,7 @@ describe("ledger sync", () => {
   };
 
   it("keeps a hand edit made while it settles", async () => {
+    await syncRound();
     await save(mac, "edited");
     const file = NodePath.join(pc.rootDir, "global", "edited.md");
     beforeSettling(pc, () => NodeFSP.appendFile(file, "By hand\n"));
@@ -353,6 +354,7 @@ describe("ledger sync", () => {
   });
 
   it("leaves a commit made while it settles, and settles in the next round", async () => {
+    await syncRound();
     await save(mac, "from-mac");
     beforeSettling(pc, async (git) => {
       await git(["commit", "-q", "--allow-empty", "-m", "someone else"]);
