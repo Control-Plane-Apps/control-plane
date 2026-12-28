@@ -38,6 +38,8 @@ export interface OwnerEndpoint {
 export interface OwnerConnectionOptions {
   /** Null while there is no server that can share a browser. */
   readonly endpoint: () => Promise<OwnerEndpoint | null>;
+  /** Asks the server about a session it turned away. `endpoint` then gives a new one if it can. */
+  readonly recheck: (token: string) => Promise<void>;
   readonly open: (endpoint: OwnerEndpoint, events: OwnerSocketEvents) => OwnerSocket;
   readonly owner: Pick<BrowserOwner, "message" | "piece" | "disconnected">;
   readonly appVersion: string;
@@ -66,6 +68,8 @@ export const createOwnerConnection = (options: OwnerConnectionOptions) => {
   let silenceTimer: ReturnType<typeof setTimeout> | undefined;
   let connectedAt = 0;
   let refusedToken: string | null = null;
+  /** To ask about before the next attempt. A sign-in that is turned away has no reason. */
+  let doubtedToken: string | null = null;
   /** Another copy of the app took over. It stays that way until this one is used. */
   let replaced = false;
 
@@ -99,6 +103,7 @@ export const createOwnerConnection = (options: OwnerConnectionOptions) => {
 
   const closed = (code: number, token: string) => {
     if (welcomed && performance.now() - connectedAt > STEADY_MS) pause = FIRST_PAUSE_MS;
+    if (!welcomed) doubtedToken = token;
     drop();
     switch (closeReasonOf(code)) {
       case "owner-replaced":
@@ -107,6 +112,7 @@ export const createOwnerConnection = (options: OwnerConnectionOptions) => {
       case "revoked":
       case "not-allowed":
         refusedToken = token;
+        doubtedToken = token;
         return retryAfter(RARE_PAUSE_MS);
       case "client-too-old":
       case "server-too-old":
@@ -145,6 +151,7 @@ export const createOwnerConnection = (options: OwnerConnectionOptions) => {
     const mine = (attempt += 1);
     let endpoint: OwnerEndpoint | null;
     try {
+      if (doubtedToken !== null) await options.recheck(doubtedToken);
       endpoint = await options.endpoint();
     } catch {
       // Not started yet, or restarting.
@@ -154,6 +161,7 @@ export const createOwnerConnection = (options: OwnerConnectionOptions) => {
     if (mine !== attempt || !running) return;
     if (endpoint === null || endpoint.token === refusedToken) return retryAfter(RARE_PAUSE_MS);
     const { environmentId, token } = endpoint;
+    doubtedToken = null;
     listenForSilence();
     try {
       const opened = options.open(endpoint, {

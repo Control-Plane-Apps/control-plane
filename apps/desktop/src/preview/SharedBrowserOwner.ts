@@ -144,6 +144,7 @@ export const make = Effect.gen(function* () {
       const token = await run(auth.getBearerToken);
       return { environmentId: sharing, httpBaseUrl: httpBaseUrl.href, token };
     },
+    recheck: (token) => run(auth.recheckToken(token)),
     open: (endpoint, events) => openOwnerSocket(BROWSER_STREAM_PATH, endpoint, events),
     connected: (id) => {
       environmentId = EnvironmentId.make(id);

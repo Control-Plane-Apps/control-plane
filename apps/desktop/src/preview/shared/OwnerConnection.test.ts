@@ -29,8 +29,10 @@ const setup = () => {
     httpBaseUrl: "http://127.0.0.1:1",
     token,
   }));
+  const recheck = vi.fn(async (_token: string) => {});
   const connection = createOwnerConnection({
     endpoint,
+    recheck,
     open: (at, events) => {
       const socket = { endpoint: at, events, send: vi.fn(), close: vi.fn() };
       sockets.push(socket);
@@ -54,6 +56,7 @@ const setup = () => {
     owner,
     connected,
     endpoint,
+    recheck,
     latest,
     start,
     renew: () => (token = "made-up-token-2"),
@@ -147,6 +150,24 @@ describe("the connection to this machine's server", () => {
       ]);
     },
   );
+
+  it("asks about a session that was refused, slowly, and goes on with the new one", async () => {
+    const { start, sockets, latest, renew, recheck, connection } = setup();
+    await start();
+    recheck.mockImplementationOnce(async () => void renew());
+    latest().events.closed(code("revoked"));
+    await wait(59_000);
+    expect(recheck).not.toHaveBeenCalled();
+    await wait(1_000);
+    expect(recheck.mock.calls).toEqual([["made-up-token-1"]]);
+    expect(latest().endpoint.token).toBe("made-up-token-2");
+    // Turned away before the first message: no reason is given for that.
+    latest().events.closed(1006);
+    await wait(1_000);
+    expect(recheck.mock.calls).toEqual([["made-up-token-1"], ["made-up-token-2"]]);
+    expect(sockets).toHaveLength(3);
+    connection.stop();
+  });
 
   it("gives up a silent connection and ignores what still comes from it", async () => {
     const { start, sockets, latest, owner } = setup();

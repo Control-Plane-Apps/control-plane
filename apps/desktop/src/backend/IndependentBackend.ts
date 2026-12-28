@@ -431,6 +431,25 @@ export const makeIndependentInstance = Effect.fn("desktop.independent.instance")
         updating = false;
       }),
     ),
+    renewCredential: mutex.withPermits(1)(
+      Effect.gen(function* () {
+        const active = current;
+        if (!active || !healthy()) return false;
+        const { generation, lease } = active.session;
+        const next = yield* Effect.tryPromise(() => request(launch.root, "renew", lease)).pipe(
+          Effect.option,
+        );
+        if (Option.isNone(next) || next.value.generation !== generation) return false;
+        const { credential } = next.value;
+        if (!credential || current !== active) return false;
+        const { config } = active;
+        active.config = {
+          ...config,
+          bootstrap: { ...config.bootstrap, desktopBootstrapToken: credential },
+        };
+        return true;
+      }),
+    ),
     currentConfig: Effect.sync(() => Option.fromNullishOr(healthy() ? current?.config : undefined)),
     snapshot: Effect.sync(() => ({
       desiredRunning: !!current || recovering,

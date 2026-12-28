@@ -67,11 +67,16 @@ it.skipIf(process.platform === "win32")(
       assert.notEqual(first.credential, second.credential);
       assert.isNull(await verifiedServerVersion(root, first));
       assert.equal(await verifiedServerVersion(root, second), "1.2.3");
+      const renewed = await contact(root, "renew", second.lease);
+      assert.equal(renewed.credential, "fixture-3");
+      assert.isUndefined(renewed.lease);
+      assert.equal(await verifiedServerVersion(root, second), "1.2.3");
+      await NodeAssert.rejects(contact(root, "renew", first.lease), /unavailable/);
       assert.equal((await contact(root, "retire", second.lease)).result, "blocked");
       assert.equal(resumes, 1);
       assert.equal(shutdowns, 0);
       assert.equal((await discoverOwner(root))?.generation, second.generation);
-      assert.equal(grants, 2);
+      assert.equal(grants, 3);
     } finally {
       control.close();
       writer.close();
@@ -195,6 +200,15 @@ it.skipIf(process.platform !== "darwin")(
             const active = yield* instance.currentConfig;
             assert.isTrue(Option.isSome(active));
             if (update === "failed-startup") return;
+            const credential = Option.map(active, (it) => it.bootstrap.desktopBootstrapToken);
+            assert.isTrue(yield* instance.renewCredential);
+            const renewed = yield* instance.currentConfig;
+            assert.isTrue(Option.isSome(renewed));
+            assert.notDeepEqual(
+              Option.map(renewed, (it) => it.bootstrap.desktopBootstrapToken),
+              credential,
+            );
+            assert.equal(launch.serverVersion?.(), "1");
             if (update) yield* instance.prepareForUpdate;
             yield* instance.stop({ preserveOwner: true });
             assert.isNull(launch.serverVersion?.());
@@ -342,7 +356,11 @@ it("shares the writer across home aliases and rejects separate userdata links", 
     await NodeFSP.mkdir(NodePath.join(home, "userdata"), { recursive: true });
     await NodeFSP.symlink(home, alias, "junction");
     await NodeFSP.mkdir(other);
-    await NodeFSP.symlink(NodePath.join(home, "userdata"), NodePath.join(other, "userdata"), "junction");
+    await NodeFSP.symlink(
+      NodePath.join(home, "userdata"),
+      NodePath.join(other, "userdata"),
+      "junction",
+    );
     const writer = acquireWriter(serviceRoot(home))!;
     try {
       assert.isUndefined(acquireWriter(serviceRoot(alias)));

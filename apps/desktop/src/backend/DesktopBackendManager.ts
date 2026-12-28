@@ -272,6 +272,8 @@ export interface DesktopBackendInstance {
     readonly preserveOwner?: boolean;
   }) => Effect.Effect<void>;
   readonly currentConfig: Effect.Effect<Option.Option<DesktopBackendStartConfig>>;
+  /** Replaces a startup credential that is too old. False when that is not possible. */
+  readonly renewCredential?: Effect.Effect<boolean>;
   readonly snapshot: Effect.Effect<DesktopBackendSnapshot>;
   // Polls desiredRunning + the instance's own ready flag until the
   // backend reports ready, or the timeout elapses. Returns true on

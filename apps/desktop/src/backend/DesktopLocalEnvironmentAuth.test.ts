@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as HttpClient from "effect/unstable/http/HttpClient";
+import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@cp/contracts";
 
@@ -86,4 +87,120 @@ describe("DesktopLocalEnvironmentAuth", () => {
       assert.strictEqual(yield* Ref.get(requestCount), 2);
     }),
   );
+
+  /** A server that takes one startup credential, and the app's backend that may renew it. */
+  const setup = (canRenew: boolean) => {
+    const server = { credential: "desktop-bootstrap-token", accepted: "", issued: 0, exchanges: 0 };
+    const attached = { current: config };
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    const answer = async (request: Request) => {
+      if (request.url.endsWith("/api/auth/session")) {
+        const authenticated = request.headers.get("authorization") === `Bearer ${server.accepted}`;
+        return json({
+          authenticated,
+          auth: {
+            policy: "desktop-managed-local",
+            bootstrapMethods: ["desktop-bootstrap"],
+            sessionMethods: ["bearer-access-token"],
+            sessionCookieName: "made-up",
+          },
+        });
+      }
+      server.exchanges += 1;
+      const given = new URLSearchParams(await request.text()).get("subject_token");
+      if (given !== server.credential) {
+        return json(
+          {
+            _tag: "EnvironmentAuthInvalidError",
+            code: "auth_invalid",
+            reason: "invalid_credential",
+            traceId: "made-up",
+          },
+          401,
+        );
+      }
+      server.accepted = `made-up-session-${(server.issued += 1)}`;
+      return json({
+        access_token: server.accepted,
+        issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+        token_type: "Bearer",
+        expires_in: 3600,
+        scope: "orchestration:read",
+      });
+    };
+    const httpClientLayer = Layer.succeed(
+      HttpClient.HttpClient,
+      HttpClient.make((request) =>
+        HttpClientRequest.toWeb(request).pipe(
+          Effect.orDie,
+          Effect.flatMap((web) => Effect.promise(() => answer(web))),
+          Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
+        ),
+      ),
+    );
+    const renewCredential = Effect.sync(() => {
+      server.credential = "made-up-renewed";
+      attached.current = {
+        ...config,
+        bootstrap: { ...config.bootstrap, desktopBootstrapToken: server.credential },
+      };
+      return true;
+    });
+    const poolLayer = Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
+      list: Effect.succeed([
+        {
+          id: PRIMARY_LOCAL_ENVIRONMENT_ID,
+          label: Effect.succeed("made-up"),
+          currentConfig: Effect.sync(() => Option.some(attached.current)),
+          ...(canRenew ? { renewCredential } : {}),
+        },
+      ]),
+    } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
+    const layer = DesktopLocalEnvironmentAuth.layer.pipe(
+      Layer.provide(Layer.mergeAll(poolLayer, httpClientLayer)),
+    );
+    return { server, layer };
+  };
+
+  it.effect("replaces a session only once the server no longer takes it", () => {
+    const { server, layer } = setup(false);
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      const first = yield* auth.getBearerToken;
+      yield* auth.recheckToken(first);
+      assert.strictEqual(yield* auth.getBearerToken, first);
+      server.accepted = "";
+      yield* auth.recheckToken("another");
+      assert.strictEqual(yield* auth.getBearerToken, first);
+      yield* auth.recheckToken(first);
+      assert.strictEqual(yield* auth.getBearerToken, "made-up-session-2");
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("asks for a new startup credential when the first one is too old", () => {
+    const { server, layer } = setup(true);
+    server.credential = "gone";
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      const token = yield* auth.getBearerToken;
+      assert.strictEqual(token, "made-up-session-1");
+      assert.strictEqual(yield* auth.getBearerToken, token);
+      assert.strictEqual(server.exchanges, 2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("tries an old startup credential once when there is no new one", () => {
+    const { server, layer } = setup(false);
+    server.credential = "gone";
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      const error = yield* Effect.flip(auth.getBearerToken);
+      assert.strictEqual(error._tag, "DesktopLocalEnvironmentAuthSessionBootstrapError");
+      assert.strictEqual(server.exchanges, 1);
+    }).pipe(Effect.provide(layer));
+  });
 });
