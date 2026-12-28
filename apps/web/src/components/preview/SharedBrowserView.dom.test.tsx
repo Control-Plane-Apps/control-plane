@@ -20,7 +20,10 @@ vi.mock("~/browser/sharedBrowser/mode", async (original) => ({
 }));
 
 import { SharedBrowserClient } from "~/browser/sharedBrowser/client";
-import { setSharedBrowserClientFactoryForTests } from "~/browser/sharedBrowser/connections";
+import {
+  openSharedBrowserTab,
+  setSharedBrowserClientFactoryForTests,
+} from "~/browser/sharedBrowser/connections";
 import { browserMiniPlayerSource } from "~/previewMiniPlayerStore";
 import { applyPreviewServerSnapshot } from "~/previewStateStore";
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
@@ -315,5 +318,37 @@ describe("the floating player beside the panel", () => {
     await act(async () => vi.advanceTimersByTimeAsync(10));
     await act(async () => owner.close());
     expect(text()).toContain("The browser on Sample desktop is not running");
+  });
+});
+
+describe("a new tab on another machine", () => {
+  const newTab = async (threadRef: ScopedThreadRef) => {
+    let result: Awaited<ReturnType<typeof openSharedBrowserTab>> | undefined;
+    await act(async () => {
+      void openSharedBrowserTab(threadRef, null, "Desk").then((answer) => (result = answer));
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    return result;
+  };
+
+  it("opens, or gives the real reason at once", async () => {
+    const { client, owner, server, threadRef } = await open();
+    expect(await newTab(threadRef)).toEqual({ tabId: owner.tabs.at(-1)!.tabId });
+    await act(async () => server.revoke(client.getState().viewerId!));
+    expect(await newTab(threadRef)).toEqual({
+      problem:
+        "Access ended. This computer can no longer use the browser on Sample desktop. Pair it again to get access back.",
+    });
+  });
+
+  it("does not blame the app there for a line that does not answer", async () => {
+    const { threadRef } = await open(() => new Promise<FakeSocket>(() => {}));
+    expect(await newTab(threadRef)).toBeUndefined();
+    let answer: unknown;
+    await act(async () => {
+      void openSharedBrowserTab(threadRef, null, "Desk").then((result) => (answer = result));
+      await vi.advanceTimersByTimeAsync(11_000);
+    });
+    expect(answer).toEqual({ problem: "The browser on Desk did not answer. Try again." });
   });
 });

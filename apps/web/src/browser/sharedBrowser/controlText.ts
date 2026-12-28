@@ -75,6 +75,23 @@ export function connectionText(
   }
 }
 
+/** Why a new tab did not open. */
+export function newTabFailedText(connection: SharedBrowserConnection, machine: string): string {
+  switch (connection.kind) {
+    case "connected":
+      return `The browser on ${machine} did not open a tab. Try again.`;
+    case "connecting":
+    case "reconnecting":
+      return `The browser on ${machine} did not answer. Try again.`;
+    case "not-running":
+      return `The browser on ${machine} is not running.`;
+    case "ended": {
+      const { heading, detail } = endedText(connection.reason, machine);
+      return detail ? `${heading}. ${detail}` : `${heading}.`;
+    }
+  }
+}
+
 /** What to show in place of the page in the floating player. null while it shows. */
 export function floatingText(
   state: SharedBrowserState | null,

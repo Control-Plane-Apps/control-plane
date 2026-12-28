@@ -415,6 +415,7 @@ export class SharedBrowserClient {
   /** Resolves on the next working connection, and rejects when there is none soon. */
   whenConnected(timeoutMs = REQUEST_TIMEOUT_MS): Promise<void> {
     if (this.#state.connection.kind === "connected") return Promise.resolve();
+    if (this.#state.connection.kind === "ended") return Promise.reject(new Error("Not connected."));
     return new Promise((resolve, reject) => {
       const settle = (error?: Error) => {
         clearTimeout(timer);

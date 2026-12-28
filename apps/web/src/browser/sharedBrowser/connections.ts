@@ -19,6 +19,7 @@ import {
   type SharedBrowserSocket,
   type SharedBrowserState,
 } from "./client";
+import { newTabFailedText } from "./controlText";
 import { openSharedBrowserSocket } from "./socket";
 
 /** Kept this long without a user, so switching tabs or panels does not reconnect. */
@@ -220,14 +221,19 @@ export function useSharedBrowserTabs(threadRef: ScopedThreadRef | null): {
   );
 }
 
-/** Opens a tab on the thread's machine and returns its ID. */
+/** Opens a tab on the thread's machine. Says why when it could not. */
 export async function openSharedBrowserTab(
   threadRef: ScopedThreadRef,
   profileId: string | null,
-): Promise<string> {
+  /** As this app names the machine, until it introduces itself. */
+  machineLabel: string,
+): Promise<{ readonly tabId: string } | { readonly problem: string }> {
   const { client, release } = acquireSharedBrowser(threadRef);
   try {
-    return await client.openTab(null, profileId);
+    return { tabId: await client.openTab(null, profileId) };
+  } catch {
+    const { connection, machine } = client.getState();
+    return { problem: newTabFailedText(connection, machine ?? machineLabel) };
   } finally {
     release();
   }

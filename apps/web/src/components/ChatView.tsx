@@ -4748,16 +4748,20 @@ export default function ChatView(props: ChatViewProps) {
       if (!activeThreadRef) return;
       if (isSharedBrowser) {
         // The page opens on the thread's machine, never here instead.
-        void openSharedBrowserTab(activeThreadRef, profileId ?? null).then(
-          (tabId) => useRightPanelStore.getState().openBrowser(activeThreadRef, tabId),
-          () =>
+        void openSharedBrowserTab(activeThreadRef, profileId ?? null, sharedBrowser.machine).then(
+          (opened) => {
+            if ("tabId" in opened) {
+              useRightPanelStore.getState().openBrowser(activeThreadRef, opened.tabId);
+              return;
+            }
             toastManager.add(
               stackedThreadToast({
                 type: "error",
                 title: "Unable to open browser",
-                description: `The browser on ${sharedBrowser.machine} is not running.`,
+                description: opened.problem,
               }),
-            ),
+            );
+          },
         );
         return;
       }

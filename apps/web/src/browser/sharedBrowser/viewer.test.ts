@@ -3,7 +3,7 @@ import { sampleTab } from "@cp/shared/testing/browserStream";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { SharedBrowserControl } from "./client";
-import { connectionText, controlNote, otherInControl } from "./controlText";
+import { connectionText, controlNote, newTabFailedText, otherInControl } from "./controlText";
 import { mayHostHere, resolveSharedBrowserMode, type SharedBrowserEnvironments } from "./mode";
 import { pageBox, viewportFor } from "./surfaceLayout";
 import { sharedBrowserSessions, withoutPages } from "./tabs";
@@ -70,6 +70,19 @@ describe("tabs from the other machine", () => {
       "LoadFailed",
       "Loading",
     ]);
+  });
+});
+
+describe("why a new tab did not open", () => {
+  it("follows the connection", () => {
+    const text = (connection: Parameters<typeof newTabFailedText>[0]) =>
+      newTabFailedText(connection, "Desk");
+    expect(text({ kind: "not-running" })).toBe("The browser on Desk is not running.");
+    expect(text({ kind: "reconnecting" })).toBe("The browser on Desk did not answer. Try again.");
+    expect(text({ kind: "connected" })).toBe("The browser on Desk did not open a tab. Try again.");
+    expect(text({ kind: "ended", reason: "too-many-viewers" })).toBe(
+      "Too many devices are watching. Close this browser on another device, then try again.",
+    );
   });
 });
 
