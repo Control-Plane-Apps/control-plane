@@ -4,6 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ApprovalRequestId,
+  ClaudeSettings,
   CodexSettings,
   ProviderDriverKind,
   type OrchestrationEvent,
@@ -41,6 +42,11 @@ import { ProviderSessionDirectoryLive } from "../src/provider/Layers/ProviderSes
 import { ServerSettingsService } from "../src/serverSettings.ts";
 import * as StorageCleanup from "../src/storageCleanup.ts";
 import { makeProviderServiceLive } from "../src/provider/Layers/ProviderService.ts";
+import {
+  makeClaudeAdapter,
+  type ClaudeAdapterLiveOptions,
+} from "../src/provider/Layers/ClaudeAdapter.ts";
+import { SYNTHETIC_CLAUDE_MODEL_CATALOG } from "../src/provider/ClaudeModelCatalog.testFixtures.ts";
 import { makeCodexAdapter } from "../src/provider/Layers/CodexAdapter.ts";
 import {
   NoOpProviderEventLoggers,
@@ -97,6 +103,7 @@ import { PushNotifier } from "../src/push/PushNotifier.ts";
 import { DatabaseRetention } from "../src/persistence/DatabaseRetention.ts";
 import * as PullRequestService from "../src/pullRequest/PullRequestService.ts";
 
+const decodeClaudeSettings = Schema.decodeEffect(ClaudeSettings);
 const decodeCodexSettings = Schema.decodeEffect(CodexSettings);
 
 function runGit(cwd: string, args: ReadonlyArray<string>) {
@@ -240,6 +247,8 @@ export interface OrchestrationIntegrationHarness {
 interface MakeOrchestrationIntegrationHarnessOptions {
   readonly provider?: ProviderDriverKind;
   readonly realCodex?: boolean;
+  /** Runs the real Claude adapter on this stand-in for the SDK's query(). */
+  readonly claudeQuery?: NonNullable<ClaudeAdapterLiveOptions["createQuery"]>;
   /** Tracer for every fiber the harness runtime runs, including reactors. */
   readonly tracer?: Tracer.Tracer;
 }
@@ -253,11 +262,13 @@ export const makeOrchestrationIntegrationHarness = (
 
     const provider = options?.provider ?? ProviderDriverKind.make("codex");
     const useRealCodex = options?.realCodex === true;
-    const adapterHarness = useRealCodex
-      ? null
-      : yield* makeTestProviderAdapterHarness({
-          provider,
-        });
+    const claudeQuery = options?.claudeQuery;
+    const adapterHarness =
+      useRealCodex || claudeQuery
+        ? null
+        : yield* makeTestProviderAdapterHarness({
+            provider,
+          });
     const fakeRegistry = adapterHarness
       ? Layer.succeed(
           ProviderAdapterRegistry,
@@ -298,6 +309,21 @@ export const makeOrchestrationIntegrationHarness = (
       Layer.provideMerge(NodeServices.layer),
       Layer.provideMerge(providerSessionDirectoryLayer),
     );
+    const claudeRegistry = Layer.effect(
+      ProviderAdapterRegistry,
+      Effect.gen(function* () {
+        const adapter = yield* makeClaudeAdapter(yield* decodeClaudeSettings({}), {
+          createQuery: claudeQuery!,
+          environment: { HOME: rootDir },
+          modelCatalog: Effect.succeed(SYNTHETIC_CLAUDE_MODEL_CATALOG),
+        });
+        return makeAdapterRegistryMock({ [ProviderDriverKind.make("claudeAgent")]: adapter });
+      }),
+    ).pipe(
+      Layer.provideMerge(ServerSettingsService.layerTest()),
+      Layer.provideMerge(ServerConfig.layerTest(workspaceDir, rootDir)),
+      Layer.provideMerge(NodeServices.layer),
+    );
     const providerEventLoggersLayer = Layer.succeed(ProviderEventLoggers, NoOpProviderEventLoggers);
     const providerLayer = useRealCodex
       ? makeProviderServiceLive().pipe(
@@ -308,7 +334,7 @@ export const makeOrchestrationIntegrationHarness = (
         )
       : makeProviderServiceLive().pipe(
           Layer.provide(providerSessionDirectoryLayer),
-          Layer.provide(fakeRegistry!),
+          Layer.provide(fakeRegistry ?? claudeRegistry),
           Layer.provide(AnalyticsService.layerTest),
           Layer.provide(providerEventLoggersLayer),
         );
