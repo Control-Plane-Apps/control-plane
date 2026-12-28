@@ -329,6 +329,14 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   release on purpose: a server that finds `linked_agent_store.active` set uses the database, so going back
   one version from the release that switches over loses nothing. Only the import transaction sets it. Never
   clear it by hand or rename `remote-agents.before-database.json` back, because both revive an old list.
+- **While the database is in charge**, `remote-agents.json` is only a copy for older releases
+  (`linkedAgentCopies.ts`). An older release sends every waiting message it finds as soon as it starts. So
+  a running server's copy leaves waiting messages out and puts open agents on hold, and only a normal quit
+  writes a full one. A save returns only once the copy has it when an older release would otherwise repeat
+  or lose something (`urgentChange` in `linkedAgentCopy.ts`). Callers may rely on that before they send.
+- **Our own copies carry a `copy` field that older releases drop when they save.** A file without it was
+  changed by an older release and is merged. A new field on `RemoteAgentRecord` must be added to the lists
+  in `linkedAgentMerge.ts`, or a file saved by a release that does not know it looks like an edit.
 
 ## Failure modes
 

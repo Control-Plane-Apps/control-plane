@@ -474,3 +474,16 @@ Checklist:
 - Build fails with signing error:
   - Retry with secrets removed to confirm unsigned path still works.
   - Re-check certificate/profile names and tenant/client credentials.
+
+## Going back to an older server version
+
+This matters once a server keeps its linked agents in the database (`linked_agent_store.active` is 1).
+Then `remote-agents.json` is a copy for older versions.
+
+- **After a normal quit** the copy is complete. Install the older version and start it.
+- **After a crash or a kill** the copy puts open agents on hold and leaves out waiting messages. With the
+  server stopped, run the newer version's `linked-agents-file --offline` command first (add `--base-dir`
+  for another data folder). It writes everything into the file.
+- **After restoring `state.sqlite` from a backup by hand**, move `remote-agents.json` out of the state
+  folder before the start. Otherwise changes that only the file has can come back: those an older
+  version saved, and everything if the backup is from before the switch.
