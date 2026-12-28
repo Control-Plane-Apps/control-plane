@@ -11,7 +11,9 @@ export const serviceProtocol = 1;
 export function serviceRoot(home: string) {
   // Whole-home aliases share the lock and socket. A separately linked userdata
   // could give the same database two independent writers and approval roots.
-  if (NodeFS.lstatSync(NodePath.join(home, "userdata"), { throwIfNoEntry: false })?.isSymbolicLink())
+  if (
+    NodeFS.lstatSync(NodePath.join(home, "userdata"), { throwIfNoEntry: false })?.isSymbolicLink()
+  )
     throw Error("Desktop service requires a single home for userdata and writer ownership");
   return NodePath.join(home, "desktop-service");
 }
@@ -60,7 +62,7 @@ export interface ServiceStatus extends BackendIdentity {
   lease?: string;
   result?: "blocked" | "stopping";
 }
-type Operation = "watch" | "status" | "reattach" | "attach" | "quit" | "retire";
+type Operation = "renew" | "watch" | "status" | "reattach" | "attach" | "quit" | "retire";
 const random = () => NodeCrypto.randomBytes(32).toString("hex");
 const mac = (key: Buffer, value: string) =>
   NodeCrypto.createHmac("sha256", key).update(value).digest("hex");
@@ -231,6 +233,15 @@ export async function serveControl(
     // A competing desktop's explicit attachment always takes precedence.
     if (op === "reattach" && (owner !== generation || lease)) {
       reply(409);
+      return;
+    }
+    // A desktop that stays open outlives its startup credential. The lease stays as it is.
+    if (op === "renew" && lease && owner === lease) {
+      try {
+        reply(200, { credential: hooks.credential() });
+      } catch {
+        reply(503);
+      }
       return;
     }
     if (op === "attach" || op === "reattach") {
