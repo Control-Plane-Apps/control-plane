@@ -42,6 +42,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { TextGeneration } from "../textGeneration/TextGeneration.ts";
 import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import * as AgentCompletionReactor from "./AgentCompletionReactor.ts";
+import type { OrchestrationDispatchError } from "./Errors.ts";
 import { OrchestrationEngineLive } from "./Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "./Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "./Layers/ProjectionSnapshotQuery.ts";
@@ -77,7 +78,7 @@ const makeProvider = Effect.gen(function* () {
   const hooks: {
     preparing?: Effect.Effect<void>;
     /** Runs once, after a pass decided to start a result and before the engine gets it. */
-    startingResult?: Effect.Effect<void, unknown, OrchestrationEngineService>;
+    startingResult?: Effect.Effect<void, OrchestrationDispatchError, OrchestrationEngineService>;
   } = {};
   const report = (threadId: ThreadId, turnId: TurnId, type: string, payload: object) =>
     Effect.flatMap(now, (createdAt) =>
