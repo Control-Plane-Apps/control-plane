@@ -200,7 +200,8 @@ const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled"): Rem
  * Marks requests that waited through a settle as out of date. Results still
  * count, and an attempt that may have arrived needs reconciling instead. A
  * user's decision is never dropped: it wakes the agent ahead of the new message,
- * while its assignment is still the current one.
+ * while its assignment is still the current one. Messages sent since the settle
+ * are as current as the new one and keep their order.
  */
 const supersede = (
   current: RemoteAgentRecord,
@@ -208,12 +209,18 @@ const supersede = (
   settledAt: string,
 ): RemoteAgentRecord => {
   const attempted = current.queuedSends.filter((send) => send.baselineTurnId !== undefined);
-  const waiting = current.queuedSends.filter((send) => send.baselineTurnId === undefined);
+  const since = current.queuedSends.filter(
+    (send) => send.baselineTurnId === undefined && send.wakes === settledAt,
+  );
+  const waiting = current.queuedSends.filter(
+    (send) => send.baselineTurnId === undefined && send.wakes !== settledAt,
+  );
   return {
     ...current,
     queuedSends: [
       ...attempted,
       ...waiting.filter((send) => send.decision).map((send) => ({ ...send, wakes: settledAt })),
+      ...since,
       ...waiting
         .filter((send) => !send.decision)
         .map((send) =>
