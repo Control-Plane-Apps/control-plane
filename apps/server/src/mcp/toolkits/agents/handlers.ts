@@ -42,6 +42,7 @@ import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { capacityWake } from "../../../agentMachines/launchCheck.ts";
+import { withSendDeadline } from "../../../agentMachines/patientShell.ts";
 import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   RemoteAgentError,
@@ -1059,6 +1060,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
         });
         // Keep both generated and caller-supplied IDs stable across retries.
         const run = attempt.pipe(
+          // Each try after a wait for capacity gets its own time.
+          (start) => withSendDeadline(start),
           Effect.mapError((error) =>
             dispatchedTo && dispatchedTo !== LOCAL_AGENT_MACHINE && isCapacityWait(error)
               ? capacityFailure(

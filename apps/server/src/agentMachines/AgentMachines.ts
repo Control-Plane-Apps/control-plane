@@ -79,11 +79,13 @@ import {
   requirePeerIdentity,
   ANSWER_TOO_LONG,
   PATIENT_SHELL_TIMEOUT,
+  PeerRequestLimit,
   STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
   type PeerCommand,
 } from "./AgentMachineClient.ts";
+import { limitBeforeSend } from "./patientShell.ts";
 import {
   LinkRenewRefusal,
   MAX_RENEWAL_SLEEP_MS,
@@ -410,6 +412,8 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<A, PeerError> =>
     Effect.suspend(() => {
       const stallAtStart = stallMeter();
+      // A machine already known to be away gets the usual time only.
+      const mayWait = operation === "machine" && !liveness.get(machineId)?.down;
       return Effect.gen(function* () {
         const config = yield* machineConfig(machineId);
         const stored = yield* readToken(machineId);
@@ -459,6 +463,8 @@ const make = Effect.gen(function* () {
         }
         return result;
       }).pipe(
+        (request) =>
+          mayWait ? Effect.provideService(request, PeerRequestLimit, limitBeforeSend) : request,
         withHttp,
         Effect.tapError((error) =>
           Effect.flatMap(nowMs, (failedAt) => {

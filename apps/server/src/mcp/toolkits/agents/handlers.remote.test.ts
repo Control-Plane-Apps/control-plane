@@ -22,6 +22,7 @@ import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
 import { CREATE_REFUSED, PeerError } from "../../../agentMachines/AgentMachineClient.ts";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -39,6 +40,7 @@ import {
   RemoteAgentsLive,
   remoteSettlementBlocked,
 } from "../../../agentMachines/RemoteAgents.ts";
+import { limitBeforeSend } from "../../../agentMachines/patientShell.ts";
 import {
   RemoteAgentStore,
   type RemoteAgentStoreShape,
@@ -531,6 +533,25 @@ describe("cp_agent_create placement", () => {
     ])
       expect(valid({ ...request, estimate: { ...estimate, ...invalid } })).toBe(false);
   });
+
+  it.effect("gives the requests before a start the time of a sending tool", () =>
+    Effect.gen(function* () {
+      const limits: Array<number> = [];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          localCandidate(),
+          miniCandidate(),
+        ]),
+        beforeStartReceipt: Effect.map(
+          limitBeforeSend,
+          (limit) => void limits.push(Duration.toMillis(limit)),
+        ),
+      });
+      yield* h.create({ title: "Review", message: "go", machine: "mini" });
+      expect(limits).toEqual([10_000]);
+    }),
+  );
 
   const unsafe = "capacity controller: unsafe";
   const pressureRequest = {

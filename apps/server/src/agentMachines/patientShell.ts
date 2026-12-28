@@ -1,7 +1,9 @@
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
+import { PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT } from "./AgentMachineClient.ts";
 import type { AgentMachinesShape } from "./AgentMachines.ts";
 
 /** How long a call keeps asking a machine that stopped answering. */
@@ -29,6 +31,22 @@ export const sendDeadline = (budgetMs: number) =>
   Effect.gen(function* () {
     return Math.min(yield* SendDeadline, (yield* epochMs) + budgetMs);
   });
+
+/** The longest one request before a send may take over a slow link. */
+export const SLOW_LINK_LIMIT_MS = 10_000;
+
+/**
+ * How long a plain request may take now. Before a send it gets the time that the
+ * send itself does not need, so a slow link has a chance. Elsewhere it stays short.
+ */
+export const limitBeforeSend = Effect.gen(function* () {
+  const deadline = yield* SendDeadline;
+  if (deadline === Number.POSITIVE_INFINITY) return PEER_REQUEST_TIMEOUT;
+  const spare = deadline - (yield* epochMs) - Duration.toMillis(TURN_DISPATCH_TIMEOUT);
+  return Duration.millis(
+    Math.min(SLOW_LINK_LIMIT_MS, Math.max(Duration.toMillis(PEER_REQUEST_TIMEOUT), spare)),
+  );
+});
 
 /** Bounds every wait and retry in `effect` together. A tighter bound around it still holds. */
 export const withSendDeadline = <A, E, R>(

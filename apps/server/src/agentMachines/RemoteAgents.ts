@@ -274,7 +274,7 @@ const closedSince = (current: RemoteAgentRecord, seen: RemoteAgentRecord) =>
 const reopened = (record: RemoteAgentRecord): RemoteAgentRecord =>
   record.state === "settled" ? { ...record, state: "open", endedAt: null } : record;
 
-/** The longest one attempt takes: a fresh shell, then the start. */
+/** What one attempt needs at least: a fresh shell, then the start. Earlier ones may read longer. */
 const ATTEMPT_MS = Duration.toMillis(Duration.sum(PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT));
 
 const unavailable = (label: string, error: PeerError) =>

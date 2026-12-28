@@ -36,6 +36,7 @@ import * as Clock from "effect/Clock";
 import * as Layer from "effect/Layer";
 import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
 import * as Socket from "effect/unstable/socket/Socket";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -213,8 +214,17 @@ export function classifyPeerFailure(error: unknown): PeerError {
   });
 }
 
-const call = <A, E, R>(effect: Effect.Effect<A, E, R>, timeout = PEER_REQUEST_TIMEOUT) =>
-  effect.pipe(Effect.timeout(timeout), noRedirects, Effect.mapError(classifyPeerFailure));
+/** How long a plain request may take, asked anew for each one. What comes before a send can get more. */
+export const PeerRequestLimit = Context.Reference<Effect.Effect<Duration.Duration>>(
+  "cp/agentMachines/PeerRequestLimit",
+  { defaultValue: () => Effect.succeed(PEER_REQUEST_TIMEOUT) },
+);
+const requestLimit = Effect.flatten(PeerRequestLimit);
+
+const call = <A, E, R>(effect: Effect.Effect<A, E, R>, timeout?: Duration.Duration) =>
+  Effect.flatMap(timeout ? Effect.succeed(timeout) : requestLimit, (limit) =>
+    Effect.timeout(effect, limit),
+  ).pipe(noRedirects, Effect.mapError(classifyPeerFailure));
 
 const makeClient = (baseUrl: string) => HttpApiClient.make(EnvironmentHttpApi, { baseUrl });
 
@@ -469,7 +479,7 @@ export const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
 
 /**
  * The peer's shell. It grows with the number of threads, so a slow link can need
- * several seconds for it. A caller gets `PEER_REQUEST_TIMEOUT` for the whole
+ * several seconds for it. A caller gets `PeerRequestLimit` for the whole
  * answer. A `patient` one gets that long for the first bytes and between any
  * two, up to `PATIENT_SHELL_TIMEOUT` in total, so silence still ends it early.
  */
@@ -479,7 +489,7 @@ export const fetchPeerShell = (
   patient = false,
 ): Effect.Effect<OrchestrationShellSnapshot, PeerError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
-    const limitMs = Duration.toMillis(PEER_REQUEST_TIMEOUT);
+    const limitMs = Duration.toMillis(yield* requestLimit);
     const startedAt = yield* Clock.currentTimeMillis;
     let bytesAt: number | undefined;
     // Only a JSON answer is the peer's. A proxy page gets the plain limit.
@@ -727,7 +737,7 @@ export const dispatchPeerCommand = (
           );
           return { sequence };
         }),
-        command.type === "thread.turn.start" ? TURN_DISPATCH_TIMEOUT : PEER_REQUEST_TIMEOUT,
+        command.type === "thread.turn.start" ? TURN_DISPATCH_TIMEOUT : undefined,
       )
     : Effect.fail(
         new PeerError({
