@@ -134,6 +134,12 @@ const FOCUS_REPORT_MS = 120;
 const RESIZE_AFTER_MS = 300;
 const DOWNLOAD_KEPT_MS = 600_000;
 /**
+ * Downloads are saved without a question, so a page could fill the disk. These
+ * count running downloads and kept ones of a tab together with its pop-ups.
+ */
+const MAX_DOWNLOADS = 5;
+const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+/**
  * Chromium paints a page inside the window only this far beyond the visible
  * part (30%). A larger picture would repeat parts of the page.
  */
@@ -180,7 +186,17 @@ interface Tab {
   seq: number;
   /** The last `view` of an earlier run of the pictures, so it never goes back. */
   view: number;
-  readonly downloads: Map<string, { path: string; timer: ReturnType<typeof setTimeout> }>;
+  /** Running and kept downloads, by transfer. Those of pop-ups are with the page that opened them. */
+  readonly downloads: Map<string, Download>;
+}
+
+interface Download {
+  readonly tabId: string;
+  readonly path: string;
+  readonly item: Electron.DownloadItem;
+  bytes: number;
+  /** Set once it finished. */
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /**
@@ -466,55 +482,77 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     await live?.dispose();
   };
 
-  const forgetDownload = (tab: Tab, transferId: string) => {
-    const download = tab.downloads.get(transferId);
+  /** `owner` is the tab that counts the download, see `root`. */
+  const forgetDownload = (owner: Tab, transferId: string) => {
+    const download = owner.downloads.get(transferId);
     if (!download) return;
     clearTimeout(download.timer);
-    tab.downloads.delete(transferId);
+    owner.downloads.delete(transferId);
     void options.files.remove(download.path).catch(() => undefined);
   };
 
   const takeDownload = (tab: Tab, item: Electron.DownloadItem) => {
+    const owner = root(tab);
     const transferId = NodeCrypto.randomUUID();
     const name = safeFileName(item.getFilename());
-    const target = options.files.reserve(root(tab).tabId, name);
-    item.setSavePath(target);
-    let tooLarge = false;
+    const path = options.files.reserve(owner.tabId, name);
+    const download: Download = { tabId: tab.tabId, path, item, bytes: 0, timer: undefined };
+    owner.downloads.set(transferId, download);
+    let refused: "too-large" | "failed" | undefined;
     const checkSize = () => {
-      if (Math.max(item.getTotalBytes(), item.getReceivedBytes()) <= MAX_TRANSFER_BYTES) return;
-      tooLarge = true;
+      if (refused) return;
+      download.bytes = Math.max(item.getTotalBytes(), item.getReceivedBytes());
+      const together = [...owner.downloads.values()].reduce((sum, { bytes }) => sum + bytes, 0);
+      if (download.bytes > MAX_TRANSFER_BYTES) refused = "too-large";
+      else if (together > MAX_DOWNLOAD_BYTES) refused = "failed";
+      else return;
       item.cancel();
     };
     item.on("updated", checkSize);
     item.once("done", (_event, state) => {
-      if (state !== "completed" || tooLarge || !tabs.has(tab.tabId)) {
-        void options.files.remove(target).catch(() => undefined);
-        emit(tab, { type: "download-failed", reason: tooLarge ? "too-large" : "failed" });
+      checkSize();
+      if (state !== "completed" || refused || !tabs.has(tab.tabId)) {
+        forgetDownload(owner, transferId);
+        emit(tab, { type: "download-failed", reason: refused ?? "failed" });
         return;
       }
-      tab.downloads.set(transferId, {
-        path: target,
-        timer: setTimeout(() => forgetDownload(tab, transferId), DOWNLOAD_KEPT_MS),
-      });
+      download.timer = setTimeout(() => forgetDownload(owner, transferId), DOWNLOAD_KEPT_MS);
       emit(tab, {
         type: "download",
         transferId,
         name,
         mime: item.getMimeType().slice(0, 255),
         size: item.getReceivedBytes(),
-        path: target,
+        path,
       });
     });
+    try {
+      item.setSavePath(path);
+    } catch (error) {
+      forgetDownload(owner, transferId);
+      throw error;
+    }
     checkSize();
   };
 
   const watchDownloads = (session: Electron.Session) => {
     if (downloadSessions.has(session)) return;
     downloadSessions.add(session);
-    session.on("will-download", (_event, item, contents) => {
+    session.on("will-download", (event, item, contents) => {
       const tab = contents ? tabOf(contents) : undefined;
       if (!tab || !usedRemotely(tab)) return;
-      takeDownload(tab, item);
+      const refuse = () => {
+        // Without a place to save it, Electron would ask with a dialog here.
+        event.preventDefault();
+        emit(tab, { type: "download-failed", reason: "failed" });
+      };
+      if (root(tab).downloads.size >= MAX_DOWNLOADS) return refuse();
+      try {
+        takeDownload(tab, item);
+      } catch {
+        // A full disk, for example. Nothing would catch it outside this event.
+        refuse();
+      }
     });
   };
 
@@ -553,7 +591,13 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     const { watch } = tab;
     tab.watch = null;
     const pending = disconnect(tab);
-    for (const transferId of tab.downloads.keys()) forgetDownload(tab, transferId);
+    const owner = root(tab);
+    for (const [transferId, download] of owner.downloads) {
+      if (owner !== tab && download.tabId !== tab.tabId) continue;
+      // Nobody can take it any more. A running one is forgotten when it says it stopped.
+      if (download.timer === undefined) download.item.cancel();
+      else forgetDownload(owner, transferId);
+    }
     watch?.onEvent({ type: "closed" });
     await pending;
   };
@@ -696,7 +740,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     /** The file was passed on or declined. */
     finishDownload: (tabId: string, transferId: string) => {
       const tab = tabs.get(tabId);
-      if (tab) forgetDownload(tab, transferId);
+      if (tab) forgetDownload(root(tab), transferId);
     },
 
     // The rest is called by the preview manager.

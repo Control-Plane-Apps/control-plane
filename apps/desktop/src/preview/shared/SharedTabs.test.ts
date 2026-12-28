@@ -87,16 +87,19 @@ const setup = () => {
       .filter(([method]) => method === "Page.setInterceptFileChooserDialog")
       .map(([, params]) => (params as { enabled: boolean }).enabled)
       .at(-1);
-  const download = (bytes = 5) => {
+  const download = (bytes = 5, total = bytes) => {
+    const received = { bytes };
     const item = Object.assign(new NodeEvents.EventEmitter(), {
       getFilename: () => "../made up.bin",
-      getTotalBytes: () => bytes,
-      getReceivedBytes: () => bytes,
+      received,
+      refused: vi.fn(),
+      getTotalBytes: () => total,
+      getReceivedBytes: () => received.bytes,
       getMimeType: () => "application/octet-stream",
       setSavePath: vi.fn(),
       cancel: vi.fn(),
     });
-    contents.session.emit("will-download", {}, item, contents);
+    contents.session.emit("will-download", { preventDefault: item.refused }, item, contents);
     return item;
   };
   return {
@@ -280,6 +283,76 @@ describe("tabs people watch from elsewhere", () => {
     expect(events.at(-1)).toEqual({ type: "download-failed", reason: "too-large" });
     shared.noteInput("tab");
     expect(download().setSavePath).not.toHaveBeenCalled();
+  });
+
+  it("keeps only a few downloads of a tab, and takes new ones after those are gone", async () => {
+    const { shared, watcher, events, types, download } = setup();
+    await shared.watch("tab", watcher);
+    const items = Array.from({ length: 300 }, () => download());
+    expect(items.filter((item) => item.refused.mock.calls.length === 0)).toHaveLength(5);
+    expect(types().filter((type) => type === "download-failed")).toHaveLength(295);
+    for (const item of items.slice(0, 5)) item.emit("done", {}, "completed");
+    expect(download().refused).toHaveBeenCalled();
+
+    shared.finishDownload("tab", events.find((event) => event.type === "download")!.transferId);
+    const next = download();
+    expect(next.refused).not.toHaveBeenCalled();
+    next.emit("done", {}, "completed");
+    expect(types().at(-1)).toBe("download");
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(download().refused).not.toHaveBeenCalled();
+  });
+
+  it("stops the download that goes past the space of a tab, also of unknown size", async () => {
+    const { shared, watcher, events, files, download } = setup();
+    await shared.watch("tab", watcher);
+    const most = 90 * 1024 * 1024;
+    download(most).emit("done", {}, "completed");
+    download(most).emit("done", {}, "completed");
+    const growing = download(0);
+    expect(growing.cancel).not.toHaveBeenCalled();
+    growing.received.bytes = 30 * 1024 * 1024;
+    growing.emit("updated", {}, "progressing");
+    expect(growing.cancel).toHaveBeenCalledOnce();
+    growing.emit("done", {}, "cancelled");
+    expect(events.at(-1)).toEqual({ type: "download-failed", reason: "failed" });
+    expect(files.remove).toHaveBeenCalledOnce();
+    const small = download();
+    small.emit("done", {}, "completed");
+    expect(events.at(-1)).toMatchObject({ type: "download" });
+  });
+
+  it("counts downloads of pop-ups with the page that opened them", async () => {
+    const { shared, contents, watcher, download } = setup();
+    await shared.watch("tab", watcher);
+    const popup = makePopup(2);
+    shared.popupOpened("tab", popup as never);
+    for (let count = 0; count < 5; count += 1) download();
+    const refused = vi.fn();
+    const item = { getFilename: () => "a.txt" };
+    contents.session.emit("will-download", { preventDefault: refused }, item, popup.webContents);
+    expect(refused).toHaveBeenCalled();
+  });
+
+  it("refuses a download when the disk is full, and lets no error out", async () => {
+    const { shared, watcher, events, files, download } = setup();
+    await shared.watch("tab", watcher);
+    files.reserve.mockImplementationOnce(() => {
+      throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+    });
+    expect(download().refused).toHaveBeenCalledOnce();
+    expect(events.at(-1)).toEqual({ type: "download-failed", reason: "failed" });
+    expect(download().refused).not.toHaveBeenCalled();
+  });
+
+  it("stops running downloads when their tab closes", async () => {
+    const { shared, watcher, files, download } = setup();
+    await shared.watch("tab", watcher);
+    const running = download();
+    await shared.tabClosed("tab");
+    expect(running.cancel).toHaveBeenCalledOnce();
+    running.emit("done", {}, "cancelled");
+    expect(files.remove).toHaveBeenCalledOnce();
   });
 
   it("takes files only for an open question, and only as many as it wants", async () => {
