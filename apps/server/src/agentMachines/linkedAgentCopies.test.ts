@@ -436,7 +436,6 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
           const undone = sql.withTransaction(
             store
               .update("a", (agent) => ({ ...agent, title: "Undone" }))
-              // Reading the file in the same transaction must not make it look like the old copy.
               .pipe(
                 Effect.andThen(store.update("a", (agent) => ({ ...agent, title: "Undone too" }))),
                 Effect.andThen(Effect.fail("undone")),

@@ -3665,8 +3665,13 @@ describe("RemoteAgentBridge routing", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
     );
 
-    for (const settled of [false, true])
-      it.effect(`passes a manager's result on once (manager settled: ${settled})`, () =>
+    for (const [arrived, settled] of [
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ] as const)
+      it.effect(`passes a manager's result on once (had it: ${arrived}, settled: ${settled})`, () =>
         Effect.gen(function* () {
           const at = yield* folders;
           const manager = "linked-manager";
@@ -3693,7 +3698,13 @@ describe("RemoteAgentBridge routing", () => {
               const polling = yield* Effect.forkChild((yield* RemoteAgentBridge).pollOnce);
               yield* Deferred.await(queued);
               yield* Fiber.interrupt(polling);
-              expect(Option.getOrThrow(yield* store.get(manager)).queuedSends).toHaveLength(1);
+              const owner = Option.getOrThrow(yield* store.get(manager));
+              expect(owner.queuedSends).toHaveLength(1);
+              if (arrived) {
+                const idle = makePeerThread(manager, { pinnedAt: TEST_NOW });
+                first.peer.threads.set(manager, idle);
+                yield* (yield* RemoteAgents).startQueued(owner, idle);
+              }
               yield* at.kill;
             }),
           );
@@ -3718,6 +3729,7 @@ describe("RemoteAgentBridge routing", () => {
             }),
           );
           const sent = [first, older, again].map((h) => startsWith(h, text));
+          expect(sent[0]).toBe(arrived ? 1 : 0);
           expect(sent.reduce((sum, count) => sum + count, 0)).toBeLessThanOrEqual(1);
           // Not sent at all is only right when someone hears about it.
           expect(sent.includes(1) || reported > 0).toBe(true);
