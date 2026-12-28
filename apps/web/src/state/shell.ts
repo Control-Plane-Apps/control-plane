@@ -12,6 +12,7 @@ import {
 import {
   type EnvironmentCatalogState,
   enabledEnvironmentIds,
+  hasHeldEnvironments,
 } from "@cp/client-runtime/state/connections";
 import type { EnvironmentId } from "@cp/contracts";
 import * as Option from "effect/Option";
@@ -36,7 +37,7 @@ export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(
 
 export const allEnvironmentShellsBootstrappedAtom = Atom.make((get) => {
   const catalog = AsyncResult.value(get(environmentCatalog.catalogAtom));
-  if (Option.isNone(catalog)) {
+  if (Option.isNone(catalog) || hasHeldEnvironments(catalog.value)) {
     return false;
   }
   for (const environmentId of enabledEnvironmentIds(catalog.value)) {
@@ -88,6 +89,7 @@ export function isEnvironmentRemoved(
   requiresPrimaryEnvironment = expectsPrimaryEnvironment(),
 ): boolean {
   if (!catalog.isReady || catalog.entries.has(environmentId)) return false;
+  if (catalog.heldEnvironmentIds?.has(environmentId)) return false;
   return catalogDiscoveryComplete(catalog, requiresPrimaryEnvironment);
 }
 
@@ -115,6 +117,7 @@ export function createAllEnvironmentProjectSnapshotsReadyAtom(input: {
     // The persisted catalog can emit before platform discovery registers the
     // primary environment. Neither that gap nor an empty catalog proves absence.
     if (!catalog.isReady || catalog.entries.size === 0) return false;
+    if (hasHeldEnvironments(catalog)) return false;
     if (!catalogDiscoveryComplete(catalog, input.requiresPrimaryEnvironment)) return false;
     for (const environmentId of enabledEnvironmentIds(catalog)) {
       const shell = get(input.shellStateValueAtom(environmentId));

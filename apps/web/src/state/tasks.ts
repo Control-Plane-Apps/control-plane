@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
-import { enabledEnvironmentIds } from "@cp/client-runtime/state/connections";
+import { enabledEnvironmentIds, hasHeldEnvironments } from "@cp/client-runtime/state/connections";
 import type { EnvironmentId, Task, TaskIntent } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/unstable/reactivity";
@@ -65,6 +65,20 @@ export const taskEnvironmentIdAtom = Atom.make((get): EnvironmentId | null => {
   }
   if (rememberedTaskEnvironmentId === undefined) {
     rememberedTaskEnvironmentId = readRememberedTaskEnvironmentId();
+  }
+  // Machines still held back could be the remembered one or a better answer,
+  // so nothing is decided or remembered until all are listed.
+  if (hasHeldEnvironments(catalog)) {
+    if (
+      rememberedTaskEnvironmentId !== null &&
+      catalog.heldEnvironmentIds?.has(rememberedTaskEnvironmentId)
+    ) {
+      return rememberedTaskEnvironmentId;
+    }
+    return resolveTaskEnvironmentId({
+      candidates,
+      rememberedEnvironmentId: rememberedTaskEnvironmentId,
+    });
   }
   const resolved = resolveTaskEnvironmentId({
     candidates,

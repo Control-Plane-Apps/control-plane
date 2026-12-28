@@ -49,6 +49,8 @@ export function createStartupCheck<G extends SignIn>(deps: {
   let remembered: RememberedPrimary | null = null;
   let refusal: G | null = null;
   let signedIn = false;
+  /** Other saved machines are already in use, so it is too late to hold them back. */
+  let othersInUse = false;
   /** A late refusal from before the sign-in was accepted here, see `refusedLate`. */
   let earlyRefusal: (() => boolean) | null = null;
   let identity: (Identity & { readonly server: string }) | null = null;
@@ -121,7 +123,7 @@ export function createStartupCheck<G extends SignIn>(deps: {
     begin(server: string): boolean {
       if (state.phase !== "off") return state.phase === "checking";
       // The sign-in already settled the ordinary way in this page.
-      if (signedIn || isPendingMark(deps.signIn)) return false;
+      if (signedIn || othersInUse || isPendingMark(deps.signIn)) return false;
       const saved = readRememberedPrimary(deps.storage());
       if (saved === null || saved.server !== server || saved.signIn !== deps.signIn) return false;
       remembered = saved;
@@ -166,6 +168,16 @@ export function createStartupCheck<G extends SignIn>(deps: {
     allowed(): Promise<void> {
       if (state.phase === "off" || state.phase === "passed") return Promise.resolve();
       return new Promise((resolve) => waiting.push(resolve));
+    },
+    /**
+     * Whether the other saved machines must stay unlisted and uncontacted until
+     * `allowed`. Asked once, when their list is built: a page that starts using
+     * them the ordinary way can no longer start from saved content.
+     */
+    holdsOtherMachines(): boolean {
+      const held = state.phase !== "off" && state.phase !== "passed";
+      if (!held) othersInUse = true;
+      return held;
     },
     isChecking: () => state.phase === "checking",
   };

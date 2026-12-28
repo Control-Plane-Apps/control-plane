@@ -68,6 +68,22 @@ export class PrimaryEnvironmentAuth extends Context.Service<
   }
 >()("@cp/client-runtime/platform/capabilities/PrimaryEnvironmentAuth") {}
 
+/**
+ * Holds back the other saved environments: while `isHeld`, they are neither
+ * listed nor contacted. `isHeld` is read once, when the registry is built, and
+ * `released` completes when they may be used. Clients that never hold them
+ * leave this unset.
+ */
+export interface SavedEnvironmentsHoldShape {
+  readonly isHeld: () => boolean;
+  readonly released: Effect.Effect<void>;
+}
+
+export const SavedEnvironmentsHold = Context.Reference<SavedEnvironmentsHoldShape | null>(
+  "@cp/client-runtime/platform/capabilities/SavedEnvironmentsHold",
+  { defaultValue: () => null },
+);
+
 export class SshEnvironmentGateway extends Context.Service<
   SshEnvironmentGateway,
   {

@@ -3,10 +3,7 @@ import type {
   RelayEnvironmentStatusResponse,
 } from "@cp/contracts/relay";
 import { decodeRelayJwt } from "@cp/shared/relayJwt";
-import {
-  RelayEnvironmentConnectScope,
-  RelayEnvironmentStatusScope,
-} from "@cp/contracts/relay";
+import { RelayEnvironmentConnectScope, RelayEnvironmentStatusScope } from "@cp/contracts/relay";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -108,6 +105,8 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
   const session = yield* ClientCapabilities.CloudSession;
   const connectivity = yield* Connectivity.Connectivity;
   const wakeups = yield* ConnectionWakeups.ConnectionWakeups;
+  const hold = yield* ClientCapabilities.SavedEnvironmentsHold;
+  const released = hold !== null && hold.isHeld() ? hold.released : Effect.void;
   const state = yield* SubscriptionRef.make(EMPTY_RELAY_ENVIRONMENT_DISCOVERY_STATE);
   const refreshLock = yield* Semaphore.make(1);
   const hasRefreshed = yield* Ref.make(false);
@@ -222,6 +221,7 @@ export const make = Effect.fn("RelayEnvironmentDiscovery.make")(function* () {
         offline: false,
         error: Option.none(),
       });
+      yield* released;
 
       // Signed out is the idle state, not a failure: the proactive refresh on
       // credentials-changed also runs on sign-out and must settle back to a

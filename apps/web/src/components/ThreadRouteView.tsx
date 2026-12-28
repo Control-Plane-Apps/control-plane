@@ -84,6 +84,12 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   const serverThreadDetail = useThreadDetail(serverThreadRef);
   const serverThreadStatus = useThreadStatus(serverThreadRef);
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  // Its machine is saved here but may not be used yet, so the thread or draft
+  // waits: mounting it could send, or change the draft as if the machine were gone.
+  const environmentId =
+    target.kind === "server" ? target.threadRef.environmentId : draftSession?.environmentId;
+  const environmentHeld =
+    environmentId !== undefined && catalog.heldEnvironmentIds?.has(environmentId) === true;
   const draftThread = useComposerDraftStore((store) =>
     serverThreadRef ? store.getDraftThreadByRef(serverThreadRef) : null,
   );
@@ -185,7 +191,9 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   }, [draftThread, serverThreadStarted, target]);
 
   let view: React.ReactNode = null;
-  if (target.kind === "draft") {
+  if (environmentHeld) {
+    view = null;
+  } else if (target.kind === "draft") {
     if (draftSession) {
       view = (
         <ChatView

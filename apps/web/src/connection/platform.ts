@@ -5,6 +5,7 @@ import {
   PlatformConnectionSource,
   PrimaryEnvironmentAuth,
   RelayDeviceIdentity,
+  SavedEnvironmentsHold,
   SshEnvironmentGateway,
 } from "@cp/client-runtime/platform";
 import {
@@ -340,6 +341,10 @@ const capabilitiesLayer = Layer.effectContext(
       Context.add(RelayDeviceIdentity, identity),
       Context.add(ClientPresentation, presentation),
       Context.add(SshEnvironmentGateway, ssh),
+      Context.add(SavedEnvironmentsHold, {
+        isHeld: primaryStartup.holdsOtherMachines,
+        released: Effect.promise(primaryStartup.allowed),
+      }),
     );
   }),
 );

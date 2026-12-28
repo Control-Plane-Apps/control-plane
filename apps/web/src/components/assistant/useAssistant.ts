@@ -3,6 +3,7 @@ import {
   findGlobalAssistantProject,
   withoutGlobalAssistant,
 } from "@cp/client-runtime/state/assistant-home";
+import { hasHeldEnvironments } from "@cp/client-runtime/state/connections";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -16,9 +17,11 @@ import {
   type RuntimeMode,
   type ThreadId,
 } from "@cp/contracts";
+import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useMemo, useState } from "react";
 
+import { environmentCatalog } from "~/connection/catalog";
 import { newMessageId } from "~/lib/utils";
 import { useEnvironment, useEnvironments, usePrimaryEnvironment } from "~/state/environments";
 import { readThreadShell, useProjects } from "~/state/entities";
@@ -70,6 +73,9 @@ export function useOpenAssistant() {
   const environment =
     primary ?? environments.find((entry) => entry.connection.phase === "connected") ?? null;
   const existing = useGlobalAssistantProject();
+  // The Assistant may live on a machine that is not listed yet. Creating one
+  // here before that is known would leave two.
+  const mayExistElsewhere = hasHeldEnvironments(useAtomValue(environmentCatalog.catalogValueAtom));
   const ensure = useAtomCommand(serverEnvironment.assistantEnsure, { reportFailure: false });
   const [opening, setOpening] = useState(false);
 
@@ -87,7 +93,7 @@ export function useOpenAssistant() {
         await go(existing.environmentId, existing.assistant.coordinatorThreadId);
         return true;
       }
-      if (environment === null) return false;
+      if (environment === null || mayExistElsewhere) return false;
       const environmentId = environment.environmentId;
       const settings = environment.serverConfig?.settings;
       if (!settings) return false;
@@ -113,14 +119,16 @@ export function useOpenAssistant() {
       }
       return false;
     },
-    [ensure, environment, existing, navigate],
+    [ensure, environment, existing, mayExistElsewhere, navigate],
   );
 
   return {
     open,
     opening,
     existingThread: existing?.assistant != null,
-    ready: existing?.assistant != null || environment?.serverConfig?.settings != null,
+    ready:
+      existing?.assistant != null ||
+      (!mayExistElsewhere && environment?.serverConfig?.settings != null),
     environmentId: environment?.environmentId ?? null,
   };
 }

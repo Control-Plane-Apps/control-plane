@@ -410,6 +410,17 @@ export function setProjectExpanded(
   };
 }
 
+/**
+ * The shown order with saved keys that are not shown kept in their places, for
+ * a reorder made while some machines' items are not listed yet.
+ */
+export function withUnlistedOrder(saved: readonly string[], shown: readonly string[]): string[] {
+  const shownSet = new Set(shown);
+  const rest = [...shown];
+  const merged = [...new Set(saved)].map((key) => (shownSet.has(key) ? rest.shift()! : key));
+  return [...merged, ...rest];
+}
+
 export function reorderProjects(
   state: UiState,
   currentProjectOrder: readonly string[],

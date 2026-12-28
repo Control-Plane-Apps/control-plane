@@ -23,6 +23,16 @@ import {
 export interface EnvironmentCatalogState {
   readonly isReady: boolean;
   readonly entries: ReadonlyMap<EnvironmentIdType, ConnectionCatalogEntry>;
+  /**
+   * Saved environments that may not be listed or contacted yet. Not in
+   * `entries`, but not removed either.
+   */
+  readonly heldEnvironmentIds?: ReadonlySet<EnvironmentIdType>;
+}
+
+/** Whether `entries` still misses saved environments that wait to be listed. */
+export function hasHeldEnvironments(catalog: EnvironmentCatalogState): boolean {
+  return catalog.heldEnvironmentIds !== undefined && catalog.heldEnvironmentIds.size > 0;
 }
 
 /**
@@ -53,14 +63,28 @@ export function createEnvironmentCatalogAtoms<R, E>(
   const catalogAtom = runtime.atom(
     Stream.unwrap(
       EnvironmentRegistry.EnvironmentRegistry.pipe(
-        Effect.map((registry) =>
-          SubscriptionRef.changes(registry.entries).pipe(
-            Stream.map((entries) => ({
-              isReady: true,
-              entries,
-            })),
-          ),
-        ),
+        Effect.map((registry): Stream.Stream<EnvironmentCatalogState> => {
+          const held = registry.heldEnvironmentIds;
+          if (held === undefined) {
+            return SubscriptionRef.changes(registry.entries).pipe(
+              Stream.map((entries) => ({ isReady: true, entries })),
+            );
+          }
+          return Stream.merge(
+            SubscriptionRef.changes(registry.entries),
+            SubscriptionRef.changes(held),
+          ).pipe(
+            Stream.mapEffect(() =>
+              // Held is read first: a release lists environments before it
+              // clears this, so none is ever missing from both.
+              Effect.gen(function* () {
+                const heldEnvironmentIds = yield* SubscriptionRef.get(held);
+                const entries = yield* SubscriptionRef.get(registry.entries);
+                return { isReady: true, entries, heldEnvironmentIds };
+              }),
+            ),
+          );
+        }),
       ),
     ),
     { initialValue: EMPTY_ENVIRONMENT_CATALOG_STATE },
