@@ -91,6 +91,9 @@ describe("makeSocketLiveness", () => {
         testClock.currentTimeNanos,
         (now) => now + BigInt(frozenMs) * 1_000_000n,
       ),
+      // The monotonic clock stands still while the app is frozen.
+      monotonicTimeNanosUnsafe: () => testClock.monotonicTimeNanosUnsafe(),
+      monotonicTimeNanos: testClock.monotonicTimeNanos,
       sleep: (duration) => testClock.sleep(duration),
     };
     let deliver: ((batch: Effect.Effect<Batch, Socket.SocketError>) => void) | undefined;

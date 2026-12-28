@@ -131,7 +131,7 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly probe?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly lastInboundAt?: (attempt: number) => Effect.Effect<number | null>;
   readonly loadingList?: Effect.Effect<boolean>;
-  readonly askServer?: Effect.Effect<void, unknown>;
+  readonly askServer?: Effect.Effect<void, ConnectionAttemptError>;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
     options?.networkStatus ?? "online",
@@ -1245,7 +1245,7 @@ describe("EnvironmentSupervisor", () => {
 
   /** Stuck in its first stage for 4 s, then woken. Reports when it is replaced. */
   const stuckSetup = Effect.fn("TestConnectionHarness.stuckSetup")(function* (
-    askServer: Effect.Effect<void, unknown>,
+    askServer: Effect.Effect<void, ConnectionAttemptError>,
   ) {
     const harness = yield* makeHarness({
       prepare: (attempt) => (attempt === 1 ? Effect.never : Effect.succeed(PREPARED_CONNECTION)),
@@ -1352,7 +1352,7 @@ describe("EnvironmentSupervisor", () => {
   /** Connects, wakes, and reports when the supervisor gave up the first session. */
   const silentSocket = Effect.fn("TestConnectionHarness.silentSocket")(function* (options: {
     readonly reason?: ConnectionWakeups.ConnectionWakeup;
-    readonly askServer?: Effect.Effect<void, unknown>;
+    readonly askServer?: Effect.Effect<void, ConnectionAttemptError>;
     readonly loadingList?: boolean;
     readonly probe?: Effect.Effect<void>;
     readonly lastInboundAt?: Effect.Effect<number | null>;
@@ -1455,7 +1455,7 @@ describe("EnvironmentSupervisor", () => {
 
   it.effect("waits 15 seconds when asking the server fails", () =>
     Effect.gen(function* () {
-      const socket = yield* silentSocket({ askServer: Effect.fail("no route") });
+      const socket = yield* silentSocket({ askServer: Effect.fail(transient("No route.")) });
       yield* socket.replacedAfter(15_000);
     }).pipe(Effect.provide(TestClock.layer())),
   );

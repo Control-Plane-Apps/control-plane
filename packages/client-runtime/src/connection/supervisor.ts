@@ -249,7 +249,9 @@ interface ServerAnswer {
  * may have gone out on a kept HTTP connection that died with the socket.
  * Resolves with when the first answer came and how long it took, or never.
  */
-const timeServerAnswer = Effect.fnUntraced(function* (ask: Effect.Effect<void, unknown>) {
+const timeServerAnswer = Effect.fnUntraced(function* (
+  ask: Effect.Effect<void, ConnectionAttemptError>,
+) {
   const answer = yield* Deferred.make<ServerAnswer>();
   const askOnce = Effect.gen(function* () {
     const askedAt = yield* Clock.currentTimeMillis;
@@ -266,7 +268,7 @@ const timeServerAnswer = Effect.fnUntraced(function* (ask: Effect.Effect<void, u
     Effect.ignore,
     Effect.forkChild,
   );
-  return Deferred.await(answer);
+  return answer;
 });
 
 /**
@@ -277,10 +279,10 @@ const timeServerAnswer = Effect.fnUntraced(function* (ask: Effect.Effect<void, u
  */
 const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
   session: RpcSession.RpcSession,
-  askServer: Effect.Effect<void, unknown>,
+  askServer: Effect.Effect<void, ConnectionAttemptError>,
 ) {
   const startedAt = yield* Clock.currentTimeMillis;
-  const awaitAnswer = yield* timeServerAnswer(askServer);
+  const firstAnswer = yield* timeServerAnswer(askServer);
   let answer: ServerAnswer | undefined;
   for (;;) {
     const lastInboundAt = yield* session.lastInboundAt ?? Effect.succeed(null);
@@ -299,7 +301,7 @@ const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
     if (remaining <= 0) return;
     answer = yield* Effect.raceFirst(
       Effect.sleep(remaining).pipe(Effect.as(answer)),
-      answer === undefined ? awaitAnswer : Effect.never,
+      answer === undefined ? Deferred.await(firstAnswer) : Effect.never,
     );
   }
 });
@@ -484,7 +486,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
     // The first wake counts. Later ones neither extend nor shorten the wait,
     // and do not ask the server again.
-    let wake: { at: number; answer: Effect.Effect<ServerAnswer>; answerTook?: number } | undefined;
+    let wake:
+      | { at: number; answer: Deferred.Deferred<ServerAnswer>; answerTook?: number }
+      | undefined;
     for (;;) {
       let next: SupervisorSignal | undefined;
       if (wake === undefined) {
@@ -505,7 +509,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           Queue.take(signals),
           Effect.sleep(remaining).pipe(Effect.as(undefined)),
           current.answerTook === undefined
-            ? current.answer.pipe(
+            ? Deferred.await(current.answer).pipe(
                 Effect.map((answer) => {
                   current.answerTook = answer.took;
                   return undefined;

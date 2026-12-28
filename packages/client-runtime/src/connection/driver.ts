@@ -14,6 +14,7 @@ import type {
   ConnectionAttemptStage,
   PreparedConnection,
 } from "./model.ts";
+import { mapRemoteEnvironmentError } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
@@ -53,7 +54,7 @@ export class ConnectionDriver extends Context.Service<
     readonly askServer?: (
       entry: ConnectionCatalogEntry,
       prepared: Option.Option<PreparedConnection>,
-    ) => Effect.Effect<void, unknown>;
+    ) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@cp/client-runtime/connection/driver/ConnectionDriver") {}
 
@@ -159,7 +160,11 @@ export const make = Effect.gen(function* () {
     return fetchRemoteEnvironmentDescriptor({
       httpBaseUrl,
       timeoutMs: ASK_SERVER_TIMEOUT_MS,
-    }).pipe(Effect.provideService(HttpClient.HttpClient, httpClient), Effect.asVoid);
+    }).pipe(
+      Effect.mapError(mapRemoteEnvironmentError),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.asVoid,
+    );
   };
 
   return ConnectionDriver.of({ connect, askServer });
