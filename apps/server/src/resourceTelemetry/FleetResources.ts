@@ -217,14 +217,19 @@ export const make = Effect.fn("makeFleetResources")(function* () {
       const reachable = resourcesOk || shellOk;
       // The reads here have a short limit and do not update the health. A machine that is
       // only slow keeps answering the agent poll. Old health says nothing about now.
+      // An answer from the future means this clock was set back, so its age is not known.
+      const seenAgoMs =
+        health.lastSeenAt === null
+          ? null
+          : DateTime.toEpochMillis(yield* DateTime.now) - Date.parse(health.lastSeenAt);
       const slow =
         resourcesErr?.kind === "timeout" &&
         shellErr?.kind === "timeout" &&
         hasAgents &&
         health.status === "connected" &&
-        health.lastSeenAt !== null &&
-        DateTime.toEpochMillis(yield* DateTime.now) - Date.parse(health.lastSeenAt) <=
-          SEEN_RECENTLY_MS;
+        seenAgoMs !== null &&
+        seenAgoMs >= 0 &&
+        seenAgoMs <= SEEN_RECENTLY_MS;
       let status: AgentMachineStatusKind;
       let statusDetail: string | null;
 

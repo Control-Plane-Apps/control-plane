@@ -473,6 +473,8 @@ describe("FleetResources", () => {
     readonly resources: PeerError["kind"] | "silent";
     readonly shell: PeerError["kind"] | "silent";
     readonly health?: Partial<MachineHealth>;
+    /** What the health still said when the two reads began. */
+    readonly healthBefore?: Partial<MachineHealth>;
     readonly seenAgoMs?: number;
     readonly agent?: Partial<RemoteAgentRecord> | null;
     readonly neverRead?: boolean;
@@ -529,7 +531,13 @@ describe("FleetResources", () => {
               peerHostResources: () =>
                 read(options.resources, { ...LOCAL_RESOURCES, sampledAt: 60_000 }),
               shell: () => read(options.shell, makeShell()),
-              healthOf: () => Effect.succeed(health),
+              // It changes one second into the reads.
+              healthOf: () =>
+                Effect.map(DateTime.now, (now) =>
+                  DateTime.toEpochMillis(now) < 61_000
+                    ? { ...health, ...options.healthBefore }
+                    : health,
+                ),
             }),
             Layer.mock(RemoteAgentStore)({
               list: Effect.succeed(
@@ -563,7 +571,11 @@ describe("FleetResources", () => {
         expect(row.resources?.cpuCount).toBe(LOCAL_RESOURCES.cpuCount);
       }
       // The client's own time limit ends a read the same way.
-      const own = yield* rowAfter({ resources: "timeout", shell: "timeout" });
+      const own = yield* rowAfter({
+        resources: "timeout",
+        shell: "timeout",
+        seenAgoMs: 3_000,
+      });
       expect(own.row.status).toBe("connected");
       const unread = yield* rowAfter({ ...silent, neverRead: true });
       expect(unread.row).toMatchObject({
@@ -582,12 +594,31 @@ describe("FleetResources", () => {
         ["agent settled", { agent: { state: "settled" } }],
         ["agent on another machine", { agent: { machineId: "other" } }],
         ["last answer too old", { seenAgoMs: 25_001 }],
+        ["home clock set back", { seenAgoMs: -1 }],
         ["never answered", { health: { lastSeenAt: null } }],
         ["health not known", { health: { status: "unknown" } }],
         ["agent poll missed it", { health: { status: "offline" } }],
       ];
       for (const [name, options] of cases)
         expect((yield* rowAfter({ ...silent, ...options })).row.status, name).toBe("offline");
+    }),
+  );
+
+  it.effect("judges a silent machine by its health after the reads, not before them", () =>
+    Effect.gen(function* () {
+      const missed = yield* rowAfter({
+        ...silent,
+        seenAgoMs: 3_000,
+        healthBefore: { status: "connected" },
+        health: { status: "offline" },
+      });
+      expect(missed.row.status, "missed during the reads").toBe("offline");
+      const answered = yield* rowAfter({
+        ...silent,
+        seenAgoMs: 2_000,
+        healthBefore: { lastSeenAt: DateTime.formatIso(DateTime.makeUnsafe(30_000)) },
+      });
+      expect(answered.row.status, "answered during the reads").toBe("connected");
     }),
   );
 
