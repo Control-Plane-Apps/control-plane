@@ -300,6 +300,28 @@ describe("other saved machines while the startup check runs", () => {
     expect(page.sockets).toHaveLength(1);
   });
 
+  it("asks neither a newly paired machine nor the cloud account before the check passes", async () => {
+    let answer: (response: Promise<Response>) => void = () => {};
+    const page = await openPage({
+      session: () => new Promise((resolve) => (answer = resolve)),
+      descriptor: identified,
+    });
+    const { connectPairing } = await import("./onboarding");
+    const { setManagedRelaySession } = await import("@cp/client-runtime/relay");
+    const readClerkToken = vi.fn(() => Promise.resolve(null));
+    await pass(100);
+    setManagedRelaySession(page.appAtomRegistry, { accountId: "account", readClerkToken });
+    void connectPairing.run(page.appAtomRegistry, { host: OTHER_URL, pairingCode: "code" });
+    await pass(10_000);
+    expect(page.requests).toEqual([]);
+    expect(readClerkToken).not.toHaveBeenCalled();
+
+    answer(signedIn());
+    await pass(50);
+    expect(page.requests).toContain("/oauth/token");
+    expect(readClerkToken).toHaveBeenCalled();
+  });
+
   it("releases them when this browser pairs again after a refusal", async () => {
     const page = await openPage({ session: signedOut, descriptor: identified });
     await pass(5_000);

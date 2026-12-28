@@ -1859,6 +1859,9 @@ describe("saved environments held back", () => {
         yield* registry.start;
         yield* registry.reconcilePlatform([PLATFORM]);
         yield* settle;
+        expect([...(yield* SubscriptionRef.get(registry.heldEnvironmentIds!))]).toEqual([
+          RELAY_TARGET.environmentId,
+        ]);
         // Only the shadowed one goes, and its saved data stays.
         expect([...(yield* Ref.get(harness.storedTargets)).keys()]).toEqual([
           RELAY_TARGET.environmentId,
