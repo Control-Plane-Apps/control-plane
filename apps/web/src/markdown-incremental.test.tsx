@@ -124,6 +124,16 @@ describe("incremental Markdown parsing", () => {
     }
   });
 
+  it.each([
+    ["- a\n\nend\n", "- a\n\n- b\n\nc"],
+    ["1. a\n\nend\n", "1. a\n\n2. b"],
+  ])("does not reuse a list when the line after it is replaced: %j", (before, after) => {
+    const incremental = createIncrementalMarkdownPlugin();
+    for (const document of [before, after]) {
+      expect(render(document, incremental)).toEqual(render(document));
+    }
+  });
+
   it("does not freeze unclosed, nested, indented, or mismatched fences", () => {
     const prefixes = [
       "```\nopen\n\n",
@@ -205,6 +215,8 @@ describe("incremental Markdown parsing", () => {
       '::artifact-template{artifact_kind="document"}\n\na :codex-file-citation{path="b"}\n\n:::c\n\nd\n\n:::\n\nend',
     ],
     ["byte-order mark", "a\n\nb\n\n\uFEFFc\n\nend\n\nend"],
+    // Looking back for "\n" would take the indented code for the fence above it.
+    ["CR before indented code", "```\ra\r```\r\r    b\n\n3) c\n\nend"],
     ["CRLF arriving late", "a\n\nb\n\nc\r\n\r\nd\r\n\r\nend"],
   ])("matches a full parse at every prefix: %s", (_name, tail) => {
     const source = paragraph + tail;

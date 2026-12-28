@@ -4,6 +4,7 @@ import type { Parser as UnifiedParser, Plugin } from "unified";
 type Parser = UnifiedParser<Root>;
 
 interface ParsedPrefix {
+  /** Text that must be unchanged for the cache to hold. It can reach past `offset`. */
   source: string;
   offset: number;
   line: number;
@@ -55,7 +56,8 @@ function isIndentedCode(node: RootContent | undefined, source: string): boolean 
  * itself decided that this line continues nothing above it, so no quote, HTML
  * block or fence is still open there and later text cannot change the blocks
  * before it. Only a list can still grow: `1` after a list is a paragraph until
- * the line becomes `1. next`, so there the line has to be complete.
+ * the line becomes `1. next`, so there the line has to be complete. `checked`
+ * is the end of the text this decision used, which includes that line.
  */
 function findBoundary(root: Root, source: string, after: number) {
   for (let index = root.children.length - 1; index > 0; index--) {
@@ -64,14 +66,16 @@ function findBoundary(root: Root, source: string, after: number) {
     const offset = lineStart(source, start.offset);
     if (offset <= after) return undefined;
     const previous = root.children[index - 1];
+    const lineEnd = source.indexOf("\n", start.offset);
     if (
-      (previous?.type !== "list" || source.includes("\n", start.offset)) &&
+      (previous?.type !== "list" || lineEnd !== -1) &&
       /^ {0,3}[^ \t]/.test(source.slice(offset, offset + 4)) &&
       source.slice(offset, start.offset).trim() === "" &&
       /^[ \t]*$/.test(source.slice(lineStart(source, offset - 1), offset - 1)) &&
       !isIndentedCode(previous, source)
     ) {
-      return { index, offset, line: start.line };
+      const checked = previous?.type === "list" ? lineEnd + 1 : offset;
+      return { index, offset, checked, line: start.line };
     }
   }
   return undefined;
@@ -110,7 +114,7 @@ function createIncrementalMarkdownParser(parse: Parser): Parser {
     if (prefix) root.children = [...cloneData(prefix.children), ...root.children];
     if (boundary) {
       cached = {
-        source: source.slice(0, boundary.offset),
+        source: source.slice(0, boundary.checked),
         offset: boundary.offset,
         line: boundary.line,
         children: prefix ? [...prefix.children, ...completed] : completed,
