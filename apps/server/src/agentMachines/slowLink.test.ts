@@ -539,7 +539,7 @@ describe("an order over a slow link", () => {
   /** Sends as a tool does. Polls until it answered, and says how and after how long. */
   const order = (
     poll: (ms: number) => Effect.Effect<number | null>,
-    send: Effect.Effect<unknown, { readonly detail: string }>,
+    send: Effect.Effect<{ readonly queued: boolean }, { readonly detail: string }>,
   ) =>
     Effect.gen(function* () {
       const from = yield* Clock.currentTimeMillis;
@@ -550,12 +550,16 @@ describe("an order over a slow link", () => {
       );
       while (!fiber.pollUnsafe()) yield* poll(STEP_MS);
       const exit = yield* Fiber.await(fiber);
-      return { ms, sent: Exit.isSuccess(exit) };
+      return {
+        ms,
+        sent: Exit.isSuccess(exit),
+        ...(Exit.isSuccess(exit) && exit.value.queued ? { queued: true } : {}),
+      };
     });
   const message = Effect.gen(function* () {
     const remote = yield* RemoteAgents;
     const record = yield* agent;
-    yield* remote.send(record, {
+    return yield* remote.send(record, {
       text: "Check the total",
       sender: { id: record.creatorThreadId, title: "Acme" },
       replyTo: record.creatorThreadId,
@@ -692,28 +696,35 @@ describe("an order over a slow link", () => {
     ),
   );
 
-  it.effect("ends within 27 s, however each request drags on", () =>
-    slowLink(({ mini, poll }) =>
-      Effect.gen(function* () {
-        yield* settled;
-        const send = yield* bound(message);
-        for (const [delayMs, bodyMs, startMs] of [
-          [2_500, 7_000, 60_000],
-          [2_900, 0, 60_000],
-          [6_000, 3_500, 60_000],
-          [9_500, 0, 0],
-        ] as const) {
-          Object.assign(mini, { delayMs, bodyMs, startMs });
-          const before = mini.took.length;
-          const result = yield* order(poll, send);
-          expect(result.ms).toBeLessThanOrEqual(27_000);
-          // It either went out, and is followed up, or the sender hears that it did not.
-          expect(result.sent).toBe(mini.took.length > before);
+  for (const [delayMs, bodyMs, startMs] of [
+    [2_500, 7_000, 60_000],
+    [2_900, 0, 60_000],
+    [6_000, 3_500, 60_000],
+    [9_500, 0, 0],
+    [9_900, 0, 60_000],
+  ] as const)
+    it.effect(`ends within 27 s and arrives once or not at all: ${delayMs}+${bodyMs} ms`, () =>
+      slowLink(({ mini, poll }) =>
+        Effect.gen(function* () {
           yield* settled;
-        }
-      }),
-    ),
-  );
+          Object.assign(mini, { delayMs, bodyMs, startMs });
+          const result = yield* order(poll, yield* bound(message));
+          expect(result.ms).toBeLessThanOrEqual(27_000);
+          const record = yield* agent;
+          const kept = record.queuedSends.length + (record.inFlight ? 1 : 0);
+          // The sender hears a failure only when nothing left and nothing waits here.
+          expect({ kept, took: result.sent ? 0 : mini.took.length }).toEqual({
+            kept: result.sent ? 1 : 0,
+            took: 0,
+          });
+          // Without having arrived it is only ever called queued.
+          if (result.sent && mini.took.length === 0) expect(result.queued).toBe(true);
+          Object.assign(mini, { delayMs: LINK_DELAY_MS, bodyMs: 0, startMs: 0 });
+          yield* poll(60_000);
+          expect(mini.took).toHaveLength(result.sent ? 1 : 0);
+        }),
+      ),
+    );
 
   it.effect("ends after 3 s when the machine is known to be away", () =>
     slowLink(({ mini, poll }) =>
