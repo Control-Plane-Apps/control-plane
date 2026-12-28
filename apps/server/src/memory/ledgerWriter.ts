@@ -617,11 +617,13 @@ export class LedgerWriter {
             "-Xno-renames",
             ref,
           ]);
-        } catch {
+        } catch (cause) {
           const conflicted = (await this.git(["diff", "--name-only", "--diff-filter=U"]))
             .split("\n")
             .filter(Boolean);
-          if (conflicted.length === 0) throw new Error("git merge failed without conflicts");
+          if (conflicted.length === 0) {
+            throw new Error("git merge failed without conflicts", { cause });
+          }
           for (const path of conflicted) {
             await this.resolveConflict(path, ref);
             resolved.push(path);
@@ -973,6 +975,13 @@ export class LedgerWriter {
         // Sync resolves conflicts itself. A replayed old answer would hide them from it.
         "-c",
         "rerere.enabled=false",
+        // Git tidies its store after some commands. In the background it can remove an
+        // empty object folder the next command is about to write to, which then fails.
+        // Older versions of git only know the second name.
+        "-c",
+        "maintenance.autoDetach=false",
+        "-c",
+        "gc.autoDetach=false",
         ...args,
       ],
       {

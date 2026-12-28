@@ -434,6 +434,47 @@ describe("ledger sync", () => {
     expect(await head(mac.rootDir)).toBe(await head(pc.rootDir));
   });
 
+  it("git has finished tidying when a save or a sync returns", async () => {
+    await save(mac, "from-mac");
+    for (const writer of [mac, pc]) {
+      await writer.withExclusiveGit(async (git) => {
+        // Makes tidying due after every command that checks for it.
+        await git(["config", "maintenance.loose-objects.enabled", "true"]);
+        await git(["config", "maintenance.loose-objects.auto", "-1"]);
+      });
+    }
+    const packs = async (root: string) =>
+      (await NodeFSP.readdir(NodePath.join(root, ".git", "objects", "pack"))).filter((name) =>
+        name.endsWith(".pack"),
+      );
+    const trace = NodePath.join(mac.rootDir, ".git", "trace2.json");
+    const before = process.env.GIT_TRACE2_EVENT;
+    process.env.GIT_TRACE2_EVENT = trace;
+    try {
+      await save(pc, "from-pc");
+      expect(await packs(pc.rootDir)).not.toEqual([]);
+      await exchange(pc, mac, "NickPC");
+      expect(await packs(mac.rootDir)).not.toEqual([]);
+    } finally {
+      if (before === undefined) delete process.env.GIT_TRACE2_EVENT;
+      else process.env.GIT_TRACE2_EVENT = before;
+    }
+    const tidying = (await NodeFSP.readFile(trace, "utf8"))
+      .split("\n")
+      .filter((line) => line.includes('"child_start"') && line.includes('"--auto"'));
+    expect(tidying).not.toEqual([]);
+    expect(tidying.filter((line) => line.includes('"--detach"'))).toEqual([]);
+  });
+
+  it("names git's own reason when a merge fails without conflicts", async () => {
+    await save(mac, "rule");
+    await NodeFSP.writeFile(NodePath.join(pc.rootDir, "global", "rule.md"), "Not committed.");
+    await expect(exchange(mac, pc, "MacBook")).rejects.toMatchObject({
+      message: "git merge failed without conflicts",
+      cause: { stderr: expect.stringContaining("would be overwritten by merge") },
+    });
+  });
+
   it("does nothing when the other side has nothing new", async () => {
     await mac.record({ ...base, scope: "global", title: "Rule", body: "x" });
     await syncRound();
