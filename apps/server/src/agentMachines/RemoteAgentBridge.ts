@@ -24,7 +24,6 @@ import {
   canManageAgent,
   type OrchestrationEvent,
   type OrchestrationProjectShell,
-  type OrchestrationShellSnapshot,
   type OrchestrationThread,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
@@ -61,11 +60,12 @@ import { isOrchestrationCommandRejection } from "../orchestration/Errors.ts";
 import { agentDeliveryStartId, agentPushId, answerPrefix } from "../orchestration/agentProtocol.ts";
 import { formatAgentResult, type AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import type { OrchestrationDispatchError } from "../orchestration/Errors.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { forkParked } from "../serverActivation.ts";
 import { linkedQuestions as readLinkedQuestions } from "./linkedQuestions.ts";
 import { AgentMachines } from "./AgentMachines.ts";
-import { PeerError } from "./AgentMachineClient.ts";
+import { PEER_REQUEST_TIMEOUT, PeerError } from "./AgentMachineClient.ts";
 import { findAttempt } from "./attemptedResult.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -79,13 +79,21 @@ import {
   resumedResult,
   remoteStartFailureDetail,
 } from "./remoteAgentState.ts";
-import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
+import {
+  RemoteAgentStore,
+  type RemoteAgentRecord,
+  type RemoteAgentStoreError,
+} from "./RemoteAgentStore.ts";
 
 export const BRIDGE_ACTIVE_INTERVAL = Duration.seconds(3);
 export const BRIDGE_IDLE_INTERVAL = Duration.seconds(15);
 const BACKOFF_MAX_MS = 60_000;
-/** One pass waits this long for a machine. A slower read goes on beside it, so other machines are polled on time. */
-const PASS_READ_WAIT = Duration.seconds(5);
+/** One pass waits this long for a machine's poll. A slower one goes on beside it, so other machines are polled on time. */
+const PASS_POLL_WAIT = Duration.seconds(5);
+/** An answer older than this judges what changed on this machine meanwhile. */
+const LATE_ANSWER_MS = Duration.toMillis(PEER_REQUEST_TIMEOUT);
+/** No agent is judged by an older answer. Longer than any read takes, so every read serves someone. */
+const ANSWER_MAX_AGE_MS = 25_000;
 /** A record whose start never landed is dropped after this. */
 const PENDING_LIMIT_MS = 2 * 60 * 1000;
 
@@ -128,6 +136,25 @@ const samePlacement = (a: RemoteAgentRecord, b: RemoteAgentRecord) =>
   a.requiredModel === b.requiredModel &&
   a.manager === b.manager;
 
+/**
+ * Whether an answer that began when the agent was `before` may still judge it
+ * as `now`. Anything the answer cannot know about counts: a send, start, Stop,
+ * settle, dismissal, hold, handoff or move. These change again only after a poll
+ * or a deliberate act, so an agent cannot be passed over for good. Later messages
+ * behind the same first one, receipts and display fields do not count.
+ */
+const answerFits = (before: RemoteAgentRecord | undefined, now: RemoteAgentRecord) =>
+  before !== undefined &&
+  samePlacement(before, now) &&
+  before.state === now.state &&
+  (before.waitId ?? null) === (now.waitId ?? null) &&
+  (before.stoppingAt ?? null) === (now.stoppingAt ?? null) &&
+  before.createAttempted === now.createAttempted &&
+  before.firstMessageId === now.firstMessageId &&
+  before.queuedSends[0]?.messageId === now.queuedSends[0]?.messageId &&
+  Equal.equals(before.inFlight, now.inFlight) &&
+  Equal.equals(before.handoff ?? null, now.handoff ?? null);
+
 export const makeRemoteAgentBridge = Effect.gen(function* () {
   const machines = yield* AgentMachines;
   const remote = yield* RemoteAgents;
@@ -155,15 +182,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const nextPollAt = new Map<string, number>();
   const backoffMs = new Map<string, number>();
   const scope = yield* Effect.scope;
-  // Per machine: the shell read under way, and the records from before it began.
-  const reads = new Map<
-    string,
-    {
-      readonly startedAt: number;
-      readonly records: ReadonlyArray<RemoteAgentRecord>;
-      readonly fiber: Fiber.Fiber<OrchestrationShellSnapshot, PeerError>;
-    }
-  >();
+  // Per machine: the poll under way. It is started, and its agents tidied, only by a pass that found none.
+  const polls = new Map<string, { reading: boolean; fiber?: Fiber.Fiber<void> }>();
+  // Per machine: the first agent the last answer was too old for.
+  const resumeAt = new Map<string, string>();
 
   const update = (
     record: RemoteAgentRecord,
@@ -966,9 +988,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const closeSettledQueue = Effect.fn("RemoteAgentBridge.closeSettledQueue")(function* (
     record: RemoteAgentRecord,
     settledAt: string,
+    readAt: number,
   ) {
     const ended = record.queuedSends.filter(
-      (send) => send.wakes !== settledAt && !send.messageId.startsWith(resultPrefix(record)),
+      (send) =>
+        send.wakes !== settledAt &&
+        !send.messageId.startsWith(resultPrefix(record)) &&
+        // One queued since the read began may follow a newer settle or wake.
+        toMs(send.queuedAt) <= readAt,
     );
     if (!ended.length) return record;
     const keeps = (send: (typeof ended)[number]) =>
@@ -1375,25 +1402,20 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const pollMachine = Effect.fn("RemoteAgentBridge.pollMachine")(function* (
     machineId: string,
     listed: ReadonlyArray<RemoteAgentRecord>,
+    poll: { reading: boolean },
   ) {
-    const begun = reads.get(machineId);
-    const now = begun?.startedAt ?? (yield* nowMs);
-    if (!begun && (nextPollAt.get(machineId) ?? 0) > now) return;
-    const fiber =
-      begun?.fiber ??
-      (yield* machines.shell(machineId, { fresh: true, patient: true }).pipe(Effect.forkIn(scope)));
-    if (!begun) reads.set(machineId, { startedAt: now, records: listed, fiber });
-    const read = yield* Fiber.await(fiber).pipe(Effect.timeoutOption(PASS_READ_WAIT));
-    if (Option.isNone(read)) return;
-    reads.delete(machineId);
-    const snapshot = yield* Effect.result(read.value);
-    // A read from an earlier pass can be older than a record. A record that changed
-    // since, by a send or a new agent, waits for the next read.
-    const before = new Map(begun?.records.map((record) => [record.threadId, record]));
-    const records =
-      begun && snapshot._tag === "Success"
-        ? listed.filter((record) => Equal.equals(before.get(record.threadId), record))
-        : listed;
+    const now = yield* nowMs;
+    const snapshot = yield* Effect.result(
+      machines.shell(machineId, { fresh: true, patient: true }),
+    );
+    poll.reading = false;
+    // Agents can have changed, come or gone while a slow answer was under way.
+    const late = (yield* nowMs) - now > LATE_ANSWER_MS;
+    const current = late
+      ? (yield* store.list).filter(
+          (record) => record.machineId === machineId && isBusyRecord(record),
+        )
+      : listed;
     if (snapshot._tag === "Failure") {
       const error: PeerError = snapshot.failure;
       const unauthorized = error.kind === "unauthorized";
@@ -1406,7 +1428,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         : Math.min((backoffMs.get(machineId) ?? 3_000) * 2, BACKOFF_MAX_MS);
       backoffMs.set(machineId, wait);
       nextPollAt.set(machineId, now + wait);
-      for (const record of records) {
+      for (const record of current) {
         if (record.handoff || record.stoppingAt) continue;
         yield* Effect.yieldNow;
         const outageConfirmed = (current: RemoteAgentRecord) =>
@@ -1455,8 +1477,21 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     backoffMs.delete(machineId);
     nextPollAt.delete(machineId);
 
-    for (const observed of records) {
+    const before = new Map(listed.map((record) => [record.threadId, record]));
+    const records = late
+      ? current.filter((record) => answerFits(before.get(record.threadId), record))
+      : listed;
+    const first = Math.max(
+      records.findIndex((record) => record.threadId === resumeAt.get(machineId)),
+      0,
+    );
+    resumeAt.delete(machineId);
+    for (const observed of [...records.slice(first), ...records.slice(0, first)]) {
       let record = observed;
+      if ((yield* nowMs) - now > ANSWER_MAX_AGE_MS) {
+        resumeAt.set(machineId, record.threadId);
+        return;
+      }
       if (record.stoppingAt || record.handoff) continue;
       yield* Effect.yieldNow;
       const candidate = snapshot.success.threads.find((t) => t.id === record.threadId);
@@ -1483,7 +1518,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         yield* update(record, (current) => Struct.omit(current, ["unreachableSince"]));
       }
       if (thread?.settledAt != null) {
-        const current = yield* closeSettledQueue(record, thread.settledAt);
+        const current = yield* closeSettledQueue(record, thread.settledAt, now);
         if (!current || !samePlacement(current, record)) continue;
         record = current;
       }
@@ -1497,7 +1532,16 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           thread.settledAt !== null ||
           (sessionHalt(thread) === "stopped" && !isThreadBusy(thread));
         if (closed && !record.inFlight && !record.waitId && !reopens) {
-          yield* reconcileClosedResult(record);
+          // One manager's trouble leaves the machine's other agents alone. It is tried again next poll.
+          yield* reconcileClosedResult(record).pipe(
+            Effect.catch((error: OrchestrationDispatchError | PeerError | RemoteAgentStoreError) =>
+              Effect.logWarning("closed manager's result not passed on yet", {
+                threadId: record.threadId,
+                error: error._tag,
+                detail: error.message,
+              }),
+            ),
+          );
           continue;
         }
         // Calling it lost would pass its results on, so that needs proof too.
@@ -1895,6 +1939,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // orchestration event. Recheck owed local results once when it resolves.
   let pendingStops = new Set<string>();
   const pollOnce = Effect.gen(function* () {
+    // An agent whose machine is still being polled is left to that poll.
+    const polled = new Set(polls.keys());
     const records = yield* store.list;
     if (pendingStops.size) {
       const projects = new Set(
@@ -1909,6 +1955,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     );
     yield* refreshProjectShells(records);
     for (const record of records) {
+      if (polled.has(record.machineId)) continue;
       if (
         record.queuedSends.some(
           (send) => send.handover || (!isBusyRecord(record) && isAttemptedResult(record, send)),
@@ -1942,14 +1989,29 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       for (const key of detailWaits.keys()) if (!pending.has(key)) detailWaits.delete(key);
     }
     const byMachine = Map.groupBy(open, (record) => record.machineId);
+    for (const [machineId, poll] of polls)
+      if (poll.reading && poll.fiber && !byMachine.has(machineId))
+        yield* Fiber.interrupt(poll.fiber);
     yield* Effect.forEach(
       [...byMachine],
       ([machineId, records]) =>
-        pollMachine(machineId, records).pipe(
-          Effect.catchCause((cause) =>
-            Effect.logWarning("remote agent poll failed", { machineId, cause: String(cause) }),
-          ),
-        ),
+        Effect.gen(function* () {
+          if (polled.has(machineId) || (nextPollAt.get(machineId) ?? 0) > (yield* nowMs)) return;
+          // The slot and its fiber go together, also when this pass is interrupted here.
+          const fiber = yield* Effect.uninterruptibleMask((restore) => {
+            const poll: { reading: boolean; fiber?: Fiber.Fiber<void> } = { reading: true };
+            polls.set(machineId, poll);
+            return restore(pollMachine(machineId, records, poll)).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("remote agent poll failed", { machineId, cause: String(cause) }),
+              ),
+              Effect.ensuring(Effect.sync(() => polls.delete(machineId))),
+              Effect.forkIn(scope),
+              Effect.tap((fiber) => Effect.sync(() => void (poll.fiber = fiber))),
+            );
+          });
+          yield* Fiber.await(fiber).pipe(Effect.timeoutOption(PASS_POLL_WAIT));
+        }),
       { concurrency: 4, discard: true },
     );
   }).pipe(

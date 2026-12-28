@@ -457,10 +457,12 @@ export const fetchPeerHostResources = (
 
 /** `PeerError.code` of a timeout while the answer was still arriving: a slow peer, not a gone one. */
 export const STILL_ANSWERING = "still-answering";
+/** The same for a patient read, which had time for any useful answer. */
+export const ANSWER_TOO_LONG = "answer-too-long";
 /** Silence longer than this at the time limit counts as no answer. */
 const STILL_ANSWERING_MS = 2_000;
 /** The longest a patient shell read may take, however steadily its bytes arrive. */
-const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
+export const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
 
 /**
  * The peer's shell. It grows with the number of threads, so a slow link can need
@@ -512,7 +514,7 @@ export const fetchPeerShell = (
             kind: "timeout",
             detail: "The linked machine did not answer in time.",
             ...(bytesAt !== undefined && now - bytesAt < STILL_ANSWERING_MS
-              ? { code: STILL_ANSWERING }
+              ? { code: patient ? ANSWER_TOO_LONG : STILL_ANSWERING }
               : {}),
           });
         yield* Effect.sleep(deadline - now);

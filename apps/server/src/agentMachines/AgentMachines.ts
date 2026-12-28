@@ -77,6 +77,8 @@ import {
   renewPeerToken,
   sendClaudePlanAssignment,
   requirePeerIdentity,
+  ANSWER_TOO_LONG,
+  PATIENT_SHELL_TIMEOUT,
   STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
@@ -248,6 +250,9 @@ export interface MachineHealth {
   readonly lastSeenAt: string | null;
 }
 
+/** A machine that sends bytes but no whole answer for this long misses, like a silent one. */
+const UNFINISHED_LIMIT_MS = 60_000;
+
 /** Unguessable, since a retry with it gets the renewed token back: 128 random bits, hex. */
 function newRenewRequestId(): string {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
@@ -323,6 +328,8 @@ const make = Effect.gen(function* () {
   /** Consecutive answers and misses; `health` turns offline only once this says down. */
   const liveness = new Map<string, LinkLiveness>();
   const lastSeen = new Map<string, number>();
+  /** When the first patient read began that never got a whole answer; gone with the next answer. */
+  const unfinishedSince = new Map<string, number>();
   // Other peer calls and token renewals update lastSeen without observing inventory.
   const lastReports = new Map<string, string>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
@@ -444,6 +451,7 @@ const make = Effect.gen(function* () {
           liveness.set(machineId, next);
           if (!next.down) yield* record(machineId, { status: "connected" });
           lastSeen.set(machineId, yield* nowMs);
+          unfinishedSince.delete(machineId);
         }
         return result;
       }).pipe(
@@ -455,6 +463,14 @@ const make = Effect.gen(function* () {
             if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
             // Its answer was still arriving, so this is neither a miss nor a whole answer.
             if (error.code === STILL_ANSWERING) return Effect.void;
+            // Bytes alone do not keep a machine up: it must finish an answer now and then.
+            if (error.code === ANSWER_TOO_LONG) {
+              const since =
+                unfinishedSince.get(machineId) ??
+                failedAt - Duration.toMillis(PATIENT_SHELL_TIMEOUT);
+              unfinishedSince.set(machineId, since);
+              if (failedAt - since < UNFINISHED_LIMIT_MS) return Effect.void;
+            }
             // The peer answered: a refusal or deferral says nothing against its liveness.
             if (
               error.kind === "plan-forbidden" ||
