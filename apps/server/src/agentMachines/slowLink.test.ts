@@ -971,6 +971,35 @@ describe("an order over a slow link", () => {
     ),
   );
 
+  it.effect("is reported once when the check after a slow list never gets an answer", () =>
+    slowLink(({ mini, pushes, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        mini.bodyMs = 4_000;
+        mini.threadMs = 60_000;
+        // On this clock the usual made-up date is still to come, and the wait would never start.
+        mini.threads = [makePeerThread("mini-agent", { latestUserMessageAt: TEST_NOW })];
+        yield* store.update("mini-agent", (record) => ({
+          ...record,
+          queuedSends: [
+            {
+              messageId: "cp-remote-send:mini-agent:m2",
+              text: "Check the total",
+              replyTo: record.creatorThreadId,
+              queuedAt: "1970-01-01T00:10:00.000Z",
+            },
+          ],
+        }));
+        expect(yield* poll(240_000)).toBeNull();
+        expect(pushes()).toEqual([]);
+        expect(yield* poll(240_000)).toBeNull();
+        expect(pushes()).toEqual([expect.stringContaining("It was not sent.")]);
+        expect(mini.took).toEqual([]);
+        expect((yield* agent).queuedSends).toEqual([]);
+      }),
+    ),
+  );
+
   it.effect("ends after 10 s when the machine is silent, and nothing was sent", () =>
     slowLink(({ mini, poll }) =>
       Effect.gen(function* () {

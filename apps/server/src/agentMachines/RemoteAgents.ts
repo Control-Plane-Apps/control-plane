@@ -695,11 +695,15 @@ export interface RemoteAgentsShape {
     },
     RemoteAgentError
   >;
-  /** Starts the oldest queued send if the peer thread is idle. Used by the bridge. */
+  /**
+   * Starts the oldest queued send if the peer thread is idle. Used by the bridge. With
+   * `unchecked`, why the thread could not be read again, it only counts as a failed try.
+   */
   readonly startQueued: (
     record: RemoteAgentRecord,
     view: PeerThreadView,
     shell?: PeerCapabilities,
+    unchecked?: PeerError,
   ) => Effect.Effect<void, RemoteAgentError>;
   /** Marks the oldest queued send as one that can never be delivered. */
   readonly failQueued: (
@@ -3438,11 +3442,11 @@ const make = Effect.gen(function* () {
    * log it. The bridge then tells the senders. A result or a user's message that
    * nobody can confirm stays queued behind the others instead.
    */
-  const runQueued: RemoteAgentsShape["startQueued"] = (record, view, shell) => {
+  const runQueued: RemoteAgentsShape["startQueued"] = (record, view, shell, unchecked) => {
     const id = record.queuedSends[0]?.messageId ?? "";
     const entry = unresolved.get(id);
     if (entry) entry.seen = false;
-    return startQueued(record, view, shell).pipe(
+    return startQueued(record, view, shell, unchecked).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const head = record.queuedSends[0];
@@ -3528,7 +3532,7 @@ const make = Effect.gen(function* () {
     attempts.delete(head.messageId);
   });
 
-  const startQueued: RemoteAgentsShape["startQueued"] = (record, view, shell = {}) =>
+  const startQueued: RemoteAgentsShape["startQueued"] = (record, view, shell = {}, unchecked) =>
     Effect.gen(function* () {
       const expected = record.queuedSends[0];
       if (!expected || record.waitId || record.inFlight || isThreadBusy(view)) return;
@@ -3540,6 +3544,7 @@ const make = Effect.gen(function* () {
       if (!current || !next || current.inFlight || next.messageId !== expected.messageId) return;
       // A Stop may have ended it since the caller looked.
       if (next.handover || next.superseded) return;
+      if (unchecked) return yield* unavailable(current.machineLabel, unchecked);
       if (!samePlacement(current, record) || next.managedOneOff !== expected.managedOneOff)
         return yield* placementChanged();
       const answer = next.text.startsWith(answerPrefix);
@@ -4220,8 +4225,8 @@ const make = Effect.gen(function* () {
           ),
         );
       }),
-    startQueued: (record, view, shell) =>
-      write(record.homeProjectId, lockedSend(record.threadId, runQueued(record, view, shell))),
+    startQueued: (...args) =>
+      write(args[0].homeProjectId, lockedSend(args[0].threadId, runQueued(...args))),
     failQueued: (record, view, reason) =>
       write(
         record.homeProjectId,

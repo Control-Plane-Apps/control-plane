@@ -2338,7 +2338,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           }
         }
         // A slow answer can predate a settle or a turn there, and a message would wake or
-        // steer the agent. Ask again first. Without an answer the message stays queued.
+        // steer the agent. Ask again first. Without an answer the message stays queued,
+        // and its sender hears so after the time that any failing message gets.
         const unchanged =
           (yield* nowMs) - now <= LATE_ANSWER_MS
             ? Effect.succeed(true)
@@ -2351,24 +2352,29 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                     seen.latestTurn?.turnId === thread.latestTurn?.turnId
                   );
                 }),
-                Effect.orElseSucceed(() => false),
               );
-        const start = remote.startQueued(record, thread, snapshot.success).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning("queued send to a remote agent was not started", {
-              agentThreadId: record.threadId,
-              detail: error.detail,
-            }).pipe(
-              Effect.andThen(
-                error.stuck && !shownStuck.has(next.messageId)
-                  ? showStuck(record, next, error.detail)
-                  : Effect.void,
+        const start = (unchecked?: PeerError) =>
+          remote.startQueued(record, thread, snapshot.success, unchecked).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("queued send to a remote agent was not started", {
+                agentThreadId: record.threadId,
+                detail: error.detail,
+              }).pipe(
+                Effect.andThen(
+                  error.stuck && !shownStuck.has(next.messageId)
+                    ? showStuck(record, next, error.detail)
+                    : Effect.void,
+                ),
               ),
             ),
-          ),
-        );
+          );
         // The time of a sending tool, so a slow link that delayed the answer lets these through.
-        yield* withSendDeadline(Effect.flatMap(unchanged, (same) => (same ? start : Effect.void)));
+        yield* withSendDeadline(
+          Effect.matchEffect(unchanged, {
+            onSuccess: (same) => (same ? start() : Effect.void),
+            onFailure: start,
+          }),
+        );
       }
     }
   });
