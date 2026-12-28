@@ -1362,7 +1362,8 @@ describe("messages waiting when the server is killed", () => {
           const set = yield* sql`SELECT 1 FROM orchestration_events
             WHERE command_id GLOB 'cp-waiting-session:*'`;
           assert.lengthOf(set, 1);
-          assert.deepStrictEqual(yield* notices(COORDINATOR), [id]);
+          // Its home tells the sender, so nobody here does as well.
+          assert.deepStrictEqual(yield* notices(COORDINATOR), []);
         }),
     });
   });
