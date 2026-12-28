@@ -1514,7 +1514,7 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     tick.pipe(Effect.flatMap((createdAt) => engineOf(thread).dispatch(command(createdAt))));
   const session = (
     thread: ThreadId,
-    status: "ready" | "stopped" | "running",
+    status: "ready" | "stopped" | "running" | "error",
     turn: string | null = null,
   ) =>
     dispatch(thread, (createdAt) => ({
@@ -1772,6 +1772,8 @@ const makeTeam = Effect.fn("makeTeam")(function* (
     checkpoint,
     rewind,
     sleep: (thread: ThreadId) => session(thread, "stopped"),
+    /** The provider failed, which ends the turn. */
+    fail: (thread: ThreadId) => session(thread, "error"),
     place: (thread: ThreadId, side: Side) => sides.set(thread, side),
     settle,
     approval,
@@ -3386,6 +3388,41 @@ for (const on of TEAMS) {
       ),
     );
 }
+
+for (const on of TEAMS)
+  for (const woke of ["the failure report", "the coordinator"] as const)
+    for (const stopped of [false, true])
+      it.effect(
+        `a worker whose turn failed ${stopped ? "and that was stopped refuses" : "takes"} new work (${on.manager} manager, ${on.worker} worker, woken by ${woke})`,
+        () =>
+          withTeam(on, (team, link) =>
+            Effect.gen(function* () {
+              yield* team.fail(team.worker);
+              yield* team.poll;
+              expect(yield* team.received(team.manager, "): failed")).toBe(1);
+              yield* team.begin(team.manager, "review");
+              if (stopped) {
+                yield* team.stop(team.worker);
+                yield* team.sleep(team.worker);
+              }
+              if (woke === "the coordinator") {
+                yield* team.finish(team.manager, "review", "Reviewed");
+                yield* team.poll;
+                yield* link.home(team.owner.send({ threadId: team.manager, message: "Go on" }));
+                yield* team.poll;
+                yield* team.begin(team.manager, "next");
+              }
+              const before = yield* team.starts(team.worker);
+              const said = yield* tell(team, "Try it again");
+              if (stopped) expect(said).toContain("was stopped");
+              else expect(said).toBe("sent");
+              yield* workOff(team);
+              const times = stopped ? 0 : 1;
+              expect(yield* team.received(team.worker, "Try it again")).toBe(times);
+              expect((yield* team.starts(team.worker)) - before).toBe(times);
+            }),
+          ),
+      );
 
 // The coordinator's own message started the worker's last turn, so its report went to the
 // coordinator and the manager has no report left to answer.
