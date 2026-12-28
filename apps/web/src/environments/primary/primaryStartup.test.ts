@@ -34,6 +34,7 @@ async function loadPage() {
   const { beginFromSavedContent, primaryStartup, primaryStartupAtom } =
     await import("./primaryStartup");
   const { getPrimaryKnownEnvironment } = await import("./context");
+  const { submitServerAuthCredential } = await import("./auth");
 
   const requests: Array<{ answer: (value: unknown) => void; refuse: () => void }> = [];
   __setPrimaryHttpRunnerForTests(
@@ -58,6 +59,11 @@ async function loadPage() {
     remembered: () => primaryStartup.rememberedFor(location.href),
     known: () => getPrimaryKnownEnvironment()?.environmentId,
     saved: () => readRememberedPrimary(localStorage),
+    /** Pairs in this page, then reports the result as the root route does. */
+    pair: async (code: string) => {
+      await submitServerAuthCredential(code);
+      primaryStartup.signInChecked({ status: "authenticated" });
+    },
   };
 }
 
@@ -150,6 +156,27 @@ describe("primaryStartup with a server that does not answer", () => {
     expect(page.phase()).toBe("ended");
     expect(page.remembered()).toBeNull();
     expect(page.allowed).not.toHaveBeenCalled();
+  });
+
+  it("does not end a new pairing over a refusal from before it", async () => {
+    const page = await loadPage();
+    await vi.advanceTimersByTimeAsync(10_000);
+    page.requests[3]!.answer(HOME);
+    await flush();
+    page.descriptor.refuse();
+    await flush();
+    expect(page.phase()).toBe("refused");
+
+    const paired = page.pair("code");
+    await flush();
+    expect(page.requests).toHaveLength(5);
+    page.requests[4]!.answer(SIGNED_IN);
+    await flush();
+    expect(page.requests).toHaveLength(6);
+    page.requests[5]!.answer(SIGNED_IN);
+    await paired;
+    expect(page.phase()).toBe("passed");
+    expect(page.allowed).toHaveBeenCalledTimes(1);
   });
 
   it("never shows another server that a late answer names", async () => {
