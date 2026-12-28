@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@cp/client-runtime/environment";
+import { isEnvironmentHeld } from "@cp/client-runtime/state/connections";
 import type { ScopedThreadRef } from "@cp/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useLayoutEffect, useState } from "react";
@@ -88,8 +89,7 @@ export function ThreadRouteView({ target }: { target: ThreadRouteTarget }) {
   // waits: mounting it could send, or change the draft as if the machine were gone.
   const environmentId =
     target.kind === "server" ? target.threadRef.environmentId : draftSession?.environmentId;
-  const environmentHeld =
-    environmentId !== undefined && catalog.heldEnvironmentIds?.has(environmentId) === true;
+  const environmentHeld = environmentId !== undefined && isEnvironmentHeld(catalog, environmentId);
   const draftThread = useComposerDraftStore((store) =>
     serverThreadRef ? store.getDraftThreadByRef(serverThreadRef) : null,
   );

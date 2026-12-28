@@ -1777,6 +1777,52 @@ describe("saved environments held back", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("says it holds environments with an unknown id until the platform lists them", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      let unidentified = true;
+      const harness = yield* makeHarness([], [BEARER_PROFILE], [], {
+        hold: {
+          isHeld: () => true,
+          released: Deferred.await(gate),
+          hasUnidentified: () => unidentified,
+        },
+      });
+      const second = new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: BEARER_PROFILE,
+        credential: BEARER_CREDENTIAL,
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const missing: Array<string> = [];
+        yield* SubscriptionRef.changes(registry.holdsUnidentified!).pipe(
+          Stream.runForEach((holds) =>
+            listed(registry).pipe(
+              Effect.map((ids) => {
+                if (!holds && !ids.includes(BEARER_TARGET.environmentId)) missing.push("missing");
+              }),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+        yield* registry.start;
+        yield* registry.reconcilePlatform([PLATFORM]);
+        yield* Deferred.succeed(gate, undefined);
+        yield* settle;
+        // Released, but the platform has not asked its own environments yet.
+        expect(yield* SubscriptionRef.get(registry.holdsUnidentified!)).toBe(true);
+
+        unidentified = false;
+        yield* registry.reconcilePlatform([PLATFORM, second]);
+        yield* settle;
+        expect(yield* SubscriptionRef.get(registry.holdsUnidentified!)).toBe(false);
+        expect(yield* listed(registry)).toContain(BEARER_TARGET.environmentId);
+        expect(missing).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("work for a held environment waits and then runs once", () =>
     Effect.gen(function* () {
       const harness = yield* makeHeld([BEARER_TARGET]);

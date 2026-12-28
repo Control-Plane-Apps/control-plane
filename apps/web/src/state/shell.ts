@@ -13,6 +13,7 @@ import {
   type EnvironmentCatalogState,
   enabledEnvironmentIds,
   hasHeldEnvironments,
+  isEnvironmentHeld,
 } from "@cp/client-runtime/state/connections";
 import type { EnvironmentId } from "@cp/contracts";
 import * as Option from "effect/Option";
@@ -89,7 +90,7 @@ export function isEnvironmentRemoved(
   requiresPrimaryEnvironment = expectsPrimaryEnvironment(),
 ): boolean {
   if (!catalog.isReady || catalog.entries.has(environmentId)) return false;
-  if (catalog.heldEnvironmentIds?.has(environmentId)) return false;
+  if (isEnvironmentHeld(catalog, environmentId)) return false;
   return catalogDiscoveryComplete(catalog, requiresPrimaryEnvironment);
 }
 

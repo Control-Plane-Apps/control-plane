@@ -28,6 +28,8 @@ vi.mock("../components/ChatView", () => ({
 const MAIN = EnvironmentId.make("environment-main");
 const OTHER = EnvironmentId.make("environment-other");
 const OTHER_URL = "http://other.test:3773/";
+const SECOND = EnvironmentId.make("environment-second");
+const SECOND_URL = "http://second.test:3774/";
 
 type Answer = () => Promise<Response>;
 interface MainServer {
@@ -110,8 +112,12 @@ function memoryIndexedDb(stores: Map<string, Map<IDBValidKey, unknown>>) {
 }
 
 /** Loads the app's real startup check and connections, as one page would. */
-async function openPage(main: MainServer, options: { readonly fromSaved?: boolean } = {}) {
+async function openPage(
+  main: MainServer,
+  options: { readonly fromSaved?: boolean; readonly desktop?: boolean } = {},
+) {
   const requests: string[] = [];
+  const secondRequests: string[] = [];
   const sockets: string[] = [];
   const stores = new Map([
     [
@@ -154,8 +160,40 @@ async function openPage(main: MainServer, options: { readonly fromSaved?: boolea
   ]);
   const catalogBefore = stores.get("catalog")!.get("document");
   vi.stubGlobal("indexedDB", memoryIndexedDb(stores));
+  const bootstrap = (id: string, httpBaseUrl: string) => ({
+    id,
+    label: id,
+    httpBaseUrl,
+    wsBaseUrl: httpBaseUrl.replace("http", "ws"),
+    bootstrapToken: "app-token",
+  });
+  vi.stubGlobal(
+    "desktopBridge",
+    options.desktop === true
+      ? {
+          getLocalEnvironmentBootstraps: () => [
+            bootstrap("primary", "http://127.0.0.1:3773/"),
+            bootstrap("wsl:Linux", SECOND_URL),
+          ],
+          getLocalEnvironmentBearerToken: () => Promise.resolve("main-token"),
+        }
+      : undefined,
+  );
   vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
     const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    if (url.host === new URL(SECOND_URL).host) {
+      secondRequests.push(url.pathname);
+      if (url.pathname === "/.well-known/t3/environment") return json(descriptor(SECOND));
+      return url.pathname === "/oauth/token"
+        ? json({
+            access_token: "second-token",
+            issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            token_type: "Bearer",
+            expires_in: 3_600,
+            scope: "orchestration:read",
+          })
+        : json({ ticket: "ticket", expiresAt: "2099-01-01T00:00:00.000Z" });
+    }
     if (url.host === new URL(OTHER_URL).host) {
       requests.push(url.pathname);
       return url.pathname === "/.well-known/t3/environment"
@@ -163,6 +201,8 @@ async function openPage(main: MainServer, options: { readonly fromSaved?: boolea
         : json({ ticket: "ticket", expiresAt: "2099-01-01T00:00:00.000Z" });
     }
     if (url.pathname === "/api/auth/session") return main.session();
+    // The desktop app also offers its own credential after a "not signed in".
+    if (url.pathname === "/api/auth/browser-session") return revoked();
     if (url.pathname === "/.well-known/t3/environment") return main.descriptor();
     return silent();
   });
@@ -177,6 +217,7 @@ async function openPage(main: MainServer, options: { readonly fromSaved?: boolea
       constructor(url: string | URL) {
         super();
         if (String(url).includes("other.test")) sockets.push(String(url));
+        if (String(url).includes("second.test")) secondRequests.push("socket");
       }
       send() {}
       close() {}
@@ -196,7 +237,7 @@ async function openPage(main: MainServer, options: { readonly fromSaved?: boolea
 
   if (options.fromSaved !== false) {
     rememberPrimary(localStorage, {
-      server: new URL("/", location.href).href,
+      server: options.desktop === true ? "desktop" : new URL("/", location.href).href,
       environmentId: MAIN,
       label: "Main",
       signIn: signInMark.page,
@@ -208,13 +249,23 @@ async function openPage(main: MainServer, options: { readonly fromSaved?: boolea
   const catalog = () => appAtomRegistry.get(environmentCatalog.catalogValueAtom);
   return {
     requests,
+    secondRequests,
     sockets,
     appAtomRegistry,
     primaryStartup,
     beginFromSavedContent,
     phase: () => appAtomRegistry.get(primaryStartupAtom).phase,
     listed: () => [...catalog().entries.keys()],
-    looksRemoved: () => isEnvironmentRemoved(catalog(), OTHER),
+    looksRemoved: (environmentId = OTHER) => isEnvironmentRemoved(catalog(), environmentId),
+    everLookedRemoved: (environmentId: EnvironmentId) => {
+      let removed = false;
+      cleanups.push(
+        appAtomRegistry.subscribe(environmentCatalog.catalogValueAtom, (current) => {
+          removed ||= isEnvironmentRemoved(current, environmentId);
+        }),
+      );
+      return () => removed;
+    },
     bootstrapped: () => appAtomRegistry.get(allEnvironmentShellsBootstrappedAtom),
     tasksMachine: () => appAtomRegistry.get(taskEnvironmentIdAtom),
     retry: () => environmentCatalog.retryNow.run(appAtomRegistry, OTHER),
@@ -298,6 +349,88 @@ describe("other saved machines while the startup check runs", () => {
     expect(page.listed()).toEqual([OTHER, MAIN]);
     expect(page.requests).toEqual(["/.well-known/t3/environment", "/api/auth/websocket-ticket"]);
     expect(page.sockets).toHaveLength(1);
+  });
+
+  it.each(cases)(
+    "keeps the desktop's second backend waiting too when the main server %s",
+    async (_, main, end) => {
+      localStorage.setItem(TASKS_KEY, SECOND);
+      const page = await openPage(main, { desktop: true });
+      await pass(100);
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new Event("focus"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      await pass(120_000);
+
+      expect(page.phase()).toBe(end);
+      expect(page.secondRequests).toEqual([]);
+      expect(page.requests).toEqual([]);
+      expect(page.listed()).not.toContain(SECOND);
+      // Its id is only known once it answers, and it is not removed meanwhile.
+      expect(page.looksRemoved(SECOND)).toBe(false);
+      expect(page.bootstrapped()).toBe(false);
+      expect(page.tasksMachine()).toBe(SECOND);
+      expect(localStorage.getItem(TASKS_KEY)).toBe(SECOND);
+    },
+  );
+
+  it("keeps the desktop's second backend waiting when the sign-in ends before the check passes", async () => {
+    const page = await openPage({ session: signedIn, descriptor: silent }, { desktop: true });
+    await pass(100);
+    expect(page.phase()).toBe("checking");
+    page.primaryStartup.signInEnded();
+    await pass(120_000);
+    expect(page.phase()).toBe("ended");
+    expect(page.secondRequests).toEqual([]);
+    expect(page.listed()).not.toContain(SECOND);
+  });
+
+  it("lists and connects the desktop's second backend once when the check passes", async () => {
+    let answer: (response: Promise<Response>) => void = () => {};
+    const page = await openPage(
+      { session: () => new Promise((resolve) => (answer = resolve)), descriptor: identified },
+      { desktop: true },
+    );
+    const everRemoved = page.everLookedRemoved(SECOND);
+    await pass(2_300);
+    expect(page.secondRequests).toEqual([]);
+
+    answer(signedIn());
+    await pass(50);
+    const connectedOnce = [
+      "/.well-known/t3/environment",
+      "/oauth/token",
+      "/.well-known/t3/environment",
+      "/api/auth/websocket-ticket",
+      "socket",
+    ];
+    expect(page.phase()).toBe("passed");
+    expect([...page.listed()].sort()).toEqual([MAIN, OTHER, SECOND].sort());
+    expect(page.secondRequests).toEqual(connectedOnce);
+
+    // Later polls neither ask it again nor take it off the list.
+    await pass(9_000);
+    page.primaryStartup.signInEnded();
+    await pass(4_000);
+    expect(page.secondRequests).toEqual(connectedOnce);
+    expect(page.listed()).toContain(SECOND);
+    expect(everRemoved()).toBe(false);
+    expect(page.looksRemoved(EnvironmentId.make("environment-gone"))).toBe(true);
+  });
+
+  it("asks the desktop's second backend after the main server when nothing is saved", async () => {
+    let answer: (response: Promise<Response>) => void = () => {};
+    const page = await openPage(
+      { session: signedIn, descriptor: () => new Promise((resolve) => (answer = resolve)) },
+      { desktop: true, fromSaved: false },
+    );
+    await pass(5_000);
+    expect(page.phase()).toBe("off");
+    expect(page.secondRequests).toEqual([]);
+    answer(identified());
+    await pass(50);
+    expect(page.listed()).toContain(SECOND);
+    expect(page.secondRequests.filter((request) => request === "socket")).toHaveLength(1);
   });
 
   it("asks neither a newly paired machine nor the cloud account before the check passes", async () => {

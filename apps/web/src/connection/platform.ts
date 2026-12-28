@@ -61,6 +61,7 @@ import { appAtomRegistry } from "../rpc/atomRegistry";
 import { acknowledgeRpcRequest, trackRpcRequestSent } from "../rpc/requestLatencyState";
 import {
   desktopLocalConnectionId,
+  readDesktopSecondaryBootstraps,
   readDesktopSecondaryBootstrapsResult,
   type DesktopSecondaryBootstrapsRead,
 } from "./desktopLocal";
@@ -344,6 +345,7 @@ const capabilitiesLayer = Layer.effectContext(
       Context.add(SavedEnvironmentsHold, {
         isHeld: primaryStartup.holdsOtherMachines,
         released: Effect.promise(primaryStartup.allowed),
+        hasUnidentified: () => desktopBackendsHeld && readDesktopSecondaryBootstraps().length > 0,
       }),
     );
   }),
@@ -529,6 +531,11 @@ export function secondaryRegistrationsToRetainAfterTopologyRead(
   );
 }
 
+// Whether the desktop's other local backends wait for the startup check, like
+// the other saved machines. Stays true until they have been asked once after it
+// passed: their environment ids are only known from their answers.
+let desktopBackendsHeld = false;
+
 const platformConnectionSourceLayer = Layer.effect(
   PlatformConnectionSource,
   Effect.gen(function* () {
@@ -538,6 +545,14 @@ const platformConnectionSourceLayer = Layer.effect(
       });
     }
     const cacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
+    desktopBackendsHeld = primaryStartup.holdsOtherMachines();
+    let mayUseDesktopBackends = !desktopBackendsHeld;
+    const polls = Stream.tick(PLATFORM_POLL_INTERVAL);
+    const released = Stream.fromEffect(
+      Effect.promise(primaryStartup.allowed).pipe(
+        Effect.andThen(Effect.sync(() => void (mayUseDesktopBackends = true))),
+      ),
+    );
 
     // Resolve the full set of platform-managed environments the host currently
     // reports: the primary (same-origin cookie auth) plus any desktop-local
@@ -586,6 +601,11 @@ const platformConnectionSourceLayer = Layer.effect(
             registrations.push(built.value);
           }
         }
+      }
+
+      if (!mayUseDesktopBackends) {
+        yield* Ref.set(cacheRef, next);
+        return registrations;
       }
 
       const topologyRead = readDesktopSecondaryBootstrapsResult();
@@ -638,11 +658,12 @@ const platformConnectionSourceLayer = Layer.effect(
       }
 
       yield* Ref.set(cacheRef, next);
+      desktopBackendsHeld = false;
       return registrations as ReadonlyArray<PlatformConnectionRegistration>;
     }).pipe(Effect.provide(FetchHttpClient.layer));
 
     return PlatformConnectionSource.of({
-      registrations: Stream.tick(PLATFORM_POLL_INTERVAL).pipe(
+      registrations: (desktopBackendsHeld ? Stream.merge(polls, released) : polls).pipe(
         Stream.mapEffect(() => buildPlatformRegistrations),
       ),
     });

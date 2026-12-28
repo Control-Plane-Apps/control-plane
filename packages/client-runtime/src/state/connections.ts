@@ -28,11 +28,27 @@ export interface EnvironmentCatalogState {
    * `entries`, but not removed either.
    */
   readonly heldEnvironmentIds?: ReadonlySet<EnvironmentIdType>;
+  /** Some environments waiting to be listed have an id that is not known yet. */
+  readonly holdsUnidentified?: boolean;
 }
 
 /** Whether `entries` still misses saved environments that wait to be listed. */
 export function hasHeldEnvironments(catalog: EnvironmentCatalogState): boolean {
-  return catalog.heldEnvironmentIds !== undefined && catalog.heldEnvironmentIds.size > 0;
+  return (
+    catalog.holdsUnidentified === true ||
+    (catalog.heldEnvironmentIds !== undefined && catalog.heldEnvironmentIds.size > 0)
+  );
+}
+
+/** Whether this environment waits, or may be waiting, to be listed. */
+export function isEnvironmentHeld(
+  catalog: EnvironmentCatalogState,
+  environmentId: EnvironmentIdType,
+): boolean {
+  if (catalog.entries.has(environmentId)) return false;
+  return (
+    catalog.holdsUnidentified === true || catalog.heldEnvironmentIds?.has(environmentId) === true
+  );
 }
 
 /**
@@ -65,22 +81,32 @@ export function createEnvironmentCatalogAtoms<R, E>(
       EnvironmentRegistry.EnvironmentRegistry.pipe(
         Effect.map((registry): Stream.Stream<EnvironmentCatalogState> => {
           const held = registry.heldEnvironmentIds;
-          if (held === undefined) {
+          const unidentified = registry.holdsUnidentified;
+          if (held === undefined || unidentified === undefined) {
             return SubscriptionRef.changes(registry.entries).pipe(
               Stream.map((entries) => ({ isReady: true, entries })),
             );
           }
-          return Stream.merge(
-            SubscriptionRef.changes(registry.entries),
-            SubscriptionRef.changes(held),
+          return Stream.mergeAll<
+            ReadonlyMap<unknown, unknown> | ReadonlySet<unknown> | boolean,
+            never,
+            never
+          >(
+            [
+              SubscriptionRef.changes(registry.entries),
+              SubscriptionRef.changes(held),
+              SubscriptionRef.changes(unidentified),
+            ],
+            { concurrency: "unbounded" },
           ).pipe(
             Stream.mapEffect(() =>
               // Held is read first: a release lists environments before it
               // clears this, so none is ever missing from both.
               Effect.gen(function* () {
                 const heldEnvironmentIds = yield* SubscriptionRef.get(held);
+                const holdsUnidentified = yield* SubscriptionRef.get(unidentified);
                 const entries = yield* SubscriptionRef.get(registry.entries);
-                return { isReady: true, entries, heldEnvironmentIds };
+                return { isReady: true, entries, heldEnvironmentIds, holdsUnidentified };
               }),
             ),
           );

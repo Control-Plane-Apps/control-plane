@@ -77,6 +77,11 @@ export class EnvironmentRegistry extends Context.Service<
      * these. Only present when this client started with some held back.
      */
     readonly heldEnvironmentIds?: SubscriptionRef.SubscriptionRef<ReadonlySet<EnvironmentId>>;
+    /**
+     * Whether environments with a still unknown id are held back too, so any id
+     * that is not listed may belong to one. Present along with the above.
+     */
+    readonly holdsUnidentified?: SubscriptionRef.SubscriptionRef<boolean>;
     /** Completes once saved environments may be contacted. */
     readonly released?: Effect.Effect<void>;
     readonly networkStatus: SubscriptionRef.SubscriptionRef<NetworkStatus>;
@@ -207,6 +212,8 @@ export const make = Effect.gen(function* () {
   const heldEnvironmentIds = yield* SubscriptionRef.make<ReadonlySet<EnvironmentId>>(
     new Set((yield* Ref.get(heldEntries)).keys()),
   );
+  const readHoldsUnidentified = () => startsHeld && hold.hasUnidentified?.() === true;
+  const holdsUnidentified = yield* SubscriptionRef.make(readHoldsUnidentified());
   const networkStatus = yield* SubscriptionRef.make(yield* connectivity.status);
   const serviceScopes = yield* SubscriptionRef.make<
     ReadonlyMap<EnvironmentId, EnvironmentServiceScope>
@@ -733,6 +740,8 @@ export const make = Effect.gen(function* () {
       { discard: true },
     );
     yield* Effect.forEach(platformRegistrations, installPlatformRegistration, { discard: true });
+    // After listing them, so none ever looks removed.
+    yield* SubscriptionRef.set(holdsUnidentified, readHoldsUnidentified());
   });
 
   const remove = Effect.fn("EnvironmentRegistry.remove")(function* (environmentId: EnvironmentId) {
@@ -962,7 +971,7 @@ export const make = Effect.gen(function* () {
 
   return EnvironmentRegistry.of({
     entries,
-    ...(startsHeld ? { heldEnvironmentIds, released } : {}),
+    ...(startsHeld ? { heldEnvironmentIds, holdsUnidentified, released } : {}),
     networkStatus,
     start,
     register,

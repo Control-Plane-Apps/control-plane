@@ -1,6 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentConnectionPhase } from "@cp/client-runtime/connection";
-import { enabledEnvironmentIds, hasHeldEnvironments } from "@cp/client-runtime/state/connections";
+import {
+  enabledEnvironmentIds,
+  hasHeldEnvironments,
+  isEnvironmentHeld,
+} from "@cp/client-runtime/state/connections";
 import type { EnvironmentId, Task, TaskIntent } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/unstable/reactivity";
@@ -71,7 +75,7 @@ export const taskEnvironmentIdAtom = Atom.make((get): EnvironmentId | null => {
   if (hasHeldEnvironments(catalog)) {
     if (
       rememberedTaskEnvironmentId !== null &&
-      catalog.heldEnvironmentIds?.has(rememberedTaskEnvironmentId)
+      isEnvironmentHeld(catalog, rememberedTaskEnvironmentId)
     ) {
       return rememberedTaskEnvironmentId;
     }
