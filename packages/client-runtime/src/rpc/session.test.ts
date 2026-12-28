@@ -1,4 +1,5 @@
 import {
+  ORCHESTRATION_WS_METHODS,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProviderDriverKind,
@@ -37,6 +38,7 @@ import {
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as Persistence from "../platform/persistence.ts";
+import { remoteHttpClientLayer } from "./http.ts";
 import * as RpcSession from "./session.ts";
 import { makeEnvironmentServerConfigState } from "../state/server.ts";
 import { applyServerConfigProjection } from "../state/serverConfigProjection.ts";
@@ -223,6 +225,7 @@ const LEGACY_SERVER_CONFIG = {
 
 const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
   options: RpcSession.RpcSessionOptions = {},
+  fetchFn: typeof fetch = () => Promise.reject(new Error("Unexpected HTTP request.")),
 ) {
   const sockets: TestWebSocket[] = [];
   const socketOptions: Array<Socket.WebSocketConstructorOptions | undefined> = [];
@@ -232,7 +235,9 @@ const makeFactory = Effect.fn("TestRpcSessionFactory.make")(function* (
     sockets.push(socket);
     return socket as unknown as globalThis.WebSocket;
   });
-  const layer = RpcSession.layerWithOptions(options).pipe(Layer.provide(constructorLayer));
+  const layer = RpcSession.layerWithOptions(options).pipe(
+    Layer.provide(Layer.merge(constructorLayer, remoteHttpClientLayer(fetchFn))),
+  );
   const factory = yield* RpcSession.RpcSessionFactory.pipe(Effect.provide(layer));
   return { factory, sockets, socketOptions };
 });
@@ -1223,6 +1228,58 @@ describe("RpcSessionFactory", () => {
       expect(error).toBeInstanceOf(ConnectionTransientError);
       expect(error).toMatchObject({ reason: "transport" });
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("reports a list as loading until its first answer arrives", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect(PREPARED);
+      const readyFiber = yield* Effect.forkChild(session.ready);
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      yield* completeInitialConfig(socket);
+      yield* Fiber.join(readyFiber);
+      // The config subscription is outstanding too, but never holds a list.
+      expect(yield* session.loadingList).toBe(false);
+
+      yield* session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}).pipe(
+        Stream.runDrain,
+        Effect.forkChild,
+      );
+      const request = yield* awaitRequest(socket, 1);
+      expect(request.tag).toBe(ORCHESTRATION_WS_METHODS.subscribeShell);
+      expect(yield* session.loadingList).toBe(true);
+
+      socket.serverMessage(
+        encodeJson({ _tag: "Chunk", requestId: request.id, values: [{ kind: "synchronized" }] }),
+      );
+      for (let turn = 0; turn < 20 && (yield* session.loadingList); turn += 1) {
+        yield* Effect.yieldNow;
+      }
+      expect(yield* session.loadingList).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("asks the server outside the socket and without the sign-in", () =>
+    Effect.gen(function* () {
+      const requests: Array<{ readonly url: string; readonly authorization: string | null }> = [];
+      const { factory } = yield* makeFactory({}, (input, init) => {
+        const request = new Request(input, init);
+        requests.push({ url: request.url, authorization: request.headers.get("authorization") });
+        return Promise.resolve(
+          requests.length === 1
+            ? Response.json(ENCODED_SERVER_CONFIG.environment)
+            : new Response("Bad gateway", { status: 502 }),
+        );
+      });
+      const session = yield* factory.connect(PREPARED);
+      yield* session.askServer;
+      expect(requests).toEqual([
+        { url: `${PREPARED.httpBaseUrl}/.well-known/t3/environment`, authorization: null },
+      ]);
+      // A proxy answering for a missing server is not an answer.
+      expect((yield* Effect.exit(session.askServer))._tag).toBe("Failure");
+    }).pipe(Effect.scoped),
   );
 
   it.effect("counts any inbound frame as liveness when pongs are delayed", () =>

@@ -13,6 +13,11 @@ import * as Socket from "effect/unstable/socket/Socket";
  */
 export const SOCKET_LIVENESS_TIMEOUT_MS = 45_000;
 
+// A deadline noticed this late means the whole app was frozen (a suspended
+// phone, a sleeping laptop), so frames may be waiting that nobody could read.
+const FROZEN_AFTER_MS = 2_000;
+const THAW_GRACE_MS = 5_000;
+
 // The RPC protocol's keepalive frames under the JSON serialization this
 // runtime uses (`RpcSerialization.layerJson`).
 const PING_FRAME = JSON.stringify({ _tag: "Ping" });
@@ -31,7 +36,8 @@ export interface SocketLiveness {
  * pong frames. This wrapper answers each ping with a local pong while the
  * server has sent anything within `timeoutMs`, still forwards the real ping so
  * an idle connection keeps producing traffic, and fails the read side itself
- * once nothing has arrived for `timeoutMs`.
+ * once nothing has arrived for `timeoutMs`. After the app itself was frozen past
+ * that point, waiting frames get a few seconds to arrive first.
  */
 export const makeSocketLiveness = Effect.fnUntraced(function* (
   inner: Socket.Socket,
@@ -40,13 +46,17 @@ export const makeSocketLiveness = Effect.fnUntraced(function* (
   const timeoutMs = options?.timeoutMs ?? SOCKET_LIVENESS_TIMEOUT_MS;
   const localPongs = yield* Queue.sliding<void>(1);
   let lastInboundAt: number | null = null;
+  let silentAt = 0;
 
-  const isAlive = Effect.map(
-    Clock.currentTimeMillis,
-    (now) => lastInboundAt !== null && now - lastInboundAt < timeoutMs,
-  );
+  /** Time left before the connection counts as silent, zero or less once it does. */
+  const remainingMs = Effect.map(Clock.currentTimeMillis, (now) => {
+    if (now - silentAt > FROZEN_AFTER_MS) silentAt = now + THAW_GRACE_MS;
+    return silentAt - now;
+  });
+  const isAlive = Effect.map(remainingMs, (remaining) => lastInboundAt !== null && remaining > 0);
   const markInbound = Effect.map(Clock.currentTimeMillis, (now) => {
     lastInboundAt = now;
+    silentAt = now + timeoutMs;
   });
 
   const reader: Socket.Socket["reader"] = Effect.gen(function* () {
@@ -56,9 +66,9 @@ export const makeSocketLiveness = Effect.fnUntraced(function* (
     yield* Queue.clear(localPongs);
 
     const silenceTimeout = Effect.gen(function* () {
-      const now = yield* Clock.currentTimeMillis;
-      const remaining = (lastInboundAt ?? now) + timeoutMs - now;
-      if (remaining > 0) {
+      for (;;) {
+        const remaining = yield* remainingMs;
+        if (remaining <= 0) break;
         yield* Effect.sleep(remaining);
       }
       return yield* new Socket.SocketError({
