@@ -50,8 +50,98 @@ interface Assignment {
   stopped: string | null;
 }
 
-/** Messages per statement. Each one can need several pages that are not in memory. */
+/** Messages or receipts per statement. Each one can need several pages that are not in memory. */
 const MESSAGES_PER_READ = 150;
+
+type ReceiptKey = Pick<
+  Assignment,
+  "managerId" | "targetId" | "requestId" | "version" | "assignmentId"
+>;
+
+interface AssignmentReceipt {
+  lookup: number;
+  version: number;
+  assignment: string;
+  owner: string | null;
+  at: string;
+  manager: ThreadId;
+  target: ThreadId;
+  request: string;
+  revision: number;
+  state: string;
+  evidence: string;
+}
+
+const receiptColumns = (sql: SqlClient.SqlClient) => sql`q.key AS lookup,
+  json_extract(a.payload_json,'$.scopeVersion') AS version,
+  json_extract(a.payload_json,'$.assignmentId') AS assignment,
+  json_extract(a.payload_json,'$.managerId') AS owner,
+  a.created_at AS at,a.thread_id AS manager,json_extract(a.payload_json,'$.target') AS target,
+  json_extract(a.payload_json,'$.requestId') AS request,json_extract(a.payload_json,'$.revision') AS revision,
+  json_extract(a.payload_json,'$.state') AS state,json_extract(a.payload_json,'$.evidence') AS evidence`;
+
+// IDs go on with a comma, and "-" is the next character.
+const receiptRange = (q: ReceiptKey, journalId: string) => {
+  const prefix = receiptIdPrefix(q.managerId, q.targetId, q.requestId);
+  return [prefix + ",", prefix + "-", journalId];
+};
+
+/** Whether a receipt speaks for this scope of the request, under its current owner. */
+const speaksFor = (a: AssignmentReceipt, q: ReceiptKey, journalId: string) =>
+  a.version === q.version &&
+  a.assignment === q.assignmentId &&
+  (a.owner === q.managerId || (!a.owner && q.version === 1 && journalId === q.managerId)) &&
+  a.manager === journalId &&
+  a.target === q.targetId &&
+  a.request === q.requestId;
+
+/** A closed assignment: the newest receipt of its current request is one of these. */
+export interface ClosedAssignment {
+  readonly state: "verified" | "not-needed";
+  readonly target: string;
+  readonly assignment: string;
+}
+
+/**
+ * The requests that are closed, by position. It reads one receipt per request, the one with the
+ * highest revision in its ID. Anything unexpected about that receipt leaves the request out, so
+ * the full read decides.
+ */
+const readClosed = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  project: ProjectId,
+  requests: readonly ReceiptKey[],
+  journalOf: (q: ReceiptKey) => string,
+  pause: Effect.Effect<void> | null,
+) {
+  const closed = new Map<number, ClosedAssignment>();
+  const size = pause ? MESSAGES_PER_READ : requests.length;
+  for (let start = 0; start < requests.length; start += size) {
+    if (pause && start) yield* pause;
+    const page = requests.slice(start, start + size);
+    // 23 is where the JSON in an ID starts. The inner read needs only the primary key's index.
+    for (const a of yield* sql<AssignmentReceipt & { id: string }>`
+      SELECT a.activity_id AS id,${receiptColumns(sql)}
+      FROM json_each(${encodeId(page.map((q) => receiptRange(q, journalOf(q))))}) q
+      CROSS JOIN projection_thread_activities a ON a.activity_id=(
+        SELECT b.activity_id FROM projection_thread_activities b
+        WHERE b.activity_id>json_extract(q.value,'$[0]') AND b.activity_id<json_extract(q.value,'$[1]')
+        ORDER BY CASE WHEN json_valid(substr(b.activity_id,23))
+          THEN json_extract(substr(b.activity_id,23),'$[#-1]') ELSE 9e999 END DESC,b.rowid LIMIT 1)
+        AND +a.kind='agent.assignment.receipt'
+      CROSS JOIN projection_threads t ON t.thread_id=a.thread_id AND t.project_id=${project}
+      WHERE CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json,'$.state') END IN ('verified','not-needed')`) {
+      const q = page[a.lookup]!;
+      if (a.id.endsWith(`,${a.revision}]`) && speaksFor(a, q, journalOf(q)))
+        closed.set(start + a.lookup, {
+          state: a.state as ClosedAssignment["state"],
+          target: q.targetId,
+          assignment: q.assignmentId,
+        });
+    }
+  }
+  return closed;
+});
 
 const inTransaction = (sql: SqlClient.SqlClient) =>
   Effect.map(Effect.serviceOption(sql.transactionService), Option.isSome);
@@ -91,26 +181,54 @@ export const readInPieces = <A, E, R>(
 
 // Ordinary managed requests already have durable delivery IDs. Recording them
 // as grants would make them eligible for dispatch and prevent Project moves.
+// With `request`, it reads only the assignments whose current request can be that one.
 export const assignmentEvidence = (
   sql: SqlClient.SqlClient,
   project: ProjectId,
   viewer: ThreadId,
   records: readonly RemoteAgentRecord[],
   recovery = false,
+  request?: string,
 ) =>
   readInPieces(sql, (pause) =>
-    readAssignments(sql, project, viewer, records, recovery, pause, () => true),
+    Effect.gen(function* () {
+      // A local request's ID is its message's ID. A linked agent's messages are elsewhere.
+      const [message] =
+        request === undefined
+          ? []
+          : yield* sql<{
+              thread: string;
+            }>`SELECT thread_id AS thread FROM projection_thread_messages WHERE message_id=${request}`;
+      const linked = new Set(records.map((r) => r.threadId));
+      return yield* readAssignments(sql, project, viewer, records, {
+        recovery,
+        pause,
+        wanted: (target) =>
+          request === undefined || target === message?.thread || linked.has(target),
+      });
+    }),
   );
 
-/** `wanted` leaves out requests by target and manager before their history is read. */
+interface AssignmentRead {
+  readonly recovery: boolean;
+  readonly pause: Effect.Effect<void> | null;
+  /** Leaves out requests by target and manager before their history is read. */
+  readonly wanted: (target: string, manager: string) => boolean;
+  /**
+   * Which closed assignments the caller has no use for. They are left out before their
+   * history is read. A few still come back, when closing them takes the full read to see.
+   */
+  readonly unneeded?: (closed: ClosedAssignment) => boolean;
+  /** Leaves out agents that are settled, archived, deleted or lost, or whose manager is. */
+  readonly activeOnly?: boolean | undefined;
+}
+
 export const readAssignments = (
   sql: SqlClient.SqlClient,
   project: ProjectId,
   viewer: ThreadId,
   records: readonly RemoteAgentRecord[],
-  recovery: boolean,
-  pause: Effect.Effect<void> | null,
-  wanted: (target: string, manager: string) => boolean,
+  { recovery, pause, wanted, unneeded, activeOnly = false }: AssignmentRead,
 ) =>
   Effect.gen(function* () {
     const [home] = records.length
@@ -126,17 +244,99 @@ export const readAssignments = (
           .filter((r) => r.homeProjectId === project && isActiveManager(r, home.coordinator))
           .map((r) => r.threadId)
       : [];
+    // Rows of an ID that is both here and linked depend on each other, so those are never left out.
+    const known = new Set(records.map((r) => r.threadId));
+    const workers = (yield* sql<{ id: ThreadId; manager: ThreadId; away: number }>`
+      SELECT w.thread_id AS id,w.created_by_thread_id AS manager,
+        (w.deleted_at IS NOT NULL OR w.archived_at IS NOT NULL OR w.settled_at IS NOT NULL OR w.settled_override='settled'
+          OR s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL OR s.settled_at IS NOT NULL OR s.settled_override='settled') IS TRUE AS away
+      FROM projection_threads w LEFT JOIN projection_threads s ON s.thread_id=w.created_by_thread_id AND s.project_id=w.project_id
+      WHERE w.project_id=${project} AND w.created_by_thread_id IS NOT NULL
+      ORDER BY w.deleted_at,w.created_at,w.rowid`).filter(
+      (w) => wanted(w.id, w.manager) && !(activeOnly && w.away && !known.has(w.id)),
+    );
+    // Only the first message and requests from the manager can make an assignment. This index
+    // holds what tells them apart, so no message is read here.
+    const found = workers.length
+      ? (yield* sql<{ place: number; messages: number; openings: number; opening: string | null }>`
+      SELECT k.key AS place,count(*) AS messages,sum(v.message_id GLOB 'cp-agent-message:*') AS openings,
+        max(CASE WHEN v.message_id GLOB 'cp-agent-message:*' AND json_extract(v.source_json,'$.replyTo')=json_extract(k.value,'$[1]')
+          THEN v.message_id END) AS opening
+      FROM json_each(${encodeId(workers.map((w) => [w.id, w.manager]))}) k
+      CROSS JOIN projection_thread_messages v INDEXED BY idx_projection_thread_messages_user_requests
+        ON v.thread_id=json_extract(k.value,'$[0]') AND v.role='user'
+        AND (v.message_id GLOB 'cp-agent-message:*' OR json_extract(v.source_json,'$.replyTo')=json_extract(k.value,'$[1]'))
+      GROUP BY k.key ORDER BY k.key`)
+          .filter((row) => row.openings)
+          .map((row) => ({ ...row, ...workers[row.place]! }))
+      : [];
+    const skipped = new Set<string>();
+    if (unneeded) {
+      // One first message that asks for a result makes at most one assignment. Without another
+      // request from the manager, its current request is that message, at version 1.
+      const single = found.filter((w) => w.openings === 1 && w.opening && !known.has(w.id));
+      const keyOf = (w: (typeof single)[number], requestId: string, version: number) => ({
+        managerId: w.manager,
+        targetId: w.id,
+        assignmentId: w.opening!,
+        requestId,
+        version,
+      });
+      const current: ReceiptKey[] = single
+        .filter((w) => w.messages === 1)
+        .map((w) => keyOf(w, w.opening!, 1));
+      // Otherwise its follow-ups count. Only their source tells them from other requests, so
+      // look only where the worker has a receipt at all.
+      const several = single.filter((w) => w.messages > 1);
+      const pages: (typeof several)[] = [];
+      let size = 0;
+      for (const w of several) {
+        if (!pages.length || (pause && size + w.messages > MESSAGES_PER_READ)) {
+          pages.push([]);
+          size = 0;
+        }
+        pages.at(-1)!.push(w);
+        size += w.messages;
+      }
+      for (const page of pages) {
+        if (pause && page !== pages[0]) yield* pause;
+        const keys = page.map((w) => {
+          const prefix = "cp-assignment-receipt:" + encodeId([w.manager, w.id]).slice(0, -1);
+          return [w.id, w.manager, prefix + ",", prefix + "-"];
+        });
+        for (const row of yield* sql<{ place: number; version: number; request: string }>`
+          SELECT f.place,f.version,m.message_id AS request FROM (
+            SELECT k.key AS place,count(*) AS version,max(v.rowid) AS latest
+            FROM json_each(${encodeId(keys)}) k
+            CROSS JOIN projection_thread_messages v INDEXED BY idx_projection_thread_messages_user_requests
+              ON v.thread_id=json_extract(k.value,'$[0]') AND v.role='user'
+            WHERE EXISTS(SELECT 1 FROM projection_thread_activities a
+                WHERE a.activity_id>json_extract(k.value,'$[2]') AND a.activity_id<json_extract(k.value,'$[3]'))
+              AND CASE WHEN v.message_id GLOB 'cp-agent-message:*' THEN 1
+                WHEN json_extract(v.source_json,'$.replyTo')=json_extract(k.value,'$[1]')
+                THEN json_extract(v.source_json,'$.threadId')=json_extract(k.value,'$[1]')
+                  AND json_extract(v.source_json,'$.assignmentFollowUp')=1 END
+            GROUP BY k.key) f
+          CROSS JOIN projection_thread_messages m ON m.rowid=f.latest`)
+          current.push(keyOf(page[row.place]!, row.request, row.version));
+      }
+      if (pause && pages.length) yield* pause;
+      const closed = yield* readClosed(
+        sql,
+        project,
+        current,
+        (q) => (home && placed.includes(q.managerId) ? home.coordinator : q.managerId),
+        pause,
+      );
+      for (const item of closed.values()) if (unneeded(item)) skipped.add(item.target);
+    }
     const read = new Set<string>();
     const managers = new Set<string>();
     const batches: string[][] = [];
     const limit = pause ? MESSAGES_PER_READ : Infinity;
     let size = 0;
-    for (const w of yield* sql<{ id: string; manager: string; messages: number }>`
-      SELECT w.thread_id AS id,w.created_by_thread_id AS manager,
-        (SELECT count(*) FROM projection_thread_messages v WHERE v.thread_id=w.thread_id AND v.role='user') AS messages
-      FROM projection_threads w WHERE w.project_id=${project} AND w.created_by_thread_id IS NOT NULL
-      ORDER BY w.deleted_at,w.created_at,w.rowid`) {
-      if (!w.messages || !wanted(w.id, w.manager)) continue;
+    for (const w of found) {
+      if (skipped.has(w.id)) continue;
       if (!batches.length || size + w.messages > limit) {
         batches.push([]);
         size = 0;
@@ -161,7 +361,7 @@ export const readAssignments = (
       if (pause && batch !== batches[0]) yield* pause;
       const ids = encodeId(batch);
       // source_json is stored after the message text, so every look at it can cost several
-      // pages. "asks" is the only pass over a worker's messages. CROSS JOIN keeps SQLite on this order.
+      // pages. "asks" is the only pass over a worker's requests. CROSS JOIN keeps SQLite on this order.
       local.push(
         ...(yield* sql<Assignment>`
     WITH work AS MATERIALIZED (
@@ -182,7 +382,9 @@ export const readAssignments = (
         (json_extract(v.source_json,'$.replyTo')=manager) IS TRUE AS asked,
         (json_extract(v.source_json,'$.assignmentFollowUp')=1) IS TRUE AS follows,
         json_extract(v.source_json,'$.assignmentContext') IS NOT NULL AS scoped
-      FROM work CROSS JOIN projection_thread_messages v ON v.thread_id=worker AND v.role='user'
+      FROM work CROSS JOIN projection_thread_messages v INDEXED BY idx_projection_thread_messages_user_requests
+        ON v.thread_id=worker AND v.role='user'
+        AND (v.message_id GLOB 'cp-agent-message:*' OR json_extract(v.source_json,'$.replyTo')=manager)
       WHERE json_extract(v.source_json,'$.threadId')=manager
     ), totals AS (
       SELECT *,sum(asked AND follows) OVER thread AS followUps,
@@ -231,9 +433,16 @@ export const readAssignments = (
       if ((stops.get(row.managerId) ?? "") >= row.since) row.stopped = "Stopped";
     if (pause && batches.length > 1) yield* pause;
     const linked = records.filter(
-      (r) => wanted(r.threadId, r.creatorThreadId) || read.has(r.threadId),
+      (r) =>
+        read.has(r.threadId) ||
+        (wanted(r.threadId, r.creatorThreadId) &&
+          !(
+            activeOnly &&
+            (r.state === "settled" || r.state === "lost") &&
+            known.size === records.length
+          )),
     );
-    const requests = [...local];
+    let requests = [...local];
     for (const row of local)
       if (home && placed.includes(row.managerId)) journal.set(row.targetId, home.coordinator);
     for (const r of linked) {
@@ -342,35 +551,28 @@ export const readAssignments = (
             : null,
       });
     }
+    const journalOf = (q: ReceiptKey) => journal.get(q.targetId) ?? q.managerId;
+    if (unneeded && requests.length > local.length) {
+      const closed = yield* readClosed(
+        sql,
+        project,
+        requests.slice(local.length),
+        journalOf,
+        pause,
+      );
+      requests = requests.filter((_, index) => {
+        const item = closed.get(index - local.length);
+        return !item || !unneeded(item);
+      });
+    }
     if (!requests.length) return [];
-    const journalOf = (q: Assignment) => journal.get(q.targetId) ?? q.managerId;
     // This runs on most Project reads and covers every request the Project ever made, so
     // look each one up by ID. Comparing them all with every receipt froze the server.
-    // IDs go on with a comma, and "-" is the next character. The unary plus keeps SQLite
-    // on the ID, since a coordinator's journal can hold most of a Project's receipts.
-    const lookups = requests.map((q) => {
-      const prefix = receiptIdPrefix(q.managerId, q.targetId, q.requestId);
-      return [prefix + ",", prefix + "-", journalOf(q)];
-    });
-    const reports = yield* sql<{
-      lookup: number;
-      version: number;
-      assignment: string;
-      owner: string | null;
-      at: string;
-      manager: ThreadId;
-      target: ThreadId;
-      request: string;
-      revision: number;
-      state: string;
-      evidence: string;
-    }>`
-    SELECT q.key AS lookup,json_extract(a.payload_json,'$.scopeVersion') AS version,
-      json_extract(a.payload_json,'$.assignmentId') AS assignment,
-      json_extract(a.payload_json,'$.managerId') AS owner,
-      a.created_at AS at,a.thread_id AS manager,json_extract(a.payload_json,'$.target') AS target,
-      json_extract(a.payload_json,'$.requestId') AS request,json_extract(a.payload_json,'$.revision') AS revision,
-      json_extract(a.payload_json,'$.state') AS state,json_extract(a.payload_json,'$.evidence') AS evidence
+    // The unary plus keeps SQLite on the ID, since a coordinator's journal can hold most of a
+    // Project's receipts.
+    const lookups = requests.map((q) => receiptRange(q, journalOf(q)));
+    const reports = yield* sql<AssignmentReceipt>`
+    SELECT ${receiptColumns(sql)}
     FROM json_each(${encodeId(lookups)}) q CROSS JOIN projection_thread_activities a
       ON a.activity_id>json_extract(q.value,'$[0]') AND a.activity_id<json_extract(q.value,'$[1]')
       AND +a.thread_id=json_extract(q.value,'$[2]') AND +a.kind='agent.assignment.receipt'
@@ -379,15 +581,7 @@ export const readAssignments = (
     const histories = Map.groupBy(reports, (a) => a.lookup);
     return requests.map((q, index) => {
       const journalId = journalOf(q);
-      const history = (histories.get(index) ?? []).filter(
-        (a) =>
-          a.version === q.version &&
-          a.assignment === q.assignmentId &&
-          (a.owner === q.managerId || (!a.owner && q.version === 1 && journalId === q.managerId)) &&
-          a.manager === journalId &&
-          a.target === q.targetId &&
-          a.request === q.requestId,
-      );
+      const history = (histories.get(index) ?? []).filter((a) => speaksFor(a, q, journalId));
       const last = history[0];
       const context = q.context ? decodeContext(q.context) : null;
       const receiptState = last?.state ?? (q.delivered ? "delivered" : "queued");
@@ -426,9 +620,14 @@ export const assignmentDecision = (
 ) =>
   Effect.gen(function* () {
     if ((yield* projectMoveFenceOwner(sql, project)) !== null) return "Project move in progress.";
-    const rows = (yield* assignmentEvidence(sql, project, viewer, records)).filter(
-      (q) => q.requestId === input.requestId,
-    );
+    const rows = (yield* assignmentEvidence(
+      sql,
+      project,
+      viewer,
+      records,
+      false,
+      input.requestId,
+    )).filter((q) => q.requestId === input.requestId);
     const q = rows[0];
     const closing = input.state === "verified" || input.state === "not-needed";
     if (!q || rows.length !== 1)

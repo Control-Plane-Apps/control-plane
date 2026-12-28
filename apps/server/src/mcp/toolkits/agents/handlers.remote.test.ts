@@ -52,6 +52,7 @@ import {
 } from "../../../agentMachines/testFixtures.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
+import { activeThreadReads } from "../../../orchestration/activeThreads.testHelper.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionProjectRepository } from "../../../persistence/Services/ProjectionProjects.ts";
 import { ProjectionThreadMessageRepository } from "../../../persistence/Services/ProjectionThreadMessages.ts";
@@ -347,6 +348,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
           threads: [...threads.values()],
           updatedAt: LONG_AGO,
         }),
+      ...activeThreadReads(() => threads.values()),
     }),
     Layer.mock(ProjectionTurnRepository)({ listByThreadId: () => Effect.succeed([]) }),
     Layer.mock(ProjectionProjectRepository)({}),

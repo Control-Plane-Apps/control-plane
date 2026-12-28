@@ -65,6 +65,7 @@ import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   RemoteAgentStore,
+  type RemoteAgentStoreError,
   type RemoteAgentStoreShape,
   type RemoteAgentRecord,
 } from "../agentMachines/RemoteAgentStore.ts";
@@ -611,6 +612,11 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   input: {
     readonly pushId: string;
     readonly linkedChild?: RemoteAgentRecord;
+    /** For news without a request: it is queued only if `holds` under this agent's lock. */
+    readonly condition?: {
+      readonly threadId: string;
+      readonly holds: Effect.Effect<boolean, RemoteAgentStoreError>;
+    };
     readonly completed?: boolean;
     readonly replyPath: ReadonlyArray<ThreadId>;
     readonly sender: { readonly id: string; readonly title: string };
@@ -683,6 +689,15 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
       const received = latest.resultReceipts?.includes(input.pushId);
       if (!received && (latest.state !== "open" || latest.stoppingAt || latest.handoff))
         return Option.none<RemoteAgentRecord>();
+      if (!child && input.condition && !received) {
+        const { threadId, holds } = input.condition;
+        return yield* withRemoteAgentLock(
+          threadId,
+          Effect.gen(function* () {
+            return (yield* holds) ? yield* admit() : Option.none<RemoteAgentRecord>();
+          }),
+        );
+      }
       if (!child) return received ? Option.some(latest) : yield* admit();
       const request = child.inFlight;
       if (child.threadId !== input.sender.id || child.manager || !request)
@@ -1375,7 +1390,9 @@ export const make = Effect.gen(function* () {
       );
       const now = Date.parse(yield* nowIso);
       const owners = Option.isSome(remoteStore) ? yield* remoteStore.value.listForStatus : [];
-      for (const row of yield* currentHandoffs(sql, owners, project.id)) {
+      for (const row of yield* currentHandoffs(sql, owners, project.id, {
+        activeOnly: true,
+      })) {
         if (recoveryWake(row, now, minutes)?.id === delivery.messageId)
           return yield* pendingInterruption(sql, row);
       }

@@ -233,7 +233,20 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
         runStatementValues(statement, params),
       );
 
-    return identity<Connection>({
+    // A transaction normally ends itself. When SQLite refuses a COMMIT it can stay open, and
+    // every later transaction on this connection would then fail while plain writes joined it
+    // and were never committed. Runs before the lock is handed back, so no other transaction
+    // starts first, and never fails, so the lock always goes back.
+    const endAbandonedTransaction = (): Effect.Effect<void> => {
+      try {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        return Effect.void;
+      } catch (cause) {
+        return Effect.logWarning("could not roll back a transaction left open", { cause });
+      }
+    };
+
+    const connection = identity<Connection>({
       execute(sql, params, rowTransform) {
         return rowTransform ? Effect.map(run(sql, params), rowTransform) : run(sql, params);
       },
@@ -258,17 +271,22 @@ const makeWithDatabase = Effect.fn("makeWithDatabase")(function* (
         return Stream.die(new UnsupportedNodeSqliteOperationError());
       },
     });
+    return { connection, endAbandonedTransaction };
   });
 
   const semaphore = yield* Semaphore.make(1);
-  const connection = yield* makeConnection;
+  const { connection, endAbandonedTransaction } = yield* makeConnection;
 
   const acquirer = semaphore.withPermits(1)(Effect.succeed(connection));
+  const releaseTransaction = Effect.suspend(() => {
+    const report = endAbandonedTransaction();
+    return Effect.andThen(semaphore.release(1), report);
+  });
   const transactionAcquirer = Effect.uninterruptibleMask((restore) => {
     const fiber = Fiber.getCurrent()!;
     const scope = Context.getUnsafe(fiber.context, Scope.Scope);
     return Effect.as(
-      Effect.tap(restore(semaphore.take(1)), () => Scope.addFinalizer(scope, semaphore.release(1))),
+      Effect.tap(restore(semaphore.take(1)), () => Scope.addFinalizer(scope, releaseTransaction)),
       connection,
     );
   });

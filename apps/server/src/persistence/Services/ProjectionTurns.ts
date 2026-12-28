@@ -145,6 +145,13 @@ export interface ProjectionTurnRepositoryShape {
   ) => Effect.Effect<ReadonlyArray<ProjectionTurn>, ProjectionRepositoryError>;
 
   /**
+   * Lists only the running concrete turns of a thread, in `listByThreadId` order, without reading the file lists of finished turns.
+   */
+  readonly listRunningByThreadId: (
+    input: ListProjectionTurnsByThreadInput,
+  ) => Effect.Effect<ReadonlyArray<ProjectionTurnById>, ProjectionRepositoryError>;
+
+  /**
    * Looks up a concrete turn row by `{threadId, turnId}` and never returns pending placeholder rows.
    */
   readonly getByTurnId: (

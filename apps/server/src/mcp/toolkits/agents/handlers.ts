@@ -316,6 +316,27 @@ export const makeAgentHandlers = Effect.gen(function* () {
     createdByThreadId: ThreadId.make(record.creatorThreadId),
   });
 
+  /** The unarchived threads `ref` could name, as `agentRefCandidates` picks them. */
+  const localCandidates = Effect.fn("AgentsToolkit.localCandidates")(function* (
+    manager: Manager,
+    ref: string,
+  ) {
+    const id = ref.trim();
+    const byId = id
+      ? Option.getOrNull(yield* snapshots.getThreadShellById(ThreadId.make(id)))
+      : null;
+    if (byId !== null) return [byId];
+    const projectId = manager.project.id;
+    const named = agentRefCandidates(ref, {
+      threads: yield* snapshots.getActiveThreadTitles(projectId),
+      projectId,
+    });
+    return yield* snapshots.getActiveThreadShells({
+      projectId,
+      threadIds: named.map((thread) => thread.id),
+    });
+  }, Effect.mapError(readFailed));
+
   /**
    * An agent a tool names: a local thread, or one the registry knows on a
    * linked machine. Local wins a title unless a remote agent the caller manages
@@ -331,17 +352,13 @@ export const makeAgentHandlers = Effect.gen(function* () {
         record.homeProjectId === manager.project.id &&
         canManageAgent(manager.project, manager.caller, remoteAsManaged(record)),
     );
-    const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
-    const candidates = agentRefCandidates(ref, {
-      threads: snapshot.threads,
-      projectId: manager.project.id,
-    });
     const byRemoteId = found.find((record) => record.threadId === ref.trim());
     if (byRemoteId !== undefined) {
       return managed.includes(byRemoteId)
         ? ({ kind: "remote", record: byRemoteId } as const)
         : yield* new NotYourAgentError({ agent: ref });
     }
+    const candidates = yield* localCandidates(manager, ref);
     const canManage = yield* managesThread(manager, candidates);
     const resolved = resolveAgentRef(ref, {
       threads: candidates,
@@ -1168,13 +1185,14 @@ export const makeAgentHandlers = Effect.gen(function* () {
     cp_agent_list: (input) =>
       Effect.gen(function* () {
         const manager = yield* requireManager();
-        const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
+        // A manager only ever manages threads of its own Project.
+        const listed = yield* snapshots
+          .getActiveThreadShells({
+            projectId: manager.project.id,
+            withoutSettled: input.includeSettled !== true,
+          })
+          .pipe(Effect.mapError(readFailed));
         const now = yield* nowIso;
-        const listed = snapshot.threads.filter(
-          (thread) =>
-            thread.archivedAt === null &&
-            (input.includeSettled === true || thread.settledAt === null),
-        );
         const canManage = yield* managesThread(manager, listed);
         const local = listed
           .filter((thread) => canManage(thread))
@@ -1423,6 +1441,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
               sql.value,
               (yield* remote.list(manager.project.id)).map(({ record }) => record),
               manager.project.id,
+              { agents: new Set([targetId]) },
             ).pipe(
               Effect.map((rows) => {
                 const row = rows.find((item) => item.target === targetId);
@@ -1574,13 +1593,20 @@ export const makeAgentHandlers = Effect.gen(function* () {
             record.homeProjectId === manager.project.id &&
             sameRef(record.threadId, record.title),
         );
-        const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.mapError(readFailed));
-        const local = snapshot.threads.filter(
-          (thread) =>
-            thread.projectId === manager.project.id &&
-            thread.archivedAt == null &&
-            sameRef(thread.id, thread.title) &&
-            agentManagerRole(manager.project, thread) === "standing",
+        const projectId = manager.project.id;
+        const local = yield* snapshots.getActiveThreadTitles(projectId).pipe(
+          Effect.flatMap((threads) =>
+            snapshots.getActiveThreadShells({
+              projectId,
+              threadIds: threads
+                .filter((thread) => sameRef(thread.id, thread.title))
+                .map((thread) => thread.id),
+            }),
+          ),
+          Effect.mapError(readFailed),
+          Effect.map((threads) =>
+            threads.filter((thread) => agentManagerRole(manager.project, thread) === "standing"),
+          ),
         );
         const candidates = [
           ...local.map((thread) => ({ id: thread.id as string, linked: false })),
