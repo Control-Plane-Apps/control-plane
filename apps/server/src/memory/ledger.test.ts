@@ -651,7 +651,7 @@ describe("writer leases", () => {
       const commits = commitCount(root);
       let reset = false;
       (writer as any).git = async (args: string[]) => {
-        if (args[0] === step && !reset) {
+        if (args.includes(step) && !reset) {
           reset = true;
           await git(["reset", "-q", "--hard"]);
           await git(["clean", "-qfd"]);
@@ -680,20 +680,69 @@ describe("writer leases", () => {
       ["commit", () => git(["rm", "-q", "--cached", "global/lost.md"])],
     ] as const) {
       let lost = false;
+      let committed = false;
       (writer as any).git = async (args: string[]) => {
-        if (args[0] === step && !lost) {
+        if (args.includes(step) && !lost) {
           lost = true;
           await lose();
         }
+        committed ||= args.includes("commit");
         return git(args);
       };
       await expect(
         writer.supersede({ ...input, id: "lost", supersedes: ["before"] }),
-      ).rejects.toBeInstanceOf(LedgerConflictError);
+      ).rejects.toThrow(/so it was undone/);
       expect(lost).toBe(true);
+      // Half a change that shows before the commit is never committed at all.
+      expect(committed).toBe(step === "commit");
       expect(commitCount(root)).toBe(commits);
       expect(gitStatus(root)).toBe("");
       expect((await listCurrent(root)).map((m) => m.id)).toEqual(["before"]);
+    }
+  });
+
+  it("drops nobody else's commit when it undoes a save", async () => {
+    await writer.record({ ...input, id: "before" });
+    const git = (writer as any).git.bind(writer);
+    const other = NodePath.join(root, "global", "other.md");
+    (writer as any).git = async (args: string[]) => {
+      if (args.includes("commit")) await git(["rm", "-q", "--cached", "global/lost.md"]);
+      const out = await git(args);
+      if (args.includes("commit")) {
+        // A program that ignores the lock commits on top straight away.
+        await NodeFSP.writeFile(other, "From someone else\n");
+        await git(["add", "global/other.md"]);
+        await git(["commit", "-qm", "someone else"]);
+      }
+      return out;
+    };
+    await expect(writer.record({ ...input, id: "lost" })).rejects.toThrow(/could not be undone/);
+    (writer as any).git = git;
+    expect(await git(["log", "-1", "--format=%s"])).toBe("someone else\n");
+    expect(await NodeFSP.readFile(other, "utf8")).toBe("From someone else\n");
+    expect(gitStatus(root)).toBe("");
+  });
+
+  it("gives the lock file advice only for a lock file that is there", async () => {
+    const folder = NodePath.join(root, "it's here");
+    const quoted = new LedgerWriter({ root: folder });
+    await quoted.record({ ...input, id: "first" });
+    const blocker = NodePath.join(folder, ".git", "index.lock");
+    await NodeFSP.writeFile(blocker, "");
+    await expect(quoted.record({ ...input, id: "second" })).rejects.toThrow(
+      `Git's lock file ${blocker} is in the way`,
+    );
+    await NodeFSP.unlink(blocker);
+    await quoted.record({ ...input, id: "third" });
+    const git = (quoted as any).git.bind(quoted);
+    const heads = NodePath.join(folder, ".git", "refs", "heads");
+    await NodeFSP.chmod(heads, 0o555);
+    try {
+      const denied = git(["update-ref", "refs/heads/new", "HEAD"]);
+      await expect(denied).rejects.toThrow(/Permission denied/);
+      await expect(denied).rejects.not.toThrow(/is in the way/);
+    } finally {
+      await NodeFSP.chmod(heads, 0o755);
     }
   });
 
@@ -710,13 +759,14 @@ describe("writer leases", () => {
     }
   });
 
-  it("refuses a damaged main branch instead of starting a new ledger over it", async () => {
+  it("refuses a damaged or missing main branch instead of starting a new ledger over it", async () => {
     await writer.record({ ...input, id: "listed" });
     await writer.close();
     const main = NodePath.join(root, ".git", "refs", "heads", "main");
     const commit = await NodeFSP.readFile(main);
-    for (const damage of ["", "damaged"]) {
-      await NodeFSP.writeFile(main, damage);
+    for (const damage of ["", "damaged", null]) {
+      if (damage === null) await NodeFSP.unlink(main);
+      else await NodeFSP.writeFile(main, damage);
       await expect(new LedgerWriter({ root }).record({ ...input, id: "new" })).rejects.toThrow();
       expect(await readIndex(root, "global")).toContain("listed");
     }

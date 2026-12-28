@@ -58,8 +58,8 @@ export class LedgerGitLockError extends Error {
 }
 
 export class LedgerConflictError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "LedgerConflictError";
   }
 }
@@ -896,11 +896,20 @@ export class LedgerWriter {
     await this.git(["add", "-A"]);
     await confirm(["ls-files", "-z"]);
     const message = trailers.length > 0 ? `${subject}\n\n${trailers.join("\n")}` : subject;
-    await this.git(["commit", "-q", "--no-verify", "-m", message]);
-    const commit = (await this.git(["rev-parse", "HEAD"])).trim();
+    // Git names the commit it made as "[main <id>] subject". HEAD may already be another one.
+    const made = await this.git(["-c", "core.abbrev=40", "commit", "--no-verify", "-m", message]);
+    const id = /^\[[^\]\n]* ([0-9a-f]{40,})\]/m.exec(made)?.[1];
+    if (!id) throw new Error("git commit did not name the commit it made");
+    const commit = (await this.git(["rev-parse", "--verify", id])).trim();
     await confirm(["ls-tree", "-r", "-z", "--name-only", commit]).catch(async (error) => {
-      // The caller's rollback goes to HEAD, which must not be this commit.
-      await this.git(["update-ref", "HEAD", `${commit}^`, commit]);
+      // The caller's rollback goes to HEAD, which must not be this commit. Git refuses
+      // when HEAD has moved on, so nobody else's commit is dropped.
+      await this.git(["update-ref", "HEAD", `${commit}^`, commit]).catch((cause) => {
+        throw new LedgerConflictError(
+          "Something else changed the memory folder during this save, and it could not be undone. Check which memories are there before trying again.",
+          { cause },
+        );
+      });
       throw error;
     });
     try {
@@ -936,11 +945,12 @@ export class LedgerWriter {
       ],
       {
         cwd: this.root,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...env },
+        // Git's own words, not translated: the lock error below is read from them.
+        env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", ...env },
         maxBuffer: 16 * 1024 * 1024,
       },
     ).catch((error) => {
-      const lock = /'([^'\n]+\.lock)'/.exec(String(error.stderr))?.[1];
+      const lock = /Unable to create '(.+\.lock)': File exists/.exec(String(error.stderr))?.[1];
       throw lock ? new LedgerGitLockError(lock, error) : error;
     });
     return stdout;
