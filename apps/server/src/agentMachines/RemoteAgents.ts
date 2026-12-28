@@ -248,6 +248,20 @@ const enqueueWaking = (record: RemoteAgentRecord, item: QueuedSend) => {
   return at < 0 ? [...record.queuedSends, item] : record.queuedSends.toSpliced(at, 0, item);
 };
 
+/** Whether the agent was settled, archived, dismissed or told to stop after `seen` was read. */
+const closedSince = (current: RemoteAgentRecord, seen: RemoteAgentRecord) =>
+  (current.stoppingAt ?? null) !== (seen.stoppingAt ?? null) ||
+  (current.state !== "open" &&
+    (current.state !== seen.state || current.endedAt !== seen.endedAt)) ||
+  current.archiveConfirmed !== seen.archiveConfirmed;
+
+/**
+ * The record of an agent that a queued message waits for. The bridge follows up
+ * open agents only, so a settled one opens again with its message.
+ */
+const reopened = (record: RemoteAgentRecord): RemoteAgentRecord =>
+  record.state === "settled" ? { ...record, state: "open", endedAt: null } : record;
+
 /** The longest one attempt takes: a fresh shell, then the start. */
 const ATTEMPT_MS = Duration.toMillis(Duration.sum(PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT));
 
@@ -2839,9 +2853,13 @@ const make = Effect.gen(function* () {
         ) {
           const { settledAt } = view;
           // Sent again after a settle, the waiting decision wakes the agent.
-          if (prior && settledAt !== null && !input.peer)
+          if (prior && (settledAt !== null || latest.state === "settled") && !input.peer)
             yield* store
-              .update(record.threadId, (current) => supersede(current, latest, settledAt))
+              .update(record.threadId, (current) =>
+                closedSince(current, latest)
+                  ? current
+                  : reopened(settledAt === null ? current : supersede(current, latest, settledAt)),
+              )
               .pipe(Effect.mapError(storeFailed));
           return {
             queued: !!prior,
@@ -3035,6 +3053,7 @@ const make = Effect.gen(function* () {
         if (input.revisionOf) yield* verifyRevisionTarget(latest);
         const saved = yield* store
           .update(record.threadId, (current) => {
+            if (closedSince(current, latest)) return current;
             if (input.revisionOf && !currentRevision(current, latest)) return current;
             if (
               input.coordinatorInstruction &&
@@ -3050,7 +3069,7 @@ const make = Effect.gen(function* () {
             onDispatch();
             const enqueue = wakes ? enqueueWaking : enqueueDecision;
             return {
-              ...current,
+              ...reopened(current),
               queuedSends: enqueue(wakes ? supersede(current, latest, wakes) : current, {
                 ...(userDecision ? { decision: userDecision } : {}),
                 ...managed,
@@ -3111,10 +3130,13 @@ const make = Effect.gen(function* () {
             // and tells the sender if it can never be delivered.
             const saved = yield* store
               .update(record.threadId, (current) =>
-                !sameManagedState(current, latest) || current.inFlight || current.stoppingAt
+                !sameManagedState(current, latest) ||
+                closedSince(current, latest) ||
+                current.inFlight ||
+                current.stoppingAt
                   ? current
                   : {
-                      ...current,
+                      ...reopened(current),
                       queuedSends: [
                         attempted,
                         ...(wakes ? supersede(current, latest, wakes) : current).queuedSends,
