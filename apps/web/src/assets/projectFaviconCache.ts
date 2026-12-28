@@ -5,6 +5,13 @@ import {
   PROJECT_FAVICON_THUMBNAIL_SIZE,
 } from "@cp/client-runtime/project-favicon-cache";
 
+import {
+  isPendingMark,
+  openSaved,
+  sealSaved,
+  signInMark,
+} from "../environments/primary/signInMark";
+
 const DATABASE_NAME = "t3code:project-favicons";
 const DATABASE_VERSION = 2;
 const STORE_NAME = "images";
@@ -45,6 +52,30 @@ async function withStore<A>(
   return request?.result;
 }
 
+/** The saved icon, or null unless it was saved under this page's sign-in. */
+function openIcon(saved: unknown): unknown {
+  const icon = openSaved(signInMark.page, saved);
+  return icon === null ? null : JSON.parse(icon);
+}
+
+/**
+ * Removes icons no page can show again: those of an earlier sign-in and those
+ * saved before icons had one. The mark is read in the same step as the removal,
+ * so a page that is no longer current never removes a newer sign-in's icons.
+ */
+async function removeUnreadableIcons() {
+  await withStore("readwrite", (store) => {
+    const keys = store.getAllKeys();
+    const saved = store.getAll();
+    saved.addEventListener("success", () => {
+      if (isPendingMark(signInMark.page) || !signInMark.isCurrent()) return;
+      keys.result.forEach((key, index) => {
+        if (openSaved(signInMark.page, saved.result[index]) === null) store.delete(key);
+      });
+    });
+  });
+}
+
 /** Rasterizes a bitmap that is too large to inline, retrying at half size. */
 async function downscaleProjectFavicon(
   image: { readonly mimeType: string; readonly bytes: Uint8Array<ArrayBuffer> },
@@ -73,9 +104,18 @@ async function downscaleProjectFavicon(
 
 export const projectFaviconCache = createProjectFaviconCache({
   storage: {
-    list: async () => (await withStore("readonly", (store) => store.getAll())) ?? [],
+    list: async () => {
+      const saved = (await withStore("readonly", (store) => store.getAll())) ?? [];
+      const icons = saved.map(openIcon).filter((icon) => icon !== null);
+      // Not awaited: saved chats wait for this list. A failed removal runs again on the next load.
+      if (icons.length < saved.length) removeUnreadableIcons().catch(() => {});
+      return icons;
+    },
     put: async (key, entry) => {
-      await withStore("readwrite", (store) => store.put(entry, key));
+      // Nobody could open it later, and it would replace an icon of the sign-in that may stand again.
+      if (isPendingMark(signInMark.page)) return;
+      const icon = sealSaved(signInMark.page, JSON.stringify(entry));
+      await withStore("readwrite", (store) => store.put(icon, key));
     },
     remove: async (key) => {
       await withStore("readwrite", (store) => store.delete(key));
