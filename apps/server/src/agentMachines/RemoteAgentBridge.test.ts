@@ -5904,9 +5904,9 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
           yield* wait(8);
           passes = lists();
           expect(passes).toBeGreaterThan(1);
-          // Agents to watch: 2.4 to 3.6 seconds.
+          // Agents to watch: 2.4 to 3.6 seconds, so up to 4 with this clock.
           yield* wait(36);
-          expect(lists() - passes).toBeGreaterThanOrEqual(10);
+          expect(lists() - passes).toBeGreaterThanOrEqual(9);
           expect(lists() - passes).toBeLessThanOrEqual(15);
           // One failed read does not make it forget them.
           passes = lists();
@@ -6127,7 +6127,7 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
     }),
   );
 
-  const failure = { reason: "The agent's thread is gone.", notice: "n1", at: TEST_NOW };
+  const failure = { reason: "The agent's thread is gone.", notice: "n1" };
   for (const [name, record] of [
     ["a result to hand over", { manager: true, queuedSends: [{ ...queued, handover: "stopped" }] }],
     ["a failed message", { queuedSends: [{ ...queued, failure }] }],
@@ -6196,8 +6196,10 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
                 });
                 const record = yield* get("remote-1");
                 const closing = yield* Deferred.make<void>();
-                const closed = Effect.suspend(() =>
-                  remote[stopping ? "stop" : "settle"](record, { archive: true }),
+                const closed = (
+                  stopping
+                    ? remote.stop(record, { archive: true }).pipe(Effect.asVoid)
+                    : remote.settle(record, { archive: true }).pipe(Effect.asVoid)
                 ).pipe(
                   Effect.orDie,
                   Effect.andThen(Deferred.succeed(closing, undefined)),
