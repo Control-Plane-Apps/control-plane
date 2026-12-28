@@ -278,7 +278,7 @@ describe("a slow answer", () => {
         }
         yield* h.poll(150_000);
         for (const probe of h.probes) {
-          const read = h.reads.filter((one) => one.end !== null && one.end <= probe.at).at(-1)!;
+          const read = h.reads.findLast((one) => one.end !== null && one.end <= probe.at)!;
           expect(probe.at - read.at).toBeLessThanOrEqual(25_000);
         }
         expect(new Set(h.probes.map((probe) => probe.thread)).size).toBe(20);
