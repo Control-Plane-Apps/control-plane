@@ -580,6 +580,8 @@ const HIDDEN_POPUP_WINDOW_OPTIONS = {
   show: false,
   webPreferences: { ...POPUP_WINDOW_OPTIONS.webPreferences, backgroundThrottling: false },
 } satisfies Electron.BrowserWindowConstructorOptions;
+/** For each tab. */
+const MAX_HIDDEN_POPUPS = 5;
 
 /**
  * Decides what a preview page's `window.open` should do.
@@ -2553,9 +2555,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.ipc.on(MOUSE_NAVIGATE_CHANNEL, mouseNavigate);
         wc.setWindowOpenHandler((details) => {
           if (previewWindowOpenAction(details) === "popup") {
+            const hidden = sharedTabs.usedRemotely(tabId);
+            // Nobody at this machine would see them pile up.
+            if (hidden && sharedTabs.popups(tabId).length >= MAX_HIDDEN_POPUPS) {
+              return { action: "deny" };
+            }
             return {
               action: "allow",
-              overrideBrowserWindowOptions: sharedTabs.usedRemotely(tabId)
+              overrideBrowserWindowOptions: hidden
                 ? HIDDEN_POPUP_WINDOW_OPTIONS
                 : POPUP_WINDOW_OPTIONS,
             };
@@ -2917,11 +2924,17 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
   });
 
-  const navigate = Effect.fn("PreviewManager.navigate")(function* (tabId: string, rawUrl: string) {
+  const navigate = Effect.fn("PreviewManager.navigate")(function* (
+    tabId: string,
+    rawUrl: string,
+    byAgent = false,
+  ) {
     const url = yield* attempt({ operation: "navigate.normalizeUrl", tabId }, () =>
       normalizePreviewUrl(rawUrl),
     );
     const updatedAt = yield* currentIso;
+    // Last, so a person who started typing a moment ago does not lose the page.
+    if (byAgent) yield* requireAgentTurn(tabId, "navigate");
     const pending = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
       const current = tabs.get(tabId);
       const next: PreviewTabState = {
@@ -5691,7 +5704,12 @@ export class PreviewManager extends Context.Service<
       tabId: string,
       webContentsId: number,
     ) => Effect.Effect<void, PreviewManagerError>;
-    readonly navigate: (tabId: string, url: string) => Effect.Effect<void, PreviewManagerError>;
+    /** For an agent it fails while a person is using the tab. */
+    readonly navigate: (
+      tabId: string,
+      url: string,
+      byAgent?: boolean,
+    ) => Effect.Effect<void, PreviewManagerError>;
     readonly goBack: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly goForward: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly refresh: (tabId: string) => Effect.Effect<void, PreviewManagerError>;

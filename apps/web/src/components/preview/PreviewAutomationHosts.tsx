@@ -568,7 +568,7 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
             }
             if (reusedExistingTab && resolvedInputUrl && previewBridge) {
               assertPreviewRuntimeCurrent(threadRef, activeTabId, activeRuntimeTabId, request);
-              await previewBridge.navigate(activeRuntimeTabId, resolvedInputUrl);
+              await previewBridge.navigate(activeRuntimeTabId, resolvedInputUrl, { byAgent: true });
               await waitForNavigationReadiness(
                 threadRef,
                 request.requestId,
@@ -591,7 +591,9 @@ function PreviewAutomationHost(props: { readonly environmentId: EnvironmentId })
                 url: input.url!,
               },
             );
-            await ready.bridge.navigate(ready.runtimeTabId, resolution.resolvedUrl);
+            await ready.bridge.navigate(ready.runtimeTabId, resolution.resolvedUrl, {
+              byAgent: true,
+            });
             await waitForNavigationReadiness(
               threadRef,
               request.requestId,

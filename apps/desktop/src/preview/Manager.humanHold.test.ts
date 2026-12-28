@@ -165,6 +165,26 @@ beforeEach(() => {
 });
 
 describe("waiting for the person using the browser", () => {
+  effectIt.effect("keeps the page of a person when an agent goes to another one", () =>
+    withTab((manager, guest) =>
+      Effect.gen(function* () {
+        guest.human();
+        yield* TestClock.adjust(1);
+        const before = manager.sharedTabState("tab_1")?.navStatus;
+        const error = yield* Effect.flip(
+          manager.navigate("tab_1", "https://next.example.com/", true),
+        );
+        expect(error).toMatchObject({ _tag: "PreviewAutomationHumanControlError" });
+        expect(manager.sharedTabState("tab_1")?.navStatus).toEqual(before);
+        // The person's own address bar never waits.
+        yield* Effect.ignore(manager.navigate("tab_1", "https://next.example.com/"));
+        expect(manager.sharedTabState("tab_1")?.navStatus).toMatchObject({
+          url: "https://next.example.com/",
+        });
+      }),
+    ),
+  );
+
   effectIt.effect(
     "tells people elsewhere about the hold, and of an agent only while it waits",
     () =>
@@ -541,6 +561,47 @@ describe("someone using the browser from elsewhere", () => {
         guest.human();
         yield* Effect.yieldNow;
         expect(guest.windowOptions()).toEqual(local);
+      }),
+    ),
+  );
+
+  effectIt.effect("opens at most five windows nobody at this machine sees", () =>
+    withTab((manager, guest) =>
+      Effect.gen(function* () {
+        const shared = yield* manager.sharedTabs;
+        yield* Effect.promise(() => shared.watch("tab_1", { mode: "normal", onEvent: () => {} }));
+        const closers: Array<() => void> = [];
+        const open = () => {
+          const options = guest.windowOptions();
+          if ((options as { action: string }).action === "deny") return "deny";
+          guest.openPopup({
+            once: (_event: string, listener: () => void) => closers.push(listener),
+            isDestroyed: () => false,
+            isVisible: () => false,
+            show: vi.fn(),
+            destroy: vi.fn(),
+            webContents: {
+              setIgnoreMenuShortcuts: vi.fn(),
+              setWindowOpenHandler: vi.fn(),
+              on: vi.fn(),
+              isDestroyed: () => false,
+              getURL: () => "https://example.com/",
+              getTitle: () => "Made up",
+              isLoading: () => false,
+              navigationHistory: { canGoBack: () => false, canGoForward: () => false },
+            },
+          });
+          return "allow";
+        };
+        const all = Array.from({ length: 7 }, open);
+        expect(all.filter((action) => action === "allow")).toHaveLength(5);
+        closers[0]?.();
+        expect(open()).toBe("allow");
+        expect(open()).toBe("deny");
+        // Someone at this machine sees the windows, and may open more.
+        guest.human();
+        yield* Effect.yieldNow;
+        expect(open()).toBe("allow");
       }),
     ),
   );

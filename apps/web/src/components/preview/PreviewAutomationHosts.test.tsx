@@ -5,6 +5,7 @@ import {
   type ClientSettings,
   type PreviewAutomationResponse,
   type PreviewAutomationStreamEvent,
+  type PreviewListResult,
   type PreviewOpenInput,
   type PreviewSessionSnapshot,
 } from "@cp/contracts";
@@ -29,6 +30,7 @@ import { __resetClientSettingsPersistenceForTests } from "~/hooks/useSettings";
 import {
   applyPreviewServerSnapshot,
   readThreadPreviewState,
+  reconcilePreviewServerSessions,
   resetPreviewStateForTests,
   applyPreviewDesktopState,
 } from "~/previewStateStore";
@@ -42,7 +44,7 @@ const mocks = vi.hoisted(() => ({
   open: vi.fn(async (_target: { environmentId: EnvironmentId; input: PreviewOpenInput }) =>
     AsyncResult.success(snapshot),
   ),
-  list: vi.fn(async () => AsyncResult.success(emptyList)),
+  list: vi.fn(async () => AsyncResult.success(emptyList as PreviewListResult)),
   resize: vi.fn(),
   respond:
     vi.fn<
@@ -50,6 +52,7 @@ const mocks = vi.hoisted(() => ({
     >(),
   focus: vi.fn<() => Promise<AtomCommandResult<void, Error>>>(),
   bridgeStatus: vi.fn(async () => ({ available: true })),
+  bridgeNavigate: vi.fn(async () => undefined),
   bridgeAwaitTurn: vi.fn<
     (tabId: string, input: { operation: string; timeoutMs: number }) => Promise<void>
   >(async () => undefined),
@@ -80,6 +83,7 @@ vi.mock("~/state/use-atom-query-runner", () => ({
 }));
 vi.mock("./previewBridge", () => ({
   previewBridge: {
+    navigate: mocks.bridgeNavigate,
     automation: {
       status: mocks.bridgeStatus,
       awaitTurn: mocks.bridgeAwaitTurn,
@@ -253,6 +257,64 @@ describe("PreviewAutomationHosts open", () => {
     expect(mocks.open).not.toHaveBeenCalled();
     expect(readThreadPreviewState(threadRef).snapshot).toBeNull();
     expect(mocks.setClientSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe("PreviewAutomationHosts navigation", () => {
+  it("lets the desktop app check for a person when an agent goes to another page", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const list: PreviewListResult = {
+      ...emptyList,
+      sessions: [
+        {
+          ...snapshot,
+          navStatus: { _tag: "Success", url: "https://a.example.test/", title: "Made up" },
+        },
+      ],
+    };
+    mocks.list.mockResolvedValueOnce(AsyncResult.success(list));
+    reconcilePreviewServerSessions(threadRef, list);
+    applyPreviewDesktopState(threadRef, snapshot.tabId, {
+      hasWebContents: true,
+      canGoBack: false,
+      canGoForward: false,
+      loading: false,
+      zoomFactor: 1,
+      pictureInPicture: false,
+      colorScheme: "system",
+      audioMuted: false,
+      audible: false,
+      controller: "none",
+      favicon: null,
+    });
+    const runtimeTabId = previewRuntimeTabId(threadRef, emptyList.serverEpoch, snapshot.tabId);
+    const webview = {
+      getAttribute: () => runtimeTabId,
+      closest: () => ({ getAttribute: () => "active" }),
+    };
+    Object.assign(document, { querySelectorAll: () => [webview] });
+    const response = deferred<PreviewAutomationResponse>();
+    mocks.respond.mockImplementationOnce(async ({ input }) => response.resolve(input));
+    mocks.bridgeNavigate.mockRejectedValueOnce(new Error("A person is using this tab."));
+    await act(async () => {
+      appAtomRegistry.set(
+        requestsAtom,
+        AsyncResult.success({
+          ...requestEvent,
+          request: {
+            ...requestEvent.request,
+            input: { open: false, url: "https://b.example.test/" },
+          },
+        }),
+      );
+      await response.promise;
+    });
+    expect(mocks.bridgeNavigate).toHaveBeenCalledExactlyOnceWith(
+      runtimeTabId,
+      "https://b.example.test/",
+      { byAgent: true },
+    );
+    await expect(response.promise).resolves.toMatchObject({ ok: false });
   });
 });
 
