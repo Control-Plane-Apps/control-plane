@@ -1987,9 +1987,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           true,
         );
         // Only the same session gets a message again, never the one after it.
-        const startedAt = (yield* routed.adapter.listSessions()).find(
-          (session) => session.threadId === input.threadId,
-        )?.createdAt;
+        const sessions =
+          routed.adapter.provider === "claudeAgent" ? yield* routed.adapter.listSessions() : [];
+        const startedAt = sessions.find(({ threadId }) => threadId === input.threadId)?.createdAt;
         if (again && startedAt !== sentTo) return yield* sessionEnded;
         sentTo = startedAt;
         metricProvider = routed.adapter.provider;

@@ -12,10 +12,14 @@ import {
   ThreadId,
   TurnId,
 } from "@cp/contracts";
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { agentStopId } from "../src/orchestration/agentProtocol.ts";
+import { makeAgentPushQueries } from "../src/orchestration/agentPushes.ts";
 import type { ClaudeAdapterLiveOptions } from "../src/provider/Layers/ClaudeAdapter.ts";
 import { SYNTHETIC_CLAUDE_STANDARD_MODEL } from "../src/provider/ClaudeModelCatalog.testFixtures.ts";
 import {
@@ -32,6 +36,7 @@ import {
  */
 const PROJECT_ID = ProjectId.make("project-1");
 const THREAD_ID = ThreadId.make("thread-1");
+const SENDER_ID = ThreadId.make("sender");
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
 const MODEL = SYNTHETIC_CLAUDE_STANDARD_MODEL;
 const selection: ModelSelection = {
@@ -138,7 +143,8 @@ const until = (what: string, done: () => boolean) =>
     return yield* Effect.die(new Error(`Timed out waiting for ${what}`));
   });
 
-type Kind = "user" | "agent" | "assigned" | "mismatched";
+/** "owed" is an agent request whose sender waits for the result. */
+type Kind = "user" | "agent" | "assigned" | "mismatched" | "owed";
 
 const scenario = <A, E>(
   use: (world: {
@@ -151,6 +157,7 @@ const scenario = <A, E>(
     readonly failures: () => Array<{ message: string; detail: string; flagged: boolean }>;
     readonly session: () => { status: string; activeTurn: string | null };
   }) => Effect.Effect<A, E>,
+  managed = false,
 ) => {
   const processes: Array<StandIn> = [];
   return Effect.acquireUseRelease(
@@ -173,19 +180,31 @@ const scenario = <A, E>(
           defaultModelSelection: selection,
           createdAt: AT,
         });
-        yield* harness.engine.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("thread"),
-          threadId: THREAD_ID,
-          projectId: PROJECT_ID,
-          title: "Thread",
-          modelSelection: selection,
-          interactionMode: "default",
-          runtimeMode: "full-access",
-          branch: null,
-          worktreePath: null,
-          createdAt: AT,
-        });
+        const createThread = (threadId: ThreadId, createdByThreadId?: ThreadId) =>
+          harness.engine.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create-${threadId}`),
+            threadId,
+            projectId: PROJECT_ID,
+            title: "Thread",
+            modelSelection: selection,
+            interactionMode: "default",
+            runtimeMode: "full-access",
+            branch: null,
+            worktreePath: null,
+            createdAt: AT,
+            ...(createdByThreadId ? { createdByThreadId } : {}),
+          });
+        if (managed) {
+          yield* createThread(SENDER_ID);
+          yield* harness.engine.dispatch({
+            type: "project.meta.update",
+            commandId: CommandId.make("coordinator"),
+            projectId: PROJECT_ID,
+            assistant: { coordinatorThreadId: SENDER_ID },
+          });
+        }
+        yield* createThread(THREAD_ID, managed ? SENDER_ID : undefined);
         const read = <T>(query: string) => {
           const db = new NodeSqlite.DatabaseSync(harness.dbPath, { readOnly: true });
           try {
@@ -213,8 +232,9 @@ const scenario = <A, E>(
                     : {
                         source: {
                           kind: "agent" as const,
-                          threadId: ThreadId.make("sender"),
+                          threadId: SENDER_ID,
                           threadTitle: "Sender",
+                          ...(kind === "owed" ? { replyTo: SENDER_ID } : {}),
                           ...(kind === "assigned" ? { requiredModel: MODEL } : {}),
                           ...(kind === "mismatched" ? { requiredModel: "claude-other" } : {}),
                         },
@@ -240,7 +260,7 @@ const scenario = <A, E>(
             ).map((row) => ({ ...row, flagged: row.flagged === 1 })),
           session: () =>
             read<{ status: string; activeTurn: string | null }>(
-              "SELECT status, active_turn_id AS activeTurn FROM projection_thread_sessions",
+              "SELECT status, active_turn_id AS activeTurn FROM projection_thread_sessions WHERE thread_id = 'thread-1'",
             )[0]!,
         });
       }),
@@ -248,12 +268,14 @@ const scenario = <A, E>(
   ).pipe(Effect.provide(NodeServices.layer));
 };
 
+type World = Parameters<Parameters<typeof scenario>[0]>[0];
+
 /** Runs one quiet turn, so the thread has a live session and a known model. */
-const warmUp = (world: Parameters<Parameters<typeof scenario>[0]>[0]) =>
+const warmUp = (world: World) =>
   Effect.gen(function* () {
     yield* world.send("warm-up", "user");
-    yield* until("the first prompt", () => world.processes[0]?.prompts.length === 1);
-    const process = world.processes[0]!;
+    yield* until("the first prompt", () => world.processes.at(-1)?.prompts.length === 1);
+    const process = world.processes.at(-1)!;
     process.end(String(process.prompts[0]!.uuid));
     yield* until("the first turn to end", () => world.session().status === "ready");
     return process;
@@ -262,16 +284,20 @@ const warmUp = (world: Parameters<Parameters<typeof scenario>[0]>[0]) =>
 const KINDS = ["user", "agent", "assigned"] as const;
 
 /** A thread with one running turn, and a second message held while it prepares. */
-const holdSecond = (world: Parameters<Parameters<typeof scenario>[0]>[0], kind: Kind) =>
+const holdSecond = (world: World, kind: Kind) =>
   Effect.gen(function* () {
-    const claude = yield* warmUp(world);
+    yield* warmUp(world);
     yield* world.send("first", "user");
-    yield* until("the first prompt", () => claude.prompts.length === 2);
+    // A managed thread gets a new process with its second message.
+    yield* until("the first message", () => world.processes.at(-1)!.texts().includes("first"));
+    const claude = world.processes.at(-1)!;
+    const prompt = claude.prompts.at(-1)!;
     yield* until("the turn to run", () => world.session().status === "running");
+    const { modeCalls } = claude;
     const release = claude.hold();
     yield* world.send("second", kind);
-    yield* until("the second send", () => claude.modeCalls === 3);
-    return { claude, release, endFirst: () => claude.end(String(claude.prompts[1]!.uuid)) };
+    yield* until("the second send", () => claude.modeCalls > modeCalls);
+    return { claude, release, endFirst: () => claude.end(String(prompt.uuid)) };
   });
 
 for (const first of KINDS)
@@ -422,7 +448,7 @@ it.live("a message for another model fails once and leaves the running turn alon
   ),
 );
 
-const failureOf = (world: Parameters<Parameters<typeof scenario>[0]>[0], id: string) =>
+const failureOf = (world: World, id: string) =>
   world.harness.waitForDomainEvent(
     (event) =>
       event.type === "thread.activity-appended" &&
@@ -432,7 +458,7 @@ const failureOf = (world: Parameters<Parameters<typeof scenario>[0]>[0], id: str
   );
 
 /** What the Stop button sends: an interrupt that names the turn on screen. */
-const pressStop = (world: Parameters<Parameters<typeof scenario>[0]>[0], turn: string) =>
+const pressStop = (world: World, turn: string) =>
   world.harness.engine
     .dispatch({
       type: "thread.turn.interrupt",
@@ -518,5 +544,81 @@ it.live("messages waiting while a turn hits the usage limit are each handed over
       assert.deepEqual(claude.texts(), ["warm-up", "first", "second", "third", "fourth"]);
       assert.deepEqual(world.failures(), []);
     }),
+  ),
+);
+
+/** What the sender of a request is told about it. */
+const toldSender = (world: World, id: string) =>
+  Effect.gen(function* () {
+    const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+    return yield* queries.readAgentResult({
+      agentThreadId: THREAD_ID,
+      requestId: MessageId.make(id),
+    });
+  }).pipe(
+    Effect.provide(NodeSqliteClient.layer({ filename: world.harness.dbPath, readonly: true })),
+    Effect.orDie,
+  );
+
+/** Sends a new user message after a Stop and lets Claude answer it. */
+const answerNext = (world: World) =>
+  Effect.gen(function* () {
+    yield* world.send("next", "user");
+    yield* until("the prompt", () => world.processes.at(-1)!.texts().includes("next"));
+    yield* until("its turn", () => world.session().status === "running");
+    const next = world.processes.at(-1)!;
+    assert.deepEqual(next.texts(), ["next"]);
+    next.end(String(next.prompts[0]!.uuid));
+    yield* until("the answer", () => world.session().status === "ready");
+  });
+
+for (const moment of ["still running", "just ended"] as const)
+  for (const requests of [["second"], ["second", "third"]])
+    it.live(`the Stop button with ${requests.length} owed, turn ${moment}: senders are told`, () =>
+      scenario(
+        (world) =>
+          Effect.gen(function* () {
+            const { endFirst } = yield* holdSecond(world, "owed");
+            for (const id of requests.slice(1)) yield* world.send(id, "owed");
+            const turn = world.session().activeTurn!;
+            if (moment === "just ended") {
+              endFirst();
+              yield* until("the turn to end", () => world.session().status === "ready");
+            }
+            yield* pressStop(world, turn);
+            for (const id of requests) yield* failureOf(world, id);
+            yield* answerNext(world);
+            assert.deepEqual(
+              world
+                .failures()
+                .map(({ message }) => message)
+                .toSorted(),
+              requests,
+            );
+            for (const id of requests)
+              assert.equal((yield* toldSender(world, id))?.outcome.kind, "failed-to-start");
+          }),
+        true,
+      ),
+    );
+
+it.live("a manager's own Stop settles its request without a second report", () =>
+  scenario(
+    (world) =>
+      Effect.gen(function* () {
+        const { claude } = yield* holdSecond(world, "owed");
+        yield* world.harness.engine
+          .dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make(agentStopId(SENDER_ID, THREAD_ID, MessageId.make("second"))),
+            threadId: THREAD_ID,
+            createdAt: AT,
+          })
+          .pipe(Effect.orDie);
+        yield* answerNext(world);
+        assert.equal(claude.texts().at(-1), "first");
+        assert.deepEqual(world.failures(), []);
+      }),
+    true,
   ),
 );
