@@ -16,6 +16,9 @@ import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeFS from "node:fs";
 
 import { importLinkedAgents, UNTOUCHED_COPY } from "./linkedAgentImport.ts";
+import { urgentChange, type UrgentChange } from "./linkedAgentCopy.ts";
+import { makeLinkedAgentCopies } from "./linkedAgentCopies.ts";
+import { changeLinkedAgentReports } from "./linkedAgentReports.ts";
 import { fromRows, toRows } from "./linkedAgentRows.ts";
 import {
   isRemoteAgentStoreError,
@@ -33,7 +36,7 @@ interface Entry {
 }
 
 /** The saved agents as of one revision. Never changed in place. */
-interface Saved {
+export interface Saved {
   readonly revision: number;
   readonly checkedAt: number;
   readonly entries: ReadonlyMap<string, Entry>;
@@ -105,11 +108,12 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
     return next;
   }).pipe(Effect.mapError(storeFailure("read")));
 
-  const nextRevision = sql<{ revision: number }>`UPDATE linked_agent_store
-    SET revision = revision + 1 WHERE id = 1 RETURNING revision`.pipe(
+  const nextRevision = sql<{ revision: number; kind: string | null; copied: number | null }>`
+    UPDATE linked_agent_store SET revision = revision + 1 WHERE id = 1
+    RETURNING revision, copy_kind AS kind, copy_revision AS copied`.pipe(
     Effect.flatMap((rows) =>
       rows[0]
-        ? Effect.succeed(rows[0].revision)
+        ? Effect.succeed(rows[0])
         : Effect.fail(new RemoteAgentStoreError({ detail: "The linked-agent store is missing." })),
     ),
   );
@@ -117,6 +121,7 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
   const saveResults = Effect.fnUntraced(function* (
     previous: RemoteAgentRecord | undefined,
     next: RemoteAgentRecord,
+    revision: number,
   ) {
     const id = next.threadId;
     const before = previous ? toRows(previous).results : [];
@@ -132,27 +137,33 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
       const old = before[position];
       if (old?.[0] === resultId && old[1] === assignment && old[2] === placement) continue;
       yield* sql`INSERT INTO linked_agent_results
-        (thread_id, result_id, position, assignment, placement)
-        VALUES (${id}, ${resultId}, ${position}, ${assignment}, ${placement})
+        (thread_id, result_id, position, revision, assignment, placement)
+        VALUES (${id}, ${resultId}, ${position}, ${revision}, ${assignment}, ${placement})
         ON CONFLICT (thread_id, result_id) DO UPDATE SET position = excluded.position,
           assignment = excluded.assignment, placement = excluded.placement`;
     }
   });
+
+  // What the file says about an agent, kept from its first change after that copy was written.
+  const keepCopied = (copied: number) => sql`copied = CASE
+    WHEN copied IS NULL AND removed_at IS NULL AND linked_agents.revision <= ${copied}
+    THEN linked_agents.record ELSE copied END`;
 
   const saveAgent = Effect.fnUntraced(function* (
     previous: RemoteAgentRecord | undefined,
     next: RemoteAgentRecord,
     position: number,
     revision: number,
+    copied: number,
   ) {
-    yield* saveResults(previous, next);
+    yield* saveResults(previous, next, revision);
     yield* sql`INSERT INTO linked_agents (thread_id, project_id, machine_id, creator_thread_id,
         state, manager, held, queued, ended_at, position, revision, removed_at, record)
       VALUES (${next.threadId}, ${next.homeProjectId}, ${next.machineId}, ${next.creatorThreadId},
         ${next.state}, ${next.manager === true ? 1 : 0}, ${next.waitId != null ? 1 : 0},
         ${next.queuedSends.length > 0 ? 1 : 0}, ${next.endedAt}, ${position}, ${revision}, NULL,
         ${toRows(next).record})
-      ON CONFLICT (thread_id) DO UPDATE SET project_id = excluded.project_id,
+      ON CONFLICT (thread_id) DO UPDATE SET ${keepCopied(copied)}, project_id = excluded.project_id,
         machine_id = excluded.machine_id, creator_thread_id = excluded.creator_thread_id,
         state = excluded.state, manager = excluded.manager, held = excluded.held,
         queued = excluded.queued, ended_at = excluded.ended_at, position = excluded.position,
@@ -169,9 +180,15 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
     );
   };
 
-  /** Makes `next` the whole list, in this order, and writes only the agents that differ. */
+  /**
+   * Makes `next` the whole list, in this order, and writes only the agents that differ.
+   * `beforeRunning` gets the list as it was, before the first change after a complete copy.
+   */
   const save = Effect.fnUntraced(
-    function* (next: readonly RemoteAgentRecord[]) {
+    function* (
+      next: readonly RemoteAgentRecord[],
+      beforeRunning?: (saved: Saved) => Effect.Effect<void>,
+    ) {
       const saved = yield* read;
       for (const { threadId } of next) {
         if (saved.entries.has(threadId)) continue;
@@ -196,14 +213,24 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
       }
       const kept = new Set(next.map((record) => record.threadId));
       const removed = [...saved.entries.keys()].filter((id) => !kept.has(id));
-      if (changes.length + removed.length === 0) return;
-      const revision = yield* nextRevision;
-      for (const { record, position } of changes)
-        yield* saveAgent(saved.entries.get(record.threadId)?.record, record, position, revision);
+      if (changes.length + removed.length === 0)
+        return { revision: saved.revision, changed: false, urgent: [] };
+      const { revision, kind, copied } = yield* nextRevision;
+      const running = kind === "paused" || !beforeRunning;
+      if (!running) yield* beforeRunning(saved);
+      const inFile = running ? (copied ?? -1) : saved.revision;
+      const urgent: UrgentChange[] = [];
+      for (const { record, position } of changes) {
+        const previous = saved.entries.get(record.threadId)?.record;
+        yield* saveAgent(previous, record, position, revision, inFile);
+        const reason = urgentChange(previous, record);
+        if (reason) urgent.push(reason);
+      }
       const now = DateTime.formatIso(yield* DateTime.now);
       for (const id of removed)
-        yield* sql`UPDATE linked_agents SET removed_at = ${now}, revision = ${revision}
-        WHERE thread_id = ${id}`;
+        yield* sql`UPDATE linked_agents SET ${keepCopied(inFile)}, removed_at = ${now},
+          revision = ${revision} WHERE thread_id = ${id}`;
+      return { revision, changed: true, urgent };
     },
     Effect.mapError((cause) =>
       isRemoteAgentStoreError(cause) ? cause : storeFailure("write")(cause),
@@ -226,6 +253,9 @@ export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
   readonly registryWrite: RegistryWrite;
   /** Import `remote-agents.json` and switch over when that has not happened yet. */
   readonly switchOn: boolean;
+  readonly onCopy: (reason: string, bytes: number) => Effect.Effect<void>;
+  /** Only tests leave a copy out, to show what it is there for. */
+  readonly withoutUrgent?: readonly UrgentChange[] | undefined;
 }) {
   const { sql, stateDir, registryWrite } = options;
   const isActive = sql<{
@@ -241,7 +271,7 @@ export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
     yield* registryWrite(
       // Another server may have finished the import while this one waited for the lock.
       Effect.flatMap(isActive, (done) =>
-        done ? Effect.void : importLinkedAgents({ sql, stateDir, rows }),
+        done ? Effect.void : Effect.asVoid(importLinkedAgents({ sql, stateDir, rows })),
       ),
     ).pipe(
       // A failed COMMIT is a defect, not a typed error.
@@ -288,6 +318,10 @@ export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
         yield* sql`DELETE FROM linked_agent_results WHERE thread_id IN
           (SELECT thread_id FROM linked_agents WHERE removed_at < ${before})`;
         yield* sql`DELETE FROM linked_agents WHERE removed_at < ${before}`;
+        yield* changeLinkedAgentReports(sql, (reports) => {
+          const kept = reports.filter((report) => !report.seen || report.at >= before);
+          return kept.length === reports.length ? reports : kept;
+        });
       }),
     );
     // Still needed for a repair while anything about the import is open.
@@ -306,12 +340,29 @@ export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
         }),
     ),
   );
+  const copies = makeLinkedAgentCopies({
+    sql,
+    stateDir,
+    rows,
+    registryWrite,
+    onCopy: options.onCopy,
+  });
+  yield* copies.start;
   yield* rows.read;
   yield* cleanUp.pipe(Effect.repeat(Schedule.spaced("1 day")), Effect.forkScoped);
 
   return {
     load: Effect.map(rows.read, (saved) => [...saved.records]),
     loadForMove: strict,
-    save: rows.save,
+    save: (next: readonly RemoteAgentRecord[]) =>
+      rows.save(next, copies.beforeRunning).pipe(
+        Effect.map((saved) => ({
+          ...saved,
+          urgent: saved.urgent.filter((change) => !options.withoutUrgent?.includes(change)),
+        })),
+      ),
+    afterSave: copies.afterSave,
+    copyFailing: copies.failing,
+    unreadableRows: Effect.map(rows.read, (saved) => saved.unreadable),
   };
 });

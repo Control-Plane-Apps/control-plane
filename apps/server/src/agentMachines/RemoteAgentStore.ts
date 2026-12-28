@@ -26,6 +26,9 @@ import * as NodeFS from "node:fs";
 import { projectMoveFenceOwner, withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as ServerConfig from "../config.ts";
 import { openLinkedAgentDatabase } from "./linkedAgentDatabase.ts";
+import type { UrgentChange } from "./linkedAgentCopy.ts";
+import { makeCopyCounter } from "./linkedAgentCopyCount.ts";
+import { makeLinkedAgentNotebook, type LinkedAgentNotebook } from "./linkedAgentReports.ts";
 import { freeze } from "./linkedAgentRows.ts";
 import { isRemoteAgentStoreError, RemoteAgentStoreError } from "./remoteAgentStoreError.ts";
 
@@ -46,6 +49,11 @@ const decodeRecord = Schema.decodeUnknownOption(RecordJson);
 const encodeRecord = Schema.encodeSync(RecordJson);
 
 const FILE_START = Buffer.from('{"version":1,"agents":[');
+interface SavedChange {
+  readonly changed: boolean;
+  readonly urgent: readonly string[];
+}
+const NOT_COPIED: SavedChange = { changed: false, urgent: [] };
 const COMMA = Buffer.from(",");
 const FILE_END = Buffer.from("]}");
 
@@ -75,13 +83,20 @@ export interface RemoteAgentStoreShape {
     change: (record: RemoteAgentRecord) => RemoteAgentRecord,
   ) => Effect.Effect<Option.Option<RemoteAgentRecord>, RemoteAgentStoreError>;
   readonly remove: (threadId: string) => Effect.Effect<void, RemoteAgentStoreError>;
+  /** What people and coordinators should hear about this list itself. */
+  readonly notebook?: LinkedAgentNotebook;
 }
 
 export class RemoteAgentStore extends Context.Service<RemoteAgentStore, RemoteAgentStoreShape>()(
   "t3/agentMachines/RemoteAgentStore",
 ) {}
 
-const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean }) {
+interface StoreOptions {
+  readonly switchOn: boolean;
+  readonly withoutUrgent?: readonly UrgentChange[];
+}
+
+const make = Effect.fnUntraced(function* (options: StoreOptions) {
   const sql = yield* SqlClient.SqlClient;
   const fileSystem = yield* FileSystem.FileSystem;
   const config = yield* ServerConfig.ServerConfig;
@@ -102,13 +117,18 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
           isRemoteAgentStoreError(cause) ? cause : fail("write registry")(cause),
         ),
       );
+  const written = makeCopyCounter("written");
+  const wouldWrite = makeCopyCounter("would-write");
   /** Null while the file is in charge, which is decided once, at start. */
   const database = yield* openLinkedAgentDatabase({
     sql,
     stateDir: config.stateDir,
     registryWrite,
     switchOn: options.switchOn,
+    onCopy: written.onCopy,
+    withoutUrgent: options.withoutUrgent,
   });
+  yield* Effect.addFinalizer(() => (database ? written : wouldWrite).report);
 
   // Registry reads and writes run while registryWrite holds the server's only SQLite
   // connection. Keep them synchronous: async fs waits on libuv's small thread pool, and
@@ -216,9 +236,10 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
         ? next
         : prune(next, DateTime.toEpochMillis(now), new Set(fences.map((row) => row.project_id)));
       if (database) return yield* database.save(kept);
+      const before = seen?.agents ?? [];
       const contents = encode(kept);
       // The caller read the file under this same lock, so identical bytes are already in place.
-      if (seen?.bytes.equals(contents.bytes)) return;
+      if (seen?.bytes.equals(contents.bytes)) return NOT_COPIED;
       yield* Effect.try({
         try: () => {
           const temp = `${filePath}.${process.pid}.${DateTime.toEpochMillis(now)}.tmp`;
@@ -232,7 +253,16 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
         catch: fail("write"),
       });
       remember(kept, contents);
+      yield* wouldWrite.onFileSave(before, seen?.agents ?? [], contents.bytes.length);
+      return NOT_COPIED;
     });
+  /** What the caller sends next may depend on what an older release would find in the file. */
+  const copied = <A, E, R>(
+    save: Effect.Effect<{ readonly value: A; readonly saved: SavedChange }, E, R>,
+  ) =>
+    Effect.flatMap(save, ({ value, saved }) =>
+      database ? Effect.as(database.afterSave(saved), value) : Effect.succeed(value),
+    );
 
   // A database read waits for the connection anyway, so it does not queue behind writers here.
   const list = database
@@ -276,40 +306,47 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
     verifyOnly,
     localThreads = [],
   ) =>
-    lock.withPermits(1)(
-      registryWrite(
-        Effect.gen(function* () {
-          if ((yield* projectMoveFenceOwner(sql, projectId)) !== moveId)
-            return yield* new RemoteAgentStoreError({
-              detail: "The Project move fence is missing.",
-            });
-          const records = yield* loadForMove;
-          const other = records.filter((record) => record.homeProjectId !== projectId);
-          const localIds = new Set(localThreads);
-          if (records.some((record) => localIds.has(record.threadId)))
-            return yield* new RemoteAgentStoreError({
-              detail: "A Project thread collides with a linked agent.",
-            });
-          const occupied = new Set(other.map((record) => record.threadId));
-          for (const agent of agents) {
-            yield* checkRemoteClaim(agent.threadId, projectId);
-            if (agent.homeProjectId !== projectId || occupied.has(agent.threadId))
+    lock
+      .withPermits(1)(
+        registryWrite(
+          Effect.gen(function* () {
+            const value = undefined;
+            if ((yield* projectMoveFenceOwner(sql, projectId)) !== moveId)
               return yield* new RemoteAgentStoreError({
-                detail: "A linked agent identity collides on this machine.",
+                detail: "The Project move fence is missing.",
               });
-            occupied.add(agent.threadId);
-          }
-          const next = [...other, ...agents];
-          // The database compares agent by agent when it saves.
-          if (!verifyOnly && (database || !encode(records).bytes.equals(encode(next).bytes)))
-            yield* persist(next, true);
-        }),
-      ).pipe(
-        Effect.mapError((cause) =>
-          isRemoteAgentStoreError(cause) ? cause : fail("restore linked agents")(cause),
+            const records = yield* loadForMove;
+            const other = records.filter((record) => record.homeProjectId !== projectId);
+            const localIds = new Set(localThreads);
+            if (records.some((record) => localIds.has(record.threadId)))
+              return yield* new RemoteAgentStoreError({
+                detail: "A Project thread collides with a linked agent.",
+              });
+            const occupied = new Set(other.map((record) => record.threadId));
+            for (const agent of agents) {
+              yield* checkRemoteClaim(agent.threadId, projectId);
+              if (agent.homeProjectId !== projectId || occupied.has(agent.threadId))
+                return yield* new RemoteAgentStoreError({
+                  detail: "A linked agent identity collides on this machine.",
+                });
+              occupied.add(agent.threadId);
+            }
+            const next = [...other, ...agents];
+            // The database compares agent by agent when it saves.
+            if (!verifyOnly && (database || !encode(records).bytes.equals(encode(next).bytes)))
+              return {
+                value,
+                saved: { ...(yield* persist(next, true)), urgent: ["project-move"] },
+              };
+            return { value, saved: NOT_COPIED };
+          }),
+        ).pipe(
+          Effect.mapError((cause) =>
+            isRemoteAgentStoreError(cause) ? cause : fail("restore linked agents")(cause),
+          ),
         ),
-      ),
-    );
+      )
+      .pipe(copied);
 
   const get = (threadId: string) =>
     list.pipe(
@@ -317,70 +354,79 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
     );
 
   const put = (record: RemoteAgentRecord) =>
-    lock.withPermits(1)(
-      registryWrite(
-        Effect.gen(function* () {
-          const records = yield* load;
-          const previous = records.find((r) => r.threadId === record.threadId);
-          if (previous && previous.homeProjectId !== record.homeProjectId)
-            return yield* new RemoteAgentStoreError({
-              detail: "The agent belongs to another Project.",
-            });
-          yield* withProjectWriter(
-            sql,
-            record.homeProjectId,
-            sql.withTransaction(
-              checkRemoteClaim(record.threadId, record.homeProjectId).pipe(
-                Effect.andThen(
-                  persist([...records.filter((r) => r.threadId !== record.threadId), record]),
+    lock
+      .withPermits(1)(
+        registryWrite(
+          Effect.gen(function* () {
+            const records = yield* load;
+            const previous = records.find((r) => r.threadId === record.threadId);
+            if (previous && previous.homeProjectId !== record.homeProjectId)
+              return yield* new RemoteAgentStoreError({
+                detail: "The agent belongs to another Project.",
+              });
+            const saved = yield* withProjectWriter(
+              sql,
+              record.homeProjectId,
+              sql.withTransaction(
+                checkRemoteClaim(record.threadId, record.homeProjectId).pipe(
+                  Effect.andThen(
+                    persist([...records.filter((r) => r.threadId !== record.threadId), record]),
+                  ),
                 ),
               ),
-            ),
-            "file",
-          ).pipe(Effect.mapError(fail("write agent")));
-        }),
-      ),
-    );
+              "file",
+            ).pipe(Effect.mapError(fail("write agent")));
+            return { value: undefined, saved };
+          }),
+        ),
+      )
+      .pipe(copied);
 
   const update = (threadId: string, change: (record: RemoteAgentRecord) => RemoteAgentRecord) =>
-    lock.withPermits(1)(
-      registryWrite(
-        Effect.gen(function* () {
-          const records = yield* load;
-          const current = records.find((r) => r.threadId === threadId);
-          if (current === undefined) return Option.none<RemoteAgentRecord>();
-          const next = change(current);
-          if (threadId !== next.threadId || current.homeProjectId !== next.homeProjectId)
-            return yield* new RemoteAgentStoreError({
-              detail: "An agent update must preserve its thread and home Project.",
-            });
-          yield* withProjectWriter(
-            sql,
-            current.homeProjectId,
-            persist(records.map((r) => (r.threadId === threadId ? next : r))),
-            "file",
-          ).pipe(Effect.mapError(fail("update agent")));
-          return Option.some(next);
-        }),
-      ),
-    );
+    lock
+      .withPermits(1)(
+        registryWrite(
+          Effect.gen(function* () {
+            const records = yield* load;
+            const current = records.find((r) => r.threadId === threadId);
+            if (current === undefined)
+              return { value: Option.none<RemoteAgentRecord>(), saved: NOT_COPIED };
+            const next = change(current);
+            if (threadId !== next.threadId || current.homeProjectId !== next.homeProjectId)
+              return yield* new RemoteAgentStoreError({
+                detail: "An agent update must preserve its thread and home Project.",
+              });
+            const saved = yield* withProjectWriter(
+              sql,
+              current.homeProjectId,
+              persist(records.map((r) => (r.threadId === threadId ? next : r))),
+              "file",
+            ).pipe(Effect.mapError(fail("update agent")));
+            return { value: Option.some(next), saved };
+          }),
+        ),
+      )
+      .pipe(copied);
 
   const remove = (threadId: string) =>
-    lock.withPermits(1)(
-      registryWrite(
-        Effect.gen(function* () {
-          const records = yield* load;
-          const current = records.find((r) => r.threadId === threadId);
-          if (!current) return;
-          yield* withProjectWriter(
-            sql,
-            current.homeProjectId,
-            persist(records.filter((r) => r.threadId !== threadId)),
-            "file",
-          ).pipe(Effect.mapError(fail("remove agent")));
-        }),
-      ),
-    );
+    lock
+      .withPermits(1)(
+        registryWrite(
+          Effect.gen(function* () {
+            const records = yield* load;
+            const current = records.find((r) => r.threadId === threadId);
+            if (!current) return { value: undefined, saved: NOT_COPIED };
+            const saved = yield* withProjectWriter(
+              sql,
+              current.homeProjectId,
+              persist(records.filter((r) => r.threadId !== threadId)),
+              "file",
+            ).pipe(Effect.mapError(fail("remove agent")));
+            return { value: undefined, saved };
+          }),
+        ),
+      )
+      .pipe(copied);
 
   return {
     list,
@@ -404,6 +450,12 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
     put,
     update,
     remove,
+    notebook: makeLinkedAgentNotebook({
+      sql,
+      registryWrite,
+      copyFailing: database?.copyFailing ?? Effect.succeed(false),
+      unreadableRows: database?.unreadableRows ?? Effect.succeed(new Set<string>()),
+    }),
   } satisfies RemoteAgentStoreShape;
 });
 
@@ -411,7 +463,7 @@ const make = Effect.fnUntraced(function* (options: { readonly switchOn: boolean 
  * `switchOn` moves the registry into the database at start. It is a constant in the code, not a
  * setting: only tests pass true until the release that switches every server over.
  */
-export const remoteAgentStoreLayer = (options: { readonly switchOn: boolean }) =>
+export const remoteAgentStoreLayer = (options: StoreOptions) =>
   Layer.effect(RemoteAgentStore, make(options));
 
 export const RemoteAgentStoreLive = remoteAgentStoreLayer({ switchOn: false });

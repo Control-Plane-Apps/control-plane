@@ -12,10 +12,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 
+import { fileDigest as digest, keepUnreadable, unreadableRegistry } from "./linkedAgentCopies.ts";
 import type { LinkedAgentRows } from "./linkedAgentDatabase.ts";
+import { addLinkedAgentReports } from "./linkedAgentReports.ts";
 import { RemoteAgentStoreError, storeFailure } from "./remoteAgentStoreError.ts";
 
 /**
@@ -33,8 +34,6 @@ const decodeFile = Schema.decodeUnknownOption(
 );
 const decodeRecord = Schema.decodeUnknownOption(RemoteAgentRecord);
 const encodeRecord = Schema.encodeSync(Schema.fromJsonString(RemoteAgentRecord));
-
-const digest = (bytes: Buffer) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
 /** A real copy on disk, checked by reading it back. Replaces one from an earlier attempt. */
 const keepUntouched = (stateDir: string, bytes: Buffer, now: number) => {
@@ -64,16 +63,17 @@ export const importLinkedAgents = Effect.fn("linkedAgents.import")(function* (op
   const filePath = `${stateDir}/remote-agents.json`;
   const now = yield* DateTime.now;
   const at = DateTime.formatIso(now);
-  const switchOn = (hash: string | null, unreadable: readonly string[], reports: string) =>
+  // The file still is a complete copy of what was just imported.
+  const switchOn = (hash: string | null, unreadable: readonly string[]) =>
     sql`UPDATE linked_agent_store SET active = 1, imported_at = ${at}, imported_hash = ${hash},
-      import_error = NULL, unreadable = ${encodeJson(unreadable)}, reports = ${reports}
-      WHERE id = 1`;
+      import_error = NULL, unreadable = ${encodeJson(unreadable)},
+      copy_kind = 'complete', copy_revision = revision, copy_hash = ${hash} WHERE id = 1`;
 
   const bytes = yield* Effect.try({
     try: () => (NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath) : null),
     catch: storeFailure("read remote-agents.json"),
   });
-  if (bytes === null) return yield* switchOn(null, [], "[]");
+  if (bytes === null) return yield* switchOn(null, []);
   yield* Effect.try({
     try: () => keepUntouched(stateDir, bytes, DateTime.toEpochMillis(now)),
     catch: storeFailure("keep an untouched copy of remote-agents.json"),
@@ -82,11 +82,9 @@ export const importLinkedAgents = Effect.fn("linkedAgents.import")(function* (op
   const file = decodeFile(bytes.toString("utf8"));
   if (Option.isNone(file)) {
     yield* Effect.logWarning("remote-agents.json could not be read; starting empty", { filePath });
-    yield* switchOn(digest(bytes), [], encodeJson([{ kind: "registry-unreadable", at }]));
-    return yield* Effect.try({
-      try: () => NodeFS.renameSync(filePath, `${filePath}.unreadable`),
-      catch: storeFailure("set aside the unreadable remote-agents.json"),
-    });
+    yield* keepUnreadable(stateDir, bytes);
+    yield* addLinkedAgentReports(sql, [unreadableRegistry(digest(bytes))], at);
+    return yield* switchOn(digest(bytes), []);
   }
 
   const records: RemoteAgentRecord[] = [];
@@ -124,6 +122,6 @@ export const importLinkedAgents = Effect.fn("linkedAgents.import")(function* (op
     yield* Effect.logWarning("some linked agents could not be read; their text is kept", {
       count: unreadable.length,
     });
-  yield* switchOn(digest(bytes), unreadable, "[]");
+  yield* switchOn(digest(bytes), unreadable);
   yield* Effect.logInfo("linked agents moved into the database", { count: records.length });
 });
