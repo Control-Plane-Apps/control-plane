@@ -1,5 +1,9 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { OrchestrationShellStreamItem, OrchestrationThreadShell } from "@cp/contracts";
+import type {
+  OrchestrationSessionStatus,
+  OrchestrationShellStreamItem,
+  OrchestrationThreadShell,
+} from "@cp/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -125,5 +129,91 @@ describe("makeUnchangedThreadFilter", () => {
     ]);
     assert.equal(filter([upsert("a", "Renamed", 8)]).length, 1);
     assert.deepStrictEqual(filter([{ kind: "synchronized" }]), [{ kind: "synchronized" }]);
+  });
+});
+
+describe("makeUnchangedThreadFilter while a session runs", () => {
+  const at = (second: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, second)).toISOString();
+  const row = (
+    status: OrchestrationSessionStatus | null,
+    second: number,
+    fields: Partial<OrchestrationThreadShell> = {},
+    sessionSecond = 0,
+  ): OrchestrationThreadShell =>
+    ({
+      id: "a",
+      title: "One",
+      session: status === null ? null : { status, updatedAt: at(sessionSecond) },
+      hasPendingApprovals: false,
+      hasActionableProposedPlan: false,
+      updatedAt: at(second),
+      ...fields,
+    }) as unknown as OrchestrationThreadShell;
+  /** One subscription that starts on a running thread. Returns the rows each update sends. */
+  const subscribe = () => {
+    const filter = makeUnchangedThreadFilter();
+    let sequence = 0;
+    const send = (next: OrchestrationThreadShell) =>
+      filter([{ kind: "thread-upserted", sequence: ++sequence, thread: next }]).flatMap((item) =>
+        item.kind === "thread-upserted" ? [item.thread] : [],
+      );
+    assert.equal(send(row("running", 1)).length, 1);
+    return send;
+  };
+
+  it("sends nothing when only the time moved, and every change a client can see", () => {
+    const send = subscribe();
+    assert.deepStrictEqual(send(row("running", 2)), []);
+    assert.deepStrictEqual(send(row("running", 3)), []);
+    const changes: ReadonlyArray<Partial<OrchestrationThreadShell>> = [
+      { hasPendingApprovals: true },
+      { hasActionableProposedPlan: true },
+      { title: "Renamed" },
+      { planProgress: { step: "Test", completedSteps: 1, totalSteps: 2 } },
+    ];
+    changes.forEach((fields, index) => {
+      const next = row("running", 10 + index, fields);
+      assert.deepStrictEqual(send(next), [next]);
+      assert.deepStrictEqual(send(row("running", 20 + index, fields)), []);
+    });
+    // A new turn in the same running session.
+    const steered = row("running", 30, {}, 30);
+    assert.deepStrictEqual(send(steered), [steered]);
+  });
+
+  it.each(["idle", "starting", "ready", "interrupted", "stopped", "error", null] as const)(
+    "sends the current time when the session goes from running to %s and back",
+    (status) => {
+      const send = subscribe();
+      assert.deepStrictEqual(send(row("running", 2)), []);
+      const ended = row(status, 2);
+      assert.deepStrictEqual(send(ended), [ended]);
+      assert.deepStrictEqual(send(ended), []);
+      const resumed = row("running", 2);
+      assert.deepStrictEqual(send(resumed), [resumed]);
+      assert.deepStrictEqual(send(row("running", 3)), []);
+      const endedAgain = row(status, 3);
+      assert.deepStrictEqual(send(endedAgain), [endedAgain]);
+    },
+  );
+
+  // Clients show a linked agent's finished plan only while the row they hold has
+  // exactly the time its home recorded (remoteProjectAgentRow in client-runtime).
+  it("still sends a change of the time alone once the turn ended, so a finished plan stays visible", () => {
+    const send = subscribe();
+    const plan = { hasActionableProposedPlan: true };
+    send(row("running", 2, plan));
+    let held = send(row("ready", 3, plan)).at(-1);
+    // A late token count or checkpoint note moves the stored time, and the home records it.
+    const stored = row("ready", 4, plan);
+    held = send(stored).at(-1) ?? held;
+    assert.equal(held?.updatedAt, stored.updatedAt);
+  });
+
+  it("compares each running thread on its own", () => {
+    const send = subscribe();
+    const other = row("running", 1, { id: "b" as never });
+    assert.deepStrictEqual(send(other), [other]);
+    assert.deepStrictEqual(send(row("running", 2)), []);
   });
 });
