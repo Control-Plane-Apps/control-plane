@@ -7,9 +7,11 @@ import * as NodeURL from "node:url";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -338,6 +340,81 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
             assert.deepEqual(yield* store.list, [record("a", { title: "After" })]);
           }),
         ),
+      );
+    }),
+  );
+
+  // A read that pauses between getting the connection and running leaves room for another caller
+  // to open a transaction. The tests below try a range of pauses, because a small code change
+  // moves that point by a few steps. A plain statement shows that the range still reaches it.
+  const readBeside = <B, E2, A, E, R>(
+    read: Effect.Effect<B, E2>,
+    readerPause: number,
+    writerPause: number,
+    work: Effect.Effect<A, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const reader = yield* read.pipe(
+        Effect.provideService(References.MaxOpsBeforeYield, readerPause),
+        Effect.forkChild,
+      );
+      yield* Effect.yieldNow;
+      yield* work.pipe(Effect.provideService(References.MaxOpsBeforeYield, writerPause));
+      return yield* Fiber.join(reader);
+    });
+
+  it.effect("a read beside a save that is undone never keeps it", () =>
+    Effect.gen(function* () {
+      const { server } = yield* setup;
+      yield* server(true, ({ store, sql }) =>
+        Effect.gen(function* () {
+          const before = [record("a", { title: "Before" })];
+          yield* store.put(before[0]!);
+          const plain = sql<{ title: string }>`SELECT json_extract(record, '$.title') AS title
+            FROM linked_agents`;
+          let reached = 0;
+          for (let pause = 10; pause < 130; pause++) {
+            const undone = sql.withTransaction(
+              store
+                .update("a", (agent) => ({ ...agent, title: "Undone" }))
+                .pipe(Effect.andThen(Effect.yieldNow), Effect.andThen(Effect.fail("undo"))),
+            );
+            const listed = yield* readBeside(store.list, pause, 2048, Effect.flip(undone));
+            assert.deepEqual(listed, before);
+            assert.deepEqual(yield* store.list, before);
+            const [row] = yield* readBeside(plain, pause, 2048, Effect.flip(undone));
+            if (row!.title === "Undone") reached++;
+          }
+          assert.isAbove(reached, 0);
+        }),
+      );
+    }),
+  );
+
+  it.effect("a read beside a save of several agents sees all of it or none", () =>
+    Effect.gen(function* () {
+      const { server } = yield* setup;
+      yield* server(true, ({ store, sql }) =>
+        Effect.gen(function* () {
+          yield* sql`INSERT INTO project_move_fences (project_id, move_id) VALUES ('moving', 'x')`;
+          const titles = (agents: readonly RemoteAgentRecord[]) =>
+            agents.map((agent) => agent.title);
+          const save = (title: string) =>
+            store.replaceForMove(
+              "moving",
+              "x",
+              ["a", "b", "c", "d"].map((id) => record(id, { homeProjectId: "moving", title })),
+              false,
+            );
+          yield* save("0");
+          for (let readerPause = 10; readerPause < 70; readerPause += 3)
+            for (let writerPause = 100; writerPause < 900; writerPause += 20) {
+              const title = `${readerPause} ${writerPause}`;
+              const seen = yield* readBeside(store.list, readerPause, writerPause, save(title));
+              assert.strictEqual(new Set(titles(seen)).size, 1);
+              assert.deepEqual(titles(yield* store.list), [title, title, title, title]);
+            }
+        }),
       );
     }),
   );

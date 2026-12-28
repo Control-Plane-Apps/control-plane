@@ -96,15 +96,19 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     // Rows of removed agents go away in the end. A list this old may have missed one.
     const base = now - memory.checkedAt < DAY_MS ? memory : NOTHING;
+    const nested = Option.isSome(yield* Effect.serviceOption(sql.transactionService));
     // One statement, so agents and results always belong together. Every write gives the rows it
     // touches a new revision, so nothing newer means nothing changed, whichever server wrote.
-    const rows = yield* sql<AgentRow>`SELECT thread_id, position, revision, removed_at, record,
+    const select = sql<AgentRow>`SELECT thread_id, position, revision, removed_at, record,
       (SELECT json_group_array(json_array(r.position, r.result_id, r.assignment, r.placement))
         FROM linked_agent_results r WHERE r.thread_id = a.thread_id) AS results
       FROM linked_agents a WHERE revision > ${base.revision}`;
+    // A statement on its own may pause once it has the connection and then run inside another
+    // caller's open transaction. In a transaction of its own it sees only finished saves.
+    const rows = yield* nested ? select : sql.withTransaction(select);
     const next = rows.length === 0 ? { ...base, checkedAt: now } : yield* apply(base, rows, now);
-    // Inside a transaction these rows may still be undone, so only this caller may see them.
-    if (Option.isNone(yield* Effect.serviceOption(sql.transactionService))) memory = next;
+    // Inside the caller's transaction these rows may still be undone, so only it may see them.
+    if (!nested) memory = next;
     return next;
   }).pipe(Effect.mapError(storeFailure("read")));
 
