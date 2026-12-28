@@ -1,7 +1,9 @@
+// @effect-diagnostics globalDate:off globalFetch:off nodeBuiltinImport:off - the client under test takes a plain clock and fetch.
 import * as NodeCrypto from "node:crypto";
+import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
 
-// @effect-diagnostics globalDate:off - the client under test takes a plain clock.
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   deviceTimeZone,
@@ -155,5 +157,139 @@ describe("task sync cloud client", () => {
       timeZone: () => undefined,
     }).changes("device", 0);
     expect(unknown.calls[0]!.init.headers).not.toHaveProperty("x-lucive-time-zone");
+  });
+});
+
+const emptyBatch = { tasks: [], periods: [], memberships: [] };
+
+/** A local server that misbehaves as `handler` says, closed again after `run`. */
+async function withServer(
+  handler: NodeHttp.RequestListener,
+  run: (baseUrl: string) => Promise<void>,
+) {
+  const server = NodeHttp.createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    await run(`http://127.0.0.1:${(server.address() as NodeNet.AddressInfo).port}`);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+describe("task sync cloud client on a bad connection", () => {
+  const stalls: ReadonlyArray<readonly [string, NodeHttp.RequestListener]> = [
+    ["never answers", () => undefined],
+    [
+      "sends headers and then stalls",
+      (_request, response) => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.write('{"available":');
+      },
+    ],
+    [
+      // Read as a real 401 this would sign the device out and drop its outbox.
+      "sends a 401 and then stalls",
+      (_request, response) => {
+        response.writeHead(401, { "content-type": "application/json" });
+        response.write('{"error":');
+      },
+    ],
+  ];
+  it.each(stalls)("gives up as unreachable when the server %s", async (_name, handler) => {
+    await withServer(handler, async (baseUrl) => {
+      const client = makeTaskSyncCloudClient(
+        { ...config, baseUrl },
+        undefined,
+        undefined,
+        undefined,
+        { answerMs: 60, dataMs: 60 },
+      );
+      for (const request of [
+        () => client.availability(),
+        () => client.changes("device", 0),
+        () => client.push("device", emptyBatch),
+        () => client.subscription("device"),
+      ]) {
+        await expect(request()).rejects.toMatchObject({ reason: "network" });
+      }
+      // Signing out goes on without the answer.
+      await client.revoke("device");
+    });
+  });
+
+  it("settles even when fetch ignores the abort, and allows a bigger upload more time", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = makeTaskSyncCloudClient(config, () => new Promise(() => undefined));
+      const settled: string[] = [];
+      const watch = (name: string, request: Promise<unknown>) =>
+        void request.catch((error: TaskSyncCloudError) => settled.push(`${name}:${error.reason}`));
+      watch("availability", client.availability());
+      watch("changes", client.changes("device", 0));
+      watch(
+        "push",
+        client.push("device", { ...emptyBatch, tasks: [{ notes: "x".repeat(300_000) }] }),
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(settled).toEqual(["availability:network"]);
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(settled).toEqual(["availability:network", "changes:network"]);
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(settled).toEqual(["availability:network", "changes:network", "push:network"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves no timer behind after an answer", async () => {
+    vi.useFakeTimers();
+    try {
+      const { fetch } = fakeFetch({ "/api/planning/push": () => [200, {}] });
+      await makeTaskSyncCloudClient(config, fetch).push("device", emptyBatch);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["nothing", ""],
+    ["a cut-off answer", '{"remaps":{"per'],
+    ["a Wi-Fi sign-in page", "<html>Sign in</html>"],
+    ["something that is not an object", "null"],
+  ])("does not take a 200 with %s for the service's answer", async (_name, body) => {
+    const client = makeTaskSyncCloudClient(config, async () => new Response(body));
+    for (const request of [
+      () => client.push("device", emptyBatch),
+      () => client.changes("device", 0),
+      () => client.availability(),
+    ]) {
+      await expect(request()).rejects.toMatchObject({ reason: "network" });
+    }
+  });
+
+  it("refuses a page without its cursor or rows", async () => {
+    const page = { tasks: [], periods: [], memberships: [], nextSince: 4, hasMore: false };
+    const pull = (body: unknown) =>
+      makeTaskSyncCloudClient(config, async () => new Response(JSON.stringify(body))).changes(
+        "device",
+        0,
+      );
+    expect(await pull(page)).toEqual(page);
+    const { nextSince: _cursor, ...noCursor } = page;
+    const { tasks: _tasks, ...noTasks } = page;
+    await expect(pull(noCursor)).rejects.toMatchObject({ reason: "server" });
+    await expect(pull(noTasks)).rejects.toMatchObject({ reason: "server" });
+  });
+
+  it("needs only the status when it asks for a sign-in code", async () => {
+    const client = makeTaskSyncCloudClient(config, async (input) =>
+      input.endsWith("/handshake")
+        ? new Response(JSON.stringify({ token: "client-token", expiresIn: 300 }))
+        : new Response(""),
+    );
+    await expect(client.requestCode("fixture@example.invalid")).resolves.toBeUndefined();
   });
 });

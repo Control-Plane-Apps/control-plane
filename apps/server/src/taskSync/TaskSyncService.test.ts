@@ -1,8 +1,15 @@
+// @effect-diagnostics nodeBuiltinImport:off - checks the state file the service writes.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { vi } from "vite-plus/test";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
+import { emptyTaskSyncState } from "@cp/shared/taskSync/engine";
+import { type Task, type TaskIntent } from "@cp/contracts";
+import { describe, vi } from "vite-plus/test";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEngine.ts";
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
@@ -13,6 +20,7 @@ import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import { OrchestrationEventStoreLive } from "../persistence/Layers/OrchestrationEventStore.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { upsertTaskIntentRow, upsertTaskRow } from "../persistence/ProjectionTasks.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as TaskSync from "./TaskSyncService.ts";
 
@@ -89,3 +97,71 @@ it.effect("keeps a synced tombstone through a stale page and accepts a newer res
     expect(yield* tasks).toHaveLength(1);
   }).pipe(Effect.provide(testLayer)),
 );
+
+it.effect("reads the same tasks and intents, in the same order, as the command read model", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const at = "2026-11-01T12:00:00.000Z";
+    const task = (id: string, extra = {}) =>
+      ({
+        id,
+        title: id,
+        status: "todo",
+        home: { kind: "backlog", horizon: null },
+        createdAt: at,
+        updatedAt: at,
+        ...extra,
+      }) as Task;
+    for (const id of ["c", "a", "b"]) yield* upsertTaskRow(sql, task(id));
+    yield* upsertTaskRow(sql, task("a", { title: "edited", notes: "kept in place" }));
+    for (const startsOn of ["2026-11-09", "2026-11-02"]) {
+      const intent = { horizon: "week", startsOn, text: startsOn, updatedAt: at } as TaskIntent;
+      yield* upsertTaskIntentRow(sql, intent);
+    }
+    const local = yield* TaskSync.readLocalTasks(sql);
+    const model = yield* snapshots.getCommandReadModel();
+    expect(local).toEqual({ tasks: model.tasks, intents: model.taskIntents });
+    expect(local.tasks.map((t) => t.title)).toEqual(["c", "edited", "b"]);
+    expect(local.intents.map((intent) => intent.startsOn)).toEqual(["2026-11-02", "2026-11-09"]);
+  }).pipe(Effect.provide(testLayer)),
+);
+
+describe("the task sync state file", () => {
+  const withDir = async (run: (dir: string) => Promise<void>) => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cp-task-sync-file-"));
+    try {
+      await run(dir);
+    } finally {
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("completes overlapping saves and ends on the newest state", () =>
+    withDir(async (dir) => {
+      const file = TaskSync.makeTaskSyncStateFile(NodePath.join(dir, "task-sync", "state.json"));
+      for (let pair = 1; pair <= 50; pair += 1) {
+        // The older state is much bigger, so its write would finish last.
+        const older = { ...emptyTaskSyncState(), cursor: pair * 2 - 1 };
+        older.outbox.tasks["big"] = { id: "big", notes: "x".repeat(400_000) };
+        const newer = { ...emptyTaskSyncState(), cursor: pair * 2 };
+        await Promise.all([file.save(older), file.save(newer)]);
+        expect(await file.load()).toEqual(newer);
+      }
+      expect(await NodeFSP.readdir(NodePath.join(dir, "task-sync"))).toEqual(["state.json"]);
+    }));
+
+  it("reports a failed save to its caller and still runs the next one", () =>
+    withDir(async (dir) => {
+      const folder = NodePath.join(dir, "task-sync");
+      // A file where the folder belongs makes the first save fail.
+      await NodeFSP.writeFile(folder, "");
+      const file = TaskSync.makeTaskSyncStateFile(NodePath.join(folder, "state.json"));
+      const failed = file.save({ ...emptyTaskSyncState(), cursor: 1 });
+      const next = failed.catch(() => NodeFSP.rm(folder));
+      await expect(failed).rejects.toThrow();
+      await next;
+      await file.save({ ...emptyTaskSyncState(), cursor: 2 });
+      expect((await file.load()).cursor).toBe(2);
+    }));
+});

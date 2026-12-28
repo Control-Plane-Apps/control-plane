@@ -886,6 +886,11 @@ export const decideTaskSyncApply = Effect.fn("decideTaskSyncApply")(function* (
   command: TaskSyncApplyCommand,
 ): Decided {
   const events: PlannedOrchestrationEvent[] = [];
+  // The first row wins a repeated id, as in findTask.
+  const storedTasks = new Map<string, Task>();
+  for (const task of readModel.tasks ?? []) {
+    if (!storedTasks.has(task.id)) storedTasks.set(task.id, task);
+  }
   // Recheck at dispatch, after any local edits queued during the pull.
   // Equal task versions can still carry membership or repeat-rule changes.
   const canApply = (id: string, stored: Task | undefined, incoming: string | undefined) => {
@@ -897,14 +902,14 @@ export const decideTaskSyncApply = Effect.fn("decideTaskSyncApply")(function* (
     return stored === undefined || Date.parse(incoming) >= Date.parse(stored.updatedAt);
   };
   for (const remote of command.tasks) {
-    const stored = findTask(readModel, remote.id);
+    const stored = storedTasks.get(remote.id);
     if (!canApply(remote.id, stored, remote.updatedAt)) continue;
     const next = withLocalFields(remote, stored);
     if (stored !== undefined && Equal.equals(stored, next)) continue;
     events.push(yield* taskEvent(command, next.id, next));
   }
   for (const taskId of command.removedTaskIds) {
-    const stored = findTask(readModel, taskId);
+    const stored = storedTasks.get(taskId);
     if (!stored || !canApply(taskId, stored, command.removedTaskVersions?.[taskId])) continue;
     events.push(yield* taskEvent(command, taskId, null));
   }

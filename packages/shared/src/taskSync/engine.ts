@@ -57,6 +57,12 @@ export interface TaskSyncPersistedState {
    * the pull has brought that row in (period id to focus).
    */
   focusRetry?: Record<string, string>;
+  /**
+   * The mirror holds pulled records that have not reached the task list yet.
+   * Saved with the cursor, because the cloud will not send those rows again:
+   * after a failed page or a crash the next pull still applies them.
+   */
+  applyPending?: boolean;
   mirror: {
     tasks: Record<string, WireTaskWithSeq>;
     periods: Record<string, WirePeriodFull>;
@@ -191,8 +197,12 @@ export class TaskSyncEngine {
 
   private async load(): Promise<TaskSyncPersistedState> {
     if (this.state === null) {
-      this.state = await this.deps.loadState();
-      this.deps.onWeekStart?.(this.state.weekStartsOn);
+      const loaded = await this.deps.loadState();
+      // Two first callers must share one state, or one caller's edits are lost.
+      if (this.state === null) {
+        this.state = loaded;
+        this.deps.onWeekStart?.(loaded.weekStartsOn);
+      }
     }
     return this.state;
   }
@@ -418,7 +428,6 @@ export class TaskSyncEngine {
       if (requeued && state.initialMergeDone === true) await this.push(token);
       if (state.initialMergeDone !== true) {
         await this.uploadLocalOnly();
-        state.initialMergeDone = true;
         await this.push(token);
       }
       const wasInactive = state.inactive === true || state.subscription?.status === "inactive";
@@ -427,6 +436,8 @@ export class TaskSyncEngine {
       // Just subscribed: read the renewal date and manage link once.
       if (wasInactive) await this.refreshSubscription().catch(() => undefined);
       this.lastError = undefined;
+      // The one write of a check that found nothing: `lastSyncedAt` is shown
+      // to the user and must survive a restart.
       await this.save();
     } catch (error) {
       if (error instanceof TaskSyncCloudError && error.reason === "inactive") {
@@ -501,7 +512,7 @@ export class TaskSyncEngine {
   /** Pulls the cloud's changes; true when it queued a focus to put back (see `focusRetry`). */
   private async pull(token: string): Promise<boolean> {
     const state = await this.load();
-    let changed = false;
+    let unsaved = state.focusRetry !== undefined;
     const pulledPeriodIds = new Set<string>();
     for (let page = 0; page < PULL_PAGE_GUARD; page += 1) {
       const result = await this.requireClient().changes(token, state.cursor);
@@ -525,7 +536,8 @@ export class TaskSyncEngine {
         state.mirror.memberships[membership.id] = membership;
       }
       if (result.tasks.length + result.periods.length + result.memberships.length > 0) {
-        changed = true;
+        state.applyPending = true;
+        unsaved = true;
       }
       const weekStartsOn = result.settings?.weekStartsOn;
       if (typeof weekStartsOn === "number") {
@@ -535,16 +547,21 @@ export class TaskSyncEngine {
         }
         if (weekStartsOn !== state.weekStartsOn) {
           state.weekStartsOn = weekStartsOn;
+          unsaved = true;
           this.deps.onWeekStart?.(weekStartsOn);
         }
       }
-      state.cursor = result.nextSince;
+      if (result.nextSince !== state.cursor) {
+        state.cursor = result.nextSince;
+        unsaved = true;
+      }
       if (!result.hasMore) break;
     }
     const requeued = this.requeueLostFocus(state, pulledPeriodIds);
-    await this.save();
-    if (changed) {
+    if (unsaved) await this.save();
+    if (state.applyPending === true) {
       await this.applyMirror();
+      delete state.applyPending;
       this.appliedSinceNotify = true;
     }
     return requeued;
@@ -693,6 +710,9 @@ export class TaskSyncEngine {
     for (const intent of local.intents) {
       await this.recordLocalIntent(intent.horizon, intent.startsOn, intent.text, false);
     }
+    // Saved together with the queued uploads: edits made after a restart must
+    // queue even if the first push never got an answer.
+    state.initialMergeDone = true;
     await this.save();
   }
 

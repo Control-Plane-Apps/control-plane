@@ -1,4 +1,4 @@
-// @effect-diagnostics globalFetch:off - a small promise client with an injectable fetch, so tests run against an in-memory fake without an HTTP layer.
+// @effect-diagnostics globalFetch:off globalTimers:off - a small promise client with an injectable fetch, so tests run against an in-memory fake without an HTTP layer.
 /**
  * HTTP client for the synced task store. Plain promises over an injectable
  * fetch so tests run against an in-memory fake. Errors surface as
@@ -111,6 +111,43 @@ export interface TaskSyncCloudClient {
   readonly revoke: (token: string) => Promise<void>;
 }
 
+/**
+ * How long one request may take, answer body included, before it counts as
+ * unreachable. `answerMs` covers the small calls. `dataMs` covers a pulled
+ * page and a push: 500 typical rows are about 250 KB, which a poor phone link
+ * (50 KB/s) moves in seconds and a very poor one (5 KB/s) within the minute.
+ */
+export interface TaskSyncRequestLimits {
+  readonly answerMs: number;
+  readonly dataMs: number;
+}
+
+const DEFAULT_LIMITS: TaskSyncRequestLimits = { answerMs: 20_000, dataMs: 60_000 };
+
+/** A push has no page size, so a big outbox gets extra time: 1 ms per 10 bytes (10 KB/s). */
+const UPLOAD_BYTES_PER_MS = 10;
+
+/** The answer as a JSON object, or null when it is empty, cut short or something else. */
+function jsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isChangesPage(body: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(body.tasks) &&
+    Array.isArray(body.periods) &&
+    Array.isArray(body.memberships) &&
+    Number.isFinite(body.nextSince)
+  );
+}
+
 function reasonForStatus(status: number, body: { error?: unknown }): TaskSyncErrorReason {
   // Any 402 from planning sync means the subscription is off
   // (`task_sync_inactive`; older drafts said `task_sync_not_active`).
@@ -140,8 +177,44 @@ export function makeTaskSyncCloudClient(
   fetchImpl: Fetch = (input, init) => fetch(input, init),
   nowMs: () => number = Date.now,
   client: TaskSyncClientInfo = DESKTOP_CLIENT,
+  limits: TaskSyncRequestLimits = DEFAULT_LIMITS,
 ): TaskSyncCloudClient {
   let clientToken: { value: string; expiresAtMs: number } | null = null;
+
+  /**
+   * One request, read to the end within `limitMs`. No answer, a broken read
+   * and a timeout all throw `network`. The race settles even when a platform's
+   * fetch ignores the abort. A plain timer, because Hermes and React Native
+   * have no `AbortSignal.timeout` of their own.
+   */
+  const send = async (
+    path: string,
+    init: RequestInit,
+    limitMs: number,
+  ): Promise<{ readonly status: number; readonly ok: boolean; readonly text: string }> => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new TaskSyncCloudError("network"));
+        controller.abort();
+      }, limitMs);
+    });
+    const answered = async () => {
+      const response = await fetchImpl(`${config.baseUrl}${path}`, {
+        ...init,
+        signal: controller.signal,
+      });
+      return { status: response.status, ok: response.ok, text: await response.text() };
+    };
+    try {
+      return await Promise.race([answered(), expired]);
+    } catch {
+      throw new TaskSyncCloudError("network");
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const call = async (
     path: string,
@@ -149,6 +222,9 @@ export function makeTaskSyncCloudClient(
       readonly bearer?: string;
       readonly appClient?: boolean;
       readonly zoned?: boolean;
+      readonly limitMs?: number;
+      /** The caller needs only the status, so an unreadable success is still one. */
+      readonly statusOnly?: boolean;
     } = {},
   ): Promise<Record<string, unknown>> => {
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -159,16 +235,14 @@ export function makeTaskSyncCloudClient(
       const zone = (client.timeZone ?? deviceTimeZone)();
       if (zone !== undefined && zone.length > 0) headers["x-lucive-time-zone"] = zone;
     }
-    let response: Response;
-    try {
-      response = await fetchImpl(`${config.baseUrl}${path}`, { ...init, headers });
-    } catch {
-      throw new TaskSyncCloudError("network");
-    }
-    const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!response.ok)
-      throw new TaskSyncCloudError(reasonForStatus(response.status, body), response.status);
-    return body;
+    const answer = await send(path, { ...init, headers }, init.limitMs ?? limits.answerMs);
+    const body = jsonObject(answer.text);
+    if (!answer.ok)
+      throw new TaskSyncCloudError(reasonForStatus(answer.status, body ?? {}), answer.status);
+    // A 200 that is not the service's JSON (cut short, or a Wi-Fi sign-in
+    // page) proves nothing: a push must not clear the outbox on it.
+    if (body === null && init.statusOnly !== true) throw new TaskSyncCloudError("network");
+    return body ?? {};
   };
 
   const appClientToken = async (): Promise<string> => {
@@ -201,24 +275,22 @@ export function makeTaskSyncCloudClient(
 
   return {
     availability: async () => {
-      let response: Response;
-      try {
-        response = await fetchImpl(`${config.baseUrl}/api/task-sync/availability`, {
-          method: "GET",
-          headers: { accept: "application/json" },
-        });
-      } catch {
-        // Offline is not an answer: the caller keeps what it knew.
-        throw new TaskSyncCloudError("network");
-      }
-      if (response.status !== 200) return false;
-      const body = (await response.json().catch(() => null)) as { available?: unknown } | null;
-      return body?.available === true;
+      // Offline is not an answer: `send` throws and the caller keeps what it knew.
+      const answer = await send(
+        "/api/task-sync/availability",
+        { method: "GET", headers: { accept: "application/json" } },
+        limits.answerMs,
+      );
+      if (answer.status !== 200) return false;
+      const body = jsonObject(answer.text);
+      if (body === null) throw new TaskSyncCloudError("network");
+      return body.available === true;
     },
     requestCode: async (email) => {
       await call("/api/auth/request-code", {
         method: "POST",
         appClient: true,
+        statusOnly: true,
         body: JSON.stringify({ email }),
       });
     },
@@ -237,19 +309,27 @@ export function makeTaskSyncCloudClient(
       if (token.length === 0) throw new TaskSyncCloudError("server");
       return { token, email: typeof user?.email === "string" ? user.email : email };
     },
-    changes: async (token, since) =>
-      (await call(`/api/planning/changes?since=${since}&limit=500`, {
+    changes: async (token, since) => {
+      const body = await call(`/api/planning/changes?since=${since}&limit=500`, {
         method: "GET",
         bearer: token,
         zoned: true,
-      })) as unknown as ChangesPage,
-    push: async (token, batch) =>
-      (await call("/api/planning/push", {
+        limitMs: limits.dataMs,
+      });
+      // Without these the cursor would be lost or rows skipped.
+      if (!isChangesPage(body)) throw new TaskSyncCloudError("server");
+      return body as unknown as ChangesPage;
+    },
+    push: async (token, batch) => {
+      const body = JSON.stringify(batch);
+      return (await call("/api/planning/push", {
         method: "POST",
         bearer: token,
         zoned: true,
-        body: JSON.stringify(batch),
-      })) as PushResult,
+        limitMs: limits.dataMs + body.length / UPLOAD_BYTES_PER_MS,
+        body,
+      })) as PushResult;
+    },
     subscription: async (token) => {
       const body = await call("/api/entitlements/task-sync", { method: "GET", bearer: token });
       // `past_due` still syncs during the grace period; `canceled` is off.

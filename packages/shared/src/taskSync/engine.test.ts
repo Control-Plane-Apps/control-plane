@@ -11,7 +11,12 @@ import {
   type WirePeriodFull,
   type WireTaskWithSeq,
 } from "./cloudClient.ts";
-import { emptyTaskSyncState, TaskSyncEngine, type TaskSyncApply } from "./engine.ts";
+import {
+  emptyTaskSyncState,
+  TaskSyncEngine,
+  type TaskSyncApply,
+  type TaskSyncPersistedState,
+} from "./engine.ts";
 
 const T0 = "2026-11-13T12:00:00.000Z";
 
@@ -900,5 +905,235 @@ describe("TaskSyncEngine commitment rollover", () => {
   it("leaves everything to the caller when not signed in", async () => {
     const { engine } = setup(seeded());
     expect(await engine.rollExpiredCommitments(TODAY)).toEqual({ state: "local" });
+  });
+});
+
+/** What survives a restart: the state file, the token and the task list. */
+interface Disk {
+  file: string | null;
+  writes: number;
+  token: string | null;
+  tasks: Task[];
+}
+
+const emptyDisk = (tasks: Task[] = []): Disk => ({ file: null, writes: 0, token: null, tasks });
+const saved = (disk: Disk) => JSON.parse(disk.file!) as TaskSyncPersistedState;
+
+let deviceClock = Date.parse(T0);
+let deviceIds = 0;
+
+/** Launches an engine from `disk`, which keeps only what was written to it. */
+function launch(
+  cloud: FakeCloud,
+  disk: Disk,
+  apply: (changes: TaskSyncApply) => void = () => undefined,
+) {
+  return new TaskSyncEngine({
+    client: cloud,
+    loadState: async () =>
+      disk.file === null ? emptyTaskSyncState() : (JSON.parse(disk.file) as TaskSyncPersistedState),
+    saveState: async (state) => {
+      disk.file = JSON.stringify(state);
+      disk.writes += 1;
+    },
+    getToken: async () => disk.token,
+    setToken: async (token) => {
+      disk.token = token;
+    },
+    apply: async (changes) => {
+      apply(changes);
+      const gone = new Set([...changes.removedTaskIds, ...changes.tasks.map((t) => t.id)]);
+      disk.tasks = [...disk.tasks.filter((t) => !gone.has(t.id)), ...changes.tasks];
+    },
+    readLocal: async () => ({ tasks: disk.tasks, intents: [] }),
+    deviceName: "Test Mac",
+    now: () => new Date((deviceClock += 1000)),
+    newId: () => `device-${(deviceIds += 1)}`,
+  });
+}
+
+const edit = async (engine: TaskSyncEngine, disk: Disk, task: Task) => {
+  disk.tasks = [...disk.tasks.filter((t) => t.id !== task.id), task];
+  await engine.onLocalTask(task.id, task);
+};
+
+const inWeek = (id: string) =>
+  localTask(id, {
+    home: { kind: "period", horizon: "week", startsOn: "2026-11-09", endsOn: "2026-11-15" },
+  } as Partial<Task>);
+
+/** The cloud takes the next push, but its answer never arrives. */
+function loseNextPushAnswer(cloud: FakeCloud) {
+  const push = cloud.push;
+  cloud.push = async (token, batch) => {
+    cloud.push = push;
+    await push(token, batch);
+    throw new TaskSyncCloudError("network");
+  };
+}
+
+describe("TaskSyncEngine on a bad connection", () => {
+  it("sends a batch again after its answer was lost, without a second copy", async () => {
+    const cloud = new FakeCloud();
+    // Another device already opened this week, so the period id is remapped too.
+    cloud.seedPeriod("their-week", "week", "2026-11-09", "2026-11-15");
+    const disk = emptyDisk();
+    let engine = launch(cloud, disk);
+    const changes = cloud.changes;
+    cloud.changes = async (token, since) => {
+      const page = await changes(token, since);
+      return { ...page, periods: [] };
+    };
+    await engine.verify("fixture@example.invalid", "123456");
+    cloud.changes = changes;
+
+    await edit(engine, disk, inWeek("t1"));
+    loseNextPushAnswer(cloud);
+    await engine.sync();
+    expect((await engine.status()).state).toBe("error");
+    expect(Object.keys(saved(disk).outbox.tasks)).toEqual(["t1"]);
+    expect([...cloud.tasks.keys()]).toEqual(["t1"]);
+
+    // The retry comes from the saved file, as after a restart.
+    engine = launch(cloud, disk);
+    await engine.sync();
+    expect((await engine.status()).state).toBe("synced");
+    expect((await engine.status()).pendingChanges).toBe(0);
+    expect(cloud.pushes[1]).toEqual(cloud.pushes[0]);
+    expect([...cloud.tasks.keys()]).toEqual(["t1"]);
+    expect([...cloud.periods.keys()]).toEqual(["their-week"]);
+    expect([...cloud.memberships.values()].map((m) => [m.taskId, m.periodId])).toEqual([
+      ["t1", "their-week"],
+    ]);
+    expect(disk.tasks.map((t) => t.id)).toEqual(["t1"]);
+  });
+
+  it("keeps a deletion made after a push whose answer was lost", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    await edit(engine, disk, localTask("t1"));
+    loseNextPushAnswer(cloud);
+    await engine.sync();
+    disk.tasks = [];
+    await engine.onLocalTask("t1", null);
+    await engine.sync();
+    expect(cloud.tasks.get("t1")?.deletedAt).not.toBeNull();
+    expect(disk.tasks).toEqual([]);
+  });
+
+  it("keeps edits made during a push and during a pull", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1", scheduledDate: "2026-11-13" });
+    cloud.seedTask({ id: "t2", scheduledDate: "2026-11-13" });
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+
+    await edit(engine, disk, localTask("t1", { title: "before the push" }));
+    cloud.duringPush = async () => {
+      cloud.duringPush = null;
+      await edit(engine, disk, localTask("t1", { title: "during the push" }));
+    };
+    const changes = cloud.changes;
+    cloud.changes = async (token, since) => {
+      const page = await changes(token, since);
+      cloud.changes = changes;
+      await edit(engine, disk, localTask("t2", { title: "during the pull" }));
+      return page;
+    };
+    await engine.sync();
+    expect(Object.keys(saved(disk).outbox.tasks).sort()).toEqual(["t1", "t2"]);
+    // Both survive a restart and reach the cloud.
+    await launch(cloud, disk).sync();
+    expect(cloud.tasks.get("t1")?.title).toBe("during the push");
+    expect(cloud.tasks.get("t2")?.title).toBe("during the pull");
+    expect(disk.tasks.map((t) => t.title).sort()).toEqual(["during the pull", "during the push"]);
+  });
+
+  it("applies the first page of a pull that broke off, even across a restart", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    await edit(engine, disk, localTask("mine"));
+    await engine.sync();
+    cloud.seedTask({ id: "pulled", scheduledDate: "2026-11-13" });
+    const changes = cloud.changes;
+    let pages = 0;
+    cloud.changes = async (token, since) => {
+      pages += 1;
+      if (pages > 1) throw new TaskSyncCloudError("network");
+      return { ...(await changes(token, since)), hasMore: true };
+    };
+    await engine.sync();
+    expect(disk.tasks.map((t) => t.id)).toEqual(["mine"]);
+    // An edit saves the state, with the cursor already past the first page.
+    await edit(engine, disk, localTask("mine", { title: "edited" }));
+    expect(saved(disk).cursor).toBe(cloud.seq);
+
+    // The rest of the pull turns out to be empty.
+    cloud.changes = changes;
+    cloud.push = async () => ({ remaps: { periods: [] } });
+    await launch(cloud, disk).sync();
+    expect(disk.tasks.map((t) => t.id).sort()).toEqual(["mine", "pulled"]);
+    expect(saved(disk).applyPending).toBeUndefined();
+  });
+
+  it("queues edits after a restart when the first upload's answer was lost", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk([localTask("t1", { title: "first" })]);
+    loseNextPushAnswer(cloud);
+    await launch(cloud, disk).verify("fixture@example.invalid", "123456");
+    const engine = launch(cloud, disk);
+    await edit(engine, disk, localTask("t1", { title: "second" }));
+    await engine.sync();
+    expect([...cloud.tasks.values()].map((t) => t.title)).toEqual(["second"]);
+  });
+
+  it("shares one state between two callers that both load it first", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    await launch(cloud, disk).verify("fixture@example.invalid", "123456");
+    const engine = launch(cloud, disk);
+    await Promise.all([
+      edit(engine, disk, localTask("t1")),
+      edit(engine, disk, localTask("t2")),
+      engine.status(),
+    ]);
+    expect(Object.keys(saved(disk).outbox.tasks).sort()).toEqual(["t1", "t2"]);
+  });
+
+  it("writes once for a check that found nothing, with the time it shows", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1", scheduledDate: "2026-11-13" });
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    const before = saved(disk);
+    const writes = disk.writes;
+    await engine.sync();
+    expect(disk.writes - writes).toBe(1);
+    const { lastSyncedAt, ...rest } = saved(disk);
+    const { lastSyncedAt: earlier, ...restBefore } = before;
+    expect(rest).toEqual(restBefore);
+    expect(Date.parse(lastSyncedAt!)).toBeGreaterThan(Date.parse(earlier!));
+    expect(await launch(cloud, disk).status()).toEqual(await engine.status());
+  });
+
+  it("saves pulled rows, the cursor and the week start before applying them", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    let atApply: TaskSyncPersistedState | null = null;
+    const engine = launch(cloud, disk, () => {
+      atApply = saved(disk);
+    });
+    await engine.verify("fixture@example.invalid", "123456");
+    cloud.seedTask({ id: "t1", scheduledDate: "2026-11-13" });
+    cloud.weekStartsOn = 0;
+    await engine.sync();
+    expect(atApply).toMatchObject({ cursor: cloud.seq, weekStartsOn: 0, applyPending: true });
+    expect(Object.keys(atApply!.mirror.tasks)).toEqual(["t1"]);
   });
 });
