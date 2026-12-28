@@ -19,8 +19,11 @@ import {
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
@@ -41,6 +44,8 @@ import { makeProviderRegistryLayer } from "../../../provider/testUtils/providerR
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import { AgentsToolkitHandlersLive } from "./handlers.ts";
+import { epochMs, sendDeadline } from "../../../agentMachines/patientShell.ts";
+import { Reach, ReachError, unlinkedReach } from "../../../reach/Reach.ts";
 import { AgentCreateLockLive } from "../../../reach/placedManagerHost.ts";
 import { setTaskAuthority } from "../../../reach/taskAuthority.ts";
 import {
@@ -1790,6 +1795,150 @@ describe("cp_task_handoff", () => {
       }),
     ),
   );
+});
+
+describe("handoffs to linked machines", () => {
+  const MACHINES = ["one", "two", "three"].map((id) => ({ id, label: id }));
+  const FAR = ThreadId.make("far-agent");
+  const failed = (machine: { id: string; label: string }, detail: string) =>
+    new ReachError({ kind: "timeout", machineId: machine.id, machineLabel: machine.label, detail });
+
+  it.effect("asks every machine once for all tasks, within the time a tool may take", () => {
+    const asked: Array<string> = [];
+    const layer = TestLayer.pipe(
+      Layer.provide(
+        Layer.succeed(Reach, {
+          ...unlinkedReach,
+          machines: Effect.succeed(MACHINES),
+          call: (machine, op) =>
+            Effect.gen(function* () {
+              asked.push(`${op} ${machine.id}`);
+              // The first two never answer; the third has the thread but does not confirm.
+              if (op === "thread.find" && machine.id === "three")
+                return { matches: [{ threadId: FAR }] };
+              yield* Effect.sleep((yield* sendDeadline(60_000)) - (yield* epochMs));
+              return yield* failed(machine, "It is unknown whether it arrived.");
+            }) as never,
+        }),
+      ),
+    );
+    return TestClock.setTime(Date.parse(NOW)).pipe(
+      Effect.andThen(seed),
+      Effect.andThen(
+        Effect.gen(function* () {
+          useAssistant({ tasks: "edit" });
+          yield* addTask("t2", "Book flights", { kind: "backlog", horizon: null });
+          const fiber = yield* Effect.forkChild(
+            tools
+              .handoff(ASSISTANT, {
+                taskIds: [TaskId.make("t2"), TaskId.make("user-task")],
+                to: "agent",
+                threadId: FAR,
+              })
+              .pipe(Effect.result),
+          );
+          const start = yield* epochMs;
+          while (fiber.pollUnsafe() === undefined) {
+            yield* TestClock.adjust("1 second");
+            for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+          }
+          expect((yield* epochMs) - start).toBeLessThanOrEqual(30_000);
+          const result = yield* Fiber.join(fiber);
+          const text = Result.isFailure(result) ? String(result.failure) : "";
+          expect(text).toContain("The tasks were handed off; do not hand them off again.");
+          expect(text).toContain("It is unknown whether it arrived.");
+          expect(text).not.toContain("not sent");
+          expect(text).not.toContain("hand off only these again");
+          expect(asked).toEqual([
+            "thread.find one",
+            "thread.find two",
+            "thread.find three",
+            "task.deliver three",
+          ]);
+          expect((yield* storedTask("t2"))?.handoff).toMatchObject({ threadId: FAR });
+        }),
+      ),
+      Effect.provide(layer),
+    );
+  });
+
+  it.effect("names the tasks to hand off again only when their message provably never left", () => {
+    const FAR_PROJECTS = ["far-a", "far-b"].map((id) => ProjectId.make(id));
+    let offline = true;
+    const delivered: Array<string> = [];
+    const layer = TestLayer.pipe(
+      Layer.provide(
+        Layer.succeed(Reach, {
+          ...unlinkedReach,
+          machines: Effect.succeed(MACHINES),
+          locateProject: (projectId: string) =>
+            Effect.succeed(
+              Option.some({
+                machine: MACHINES[projectId === "far-a" ? 0 : 1]!,
+                project: { coordinatorThreadId: `coordinator-${projectId}` },
+              }),
+            ) as never,
+          call: (machine, _op, input) =>
+            Effect.gen(function* () {
+              if (machine.id === "two")
+                return yield* failed(machine, "It is unknown whether it arrived.");
+              if (offline)
+                return yield* new ReachError({
+                  kind: "timeout",
+                  machineId: machine.id,
+                  machineLabel: machine.label,
+                  detail: "one did not answer in time. Nothing was sent; try again.",
+                  unsent: true,
+                });
+              delivered.push((input as { text: string }).text);
+              return { threadId: "coordinator-far-a" };
+            }) as never,
+        }),
+      ),
+    );
+    return TestClock.setTime(Date.parse(NOW)).pipe(
+      Effect.andThen(seed),
+      Effect.andThen(
+        Effect.gen(function* () {
+          useAssistant({ tasks: "edit" });
+          // Their Projects live on the linked machines only, not here any more.
+          for (const [index, projectId] of FAR_PROJECTS.entries()) {
+            yield* dispatch({
+              type: "project.create",
+              commandId: cid(),
+              projectId,
+              title: projectId,
+              workspaceRoot: `/tmp/${projectId}`,
+              createdAt: SEEDED_AT,
+            });
+            yield* addTask(
+              `far-task-${index + 1}`,
+              `Far task ${index + 1}`,
+              { kind: "backlog", horizon: null },
+              { links: { projectId } },
+            );
+            yield* dispatch({ type: "project.delete", commandId: cid(), projectId });
+          }
+          const handoff = (...ids: ReadonlyArray<string>) =>
+            tools.handoff(ASSISTANT, {
+              taskIds: ids.map((id) => TaskId.make(id)),
+              to: "coordinator",
+            });
+          const { message } = yield* errorOf(handoff("far-task-1", "far-task-2"));
+          expect(message).toContain("hand off only these again: far-task-1.");
+          expect(message).toContain("thread coordinator-far-a: one did not answer");
+          expect(message).toContain("thread coordinator-far-b: It is unknown");
+          expect(message).not.toContain("do not hand them off again");
+          offline = false;
+          const again = yield* handoff("far-task-1");
+          expect(again.delivered).toEqual(["coordinator-far-a"]);
+          expect(delivered).toHaveLength(1);
+          expect(delivered[0]).toContain("far-task-1");
+        }),
+      ),
+      Effect.provide(layer),
+    );
+  });
 });
 
 describe("handoff messages", () => {

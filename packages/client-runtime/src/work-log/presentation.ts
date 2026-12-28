@@ -208,6 +208,7 @@ export function isCoordinationReceipt(kind: string | undefined, tone: string) {
       kind === "turn.completed" ||
       kind === "provider.user-steer.accepted" ||
       kind === "agent.handoff.released" ||
+      kind === "agent-request.joined" ||
       kind === "agent-results.queued" ||
       kind === "agent-results.reconciled" ||
       kind === "agent-results.capacity-deferred")

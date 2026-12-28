@@ -16,6 +16,7 @@ import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
 import * as ServerConfig from "./config.ts";
+import { launchServer } from "./serverShutdown.ts";
 import {
   otlpTracesProxyRouteLayer,
   assetRouteLayer,
@@ -892,4 +893,4 @@ const makeServerLayer = Layer.unwrap(
 );
 
 // The CLI supplies configuration.
-export const runServer = Layer.launch(makeServerLayer);
+export const runServer = launchServer(makeServerLayer);

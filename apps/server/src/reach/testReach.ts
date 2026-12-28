@@ -68,7 +68,9 @@ export function makeScriptedReach(machines: ReadonlyArray<ScriptedMachine>) {
           detail: raw.error,
         });
       }
-      return yield* Schema.decodeUnknownEffect(result)(raw.value).pipe(Effect.orDie);
+      const answer = yield* Schema.decodeUnknownEffect(result)(raw.value).pipe(Effect.orDie);
+      if (options?.onDelivered) yield* options.onDelivered(answer);
+      return answer;
     });
 
   const service: ReachShape = {
