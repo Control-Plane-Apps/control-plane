@@ -342,7 +342,11 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   /** Kills the second server as well, once this is done. `after` then runs on a third. */
   readonly killedAgain?: (
     fake: FakeProvider,
-  ) => Effect.Effect<unknown, SqlError, SqlClient.SqlClient | OrchestrationEngineService>;
+  ) => Effect.Effect<
+    unknown,
+    SqlError,
+    SqlClient.SqlClient | OrchestrationEngineService | ProviderSessionDirectory
+  >;
   /** Threads that already have a provider session when the server recovers. */
   readonly live?: ReadonlySet<ThreadId>;
   readonly hangAfter?: (step: Step, threadId: string) => boolean;

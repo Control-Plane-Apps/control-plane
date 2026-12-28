@@ -6968,17 +6968,24 @@ for (const by of [
         yield* sql`CREATE TEMP TABLE closed (open INTEGER)`;
         yield* sql`CREATE TEMP TRIGGER on_close AFTER DELETE ON main.open_sends
           BEGIN INSERT INTO closed SELECT COUNT(*) FROM open_sends; END`;
-        const said = yield* outcome(
-          link.destination(
-            by === "message, by id" || by === "message, by title"
-              ? tools.message({ to: by === "message, by id" ? coordinator : title, message: WORDS })
-              : tools.send(
+        const said = yield* by === "message, by id" || by === "message, by title"
+          ? outcome(
+              link.destination(
+                tools.message({
+                  to: by === "message, by id" ? coordinator : title,
+                  message: WORDS,
+                }),
+              ),
+            )
+          : outcome(
+              link.destination(
+                tools.send(
                   by === "send, by title"
                     ? { threadTitle: "Writer", message: WORDS }
                     : { threadId: coordinator, message: WORDS },
                 ),
-          ),
-        );
+              ),
+            );
         expect(said).toBe("sent");
         // The question's row goes while the send's is there, and that one goes at the end.
         expect(yield* sql`SELECT open FROM closed ORDER BY rowid`).toEqual([
