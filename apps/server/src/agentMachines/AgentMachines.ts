@@ -77,6 +77,7 @@ import {
   renewPeerToken,
   sendClaudePlanAssignment,
   requirePeerIdentity,
+  STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
   type PeerCommand,
@@ -156,7 +157,12 @@ export interface AgentMachinesShape {
   /** Cached for a few seconds unless `fresh`; the bridge polls fresh. */
   readonly shell: (
     machineId: string,
-    options?: { readonly fresh?: boolean; readonly telemetry?: boolean },
+    options?: {
+      readonly fresh?: boolean;
+      readonly telemetry?: boolean;
+      /** Reads on while a slow answer keeps arriving. Only for callers that may wait. */
+      readonly patient?: boolean;
+    },
   ) => Effect.Effect<OrchestrationShellSnapshot, PeerError>;
   /** Peek only. Reading a title must never trigger a fetch from a peer. */
   readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
@@ -447,6 +453,8 @@ const make = Effect.gen(function* () {
             if (operation === "telemetry") return Effect.void;
             // A local settings fault says nothing about the peer.
             if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
+            // Its answer was still arriving, so this is neither a miss nor a whole answer.
+            if (error.code === STILL_ANSWERING) return Effect.void;
             // The peer answered: a refusal or deferral says nothing against its liveness.
             if (
               error.kind === "plan-forbidden" ||
@@ -522,7 +530,7 @@ const make = Effect.gen(function* () {
           "telemetry",
         );
       const snapshot = yield* withPeer(machineId, ({ baseUrl, token }) =>
-        fetchPeerShell(baseUrl, token),
+        fetchPeerShell(baseUrl, token, options?.patient),
       ).pipe(
         // A peer that answers but refuses the shell (such as a missing route on an
         // older build) cannot be polled: show it and let pollers back off.

@@ -24,6 +24,7 @@ import {
   canManageAgent,
   type OrchestrationEvent,
   type OrchestrationProjectShell,
+  type OrchestrationShellSnapshot,
   type OrchestrationThread,
   type OrchestrationThreadDetailSnapshot,
   type OrchestrationThreadShell,
@@ -33,6 +34,8 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Struct from "effect/Struct";
@@ -81,6 +84,8 @@ import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts"
 export const BRIDGE_ACTIVE_INTERVAL = Duration.seconds(3);
 export const BRIDGE_IDLE_INTERVAL = Duration.seconds(15);
 const BACKOFF_MAX_MS = 60_000;
+/** One pass waits this long for a machine. A slower read goes on beside it, so other machines are polled on time. */
+const PASS_READ_WAIT = Duration.seconds(5);
 /** A record whose start never landed is dropped after this. */
 const PENDING_LIMIT_MS = 2 * 60 * 1000;
 
@@ -149,6 +154,16 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // Per machine: when it may be polled again.
   const nextPollAt = new Map<string, number>();
   const backoffMs = new Map<string, number>();
+  const scope = yield* Effect.scope;
+  // Per machine: the shell read under way, and the records from before it began.
+  const reads = new Map<
+    string,
+    {
+      readonly startedAt: number;
+      readonly records: ReadonlyArray<RemoteAgentRecord>;
+      readonly fiber: Fiber.Fiber<OrchestrationShellSnapshot, PeerError>;
+    }
+  >();
 
   const update = (
     record: RemoteAgentRecord,
@@ -1359,11 +1374,26 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // returns changes every agent on it, so other work runs between two agents.
   const pollMachine = Effect.fn("RemoteAgentBridge.pollMachine")(function* (
     machineId: string,
-    records: ReadonlyArray<RemoteAgentRecord>,
+    listed: ReadonlyArray<RemoteAgentRecord>,
   ) {
-    const now = yield* nowMs;
-    if ((nextPollAt.get(machineId) ?? 0) > now) return;
-    const snapshot = yield* Effect.result(machines.shell(machineId, { fresh: true }));
+    const begun = reads.get(machineId);
+    const now = begun?.startedAt ?? (yield* nowMs);
+    if (!begun && (nextPollAt.get(machineId) ?? 0) > now) return;
+    const fiber =
+      begun?.fiber ??
+      (yield* machines.shell(machineId, { fresh: true, patient: true }).pipe(Effect.forkIn(scope)));
+    if (!begun) reads.set(machineId, { startedAt: now, records: listed, fiber });
+    const read = yield* Fiber.await(fiber).pipe(Effect.timeoutOption(PASS_READ_WAIT));
+    if (Option.isNone(read)) return;
+    reads.delete(machineId);
+    const snapshot = yield* Effect.result(read.value);
+    // A read from an earlier pass can be older than a record. A record that changed
+    // since, by a send or a new agent, waits for the next read.
+    const before = new Map(begun?.records.map((record) => [record.threadId, record]));
+    const records =
+      begun && snapshot._tag === "Success"
+        ? listed.filter((record) => Equal.equals(before.get(record.threadId), record))
+        : listed;
     if (snapshot._tag === "Failure") {
       const error: PeerError = snapshot.failure;
       const unauthorized = error.kind === "unauthorized";
