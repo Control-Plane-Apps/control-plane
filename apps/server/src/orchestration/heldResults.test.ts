@@ -74,7 +74,11 @@ const makeProvider = Effect.gen(function* () {
   const sessions = new Map<string, ProviderSession>();
   const open = new Map<string, TurnId>();
   const sent: Array<{ threadId: string; text: string; turnId: string }> = [];
-  const hooks: { preparing?: Effect.Effect<void> } = {};
+  const hooks: {
+    preparing?: Effect.Effect<void>;
+    /** Runs once, after a pass decided to start a result and before the engine gets it. */
+    startingResult?: Effect.Effect<void, unknown, OrchestrationEngineService>;
+  } = {};
   const report = (threadId: ThreadId, turnId: TurnId, type: string, payload: object) =>
     Effect.flatMap(now, (createdAt) =>
       Queue.offer(events, {
@@ -160,6 +164,29 @@ const makeProvider = Effect.gen(function* () {
 });
 type FakeProvider = Effect.Success<typeof makeProvider>;
 
+const engineWith = (hooks: FakeProvider["hooks"]) =>
+  Layer.effect(
+    OrchestrationEngineService,
+    Effect.map(OrchestrationEngineService, (engine) => {
+      const dispatch: typeof engine.dispatch = (command, options) => {
+        const { startingResult } = hooks;
+        if (
+          !startingResult ||
+          command.type !== "thread.turn.start" ||
+          !command.message.messageId.startsWith("cp-push:")
+        )
+          return engine.dispatch(command, options);
+        delete hooks.startingResult;
+        return startingResult.pipe(
+          Effect.provideService(OrchestrationEngineService, engine),
+          Effect.orDie,
+          Effect.andThen(engine.dispatch(command, options)),
+        );
+      };
+      return Object.assign(Object.create(engine) as typeof engine, { dispatch });
+    }),
+  ).pipe(Layer.provide(OrchestrationEngineLive));
+
 const server = (fake: FakeProvider, database = ":memory:") =>
   Layer.mergeAll(AgentCompletionReactor.layer, ProviderRuntimeIngestionLive).pipe(
     Layer.provide(
@@ -183,7 +210,7 @@ const server = (fake: FakeProvider, database = ":memory:") =>
     Layer.provideMerge(fake.layer),
     Layer.provideMerge(Layer.effect(RemoteAgentStore, makeMemoryRemoteAgentStore)),
     Layer.provideMerge(ServerSettingsService.layerTest({})),
-    Layer.provideMerge(OrchestrationEngineLive),
+    Layer.provideMerge(engineWith(fake.hooks)),
     Layer.provideMerge(OrchestrationProjectionSnapshotQueryLive),
     Layer.provideMerge(ThreadBackgroundLiveness.layer),
     Layer.provide(ThreadPlanProgress.layer),
@@ -436,12 +463,7 @@ describe("a worker's result in a quiet Project", () => {
         yield* leaveStart("again", null);
         const { turnId } = fake.sentTo(COORDINATOR)[0]!;
         const accepted = (sequence: number) =>
-          markAccepted(
-            sql,
-            { threadId: COORDINATOR, messageId: "again", sequence },
-            turnId,
-            true,
-          );
+          markAccepted(sql, { threadId: COORDINATOR, messageId: "again", sequence }, turnId, true);
         yield* accepted(0);
         assert.deepStrictEqual(yield* waitingStart, [{ id: "again" }]);
         yield* accepted(1);
@@ -632,6 +654,36 @@ describe("a worker's result in a quiet Project", () => {
         assert.lengthOf(fake.sentTo(COORDINATOR), 0);
       }).pipe(Effect.scoped, Effect.provide(server(fake, database)));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("lets a message go first that the user writes just before it starts", () =>
+    withTeam((fake) =>
+      Effect.gen(function* () {
+        yield* fake.finish(COORDINATOR, "Planned.");
+        yield* settle;
+        fake.hooks.startingResult = send(COORDINATOR, "from the user");
+        yield* fake.finish(WORKER, "The work is done.");
+        yield* settle;
+        assert.isUndefined(fake.hooks.startingResult);
+        assert.deepStrictEqual(
+          fake.sentTo(COORDINATOR).map(({ text }) => text),
+          ["text of plan", "text of from the user"],
+        );
+        yield* fake.started(COORDINATOR);
+        yield* fake.finish(COORDINATOR, "Answered.");
+        yield* settle;
+        yield* wait(10);
+        assert.lengthOf(results(fake), 1);
+        const sql = yield* SqlClient.SqlClient;
+        yield* fake.started(COORDINATOR);
+        yield* settle;
+        assert.deepStrictEqual(
+          yield* sql`SELECT pending_message_id AS id FROM projection_turns
+            WHERE thread_id = ${COORDINATOR} ORDER BY row_id`,
+          ["plan", "from the user", "cp-push:worker:mcp-agent-message:ask"].map((id) => ({ id })),
+        );
+      }),
+    ),
   );
 
   it.effect("leaves a message the user stopped alone, and starts once after it", () =>

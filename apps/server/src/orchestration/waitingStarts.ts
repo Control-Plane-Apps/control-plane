@@ -515,8 +515,8 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
               : only
                 ? "The provider accepted this message but started no turn for it, so it may or may not have arrived."
                 : fromUser
-                ? "Control Plane restarted before this message was confirmed as started."
-                : "Control Plane restarted while this message was being handed to the agent, so it may have arrived."
+                  ? "Control Plane restarted before this message was confirmed as started."
+                  : "Control Plane restarted while this message was being handed to the agent, so it may have arrived."
           } It was not sent again. ${
             fromUser
               ? "Check the conversation, then send it again if needed."
