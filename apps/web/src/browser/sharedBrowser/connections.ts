@@ -32,6 +32,11 @@ interface Entry {
 }
 
 const entries = new Map<string, Entry>();
+/**
+ * Threads whose access ended, until their machine sends its tabs again. Outlives
+ * the connection, so the server's saved list does not bring the pages back.
+ */
+const accessEnded = new Set<string>();
 const listeners = new Set<() => void>();
 const announce = () => {
   for (const listener of listeners) listener();
@@ -111,9 +116,15 @@ export function acquireSharedBrowser(threadRef: ScopedThreadRef): {
   const key = scopedThreadKey(threadRef);
   let entry = entries.get(key);
   if (!entry) {
-    entry = { client: createClient(threadRef), users: 0, closing: null };
+    const client = createClient(threadRef);
+    entry = { client, users: 0, closing: null };
     entries.set(key, entry);
-    entry.client.start();
+    client.subscribe(() => {
+      const { cleared, tabs } = client.getState();
+      if (cleared) accessEnded.add(key);
+      else if (tabs !== null) accessEnded.delete(key);
+    });
+    client.start();
     announce();
   }
   const held = entry;
@@ -200,7 +211,10 @@ export function useSharedBrowserTabs(threadRef: ScopedThreadRef | null): {
     const known = kind === "connected" || kind === "reconnecting" || state?.cleared;
     return known ? (state?.tabs ?? null) : null;
   });
-  const cleared = useSyncExternalStore(subscribe, () => client?.getState().cleared ?? false);
+  const cleared = useSyncExternalStore(
+    client?.subscribe ?? subscribeToEntries,
+    () => key !== null && accessEnded.has(key),
+  );
   const profiles = useSyncExternalStore(
     subscribe,
     () => client?.getState().profiles ?? NO_PROFILES,

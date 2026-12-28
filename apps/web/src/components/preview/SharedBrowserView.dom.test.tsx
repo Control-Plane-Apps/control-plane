@@ -24,8 +24,9 @@ import {
   openSharedBrowserTab,
   setSharedBrowserClientFactoryForTests,
 } from "~/browser/sharedBrowser/connections";
+import { useShownPreviewState } from "~/browser/sharedBrowser/useShownPreviewState";
 import { browserMiniPlayerSource } from "~/previewMiniPlayerStore";
-import { applyPreviewServerSnapshot } from "~/previewStateStore";
+import { applyPreviewServerSnapshot, useThreadPreviewState } from "~/previewStateStore";
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 
 import { SharedBrowserView } from "./SharedBrowserView";
@@ -44,6 +45,7 @@ const open = async (connect?: () => Promise<FakeSocket>) => {
   const threadRef: ScopedThreadRef = { environmentId, threadId: SAMPLE_THREAD_ID as ThreadId };
   const stream = startFakeStream();
   const sockets: FakeSocket[] = [];
+  const line = { ready: Promise.resolve() };
   let client!: SharedBrowserClient;
   setSharedBrowserClientFactoryForTests(() => {
     client = new SharedBrowserClient({
@@ -54,6 +56,7 @@ const open = async (connect?: () => Promise<FakeSocket>) => {
       connect:
         connect ??
         (async () => {
+          await line.ready;
           const socket = stream.server.connectViewer();
           sockets.push(socket);
           return socket;
@@ -79,7 +82,7 @@ const open = async (connect?: () => Promise<FakeSocket>) => {
     );
   });
   await act(async () => vi.advanceTimersByTimeAsync(10));
-  return { ...stream, client, sockets, threadRef };
+  return { ...stream, client, sockets, line, threadRef };
 };
 
 const everything = () =>
@@ -122,6 +125,52 @@ describe("the panel for a browser on another machine", () => {
     expect(everything()).not.toMatch(/boats\.example|Paper Boat/);
   });
 
+  it("keeps the address and title away after the panel closed, until access is back", async () => {
+    /** Like the chat, which reads the tabs whether or not the panel is open. */
+    const Tabs = ({ threadRef }: { readonly threadRef: ScopedThreadRef }) => {
+      const { sessions } = useShownPreviewState(threadRef, useThreadPreviewState(threadRef));
+      return <output>{JSON.stringify(Object.values(sessions).map((tab) => tab.navStatus))}</output>;
+    };
+    const show = (threadRef: ScopedThreadRef, panel: boolean) =>
+      act(async () => {
+        root.render(
+          <AppAtomRegistryProvider>
+            <Tabs threadRef={threadRef} />
+            {panel ? (
+              <SharedBrowserView
+                threadRef={threadRef}
+                machine="Desk"
+                tabId={SAMPLE_TAB_ID}
+                visible
+              />
+            ) : null}
+          </AppAtomRegistryProvider>,
+        );
+      });
+    const wait = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+    const shown = () => document.querySelector("output")!.textContent;
+    const { client, server, line, threadRef } = await open();
+    await show(threadRef, true);
+    expect(shown()).toContain("Paper Boat Club");
+    await act(async () => server.revoke(client.getState().viewerId!));
+    expect(shown()).toBe('[{"_tag":"Idle"}]');
+    await show(threadRef, false);
+    await wait(11_000);
+    expect(shown()).toBe('[{"_tag":"Idle"}]');
+
+    // Opened again: nothing shows before the machine answers.
+    let connected = () => {};
+    line.ready = new Promise((resolve) => (connected = resolve));
+    await show(threadRef, true);
+    expect(everything()).not.toMatch(/boats\.example|Paper Boat/);
+    connected();
+    await wait(10);
+    expect(shown()).toContain("Paper Boat Club");
+    await show(threadRef, false);
+    await wait(11_000);
+    expect(shown()).toContain("Paper Boat Club");
+  });
+
   it("offers to try again once a machine did not answer", async () => {
     const connect = vi.fn(() => new Promise<FakeSocket>(() => {}));
     await open(connect);
@@ -162,6 +211,8 @@ describe("the panel for a browser on another machine", () => {
       const dialog = document.querySelector('[role="dialog"]')!;
       const label = document.getElementById(dialog.getAttribute("aria-labelledby")!);
       expect(label?.textContent).toBe("boats.example.test says");
+      const message = document.getElementById(dialog.getAttribute("aria-describedby")!);
+      expect(message?.textContent).toBe("Leave the harbour?");
       expect(document.activeElement).toBe(button("OK"));
       await act(async () => button("OK")!.click());
       expect(document.querySelector('[role="dialog"]')).toBeNull();
@@ -197,6 +248,34 @@ describe("the panel for a browser on another machine", () => {
       expect(document.activeElement?.getAttribute("aria-label")).toBe("User name");
     });
 
+    it("takes every space in a field, and Enter there after a moment", async () => {
+      const { owner } = await open();
+      const focused = () => document.activeElement?.getAttribute("aria-label");
+      const typing = async () => {
+        for (let count = 0; count < 6; count += 1) {
+          expect(await press(" ", count % 2 === 1)).toBe(true);
+          if (count === 0) expect(await press("Enter")).toBe(false);
+          await wait(120);
+        }
+        // Blocked twice, which does not make the wait longer.
+        expect(await press("Enter")).toBe(true);
+        expect(await press("Enter", true)).toBe(false);
+      };
+      let id = "";
+      await act(async () => void (id = owner.ask({ ...confirm, style: "prompt" })));
+      expect(focused()).toBe("Answer");
+      await typing();
+      await act(async () =>
+        owner.send({ type: "prompt-closed", promptId: id, reason: "answered" }),
+      );
+      await act(async () => void owner.ask({ kind: "site-login", realm: "Harbour", proxy: false }));
+      document.querySelector<HTMLElement>('[aria-label="Password"]')!.focus();
+      await typing();
+      // The same keys on a button could answer.
+      button("Cancel")!.focus();
+      expect(await press(" ", true)).toBe(false);
+    });
+
     it("leaves someone who is writing a message alone", async () => {
       const { owner } = await open();
       const message = document.createElement("textarea");
@@ -211,8 +290,6 @@ describe("the panel for a browser on another machine", () => {
       );
       expect(document.activeElement).toBe(message);
       message.remove();
-      const message = document.getElementById(dialog.getAttribute("aria-describedby")!);
-      expect(message?.textContent).toBe("Leave the harbour?");
     });
 
     it("waits for control before it takes the focus", async () => {
@@ -250,34 +327,6 @@ describe("the panel for a browser on another machine", () => {
   it("keeps the last picture under a note while the line drops", async () => {
     const { sockets } = await open();
     await act(async () => sockets[0]!.onClose(BROWSER_STREAM_CLOSE.silent.code));
-    it("takes every space in a field, and Enter there after a moment", async () => {
-      const { owner } = await open();
-      const focused = () => document.activeElement?.getAttribute("aria-label");
-      const typing = async () => {
-        for (let count = 0; count < 6; count += 1) {
-          expect(await press(" ", count % 2 === 1)).toBe(true);
-          if (count === 0) expect(await press("Enter")).toBe(false);
-          await wait(120);
-        }
-        // Blocked twice, which does not make the wait longer.
-        expect(await press("Enter")).toBe(true);
-        expect(await press("Enter", true)).toBe(false);
-      };
-      let id = "";
-      await act(async () => void (id = owner.ask({ ...confirm, style: "prompt" })));
-      expect(focused()).toBe("Answer");
-      await typing();
-      await act(async () =>
-        owner.send({ type: "prompt-closed", promptId: id, reason: "answered" }),
-      );
-      await act(async () => void owner.ask({ kind: "site-login", realm: "Harbour", proxy: false }));
-      document.querySelector<HTMLElement>('[aria-label="Password"]')!.focus();
-      await typing();
-      // The same keys on a button could answer.
-      button("Cancel")!.focus();
-      expect(await press(" ", true)).toBe(false);
-    });
-
     expect(document.querySelector("canvas")).not.toBeNull();
     expect(document.body.textContent).toContain("Reconnecting to");
   });
