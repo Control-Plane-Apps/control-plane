@@ -51,7 +51,7 @@ per scenario, `turns.jsonl` with the text of every turn a fake agent was given.
 | silent, lost: no outcome and no record of it                              | FAIL                       |
 
 `accepted old-version limit` is exactly this: the home server runs a released version throughout, it
-sent a direct instruction, the instruction arrived once, and the only notice is that home's own answer
+sent a direct instruction or the group 10 message described below, that arrived once, and the only notice is that home's own answer
 "Could not reach the linked machine" or "The linked machine did not answer in time". A second notice,
 a loss, a duplicate, or the same notice from the build under test is a FAIL.
 
@@ -74,8 +74,10 @@ repeat belongs to the first message: together they may arrive once. A deliberate
 a message of its own. All of them restart the server once more at the end, and nothing new may happen.
 
 The `10-stopped-before-answer` scenarios stop the linked machine once it has stored a message and before
-it answers. The false notice of an older home is not accepted there: the machine under test must not
-run a message that its home reports as not arrived. With an older machine (`peer-`) the home under
+it answers. The false notice of an older home is accepted there in one place only: a `manager-message`
+when the machine was `killed`. Such a home stores that message first, tells its sender that it could
+not reach the machine, and then sends it again under the same ID. In every other case the machine
+under test must not run a message that its home reports as not arrived. With an older machine (`peer-`) the home under
 test has to find out what became of the message.
 
 `documented behaviour` is exactly two answers to these cut-off sends. The same words said on purpose a third time while the
@@ -116,19 +118,27 @@ Groups 17 to 21 look at links in trouble and at older releases:
 - `21-back-to-0.0.150`: one server goes back to that release and then to the build again, while the
   home holds a message, a start has been accepted but not begun, and a result is unread.
 
-Group 22 sends the same messages over a link that is slow in both directions. Its names are
-`22-slow-link/<pair>/<speed>/<fault>/<send>`:
+Group 22 sends the same messages over a slow link to a machine whose Project has 600 threads. A home
+reads that list before it sends anything: about 900 KB, or 55 to 60 KB compressed. Its names are
+`22-slow-link/<pair>/<speed>/<fault>/<send>`, and `no-fault` has the connection before the send:
 
-- `rtt-750ms`: a round trip takes 750 ms, and a new connection costs one more.
-- `request-1500ms`: every request takes 1.5 seconds, on an open connection too.
+- `rtt-750ms` and `rtt-1500ms` are the round trip. The kernel (`tc netem`) delays every packet to and
+  from the address of this pair's links by half of it, inside the run's own network namespace and
+  never on a real interface. So opening a connection costs a round trip, and a large answer several.
+- `new-connection`: the machines have none open when the message is sent. `open-connection`: the
+  sending agent has just read another agent over the same link. That happens at 750 ms, also for
+  `rtt-1500ms`, and the send only counts if it really used that connection. The other faults, `busy`
+  and `result` always start without one.
 
 The message goes to a worker that is `idle`, `busy` or `settled`, is the `first-start` of a new one,
 or is a `manager-follow-up` from a linked manager to its own worker, which crosses the link to the
 home and back. There the killed receiver is the home. `result` is the worker's answer on its way to
 the coordinator, who has to read the real one exactly once: a report that it is missing is a FAIL.
-The agents get ready on a fast link. Nothing is a known limit in this group, also not after a crash.
-In `no-fault` nothing is broken, so only one delivery without a failure notice is a pass, also with
-an older release on either side. The other faults follow the usual rule.
+The agents get ready on a fast link, which slows down ten seconds before the send. Nothing is a known
+limit in this group, also not after a crash. In `no-fault` nothing is broken, so only one delivery
+without a failure notice is a pass, also with an older release on either side. The other faults
+follow the usual rule.
+`results.json` has the first requests after each send and the size of the list.
 
 `link-down-60s` loses the message and then breaks every request in both directions for a minute. For
 `dead-machine` the machine is gone for good just before the send, and its address does not refuse

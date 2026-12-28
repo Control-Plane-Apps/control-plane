@@ -2,8 +2,8 @@
 /**
  * Sits on the link between two servers and breaks one chosen request at an
  * exact point: before the receiver sees it, after the receiver committed but
- * before the sender hears back, or right after the sender heard back. It can also make the
- * link slow, or let the machine behind it vanish. All of that happens on loopback only.
+ * before the sender hears back, or right after the sender heard back. It can also let the
+ * machine behind it vanish. All of that happens on loopback only.
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeHttp from "node:http";
@@ -17,6 +17,14 @@ export interface LinkRequest {
   readonly body: string;
 }
 type Match = (request: LinkRequest) => boolean;
+export interface SeenRequest extends LinkRequest {
+  readonly at: number;
+  /** The first request on its connection. */
+  readonly isFirst: boolean;
+  status: number | null;
+  /** The size of the answer as it crosses the link, so compressed. */
+  bytes: number;
+}
 export type Phase = "before" | "during" | "after";
 
 export interface Fault {
@@ -30,25 +38,21 @@ export interface Fault {
   readonly answer?: (request: LinkRequest) => { readonly status: number; readonly body: string };
 }
 
-export interface LinkDelay {
-  /** Added once per connection, before anything crosses it. */
-  readonly connectMs: number;
-  /** Added to every request, half on the way there and half on the way back. */
-  readonly requestMs: number;
-}
-
 /** Listens but never accepts. Once its queue is full, the kernel ignores every new connection. */
 const HOLE = `
 const server = require("node:net").createServer();
 server.on("error", () => process.exit(1));
-server.listen({ port: Number(process.argv[1]), host: "127.0.0.1", backlog: 1 }, () => {
+server.listen({ port: Number(process.argv[1]), host: process.argv[2], backlog: 1 }, () => {
   require("node:fs").writeSync(1, "ready");
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 });`;
 
-/** Makes a free port behave like the address of a machine that is gone. Returns how to end that. */
-async function openHole(port: number): Promise<() => void> {
-  const child = NodeChildProcess.spawn(process.execPath, ["--eval", HOLE, String(port)], {
+/**
+ * Makes a free port behave like the address of a machine that is gone. Returns how to end that.
+ * `opensMs` is more than a connection to it would need to open.
+ */
+async function openHole(port: number, host: string, opensMs: number): Promise<() => void> {
+  const child = NodeChildProcess.spawn(process.execPath, ["--eval", HOLE, String(port), host], {
     stdio: ["ignore", "pipe", "ignore"],
   });
   const sockets: Array<NodeNet.Socket> = [];
@@ -64,12 +68,12 @@ async function openHole(port: number): Promise<() => void> {
     child.once("exit", () => resolve(false));
   });
   for (let filled = 0; filled < (ready ? 16 : 0); filled += 1) {
-    const socket = NodeNet.connect(port, "127.0.0.1");
+    const socket = NodeNet.connect(port, host);
     socket.on("error", () => {});
     sockets.push(socket);
     const opened = await Promise.race([
       new Promise<boolean>((resolve) => socket.once("connect", () => resolve(true))),
-      sleep(500).then(() => false),
+      sleep(opensMs).then(() => false),
     ]);
     if (!opened) return close;
   }
@@ -78,15 +82,17 @@ async function openHole(port: number): Promise<() => void> {
 }
 
 export class LinkProxy {
-  readonly seen: Array<LinkRequest & { at: number; status: number | null }> = [];
+  readonly seen: Array<SeenRequest> = [];
   /** Completed reads of the peer's thread list: one per bridge poll. */
   polls = 0;
   refuse: Match | undefined;
-  delay: LinkDelay | undefined;
   private dead = false;
   private closeHole: (() => void) | undefined;
-  /** Connections that have crossed the link before. */
-  private readonly open = new WeakSet<NodeNet.Socket>();
+  /** Connections that have carried a request before. */
+  private readonly used = new WeakSet<NodeNet.Socket>();
+  /** Connections that stay open after an answer. */
+  private lasting = new WeakSet<NodeNet.Socket>();
+  private lasts = true;
   private fault: (Fault & { done: () => void; failed: (error: unknown) => void }) | undefined;
   private readonly agent = new NodeHttp.Agent({ keepAlive: false });
   private readonly server = NodeHttp.createServer((req, res) => void this.handle(req, res));
@@ -94,13 +100,10 @@ export class LinkProxy {
 
   constructor(target: () => string) {
     this.target = target;
-    this.server.on("upgrade", async (req, client, head) => {
-      const { connectMs = 0, requestMs = 0 } = this.delay ?? {};
-      const half = requestMs / 2;
-      const later = (run: () => void) => void (half ? sleep(half).then(run) : run());
-      client.on("error", () => client.destroy());
-      if (connectMs + half) await sleep(connectMs + half);
-      if (this.dead || client.destroyed) return;
+    this.server.on("connection", (socket) => {
+      if (this.lasts) this.lasting.add(socket);
+    });
+    this.server.on("upgrade", (req, client, head) => {
       const { hostname, port } = new URL(this.target());
       const upstream = NodeNet.connect(Number(port), hostname, () => {
         const headers = req.rawHeaders.reduce(
@@ -109,37 +112,27 @@ export class LinkProxy {
         );
         upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n${headers}\r\n`);
         upstream.write(head);
-        for (const [from, to] of [
-          [client, upstream],
-          [upstream, client],
-        ] as const) {
-          if (!half) {
-            from.pipe(to);
-            continue;
-          }
-          from.on("data", (chunk: Buffer) => later(() => void (to.writable && to.write(chunk))));
-          from.on("end", () => later(() => to.end()));
-        }
+        client.pipe(upstream).pipe(client);
       });
       for (const [side, other] of [
         [client, upstream],
         [upstream, client],
       ] as const) {
-        side.on("error", () => later(() => other.destroy()));
-        side.on("close", () => later(() => other.destroy()));
+        side.on("error", () => other.destroy());
+        side.on("close", () => other.destroy());
       }
     });
   }
 
-  listen(port: number): Promise<string> {
+  listen(port: number, host = "127.0.0.1"): Promise<string> {
     return new Promise((resolve) =>
-      this.server.listen(port, "127.0.0.1", () => resolve(`http://127.0.0.1:${this.port}`)),
+      this.server.listen(port, host, () => resolve(`http://${host}:${this.address.port}`)),
     );
   }
-  get port(): number {
+  private get address(): NodeNet.AddressInfo {
     const address = this.server.address();
     if (typeof address !== "object" || !address) throw new Error("The link is not open.");
-    return address.port;
+    return address;
   }
   close() {
     this.closeHole?.();
@@ -147,12 +140,26 @@ export class LinkProxy {
     this.server.closeAllConnections();
   }
 
-  /** The machine behind this link is gone: nothing answers, and new connections never open. */
-  async die(): Promise<void> {
-    const { port } = this;
+  /**
+   * The machine behind this link is gone: nothing answers, and new connections never open.
+   * `roundTripMs` is how long one takes on this link otherwise.
+   */
+  async die(roundTripMs = 0): Promise<void> {
+    const { port, address } = this.address;
     this.dead = true;
     this.server.close();
-    this.closeHole = await openHole(port);
+    this.closeHole = await openHole(port, address, roundTripMs + 500);
+  }
+
+  /**
+   * With `false`, each connection from before or after this ends with its next answer. With
+   * `true`, the ones made from now on stay open, so the next request still needs a new one.
+   */
+  keepConnections(lasts: boolean) {
+    this.lasts = lasts;
+    if (lasts) return;
+    this.lasting = new WeakSet();
+    this.server.closeIdleConnections();
   }
 
   /** Breaks the first matching request. Resolves once the fault has run. */
@@ -168,22 +175,12 @@ export class LinkProxy {
   }
 
   private async handle(req: NodeHttp.IncomingMessage, res: NodeHttp.ServerResponse) {
-    const { connectMs, requestMs } = this.delay ?? { connectMs: 0, requestMs: 0 };
-    const half = requestMs / 2;
-    const isNew = !this.open.has(req.socket);
-    this.open.add(req.socket);
+    const isFirst = !this.used.has(req.socket);
+    this.used.add(req.socket);
     let upstream: NodeHttp.ClientRequest | undefined;
-    let left = false;
-    // A sender that gives up closes its connection, and the receiver sees that as late as
-    // everything else. What was already on its way still arrives.
+    // A sender that gives up closes its connection, and the receiver sees that.
     res.on("close", () => {
-      if (res.writableFinished) return;
-      const leave = () => {
-        left = true;
-        upstream?.destroy();
-      };
-      if (half) void sleep(half).then(leave);
-      else leave();
+      if (!res.writableFinished) upstream?.destroy();
     });
     const chunks: Array<Buffer> = [];
     try {
@@ -191,16 +188,16 @@ export class LinkProxy {
     } catch {
       return;
     }
-    if (isNew && connectMs) {
-      await sleep(connectMs);
-      // It gave up before there was a connection, so the request never left.
-      if (req.socket.destroyed) return;
-    }
-    if (half) await sleep(half);
     if (this.dead) return;
     const body = Buffer.concat(chunks);
     const request = { method: req.method ?? "GET", path: req.url ?? "/", body: body.toString() };
-    const entry = { ...request, at: performance.now(), status: null as number | null };
+    const entry: SeenRequest = {
+      ...request,
+      at: performance.now(),
+      isFirst,
+      status: null,
+      bytes: 0,
+    };
     this.seen.push(entry);
     if (this.refuse?.(request)) return void req.socket.destroy();
 
@@ -237,12 +234,14 @@ export class LinkProxy {
           void (async () => {
             entry.status = answer.statusCode ?? null;
             if (await at("during")) return;
-            if (half) await sleep(half);
             if (this.dead) return;
             const { "transfer-encoding": _, ...headers } = answer.headers;
             const text = Buffer.concat(parts);
+            entry.bytes = text.length;
             res.writeHead(answer.statusCode ?? 502, { ...headers, "content-length": text.length });
             res.end(text, () => {
+              // Not announced: after a `connection: close`, fetch never keeps one open again.
+              if (!this.lasting.has(req.socket)) req.socket.end();
               if (request.path.startsWith("/api/orchestration/shell")) this.polls += 1;
               void at("after");
             });
@@ -252,6 +251,5 @@ export class LinkProxy {
     );
     upstream.on("error", () => req.socket.destroy());
     upstream.end(body);
-    if (left) upstream.destroy();
   }
 }

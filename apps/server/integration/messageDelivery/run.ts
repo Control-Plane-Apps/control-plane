@@ -78,6 +78,12 @@ function checkout(ref: string): string {
 }
 
 /**
+ * Packets as on a real network. With loopback's own size a slow link would carry a large answer
+ * in one round trip.
+ */
+const PACKET_BYTES = 1500;
+
+/**
  * Runs this same command in its own network and process namespace: only
  * loopback exists, no process outside can be signalled, and everything inside
  * dies with it. Resolves the checkouts first, since installing needs a network.
@@ -95,7 +101,7 @@ function isolate(builds: Record<string, string>): never {
       "--kill-child",
       "sh",
       "-c",
-      'ip link set lo up && exec "$@"',
+      `ip link set lo mtu ${PACKET_BYTES} up && exec "$@"`,
       "sh",
       process.execPath,
       ...process.argv.slice(1),
@@ -170,6 +176,7 @@ async function runScenario(
       root: createRunRoot(NodePath.join(root, scenario.id.replaceAll("/", "_"))),
       homeBuild: builds[scenario.home]!,
       peerBuild: builds[scenario.peer]!,
+      peerThreads: scenario.peerThreads,
       agents: { worker: scenario.worker, manager: scenario.manager },
     });
     const report = await scenario.run({

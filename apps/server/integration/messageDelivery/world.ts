@@ -16,7 +16,9 @@ import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
 import * as Socket from "effect/unstable/socket/Socket";
 
 import { callTool, FakeProvider, type ToolOutcome, type Turn } from "./provider.ts";
+import { fillProject } from "./largeProject.ts";
 import { LinkProxy } from "./proxy.ts";
+import { newAddress, setRoundTrip } from "./roundTrip.ts";
 import { freePort, SandboxServer, until } from "./sandbox.ts";
 
 const makeClient = RpcClient.make(WsRpcGroup);
@@ -82,6 +84,8 @@ export interface WorldOptions {
   readonly homeBuild: string;
   readonly peerBuild: string;
   readonly probeFile?: string;
+  /** Threads the Project on the linked machine already has. */
+  readonly peerThreads?: number | undefined;
   readonly agents?: { readonly worker?: boolean; readonly manager?: boolean };
 }
 
@@ -101,6 +105,8 @@ export class World {
   toPeer!: LinkProxy;
   /** Requests the peer makes to the home server. */
   toHome!: LinkProxy;
+  /** Both links are on this address, and nothing else is. */
+  readonly linkAddress = newAddress();
   private serial = 0;
 
   marker = (label: string) => `[[${label}-${++this.serial}]]`;
@@ -116,7 +122,14 @@ export class World {
     }
   }
 
-  private async setUp({ root, homeBuild, peerBuild, probeFile, agents }: WorldOptions) {
+  private async setUp({
+    root,
+    homeBuild,
+    peerBuild,
+    probeFile,
+    peerThreads,
+    agents,
+  }: WorldOptions) {
     const launcher = await this.provider.listen(root);
     const server = (name: string, build: string, probe?: string) =>
       new SandboxServer({
@@ -131,13 +144,14 @@ export class World {
     this.toPeer = new LinkProxy(() => this.peer.baseUrl);
     this.toHome = new LinkProxy(() => this.home.baseUrl);
     const [peerUrl, homeUrl] = await Promise.all([
-      this.toPeer.listen(await freePort()),
-      this.toHome.listen(await freePort()),
+      this.toPeer.listen(await freePort(), this.linkAddress),
+      this.toHome.listen(await freePort(), this.linkAddress),
       this.home.start(),
       this.peer.start(),
     ]);
 
     await Promise.all([this.home, this.peer].map((side) => this.addProject(side)));
+    if (peerThreads) await fillProject(this.peer, this.project, peerThreads);
     await this.addCoordinator();
     await this.link(peerUrl, homeUrl);
 
@@ -274,6 +288,7 @@ export class World {
   }
 
   async close() {
+    setRoundTrip(this.linkAddress, null);
     await Promise.all([this.home?.kill(), this.peer?.kill()]);
     this.toPeer?.close();
     this.toHome?.close();

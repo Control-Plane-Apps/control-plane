@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
@@ -83,33 +83,23 @@ describe("a link in trouble", () => {
     link.close();
     machine.close();
   });
-  const get = (path: string, agent: NodeHttp.Agent, timeoutMs?: number) =>
-    new Promise<number>((resolve, reject) => {
-      const from = performance.now();
-      const request = NodeHttp.get(`${url}${path}`, { agent }, (response) =>
-        response.resume().on("end", () => resolve(performance.now() - from)),
-      );
-      request.on("error", reject);
-      if (timeoutMs) void sleep(timeoutMs).then(() => request.destroy(new Error("gave up")));
-    });
+  const get = async (path: string) => {
+    await (await fetch(`${url}${path}`)).text();
+    // Until the end of the connection, if there is one, has been noticed.
+    await sleep(50);
+  };
 
-  it("charges a new connection one more round trip, and an open one none", async () => {
-    link.delay = { connectMs: 200, requestMs: 200 };
-    const agent = new NodeHttp.Agent({ keepAlive: true, maxSockets: 1 });
-    const [first, second] = [await get("/a", agent), await get("/b", agent)];
-    agent.destroy();
-    expect(first).toBeGreaterThanOrEqual(395);
-    expect(second).toBeGreaterThanOrEqual(195);
-    expect(second).toBeLessThan(first - 100);
-  });
-  it("still delivers what was on its way when the sender gave up", async () => {
-    link.delay = { connectMs: 0, requestMs: 400 };
-    const agent = new NodeHttp.Agent();
-    const reached = new Promise((resolve) => machine.once("request", resolve));
-    await expect(get("/late", agent, 50)).rejects.toThrow("gave up");
-    expect(arrived).toEqual([]);
-    await reached;
-    expect(arrived).toEqual(["/late"]);
+  it("makes the next request open a new connection until told otherwise", async () => {
+    await get("/a");
+    await get("/b");
+    link.keepConnections(false);
+    await get("/c");
+    await get("/d");
+    link.keepConnections(true);
+    await get("/e");
+    await get("/f");
+    expect(link.seen.map(({ isFirst }) => isFirst)).toEqual([true, false, true, true, true, false]);
+    expect(arrived).toEqual(["/a", "/b", "/c", "/d", "/e", "/f"]);
   });
   // Needs the Linux kernel, like the harness itself.
   it.runIf(NodeFS.existsSync("/proc/self"))(
@@ -136,6 +126,19 @@ describe("the scenario list", () => {
     const versions = SCENARIOS.flatMap(({ home, peer, earlier }) => [home, peer, earlier]);
     const known = new Set([undefined, "build", ...Object.keys(RELEASES)]);
     expect(versions.filter((version) => !known.has(version))).toEqual([]);
+  });
+});
+
+describe("the accepted limit of an older home", () => {
+  it("covers one way to stop the machine before it answers, and only from an older home", () => {
+    const accepted = SCENARIOS.filter(
+      ({ id, oldHomeInstruction }) => id.startsWith("10-") && oldHomeInstruction,
+    );
+    expect(accepted.map(({ id }) => id)).toEqual(
+      Object.keys(RELEASES).map(
+        (old) => `10-stopped-before-answer/home-${old}/killed/manager-message`,
+      ),
+    );
   });
 });
 

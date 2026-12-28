@@ -299,17 +299,23 @@ const refusal =
 
 /**
  * Waits until every message has an outcome that three more complete polls of the
- * peer do not change, or until the deadline. Then judges each.
+ * peer do not change, or until the deadline. Then judges each. With `unchangedMs`, an outcome
+ * that lasted that long is enough too, for links on which polls do not get through.
  */
 export async function settle(
   world: World,
   messages: ReadonlyArray<Message>,
-  { oldPeer = false, deadlineMs }: { oldPeer?: boolean; deadlineMs: number },
+  {
+    oldPeer = false,
+    deadlineMs,
+    unchangedMs = Infinity,
+  }: { oldPeer?: boolean; deadlineMs: number; unchangedMs?: number },
 ): Promise<ReadonlyArray<Judged>> {
   const end = performance.now() + deadlineMs;
   const firstSeen = new Map<string, number>();
   let last = "";
   let polls = world.toPeer.polls;
+  let changedAt = performance.now();
   let evidence = messages.map((message) => gather(world, message, messages, oldPeer));
   while (performance.now() < end) {
     evidence = messages.map((message) => gather(world, message, messages, oldPeer));
@@ -319,10 +325,17 @@ export async function settle(
         firstSeen.set(marker, performance.now());
     });
     const state = JSON.stringify(evidence);
-    if (state !== last) polls = world.toPeer.polls;
+    if (state !== last) {
+      polls = world.toPeer.polls;
+      changedAt = performance.now();
+    }
     last = state;
     const decided = evidence.every((item) => !item.pending && !judge(item).startsWith("silent"));
-    if (decided && world.toPeer.polls >= polls + 3) break;
+    if (
+      decided &&
+      (world.toPeer.polls >= polls + 3 || performance.now() - changedAt >= unchangedMs)
+    )
+      break;
     await sleep(250);
   }
   const blocked = [...world.home.logText.matchAll(refusal)].at(-1)?.[2] ?? null;

@@ -21,8 +21,10 @@ import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import { answerAgain, halfAnswer, refusedInShutdown, slowStart } from "./restarted.ts";
 import { goBack } from "./goingBack.ts";
 import {
+  connectionsFor,
   isForMixedPairs,
   isPossible,
+  PEER_THREADS,
   SLOW_FAULTS,
   SLOW_SENDS,
   SPEEDS,
@@ -61,6 +63,10 @@ export interface Report {
   readonly limits?: ReadonlyArray<string>;
   /** Answers the build under test gives on purpose that are no plain pass. Also listed apart. */
   readonly documented?: ReadonlyArray<string>;
+  /** The compressed thread list of the linked machine, where its size matters. */
+  readonly listBytes?: number;
+  /** The first requests after the send, to explain its outcome. */
+  readonly requests?: ReadonlyArray<string>;
 }
 export interface Context {
   readonly world: World;
@@ -80,11 +86,13 @@ export interface Scenario {
   readonly manager: boolean;
   /** Whether there is a linked worker. By default only without a manager. */
   readonly worker: boolean;
+  /** Threads the Project on the linked machine already has. By default none. */
+  readonly peerThreads?: number | undefined;
   /** A release that a server goes back to in between. */
   readonly earlier?: Version | undefined;
   /** Outcomes the build under test documents as a gap. They are listed apart, not passed. */
   readonly knownLimits: ReadonlyArray<Outcome>;
-  /** A direct instruction from a home server that stays on a released version throughout. */
+  /** A home server that stays on a released version throughout sends a message right away itself. */
   readonly oldHomeInstruction: boolean;
   /** Only runs with `--all`. */
   readonly extra: boolean;
@@ -453,6 +461,7 @@ const scenario = (
   options: {
     manager?: boolean;
     worker?: boolean;
+    peerThreads?: number;
     earlier?: Version;
     home?: Version;
     peer?: Version;
@@ -467,6 +476,7 @@ const scenario = (
   peer: options.peer ?? "build",
   manager: options.manager ?? false,
   worker: options.worker ?? !options.manager,
+  peerThreads: options.peerThreads,
   earlier: options.earlier,
   knownLimits: options.knownLimits ?? [],
   oldHomeInstruction: options.oldHomeInstruction ?? false,
@@ -603,15 +613,21 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ],
   ),
-  // A message that ran although its older home reported a failure is what these look for, so
-  // `oldHomeInstruction` stays off and that is a FAIL here.
+  // A message that ran although its older home reported a failure is what these look for, and a
+  // FAIL. The one exception: such a home stores a `cp_agent_message` first, says that it could not
+  // reach the machine, and then sends it again under the same ID. Only a crash shows that.
   ...PAIRS.flatMap(([pair, versions]) =>
     SIGNALS.flatMap(([label, signal]) =>
       UNANSWERED.map((send) =>
         scenario(
           `10-stopped-before-answer/${pair}/${label}/${send}`,
           (context) => stopBeforeAnswer(context, send, signal),
-          { ...versions, manager: send.startsWith("manager") },
+          {
+            ...versions,
+            manager: send.startsWith("manager"),
+            oldHomeInstruction:
+              versions.home !== undefined && label === "killed" && send === "manager-message",
+          },
         ),
       ),
     ),
@@ -709,18 +725,21 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
   ...PAIRS.flatMap(([pair, versions]) =>
     (Object.keys(SPEEDS) as Array<Speed>).flatMap((speed) =>
       SLOW_FAULTS.flatMap((fault) =>
-        SLOW_SENDS.filter((send) => isPossible(fault, send)).map((send) =>
-          scenario(
-            `22-slow-link/${pair}/${speed}/${fault}/${send}`,
-            (context) => sendOverSlowLink(context, speed, fault, send),
-            {
-              ...versions,
-              manager: send === "manager-follow-up",
-              // Both are instructions that the home sends straight away.
-              oldHomeInstruction:
-                versions.home !== undefined && (send === "idle" || send === "settled"),
-              extra: pair !== "both-build" && !isForMixedPairs(fault, send),
-            },
+        SLOW_SENDS.filter((send) => isPossible(fault, send)).flatMap((send) =>
+          connectionsFor(fault, send).map((connection) =>
+            scenario(
+              `22-slow-link/${pair}/${speed}/${fault}/${fault === "no-fault" ? `${connection}/` : ""}${send}`,
+              (context) => sendOverSlowLink(context, speed, fault, connection, send),
+              {
+                ...versions,
+                manager: send === "manager-follow-up",
+                peerThreads: PEER_THREADS,
+                // Both are instructions that the home sends straight away.
+                oldHomeInstruction:
+                  versions.home !== undefined && (send === "idle" || send === "settled"),
+                extra: pair !== "both-build" && !isForMixedPairs(fault, send),
+              },
+            ),
           ),
         ),
       ),

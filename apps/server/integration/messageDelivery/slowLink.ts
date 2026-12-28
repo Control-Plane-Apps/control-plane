@@ -1,23 +1,22 @@
 /**
- * The same messages over a slow link, where every request of a home takes a large part of the
- * time it waits for an answer, and to a machine that is really gone. A sender must not be told
+ * The same messages over a slow link to a machine whose Project has a long thread list, which
+ * takes several round trips, and to a machine that is really gone. A sender must not be told
  * that a slow machine failed, nor be left waiting for a dead one.
  */
 import { occupyWorker, settle, track, type Message, type Shipment } from "./message.ts";
 import { callTool, type ToolOutcome, type Turn } from "./provider.ts";
-import type { LinkDelay } from "./proxy.ts";
+import type { LinkProxy } from "./proxy.ts";
 import { results } from "./restarted.ts";
+import { setRoundTrip, type RoundTripMs } from "./roundTrip.ts";
 import { sleep, until } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
 import { grade } from "./verdict.ts";
 import type { World } from "./world.ts";
 
 export const SPEEDS = {
-  /** A far machine: opening a connection takes a round trip, and so does each request on it. */
-  "rtt-750ms": { connectMs: 750, requestMs: 750 },
-  /** A near but overloaded path: every request takes this long, on an open connection too. */
-  "request-1500ms": { connectMs: 0, requestMs: 1500 },
-} as const satisfies Record<string, LinkDelay>;
+  "rtt-750ms": 750,
+  "rtt-1500ms": 1500,
+} as const satisfies Record<string, RoundTripMs>;
 export type Speed = keyof typeof SPEEDS;
 
 /**
@@ -51,6 +50,20 @@ export const SLOW_FAULTS = [
 ] as const;
 export type SlowFault = (typeof SLOW_FAULTS)[number];
 
+/**
+ * What a message without a fault finds: no connection between the machines, or one that has just
+ * been used and is still open. Every fault finds none.
+ */
+export const CONNECTIONS = ["new-connection", "open-connection"] as const;
+export type Connection = (typeof CONNECTIONS)[number];
+/** A busy worker's message leaves later, and nobody sends a result, so those always find none. */
+export const connectionsFor = (fault: SlowFault, send: SlowSend): ReadonlyArray<Connection> =>
+  fault === "no-fault" && send !== "busy" && send !== "result" ? CONNECTIONS : ["new-connection"];
+
+/** About what a Project has after some months of use: a list of almost 900 KB, 55 to 60 KB compressed. */
+export const PEER_THREADS = 600;
+const LIST_BYTES = { least: 50_000, most: 65_000 };
+
 /** An answer that is still on a dead machine can neither arrive nor be known to have failed. */
 export const isPossible = (fault: SlowFault, send: SlowSend) =>
   fault !== "dead-machine" || send !== "result";
@@ -61,11 +74,18 @@ export const isPossible = (fault: SlowFault, send: SlowSend) =>
 export const isForMixedPairs = (fault: SlowFault, send: SlowSend) =>
   fault === "no-fault" && send !== "manager-follow-up";
 
-/** Longer than a server remembers anything it read about a linked machine on the fast link. */
-const FORGET_MS = 65_000;
+/**
+ * Longer than a home keeps a thread list it read on the fast link. Shorter than the minute after
+ * which it puts agents on a machine it cannot read on hold, which would be another test.
+ */
+const FORGET_MS = 10_000;
+/** How long after a send its first request may take to leave the server. */
+const PROMPT_MS = 500;
 /** A home that backs off asks again after a minute at most. */
 const LEAVES_WITHIN_MS = 180_000;
 const DOWN_MS = 60_000;
+/** Twice as long as a home that backs off waits, so a second try would have shown. */
+const UNCHANGED_MS = 120_000;
 const STARTER = "Demo starter";
 
 async function settleWorker(world: World) {
@@ -85,11 +105,24 @@ async function settleWorker(world: World) {
   await until("the coordinator to rest", () => world.idle(home, coordinator));
 }
 
-/** Everything up to the send. The agents get ready on a fast link, then `slowDown` runs. */
+/** The connections a send uses stay open after this. Reading an agent is a small request. */
+async function openConnections(world: World, turn: Turn, agent: string) {
+  const { toPeer, toHome } = world;
+  toPeer.keepConnections(true);
+  toHome.keepConnections(true);
+  const read = await callTool(turn, "cp_agent_read", { agent });
+  if (!read.ok) throw new Error(`Could not open the connection: ${read.error}`);
+}
+
+/**
+ * Everything up to the send. The agents get ready on a fast link, then `slowDown` runs.
+ * `connect` runs last, with the turn that sends and an agent it can read.
+ */
 async function prepareSend(
   world: World,
   send: SlowSend,
   slowDown: () => Promise<void>,
+  connect: (turn: Turn, agent: string) => Promise<void>,
 ): Promise<Shipment> {
   const { home, peer, provider, coordinator } = world;
   const byManager = send === "manager-follow-up";
@@ -114,6 +147,7 @@ async function prepareSend(
   const turn = await (byManager
     ? world.userTurn("manage", peer, world.manager)
     : world.userTurn("send"));
+  await connect(turn, byManager ? world.ownWorker : world.worker);
   const marker = world.marker("instruction");
   const message: Message = {
     ...(byManager
@@ -160,17 +194,76 @@ function findProblems(world: World, { flow, marker, from, sentAt }: Message, del
   ];
 }
 
+/** Whether the first request of the send found the connection this scenario is about. */
+function checkConnection(
+  link: LinkProxy,
+  connection: Connection,
+  firedAt: number,
+  roundTripMs: number,
+) {
+  const after = link.seen.filter(({ at }) => at >= firedAt);
+  // On an open connection a request is there after half a round trip, on a new one after 1.5.
+  const soon = firedAt + roundTripMs / 2 + PROMPT_MS;
+  const found =
+    connection === "open-connection"
+      ? after.some(({ isFirst, at }) => !isFirst && at < soon)
+      : after[0]?.isFirst !== false;
+  if (!found) throw new Error(`The send did not use the ${connection.replace("-", " ")}.`);
+}
+
+const LISTED_REQUESTS = 40;
+/** What crossed both links since the send, as the far end of the slow part saw it. */
+function listRequests({ toPeer, toHome }: World, firedAt: number): ReadonlyArray<string> {
+  return [
+    ...toPeer.seen.map((request) => ({ ...request, to: "peer" })),
+    ...toHome.seen.map((request) => ({ ...request, to: "home" })),
+  ]
+    .filter(({ at }) => at >= firedAt)
+    .sort((a, b) => a.at - b.at)
+    .slice(0, LISTED_REQUESTS)
+    .map(
+      ({ to, at, method, path, isFirst, status, bytes }) =>
+        `+${((at - firedAt) / 1000).toFixed(1)}s ${method} ${to}${path.split("?")[0]} on ${isFirst ? "a new" : "an open"} connection: ${status ?? "no answer"}, ${bytes} bytes`,
+    );
+}
+
 export async function sendOverSlowLink(
   { world, deadMachineMs, ...options }: Context,
   speed: Speed,
   fault: SlowFault,
+  connection: Connection,
   send: SlowSend,
 ): Promise<Report> {
-  const { home, peer, toPeer, toHome } = world;
-  const { message, link, match, fire } = await prepareSend(world, send, async () => {
-    toPeer.delay = toHome.delay = SPEEDS[speed];
-    await sleep(FORGET_MS);
-  });
+  const { home, peer, toPeer, toHome, linkAddress } = world;
+  const roundTripMs = SPEEDS[speed];
+  const isOpen = connection === "open-connection";
+  let listBytes = 0;
+  const { message, link, match, fire } = await prepareSend(
+    world,
+    send,
+    async () => {
+      listBytes =
+        toPeer.seen.findLast(
+          ({ path, status }) => status === 200 && path.startsWith("/api/orchestration/shell"),
+        )?.bytes ?? 0;
+      if (listBytes < LIST_BYTES.least || listBytes > LIST_BYTES.most)
+        throw new Error(`The thread list has ${listBytes} bytes, which is not what this tests.`);
+      toPeer.keepConnections(false);
+      toHome.keepConnections(false);
+      // At 1.5 seconds even a small request on a new connection takes too long for some releases,
+      // so the connection is opened at the lower speed and then gets slower.
+      setRoundTrip(linkAddress, isOpen ? SPEEDS["rtt-750ms"] : roundTripMs);
+      await sleep(FORGET_MS);
+    },
+    async (turn, agent) => {
+      if (!isOpen) return;
+      await openConnections(world, turn, agent);
+      setRoundTrip(linkAddress, roundTripMs);
+    },
+  );
+  // Connections made from here on last as usual, but the send itself finds none.
+  toPeer.keepConnections(true);
+  toHome.keepConnections(true);
   // The machine at the other end of the link from the one that sends the request.
   const far = link === toPeer ? peer : home;
   // The home asks for a result, but the worker's machine is the one that sends it. A manager's
@@ -179,7 +272,7 @@ export async function sendOverSlowLink(
   const [sender, receiver] = fromPeer ? [peer, home] : [home, peer];
 
   if (fault === "dead-machine") {
-    await link.die();
+    await link.die(roundTripMs);
     await far.kill();
     const before = performance.now() - message.sentAt;
     const sending = fire();
@@ -220,19 +313,25 @@ export async function sendOverSlowLink(
       .arm({ match, phase: down ? "before" : "during", drop: true, run })
       .then(() => (struck = true));
   }
+  const firedAt = performance.now();
   const sending = fire();
   sending.catch(() => {});
   await until("the message to reach the link", () => struck, LEAVES_WITHIN_MS).catch(() => {});
   if (!struck) link.disarm();
   await Promise.all([recovered, sending]);
-  const messages = await settle(world, [message], options);
+  const messages = await settle(world, [message], {
+    ...options,
+    ...(fault === "no-fault" ? { unchangedMs: UNCHANGED_MS } : {}),
+  });
   // A refusal before the message left can be right, but then the fault was never tried.
   if (!struck && grade(messages[0]!.outcome) === "pass")
     throw new Error(`The message never reached the link: ${describe(message.tool)}`);
+  if (fault === "no-fault" && send !== "busy" && send !== "result")
+    checkConnection(link, connection, firedAt, roundTripMs);
   const { outcome, deliveries } = messages[0]!;
   const problems = findProblems(world, message, deliveries);
   // The link works, so being told that a message failed is not good enough here.
   if (fault === "no-fault" && outcome !== "delivered once")
     problems.push("nothing was broken, so it had to arrive once without a failure notice");
-  return { messages, problems };
+  return { messages, problems, listBytes, requests: listRequests(world, firedAt) };
 }
