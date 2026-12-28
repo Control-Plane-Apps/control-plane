@@ -297,24 +297,21 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
   const engine = yield* OrchestrationEngineService;
   // Read before the recovery below releases any pending slot.
   const lost = yield* lostUserMessages(sql);
-  if (!only)
-    yield* reportUnconfirmedStarts({
-      sql,
+  yield* reportUnconfirmedStarts({
+    sql,
+    engine,
+    messages: yield* ProjectionThreadMessageRepository.pipe(
+      Effect.provide(ProjectionThreadMessageRepositoryLive),
+    ),
+    tellLinkedManager: tellLinkedManager(
       engine,
-      messages: yield* ProjectionThreadMessageRepository.pipe(
-        Effect.provide(ProjectionThreadMessageRepositoryLive),
-      ),
-      tellLinkedManager: tellLinkedManager(
-        engine,
-        Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
-      ),
-      live,
-    }).pipe(
-      Effect.ignoreCause({
-        log: true,
-        message: "Could not report messages that may have been sent",
-      }),
-    );
+      Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
+    ),
+    live,
+    only,
+  }).pipe(
+    Effect.ignoreCause({ log: true, message: "Could not report messages that may have been sent" }),
+  );
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -1561,14 +1558,17 @@ export const make = Effect.gen(function* () {
     }
     if (leftover) {
       parkedDeliveries.add(projectId);
-      // From a release that kept no record of it. What takes its place would hide it from
-      // the next start, so it gets now what that start would do: a retry or a report.
+      // Its provider ran nothing for it, or an older release kept no record of it. What takes
+      // its place would hide it from the next start, so it gets now what that start would do.
       yield* recoverUnadoptedAsks(new Set(), new Set(), {
         threadId: recipientId,
         messageId: leftover,
       }).pipe(
         Effect.provideService(SqlClient.SqlClient, sql),
         Effect.provideService(OrchestrationEngineService, engine),
+        Option.isSome(remoteStore)
+          ? Effect.provideService(RemoteAgentStore, remoteStore.value)
+          : (recovery) => recovery,
       );
       const start = yield* turns.getPendingTurnStartByThreadId({ threadId: recipientId });
       if (Option.isNone(start)) return yield* enqueueOther(projectId);

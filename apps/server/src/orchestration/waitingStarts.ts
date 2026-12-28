@@ -417,6 +417,8 @@ interface Deps {
   readonly messages: Pick<ProjectionThreadMessageRepositoryShape, "getByMessageId">;
   /** Tells a manager on another machine what became of it. False if that is not possible. */
   readonly tellLinkedManager: (request: LostRequest) => Effect.Effect<boolean>;
+  /** This one start alone, in a server that already runs: its provider took it and ran nothing. */
+  readonly only?: { readonly threadId: ThreadId; readonly messageId: MessageId } | undefined;
 }
 
 /** A message of a manager on another machine that gets no result from its agent here. */
@@ -434,7 +436,7 @@ export interface LostRequest {
 /** Starts by the thread they wait for, as `sequence`. A start requested again gets a new one. */
 export type DeferredStarts = Map<ThreadId, ReadonlySet<number>>;
 
-const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
+const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) => {
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 
   const append = (input: {
@@ -501,7 +503,7 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
       const unconfirmed = reason === null;
       const summary = !unconfirmed
         ? "Message was not sent after a restart"
-        : row.foreign
+        : row.foreign || only
           ? "Message may not have been sent"
           : "Message interrupted by restart";
       const detail = !unconfirmed
@@ -509,7 +511,9 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
         : `${
             row.foreign
               ? "Another version of Control Plane ran while this message waited, so it may or may not have been sent."
-              : fromUser
+              : only
+                ? "The provider accepted this message but started no turn for it, so it may or may not have arrived."
+                : fromUser
                 ? "Control Plane restarted before this message was confirmed as started."
                 : "Control Plane restarted while this message was being handed to the agent, so it may have arrived."
           } It was not sent again. ${
@@ -612,14 +616,18 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
 /**
  * Cold startup only, before interrupted turns are continued: a message that may
  * have reached the provider holds the thread's one pending slot, and a turn is
- * not continued while an unexplained start holds it.
+ * not continued while an unexplained start holds it. With `only`, also in a running server.
  */
 export const reportUnconfirmedStarts = Effect.fn("reportUnconfirmedStarts")(function* (
   deps: Deps & { readonly live: ReadonlySet<string> },
 ) {
   const recovery = makeRecovery(deps);
   for (const row of yield* listWaitingStarts(deps.sql))
-    if (!deps.live.has(row.threadId) && recovery.mayHaveBeenSent(row))
+    if (
+      deps.only
+        ? row.threadId === deps.only.threadId && row.messageId === deps.only.messageId
+        : !deps.live.has(row.threadId) && recovery.mayHaveBeenSent(row)
+    )
       yield* recovery.reportUnconfirmed(row).pipe(recovery.isolated(row));
 });
 

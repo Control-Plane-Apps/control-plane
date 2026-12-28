@@ -554,6 +554,64 @@ describe("a worker's result in a quiet Project", () => {
     ),
   );
 
+  it.effect("reports a result that its provider took without a turn before another passes it", () =>
+    Effect.gen(function* () {
+      const database = yield* (yield* FileSystem.FileSystem).makeTempFileScoped({
+        prefix: "cp-held-results-",
+        suffix: ".sqlite",
+      });
+      const reports = Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        return yield* sql`SELECT json_extract(payload_json, '$.requestId') AS request,
+            json_extract(payload_json, '$.resultDelivery') AS delivery
+          FROM projection_thread_activities
+          WHERE thread_id = ${COORDINATOR} AND kind = 'provider.turn.start.failed'`;
+      });
+      const once = [{ request: "cp-push:worker:mcp-agent-message:ask", delivery: "uncertain" }];
+      yield* withTeam(
+        (fake) =>
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* fake.finish(COORDINATOR, "Planned.");
+            yield* settle;
+            yield* fake.finish(WORKER, "The work is done.");
+            yield* settle;
+            assert.lengthOf(results(fake), 1);
+            fake.forget(COORDINATOR);
+            yield* sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL
+              WHERE thread_id = ${COORDINATOR}`;
+            yield* send(WORKER, "mcp-agent-message:next", ask);
+            yield* settle;
+            yield* fake.started(WORKER);
+            yield* fake.finish(WORKER, "More is done.");
+            yield* settle;
+            yield* wait(60);
+            assert.deepStrictEqual(yield* reports, []);
+            assert.lengthOf(fake.sentTo(COORDINATOR), 0);
+            yield* wait(90);
+            assert.deepStrictEqual(yield* reports, once);
+            // Only the other result goes out. The first may have arrived.
+            const sent = fake.sentTo(COORDINATOR);
+            assert.lengthOf(sent, 1);
+            assert.include(sent[0]!.text, "More is done.");
+            yield* fake.started(COORDINATOR);
+            yield* fake.finish(COORDINATOR, "Read.");
+            yield* settle;
+          }),
+        database,
+      );
+      const fake = yield* makeProvider;
+      yield* Effect.gen(function* () {
+        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* startServer;
+        yield* settle;
+        yield* wait(150);
+        assert.deepStrictEqual(yield* reports, once);
+        assert.lengthOf(fake.sentTo(COORDINATOR), 0);
+      }).pipe(Effect.scoped, Effect.provide(server(fake, database)));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("leaves a message the user stopped alone, and starts once after it", () =>
     withTeam((fake) =>
       Effect.gen(function* () {
