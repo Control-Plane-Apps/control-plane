@@ -69,6 +69,7 @@ import {
 import {
   RemoteAgentStore,
   RemoteAgentRecord,
+  RemoteAgentStoreError,
   RemoteAgentStoreLive,
   type RemoteAgentStoreShape,
 } from "./RemoteAgentStore.ts";
@@ -129,6 +130,8 @@ interface HarnessOptions {
   readonly replayPush?: boolean;
   /** Runs before the machine reports a workspace. A failure means it never answered. */
   readonly beforeWorkspace?: (threadId: string) => Effect.Effect<void, PeerError>;
+  /** Runs before the machine answers with its threads. */
+  readonly beforeShell?: Effect.Effect<void>;
   /** Answers a command before it is saved, as the engine's receipts and checks would. */
   readonly beforeAppend?: (
     command: OrchestrationCommand,
@@ -220,6 +223,8 @@ const harness = (options: HarnessOptions = {}) => {
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
     thread: (...args) => thread(...args).pipe(Effect.tap(() => detail.afterRead)),
+    shell: (...args) =>
+      (options.beforeShell ?? Effect.void).pipe(Effect.andThen(peer.service.shell(...args))),
     workspace: (...args) =>
       (options.beforeWorkspace?.(args[2]) ?? Effect.void).pipe(
         Effect.andThen(Effect.suspend(() => peer.service.workspace(...args))),
@@ -5771,6 +5776,8 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
         readonly check: Effect.Effect<{ writes: string[]; lists: number }>;
         /** List reads since the server started or the last check began. */
         readonly lists: () => number;
+        /** The next list read fails, as a busy database would. */
+        readonly failNextList: () => void;
       }) => Effect.Effect<A, E, RemoteAgentBridge>,
       options: HarnessOptions = {},
     ) =>
@@ -5779,6 +5786,7 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
         const sql = yield* SqlClient.SqlClient;
         let writes: string[] = [];
         let lists = 0;
+        let failList = false;
         const counted = <A, E>(id: string, save: Effect.Effect<A, E>) =>
           Effect.suspend(() => {
             const before = contents();
@@ -5794,6 +5802,10 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
           ...real,
           list: Effect.suspend(() => {
             lists++;
+            if (failList) {
+              failList = false;
+              return Effect.fail(new RemoteAgentStoreError({ detail: "database is locked" }));
+            }
             return real.list;
           }),
           put: (record) => counted(record.threadId, real.put(record)),
@@ -5809,6 +5821,7 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
               get: (id) => real.get(id).pipe(Effect.map(Option.getOrThrow), Effect.orDie),
               poll,
               lists: () => lists,
+              failNextList: () => void (failList = true),
               check: Effect.suspend(() => {
                 writes = [];
                 lists = 0;
@@ -5871,7 +5884,7 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
     Effect.gen(function* () {
       const home = yield* makeHome;
       let passes = 0;
-      yield* home.open(({ h, store, lists }) =>
+      yield* home.open(({ h, store, lists, failNextList }) =>
         Effect.gen(function* () {
           const bridge = yield* RemoteAgentBridge;
           // Second by second, so every pass in between gets its turn.
@@ -5895,6 +5908,11 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
           yield* wait(36);
           expect(lists() - passes).toBeGreaterThanOrEqual(10);
           expect(lists() - passes).toBeLessThanOrEqual(15);
+          // One failed read does not make it forget them.
+          passes = lists();
+          failNextList();
+          yield* wait(8);
+          expect(lists() - passes).toBeGreaterThanOrEqual(2);
           yield* Effect.forEach(AGENTS, store.remove);
           yield* wait(4);
           passes = lists();
@@ -6080,4 +6098,189 @@ it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
         );
       }),
     );
+
+  it.effect("asks for a workspace again when the read failed and nothing else changed", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      let failures = 1;
+      yield* home.open(
+        ({ h, store, get, check }) =>
+          Effect.gen(function* () {
+            // The phase and time are already saved, so only the workspace is missing.
+            yield* store.put(makeRecord({ lastPhase: "idle", lastActivityAt: at(1) }));
+            h.peer.threads.set("remote-1", makePeerThread("remote-1", { updatedAt: at(1) }));
+            expect((yield* check).writes).toEqual([]);
+            expect((yield* get("remote-1")).workspaceObservedFor).toBeUndefined();
+            expect((yield* check).writes).toEqual(["remote-1"]);
+            expect(yield* get("remote-1")).toMatchObject(observedAt(at(1)));
+            expect((yield* check).writes).toEqual([]);
+          }),
+        {
+          beforeWorkspace: () =>
+            Effect.suspend(() =>
+              failures-- > 0
+                ? Effect.fail(new PeerError({ kind: "timeout", detail: "No answer in time." }))
+                : Effect.void,
+            ),
+        },
+      );
+    }),
+  );
+
+  const failure = { reason: "The agent's thread is gone.", notice: "n1", at: TEST_NOW };
+  for (const [name, record] of [
+    ["a result to hand over", { manager: true, queuedSends: [{ ...queued, handover: "stopped" }] }],
+    ["a failed message", { queuedSends: [{ ...queued, failure }] }],
+    ["a dismissed agent's message", { state: "lost", queuedSends: [queued] }],
+  ] as const)
+    it.effect(`reads the list again after a pass handled ${name}`, () =>
+      Effect.gen(function* () {
+        const home = yield* makeHome;
+        yield* home.open(({ store, check }) =>
+          Effect.gen(function* () {
+            yield* store.put(makeRecord(record as Partial<RemoteAgentRecord>));
+            expect((yield* check).lists).toBe(2);
+          }),
+        );
+      }),
+    );
+
+  it.effect("reads the list again after a manager's Stop was resolved", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      yield* home.open(({ h, store, check }) =>
+        Effect.gen(function* () {
+          yield* store.put(makeRecord({ manager: true, stoppingAt: TEST_NOW }));
+          h.peer.threads.set("remote-1", makePeerThread("remote-1", { pinnedAt: TEST_NOW }));
+          expect((yield* check).lists).toBe(1);
+          yield* store.update("remote-1", (agent) => ({ ...agent, stoppingAt: null }));
+          expect((yield* check).lists).toBe(2);
+          expect((yield* check).lists).toBe(1);
+        }),
+      );
+    }),
+  );
+
+  for (const how of ["settled", "stopped with a request running"] as const)
+    for (const when of [
+      "during the summary refresh",
+      "during the machine's answer",
+      "on the machine but not saved yet",
+    ] as const)
+      it.effect(`does not call an agent lost that is ${how} and archived ${when}`, () =>
+        Effect.gen(function* () {
+          const home = yield* makeHome;
+          const archived = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const unsaved = when === "on the machine but not saved yet";
+          let close: Effect.Effect<void> = Effect.void;
+          const closeOnce = Effect.suspend(() => {
+            const run = close;
+            close = Effect.void;
+            return run;
+          });
+          let archive: Effect.Effect<void> = Effect.void;
+          yield* home.open(
+            ({ h, store, get, poll }) =>
+              Effect.gen(function* () {
+                const remote = yield* RemoteAgents;
+                const stopping = how !== "settled";
+                yield* store.put(
+                  makeRecord({ lastPhase: "idle", ...(stopping && { inFlight: request() }) }),
+                );
+                h.peer.threads.set("remote-1", makePeerThread("remote-1"));
+                archive = Effect.gen(function* () {
+                  h.peer.threads.set("remote-1", makePeerThread("remote-1", { archivedAt: at(1) }));
+                  yield* Deferred.succeed(archived, undefined);
+                  if (unsaved) yield* Deferred.await(release);
+                });
+                const record = yield* get("remote-1");
+                const closing = yield* Deferred.make<void>();
+                const closed = Effect.suspend(() =>
+                  remote[stopping ? "stop" : "settle"](record, { archive: true }),
+                ).pipe(
+                  Effect.orDie,
+                  Effect.andThen(Deferred.succeed(closing, undefined)),
+                  Effect.asVoid,
+                );
+                close = unsaved
+                  ? closed.pipe(Effect.forkDetach, Effect.andThen(Deferred.await(archived)))
+                  : closed;
+                const polling = yield* poll.pipe(Effect.forkChild);
+                yield* Deferred.await(archived);
+                // The pass gets as far as it can before the close is saved.
+                if (unsaved) for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+                yield* Deferred.succeed(release, undefined);
+                yield* Fiber.join(polling);
+                yield* Deferred.await(closing);
+                yield* poll;
+                expect(yield* get("remote-1")).toMatchObject({
+                  state: "settled",
+                  archiveConfirmed: true,
+                  lastPhase: "idle",
+                  inFlight: null,
+                });
+                expect(h.pushes()).toEqual([]);
+              }),
+            {
+              beforeDispatch: (command) =>
+                command.type === "thread.archive" ? Effect.suspend(() => archive) : Effect.void,
+              beforeAppend: (command) =>
+                command.type === "project.meta.update" && when !== "during the machine's answer"
+                  ? closeOnce
+                  : Effect.void,
+              ...(when === "during the machine's answer" && { beforeShell: closeOnce }),
+            },
+          );
+        }),
+      );
+
+  it.effect("keeps a close that is saved between the check and the lost mark", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      let close: Effect.Effect<void> = Effect.void;
+      yield* home.open(
+        ({ store, get, poll }) =>
+          Effect.gen(function* () {
+            yield* store.put(makeRecord({ lastPhase: "idle", inFlight: request() }));
+            close = store
+              .update("remote-1", (agent) => ({ ...agent, state: "settled", endedAt: at(1) }))
+              .pipe(Effect.orDie, Effect.asVoid);
+            yield* poll;
+            expect(yield* get("remote-1")).toMatchObject({ state: "settled", endedAt: at(1) });
+          }),
+        {
+          beforeAppend: (command) =>
+            command.type === "thread.message.user.append"
+              ? Effect.suspend(() => close)
+              : Effect.void,
+        },
+      );
+    }),
+  );
+
+  it.effect("queues the notice about a lost worker for its linked manager", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      const manager = "linked-manager";
+      yield* home.open(({ h, store, get, poll }) =>
+        Effect.gen(function* () {
+          yield* store.put(makeRecord({ threadId: manager, manager: true }));
+          h.peer.threads.set(
+            manager,
+            makePeerThread(manager, { pinnedAt: TEST_NOW, hasPendingApprovals: true }),
+          );
+          yield* store.put(
+            makeRecord({ creatorThreadId: manager, inFlight: request({ replyTo: manager }) }),
+          );
+          yield* poll;
+          expect(yield* get("remote-1")).toMatchObject({ state: "lost", inFlight: null });
+          const sends = (yield* get(manager)).queuedSends;
+          expect(sends).toHaveLength(1);
+          expect(sends[0]!.text).toContain("is gone from Mac Mini.");
+          expect(h.pushes()).toEqual([]);
+        }),
+      );
+    }),
+  );
 });

@@ -924,25 +924,25 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     yield* complete;
   });
 
+  /**
+   * Call it under the agent's lock: a Stop or Settle in progress archives the thread
+   * first and saves the close after. Does nothing if the agent changed since `record`.
+   * Returns what is left to run once the lock is released, as `finishRequest` does.
+   */
   const markLost = Effect.fn("RemoteAgentBridge.markLost")(function* (
     record: RemoteAgentRecord,
     outcome: AgentResultOutcome,
   ) {
     const createdAt = yield* nowIso;
     const request = record.inFlight;
-    if (request !== null && !request.suppressed && !request.noResult) {
-      // Its own id: a real result that arrives if the machine returns still lands.
-      const recipient = yield* resolveRecipient(
-        record,
-        request.replyTo,
-        isRemotePeerRequestId(request.messageId),
-        true,
-      );
-      if (!recipient) return;
-      const delivered = yield* deliver(record, request, recipient, outcome, null, ":lost");
-      if (!delivered) return;
-    }
-    yield* update(record, (current) => {
+    const unchanged = (current: RemoteAgentRecord) =>
+      samePlacement(current, record) &&
+      current.state === record.state &&
+      !current.stoppingAt &&
+      !current.handoff &&
+      current.inFlight?.messageId === request?.messageId;
+    const save = update(record, (current) => {
+      if (!unchanged(current)) return current;
       // The next poll passes results it never read to the coordinator and tells
       // every other sender that its message was not delivered.
       const unsent = current.queuedSends.filter(
@@ -969,6 +969,25 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         lastPhase: "failed",
       };
     });
+    const latest = Option.getOrNull(yield* store.get(record.threadId));
+    if (!latest || !unchanged(latest)) return;
+    if (request !== null && !request.suppressed && !request.noResult) {
+      // Its own id: a real result that arrives if the machine returns still lands.
+      const recipient = yield* resolveRecipient(
+        record,
+        request.replyTo,
+        isRemotePeerRequestId(request.messageId),
+        true,
+      );
+      if (!recipient) return;
+      // Sent before the save, so a restart in between repeats it under the same id.
+      const delivery = deliver(record, request, recipient, outcome, null, ":lost");
+      // Queueing for a linked manager takes both locks itself and checks this agent again.
+      if (recipient.manager)
+        return delivery.pipe(Effect.flatMap((delivered) => (delivered ? save : Effect.void)));
+      if (!(yield* delivery)) return;
+    }
+    yield* save;
   });
 
   /**
@@ -1955,11 +1974,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       if (thread === undefined) {
         if (record.state === "pending" && age < PENDING_LIMIT_MS) continue;
         // The thread vanished with a request in flight: its outcome is unknown.
-        yield* markLost(record, {
-          kind: "unverified",
-          reported: null,
-          detail: `${record.title} is gone from ${record.machineLabel}.`,
-        });
+        const deferredDelivery = yield* withRemoteAgentLock(
+          record.threadId,
+          markLost(record, {
+            kind: "unverified",
+            reported: null,
+            detail: `${record.title} is gone from ${record.machineLabel}.`,
+          }),
+        );
+        if (deferredDelivery) yield* deferredDelivery;
         continue;
       }
       // Saved together with the phase below. Nothing in between saves, sends or waits.
@@ -2312,10 +2335,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // Clearing a lost Stop response updates the registry without a local
   // orchestration event. Recheck owed local results once when it resolves.
   let pendingStops = new Set<string>();
-  // Whether the last pass saw agents to watch. The loop picks its pace from it.
+  // Whether there were agents to watch when a pass last read the list. The loop picks its
+  // pace from it, so one failed read does not slow it down.
   let busy = false;
   const pollOnce = Effect.gen(function* () {
-    busy = false;
     let records = yield* store.list;
     busy = records.some(isBusyRecord);
     // Read the list again only when this pass may have changed it.
