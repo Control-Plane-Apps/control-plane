@@ -1015,52 +1015,48 @@ export const makeAgentHandlers = Effect.gen(function* () {
           // Plan and start under one launch decision: the next plan reads capacity only
           // after this start was accepted or refused.
           return yield* remote.launching(
-            // The time starts now: waiting for another start does not use it up.
-            withSendDeadline(
-              Effect.gen(function* () {
-                // A peer that refuses the create before committing it leaves nothing
-                // behind, so rerank the rest. Each round excludes one more peer.
-                for (;;) {
-                  const routed = yield* route;
-                  if (routed.kind === "local") return yield* createLocal(routed.note);
-                  if (routed.kind === "remote-retry") {
-                    const record = yield* remote.get(threadId);
-                    if (Option.isNone(record))
-                      return yield* new AgentToolFailedError({
-                        detail: "The original linked destination is no longer available.",
-                      });
-                    if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
-                    return yield* createRemote(record.value).pipe(
-                      Effect.catchTag("RemoteAgentError", (error) =>
-                        Effect.fail(toolFailed(error)),
-                      ),
-                    );
-                  }
-                  const automatic = input.machine === undefined && namedWait === undefined;
-                  const outcome = yield* createRemote({ ...routed, automatic }).pipe(
-                    Effect.map((result) => ({
-                      result:
-                        routed.note === undefined ? result : { ...result, placement: routed.note },
-                    })),
-                    Effect.catchTag("RemoteAgentError", (error) =>
-                      Effect.gen(function* () {
-                        if (error.createRefused && automatic && !refused.has(routed.machineId))
-                          return { refusedBy: routed, detail: error.detail };
-                        if (error.stage === "create" && routed.fallbackAllowed)
-                          return {
-                            result: yield* createLocal(
-                              `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
-                            ),
-                          };
-                        return yield* Effect.fail(toolFailed(error));
-                      }),
-                    ),
+            Effect.gen(function* () {
+              // A peer that refuses the create before committing it leaves nothing
+              // behind, so rerank the rest. Each round excludes one more peer.
+              for (;;) {
+                const routed = yield* route;
+                if (routed.kind === "local") return yield* createLocal(routed.note);
+                if (routed.kind === "remote-retry") {
+                  const record = yield* remote.get(threadId);
+                  if (Option.isNone(record))
+                    return yield* new AgentToolFailedError({
+                      detail: "The original linked destination is no longer available.",
+                    });
+                  if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
+                  return yield* createRemote(record.value).pipe(
+                    Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
                   );
-                  if ("result" in outcome) return outcome.result;
-                  refused.set(outcome.refusedBy.machineId, outcome.detail);
                 }
-              }),
-            ),
+                const automatic = input.machine === undefined && namedWait === undefined;
+                const outcome = yield* createRemote({ ...routed, automatic }).pipe(
+                  Effect.map((result) => ({
+                    result:
+                      routed.note === undefined ? result : { ...result, placement: routed.note },
+                  })),
+                  Effect.catchTag("RemoteAgentError", (error) =>
+                    Effect.gen(function* () {
+                      if (error.createRefused && automatic && !refused.has(routed.machineId))
+                        return { refusedBy: routed, detail: error.detail };
+                      if (error.stage === "create" && routed.fallbackAllowed)
+                        return {
+                          result: yield* createLocal(
+                            `Could not start on ${routed.machineLabel}: ${error.detail} Started on this machine instead.`,
+                          ),
+                        };
+                      return yield* Effect.fail(toolFailed(error));
+                    }),
+                  ),
+                );
+                if ("result" in outcome) return outcome.result;
+                refused.set(outcome.refusedBy.machineId, outcome.detail);
+              }
+              // The time starts here: waiting for another start does not use it up.
+            }).pipe((start) => withSendDeadline(start)),
           );
         });
         // Keep both generated and caller-supplied IDs stable across retries.
