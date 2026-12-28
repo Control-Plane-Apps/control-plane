@@ -132,6 +132,8 @@ const MAX_UNREPORTED = 200;
 const RECONNECT_MS = 1_000;
 /** A page that hangs must not keep the next connection waiting for ever. */
 const CLEAN_UP_MS = 5_000;
+/** The page answers a release only when it is not busy, for example with a dialog. */
+const RELEASE_MS = 1_000;
 const FOCUS_REPORT_MS = 120;
 /**
  * The click that takes control also brings a new page size. Applied at once, the
@@ -165,6 +167,14 @@ const cssCursor = (type: string) =>
         ? type
         : "default";
 
+/** Waits for `work`, but not longer than this. */
+const within = async (ms: number, work: Promise<unknown>) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise((resolve) => (timer = setTimeout(resolve, ms)));
+  await Promise.race([work, limit]);
+  clearTimeout(timer);
+};
+
 interface Live {
   readonly contents: Electron.WebContents;
   readonly send: Send;
@@ -188,6 +198,8 @@ interface Tab {
   retry: ReturnType<typeof setTimeout> | undefined;
   /** Settles when earlier connections of the page have started and cleaned up. */
   busy: Promise<unknown>;
+  /** Gives questions back to this machine, when the page still has to answer a release. */
+  handBack: (() => void) | undefined;
   localInputAt: number;
   localTimer: ReturnType<typeof setTimeout> | undefined;
   remoteInputAt: number;
@@ -236,6 +248,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         generation: 0,
         retry: undefined,
         busy: Promise.resolve(),
+        handBack: undefined,
         localInputAt: Number.NEGATIVE_INFINITY,
         localTimer: undefined,
         remoteInputAt: Number.NEGATIVE_INFINITY,
@@ -268,9 +281,10 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
   /** The tab a person sees as one: a pop-up belongs to the page that opened it. */
   const root = (tab: Tab) => (tab.popup ? (tabs.get(tab.popup.openerTabId) ?? tab) : tab);
 
+  const usedHere = (tab: Tab) => performance.now() - root(tab).localInputAt < LOCAL_TURN_MS;
   const usedRemotely = (tab: Tab): boolean => {
     const watched = tab.watch !== null || root(tab).watch !== null;
-    return watched && performance.now() - root(tab).localInputAt >= LOCAL_TURN_MS;
+    return watched && !usedHere(tab);
   };
 
   const hosted = (): ReadonlyArray<HostedTab> =>
@@ -389,6 +403,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         contents,
         send,
         answeredRemotely: () => usedRemotely(tab),
+        usedHere: () => usedHere(tab),
         onOpen: (prompt) => emit(tab, { type: "prompt", ...prompt }),
         onClose: (promptId, reason) => emit(tab, { type: "prompt-closed", promptId, reason }),
       });
@@ -445,11 +460,17 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         emit(tab, { type: "cursor", cursor });
       }) as never);
 
+      tab.handBack?.();
       prompts.start();
       cleanups.push(async () => {
         tab.view = feed.view;
-        await input.release();
-        prompts.stop("page-changed");
+        prompts.leave("page-changed");
+        const handBack = () => {
+          if (tab.handBack === handBack) tab.handBack = undefined;
+          prompts.stop("page-changed");
+        };
+        tab.handBack = handBack;
+        await within(RELEASE_MS, input.release().then(handBack));
         await feed.stop();
         if (contents.isDestroyed()) return;
         runInFrames(contents, RESTORE_SELECT_EXPRESSION);
@@ -498,12 +519,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     tab.busy = Promise.allSettled([tab.busy, work]);
     return work;
   };
-  const settled = async (tab: Tab) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = new Promise((resolve) => (timer = setTimeout(resolve, CLEAN_UP_MS)));
-    await Promise.race([tab.busy, limit]);
-    clearTimeout(timer);
-  };
+  const settled = (tab: Tab) => within(CLEAN_UP_MS, tab.busy);
 
   const retryLater = (tab: Tab) => {
     clearTimeout(tab.retry);

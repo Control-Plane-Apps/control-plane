@@ -38,6 +38,8 @@ export interface PagePromptsOptions {
   readonly send: Send;
   /** False when the person at this machine is the one using the page. */
   readonly answeredRemotely: () => boolean;
+  /** True while the person at this machine uses the page, watched or not. */
+  readonly usedHere: () => boolean;
   readonly onOpen: (prompt: OpenPrompt) => void;
   readonly onClose: (promptId: string, reason: PromptCloseReason) => void;
 }
@@ -77,6 +79,8 @@ export const createPagePrompts = (options: PagePromptsOptions) => {
     }
   >();
   let nativeDialogs: Array<AnyListener> | null = null;
+  /** The people watching are gone, but what they held down is not released yet. */
+  let leaving = false;
 
   const close = async (promptId: string, answer: PagePromptAnswer, reason: PromptCloseReason) => {
     const entry = open.get(promptId);
@@ -122,10 +126,11 @@ export const createPagePrompts = (options: PagePromptsOptions) => {
       },
       (success: boolean, text: string) => void,
     ];
-    if (!options.answeredRemotely()) {
+    if (leaving ? options.usedHere() : !options.answeredRemotely()) {
       for (const listener of nativeDialogs ?? []) listener.apply(contents, args);
       return;
     }
+    if (leaving) return callback(false, "");
     const style =
       info.dialogType === "confirm" || info.dialogType === "prompt" ? info.dialogType : "alert";
     ask(
@@ -151,7 +156,7 @@ export const createPagePrompts = (options: PagePromptsOptions) => {
     authInfo: Electron.AuthInfo,
     callback: (user?: string, password?: string) => void,
   ) => {
-    if (!options.answeredRemotely()) return;
+    if (leaving || !options.answeredRemotely()) return;
     event.preventDefault();
     ask(
       { kind: "site-login", realm: authInfo.realm.slice(0, 512), proxy: authInfo.isProxy },
@@ -171,8 +176,17 @@ export const createPagePrompts = (options: PagePromptsOptions) => {
       events.on(RUN_DIALOG, runDialog);
       events.on(CANCEL_DIALOGS, cancelDialogs);
     },
+    /**
+     * Nobody is left to answer. Cancels open dialogs and new ones until `stop`,
+     * so letting go of a button opens none on a machine nobody sits at.
+     */
+    leave: (reason: PromptCloseReason) => {
+      leaving = true;
+      closeAll(reason);
+    },
     /** Hands questions back to this machine. Open ones are cancelled. */
     stop: (reason: PromptCloseReason) => {
+      leaving = true;
       closeAll(reason);
       contents.off("login", login);
       if (nativeDialogs === null) return;
@@ -188,6 +202,7 @@ export const createPagePrompts = (options: PagePromptsOptions) => {
       const described = (await send("DOM.describeNode", { backendNodeId }, sessionId).catch(
         () => null,
       )) as { node?: { attributes?: ReadonlyArray<string> } } | null;
+      if (leaving) return;
       const attributes = described?.node?.attributes ?? [];
       const acceptAt = attributes.findIndex((name, index) => index % 2 === 0 && name === "accept");
       const accept = acceptAt < 0 ? "" : (attributes[acceptAt + 1] ?? "");

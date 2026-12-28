@@ -203,6 +203,98 @@ describe("tabs people watch from elsewhere", () => {
     expect(connect).toHaveBeenCalledTimes(2);
   });
 
+  describe("when the viewer leaves with a page dialog open", () => {
+    /** Like Chromium: a dialog of the page holds back the answer to the release. */
+    const setupDialog = (hangs = false) => {
+      const all = setup();
+      const native = vi.fn();
+      all.contents.on("-run-dialog", native);
+      const answers: Array<unknown> = [];
+      const confirm = (answered: () => void = () => {}) =>
+        all.contents.emit("-run-dialog", { dialogType: "confirm" }, (accepted: boolean) => {
+          answers.push(accepted);
+          answered();
+        });
+      const { send } = all;
+      const usual = send.getMockImplementation()!;
+      let answerRelease = () => {};
+      send.mockImplementation(async (method, params, sessionId) => {
+        if ((params as { type?: string } | undefined)?.type === "mouseReleased") {
+          await new Promise<void>((resolve) => {
+            answerRelease = resolve;
+            if (!hangs) confirm(resolve);
+          });
+        }
+        return usual(method, params, sessionId);
+      });
+      const at = { kind: "pointer", x: 5, y: 5, modifiers: 0, button: "left", clickCount: 1 };
+      const pointer = (phase: "down" | "up") =>
+        all.shared.input("tab", {
+          ...at,
+          phase,
+          buttons: phase === "down" ? 1 : 0,
+          view: all.shared.view("tab") ?? 0,
+        } as never);
+      const returns = async () => {
+        all.events.length = 0;
+        await all.shared.watch("tab", all.watcher);
+        all.shared.message(1, "Page.screencastFrame", frame, undefined);
+      };
+      return { ...all, native, answers, confirm, pointer, returns, answer: () => answerRelease() };
+    };
+
+    it("closes it, and the viewer gets a picture on the way back", async () => {
+      const { shared, watcher, native, answers, pointer, returns, types } = setupDialog();
+      await shared.watch("tab", watcher);
+      await pointer("down");
+      void pointer("up");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(types()).toContain("prompt");
+      const left = vi.fn();
+      void shared.unwatch("tab").then(left);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(left).toHaveBeenCalled();
+      expect(answers).toEqual([false]);
+      await returns();
+      expect(types()).toContain("picture");
+      expect(native).not.toHaveBeenCalled();
+    });
+
+    it("shows none here that the release itself opens", async () => {
+      const { shared, watcher, native, answers, confirm, pointer } = setupDialog();
+      await shared.watch("tab", watcher);
+      await pointer("down");
+      await shared.unwatch("tab");
+      expect(answers).toEqual([false]);
+      expect(native).not.toHaveBeenCalled();
+      confirm();
+      expect(native).toHaveBeenCalledOnce();
+    });
+
+    it("waits only a moment for a page that does not answer the release", async () => {
+      const all = setupDialog(true);
+      const { shared, watcher, native, answers, confirm, pointer, returns, types } = all;
+      await shared.watch("tab", watcher);
+      await pointer("down");
+      const left = vi.fn();
+      void shared.unwatch("tab").then(left);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(left).toHaveBeenCalled();
+      // The page wakes up late, and nobody is there.
+      confirm();
+      expect(answers).toEqual([false]);
+      expect(native).not.toHaveBeenCalled();
+      await returns();
+      all.answer();
+      await vi.advanceTimersByTimeAsync(0);
+      confirm();
+      expect(types()).toEqual(expect.arrayContaining(["picture", "prompt"]));
+      await shared.unwatch("tab");
+      confirm();
+      expect(native).toHaveBeenCalledOnce();
+    });
+  });
+
   it("stops for good when the watcher leaves while it connects", async () => {
     const { shared, connect, stopPainting, watcher, contents, send } = setup();
     const { promise, resolve } = Promise.withResolvers<void>();

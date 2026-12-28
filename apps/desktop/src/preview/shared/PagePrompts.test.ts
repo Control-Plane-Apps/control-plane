@@ -16,11 +16,12 @@ const setup = () => {
       ? { node: { attributes: ["type", "file", "accept", ".pdf, image/*"] } }
       : {},
   );
-  const state = { remote: true };
+  const state = { remote: true, here: false };
   const prompts = createPagePrompts({
     contents: contents as never,
     send,
     answeredRemotely: () => state.remote,
+    usedHere: () => state.here,
     onOpen: (prompt) => opened.push(prompt),
     onClose: (_promptId, reason) => closed.push(reason),
   });
@@ -131,6 +132,28 @@ describe("questions of a watched page", () => {
     dialog("alert");
     expect(native).toHaveBeenCalledOnce();
     expect(contents.listenerCount("login")).toBe(0);
+  });
+
+  it("opens no dialog here while the last viewer's button is let go", async () => {
+    const { prompts, native, opened, state, dialog, login, send } = setup();
+    const open = dialog("confirm");
+    prompts.leave("page-changed");
+    expect(open).toHaveBeenCalledExactlyOnceWith(false, "");
+    const late = dialog("confirm");
+    expect(late).toHaveBeenCalledExactlyOnceWith(false, "");
+    expect(login().event.preventDefault).not.toHaveBeenCalled();
+    await prompts.fileChooserOpened({ backendNodeId: 1 }, undefined);
+    expect(send).toHaveBeenCalled();
+    expect(opened).toHaveLength(1);
+    expect(native).not.toHaveBeenCalled();
+    // The person at this machine sat down meanwhile.
+    state.here = true;
+    dialog("confirm");
+    expect(native).toHaveBeenCalledOnce();
+    prompts.stop("page-changed");
+    state.here = false;
+    dialog("confirm");
+    expect(native).toHaveBeenCalledTimes(2);
   });
 
   it("closes the questions of a page that was left", () => {
