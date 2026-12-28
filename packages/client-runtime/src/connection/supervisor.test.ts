@@ -1407,7 +1407,19 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("asks once per check, however often the wake repeats", () =>
+  it.effect("asks once more when the first question went out on a dead connection", () =>
+    Effect.gen(function* () {
+      const asked = yield* Ref.make(0);
+      const socket = yield* silentSocket({
+        askServer: Ref.updateAndGet(asked, (count) => count + 1).pipe(
+          Effect.flatMap((count) => (count === 1 ? Effect.never : Effect.sleep("100 millis"))),
+        ),
+      });
+      yield* socket.replacedAfter(4_100);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("does not ask again because the wake repeats", () =>
     Effect.gen(function* () {
       const asked = yield* Ref.make(0);
       const socket = yield* silentSocket({
@@ -1417,7 +1429,8 @@ describe("EnvironmentSupervisor", () => {
         yield* TestClock.adjust("2 seconds");
         yield* socket.wake("network-path-changed");
       }
-      expect(yield* Ref.get(asked)).toBe(1);
+      // Once at the wake, and once more because that stayed open.
+      expect(yield* Ref.get(asked)).toBe(2);
       yield* socket.replacedAfter(9_000);
     }).pipe(Effect.provide(TestClock.layer())),
   );

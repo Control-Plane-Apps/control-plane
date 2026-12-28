@@ -47,6 +47,7 @@ const CONNECTION_PROBE_TIMEOUT = "25 seconds";
 // it has answered there, the socket gets as long again as that answer took, and
 // at least this long so one lost packet does not decide.
 const MOBILE_MIN_GRACE_MS = 2_000;
+const MOBILE_ASK_AGAIN_AFTER_MS = 2_000;
 // Silence on both paths means a stalled server or no route. Long enough to sit
 // out a 12 s stall.
 const MOBILE_SILENCE_LIMIT_MS = 15_000;
@@ -238,18 +239,34 @@ export class EnvironmentSupervisor extends Context.Service<
   }
 >()("@cp/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
-/** Asks in the background. Resolves with how long the answer took, or never. */
+interface ServerAnswer {
+  readonly at: number;
+  readonly took: number;
+}
+
+/**
+ * Asks in the background, and once more when the first question stays open: it
+ * may have gone out on a kept HTTP connection that died with the socket.
+ * Resolves with when the first answer came and how long it took, or never.
+ */
 const timeServerAnswer = Effect.fnUntraced(function* (ask: Effect.Effect<void, unknown>) {
-  const askedAt = yield* Clock.currentTimeMillis;
-  const answerTook = yield* Deferred.make<number>();
-  yield* ask.pipe(
-    Effect.andThen(Clock.currentTimeMillis),
-    Effect.flatMap((at) => Deferred.succeed(answerTook, at - askedAt)),
+  const answer = yield* Deferred.make<ServerAnswer>();
+  const askOnce = Effect.gen(function* () {
+    const askedAt = yield* Clock.currentTimeMillis;
+    yield* ask;
+    const at = yield* Clock.currentTimeMillis;
+    return { at, took: at - askedAt };
+  });
+  yield* Effect.raceAll([
+    askOnce,
+    Effect.sleep(MOBILE_ASK_AGAIN_AFTER_MS).pipe(Effect.andThen(askOnce)),
+  ]).pipe(
+    Effect.flatMap((first) => Deferred.succeed(answer, first)),
     // No answer decides nothing: the silence limit covers it.
     Effect.ignore,
     Effect.forkChild,
   );
-  return Deferred.await(answerTook);
+  return Deferred.await(answer);
 });
 
 /**
@@ -263,8 +280,8 @@ const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
   askServer: Effect.Effect<void, unknown>,
 ) {
   const startedAt = yield* Clock.currentTimeMillis;
-  const answer = yield* timeServerAnswer(askServer);
-  let answerTook: number | undefined;
+  const awaitAnswer = yield* timeServerAnswer(askServer);
+  let answer: ServerAnswer | undefined;
   for (;;) {
     const lastInboundAt = yield* session.lastInboundAt ?? Effect.succeed(null);
     const lastSignAt = Math.max(startedAt, lastInboundAt ?? startedAt);
@@ -272,18 +289,17 @@ const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
     const silenceLimit = lastSignAt + MOBILE_SILENCE_LIMIT_MS;
     const deadline = loadingList
       ? lastSignAt + MOBILE_LIST_LIMIT_MS
-      : answerTook === undefined
+      : answer === undefined
         ? silenceLimit
         : Math.min(
-            Math.max(startedAt + answerTook, lastSignAt) +
-              Math.max(MOBILE_MIN_GRACE_MS, answerTook),
-            Math.max(silenceLimit, startedAt + answerTook + MOBILE_MIN_GRACE_MS),
+            Math.max(answer.at, lastSignAt) + Math.max(MOBILE_MIN_GRACE_MS, answer.took),
+            Math.max(silenceLimit, answer.at + MOBILE_MIN_GRACE_MS),
           );
     const remaining = deadline - (yield* Clock.currentTimeMillis);
     if (remaining <= 0) return;
-    answerTook = yield* Effect.raceFirst(
-      Effect.sleep(remaining).pipe(Effect.as(answerTook)),
-      answerTook === undefined ? answer : Effect.never,
+    answer = yield* Effect.raceFirst(
+      Effect.sleep(remaining).pipe(Effect.as(answer)),
+      answer === undefined ? awaitAnswer : Effect.never,
     );
   }
 });
@@ -468,7 +484,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
     // The first wake counts. Later ones neither extend nor shorten the wait,
     // and do not ask the server again.
-    let wake: { at: number; answer: Effect.Effect<number>; answerTook?: number } | undefined;
+    let wake: { at: number; answer: Effect.Effect<ServerAnswer>; answerTook?: number } | undefined;
     for (;;) {
       let next: SupervisorSignal | undefined;
       if (wake === undefined) {
@@ -490,8 +506,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           Effect.sleep(remaining).pipe(Effect.as(undefined)),
           current.answerTook === undefined
             ? current.answer.pipe(
-                Effect.map((took) => {
-                  current.answerTook = took;
+                Effect.map((answer) => {
+                  current.answerTook = answer.took;
                   return undefined;
                 }),
               )
