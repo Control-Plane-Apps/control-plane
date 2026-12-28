@@ -1390,7 +1390,9 @@ export const make = Effect.gen(function* () {
       );
       const now = Date.parse(yield* nowIso);
       const owners = Option.isSome(remoteStore) ? yield* remoteStore.value.listForStatus : [];
-      for (const row of yield* currentHandoffs(sql, owners, project.id)) {
+      for (const row of yield* currentHandoffs(sql, owners, project.id, {
+        activeOnly: true,
+      })) {
         if (recoveryWake(row, now, minutes)?.id === delivery.messageId)
           return yield* pendingInterruption(sql, row);
       }
