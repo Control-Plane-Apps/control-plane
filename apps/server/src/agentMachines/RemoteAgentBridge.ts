@@ -998,7 +998,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
    * tried again on the next pass, and a refused report goes to the coordinator once.
    */
   const reportUnconfirmedStart = Effect.fn("RemoteAgentBridge.reportUnconfirmedStart")(
-    function* (record: RemoteAgentRecord, waitMs = PENDING_LIMIT_MS) {
+    function* (record: RemoteAgentRecord, waitMs: number) {
       const since = record.startUnconfirmedAt;
       if (since === undefined || (yield* nowMs) - toMs(since) < waitMs) return;
       const route = yield* resolveRecipient(record, record.creatorThreadId, false, true);
@@ -1859,7 +1859,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           held.unreachableSince &&
           now - toMs(held.unreachableSince) >= REMOTE_AGENT_OUTAGE_GRACE_MS
         )
-          yield* reportUnconfirmedStart(held);
+          yield* reportUnconfirmedStart(held, PENDING_LIMIT_MS);
       }
       return;
     }
@@ -1945,7 +1945,10 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             : null;
         if (recovered === null || recovered === "unread") {
           // The first message may be there. Give a failed read longer to succeed.
-          yield* reportUnconfirmedStart(record, recovered ? UNVERIFIED_RELEASE_MS : undefined);
+          yield* reportUnconfirmedStart(
+            record,
+            recovered ? UNVERIFIED_RELEASE_MS : PENDING_LIMIT_MS,
+          );
           continue;
         }
         record = recovered;
