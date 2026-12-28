@@ -488,6 +488,65 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
       return { threadId: local.id, route: `${route} "${row.title}"` };
     });
 
+  /** Without an error, the session waits for the message that was just sent again. */
+  const setSession = Effect.fnUntraced(function* (
+    row: WaitingRow,
+    lastError: string | null,
+    waiting: "starting" | "ready" = "starting",
+  ) {
+    const { threadId } = row;
+    const createdAt = yield* nowIso;
+    yield* engine.dispatch({
+      type: "thread.session.set",
+      commandId: CommandId.make(
+        `${lastError === null ? "cp-waiting-starting" : "cp-waiting-session"}:${row.sequence}`,
+      ),
+      threadId,
+      session: {
+        threadId,
+        status: lastError === null ? waiting : "error",
+        providerName: row.providerName,
+        ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
+        runtimeMode: row.runtimeMode ?? "full-access",
+        activeTurnId: null,
+        lastError,
+        updatedAt: createdAt,
+      },
+      createdAt,
+    });
+  });
+
+  /** Whether a home on another machine sent this, and so waits for its outcome there. */
+  const isFromHome = (row: WaitingRow, sender: OrchestrationAgentMessageSource | null) =>
+    sender === null || !/^cp-(remote-send|agent-message):/.test(row.messageId)
+      ? Effect.succeed(false)
+      : sql`SELECT 1 FROM projection_threads WHERE thread_id = ${sender.threadId ?? null}`.pipe(
+          Effect.map((here) => here.length === 0),
+        );
+
+  /**
+   * Whether the thread is idle and stays so. A turn that runs, resumes or came later
+   * tells the home as well, and so does a message that is about to be sent.
+   */
+  const staysIdle = (row: WaitingRow) =>
+    sql`
+      SELECT 1 FROM projection_threads t
+      LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id
+      WHERE t.thread_id = ${row.threadId} AND t.archived_at IS NULL AND t.settled_at IS NULL
+        AND COALESCE(s.status, 'idle') IN ('idle', 'ready') AND s.active_turn_id IS NULL
+        AND NOT EXISTS (${preparedTurn(sql, sql`t.thread_id`)})
+        AND NOT EXISTS (
+          SELECT 1 FROM waiting_turn_starts w
+          WHERE w.thread_id = t.thread_id AND w.message_id <> ${row.messageId}
+            AND w.handed_over_at IS NULL
+            AND w.last_sequence >= (SELECT MAX(sequence) FROM orchestration_events))`.pipe(
+      Effect.flatMap((idle) =>
+        idle.length === 0
+          ? Effect.succeed(false)
+          : Effect.map(isOvertaken(sql, row), (overtaken) => !overtaken),
+      ),
+    );
+
   /**
    * Records the one outcome. That removes the row in its own commit, so it comes
    * last. Every id is fixed, so a restart in between repeats nothing.
@@ -552,6 +611,10 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
           summary,
           payload: { messageId: row.messageId, requestId: row.messageId, detail },
         });
+      const fromHome = yield* isFromHome(row, sender);
+      // A home reads a failed start from the session. This comes first, because the
+      // failure removes the row that a restart would go by.
+      if (fromHome && (yield* staysIdle(row))) yield* setSession(row, detail);
       yield* append({
         id: `cp-waiting-failed:${row.sequence}`,
         threadId: row.threadId,
@@ -561,6 +624,11 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
           requestId: row.messageId,
           detail,
           ...(row.unanswered ? { unanswered: true } : {}),
+          // An older home believes a failed start of an agent with a required model only
+          // with this. It passes on the detail, which says if the message may have arrived.
+          ...(fromHome && !row.unanswered && sender?.requiredModel
+            ? { refusedBeforeSend: true }
+            : {}),
           // Bars the automatic second attempt that a failed result otherwise gets.
           ...(unconfirmed && row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)
             ? { resultDelivery: "uncertain" }
@@ -611,7 +679,16 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
         ),
       );
 
-  return { nowIso, append, report, getMessage, mayHaveBeenSent, reportUnconfirmed, isolated };
+  return {
+    nowIso,
+    append,
+    setSession,
+    report,
+    getMessage,
+    mayHaveBeenSent,
+    reportUnconfirmed,
+    isolated,
+  };
 };
 
 /**
@@ -659,8 +736,16 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
   },
 ) {
   const { sql, engine, deferred } = deps;
-  const { nowIso, append, report, getMessage, mayHaveBeenSent, reportUnconfirmed, isolated } =
-    makeRecovery(deps);
+  const {
+    nowIso,
+    append,
+    setSession,
+    report,
+    getMessage,
+    mayHaveBeenSent,
+    reportUnconfirmed,
+    isolated,
+  } = makeRecovery(deps);
   const settled = new Set<ThreadId>();
 
   /** Why a message that was never sent must not be sent now, or null. */
@@ -700,34 +785,6 @@ export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* 
     return (yield* deps.obsolete({ threadId, messageId, source, text }))
       ? "Its sender no longer manages this agent."
       : null;
-  });
-
-  /** Without an error, the session waits for the message that was just sent again. */
-  const setSession = Effect.fnUntraced(function* (
-    row: WaitingRow,
-    lastError: string | null,
-    waiting: "starting" | "ready" = "starting",
-  ) {
-    const { threadId } = row;
-    const createdAt = yield* nowIso;
-    yield* engine.dispatch({
-      type: "thread.session.set",
-      commandId: CommandId.make(
-        `${lastError === null ? "cp-waiting-starting" : "cp-waiting-session"}:${row.sequence}`,
-      ),
-      threadId,
-      session: {
-        threadId,
-        status: lastError === null ? waiting : "error",
-        providerName: row.providerName,
-        ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
-        runtimeMode: row.runtimeMode ?? "full-access",
-        activeTurnId: null,
-        lastError,
-        updatedAt: createdAt,
-      },
-      createdAt,
-    });
   });
 
   const recover = Effect.fnUntraced(function* (row: WaitingRow) {
