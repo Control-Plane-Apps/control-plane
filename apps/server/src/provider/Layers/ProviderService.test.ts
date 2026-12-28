@@ -3696,6 +3696,7 @@ resending.layer("ProviderServiceLive messages prepared again", (it) => {
     "an answer to one turn",
     "a stop",
     "an interrupt",
+    "an interrupt that names a turn",
     "lost authority",
     "a session that is gone",
   ] as const)
@@ -3721,6 +3722,8 @@ resending.layer("ProviderServiceLive messages prepared again", (it) => {
         yield* refused;
         if (reason === "a stop") yield* provider.stopSession({ threadId });
         if (reason === "an interrupt") yield* provider.interruptTurn({ threadId });
+        if (reason === "an interrupt that names a turn")
+          yield* provider.interruptTurn({ threadId }, { olderTurn: true });
         if (reason === "a session that is gone") yield* claude.stopSession(threadId);
         authorized = reason !== "lost authority";
         yield* advanceTestClock(10_000);
@@ -3728,15 +3731,75 @@ resending.layer("ProviderServiceLive messages prepared again", (it) => {
         assert.deepEqual(texts(), ["work"]);
         assert.equal(
           failure._tag === "ProviderValidationError" && failure.stoppedWhileStarting === true,
-          reason === "a stop" || reason === "an interrupt",
+          reason === "a stop" || reason.startsWith("an interrupt"),
         );
         if (reason === "a session that is gone") {
-          assert.include(failure.message, "No work was sent.");
+          assert.include(failure.message, "The session ended before this message was sent.");
+          assert.notProperty(failure, "superseded");
           assert.equal(
             claude.startSession.mock.calls.filter(([i]) => i.threadId === threadId).length,
             1,
           );
         }
+      }),
+    );
+
+  const restart = (provider: ProviderService.ProviderService["Service"], threadId: ThreadId) =>
+    provider.startSession(threadId, {
+      provider: CLAUDE_AGENT_DRIVER,
+      providerInstanceId: claudeAgentInstanceId,
+      threadId,
+      runtimeMode: "full-access",
+    });
+
+  it.effect("fails a message at once when its session ended, also if a new one has started", () =>
+    Effect.gen(function* () {
+      const { provider, threadId } = yield* start("next-session");
+      const refused = refuseNext();
+      const old = yield* provider
+        .sendTurn({ threadId, input: "old" })
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* refused;
+      yield* claude.stopSession(threadId);
+      yield* restart(provider, threadId);
+      claude.updateSession(threadId, (session) => ({
+        ...session,
+        createdAt: "2026-01-01T00:00:01.000Z",
+      }));
+      const fresh = yield* provider
+        .sendTurn({ threadId, input: "new" })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* advanceTestClock(25);
+      assert.include((yield* Fiber.join(old)).message, "The session ended before");
+      yield* Fiber.join(fresh);
+      assert.deepEqual(texts(), ["old", "new"]);
+    }),
+  );
+
+  for (const stop of ["session stop", "Stop button"] as const)
+    it.effect(`a ${stop} ends the messages behind a send that hangs and frees the thread`, () =>
+      Effect.gen(function* () {
+        const { provider, threadId } = yield* start(`hung-${stop.replace(" ", "-")}`);
+        const entered = yield* Deferred.make<void>();
+        claude.sendTurn.mockImplementationOnce(() =>
+          Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+        );
+        const send = (input: string) => provider.sendTurn({ threadId, input });
+        yield* send("hung").pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(entered);
+        const waiting = yield* send("waiting").pipe(
+          Effect.flip,
+          Effect.forkChild({ startImmediately: true }),
+        );
+        if (stop === "session stop") yield* provider.stopSession({ threadId });
+        else {
+          yield* provider.interruptTurn({ threadId }, { olderTurn: true });
+          yield* claude.stopSession(threadId);
+        }
+        assert.include(yield* Fiber.join(waiting), { stoppedWhileStarting: true });
+        yield* restart(provider, threadId);
+        yield* send("new");
+        assert.deepEqual(texts(), ["hung", "new"]);
       }),
     );
 });

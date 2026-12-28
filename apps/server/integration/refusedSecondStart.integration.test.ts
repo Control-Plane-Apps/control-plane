@@ -10,6 +10,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnId,
 } from "@cp/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -417,6 +418,105 @@ it.live("a message for another model fails once and leaves the running turn alon
         world.turns().map((turn) => turn.state),
         ["completed", "completed"],
       );
+    }),
+  ),
+);
+
+const failureOf = (world: Parameters<Parameters<typeof scenario>[0]>[0], id: string) =>
+  world.harness.waitForDomainEvent(
+    (event) =>
+      event.type === "thread.activity-appended" &&
+      event.payload.activity.kind === "provider.turn.start.failed" &&
+      (event.payload.activity.payload as { requestId?: string }).requestId === id,
+    5_000,
+  );
+
+/** What the Stop button sends: an interrupt that names the turn on screen. */
+const pressStop = (world: Parameters<Parameters<typeof scenario>[0]>[0], turn: string) =>
+  world.harness.engine
+    .dispatch({
+      type: "thread.turn.interrupt",
+      commandId: CommandId.make("stop"),
+      threadId: THREAD_ID,
+      turnId: TurnId.make(turn),
+      createdAt: AT,
+    })
+    .pipe(Effect.orDie);
+
+for (const moment of ["while the turn runs", "just after the turn ended"] as const)
+  it.live(`the Stop button ${moment} ends every message on its way, not a later one`, () =>
+    scenario((world) =>
+      Effect.gen(function* () {
+        const { claude, release, endFirst } = yield* holdSecond(world, "user");
+        yield* world.send("third", "agent");
+        const turn = world.session().activeTurn!;
+        if (moment === "just after the turn ended") {
+          endFirst();
+          yield* until("the turn to end", () => world.session().status === "ready");
+          release();
+        }
+        yield* pressStop(world, turn);
+        yield* world.send("fourth", "user");
+        yield* until("the new session", () => world.processes[1]?.prompts.length === 1);
+        if (moment === "while the turn runs") {
+          yield* failureOf(world, "second");
+          yield* failureOf(world, "third");
+          assert.deepEqual(claude.texts(), ["warm-up", "first"]);
+          for (const failure of world.failures())
+            assert.include(failure.detail, "The agent was stopped before it started");
+        }
+        // Claude may have taken one just before the Stop, but none moves on or counts twice.
+        assert.deepEqual(world.processes[1]!.texts(), ["fourth"]);
+        const outcomes = [...claude.texts(), ...world.failures().map(({ message }) => message)];
+        assert.equal(new Set(outcomes).size, outcomes.length);
+      }),
+    ),
+  );
+
+it.live("messages waiting while a turn hits the usage limit are each handed over once", () =>
+  scenario((world) =>
+    Effect.gen(function* () {
+      const { claude, release } = yield* holdSecond(world, "user");
+      yield* world.send("third", "agent");
+      yield* world.send("fourth", "user");
+      const limit = "Claude usage limit reached.";
+      const hitLimit = (turn: string) => {
+        claude.emit({
+          type: "assistant",
+          uuid: `limit-${turn}`,
+          parent_tool_use_id: null,
+          error: "rate_limit",
+          message: { id: `limit-${turn}`, model: "<synthetic>", content: [] },
+        });
+        claude.emit({
+          type: "result",
+          subtype: "success",
+          is_error: true,
+          terminal_reason: "api_error",
+          uuid: `result-${turn}`,
+          user_message_uuids: [turn],
+        });
+      };
+      const limits = (count: number) =>
+        world.harness.waitForThread(
+          THREAD_ID,
+          (thread) =>
+            thread.activities.filter(
+              ({ kind, payload }) =>
+                kind === "runtime.error" && JSON.stringify(payload).includes(limit),
+            ).length === count,
+          5_000,
+        );
+      hitLimit(String(claude.prompts[1]!.uuid));
+      yield* limits(1);
+      release();
+      yield* until("the last prompt", () => claude.texts().includes("fourth"));
+      // The next turn hits it too, and nothing is sent again.
+      hitLimit(String(claude.prompts[2]!.uuid));
+      yield* limits(2);
+      yield* world.harness.drainProviderRuntime;
+      assert.deepEqual(claude.texts(), ["warm-up", "first", "second", "third", "fourth"]);
+      assert.deepEqual(world.failures(), []);
     }),
   ),
 );
