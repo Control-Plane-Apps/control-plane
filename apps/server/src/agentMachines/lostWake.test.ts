@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
@@ -48,6 +49,12 @@ const settledRecord = (overrides: Partial<RemoteAgentRecord> = {}) =>
 const settledThread = makePeerThread("remote-1", {
   settledAt: SETTLED,
   latestTurn: turn("turn-0"),
+  latestUserMessageAt: TEST_NOW,
+});
+/** Someone woke it on its own machine, so a lookup there can prove a message absent. */
+const awakeThread = makePeerThread("remote-1", {
+  latestTurn: turn("turn-0"),
+  latestUserMessageAt: TEST_NOW,
 });
 const lost = new PeerError({
   kind: "timeout",
@@ -64,6 +71,10 @@ const setup = () => {
     start: (_n: number): "answered" | "never arrives" | "answer lost" => "answered",
     /** Runs while the sender still waits for that answer. */
     meanwhile: Effect.void as Effect.Effect<unknown>,
+    /** The message id that a lookup on the machine proves absent. */
+    uncommitted: undefined as string | undefined,
+    /** How many lists of threads it still answers. */
+    lists: Number.POSITIVE_INFINITY,
   };
   /** As a real machine does through its command receipts: the same id runs once. */
   const run = ({ message }: Turn) => {
@@ -86,6 +97,20 @@ const setup = () => {
   };
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
+    shell: (...args) =>
+      Effect.suspend(() => (link.lists-- > 0 ? peer.service.shell(...args) : Effect.fail(lost))),
+    thread: (...args) =>
+      peer.service
+        .thread(...args)
+        .pipe(
+          Effect.map(
+            Option.map((detail) =>
+              detail.page && link.uncommitted
+                ? { ...detail, page: { ...detail.page, uncommittedDecision: link.uncommitted } }
+                : detail,
+            ),
+          ),
+        ),
     dispatch: (...args) =>
       Effect.gen(function* () {
         const command = args[1];
@@ -171,6 +196,20 @@ type Harness = ReturnType<typeof setup>;
 const saved = Effect.gen(function* () {
   return Option.getOrThrow(yield* (yield* RemoteAgentStore).get("remote-1"));
 });
+/** The coordinator's turn that gives an instruction. */
+const turnAtHome = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
+    VALUES ('project-1','Acme','/tmp','[]','{"coordinatorThreadId":"coordinator"}',${TEST_NOW},${TEST_NOW})`;
+  yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
+    VALUES ('coordinator','project-1','Acme','{}',${TEST_NOW},${TEST_NOW})`;
+  yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,updated_at)
+    VALUES ('coordinator','ready',${TEST_NOW})`;
+  yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
+    VALUES ('coordinator','turn-one','completed',${TEST_NOW},'[]')`;
+  yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+    VALUES ('one','coordinator','turn-one','info','agent-instruction.claim','','{"target":"remote-1"}',${TEST_NOW})`;
+});
 const seed = (h: Harness, record = settledRecord(), thread = settledThread) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(60_000);
@@ -223,6 +262,20 @@ describe("a wake without an answer", () => {
       expect(h.ran).toHaveLength(1);
       expect(new Set(h.asked).size).toBe(1);
       expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+    }));
+
+  test("runs before a correction that follows it", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h);
+      h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
+      expect(yield* send()).toEqual({ queued: true });
+      expect(yield* send({ text: "Only its first page." })).toEqual({ queued: true });
+      const order = (yield* saved).queuedSends.map((item) => item.messageId);
+      expect(order).toHaveLength(2);
+      expect(order[0]).toBe(h.asked[0]);
+      yield* poll(3);
+      expect(h.ran).toEqual(order);
+      expect(h.pushes()).toHaveLength(2);
     }));
 
   test("waits with one notice while its machine is gone, and goes out when it is back", (h) =>
@@ -303,5 +356,100 @@ describe("a wake without an answer", () => {
         const record = yield* saved;
         expect(record).toMatchObject({ state: "settled", ...change });
         expect(record.queuedSends).toEqual([]);
+      }));
+});
+
+describe("a machine that answers reads but never takes the message", () => {
+  test("ends a wake with one notice after five minutes, and no more attempts", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h);
+      h.link.start = () => "never arrives";
+      yield* send();
+      yield* poll(4);
+      expect(h.pushes()).toEqual([]);
+      yield* poll(3);
+      const tries = h.asked.length;
+      expect(new Set(h.asked).size).toBe(1);
+      expect(h.pushes()).toEqual([expect.stringMatching(/may or may not have arrived/)]);
+      expect((yield* saved).queuedSends).toEqual([]);
+      yield* poll(30);
+      expect(h.asked).toHaveLength(tries);
+      expect(h.pushes()).toHaveLength(1);
+    }));
+
+  test("ends an instruction too, although each check proves it did not arrive", (h) =>
+    Effect.gen(function* () {
+      yield* turnAtHome;
+      yield* seed(h, settledRecord(), awakeThread);
+      const messageId = "cp-remote-send:remote-1:instruction-one";
+      h.link.uncommitted = messageId;
+      h.link.start = () => "never arrives";
+      yield* send({ receiptId: "instruction-one" });
+      yield* poll(12);
+      expect(new Set(h.asked)).toEqual(new Set([messageId]));
+      expect(h.asked.length).toBeGreaterThan(2);
+      expect(h.pushes()).toEqual([expect.stringMatching(/may or may not have arrived/)]);
+      expect((yield* saved).queuedSends).toEqual([]);
+    }));
+
+  test("never says that nothing was sent after an attempt that left no trace", (h) =>
+    Effect.gen(function* () {
+      yield* turnAtHome;
+      yield* seed(h, settledRecord(), awakeThread);
+      const messageId = "cp-remote-send:remote-1:instruction-one";
+      h.link.uncommitted = messageId;
+      h.link.start = () => "never arrives";
+      yield* send({ receiptId: "instruction-one" });
+      yield* poll(0.1);
+      expect((yield* saved).queuedSends).toMatchObject([{ messageId }]);
+      expect((yield* saved).queuedSends[0]!.baselineTurnId).toBeUndefined();
+      // From here on each poll gets its list, and the check before a send gets nothing.
+      for (let step = 0; step < 48; step++) {
+        h.link.lists = 1;
+        yield* poll(0.1);
+      }
+      expect(h.asked).toEqual([messageId]);
+      expect(h.pushes()).toEqual([expect.stringMatching(/may or may not have arrived/)]);
+      expect(h.pushes()[0]).not.toContain("not sent");
+    }));
+
+  test("a message that did arrive is recognised instead of reported as doubtful", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h);
+      h.link.start = () => "answer lost";
+      yield* send();
+      yield* poll(12);
+      expect(h.ran).toHaveLength(1);
+      expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+      expect((yield* saved).queuedSends).toEqual([]);
+    }));
+
+  for (const [name, queuedAt, says, not] of [
+    ["says that nothing was sent", TEST_NOW, "It was not sent.", "may have arrived"],
+    // Before this server started, so it does not know every attempt.
+    ["leaves open", "1969-12-31T00:00:00.000Z", "may or may not have arrived", "not sent"],
+  ] as const)
+    test(`${name} when only the check before the send got no answer, queued ${queuedAt}`, (h) =>
+      Effect.gen(function* () {
+        const waiting: Send = {
+          messageId: "cp-remote-send:remote-1:waiting",
+          text: "Next part",
+          replyTo: COORDINATOR,
+          sender: { id: COORDINATOR, title: "Acme" },
+          queuedAt,
+        };
+        yield* seed(
+          h,
+          makeRecord({
+            queuedSends: [waiting],
+            resumeCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+          }),
+          { ...settledThread, settledAt: null },
+        );
+        h.peer.state.workspaceTimeouts = Number.POSITIVE_INFINITY;
+        yield* poll(8);
+        expect(h.asked).toEqual([]);
+        expect(h.pushes()).toEqual([expect.stringContaining(says)]);
+        expect(h.pushes()[0]).not.toContain(not);
       }));
 });
