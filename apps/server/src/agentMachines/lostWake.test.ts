@@ -1,0 +1,307 @@
+/**
+ * A message to a settled agent whose send got no answer. The real bridge and agent
+ * service over a made-up machine that runs every message id once, on the test clock.
+ */
+import { EventId, ProjectId, ThreadId, type OrchestrationCommand } from "@cp/contracts";
+import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
+import { AgentMachines } from "./AgentMachines.ts";
+import { makeRemoteAgentBridge, RemoteAgentBridge } from "./RemoteAgentBridge.ts";
+import { RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
+import { RemoteAgentStore, type RemoteAgentRecord } from "./RemoteAgentStore.ts";
+import {
+  makeFakePeer,
+  makePeerThread,
+  makeRecord,
+  MemoryRemoteAgentStore,
+  peerProject,
+  TEST_NOW,
+} from "./testFixtures.ts";
+
+const COORDINATOR = ThreadId.make("coordinator");
+const HOME = ProjectId.make("project-1");
+const SETTLED = "1970-01-01T00:00:01.000Z";
+const LATER = "1970-01-01T00:00:02.000Z";
+type Turn = Extract<PeerCommand, { type: "thread.turn.start" }>;
+type Send = RemoteAgentRecord["queuedSends"][number];
+
+const turn = (id: string) => ({
+  turnId: id as never,
+  state: "completed" as const,
+  requestedAt: TEST_NOW,
+  startedAt: TEST_NOW,
+  completedAt: TEST_NOW,
+  assistantMessageId: null,
+});
+const settledRecord = (overrides: Partial<RemoteAgentRecord> = {}) =>
+  makeRecord({ state: "settled", endedAt: SETTLED, ...overrides });
+const settledThread = makePeerThread("remote-1", {
+  settledAt: SETTLED,
+  latestTurn: turn("turn-0"),
+});
+const lost = new PeerError({
+  kind: "timeout",
+  detail: "The linked machine did not answer in time.",
+});
+
+const setup = () => {
+  const peer = makeFakePeer({ agentTurns: true });
+  const appended: OrchestrationCommand[] = [];
+  const asked: string[] = [];
+  const ran: string[] = [];
+  const link = {
+    /** What happens to the nth start: it is `answered`, or its request or its answer is lost. */
+    start: (_n: number): "answered" | "never arrives" | "answer lost" => "answered",
+    /** Runs while the sender still waits for that answer. */
+    meanwhile: Effect.void as Effect.Effect<unknown>,
+  };
+  /** As a real machine does through its command receipts: the same id runs once. */
+  const run = ({ message }: Turn) => {
+    if (ran.includes(message.messageId)) return;
+    ran.push(message.messageId);
+    const latestTurn = turn(`turn-${ran.length}`);
+    peer.threads.set("remote-1", makePeerThread("remote-1", { latestTurn }));
+    peer.details.set("remote-1", {
+      messages: [
+        { ...message, id: message.messageId, streaming: false, turnId: latestTurn.turnId },
+        {
+          id: "reply",
+          role: "assistant",
+          text: "Done.",
+          streaming: false,
+          turnId: latestTurn.turnId,
+        },
+      ] as never,
+    });
+  };
+  const machines = Layer.succeed(AgentMachines, {
+    ...peer.service,
+    dispatch: (...args) =>
+      Effect.gen(function* () {
+        const command = args[1];
+        if (command.type !== "thread.turn.start") return yield* peer.service.dispatch(...args);
+        const outcome = link.start(asked.push(command.message.messageId) - 1);
+        if (outcome !== "never arrives") run(command);
+        yield* link.meanwhile;
+        if (outcome !== "answered") return yield* lost;
+        return { sequence: 1 };
+      }),
+  });
+  const home = Layer.mergeAll(
+    Layer.mock(OrchestrationEngineService)({
+      latestSequence: Effect.sync(() => appended.length),
+      dispatch: (command) =>
+        Effect.sync(() => {
+          const prior = appended.findIndex((item) => item.commandId === command.commandId);
+          return { sequence: prior < 0 ? appended.push(command) : prior + 1 };
+        }),
+      readEvents: (after) => {
+        const command = appended[after];
+        return command?.type !== "thread.message.user.append"
+          ? Stream.empty
+          : Stream.succeed({
+              sequence: after + 1,
+              type: "thread.message-sent" as const,
+              commandId: command.commandId,
+              aggregateId: command.threadId,
+              aggregateKind: "thread" as const,
+              eventId: EventId.make("push-event"),
+              occurredAt: command.createdAt,
+              correlationId: null,
+              causationEventId: null,
+              metadata: { deferredTurn: true },
+              payload: {
+                ...command.message,
+                threadId: command.threadId,
+                role: "user" as const,
+                createdAt: command.createdAt,
+                updatedAt: command.createdAt,
+                streaming: false,
+                turnId: null,
+              },
+            });
+      },
+    }),
+    Layer.mock(ProjectionSnapshotQuery)({
+      getProjectShellById: () =>
+        Effect.succeedSome({
+          ...peerProject,
+          id: HOME,
+          assistant: { coordinatorThreadId: COORDINATOR },
+        }),
+      getThreadShellById: (id) =>
+        Effect.succeed(
+          id === COORDINATOR
+            ? Option.some(makePeerThread(COORDINATOR, { projectId: HOME }))
+            : Option.none(),
+        ),
+    }),
+    Layer.mock(AgentCompletionReactor)({ enqueueProject: () => Effect.void }),
+  );
+  const layer = Layer.effect(RemoteAgentBridge, makeRemoteAgentBridge).pipe(
+    Layer.provideMerge(RemoteAgentsLive),
+    Layer.provideMerge(machines),
+    Layer.provideMerge(MemoryRemoteAgentStore),
+    Layer.provideMerge(home),
+    Layer.provideMerge(SqlitePersistenceMemory),
+  );
+  /** Texts that started or will start the sender's next turn: results and reports. */
+  const pushes = () =>
+    appended.flatMap((command) =>
+      command.type === "thread.message.user.append" ? [command.message.text] : [],
+    );
+  const activities = (kind: string) =>
+    appended.filter(
+      (command) => command.type === "thread.activity.append" && command.activity.kind === kind,
+    );
+  return { peer, link, asked, ran, pushes, activities, layer };
+};
+type Harness = ReturnType<typeof setup>;
+
+const saved = Effect.gen(function* () {
+  return Option.getOrThrow(yield* (yield* RemoteAgentStore).get("remote-1"));
+});
+const seed = (h: Harness, record = settledRecord(), thread = settledThread) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(60_000);
+    h.peer.threads.set("remote-1", thread);
+    yield* (yield* RemoteAgentStore).put(record);
+  });
+const send = (extra: { receiptId?: string; text?: string } = {}) =>
+  Effect.gen(function* () {
+    return yield* (yield* RemoteAgents).send(yield* saved, {
+      text: "Look at the second part.",
+      sender: { id: COORDINATOR, title: "Acme" },
+      replyTo: COORDINATOR,
+      runtimeMode: "approval-required",
+      ...extra,
+    });
+  });
+const poll = (minutes: number) =>
+  Effect.gen(function* () {
+    const bridge = yield* RemoteAgentBridge;
+    for (let at = 0; at < minutes * 60; at += 10) {
+      yield* bridge.pollOnce;
+      yield* TestClock.adjust("10 seconds");
+    }
+  });
+const test = (name: string, body: (h: Harness) => Effect.Effect<void, unknown, any>) =>
+  it.effect(name, () => {
+    const h = setup();
+    return body(h).pipe(Effect.provide(h.layer)) as Effect.Effect<void, unknown>;
+  });
+
+describe("a wake without an answer", () => {
+  test("that arrived is asked about under its id, and its result comes back", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h);
+      h.link.start = (n) => (n === 0 ? "answer lost" : "answered");
+      expect(yield* send()).toEqual({ queued: true });
+      yield* poll(3);
+      expect(h.ran).toHaveLength(1);
+      expect(new Set(h.asked).size).toBe(1);
+      expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+      expect(yield* saved).toMatchObject({ state: "open", endedAt: null, queuedSends: [] });
+    }));
+
+  test("that never arrived is delivered once", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h);
+      h.link.start = (n) => (n < 3 ? "never arrives" : "answered");
+      yield* send();
+      yield* poll(3);
+      expect(h.ran).toHaveLength(1);
+      expect(new Set(h.asked).size).toBe(1);
+      expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+    }));
+
+  test("waits with one notice while its machine is gone, and goes out when it is back", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h);
+      h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
+      yield* send();
+      h.peer.state.reachable = false;
+      yield* poll(40);
+      expect(h.activities("agent.machine.waiting")).toHaveLength(1);
+      expect((yield* saved).waitId).toBeTruthy();
+      expect((yield* saved).queuedSends).toHaveLength(1);
+      expect(h.pushes()).toEqual([]);
+      h.peer.state.reachable = true;
+      yield* poll(3);
+      expect(h.ran).toHaveLength(1);
+    }));
+
+  for (const [name, thread] of [
+    ["is idle again", {}],
+    ["awaits the user", { hasPendingUserInput: true }],
+  ] as const)
+    test(`to an agent that someone woke on its own machine and that ${name}`, (h) =>
+      Effect.gen(function* () {
+        const live = makePeerThread("remote-1", { latestTurn: turn("turn-0"), ...thread });
+        yield* seed(h, settledRecord(), live);
+        h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
+        expect(yield* send()).toEqual({ queued: true });
+        h.peer.threads.set("remote-1", { ...live, hasPendingUserInput: false });
+        yield* poll(3);
+        expect(h.ran).toHaveLength(1);
+        expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+      }));
+
+  test("queued because the settled agent awaits the user goes out after the answer", (h) =>
+    Effect.gen(function* () {
+      yield* seed(h, settledRecord(), { ...settledThread, hasPendingUserInput: true });
+      expect(yield* send()).toEqual({ queued: true });
+      h.peer.threads.set("remote-1", settledThread);
+      yield* poll(3);
+      expect(h.ran).toHaveLength(1);
+      expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
+    }));
+
+  test("replaces what waited through the settle, and says so", (h) =>
+    Effect.gen(function* () {
+      const old: Send = {
+        messageId: "cp-remote-send:remote-1:old",
+        text: "Old work",
+        replyTo: COORDINATOR,
+        sender: { id: COORDINATOR, title: "Acme" },
+        queuedAt: TEST_NOW,
+      };
+      yield* seed(h, settledRecord({ queuedSends: [old] }));
+      h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
+      expect(yield* send()).toEqual({ queued: true, dropped: ["Old work"] });
+      yield* poll(3);
+      expect(h.ran).toHaveLength(1);
+      expect(h.ran).not.toContain(old.messageId);
+      expect(h.activities("agent-send.dropped")).toHaveLength(1);
+    }));
+
+  for (const [name, change] of [
+    ["settles", { state: "settled", endedAt: LATER }],
+    ["archives", { state: "settled", endedAt: LATER, archiveConfirmed: true }],
+    ["stops", { stoppingAt: LATER }],
+  ] as const)
+    test(`does not reopen an agent that the user ${name} meanwhile, and tells the sender`, (h) =>
+      Effect.gen(function* () {
+        yield* seed(h);
+        const store = yield* RemoteAgentStore;
+        h.link.start = () => "never arrives";
+        h.link.meanwhile = store
+          .update("remote-1", (record) => ({ ...record, ...change }))
+          .pipe(Effect.orDie);
+        const error = yield* Effect.flip(send());
+        expect(error).toMatchObject({ detail: expect.stringContaining("did not answer in time") });
+        const record = yield* saved;
+        expect(record).toMatchObject({ state: "settled", ...change });
+        expect(record.queuedSends).toEqual([]);
+      }));
+});
