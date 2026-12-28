@@ -160,6 +160,7 @@ export interface KeyLike extends ModifierKeys {
   readonly repeat: boolean;
   readonly isComposing: boolean;
   readonly keyCode?: number;
+  readonly getModifierState?: (key: "AltGraph") => boolean;
 }
 
 export type KeyPlan =
@@ -212,12 +213,48 @@ export const keyEvent = (event: KeyLike, phase: "down" | "up"): BrowserInputEven
   modifiers: modifierBits(event),
 });
 
+/** What the punctuation keys of a US keyboard give, without and with Shift. */
+const US_PUNCTUATION: Readonly<Record<string, string>> = {
+  Backquote: "`~",
+  Minus: "-_",
+  Equal: "=+",
+  BracketLeft: "[{",
+  BracketRight: "]}",
+  Backslash: "\\|",
+  Semicolon: ";:",
+  Quote: "'\"",
+  Comma: ",<",
+  Period: ".>",
+  Slash: "/?",
+};
+
+/**
+ * Windows and Linux report AltGr as Control and Alt, as in "@" on a German
+ * keyboard. The same two keys with a key's usual character are a shortcut.
+ */
+const isAltGrText = (event: KeyLike): boolean => {
+  if (!event.ctrlKey || !event.altKey || event.metaKey) return false;
+  if ([...event.key].length !== 1) return false;
+  if (event.getModifierState?.("AltGraph")) return true;
+  return (
+    !/^[a-z0-9 ]$/i.test(event.key) &&
+    !(event.shiftKey && event.code.startsWith("Digit")) &&
+    !US_PUNCTUATION[event.code]?.includes(event.key)
+  );
+};
+
 /** What to do with a pressed key. App shortcuts are checked before this. */
 export const planKeyDown = (event: KeyLike, isMac: boolean): KeyPlan => {
   if (event.isComposing || event.keyCode === 229 || event.key === "Dead") {
     return { kind: "compose" };
   }
   if (event.key === "Unidentified") return { kind: "local" };
+  if (!isMac && isAltGrText(event)) {
+    return {
+      kind: "send",
+      events: [{ kind: "text", text: sensitive(event.key), replaceBefore: 0 }],
+    };
+  }
   const primary = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
   const key = event.key.toLowerCase();
   if (primary) {

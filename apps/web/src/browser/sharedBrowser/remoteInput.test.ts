@@ -49,6 +49,26 @@ describe("keys", () => {
     expect(plan(press("Process", { keyCode: 229 }))).toBe("compose");
   });
 
+  it("types what AltGr gives on Windows and Linux, and keeps shortcuts", () => {
+    const altGr = { ctrlKey: true, altKey: true };
+    expect(plan(press("@", { ...altGr, code: "KeyQ" }), false)).toEqual(["text"]);
+    expect(plan(press("€", { ...altGr, code: "KeyE" }), false)).toEqual(["text"]);
+    expect(plan(press("{", { ...altGr, code: "Digit7" }), false)).toEqual(["text"]);
+    expect(plan(press("\\", { ...altGr, code: "Minus" }), false)).toEqual(["text"]);
+    // A letter counts only when the system names the key.
+    const named = { ...altGr, getModifierState: () => true };
+    expect(plan(press("a", named), false)).toEqual(["text"]);
+    // Linux names it without Control and Alt: a plain key.
+    expect(plan(press("@", { code: "KeyQ", getModifierState: () => true }), false)).toEqual([
+      "down @ 0",
+    ]);
+
+    expect(plan(press("k", altGr), false)).toEqual(["down k 3", "up k 3"]);
+    expect(plan(press("/", { ...altGr, code: "Slash" }), false)).toEqual(["down / 3", "up / 3"]);
+    expect(plan(press("Delete", altGr), false)).toEqual(["down Delete 3", "up Delete 3"]);
+    expect(plan(press("@", { ...altGr, code: "KeyQ" }), true)).toEqual(["down @ 3"]);
+  });
+
   it("maps editing keys on a Mac", () => {
     const meta = { metaKey: true };
     expect(plan(press("v", meta))).toBe("compose");
