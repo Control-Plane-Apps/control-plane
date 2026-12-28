@@ -2,6 +2,7 @@
 import * as NodePath from "node:path";
 
 import * as Effect from "effect/Effect";
+import * as Semaphore from "effect/Semaphore";
 
 import { capUtf8 } from "../orchestration/agentProtocol.ts";
 
@@ -276,18 +277,29 @@ export function parseMemoryFile(input: {
 // ---------------------------------------------------------------------------
 // Loading
 
-export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir, io: MemoryIo) {
+/**
+ * Memory files and folders this server reads at once, over every load in
+ * progress. On a busy server each read waits its turn, so reading one by one
+ * adds up every wait, and reading too many holds up the server's other reads.
+ */
+export const MEMORY_READ_CONCURRENCY = 8;
+const readLimit = Semaphore.makeUnsafe(MEMORY_READ_CONCURRENCY).withPermits(1);
+
+const readMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir, io: MemoryIo) {
   const indexPath = NodePath.join(dir.root, dir.indexName);
-  const indexText = yield* io.readFile(indexPath);
-  const archivedIds =
-    dir.archiveDir && io.listFiles
-      ? (yield* io.listFiles(dir.archiveDir))
-          .map((path) => path.replaceAll("\\", "/"))
-          .filter((path) => path.endsWith(".md"))
-          .map((path) => NodePath.posix.basename(path, ".md"))
-      : undefined;
   const topicRoot = dir.topicDir ? NodePath.join(dir.root, dir.topicDir) : dir.root;
-  const listed = io.listFiles ? yield* io.listFiles(topicRoot) : [];
+  const [indexText, archived, listed] = yield* Effect.all(
+    [
+      io.readFile(indexPath),
+      dir.archiveDir && io.listFiles ? io.listFiles(dir.archiveDir) : Effect.succeed(undefined),
+      io.listFiles ? io.listFiles(topicRoot) : Effect.succeed([]),
+    ],
+    { concurrency: "unbounded" },
+  );
+  const archivedIds = archived
+    ?.map((path) => path.replaceAll("\\", "/"))
+    .filter((path) => path.endsWith(".md"))
+    .map((path) => NodePath.posix.basename(path, ".md"));
   const topicFiles = listed
     .map((path) => path.replaceAll("\\", "/"))
     .filter((path) => path.endsWith(".md"))
@@ -307,30 +319,45 @@ export const loadMemoryScope = Effect.fnUntraced(function* (dir: MemoryScopeDir,
       archivedIds,
     } satisfies LoadedMemoryScope;
   }
-  const entries: MemoryEntry[] = [];
-  for (const relativePath of topicFiles) {
-    const text = yield* io.readFile(NodePath.join(dir.root, ...relativePath.split("/")));
-    if (!text.trim()) continue;
-    entries.push(parseMemoryFile({ scope: dir.scope, root: dir.root, relativePath, text }));
-  }
+  // In file order, whichever read finishes first.
+  const entries = yield* Effect.forEach(
+    topicFiles,
+    (relativePath) =>
+      Effect.map(io.readFile(NodePath.join(dir.root, ...relativePath.split("/"))), (text) =>
+        text.trim()
+          ? parseMemoryFile({ scope: dir.scope, root: dir.root, relativePath, text })
+          : null,
+      ),
+    // readLimit wakes every waiting read at each release, so keep that queue short.
+    { concurrency: MEMORY_READ_CONCURRENCY },
+  );
   return {
     dir,
     indexPath,
     indexText,
-    entries,
+    entries: entries.filter(isPresent),
     legacy: false,
     archivedIds,
   } satisfies LoadedMemoryScope;
 });
 
+/** Scopes in the order of `dirs`. Every read goes through the server-wide limit. */
 export const loadMemoryScopes = Effect.fnUntraced(function* (
   dirs: ReadonlyArray<MemoryScopeDir>,
   io: MemoryIo,
 ) {
-  const scopes: LoadedMemoryScope[] = [];
-  for (const dir of dirs) scopes.push(yield* loadMemoryScope(dir, io));
-  return scopes;
+  const { readFile, listFiles } = io;
+  const limited: MemoryIo = {
+    readFile: (path) => readLimit(readFile(path)),
+    listFiles: listFiles && ((dir) => readLimit(listFiles(dir))),
+  };
+  return yield* Effect.forEach(dirs, (dir) => readMemoryScope(dir, limited), {
+    concurrency: "unbounded",
+  });
 });
+
+export const loadMemoryScope = (dir: MemoryScopeDir, io: MemoryIo) =>
+  Effect.map(loadMemoryScopes([dir], io), ([scope]) => scope!);
 
 /**
  * The Ledger wins where it and a Project folder both hold a memory: a folder

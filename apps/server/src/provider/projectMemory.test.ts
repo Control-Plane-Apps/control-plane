@@ -2,11 +2,20 @@
 import * as NodePath from "node:path";
 
 import { it as effectIt } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  ledgerMemoryDirs,
+  type LoadedMemoryScope,
   loadMemoryScope,
+  loadMemoryScopes,
+  type MemoryEntry,
+  type MemoryIo,
+  type MemoryScopeDir,
+  MEMORY_READ_CONCURRENCY,
   MEMORY_LEGACY_BUDGET_BYTES,
   MEMORY_INDEX_BUDGET_BYTES,
   MEMORY_MATCHED_BUDGET_BYTES,
@@ -89,6 +98,191 @@ describe("parseMemoryFile", () => {
       path: NodePath.join(ROOT, "memory", "a", "x.md"),
     });
   });
+});
+
+describe("loadMemoryScopes reading several files at once", () => {
+  /** The loader before it read in parallel: one file at a time, folder after folder. */
+  const loadOneByOne = Effect.fnUntraced(function* (
+    dirs: ReadonlyArray<MemoryScopeDir>,
+    source: Required<MemoryIo>,
+  ) {
+    const scopes: LoadedMemoryScope[] = [];
+    for (const dir of dirs) {
+      const indexPath = NodePath.join(dir.root, dir.indexName);
+      const indexText = yield* source.readFile(indexPath);
+      const archivedIds = dir.archiveDir
+        ? (yield* source.listFiles(dir.archiveDir))
+            .filter((path) => path.endsWith(".md"))
+            .map((path) => NodePath.posix.basename(path, ".md"))
+        : undefined;
+      const topicRoot = dir.topicDir ? NodePath.join(dir.root, dir.topicDir) : dir.root;
+      const topicFiles = (yield* source.listFiles(topicRoot))
+        .filter((path) => path.endsWith(".md"))
+        .filter((path) => !path.split("/").some((part) => part === "archive" || part === "inbox"))
+        .map((path) => (dir.topicDir ? `${dir.topicDir}/${path}` : path))
+        .filter((path) => path !== dir.indexName)
+        .toSorted();
+      const entries: MemoryEntry[] = [];
+      const legacy = topicFiles.length === 0;
+      for (const relativePath of legacy || dir.indexOnly ? [] : topicFiles) {
+        const text = yield* source.readFile(NodePath.join(dir.root, ...relativePath.split("/")));
+        if (!text.trim()) continue;
+        entries.push(parseMemoryFile({ scope: dir.scope, root: dir.root, relativePath, text }));
+      }
+      scopes.push({ dir, indexPath, indexText, entries, legacy, archivedIds });
+    }
+    return scopes;
+  });
+
+  /** Seeded, so a failure repeats. */
+  const randomFrom = (seed: number) => {
+    let state = seed;
+    return (below: number) => {
+      state = (state * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return Math.floor((state / 2_147_483_648) * below);
+    };
+  };
+
+  /** Made-up folders: a Project and two Ledger scopes, any of which may be empty. */
+  const folders = (random: (below: number) => number) => {
+    const files: Record<string, string> = {};
+    const fill = (index: string, topics: string, archive: string) => {
+      const names = Array.from({ length: random(4) === 0 ? 0 : random(40) }, (_, i) => `m-${i}`);
+      if (random(5) > 0)
+        files[index] = `# Rules\nProse ${random(99)}\n${names
+          .map((name) => `- [${name}](${name}.md): about ${name}`)
+          .join("\n")}\n`;
+      for (const name of names) {
+        const folder = ["", "", "decision/", "archive/", "inbox/"][random(5)];
+        files[`${topics}/${folder}${name}.md`] =
+          random(8) === 0
+            ? "  \n"
+            : memoryFile(
+                {
+                  id: name,
+                  description: `about ${name}`,
+                  pinned: String(random(6) === 0),
+                  status: random(6) === 0 ? "superseded" : "current",
+                  supersedes: random(6) === 0 ? `m-${random(40)}` : "[]",
+                },
+                `RULE ${name} ${"text ".repeat(random(200))}`,
+              );
+        if (random(6) === 0) files[`${archive}/${name}.md`] = "old";
+      }
+    };
+    fill("MEMORY.md", "memory", "memory/archive");
+    fill("ledger/global/INDEX.md", "ledger/global", "ledger/archive/global");
+    fill("ledger/projects/acme/INDEX.md", "ledger/projects/acme", "ledger/archive/projects/acme");
+    const dirs: MemoryScopeDir[] = [
+      { ...projectMemoryDir(ROOT), indexOnly: random(4) === 0 },
+      ...ledgerMemoryDirs(NodePath.join(ROOT, "ledger"), "acme"),
+    ];
+    return { files, dirs };
+  };
+
+  /** Finishes each read after a random number of turns, and counts the reads in progress. */
+  const shuffled = (
+    source: MemoryIo,
+    random: (below: number) => number,
+    reads = { now: 0, most: 0 },
+  ) => {
+    const slow = <A>(read: Effect.Effect<A>) =>
+      Effect.gen(function* () {
+        reads.most = Math.max(reads.most, ++reads.now);
+        for (let turns = random(12); turns > 0; turns--) yield* Effect.yieldNow;
+        reads.now--;
+        return yield* read;
+      });
+    return {
+      reads,
+      readFile: (path: string) => slow(source.readFile(path)),
+      listFiles: (dir: string) => slow(source.listFiles!(dir)),
+    };
+  };
+
+  effectIt.effect("gives the same scopes and text as reading one by one, in any finish order", () =>
+    Effect.gen(function* () {
+      let most = 0;
+      for (let seed = 1; seed <= 60; seed++) {
+        const random = randomFrom(seed);
+        const { files, dirs } = folders(random);
+        const source = io(files);
+        const expected = yield* loadOneByOne(dirs, source);
+        const mixed = shuffled(source, random);
+        const loaded = yield* loadMemoryScopes(dirs, mixed);
+        expect(loaded).toEqual(expected);
+        const task = "about m-3 and m-7";
+        expect(renderMemory({ scopes: loaded, task })).toEqual(
+          renderMemory({ scopes: expected, task }),
+        );
+        expect(mixed.reads.most).toBeLessThanOrEqual(MEMORY_READ_CONCURRENCY);
+        most = Math.max(most, mixed.reads.most);
+      }
+      // The limit is shared by the folders, and it is reached.
+      expect(most).toBe(MEMORY_READ_CONCURRENCY);
+    }),
+  );
+
+  effectIt.effect("shares one limit between loads running at the same time", () =>
+    Effect.gen(function* () {
+      const random = randomFrom(7);
+      const loads = Array.from({ length: 4 }, () => folders(random));
+      const reads = { now: 0, most: 0 };
+      const loaded = yield* Effect.forEach(
+        loads,
+        ({ files, dirs }) => loadMemoryScopes(dirs, shuffled(io(files), random, reads)),
+        { concurrency: "unbounded" },
+      );
+      expect(reads).toEqual({ now: 0, most: MEMORY_READ_CONCURRENCY });
+      for (const [index, { files, dirs }] of loads.entries())
+        expect(loaded[index]).toEqual(yield* loadOneByOne(dirs, io(files)));
+    }),
+  );
+
+  effectIt.effect("an interrupted load gives its reads back", () =>
+    Effect.gen(function* () {
+      const { files, dirs } = folders(randomFrom(7));
+      const source = io(files);
+      const full = yield* Deferred.make<void>();
+      let started = 0;
+      let stuck = 0;
+      const halfway = yield* loadMemoryScopes(dirs, {
+        listFiles: source.listFiles,
+        // The first files load, then every read hangs until the limit is used up.
+        readFile: (path) =>
+          Effect.suspend(() => {
+            if (++started <= 10) return source.readFile(path);
+            return (
+              ++stuck === MEMORY_READ_CONCURRENCY ? Deferred.succeed(full, undefined) : Effect.void
+            ).pipe(Effect.andThen(Effect.never));
+          }),
+      }).pipe(Effect.forkChild);
+      yield* Deferred.await(full);
+      yield* Fiber.interrupt(halfway);
+      expect(stuck).toBe(MEMORY_READ_CONCURRENCY);
+      const after = shuffled(source, randomFrom(8));
+      expect(yield* loadMemoryScopes(dirs, after)).toEqual(yield* loadOneByOne(dirs, source));
+      expect(after.reads).toEqual({ now: 0, most: MEMORY_READ_CONCURRENCY });
+    }),
+  );
+
+  effectIt.effect("skips a file removed between the listing and its read", () =>
+    Effect.gen(function* () {
+      const files: Record<string, string> = {
+        "MEMORY.md": "# Memory",
+        "memory/a.md": memoryFile({ id: "a" }, "A"),
+        "memory/b.md": memoryFile({ id: "b" }, "B"),
+        "memory/c.md": memoryFile({ id: "c" }, "C"),
+      };
+      const source = io(files);
+      const scope = yield* loadMemoryScope(projectMemoryDir(ROOT), {
+        readFile: source.readFile,
+        listFiles: (dir) =>
+          Effect.tap(source.listFiles(dir), () => Effect.sync(() => void delete files["memory/b.md"])),
+      });
+      expect(scope.entries.map((entry) => entry.id)).toEqual(["a", "c"]);
+    }),
+  );
 });
 
 describe("loadMemoryScope and renderMemory", () => {

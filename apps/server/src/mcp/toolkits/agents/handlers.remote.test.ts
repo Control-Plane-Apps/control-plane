@@ -1,4 +1,5 @@
 import { SqlitePersistenceMemory } from "../../../persistence/Layers/Sqlite.ts";
+import { ServerConfig } from "../../../config.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import {
   EnvironmentId,
@@ -23,6 +24,7 @@ import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
 import { CREATE_REFUSED, PeerError } from "../../../agentMachines/AgentMachineClient.ts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -138,7 +140,20 @@ const mini = {
   preference: 50,
 } as const;
 
+const missing = FileSystem.makeNoop({});
+/** The home Project's memory files, by absolute path. */
+const MEMORY_FILES: Record<string, string> = {
+  "/work/acme/MEMORY.md": "# Memory\n- [Kept](memory/kept.md): kept\n",
+  "/work/acme/memory/kept.md": "---\nid: kept\npinned: true\n---\nKEPT RULE",
+  "/work/acme/memory/gone.md": "---\nid: gone\npinned: true\n---\nGONE RULE",
+};
+
 interface HarnessInput {
+  /** Gives the home memory files, and runs before each read of one. */
+  readonly onMemoryRead?: (path: string) => Effect.Effect<void>;
+  readonly memoryFiles?: Record<string, string>;
+  /** Runs before each lookup of a linked agent's record. */
+  readonly onGet?: () => Effect.Effect<void>;
   readonly beforeStartReceipt?: Effect.Effect<void>;
   readonly stopDuringPlan?: boolean;
   readonly onPlan?: () => void;
@@ -303,16 +318,31 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
   );
   const store = Context.get(built, RemoteAgentStore);
   const remote = Context.get(built, RemoteAgents);
-  const reservations: unknown[] = [];
+  const reservations: Array<Parameters<typeof remote.reserve>[0]> = [];
+  const lock = { held: 0, most: 0, entered: 0 };
+  const onMemoryRead = input.onMemoryRead;
+  const memoryFiles = input.memoryFiles ?? MEMORY_FILES;
   const remoteLayer = Layer.mergeAll(
     Layer.succeed(RemoteAgents, {
       ...remote,
+      launching: (effect) =>
+        remote.launching(
+          Effect.acquireUseRelease(
+            Effect.sync(() => {
+              lock.entered++;
+              lock.most = Math.max(lock.most, ++lock.held);
+            }),
+            () => effect,
+            () => Effect.sync(() => void lock.held--),
+          ),
+        ),
       start: (...args) =>
         remote.start(...args).pipe(Effect.tap(() => input.beforeStartReceipt ?? Effect.void)),
       get: (id) =>
-        remote
-          .get(id)
-          .pipe(Effect.map(Option.map((record) => input.changeReceipt?.(record, "get") ?? record))),
+        Effect.suspend(() => input.onGet?.() ?? Effect.void).pipe(
+          Effect.andThen(remote.get(id)),
+          Effect.map(Option.map((record) => input.changeReceipt?.(record, "get") ?? record)),
+        ),
       reserve: (request) => {
         reservations.push(request);
         return input.refuseReservation
@@ -405,8 +435,29 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     }),
     makeProviderRegistryLayer([provider]),
     remoteLayer,
-    ServerSettings.layerTest(),
+    ServerSettings.layerTest({ agentPlacement: input.placement.settings }),
     NodeServices.layer,
+    onMemoryRead
+      ? Layer.mergeAll(
+          Layer.succeed(ServerConfig, { stateDir: "/state" } as ServerConfig["Service"]),
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.andThen(
+                path in memoryFiles ? onMemoryRead(path) : Effect.void,
+                Effect.suspend(() => {
+                  const text = memoryFiles[path];
+                  return text === undefined
+                    ? missing.readFileString(path)
+                    : Effect.succeed(text);
+                }),
+              ),
+            readDirectory: (path) =>
+              path === "/work/acme/memory"
+                ? Effect.succeed(["gone.md", "kept.md"])
+                : missing.readDirectory(path),
+          }),
+        )
+      : Layer.empty,
   );
   const toolkit = yield* AgentsToolkit.pipe(
     Effect.provide(AgentsToolkitHandlers.pipe(Layer.provide(dependencies))),
@@ -441,6 +492,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
     started,
     creates,
     reservations,
+    lock,
     plans: () => plans,
     blocked: Deferred.await(blocked),
     peer,
@@ -2119,6 +2171,283 @@ describe("cp_agent_create admitted launch: Stop, hold and cancellation at a refu
       expect(h.creates).toEqual([{ machineId: "mini", admit: true }]);
       expect(yield* h.records).toEqual([]);
       expect(h.peer.commands).toEqual([]);
+    }),
+  );
+});
+
+describe("cp_agent_create loads the Project context before the launch lock", () => {
+  const INDEX = "/work/acme/MEMORY.md";
+  const busyHome = () => ({
+    ...localCandidate(),
+    ineligibleReason: MEMORY_SHORTAGE,
+    capacity: null,
+  });
+  const twoPeers = () =>
+    placement({ mode: "balanced", machines: { mini, office } }, [
+      busyHome(),
+      miniCandidate(0),
+      officeCandidate(2),
+    ]);
+
+  it.effect("a slow load does not hold up another launch", () =>
+    Effect.gen(function* () {
+      const reading = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let loads = 0;
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: twoPeers(),
+        onMemoryRead: (path) =>
+          path === INDEX && ++loads === 1
+            ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(release)))
+            : Effect.void,
+      });
+      const slow = yield* h.create({ title: "Slow", message: "go" }).pipe(Effect.forkChild);
+      yield* Deferred.await(reading);
+      expect(h.lock.entered).toBe(0);
+      const other = yield* h.create({ title: "Other", message: "go" });
+      expect(other.machineLabel).toBe("Mac Mini");
+      expect((yield* h.records).map((record) => record.title)).toEqual(["Other"]);
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(slow)).machineLabel).toBe("Mac Mini");
+      expect(h.reservations.every((sent) => sent.projectContext?.includes("KEPT RULE"))).toBe(true);
+    }),
+  );
+
+  it.effect("two launches load together, then plan and start one at a time", () =>
+    Effect.gen(function* () {
+      const both = yield* Deferred.make<void>();
+      const home = twoPeers();
+      const candidates = [...home.candidates];
+      let loads = 0;
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: { ...home, candidates },
+        // Neither load finishes until both have started.
+        onMemoryRead: (path) =>
+          path !== INDEX
+            ? Effect.void
+            : ++loads === 2
+              ? Deferred.succeed(both, undefined)
+              : Deferred.await(both),
+        // The first accepted start uses up Mini.
+        beforeStartReceipt: Effect.sync(() => {
+          candidates[1] = miniCandidate(0, MEMORY_SHORTAGE);
+        }),
+      });
+      const results = yield* Effect.all(
+        [
+          h.create({ title: "First", message: "go" }),
+          h.create({ title: "Second", message: "go" }),
+        ],
+        { concurrency: "unbounded" },
+      );
+      expect(results.map((result) => result.machineLabel).toSorted()).toEqual([
+        "Mac Mini",
+        "Office-1",
+      ]);
+      expect(h.lock).toEqual({ held: 0, most: 1, entered: 2 });
+      expect(loads).toBe(2);
+    }),
+  );
+
+  it.effect("still starts when a memory file is removed during the load", () =>
+    Effect.gen(function* () {
+      const memoryFiles = { ...MEMORY_FILES };
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: twoPeers(),
+        memoryFiles,
+        // Listed, then gone by the time it is read.
+        onMemoryRead: () => Effect.sync(() => void delete memoryFiles["/work/acme/memory/gone.md"]),
+      });
+      const result = yield* h.create({ title: "Pricing", message: "go" });
+      expect(result.machineLabel).toBe("Mac Mini");
+      expect(h.reservations[0]!.projectContext).toContain("KEPT RULE");
+      expect(h.reservations[0]!.projectContext).not.toContain("GONE RULE");
+    }),
+  );
+
+  // Each change below lands inside the load: the call passed its first checks
+  // and has not taken the launch lock yet, so only a later check can refuse it.
+  for (const change of ["deleted", "archived", "no longer the coordinator"] as const)
+    it.effect(`starts nothing when the caller is ${change} during the load`, () =>
+      Effect.gen(function* () {
+        let lose: (() => void) | undefined;
+        const project = { ...defaultProject };
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          project,
+          placement: twoPeers(),
+          onMemoryRead: (path) => Effect.sync(() => void (path === INDEX && lose?.())),
+        });
+        const caller = h.threads.get(COORDINATOR_ID)!;
+        const enteredAtChange: number[] = [];
+        lose = () => {
+          enteredAtChange.push(h.lock.entered);
+          if (change === "deleted") h.threads.delete(COORDINATOR_ID);
+          else if (change === "archived")
+            h.threads.set(COORDINATOR_ID, { ...caller, archivedAt: TEST_NOW });
+          else
+            Object.assign(project, { assistant: { coordinatorThreadId: ThreadId.make("next") } });
+        };
+        expect((yield* Effect.flip(h.create({ title: "Pricing", message: "go" })))._tag).toBe(
+          "AgentsUnavailableError",
+        );
+        expect(enteredAtChange).toEqual([0]);
+        expect(h.lock.entered).toBe(1);
+        expect(h.reservations).toEqual([]);
+        expect(yield* h.records).toEqual([]);
+        expect(h.commands).toEqual([]);
+        expect(h.peer.commands).toEqual([]);
+      }),
+    );
+
+  it.effect("starts nothing when every machine is put on hold during the load", () =>
+    Effect.gen(function* () {
+      const home = twoPeers();
+      const candidates = [...home.candidates];
+      const plansAtChange: number[] = [];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: { ...home, candidates },
+        onMemoryRead: (path) =>
+          Effect.sync(() => {
+            if (path !== INDEX) return;
+            plansAtChange.push(h.plans());
+            candidates[1] = miniCandidate(0, "capacity controller: hold");
+            candidates[2] = { ...candidates[1], id: "office", label: "Office-1" };
+          }),
+      });
+      yield* Effect.flip(h.create({ title: "Pricing", message: "go" }));
+      expect(plansAtChange).toEqual([0]);
+      expect(yield* h.records).toEqual([]);
+      expect(h.commands).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("starts nothing when the call is cancelled during the load", () =>
+    Effect.gen(function* () {
+      const reading = yield* Deferred.make<void>();
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: twoPeers(),
+        onMemoryRead: (path) =>
+          path === INDEX
+            ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Effect.never))
+            : Effect.void,
+      });
+      const fiber = yield* h.create({ title: "Pricing", message: "go" }).pipe(Effect.forkChild);
+      yield* Deferred.await(reading);
+      yield* Fiber.interrupt(fiber);
+      expect(h.lock.entered).toBe(0);
+      expect(yield* h.records).toEqual([]);
+      expect(h.peer.commands).toEqual([]);
+    }),
+  );
+
+  it.effect("a failed look at the request before the lock leaves the launch to the lock", () =>
+    Effect.gen(function* () {
+      let looks = 0;
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: twoPeers(),
+        onMemoryRead: () => Effect.void,
+        onGet: () => (++looks === 1 ? Effect.die("store busy") : Effect.void),
+      });
+      const request = { title: "Pricing", message: "go", clientRequestId: "busy" };
+      expect((yield* h.create(request)).machineLabel).toBe("Mac Mini");
+      expect(h.reservations[0]!.projectContext).toContain("KEPT RULE");
+      // A conflict still reports itself, with or without the early look.
+      for (const from of [0, 1]) {
+        looks = from;
+        expect((yield* Effect.flip(h.create({ ...request, title: "Other" })))._tag).toBe(
+          "ClientRequestIdConflictError",
+        );
+      }
+    }),
+  );
+
+  for (const change of ["Stop", "hold"] as const)
+    it.effect(`a ${change} on the pending request during the load refuses its retry`, () =>
+      Effect.gen(function* () {
+        let onLoad: Effect.Effect<void> = Effect.void;
+        const h = yield* makeHarness({
+          caller: COORDINATOR_ID,
+          peerHold: true,
+          placement: twoPeers(),
+          onMemoryRead: (path) => (path === INDEX ? Effect.suspend(() => onLoad) : Effect.void),
+        });
+        const request = {
+          title: "Pricing",
+          message: "go",
+          machine: "mini",
+          clientRequestId: "held",
+        };
+        yield* Effect.flip(h.create(request));
+        expect(h.attempts).toHaveLength(1);
+        const [record] = yield* h.records;
+        const enteredAtChange: number[] = [];
+        onLoad = h.store
+          .update(record!.threadId, (current) =>
+            change === "Stop"
+              ? { ...current, stoppingAt: TEST_NOW }
+              : { ...current, waitId: `${current.threadId}:hold` },
+          )
+          .pipe(
+            Effect.andThen(Effect.sync(() => void enteredAtChange.push(h.lock.entered))),
+            Effect.orDie,
+          );
+        const sent = h.peer.commands.length;
+        yield* Effect.flip(h.create(request));
+        // Only the first call had taken the lock when the change landed.
+        expect(enteredAtChange).toEqual([1]);
+        expect(h.lock.entered).toBe(2);
+        expect(h.attempts).toHaveLength(1);
+        expect(h.peer.commands).toHaveLength(sent);
+        expect(h.commands).toEqual([]);
+      }),
+    );
+
+  it.effect("loads once when the first peer refuses and another takes the agent", () =>
+    Effect.gen(function* () {
+      let loads = 0;
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        admitCreate: (id) => (id === "mini" ? MEMORY_SHORTAGE : undefined),
+        placement: twoPeers(),
+        onMemoryRead: (path) => Effect.sync(() => void (path === INDEX && loads++)),
+      });
+      const request = { title: "Pricing", message: "go", clientRequestId: "once" };
+      expect((yield* h.create(request)).machineLabel).toBe("Office-1");
+      expect(loads).toBe(1);
+      // The finished launch has nothing left to send.
+      expect((yield* h.create(request)).machineLabel).toBe("Office-1");
+      expect(loads).toBe(1);
+    }),
+  );
+
+  it.effect("loads nothing for an agent that stays on this machine", () =>
+    Effect.gen(function* () {
+      let loads = 0;
+      const local = { mode: "local" as const, machines: { mini } };
+      const candidates = [localCandidate(), miniCandidate()];
+      const onMemoryRead = () => Effect.sync(() => void loads++);
+      const byDefault = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement(local, candidates),
+        onMemoryRead,
+      });
+      yield* byDefault.create({ title: "Default", message: "go" });
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ ...local, mode: "balanced" }, candidates),
+        onMemoryRead,
+      });
+      yield* h.create({ title: "Named", message: "go", machine: "local" });
+      yield* h.create({ title: "Pinned", message: "go", standing: true });
+      expect(loads).toBe(0);
     }),
   );
 });

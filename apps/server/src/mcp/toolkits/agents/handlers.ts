@@ -71,6 +71,7 @@ import { ProjectionThreadMessageRepository } from "../../../persistence/Services
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
 import { makePlacedAgentContextLoader } from "../../../provider/placedAgentContext.ts";
 import * as ProviderRegistry from "../../../provider/Services/ProviderRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import {
   agentRefCandidates,
@@ -167,6 +168,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
   const taskHandlers = yield* makeTaskHandlers;
   const remote = yield* RemoteAgents;
   const placedAgentContext = yield* makePlacedAgentContextLoader;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const randomUuid = crypto.randomUUIDv4.pipe(Effect.orDie);
@@ -570,6 +572,40 @@ export const makeAgentHandlers = Effect.gen(function* () {
           let replayLocal = false;
           let replayRemote = false;
           let recoveredStart: RemoteAgentRecord | null = null;
+          let projectContext: { readonly text: string | undefined } | undefined;
+          // The other machine's Project is a bare checkout: ship this one's context.
+          const ensureProjectContext = Effect.gen(function* () {
+            projectContext ??= {
+              text: yield* placedAgentContext({
+                ...(role === "manager" ? { manager: true as const } : {}),
+                project,
+                threadId,
+                title: input.title,
+                message: input.message,
+                homeLabel: yield* remote.homeLabel,
+              }),
+            };
+          });
+          const awaitsFirstMessage = (record: RemoteAgentRecord) =>
+            record.state === "pending" &&
+            !record.firstMessageAccepted &&
+            !record.stoppingAt &&
+            !record.waitId;
+          /**
+           * Whether this create can send a first message to a linked machine. A
+           * guess for loading the context early: the launch below decides.
+           */
+          const mayStartLinked = Effect.gen(function* () {
+            if (role === "standing") return false;
+            if (input.clientRequestId !== undefined) {
+              const linked = yield* remote.get(threadId);
+              if (Option.isSome(linked)) return awaitsFirstMessage(linked.value);
+              if (Option.isSome(yield* snapshots.getThreadShellById(threadId))) return false;
+            }
+            if (input.machine !== undefined)
+              return input.machine.trim().toLowerCase() !== LOCAL_AGENT_MACHINE;
+            return (yield* serverSettings.getSettings).agentPlacement.mode !== "local";
+          });
 
           const createLocal = (note: string | undefined) =>
             createLock
@@ -880,15 +916,6 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 caller.runtimeMode,
               );
               const createdAt = yield* nowIso;
-              // The other machine's Project is a bare checkout: ship this one's context.
-              const projectContext = yield* placedAgentContext({
-                ...(role === "manager" ? { manager: true as const } : {}),
-                project,
-                threadId,
-                title: input.title,
-                message: input.message,
-                homeLabel,
-              });
               const request = {
                 ...(role === "manager" ? { manager: true as const } : {}),
                 machineId: target.machineId,
@@ -910,7 +937,7 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 title: input.title,
                 message: input.message,
                 assignmentContext: input.assignmentContext,
-                ...(projectContext ? { projectContext } : {}),
+                ...(projectContext?.text ? { projectContext: projectContext.text } : {}),
                 runtimeMode,
                 baseModel: project.defaultModelSelection ?? coordinator.modelSelection,
                 requestedModel: input.model,
@@ -993,6 +1020,14 @@ export const makeAgentHandlers = Effect.gen(function* () {
               };
             });
 
+          // Reads every memory file, so not under the launch lock. Everything that
+          // allows or refuses this launch is still checked there, after the reads,
+          // so a failure here only means the context loads there instead.
+          yield* mayStartLinked.pipe(
+            Effect.flatMap((may) => (may ? ensureProjectContext : Effect.void)),
+            Effect.catchCause(() => Effect.void),
+          );
+
           // Plan and start under one launch decision: the next plan reads capacity only
           // after this start was accepted or refused.
           return yield* remote.launching(
@@ -1009,10 +1044,13 @@ export const makeAgentHandlers = Effect.gen(function* () {
                       detail: "The original linked destination is no longer available.",
                     });
                   if (!matchesRemoteReceipt(record.value)) return yield* roleConflict();
+                  if (awaitsFirstMessage(record.value)) yield* ensureProjectContext;
                   return yield* createRemote(record.value).pipe(
                     Effect.catchTag("RemoteAgentError", (error) => Effect.fail(toolFailed(error))),
                   );
                 }
+                // Already loaded unless the settings or the record changed since.
+                yield* ensureProjectContext;
                 const automatic = input.machine === undefined && namedWait === undefined;
                 const outcome = yield* createRemote({ ...routed, automatic }).pipe(
                   Effect.map((result) => ({
