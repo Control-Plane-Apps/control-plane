@@ -2,6 +2,7 @@ import { withRelayClientTracing } from "@cp/shared/relayTracing";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -41,9 +42,21 @@ const STABLE_SESSION_FIRST_RETRY_DELAY_MS = 2_000;
 const CONNECTION_ESTABLISHMENT_TIMEOUT = "30 seconds";
 const CONNECTION_PROBE_TIMEOUT = "25 seconds";
 // Mobile OSes routinely freeze sockets while backgrounded without delivering a
-// close event. A live socket answers a probe in well under 2 s even on poor
-// cellular; waiting longer stalls foreground resume on a dead transport.
-const MOBILE_CONNECTION_PROBE_TIMEOUT = "2 seconds";
+// close event. Silence alone does not tell a dead socket from a slow link or a
+// busy server, so after this long the server is also asked over plain HTTP.
+// Asking at once closed a working socket on a lossy link: the answer overtook a
+// health check that was waiting for lost packets.
+const MOBILE_ASK_SERVER_AFTER_MS = 2_000;
+// Once the server has answered there, the socket gets as long as that answer
+// took, and at least this long so one lost packet does not decide.
+const MOBILE_MIN_GRACE_MS = 2_000;
+// Silence on both paths, or during a connection setup the user came back to,
+// means a stalled server or no route. Long enough to sit out a 12 s stall.
+const MOBILE_SILENCE_LIMIT_MS = 15_000;
+// A list is one large frame that holds back everything behind it, and only
+// shows once it is complete. An answer over HTTP then says nothing about the
+// socket.
+const MOBILE_LIST_LIMIT_MS = 30_000;
 // A foreground wake on desktop or web skips the health check when the socket
 // has delivered a frame this recently: the transport is evidently alive.
 const WAKE_PROBE_RECENT_FRAME_MS = 10_000;
@@ -224,6 +237,62 @@ export class EnvironmentSupervisor extends Context.Service<
   }
 >()("@cp/client-runtime/connection/supervisor/EnvironmentSupervisor") {}
 
+interface ServerAnswer {
+  readonly at: number;
+  readonly took: number;
+}
+
+const timeServerAnswer = Effect.fnUntraced(function* (
+  ask: Effect.Effect<void, ConnectionAttemptError>,
+) {
+  const askedAt = yield* Clock.currentTimeMillis;
+  yield* ask;
+  const at = yield* Clock.currentTimeMillis;
+  return { at, took: at - askedAt } satisfies ServerAnswer;
+});
+
+/**
+ * Fails once a silent mobile socket has to be given up. Race it with the
+ * session's probe, whose answer is what proves the socket works. A frame only
+ * moves the deadline: it may have been waiting on the phone since before the
+ * socket died.
+ */
+const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
+  session: RpcSession.RpcSession,
+  askServer: Effect.Effect<void, ConnectionAttemptError>,
+) {
+  const startedAt = yield* Clock.currentTimeMillis;
+  yield* Effect.sleep(MOBILE_ASK_SERVER_AFTER_MS);
+  // No answer decides nothing: the silence limit covers it.
+  const firstAnswer = yield* Deferred.make<ServerAnswer>();
+  yield* timeServerAnswer(askServer).pipe(
+    Effect.flatMap((first) => Deferred.succeed(firstAnswer, first)),
+    Effect.ignore,
+    Effect.forkChild,
+  );
+  let answer: ServerAnswer | undefined;
+  for (;;) {
+    const lastInboundAt = yield* session.lastInboundAt ?? Effect.succeed(null);
+    const lastSignAt = Math.max(startedAt, lastInboundAt ?? startedAt);
+    const loadingList = yield* session.loadingList ?? Effect.succeed(false);
+    const silenceLimit = lastSignAt + MOBILE_SILENCE_LIMIT_MS;
+    const deadline = loadingList
+      ? lastSignAt + MOBILE_LIST_LIMIT_MS
+      : answer === undefined
+        ? silenceLimit
+        : Math.min(
+            Math.max(answer.at, lastSignAt) + Math.max(MOBILE_MIN_GRACE_MS, answer.took),
+            Math.max(silenceLimit, answer.at + MOBILE_MIN_GRACE_MS),
+          );
+    const remaining = deadline - (yield* Clock.currentTimeMillis);
+    if (remaining <= 0) return;
+    answer = yield* Effect.raceFirst(
+      Effect.sleep(remaining).pipe(Effect.as(answer)),
+      answer === undefined ? Deferred.await(firstAnswer) : Effect.never,
+    );
+  }
+});
+
 export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   entry: ConnectionCatalogEntry,
   options?: EnvironmentSupervisorOptions,
@@ -259,6 +328,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   // Set while a mobile wake probe is in flight so a dead socket that closes
   // immediately upon probe write also gets the immediate reconnect fast-path.
   const activeMobileWakeProbe = yield* Ref.make(false);
+  // When the current attempt last reached a new setup stage, and when its new
+  // socket last received a frame.
+  const setupStageAt = yield* Ref.make(0);
+  const setupInboundAt = yield* Ref.make<Effect.Effect<number | null>>(Effect.succeed(null));
   const state = yield* SubscriptionRef.make<SupervisorConnectionState>(
     !initialIntent.desired
       ? availableState(initialIntent, 0)
@@ -308,7 +381,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     lastFailure: ConnectionAttemptError | null,
     progress: ConnectionDriver.ConnectionDriverProgress,
   ) {
+    yield* Ref.set(setupStageAt, yield* Clock.currentTimeMillis);
     if ("prepared" in progress) {
+      yield* Ref.set(setupInboundAt, progress.lastInboundAt ?? Effect.succeed(null));
       yield* SubscriptionRef.set(prepared, Option.some(progress.prepared));
     }
     yield* setState(
@@ -394,11 +469,29 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     );
   });
 
+  const askServer = SubscriptionRef.get(prepared).pipe(
+    Effect.flatMap((current) =>
+      Option.isSome(current) && driver.askServer !== undefined
+        ? driver.askServer(entry, current.value)
+        : Effect.never,
+    ),
+  );
+
+  const lastSetupProgressAt = Effect.gen(function* () {
+    const inboundAt = yield* Effect.flatten(Ref.get(setupInboundAt));
+    return Math.max(yield* Ref.get(setupStageAt), inboundAt ?? 0);
+  });
+
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
-    const retryAt = (yield* Clock.currentTimeMillis) + 3_000;
-    let mobileWake = false;
+    // The first wake counts. Later ones neither extend nor shorten the wait.
+    let wokenAt: number | undefined;
     for (;;) {
-      const remaining = mobileWake ? retryAt - (yield* Clock.currentTimeMillis) : undefined;
+      const remaining =
+        wokenAt === undefined
+          ? undefined
+          : Math.max(wokenAt, yield* lastSetupProgressAt) +
+            MOBILE_SILENCE_LIMIT_MS -
+            (yield* Clock.currentTimeMillis);
       if (remaining !== undefined && remaining <= 0) return true;
       const next =
         remaining === undefined
@@ -407,7 +500,8 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
               Effect.timeoutOption(remaining),
               Effect.map(Option.getOrUndefined),
             );
-      if (next === undefined) return true;
+      // Progress may have moved the deadline meanwhile.
+      if (next === undefined) continue;
       switch (next._tag) {
         case "DisconnectRequested":
         case "RetryRequested":
@@ -420,14 +514,14 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
         case "ConnectRequested":
           break;
         case "Wakeup":
-          // Resume can arrive while an old handshake is stuck. Give fresh
-          // attempts a chance, but do not wait out the entire 30 s timeout.
+          // Resume can arrive while an old handshake is stuck. Let one that
+          // still advances finish, but do not wait out the entire 30 s timeout.
           if (next.reason === "application-active-reconnect") return true;
           if (
             next.reason === "application-active-probe" ||
             next.reason === "network-path-changed"
           ) {
-            mobileWake = true;
+            wokenAt ??= yield* Clock.currentTimeMillis;
           }
           if (next.reason === "credentials-changed" && target._tag === "RelayConnectionTarget") {
             yield* logManagedRelayAccountChange;
@@ -485,21 +579,22 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             if (isMobileWakeProbe) {
               yield* Ref.set(activeMobileWakeProbe, true);
             }
-            const probe = yield* lease.session.probe.pipe(
-              Effect.timeoutOrElse({
-                duration: isMobileWakeProbe
-                  ? MOBILE_CONNECTION_PROBE_TIMEOUT
-                  : CONNECTION_PROBE_TIMEOUT,
-                orElse: () =>
+            const probe = yield* Effect.raceFirst(
+              lease.session.probe,
+              (isMobileWakeProbe
+                ? giveUpOnSilentMobileSocket(lease.session, askServer)
+                : Effect.sleep(CONNECTION_PROBE_TIMEOUT)
+              ).pipe(
+                Effect.andThen(
                   Effect.fail(
                     new ConnectionTransientError({
                       reason: "timeout",
                       detail: `${target.label} did not respond to a connection health check.`,
                     }),
                   ),
-              }),
-              Effect.forkChild,
-            );
+                ),
+              ),
+            ).pipe(Effect.forkChild);
             for (;;) {
               const probeEvent = yield* Effect.raceFirst(
                 Fiber.await(probe).pipe(

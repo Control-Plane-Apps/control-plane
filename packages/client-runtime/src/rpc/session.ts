@@ -1,4 +1,5 @@
 import {
+  ORCHESTRATION_WS_METHODS,
   type ServerConfig,
   type ServerConfigStreamEvent,
   WsSubscribeServerConfigRpc,
@@ -45,6 +46,12 @@ import { environmentMismatchError } from "../connection/errors.ts";
 
 const SOCKET_OPEN_TIMEOUT = "15 seconds";
 
+/** Requests whose first answer can be a whole list or conversation in one frame. */
+const LIST_METHODS: ReadonlySet<string> = new Set([
+  ORCHESTRATION_WS_METHODS.subscribeShell,
+  ORCHESTRATION_WS_METHODS.subscribeThread,
+]);
+
 export interface RpcSession {
   readonly client: WsRpcProtocolClient;
   readonly initialConfig: Effect.Effect<ServerConfig, ConnectionAttemptError>;
@@ -65,6 +72,11 @@ export interface RpcSession {
    * before it opens. Optional so test doubles can omit it.
    */
   readonly lastInboundAt?: Effect.Effect<number | null>;
+  /**
+   * True while a list or conversation was requested on this socket and nothing
+   * of it has arrived. It can hold back every other frame until it is complete.
+   */
+  readonly loadingList?: Effect.Effect<boolean>;
 }
 
 export interface RpcSessionOptions {
@@ -72,6 +84,8 @@ export interface RpcSessionOptions {
   readonly usageLimitSources?: boolean;
   /** This client answers /usage-limits itself, so the server may advertise it. */
   readonly usageLimitsCommand?: boolean;
+  /** How long waiting frames may take to arrive after the app was frozen. */
+  readonly thawGraceMs?: number;
 }
 
 export class RpcSessionFactory extends Context.Service<
@@ -232,7 +246,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               writer: socket.writer,
             }),
       ),
-      Effect.flatMap((socket) => makeSocketLiveness(socket)),
+      Effect.flatMap((socket) => makeSocketLiveness(socket, { thawGraceMs: options.thawGraceMs })),
     );
     const socketLayer = Layer.succeed(Socket.Socket, liveness.socket);
     const protocolLayer = Layer.effect(
@@ -253,7 +267,27 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
     const protocolContext = yield* Layer.build(protocolLayer).pipe(
       Effect.withSpan("environment.websocket.connect"),
     );
-    const protocolClient = yield* makeWsRpcProtocolClient.pipe(Effect.provide(protocolContext));
+    const protocol = Context.get(protocolContext, RpcClient.Protocol);
+    const listRequests = new Set<string>();
+    const protocolClient = yield* makeWsRpcProtocolClient.pipe(
+      Effect.provideService(
+        RpcClient.Protocol,
+        RpcClient.Protocol.of({
+          ...protocol,
+          send: (clientId, request, transferables) => {
+            if (request._tag === "Request" && LIST_METHODS.has(request.tag)) {
+              listRequests.add(String(request.id));
+            }
+            return protocol.send(clientId, request, transferables);
+          },
+          run: (clientId, onResponse) =>
+            protocol.run(clientId, (response) => {
+              if ("requestId" in response) listRequests.delete(String(response.requestId));
+              return onResponse(response);
+            }),
+        }),
+      ),
+    );
     const initialConfigDeferred = yield* Deferred.make<ServerConfig>();
     const serverConfigExit = yield* Deferred.make<void, ServerConfigSubscriptionError>();
     const configSubscriptionClosed = yield* Deferred.make<never, ConnectionAttemptError>();
@@ -437,6 +471,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
         Deferred.await(configSubscriptionClosed),
       ),
       lastInboundAt: liveness.lastInboundAt,
+      loadingList: Effect.sync(() => listRequests.size > 0),
     } satisfies RpcSession;
   });
 

@@ -1,4 +1,5 @@
 import {
+  ORCHESTRATION_WS_METHODS,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProviderDriverKind,
@@ -1223,6 +1224,36 @@ describe("RpcSessionFactory", () => {
       expect(error).toBeInstanceOf(ConnectionTransientError);
       expect(error).toMatchObject({ reason: "transport" });
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("reports a list as loading until its first answer arrives", () =>
+    Effect.gen(function* () {
+      const { factory, sockets } = yield* makeFactory();
+      const session = yield* factory.connect(PREPARED);
+      const readyFiber = yield* Effect.forkChild(session.ready);
+      const socket = yield* awaitSocket(sockets);
+      socket.open();
+      yield* completeInitialConfig(socket);
+      yield* Fiber.join(readyFiber);
+      // The config subscription is outstanding too, but never holds a list.
+      expect(yield* session.loadingList!).toBe(false);
+
+      yield* session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}).pipe(
+        Stream.runDrain,
+        Effect.forkChild,
+      );
+      const request = yield* awaitRequest(socket, 1);
+      expect(request.tag).toBe(ORCHESTRATION_WS_METHODS.subscribeShell);
+      expect(yield* session.loadingList!).toBe(true);
+
+      socket.serverMessage(
+        encodeJson({ _tag: "Chunk", requestId: request.id, values: [{ kind: "synchronized" }] }),
+      );
+      for (let turn = 0; turn < 20 && (yield* session.loadingList!); turn += 1) {
+        yield* Effect.yieldNow;
+      }
+      expect(yield* session.loadingList!).toBe(false);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("counts any inbound frame as liveness when pongs are delayed", () =>

@@ -1,6 +1,7 @@
 import { AuthStandardClientScopes, EnvironmentId } from "@cp/contracts";
 import { RelayClientTracer } from "@cp/shared/relayTracing";
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -129,6 +130,8 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
   readonly ready?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly probe?: (attempt: number) => Effect.Effect<void, ConnectionAttemptError>;
   readonly lastInboundAt?: (attempt: number) => Effect.Effect<number | null>;
+  readonly loadingList?: Effect.Effect<boolean>;
+  readonly askServer?: Effect.Effect<void, ConnectionAttemptError>;
 }) {
   const networkStatus = yield* SubscriptionRef.make<NetworkStatus>(
     options?.networkStatus ?? "online",
@@ -184,11 +187,16 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
         ...(options?.lastInboundAt === undefined
           ? {}
           : { lastInboundAt: options.lastInboundAt(attempt) }),
+        ...(options?.loadingList === undefined ? {} : { loadingList: options.loadingList }),
       } satisfies RpcSession.RpcSession),
       () => Ref.update(releaseCount, (count) => count + 1),
     );
 
-    yield* reportProgress({ stage: "synchronizing", prepared });
+    yield* reportProgress({
+      stage: "synchronizing",
+      prepared,
+      lastInboundAt: options?.lastInboundAt?.(attempt),
+    });
     yield* session.ready;
     return { prepared, session } satisfies ConnectionDriver.EnvironmentConnectionLease;
   });
@@ -206,7 +214,10 @@ const makeHarness = Effect.fn("TestConnectionHarness.make")(function* (options?:
     ),
     Layer.succeed(
       ConnectionDriver.ConnectionDriver,
-      ConnectionDriver.ConnectionDriver.of({ connect }),
+      ConnectionDriver.ConnectionDriver.of({
+        connect,
+        ...(options?.askServer === undefined ? {} : { askServer: () => options.askServer! }),
+      }),
     ),
   );
 
@@ -1214,7 +1225,7 @@ describe("EnvironmentSupervisor", () => {
   );
 
   it.effect.each(["application-active-probe", "network-path-changed"] as const)(
-    "replaces an already stalled handshake on %s",
+    "replaces a stalled handshake 15 seconds after the first %s, however often it repeats",
     (reason) =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({
@@ -1225,31 +1236,101 @@ describe("EnvironmentSupervisor", () => {
           initiallyDesired: true,
         }).pipe(Effect.provide(harness.dependencies));
         yield* TestClock.adjust("4 seconds");
-        expect(yield* Ref.get(harness.prepareCount)).toBe(1);
         yield* harness.wake(reason);
+        yield* TestClock.adjust("7 seconds");
+        yield* harness.wake(reason);
+        yield* TestClock.adjust("7999 millis");
+        expect(yield* Ref.get(harness.prepareCount)).toBe(1);
+        yield* TestClock.adjust("1 milli");
         yield* awaitState(supervisor.state, (state) => state.phase === "connected");
         expect(yield* Ref.get(harness.prepareCount)).toBe(2);
-        expect(yield* Ref.get(harness.sessionCount)).toBe(1);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect("gives a new handshake up to three seconds total across repeated path changes", () =>
+  it.effect.each([
+    ["a TLS stage of three 1 s round trips", "3100 millis", "0 millis", "1 second"],
+    ["a TLS stage of three 2.5 s round trips", "7600 millis", "0 millis", "2500 millis"],
+    ["a first sync of 5 s on a fast link", "0 millis", "5 seconds", "100 millis"],
+  ] as const)("does not restart %s after a wake, and does not ask the server", (setup) =>
     Effect.gen(function* () {
+      const [, prepare, ready, answer] = setup;
+      const asked = yield* Ref.make(0);
       const harness = yield* makeHarness({
-        prepare: (attempt) => (attempt === 1 ? Effect.never : Effect.succeed(PREPARED_CONNECTION)),
+        prepare: () => Effect.sleep(prepare).pipe(Effect.as(PREPARED_CONNECTION)),
+        ready: () => Effect.sleep(ready),
+        askServer: Ref.update(asked, (count) => count + 1).pipe(
+          Effect.andThen(Effect.sleep(answer)),
+        ),
       });
       const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
         initiallyDesired: true,
       }).pipe(Effect.provide(harness.dependencies));
+      yield* TestClock.adjust("10 millis");
+      yield* harness.wake("application-active-probe");
+      yield* TestClock.adjust("20 seconds");
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
+      expect(yield* Ref.get(asked)).toBe(0);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("connects at the first attempt when wakes repeat during a 5 s first sync", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        ready: () => Effect.sleep("5 seconds"),
+        askServer: Effect.sleep("100 millis"),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      yield* TestClock.adjust("10 millis");
+      yield* harness.wake("application-active-probe");
+      for (let wake = 0; wake < 15; wake += 1) {
+        yield* TestClock.adjust("4 seconds");
+        yield* harness.wake("network-path-changed");
+      }
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("counts a frame on the new socket as setup progress after a wake", () =>
+    Effect.gen(function* () {
+      const startedAt = yield* Clock.currentTimeMillis;
+      const harness = yield* makeHarness({
+        ready: (attempt) => (attempt === 1 ? Effect.never : Effect.void),
+        // The only frame arrives 10 s after the socket opened.
+        lastInboundAt: () =>
+          Effect.map(Clock.currentTimeMillis, (now) =>
+            now >= startedAt + 10_000 ? startedAt + 10_000 : startedAt,
+          ),
+      });
+      yield* EnvironmentSupervisor.make(TARGET_ENTRY, { initiallyDesired: true }).pipe(
+        Effect.provide(harness.dependencies),
+      );
       yield* TestClock.adjust("1 second");
-      yield* harness.wake("network-path-changed");
-      yield* TestClock.adjust("1 second");
-      yield* harness.wake("network-path-changed");
-      yield* TestClock.adjust("999 millis");
+      yield* harness.wake("application-active-probe");
+      yield* TestClock.adjust("23999 millis");
       expect(yield* Ref.get(harness.prepareCount)).toBe(1);
       yield* TestClock.adjust("1 milli");
-      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
       expect(yield* Ref.get(harness.prepareCount)).toBe(2);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("lets a slow handshake that reached a new stage finish after a wake", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        prepare: () => Effect.sleep("12 seconds").pipe(Effect.as(PREPARED_CONNECTION)),
+        ready: () => Effect.sleep("12 seconds"),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+      yield* TestClock.adjust("4 seconds");
+      yield* harness.wake("application-active-probe");
+      yield* TestClock.adjust("20 seconds");
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+      expect(yield* Ref.get(harness.prepareCount)).toBe(1);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -1273,30 +1354,128 @@ describe("EnvironmentSupervisor", () => {
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  it.effect.each(["application-active-probe", "network-path-changed"] as const)(
-    "quickly times out a stalled mobile probe on %s and reconnects immediately",
-    (reason) =>
-      Effect.gen(function* () {
-        const harness = yield* makeHarness({
-          probe: (attempt) => (attempt === 1 ? Effect.never : Effect.void),
-        });
-        const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
-          initiallyDesired: true,
-        }).pipe(Effect.provide(harness.dependencies));
-
-        yield* awaitState(supervisor.state, (state) => state.phase === "connected");
-        yield* harness.wake(reason);
-        yield* TestClock.adjust("1999 millis");
+  /** Connects, wakes, and reports when the supervisor gave up the first session. */
+  const silentSocket = Effect.fn("TestConnectionHarness.silentSocket")(function* (options: {
+    readonly reason?: ConnectionWakeups.ConnectionWakeup;
+    readonly askServer?: Effect.Effect<void, ConnectionAttemptError>;
+    readonly loadingList?: boolean;
+    readonly probe?: Effect.Effect<void>;
+    readonly lastInboundAt?: Effect.Effect<number | null>;
+  }) {
+    const harness = yield* makeHarness({
+      probe: (attempt) => (attempt === 1 ? (options.probe ?? Effect.never) : Effect.void),
+      askServer: options.askServer ?? Effect.never,
+      loadingList: Effect.succeed(options.loadingList ?? false),
+      ...(options.lastInboundAt === undefined
+        ? {}
+        : { lastInboundAt: () => options.lastInboundAt! }),
+    });
+    const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+      initiallyDesired: true,
+    }).pipe(Effect.provide(harness.dependencies));
+    yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+    yield* harness.wake(options.reason ?? "application-active-probe");
+    return {
+      wake: harness.wake,
+      /** Still on the first session just before `millis`, replaced right at it. */
+      replacedAfter: Effect.fnUntraced(function* (millis: number) {
+        yield* TestClock.adjust(millis - 1);
         expect(yield* Ref.get(harness.sessionCount)).toBe(1);
         yield* TestClock.adjust("1 milli");
-        // A timed-out mobile wake probe skips backoff and reconnects immediately.
         yield* awaitState(
           supervisor.state,
           (state) => state.phase === "connected" && state.generation === 2,
         );
+      }),
+      sessionCount: Ref.get(harness.sessionCount),
+    };
+  });
 
-        expect(yield* Ref.get(harness.sessionCount)).toBe(2);
+  it.effect.each(["application-active-probe", "network-path-changed"] as const)(
+    "replaces a silent socket on %s soon after the server answers elsewhere",
+    (reason) =>
+      Effect.gen(function* () {
+        const socket = yield* silentSocket({ reason, askServer: Effect.sleep("100 millis") });
+        yield* socket.replacedAfter(4_100);
       }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("gives a silent socket as long as the slow answer elsewhere took", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentSocket({ askServer: Effect.sleep("4 seconds") });
+      yield* socket.replacedAfter(10_000);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each([
+    // Asked after 2 s. The grace alone would end at 22 s and at 27 s.
+    ["10 seconds", 15_000],
+    ["12500 millis", 16_500],
+  ] as const)("limits the grace after an answer that took %s", ([took, replacedAt]) =>
+    Effect.gen(function* () {
+      const socket = yield* silentSocket({ askServer: Effect.sleep(took) });
+      yield* socket.replacedAfter(replacedAt);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("does not ask again because the wake repeats", () =>
+    Effect.gen(function* () {
+      const asked = yield* Ref.make(0);
+      const socket = yield* silentSocket({
+        askServer: Ref.update(asked, (count) => count + 1).pipe(Effect.andThen(Effect.never)),
+      });
+      for (let wake = 0; wake < 3; wake += 1) {
+        yield* TestClock.adjust("2 seconds");
+        yield* socket.wake("network-path-changed");
+      }
+      expect(yield* Ref.get(asked)).toBe(1);
+      yield* socket.replacedAfter(9_000);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("keeps a slow socket whose health check is answered during the grace", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentSocket({
+        askServer: Effect.sleep("2300 millis"),
+        probe: Effect.sleep("4500 millis"),
+      });
+      yield* TestClock.adjust("40 seconds");
+      expect(yield* socket.sessionCount).toBe(1);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("waits 15 seconds when the server answers nowhere", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentSocket({});
+      yield* socket.replacedAfter(15_000);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("waits 15 seconds when asking the server fails", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentSocket({ askServer: Effect.fail(transient("No route.")) });
+      yield* socket.replacedAfter(15_000);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("waits longer while a list may be holding back the socket", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentSocket({ askServer: Effect.void, loadingList: true });
+      yield* socket.replacedAfter(30_000);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("a frame on the old socket moves the deadline without ending the check", () =>
+    Effect.gen(function* () {
+      const startedAt = yield* Clock.currentTimeMillis;
+      const socket = yield* silentSocket({
+        askServer: Effect.void,
+        lastInboundAt: Effect.map(Clock.currentTimeMillis, (now) =>
+          now >= startedAt + 3_000 ? startedAt + 3_000 : startedAt,
+        ),
+      });
+      yield* socket.replacedAfter(5_000);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect.each(["application-active-probe", "network-path-changed"] as const)(

@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpClient from "effect/unstable/http/HttpClient";
 
 import type * as RpcSession from "../rpc/session.ts";
 import { RpcSessionFactory } from "../rpc/session.ts";
@@ -28,6 +29,7 @@ const TARGET = new BearerConnectionTarget({
 const ENTRY = { target: TARGET, profile: Option.none(), enabled: true };
 const TICKET_URL = "wss://environment.example.test/ws?wsTicket=ticket";
 const refused = new ConnectionTransientError({ reason: "transport", detail: "Upgrade failed." });
+const noHttp = HttpClient.make(() => Effect.die(new Error("Unexpected HTTP request.")));
 
 /** `open` decides, per socket, whether the server accepts it. */
 const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (input: {
@@ -86,7 +88,10 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
       ),
     ),
   );
-  const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+  const driver = yield* ConnectionDriver.ConnectionDriver.pipe(
+    Effect.provide(layer),
+    Effect.provideService(HttpClient.HttpClient, noHttp),
+  );
   const connect = Effect.suspend(() => {
     events.length = 0;
     return driver.connect(ENTRY, () => Effect.void);

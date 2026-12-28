@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
+import * as HttpClient from "effect/unstable/http/HttpClient";
 
 import type { ConnectionCatalogEntry } from "./catalog.ts";
 import type {
@@ -12,8 +13,13 @@ import type {
   ConnectionAttemptStage,
   PreparedConnection,
 } from "./model.ts";
+import { mapRemoteEnvironmentError } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
 import * as RpcSession from "../rpc/session.ts";
+import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
+
+// The caller stops asking as soon as its question is settled.
+const ASK_SERVER_TIMEOUT_MS = 30_000;
 
 export type ConnectionDriverProgress =
   | {
@@ -22,6 +28,8 @@ export type ConnectionDriverProgress =
   | {
       readonly stage: Exclude<ConnectionAttemptStage, "preparing">;
       readonly prepared: PreparedConnection;
+      /** Clock time of the last frame on the new socket. Each one is progress too. */
+      readonly lastInboundAt?: RpcSession.RpcSession["lastInboundAt"];
     };
 
 export interface EnvironmentConnectionLease {
@@ -36,6 +44,16 @@ export class ConnectionDriver extends Context.Service<
       entry: ConnectionCatalogEntry,
       reportProgress: (progress: ConnectionDriverProgress) => Effect.Effect<void>,
     ) => Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope>;
+    /**
+     * Succeeds when the server answers a small public request outside the
+     * socket. It says nothing about the sign-in or the server's identity.
+     * Never answers for an environment without a real server.
+     * Optional so test doubles can omit it.
+     */
+    readonly askServer?: (
+      entry: ConnectionCatalogEntry,
+      prepared: PreparedConnection,
+    ) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@cp/client-runtime/connection/driver/ConnectionDriver") {}
 
@@ -65,6 +83,7 @@ const MAX_FAILED_BEARER_UPGRADES = 2;
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const httpClient = yield* HttpClient.HttpClient;
   const resolver = yield* ConnectionResolver.ConnectionResolver;
   const sessions = yield* RpcSession.RpcSessionFactory;
   const override = yield* ConnectionDriverOverride;
@@ -123,12 +142,28 @@ export const make = Effect.gen(function* () {
     const resolved = yield* resolver.prepare(entry);
     yield* reportProgress({ stage: "opening", prepared: resolved });
     const { prepared, session } = yield* openSession(resolved);
-    yield* reportProgress({ stage: "synchronizing", prepared });
+    yield* reportProgress({
+      stage: "synchronizing",
+      prepared,
+      lastInboundAt: session.lastInboundAt,
+    });
     yield* session.ready;
     return { prepared, session } satisfies EnvironmentConnectionLease;
   });
 
-  return ConnectionDriver.of({ connect });
+  const askServer = (entry: ConnectionCatalogEntry, prepared: PreparedConnection) => {
+    if (Option.isSome(override.connect(entry))) return Effect.never;
+    return fetchRemoteEnvironmentDescriptor({
+      httpBaseUrl: prepared.httpBaseUrl,
+      timeoutMs: ASK_SERVER_TIMEOUT_MS,
+    }).pipe(
+      Effect.mapError(mapRemoteEnvironmentError),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.asVoid,
+    );
+  };
+
+  return ConnectionDriver.of({ connect, askServer });
 });
 
 export const layer = Layer.effect(ConnectionDriver, make);
