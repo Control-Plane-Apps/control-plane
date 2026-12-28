@@ -315,8 +315,10 @@ const serverNotice = (sql: SqlClient.SqlClient) => sql`
       OR (m.message_id GLOB 'cp-send:*:task-handoff:*' AND m.source_json IS NULL
         AND json_type(original.payload_json,'$.source') IS NULL)))
   AND (request.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id
-    -- Compaction reissues a start it held. A notice that already ran cannot return.
-    OR (request.command_id GLOB 'server:after-compaction:*'
+    -- Compaction reissues a start it held, and a restart one that was never sent.
+    -- A notice that already ran cannot return.
+    OR ((request.command_id GLOB 'server:after-compaction:*'
+        OR request.command_id GLOB 'cp-resend:*')
       AND EXISTS (SELECT 1 FROM orchestration_events held
         WHERE +held.aggregate_kind='thread' AND held.stream_id=m.thread_id
           AND held.event_type='thread.turn-start-requested' AND held.sequence<request.sequence
@@ -872,6 +874,8 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
             inFlight: null,
             lastPhase: "completed",
             lastActivityAt: live.lastActivityAt,
+            // Set in the same write that sees the turn end.
+            ...(live.availableSince ? { availableSince: live.availableSince } : {}),
           }))
       )
         return false;
@@ -983,6 +987,11 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
     worker.latestTurn?.state !== "completed"
   )
     return false;
+  // A turn a restart cut off still reads as completed, but its result says it failed.
+  const [cutOff] = yield* sql`SELECT 1 FROM provider_restart_attempts
+    WHERE thread_id=${sender} AND thread_created_at=${worker.createdAt}
+      AND previous_turn=${worker.latestTurn.turnId}`;
+  if (cutOff) return false;
   const [request] = yield* latestStart(sender);
   if (!request || agentPushId(sender, request.messageId) !== start.messageId) return false;
   // A returned turn can predate a scope change even when the board was untouched.

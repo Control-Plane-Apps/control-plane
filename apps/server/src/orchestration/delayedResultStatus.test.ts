@@ -1375,14 +1375,11 @@ for (const variant of [
         yield* Effect.flip(ask("other-work"));
         yield* store.put(initial);
         afterRead = store
-          .put({ ...initial, inFlight: null, lastPhase: "completed" })
+          .put({ ...initial, inFlight: null, lastPhase: "completed", availableSince: LATER })
           .pipe(Effect.orDie);
-        yield* core.set(
-          { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
-          { id: "work", kind: "done" },
-          "finished",
-        );
-        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        // Only the verified report allows a question. A routine line would pass without it.
+        yield* ask("finished");
+        assert.strictEqual((yield* core.list(PROJECT)).statuses[0]?.decision?.question, "Ship?");
         return;
       }
       const original = Option.getOrThrow(yield* store.get(manager));
@@ -2013,6 +2010,101 @@ describe("Status writes in turns the server starts", () => {
     }),
   );
 
+  test(
+    "allows a notice a restart sent again, but not a replay after it ran",
+    Effect.gen(function* () {
+      const f = yield* makeServerTurns;
+      yield* f.append(REMINDER, NOTICE);
+      yield* f.start(REMINDER);
+      yield* f.start(REMINDER, "cp-resend:1");
+      yield* f.beginTurn(COORDINATOR, TURN);
+      yield* f.ask;
+      yield* f.endTurn(COORDINATOR, TURN, "Updated");
+      yield* f.start(REMINDER, "cp-resend:2");
+      yield* f.beginTurn(COORDINATOR, T("replayed"));
+      const other = f.set("other", {}, true);
+      assert.include(String(yield* Effect.flip(other)), "Cannot verify this result");
+    }),
+  );
+
+  for (const cut of [false, true])
+    test(
+      `${cut ? "refuses" : "allows"} a question from a result ${cut ? "a restart cut off" : "its agent finished"}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        yield* f.createThread(REPORTER, "Reporter", { createdBy: COORDINATOR });
+        yield* f.set("plan", { agents: [REPORTER] });
+        yield* f.request(REPORTER, M("review"), COORDINATOR);
+        yield* f.finishTurn(REPORTER, T("review"), "Half of it");
+        // The turn still reads as completed. Only the resume attempt tells.
+        if (cut)
+          yield* f.sql`INSERT INTO provider_restart_attempts
+            SELECT thread_id, created_at, 'review' FROM projection_threads
+            WHERE thread_id=${REPORTER}`;
+        yield* f.withReactor((drain) => drain);
+        const push = pushIdOf(REPORTER, M("review"));
+        assert.strictEqual(yield* f.turnStartsOf(push), 1);
+        const text = (yield* f.userMessages(COORDINATOR)).find((m) => m.id === push)!.text;
+        assert.strictEqual(text.includes("cut it off"), cut);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        const ask = f.set("plan", { agents: [REPORTER] }, true);
+        if (!cut) return yield* ask;
+        assert.include(String(yield* Effect.flip(ask)), "Cannot verify this result");
+        // What it did is still worth a routine line.
+        yield* f.set("plan", { agents: [REPORTER] });
+      }),
+    );
+
+  for (const answering of [true, false])
+    test(
+      `saves only routine lines in a turn started by another Project's ${answering ? "question" : "answer"}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        const other = ProjectId.make("project-other");
+        const peer = A("other-coordinator");
+        yield* f.dispatch({
+          type: "project.create",
+          commandId: CommandId.make("other-project"),
+          projectId: other,
+          title: "Other",
+          workspaceRoot: "/tmp/project-other",
+          createdAt: NOW,
+        });
+        yield* f.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("other-thread"),
+          threadId: peer,
+          projectId: other,
+          title: "Other",
+          modelSelection: { instanceId: CODEX, model: "gpt-5-codex" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdAt: NOW,
+        });
+        yield* f.dispatch({
+          type: "project.meta.update",
+          commandId: CommandId.make("other-marker"),
+          projectId: other,
+          assistant: { coordinatorThreadId: peer },
+        });
+        yield* f.set("plan");
+        const question = M("cp-project-question");
+        if (answering) yield* f.request(COORDINATOR, question, peer);
+        else {
+          yield* f.request(peer, question, COORDINATOR);
+          yield* f.finishTurn(peer, T("answer"), "It is live");
+          yield* f.withReactor((drain) => drain);
+          assert.strictEqual(yield* f.turnStartsOf(pushIdOf(peer, question)), 1);
+        }
+        yield* f.beginTurn(COORDINATOR, TURN);
+        yield* f.refused;
+        yield* f.write;
+        yield* f.set("brand-new");
+      }),
+    );
+
   type Turns = Effect.Success<typeof makeServerTurns>;
   const refusals: Record<
     string,
@@ -2035,6 +2127,8 @@ describe("Status writes in turns the server starts", () => {
       f
         .append(REMINDER, NOTICE)
         .pipe(Effect.andThen(f.start(REMINDER, "server:after-compaction:fake"))),
+    "a client start posing as a resend after a restart": (f) =>
+      f.append(REMINDER, NOTICE).pipe(Effect.andThen(f.start(REMINDER, "cp-resend:fake"))),
     "a lost projected source": (f) =>
       f.append(REMINDER, NOTICE).pipe(
         Effect.andThen(f.start(REMINDER)),
