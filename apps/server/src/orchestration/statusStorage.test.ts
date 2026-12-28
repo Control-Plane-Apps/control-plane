@@ -18,7 +18,6 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import {
   applyStatusUpsert,
-  statusExpiry,
   decideStatusSet,
   statusReplyEvents,
   STATUS_DECISION_OWNER_ONLY,
@@ -256,29 +255,6 @@ it.effect("refuses anonymous writes and preserves answered versions after work r
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("keeps scheduled, already hidden and Next deploy rows, using doneAt across edits", () => {
-  const done = {
-    ...create(),
-    kindSince: undefined,
-    state: "done" as const,
-    kind: "done" as const,
-    doneAt: now,
-    updatedAt: "2026-12-21T03:00:00Z",
-  };
-  const time = Date.parse(now) + 86_400_000;
-  expect(statusExpiry(done, time)).toBeNull();
-  expect(statusExpiry({ ...done, doneAt: undefined }, time)).toBeUndefined();
-  expect(statusExpiry({ ...done, doneAt: undefined }, time + 10_800_000)).toBeNull();
-  for (const patch of [
-    { scheduleId: "daily" },
-    { dismissedAt: now },
-    { nextDeploy: true },
-    { nextDeploy: true, deployVersion: "0.0.1" },
-    { state: "working" as const },
-  ])
-    expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
-});
-
 it("keeps only the release the coordinator names and drops one an older server filled in", () => {
   const outcomes = ["Search works", "Tested", "In the build"].map((label) => ({
     label,
@@ -311,6 +287,12 @@ it("keeps only the release the coordinator names and drops one an older server f
   expect(write([assigned], { ...row, statusKind: "done" }).deployVersion).toBe("4.2.1");
   // Reopened work must be given its next release.
   expect(write([assigned], { ...row, statusKind: "in-progress" }).deployVersion).toBeUndefined();
+  // Nor does work that left the release before it was finished and reopened.
+  const left = write([assigned], { ...row, statusKind: "done", nextDeploy: false });
+  expect(left.removedDeploy?.version).toBe("4.2.1");
+  const again = write([left], { ...row, statusKind: "in-progress", nextDeploy: true });
+  expect(again).not.toHaveProperty("deployVersion");
+  expect(write([left], { ...row, statusKind: "in-progress" })).not.toHaveProperty("removedDeploy");
   expect(write([assigned], { ...row, nextDeploy: false }).deployVersion).toBeUndefined();
   const { deployVersionExplicit: _, ...defaulted } = assigned;
   expect(write([defaulted], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();

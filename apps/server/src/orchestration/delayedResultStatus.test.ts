@@ -827,6 +827,7 @@ for (const variant of [
   "follow-up",
   "follow-up stale",
   "follow-up stale, then saved",
+  "follow-up closed, then reopened",
   "follow-up edited elsewhere",
   "follow-up edited after a move back",
   "follow-up edited",
@@ -1039,6 +1040,16 @@ for (const variant of [
         if (variant.startsWith("follow-up stale")) yield* assistantEdit;
         // Saving again after someone else's edit does not bring the assignment back.
         if (variant === "follow-up stale, then saved") yield* write("edit", true);
+        // Finishing ends the assignment. Reopening the work does not bring it back.
+        if (variant === "follow-up closed, then reopened") {
+          for (const close of [undefined, "shipped", "reopen"] as const)
+            yield* core.set(
+              { actorThreadId: COORDINATOR, projectId: PROJECT, note: null },
+              { id: "work", kind: "done", ...(close ? { close } : {}) },
+              close ?? "finish",
+            );
+          yield* write("edit", true);
+        }
         // Neither does an edit made on another machine before the Project came back.
         if (variant === "follow-up edited elsewhere")
           yield* moveBack(f, (row) => ({ ...row, updatedAt: LATER }));
@@ -1156,6 +1167,7 @@ for (const variant of [
         variant === "before append" ||
         variant === "after append edit" ||
         variant === "follow-up stale, then saved" ||
+        variant === "follow-up closed, then reopened" ||
         variant.startsWith("follow-up edited") ||
         variant === "user turn"
           ? reviewer
@@ -1364,10 +1376,10 @@ for (const variant of [
           { id: "work", kind: "done" },
           "finished",
         );
-        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        assert.strictEqual((yield* core.list(PROJECT)).statuses[0]?.kind, "done");
         // The closed row cannot reopen as a question from the same report.
         yield* Effect.flip(ask("reopen"));
-        assert.isEmpty((yield* core.list(PROJECT)).statuses);
+        assert.strictEqual((yield* core.list(PROJECT)).statuses[0]?.kind, "done");
         return;
       }
       if (variant === "bridge finishing") {
@@ -2692,7 +2704,11 @@ describe("Status writes in turns the server starts", () => {
         FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
         Effect.map((rows) => JSON.parse(rows[0]!.row) as ProjectStatus),
       );
-      const finish = (id: string, kind: "done" | "remove") =>
+      const finish = (
+        id: string,
+        kind: "done" | "remove",
+        extra: { readonly close?: "shipped" | "reopen"; readonly revision?: string } = {},
+      ) =>
         f.dispatch({
           type: "project.status.set",
           commandId: CommandId.make(`mcp-status:${f.nextId("finish")}`),
@@ -2701,7 +2717,14 @@ describe("Status writes in turns the server starts", () => {
           change:
             kind === "remove"
               ? { kind, id }
-              : { kind: "upsert", id, statusKind: "done", state: "done" },
+              : {
+                  kind: "upsert",
+                  id,
+                  statusKind: "done",
+                  state: "done",
+                  ...(extra.close ? { close: extra.close } : {}),
+                },
+          ...(extra.revision ? { expectedRevision: extra.revision } : {}),
           createdAt: NOW,
         });
       const refusedWith = (write: ReturnType<typeof finish>, reason: string) =>
@@ -2786,6 +2809,11 @@ describe("Status writes in turns the server starts", () => {
         );
         yield* f.refusedWith(
           f.finish("plan", "remove"),
+          "The user marked this row done or added it to Tasks",
+        );
+        // Closing it would take it off before the user is finished with it.
+        yield* f.refusedWith(
+          f.finish("plan", "done", { close: "shipped" }),
           "The user marked this row done or added it to Tasks",
         );
         assert.deepStrictEqual(yield* f.row, before);
@@ -2916,6 +2944,10 @@ describe("Status writes in turns the server starts", () => {
       });
       assert.strictEqual((yield* f.row).updatedAt, updatedAt);
       yield* f.refusedWith(f.set("plan", {}, false, updatedAt), "checked this row off");
+      yield* f.refusedWith(
+        f.finish("plan", "done", { close: "reopen", revision: updatedAt }),
+        "checked this row off",
+      );
 
       yield* f.finish("gone", "remove");
       yield* f.set("gone");
@@ -2975,6 +3007,244 @@ describe("Status writes in turns the server starts", () => {
       yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
       yield* f.set("plan", {}, false, LATER);
       yield* f.set("plan");
+    }),
+  );
+
+  const closedElsewhere = (by: "coordinator" | "release") => (row: ProjectStatus) => ({
+    ...row,
+    dismissedAt: LATER,
+    closed: { at: LATER, as: "shipped" as const, by },
+    updatedAt: LATER,
+  });
+  const reopened = ({ dismissedAt: _hidden, closed: _closed, ...row }: ProjectStatus) => row;
+  for (const { name, closed, alter, next } of [
+    {
+      name: "changed",
+      closed: false,
+      alter: (row: ProjectStatus) => ({ ...row, summary: "Elsewhere", updatedAt: LATER }),
+      next: "shipped",
+    },
+    { name: "closed", closed: false, alter: closedElsewhere("coordinator"), next: "reopen" },
+    // A later version may close work itself.
+    {
+      name: "closed by a release",
+      closed: false,
+      alter: closedElsewhere("release"),
+      next: "reopen",
+    },
+    {
+      name: "reopened",
+      closed: true,
+      alter: (row: ProjectStatus) => ({ ...reopened(row), updatedAt: LATER }),
+      next: "shipped",
+    },
+    // The user's Undo keeps the revision.
+    { name: "put back by the user", closed: true, alter: reopened, next: "shipped" },
+    {
+      name: "checked off",
+      closed: false,
+      alter: (row: ProjectStatus) => ({ ...row, dismissedAt: LATER }),
+      next: "shipped",
+    },
+    { name: "left closed", closed: true, alter: undefined, next: "reopen" },
+  ] as const)
+    test(
+      `closing and reopening a line ${name} on another machine before its Project came back`,
+      Effect.gen(function* () {
+        const f = yield* makeResultTurn((turn) =>
+          Effect.gen(function* () {
+            yield* turn.startTurn(COORDINATOR, M("user"));
+            yield* turn.beginTurn(COORDINATOR, T("user-turn"));
+            for (const close of closed ? ([undefined, "shipped"] as const) : [undefined])
+              yield* turn.dispatch({
+                type: "project.status.set",
+                commandId: CommandId.make(`mcp-status:${turn.nextId("before")}`),
+                projectId: PROJECT,
+                actorThreadId: COORDINATOR,
+                change: {
+                  kind: "upsert",
+                  id: "plan",
+                  title: "Plan",
+                  summary: "Built",
+                  statusKind: "done",
+                  state: "done",
+                  ...(close ? { close } : {}),
+                },
+                createdAt: NOW,
+              });
+            yield* turn.endTurn(COORDINATOR, T("user-turn"), "Finished");
+            yield* moveBack(turn, alter);
+          }),
+        );
+        const before = yield* f.row;
+        if (alter) {
+          yield* f.refusedWith(
+            f.finish("plan", "done", { close: next }),
+            "changed since you last wrote it",
+          );
+          yield* f.refusedWith(f.finish("plan", "done"), "changed since you last wrote it");
+          assert.deepStrictEqual(yield* f.row, before);
+        }
+        yield* f.finish("plan", "done", {
+          close: next,
+          ...(alter ? { revision: before.updatedAt } : {}),
+        });
+        assert.strictEqual((yield* f.row).closed?.as, next === "reopen" ? undefined : next);
+        yield* f.finish("plan", "done");
+      }),
+    );
+
+  test(
+    "holds closing and reopening to the same checks as other lines",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan", { agents: [REPORTER] }));
+      const close = (as: "shipped" | "reopen", revision?: string) =>
+        f.finish("plan", "done", { close: as, ...(revision ? { revision } : {}) });
+      yield* f.finish("plan", "done");
+      yield* f.sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,
+        assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,
+        accepted,receipt_state,receipt_revision,scope_version)
+        VALUES ('open',${PROJECT},${REPORTER},${COORDINATOR},'open','open','open','open','x','[]',1,
+        1,'accepted',1,1)`;
+      yield* f.refusedWith(close("shipped"), "assignment that is not verified");
+      yield* f.sql`UPDATE manager_phases SET receipt_state='verified'`;
+      yield* close("shipped");
+      yield* close("reopen");
+      const stale = (yield* f.row).updatedAt;
+      yield* close("shipped", stale);
+      yield* f.refusedWith(close("reopen", stale), "since you read");
+      yield* f.dispatch({
+        type: "thread.turn.interrupt",
+        commandId: CommandId.make("interrupt-close"),
+        threadId: COORDINATOR,
+        turnId: TURN,
+        createdAt: NOW,
+      });
+      yield* f.refusedWith(close("reopen", (yield* f.row).updatedAt), "This turn was stopped");
+    }),
+  );
+
+  test(
+    "closes a line only once the agents linked by the same save are finished too",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan"));
+      yield* f.finish("plan", "done");
+      yield* f.sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,
+        assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,
+        accepted,receipt_state,receipt_revision,scope_version)
+        VALUES ('open',${PROJECT},${REPORTER},${COORDINATOR},'open','open','open','open','x','[]',1,
+        1,'accepted',1,1)`;
+      const save = (agents: readonly ThreadId[], close?: "shipped") =>
+        f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make(`mcp-status:${f.nextId("link")}`),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change: {
+            kind: "upsert",
+            id: "plan",
+            statusKind: "done",
+            state: "done",
+            agents,
+            ...(close ? { close } : {}),
+          },
+          createdAt: NOW,
+        });
+      yield* f.refusedWith(save([REPORTER], "shipped"), "assignment that is not verified");
+      assert.isUndefined((yield* f.row).closed);
+      yield* save([REPORTER]);
+      // The save that unlinks the agent cannot also close the line. The next one can.
+      yield* f.refusedWith(save([], "shipped"), "assignment that is not verified");
+      yield* save([]);
+      yield* save([], "shipped");
+      assert.strictEqual((yield* f.row).closed?.as, "shipped");
+    }),
+  );
+
+  for (const [name, hiddenBy, begin] of [
+    ["an agent", "check-off", (f: Turns) => f.startTurn(COORDINATOR, PEER_ROOT, PEER)],
+    ["an agent", "status-expire:plan", (f: Turns) => f.startTurn(COORDINATOR, PEER_ROOT, PEER)],
+    [
+      "a schedule",
+      "check-off",
+      (f: Turns) => f.append(SCHEDULE, NOTICE).pipe(Effect.andThen(f.start(SCHEDULE))),
+    ],
+    ["the user", "check-off", (f: Turns) => f.startTurn(COORDINATOR, M("user"))],
+  ] as const)
+    test(
+      `${name === "the user" ? "reopens" : "does not reopen"} a line hidden by ${hiddenBy} in a turn started by ${name}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        const save = (close?: "reopen", revision?: string) =>
+          f.dispatch({
+            type: "project.status.set",
+            commandId: CommandId.make(`mcp-status:${f.nextId("hidden")}`),
+            projectId: PROJECT,
+            actorThreadId: COORDINATOR,
+            change: {
+              kind: "upsert",
+              id: "plan",
+              title: "Plan",
+              summary: "Built",
+              statusKind: "done",
+              state: "done",
+              ...(close ? { close } : {}),
+            },
+            ...(revision ? { expectedRevision: revision } : {}),
+            createdAt: NOW,
+          });
+        const row = f.sql<{ at: string; hidden: string | null }>`
+          SELECT json_extract(assistant_json,'$.statuses[0].updatedAt') AS at,
+            json_extract(assistant_json,'$.statuses[0].dismissedAt') AS hidden
+          FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
+          Effect.map((rows) => rows[0]!),
+        );
+        yield* save();
+        yield* f.dispatch({
+          type: "project.status.dismiss",
+          commandId: CommandId.make(hiddenBy),
+          projectId: PROJECT,
+          statusId: "plan",
+          updatedAt: (yield* row).at,
+          dismissed: true,
+          createdAt: NOW,
+        });
+        yield* begin(f);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        const reopen = save("reopen", (yield* row).at);
+        if (name === "the user") {
+          yield* reopen;
+          assert.isNull((yield* row).hidden);
+          return;
+        }
+        assert.include(String(yield* Effect.flip(reopen)), "in a turn the user started");
+        assert.strictEqual((yield* row).hidden, NOW);
+      }),
+    );
+
+  test(
+    "checks a close in a handoff turn like any other line",
+    Effect.gen(function* () {
+      const f = yield* makeHandoffTurn;
+      const row = (change: { readonly close?: "shipped" }) =>
+        f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make(`mcp-status:${f.nextId("handoff-close")}`),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change: { kind: "upsert", id: "plan", statusKind: "done", state: "done", ...change },
+          createdAt: NOW,
+        });
+      yield* f.startTurn(COORDINATOR, M("user"));
+      yield* f.beginTurn(COORDINATOR, T("user-turn"));
+      yield* row({});
+      yield* f.endTurn(COORDINATOR, T("user-turn"), "Finished");
+      yield* f.begin;
+      // The row was finished after the notice was written.
+      assert.include(
+        String(yield* Effect.flip(row({ close: "shipped" }))),
+        "changed since you last wrote it",
+      );
     }),
   );
 

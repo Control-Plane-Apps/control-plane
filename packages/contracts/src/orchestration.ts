@@ -2347,17 +2347,6 @@ const ProjectStatusActionCommand = Schema.Struct({
   createdAt: IsoDateTime,
 });
 
-/** Server sweep only. A null version denotes a timed dismissal outside Next deploy. */
-const ProjectStatusExpireCommand = Schema.Struct({
-  type: Schema.Literal("project.status.expire"),
-  commandId: CommandId,
-  projectId: ProjectId,
-  statusId: ProjectStatusId,
-  updatedAt: IsoDateTime,
-  deployVersion: Schema.NullOr(TrimmedNonEmptyString),
-  createdAt: IsoDateTime,
-});
-
 /** Records how a decision's passed deadline was handled. Server only. */
 const ProjectStatusDeadlineCommand = Schema.Struct({
   type: Schema.Literal("project.status.deadline"),
@@ -2546,7 +2535,6 @@ const InternalOrchestrationCommand = Schema.Union([
   TaskAgentHandoffCommand,
   TaskSyncApplyCommand,
   ProjectStatusSetCommand,
-  ProjectStatusExpireCommand,
   ProjectStatusDeadlineCommand,
   ProjectStatusActionCommand,
   ProjectScheduleRecordCommand,

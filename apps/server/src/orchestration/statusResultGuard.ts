@@ -129,17 +129,20 @@ interface StatusEventRow {
   readonly assignment: string | null;
   /** `updatedAt` of the row this event stored, or null when it removed the row. */
   readonly revision: string | null;
+  readonly dismissedAt: string | null;
 }
 const statusEventColumns = (sql: SqlClient.SqlClient) => sql`sequence, command_id AS "commandId",
   occurred_at AS "occurredAt", json_extract(metadata_json,'$.statusAuthor') AS author,
   json_extract(payload_json,'$.update.actor') AS actor,
   json_extract(metadata_json,'$.statusAssignment') AS assignment,
-  json_extract(payload_json,'$.status.updatedAt') AS revision`;
+  json_extract(payload_json,'$.status.updatedAt') AS revision,
+  json_extract(payload_json,'$.status.dismissedAt') AS "dismissedAt"`;
 
 /**
  * An event found by searching, if it stored the row as the board has it now. A
  * Project move that is rolled back returns the board with edits made on the
  * other machine, which left no event here, beside the events from before it.
+ * Checking a row off or undoing that keeps `updatedAt`, so its mark must match too.
  */
 const ifCurrent = (
   model: OrchestrationReadModel,
@@ -149,7 +152,9 @@ const ifCurrent = (
 ) => {
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   const row = board?.statuses?.find((s) => s.id === statusId);
-  return found && row && found.revision === row.updatedAt ? found : undefined;
+  return found?.revision === row?.updatedAt && found?.dismissedAt === (row?.dismissedAt ?? null)
+    ? found
+    : undefined;
 };
 
 /**
@@ -389,6 +394,8 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
     "A handoff notice can only update the row for its own request, unchanged since the notice. Record receipts with cp_agent_receipt." as const;
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   if (board?.coordinatorThreadId !== coordinator) return refused;
+  // Closing is a routine line, with every check those have.
+  if (change.kind === "upsert" && change.close !== undefined) return refused;
   const handoff = yield* noticeHandoff(sql, yield* placements, notice, projectId, coordinator);
   if (!handoff) return refused;
   const exact = board.statuses?.filter((s) => s.id === handoff.assignment) ?? [];
@@ -445,6 +452,10 @@ function isRoutineCoordinatorWrite(model: OrchestrationReadModel, command: Statu
   );
 }
 
+/** Hidden without a closed record: checked off, cleared by an older version, or closed before one edited it. */
+const isHiddenUnclosed = (row: ProjectStatus | undefined) =>
+  row?.dismissedAt !== undefined && row.dismissedAt !== row.closed?.at;
+
 const finishes = (change: StatusSetCommand["change"]) =>
   change.kind === "remove" || change.statusKind === "done" || change.state === "done";
 
@@ -462,6 +473,7 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
 ) {
   const board = model.projects.find((p) => p.id === projectId)?.assistant;
   const row = board?.statuses?.find((s) => s.id === change.id);
+  const close = change.kind === "upsert" ? change.close : undefined;
   if (row?.userDoneFrom || row?.taskAddedFrom)
     return "The user marked this row done or added it to Tasks. Leave it as it is unless they ask for a change." as const;
   const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
@@ -531,7 +543,9 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
       return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
   }
   // Checking a row off keeps its revision, so a matching one cannot show it.
-  if (row.dismissedAt && !finishes(change)) {
+  if (isHiddenUnclosed(row) && close === "reopen")
+    return "This row has no record that you closed it, so the user may have checked this row off. Reopen it only in a turn the user started." as const;
+  if (row.dismissedAt && isHiddenUnclosed(row) && !finishes(change)) {
     const last = yield* recordedStatusEvent(sql, model, projectId, change.id, "last");
     const [hidden] =
       last?.commandId?.startsWith("status-expire:") && last.occurredAt === row.dismissedAt
@@ -548,14 +562,17 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
     if (!hidden?.expired)
       return "The user checked this row off. Leave it hidden unless they ask for it." as const;
   }
-  // An agent's result is not proof its assigned work was accepted.
+  // An agent's result is not proof its assigned work was accepted. A save that
+  // closes the row answers for the agents it links as well as those already there.
+  const closing = change.kind === "upsert" && (close === "shipped" || close === "closed");
+  const agents = new Set([...(row.agents ?? []), ...((closing && change.agents) || [])]);
   if (
-    row.agents?.length &&
+    agents.size &&
     finishes(change) &&
-    (change.kind === "remove" || row.state !== "done")
+    (change.kind === "remove" || close !== undefined || row.state !== "done")
   ) {
     const open = yield* Effect.forEach(
-      row.agents,
+      agents,
       (agent) => sql<{ open: number }>`
         SELECT q.receipt_state!='verified' AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r
           WHERE r.request_id=q.request_id AND r.scope_version=q.scope_version
@@ -687,11 +704,20 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
     return !prior;
   }
   if (!isAgentPushMessageId(start.messageId)) {
+    // A notice is never the user asking, so it cannot bring back a row they may have hidden.
+    const needsUser =
+      change.kind === "upsert" &&
+      change.close === "reopen" &&
+      isHiddenUnclosed(
+        model.projects
+          .find((p) => p.id === projectId)
+          ?.assistant?.statuses?.find((s) => s.id === change.id),
+      );
     const [permitted] = yield* sql`SELECT 1 FROM orchestration_events request
       JOIN projection_thread_messages m ON m.thread_id=request.stream_id
         AND m.message_id=json_extract(request.payload_json,'$.messageId')
       WHERE request.sequence=${start.sequence}
-        AND ((${directMessage(sql)}) OR (${serverNotice(sql)}))`;
+        AND ((${directMessage(sql)}) OR (${needsUser ? sql`0` : serverNotice(sql)}))`;
     if (permitted && start.messageId.startsWith(recoveryPrefix))
       return yield* permitsHandoffWrite(
         sql,
