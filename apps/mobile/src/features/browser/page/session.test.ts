@@ -29,15 +29,26 @@ async function startPhone() {
   let now = 0;
   let end: FakeSocket | null = null;
   let addressError: Error | null = null;
+  let hangs: "address" | "socket" | null = null;
   let writeError: Error | null = null;
   const cancelled = vi.fn();
   const host: SessionHost = {
     address: async (renew) => {
       renewals.push(renew);
       if (addressError) throw addressError;
+      if (hangs === "address") return new Promise(() => {});
       return "ws://pretend.test/";
     },
     connect: () => {
+      if (hangs === "socket") {
+        return {
+          send: () => {},
+          close: () => {},
+          onOpen: () => {},
+          onMessage: () => {},
+          onClose: () => {},
+        };
+      }
       const near = fake.server.connectViewer();
       end = near;
       const socket = {
@@ -109,6 +120,9 @@ async function startPhone() {
     },
     failAddress: (error: Error | null) => {
       addressError = error;
+    },
+    hang: (at: "address" | "socket" | null) => {
+      hangs = at;
     },
     failWrites: () => {
       writeError = new Error("full");
@@ -269,6 +283,30 @@ describe("a lost connection", () => {
     expect(session.phase).toBe("connecting");
     expect(waiting).toHaveLength(1);
   });
+
+  it.each(["address", "socket"] as const)(
+    "gives up on an attempt whose %s never answers, says so and tries again",
+    async (at) => {
+      const { session, hang, pass, waiting, reconnect } = await startPhone();
+      hang(at);
+      session.retry();
+      await settle();
+      pass(20_000);
+      expect(session).toMatchObject({ phase: "connecting", notice: null });
+      pass(1_000);
+      expect(session.notice).toMatchObject({
+        title: "Can't reach the browser on Sample desktop",
+        retry: true,
+      });
+      expect(waiting).toHaveLength(1);
+      // Waiting for the next attempt is not an attempt.
+      pass(60_000);
+      expect(waiting).toHaveLength(1);
+      hang(null);
+      await reconnect();
+      expect(session).toMatchObject({ phase: "live", notice: null });
+    },
+  );
 
   it("renews an expired sign-in once, not in a loop", async () => {
     const { session, renewals, closeWith } = await startPhone();

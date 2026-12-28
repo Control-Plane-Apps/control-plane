@@ -28,8 +28,11 @@ let root: Root;
 let place: HTMLElement;
 let threads = 0;
 
+const button = (name: string) =>
+  [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name);
+
 /** The real panel on a pretend machine. */
-const open = async () => {
+const open = async (connect?: () => Promise<FakeSocket>) => {
   const environmentId = `environment-${(threads += 1)}` as EnvironmentId;
   const threadRef: ScopedThreadRef = { environmentId, threadId: SAMPLE_THREAD_ID as ThreadId };
   const stream = startFakeStream();
@@ -41,11 +44,13 @@ const open = async () => {
       label: "Laptop",
       appVersion: "1.0.0",
       platform: "desktop",
-      connect: async () => {
-        const socket = stream.server.connectViewer();
-        sockets.push(socket);
-        return socket;
-      },
+      connect:
+        connect ??
+        (async () => {
+          const socket = stream.server.connectViewer();
+          sockets.push(socket);
+          return socket;
+        }),
       saveFile: () => undefined,
     });
     return client;
@@ -99,6 +104,18 @@ describe("the panel for a browser on another machine", () => {
     expect(document.querySelector("canvas")).toBeNull();
     expect(document.body.textContent).toContain("Access ended");
     expect(everything()).not.toMatch(/boats\.example|Paper Boat/);
+  });
+
+  it("offers to try again once a machine did not answer", async () => {
+    const connect = vi.fn(() => new Promise<FakeSocket>(() => {}));
+    await open(connect);
+    expect(document.body.textContent).toContain("Connecting to Desk");
+    expect(button("Try again")).toBeUndefined();
+    await act(async () => vi.advanceTimersByTimeAsync(22_000));
+    expect(document.body.textContent).toContain("Reconnecting to Desk");
+    expect(connect).toHaveBeenCalledTimes(2);
+    await act(async () => button("Try again")!.click());
+    expect(connect).toHaveBeenCalledTimes(3);
   });
 
   it("keeps the last picture under a note while the line drops", async () => {

@@ -14,7 +14,7 @@ import { SharedBrowserAccessEndedError, SharedBrowserClient } from "./client";
 const tabId = SAMPLE_TAB_ID;
 const settle = () => vi.advanceTimersByTimeAsync(0);
 
-const start = (connect?: () => Promise<FakeSocket>) => {
+const start = (connect?: (signal: AbortSignal) => Promise<FakeSocket>) => {
   const stream = startFakeStream();
   const saved: Array<{ name: string; file: Blob }> = [];
   const sockets: FakeSocket[] = [];
@@ -186,6 +186,63 @@ describe("connecting", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(connect).toHaveBeenCalledTimes(2);
     expect(client.getState().connection).toEqual({ kind: "ended", reason: "expired" });
+  });
+
+  describe("when an attempt gets no welcome", () => {
+    const silentSocket = (closed: number[] = []): FakeSocket => ({
+      send: () => {},
+      close: (code) => void closed.push(code),
+      onMessage: () => {},
+      onClose: () => {},
+    });
+
+    it("gives up on a ticket or socket that never comes, and tries again", async () => {
+      const signals: AbortSignal[] = [];
+      const { client } = start((signal) => {
+        signals.push(signal);
+        return new Promise(() => {});
+      });
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(client.getState().connection.kind).toBe("connecting");
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(client.getState().connection.kind).toBe("reconnecting");
+      expect(signals.map(({ aborted }) => aborted)).toEqual([true, false]);
+    });
+
+    it("gives up on a machine that only says ping", async () => {
+      const closed: number[] = [];
+      const connect = vi.fn(async () => {
+        const socket = silentSocket(closed);
+        const ping = setInterval(() => socket.onMessage('{"type":"ping","n":1}'), 5_000);
+        setTimeout(() => clearInterval(ping), 60_000);
+        return socket;
+      });
+      const { client } = start(connect);
+      await vi.advanceTimersByTimeAsync(22_000);
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(closed).toEqual([1000]);
+      expect(client.getState().connection.kind).toBe("reconnecting");
+    });
+
+    it("starts over at once with Try again", async () => {
+      const connect = vi.fn(async () => silentSocket());
+      const { client } = start(connect);
+      await settle();
+      client.retryNow();
+      await settle();
+      expect(connect).toHaveBeenCalledTimes(2);
+      // Only the new attempt counts: the old one's limit does not end it.
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(connect).toHaveBeenCalledTimes(2);
+    });
+
+    it("leaves a working connection alone", async () => {
+      const { client, sockets } = start();
+      await settle();
+      client.retryNow();
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(sockets).toHaveLength(1);
+    });
   });
 
   it("reconnects after 45 seconds of silence", async () => {

@@ -100,7 +100,11 @@ export type Transfer = {
 const PING_EVERY_MS = 4_000;
 /** The server says something at least every 15 seconds, and answers our pings. */
 const SILENT_MS = 20_000;
+/** A whole attempt, from asking for an address to the machine's welcome. */
+const ATTEMPT_MS = 20_000;
 const RENEW_AGAIN_MS = 60_000;
+/** Short interruptions are not worth a message. */
+const TELL_AFTER = 2;
 const PAUSES_MS = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 /** A field that gets the caret this soon after a tap was the person's choice. */
 const TOUCHED_MS = 4_000;
@@ -144,6 +148,7 @@ export class BrowserSession {
   #stopWaiting: (() => void) | null = null;
   /** Raised by every start and stop, so late answers of an earlier try are ignored. */
   #attempt = 0;
+  #attemptedAt = 0;
   /** The attempt that last sent `watch`. */
   #watchedOn = -1;
   #failures = 0;
@@ -220,8 +225,16 @@ export class BrowserSession {
 
   /** Call about once a second. */
   tick(): void {
-    if (this.phase !== "live") return;
     const now = this.#host.now();
+    const waiting = this.#stopWaiting !== null;
+    if (this.phase === "connecting" && !waiting && now - this.#attemptedAt > ATTEMPT_MS) {
+      this.#end();
+      // The person already waited long enough to be told, with a way to try again.
+      this.#failures = Math.max(this.#failures, TELL_AFTER);
+      this.#reconnect(null);
+      return;
+    }
+    if (this.phase !== "live") return;
     if (now - this.#heardAt > SILENT_MS) {
       this.#end();
       this.#reconnect(null);
@@ -236,6 +249,7 @@ export class BrowserSession {
 
   async #connect(renew: boolean): Promise<void> {
     const attempt = ++this.#attempt;
+    this.#attemptedAt = this.#host.now();
     let address: string;
     try {
       address = await this.#host.address(renew);
@@ -379,7 +393,7 @@ export class BrowserSession {
         detail: `Open Control Plane on ${this.machine}. This page connects by itself.`,
         retry: true,
       };
-    } else if (this.#failures > 2 && this.notice === null) {
+    } else if (this.#failures > TELL_AFTER && this.notice === null) {
       this.notice = {
         title: `Can't reach the browser on ${this.machine}`,
         detail: "Trying again by itself.",

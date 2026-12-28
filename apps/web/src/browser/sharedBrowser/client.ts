@@ -132,6 +132,8 @@ const SLOWEST_RETRY_MS = 10_000;
 /** A connection that lasted this long starts the pauses over. */
 const STEADY_AFTER_MS = 5_000;
 const REQUEST_TIMEOUT_MS = 10_000;
+/** A whole attempt, from asking for a ticket to the machine's welcome. */
+const ATTEMPT_MS = 20_000;
 
 const DISCONNECTED = {
   viewerId: null,
@@ -206,6 +208,7 @@ export class SharedBrowserClient {
   #expiredInARow = 0;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #silenceTimer: ReturnType<typeof setTimeout> | null = null;
+  #attemptTimer: ReturnType<typeof setTimeout> | null = null;
   #pageVisible = true;
   /** False until this connection's first list, which is never a change. */
   #tabsKnown = false;
@@ -248,19 +251,16 @@ export class SharedBrowserClient {
     if (!this.#running) return;
     this.#running = false;
     this.#clearRetry();
-    this.#abort?.abort();
-    this.#abort = null;
-    const socket = this.#socket;
-    this.#dropConnection();
-    socket?.close(1000, "");
+    this.#cancelAttempt();
     this.#state = INITIAL_STATE;
     this.#emit();
   }
 
   /** Try again now: from the button, or when the network is back. */
   retryNow(): void {
-    if (!this.#running || this.#socket !== null || this.#abort !== null) return;
+    if (!this.#running || this.#welcomedAt !== null) return;
     this.#clearRetry();
+    this.#cancelAttempt();
     this.#attempt = 0;
     this.#expiredInARow = 0;
     if (this.#state.connection.kind === "ended") {
@@ -424,12 +424,17 @@ export class SharedBrowserClient {
   async #connect(): Promise<void> {
     const abort = new AbortController();
     this.#abort = abort;
+    this.#attemptTimer = setTimeout(() => {
+      this.#cancelAttempt();
+      this.#retryLater("reconnecting");
+    }, ATTEMPT_MS);
     let socket: SharedBrowserSocket;
     try {
       socket = await this.#options.connect(abort.signal);
     } catch (error) {
       if (abort.signal.aborted) return;
       this.#abort = null;
+      this.#clearAttemptTimer();
       if (error instanceof SharedBrowserAccessEndedError) return this.#end("not-allowed");
       return this.#retryLater("reconnecting");
     }
@@ -442,8 +447,6 @@ export class SharedBrowserClient {
     socket.onClose = (code) => {
       if (this.#socket === socket) this.#closed(closeReasonOf(code));
     };
-    // Also covers a server that never says welcome.
-    this.#expectMessageWithin(BROWSER_STREAM_LIMITS.helloWithinMs);
     this.#send({
       type: "hello",
       versions: BROWSER_STREAM_VERSIONS,
@@ -477,7 +480,22 @@ export class SharedBrowserClient {
     }
   }
 
+  /** Lets go of the connection, or of the attempt to make one. */
+  #cancelAttempt(): void {
+    this.#abort?.abort();
+    this.#abort = null;
+    const socket = this.#socket;
+    this.#dropConnection();
+    socket?.close(1000, "");
+  }
+
+  #clearAttemptTimer(): void {
+    if (this.#attemptTimer) clearTimeout(this.#attemptTimer);
+    this.#attemptTimer = null;
+  }
+
   #dropConnection(): void {
+    this.#clearAttemptTimer();
     this.#socket = null;
     this.#welcomedAt = null;
     this.#tabsKnown = false;
@@ -580,6 +598,7 @@ export class SharedBrowserClient {
   #receiveMessage(message: BrowserServerToViewer): void {
     switch (message.type) {
       case "welcome":
+        this.#clearAttemptTimer();
         this.#welcomedAt = Date.now();
         return this.#update({
           connection: { kind: "connected" },

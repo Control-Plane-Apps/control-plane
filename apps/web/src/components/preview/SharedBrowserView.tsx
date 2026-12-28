@@ -555,7 +555,12 @@ export function SharedBrowserView({
               heading={status.heading}
               detail={status.detail}
               busy={status.busy}
-              onRetry={status.busy ? undefined : () => client?.retryNow()}
+              // The first attempt has nothing to try again yet.
+              onRetry={
+                state && state.connection.kind !== "connecting"
+                  ? () => client?.retryNow()
+                  : undefined
+              }
             />
           </div>
         ) : null}
