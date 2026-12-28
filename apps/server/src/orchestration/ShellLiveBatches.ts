@@ -95,6 +95,12 @@ export const batchShellLiveQueue = <A, E>(
 /**
  * Remembers the last thread shell sent on one subscription so an upsert that
  * changes nothing the client can see is not sent again. Removal forgets it.
+ *
+ * While the session runs, every streamed piece and tool update moves
+ * `updatedAt`, so a change of that time alone is not sent either. Leaving
+ * "running" changes the status, so the next row always goes out with the
+ * current time. Outside a running session the time still counts: clients match
+ * a linked agent's finished plan by its exact `updatedAt`.
  */
 export const makeUnchangedThreadFilter = () => {
   const lastSent = new Map<string, string>();
@@ -108,7 +114,10 @@ export const makeUnchangedThreadFilter = () => {
         return true;
       }
       if (item.kind !== "thread-upserted") return true;
-      const encoded = JSON.stringify(item.thread);
+      const { thread } = item;
+      const encoded = JSON.stringify(
+        thread.session?.status === "running" ? { ...thread, updatedAt: undefined } : thread,
+      );
       if (lastSent.get(item.thread.id) === encoded) return false;
       lastSent.set(item.thread.id, encoded);
       return true;
