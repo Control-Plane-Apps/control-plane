@@ -169,12 +169,13 @@ const cssCursor = (type: string) =>
         ? type
         : "default";
 
-/** Waits for `work`, but not longer than this. */
-const within = async (ms: number, work: Promise<unknown>) => {
+/** Waits for `work`, but not longer than this. False when it took too long. */
+const within = async (ms: number, work: Promise<unknown>): Promise<boolean> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const limit = new Promise((resolve) => (timer = setTimeout(resolve, ms)));
-  await Promise.race([work, limit]);
+  const limit = new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), ms)));
+  const inTime = await Promise.race([work.then(() => true), limit]);
   clearTimeout(timer);
+  return inTime;
 };
 
 interface Live {
@@ -474,7 +475,10 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
           prompts.stop("page-changed");
         };
         tab.handBack = handBack;
-        await within(RELEASE_MS, input.release().then(handBack));
+        const released = input.release();
+        if (await within(RELEASE_MS, released)) handBack();
+        // A late answer must not touch what the next person does.
+        else void Promise.all([released, input.abandon()]).then(handBack);
         await feed.stop();
         if (contents.isDestroyed()) return;
         runInFrames(contents, RESTORE_SELECT_EXPRESSION);

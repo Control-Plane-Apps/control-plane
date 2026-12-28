@@ -293,6 +293,24 @@ describe("tabs people watch from elsewhere", () => {
       confirm();
       expect(native).toHaveBeenCalledOnce();
     });
+
+    it("keeps a late answer away from the next press", async () => {
+      const { shared, watcher, pointer, returns, answer, send } = setupDialog(true);
+      const drags = () =>
+        send.mock.calls
+          .filter(([method]) => method === "Input.setInterceptDrags")
+          .map(([, params]) => (params as { enabled: boolean }).enabled);
+      await shared.watch("tab", watcher);
+      await pointer("down");
+      void shared.unwatch("tab");
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(drags()).toEqual([true, false]);
+      await returns();
+      await pointer("down");
+      answer();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(drags()).toEqual([true, false, true]);
+    });
   });
 
   it("stops for good when the watcher leaves while it connects", async () => {

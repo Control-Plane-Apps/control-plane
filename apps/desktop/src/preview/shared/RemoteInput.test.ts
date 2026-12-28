@@ -65,7 +65,7 @@ const setup = () => {
     sendInputEvent: vi.fn((event: { type: string }) => log.push(`native ${event.type}`)),
   };
   const beforeAct = vi.fn(async () => void log.push("turn"));
-  const onPress = vi.fn(async () => undefined);
+  const onPress = vi.fn(async (_phase: string, _at: { x: number; y: number }) => undefined);
   const onSend = vi.fn();
   const input = createRemoteInput({
     send,
@@ -230,6 +230,46 @@ describe("input from a person elsewhere", () => {
     expect(
       contents.sendInputEvent.mock.calls.filter(([event]) => event.type === "keyDown"),
     ).toHaveLength(1);
+  });
+
+  it("lets go of what is held behind a page that does not answer, then sends nothing", async () => {
+    const { input, log, contents, onPress, blockPress } = setup();
+    await input.handle(key("down", "a"));
+    const unblock = blockPress();
+    void input.handle(pointer("down"));
+    const dropped = input.handle(key("down", "b"));
+    const released = input.release();
+    await vi.waitFor(() => expect(log).toContain("dispatchMouseEvent mousePressed"));
+    await input.abandon();
+    expect(log.slice(-3)).toEqual([
+      "native keyUp",
+      "dispatchMouseEvent mouseReleased",
+      "setInterceptDrags false",
+    ]);
+    expect(onPress.mock.calls.map(([phase]) => phase)).toEqual(["click", "release"]);
+    const before = log.length;
+    unblock();
+    await Promise.all([dropped, released]);
+    await input.handle(key("down", "c"));
+    await input.handle({ kind: "text", text: "made up", replaceBefore: 0 });
+    expect(log.filter((entry) => entry !== "turn")).toHaveLength(
+      log.slice(0, before).filter((entry) => entry !== "turn").length,
+    );
+    expect(contents.insertText).not.toHaveBeenCalled();
+    expect(onPress).toHaveBeenCalledTimes(2);
+  });
+
+  it("presses nothing when the person leaves before the press reaches the page", async () => {
+    const { input, log, onPress } = setup();
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    onPress.mockImplementationOnce(() => promise);
+    const pressed = input.handle(pointer("down"));
+    await vi.waitFor(() => expect(onPress).toHaveBeenCalled());
+    await input.abandon();
+    resolve(undefined);
+    await pressed;
+    expect(log).toEqual(["turn"]);
+    expect(onPress).toHaveBeenLastCalledWith("release", { x: 10, y: 20 });
   });
 
   it("types other scripts as text and keeps the machine's clipboard out of it", async () => {

@@ -80,6 +80,10 @@ export interface RemoteInputOptions {
 
 const BUTTON_BIT = { left: 1, right: 2, middle: 4, back: 8, forward: 16 } as const;
 type HeldButton = keyof typeof BUTTON_BIT;
+interface Point {
+  readonly x: number;
+  readonly y: number;
+}
 /** `button` of a pointer event. */
 const DOM_BUTTON = { left: 0, middle: 1, right: 2, back: 3, forward: 4 } as const;
 /** Keys that arrive while a composition runs, or that no page can use. */
@@ -119,8 +123,35 @@ const isPlainAscii = (key: string) => /^[ -~]$/.test(key);
  * purpose: an error could carry what the person typed.
  */
 export const createRemoteInput = (options: RemoteInputOptions) => {
-  const { send, contents } = options;
+  /** The person left and the page did not answer in time. Nothing more reaches it. */
+  let abandoned = false;
+  const stopIfAbandoned = () => {
+    if (abandoned) throw new Error("The person left.");
+  };
+  const send: Send = async (...command) => {
+    stopIfAbandoned();
+    return options.send(...command);
+  };
+  const contents: RemoteInputOptions["contents"] = {
+    insertText: async (text) => {
+      stopIfAbandoned();
+      await options.contents.insertText(text);
+    },
+    sendInputEvent: (event) => {
+      stopIfAbandoned();
+      options.contents.sendInputEvent(event);
+    },
+  };
   const heldButtons = new Map<HeldButton, { x: number; y: number }>();
+  /** Being let go of, while the page has not answered yet. */
+  let releasing: { readonly button: HeldButton; readonly at: Point; sent: boolean } | null = null;
+  /** Shown as pressed to the person at this machine, but not pressed in the page yet. */
+  let pressing: Point | null = null;
+  let interceptsDrags = false;
+  const interceptDrags = (enabled: boolean) => {
+    interceptsDrags = enabled;
+    return send("Input.setInterceptDrags", { enabled });
+  };
   const heldKeys = new Map<string, () => Promise<unknown>>();
   let drag: { readonly data: unknown; entered: boolean } | null = null;
   const queue: Array<{ event: Waiting; readonly page: number; done: () => void }> = [];
@@ -269,6 +300,8 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     drop: boolean,
   ) => {
     heldButtons.delete(button);
+    const current = { button, at, sent: false };
+    releasing = current;
     const dragged = button === "left" ? drag : null;
     if (dragged) drag = null;
     try {
@@ -282,10 +315,15 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
       }
     } finally {
       try {
+        current.sent = true;
         await dispatchMouse("mouseReleased", at, { button, clickCount: 1, ...extra });
       } finally {
-        if (button === "left") await send("Input.setInterceptDrags", { enabled: false });
-        await options.onPress("release", at);
+        // Otherwise `abandon` did the rest, and this could be the next person's press.
+        if (!abandoned) {
+          releasing = null;
+          if (button === "left") await interceptDrags(false);
+          await options.onPress("release", at);
+        }
       }
     }
   };
@@ -320,9 +358,12 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
       return;
     }
     if (button === null) return;
+    pressing = at;
     await options.onPress("click", at);
     // A native drag would take over the mouse of the machine the page runs on.
-    if (button === "left") await send("Input.setInterceptDrags", { enabled: true });
+    if (button === "left") await interceptDrags(true);
+    stopIfAbandoned();
+    pressing = null;
     heldButtons.set(button, at);
     options.onSend({ kind: "pointer", ...at, button: DOM_BUTTON[button] });
     await dispatchMouse("mousePressed", at, {
@@ -351,8 +392,10 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
   };
 
   const releaseAll = async () => {
-    for (const release of heldKeys.values()) await release().catch(() => undefined);
-    heldKeys.clear();
+    for (const [held, release] of heldKeys) {
+      heldKeys.delete(held);
+      await release().catch(() => undefined);
+    }
     for (const [button, at] of heldButtons) {
       await releaseButton(button, at, {}, false).catch(() => undefined);
     }
@@ -486,6 +529,29 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
         if (isTyping(entry.event)) entry.done();
         else queue.push(entry);
       }
+    },
+    /**
+     * For when `release` takes too long: lets go of what is still held without
+     * waiting its turn, and sends nothing after that. Resolves with the page's answers.
+     */
+    abandon: async (): Promise<void> => {
+      if (abandoned) return;
+      const answers: Array<Promise<unknown>> = [...heldKeys.values()].map((release) => release());
+      heldKeys.clear();
+      const buttons = [
+        ...(releasing ? [releasing] : []),
+        ...[...heldButtons].map(([button, at]) => ({ button, at, sent: false })),
+      ];
+      heldButtons.clear();
+      for (const { button, at, sent } of buttons) {
+        if (!sent) answers.push(dispatchMouse("mouseReleased", at, { button, clickCount: 1 }));
+        answers.push(options.onPress("release", at));
+      }
+      if (pressing) answers.push(options.onPress("release", pressing));
+      if (interceptsDrags) answers.push(interceptDrags(false));
+      abandoned = true;
+      for (const entry of queue.splice(0)) entry.done();
+      await Promise.allSettled(answers);
     },
     /** Drops what waits and lets go of everything. */
     release: (): Promise<void> => {
