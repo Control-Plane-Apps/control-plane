@@ -263,6 +263,27 @@ export interface ProjectionSnapshotQueryShape {
     handoff?: HandoffReadScope,
   ) => Effect.Effect<Option.Option<OrchestrationThreadShell>, ProjectionRepositoryError>;
 
+  /**
+   * The unarchived threads of one project, by title only, in shell snapshot order.
+   * Use it to find which threads a title names before reading their shells.
+   */
+  readonly getActiveThreadTitles: (
+    projectId: ProjectId,
+  ) => Effect.Effect<
+    ReadonlyArray<Pick<OrchestrationThreadShell, "id" | "projectId" | "title">>,
+    ProjectionRepositoryError
+  >;
+
+  /**
+   * The unarchived threads of one project, as `getShellSnapshot` lists them and in its
+   * order, without reading other projects. `withoutSettled` skips threads with a `settledAt`.
+   */
+  readonly getActiveThreadShells: (input: {
+    readonly projectId: ProjectId;
+    readonly threadIds?: ReadonlyArray<ThreadId>;
+    readonly withoutSettled?: boolean;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell>, ProjectionRepositoryError>;
+
   /** Read the active thread and session facts used to ingest provider events. */
   readonly getThreadRuntimeContext: (
     threadId: ThreadId,

@@ -37,6 +37,7 @@ import {
 } from "../orchestration/agentProtocol.ts";
 import { AgentLineage } from "../orchestration/agentLineage.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { activeThreadReads } from "../orchestration/activeThreads.testHelper.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
@@ -136,6 +137,7 @@ const fixture = Effect.gen(function* () {
           projects: [project],
           threads: local,
         }),
+      ...activeThreadReads(() => local),
     }),
     Layer.mock(OrchestrationEngineService)({
       latestSequence: Effect.sync(() => commands.length),
