@@ -9,6 +9,23 @@ import { GitHubIcon } from "./Icons";
 import { Button } from "./ui/button";
 import { setMarkdownTaskChecked } from "./files/filePreviewMode";
 
+// Every text the Markdown pipeline parses, in order.
+const parsedTexts = vi.hoisted((): string[] => []);
+vi.mock("remark-gfm", async (importOriginal) => {
+  const { default: remarkGfm } = await importOriginal<typeof import("remark-gfm")>();
+  return {
+    default: function (this: import("unified").Processor) {
+      const parse = this.parser;
+      if (parse) {
+        this.parser = (text, file) => {
+          parsedTexts.push(text);
+          return parse(text, file);
+        };
+      }
+      remarkGfm.call(this as never);
+    },
+  };
+});
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
 vi.mock("../hooks/useTheme", () => ({ useTheme: () => ({ resolvedTheme: "dark" }) }));
 vi.mock("../hooks/useSettings", async (importOriginal) => {
@@ -71,6 +88,62 @@ function codeButton(renderer: ReactTestRenderer, label: string) {
   if (!button) throw new Error(`Missing code button: ${label}`);
   return button.props as ComponentProps<typeof Button>;
 }
+
+describe("ChatMarkdown streaming plain text", () => {
+  const answer = [
+    "# Example",
+    "A paragraph with `src/example/file.ts` and [a link](https://example.com).",
+    "- [ ] first task\n- [x] second task",
+    "> A quote",
+    "1. one\n\n2. two",
+    "The last paragraph.",
+  ].join("\n\n");
+
+  async function stream(updates: ReadonlyArray<ReactNode>) {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      const results: string[] = [];
+      for (const update of updates) {
+        await act(async () => {
+          if (renderer) renderer.update(update as never);
+          else renderer = create(update as never);
+        });
+        results.push(JSON.stringify(renderer!.toJSON()));
+      }
+      return results;
+    } finally {
+      await act(async () => {
+        renderer?.unmount();
+      });
+      vi.unstubAllGlobals();
+    }
+  }
+
+  it("does not parse finished paragraphs again", async () => {
+    await stream([<ChatMarkdown key="a" cwd="/tmp/project" text={answer} isStreaming />]);
+    parsedTexts.length = 0;
+    await stream([
+      <ChatMarkdown key="a" cwd="/tmp/project" text={answer} isStreaming />,
+      <ChatMarkdown key="a" cwd="/tmp/project" text={`${answer} More.`} isStreaming />,
+    ]);
+    expect(parsedTexts).toEqual([answer, "1. one\n\n2. two\n\nThe last paragraph. More."]);
+  });
+
+  it("shows every update and the finished answer as a fresh render would", async () => {
+    const cuts = Array.from({ length: Math.ceil(answer.length / 7) }, (_, index) =>
+      answer.slice(0, (index + 1) * 7),
+    );
+    const view = (text: string, isStreaming: boolean) => (
+      <ChatMarkdown key="a" cwd="/tmp/project" text={text} isStreaming={isStreaming} />
+    );
+    const updates = [...cuts.map((text) => view(text, true)), view(answer, false)];
+    const streamed = await stream(updates);
+    for (const [index, update] of updates.entries()) {
+      expect(streamed[index]).toEqual((await stream([update]))[0]);
+    }
+  });
+});
 
 describe("ChatMarkdown context references", () => {
   it("renders text and image references through the chip renderer, with readable fallback", async () => {
