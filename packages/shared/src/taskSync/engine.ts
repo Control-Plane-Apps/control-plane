@@ -506,6 +506,14 @@ export class TaskSyncEngine {
         if (state.outbox[kind][id] === record) delete state.outbox[kind][id];
       }
     }
+    // One of those may point at a period the cloud just replaced.
+    for (const remap of result.remaps?.periods ?? []) {
+      for (const [id, membership] of Object.entries(state.outbox.memberships)) {
+        if (membership.periodId === remap.from) {
+          state.outbox.memberships[id] = { ...membership, periodId: remap.to };
+        }
+      }
+    }
     await this.save();
   }
 

@@ -927,11 +927,11 @@ function launch(
   cloud: FakeCloud,
   disk: Disk,
   apply: (changes: TaskSyncApply) => void = () => undefined,
+  loadState = async () => (disk.file === null ? emptyTaskSyncState() : saved(disk)),
 ) {
   return new TaskSyncEngine({
     client: cloud,
-    loadState: async () =>
-      disk.file === null ? emptyTaskSyncState() : (JSON.parse(disk.file) as TaskSyncPersistedState),
+    loadState,
     saveState: async (state) => {
       disk.file = JSON.stringify(state);
       disk.writes += 1;
@@ -1036,6 +1036,8 @@ describe("TaskSyncEngine on a bad connection", () => {
       cloud.duringPush = null;
       await edit(engine, disk, localTask("t1", { title: "during the push" }));
     };
+    // The page being pulled carries another device's older edit of t2.
+    cloud.seedTask({ id: "t2", title: "elsewhere", scheduledDate: "2026-11-13" });
     const changes = cloud.changes;
     cloud.changes = async (token, since) => {
       const page = await changes(token, since);
@@ -1045,11 +1047,31 @@ describe("TaskSyncEngine on a bad connection", () => {
     };
     await engine.sync();
     expect(Object.keys(saved(disk).outbox.tasks).sort()).toEqual(["t1", "t2"]);
+    expect(disk.tasks.find((t) => t.id === "t2")?.title).toBe("during the pull");
     // Both survive a restart and reach the cloud.
     await launch(cloud, disk).sync();
     expect(cloud.tasks.get("t1")?.title).toBe("during the push");
     expect(cloud.tasks.get("t2")?.title).toBe("during the pull");
     expect(disk.tasks.map((t) => t.title).sort()).toEqual(["during the pull", "during the push"]);
+  });
+
+  it("commits a task to the other device's week when it is added while that week is adopted", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    cloud.seedPeriod("their-week", "week", "2026-11-09", "2026-11-15");
+    await edit(engine, disk, inWeek("t1"));
+    cloud.duringPush = async () => {
+      cloud.duringPush = null;
+      await edit(engine, disk, inWeek("t2"));
+    };
+    await engine.sync();
+    await engine.sync();
+    expect([...cloud.memberships.values()].map((m) => [m.taskId, m.periodId])).toEqual([
+      ["t1", "their-week"],
+      ["t2", "their-week"],
+    ]);
   });
 
   it("applies the first page of a pull that broke off, even across a restart", async () => {
@@ -1092,16 +1114,25 @@ describe("TaskSyncEngine on a bad connection", () => {
     expect([...cloud.tasks.values()].map((t) => t.title)).toEqual(["second"]);
   });
 
-  it("shares one state between two callers that both load it first", async () => {
+  it("keeps an edit when another first load finishes after it", async () => {
     const cloud = new FakeCloud();
     const disk = emptyDisk();
     await launch(cloud, disk).verify("fixture@example.invalid", "123456");
-    const engine = launch(cloud, disk);
-    await Promise.all([
-      edit(engine, disk, localTask("t1")),
-      edit(engine, disk, localTask("t2")),
-      engine.status(),
-    ]);
+    let finishSlowLoad = () => {};
+    const slow = new Promise<void>((resolve) => {
+      finishSlowLoad = resolve;
+    });
+    let loads = 0;
+    const engine = launch(cloud, disk, undefined, async () => {
+      const state = saved(disk);
+      if ((loads += 1) === 1) await slow;
+      return state;
+    });
+    const status = engine.status();
+    await edit(engine, disk, localTask("t1"));
+    finishSlowLoad();
+    await status;
+    await edit(engine, disk, localTask("t2"));
     expect(Object.keys(saved(disk).outbox.tasks).sort()).toEqual(["t1", "t2"]);
   });
 
