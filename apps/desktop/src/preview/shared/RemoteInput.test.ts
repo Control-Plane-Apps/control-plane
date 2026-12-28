@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { FOREIGN_FRAME_EXPRESSION } from "./PageScripts.ts";
+import {
+  copyExpression,
+  editingCommandExpression,
+  FOREIGN_FRAME_EXPRESSION,
+  pasteExpression,
+} from "./PageScripts.ts";
 import { createRemoteInput, type RemoteInputEvent } from "./RemoteInput.ts";
 
 type Pointer = Extract<RemoteInputEvent, { kind: "pointer" }>;
@@ -278,5 +283,39 @@ describe("input from a person elsewhere", () => {
     ).resolves.toBeUndefined();
     await expect(input.handle({ kind: "paste", text: "made-up-secret" })).resolves.toBeUndefined();
     await expect(input.copy(false)).resolves.toBeNull();
+  });
+
+  it("copies after the input before it, and before the input after it", async () => {
+    const { input, send } = setup();
+    let selected = "";
+    const answer = send.getMockImplementation()!;
+    send.mockImplementation(async (method, params = {}, sessionId) => {
+      const { expression } = params as { expression?: string };
+      if (expression === editingCommandExpression("select-all")) {
+        // A page that needs a moment.
+        for (let turn = 0; turn < 50; turn += 1) await Promise.resolve();
+        selected = "all of it";
+      } else if (expression === copyExpression(true)) {
+        const value = selected;
+        selected = "";
+        return { result: { value } };
+      } else if (expression === pasteExpression("next")) selected = "too early";
+      return answer(method, params, sessionId);
+    });
+    void input.handle({ kind: "command", command: "select-all" });
+    const copied = input.copy(true);
+    void input.handle({ kind: "paste", text: "next" });
+    await expect(copied).resolves.toBe("all of it");
+  });
+
+  it("does not cut from the next page", async () => {
+    const { input, send } = setup();
+    void input.handle({ kind: "command", command: "select-all" });
+    const copied = input.copy(true);
+    input.pageChanged();
+    await expect(copied).resolves.toBeNull();
+    expect(
+      send.mock.calls.some(([, params]) => params?.["expression"] === copyExpression(true)),
+    ).toBe(false);
   });
 });

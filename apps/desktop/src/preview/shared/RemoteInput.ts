@@ -90,9 +90,17 @@ const MAX_FRAME_DEPTH = 8;
 /** Events for a page that does not keep up. More are dropped. */
 const MAX_WAITING = 500;
 
-const isLettingGo = (event: RemoteInputEvent) =>
+/** Waits its turn like input: it copies what the input before it selected. */
+interface Copying {
+  readonly kind: "copy";
+  readonly cut: boolean;
+  readonly answer: (text: string) => void;
+}
+type Waiting = RemoteInputEvent | Copying;
+
+const isLettingGo = (event: Waiting) =>
   event.kind === "release" || ("phase" in event && event.phase === "up");
-const isTyping = (event: RemoteInputEvent) =>
+const isTyping = (event: Waiting) =>
   event.kind !== "pointer" && event.kind !== "wheel" && !isLettingGo(event);
 
 const modifierNames = (mask: Modifiers): PreviewAutomationPressInput["modifiers"] => {
@@ -115,7 +123,7 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
   const heldButtons = new Map<HeldButton, { x: number; y: number }>();
   const heldKeys = new Map<string, () => Promise<unknown>>();
   let drag: { readonly data: unknown; entered: boolean } | null = null;
-  const queue: Array<{ event: RemoteInputEvent; readonly page: number; done: () => void }> = [];
+  const queue: Array<{ event: Waiting; readonly page: number; done: () => void }> = [];
   let draining = false;
   /** Rises when another document replaces the page. */
   let page = 0;
@@ -347,10 +355,11 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     }
   };
 
-  const perform = async (event: RemoteInputEvent) => {
+  const perform = async (event: Waiting) => {
     // Pointing at things without a button does not disturb the agent.
     const acts =
       event.kind !== "release" &&
+      !(event.kind === "copy" && !event.cut) &&
       !(event.kind === "pointer" && (event.phase === "up" || event.buttons === 0));
     if (acts) await options.beforeAct();
     if (isTyping(event)) stayOnPage();
@@ -376,6 +385,11 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
       case "command":
         await edit(editingCommandExpression(event.command));
         return;
+      case "copy": {
+        const text = await edit(copyExpression(event.cut));
+        if (typeof text === "string") event.answer(text);
+        return;
+      }
       case "release":
         return releaseAll();
     }
@@ -419,23 +433,29 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     return false;
   };
 
+  const enqueue = (event: Waiting): Promise<void> => {
+    if (queue.length >= MAX_WAITING && !isLettingGo(event)) return Promise.resolve();
+    return new Promise((done) => {
+      queue.push({ event, page, done });
+      void drain();
+    });
+  };
+
   return {
     /** Resolves when the page has received the event, or it was dropped. */
-    handle: (event: RemoteInputEvent): Promise<void> => {
-      if (merge(event)) return Promise.resolve();
-      if (queue.length >= MAX_WAITING && !isLettingGo(event)) return Promise.resolve();
-      return new Promise((done) => {
-        queue.push({ event, page, done });
-        void drain();
-      });
-    },
+    handle: (event: RemoteInputEvent): Promise<void> =>
+      merge(event) ? Promise.resolve() : enqueue(event),
     /** The selected text. Null for a password or when nothing is selected. */
     copy: async (cut: boolean): Promise<string | null> => {
-      if (cut) await options.beforeAct();
-      const text = await focusedSession()
-        .then((sessionId) => evaluateIn(sessionId, copyExpression(cut)))
-        .catch(() => null);
-      return typeof text === "string" ? text : null;
+      let copied: string | null = null;
+      await enqueue({
+        kind: "copy",
+        cut,
+        answer: (text) => {
+          copied = text;
+        },
+      });
+      return copied;
     },
     /** The field that takes the typing. Its place is unknown inside a frame of another site. */
     focusedField: async (): Promise<FocusedField | null> => {
