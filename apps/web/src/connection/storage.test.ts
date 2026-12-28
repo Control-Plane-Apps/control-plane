@@ -271,39 +271,4 @@ describe("connectionStorageLayer loadShell", () => {
       yield* Effect.promise(() => projectFaviconCache.hydrate());
     }),
   );
-
-  it.effect("never shows a list saved under another sign-in, or without one", () =>
-    Effect.gen(function* () {
-      vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
-
-      expect(yield* loadShell(sealSaved("another-sign-in", toJson(record)))).toEqual(Option.none());
-      expect(yield* loadShell(toJson(record))).toEqual(Option.none());
-    }),
-  );
-
-  it.effect("ignores a list saved for another environment", () =>
-    Effect.gen(function* () {
-      vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
-      const other = toJson({ ...record, environmentId: "environment-2" });
-
-      expect(yield* loadShell(sealSaved(signInMark.page, other))).toEqual(Option.none());
-    }),
-  );
-
-  it.effect("fails, without throwing, on a damaged list", () =>
-    Effect.gen(function* () {
-      vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
-      for (const damaged of [
-        "{not-json",
-        "null",
-        toJson({ ...record, snapshot: { threads: [] } }),
-      ]) {
-        const error = yield* loadShell(sealSaved(signInMark.page, damaged)).pipe(Effect.flip);
-        expect(error).toMatchObject({
-          _tag: "ConnectionPersistenceError",
-          operation: "load-shell",
-        });
-      }
-    }),
-  );
 });

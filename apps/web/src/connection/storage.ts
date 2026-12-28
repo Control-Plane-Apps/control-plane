@@ -6,7 +6,6 @@ import {
   ConnectionTargetStore,
   EMPTY_CONNECTION_CATALOG_DOCUMENT,
   EnvironmentCacheStore,
-  decodeSavedShell,
   encodeShellSnapshotForCache,
   putRemoteDpopTokenInCatalog,
   registerConnectionInCatalog,
@@ -61,6 +60,7 @@ const StoredShellSnapshot = Schema.Struct({
   environmentId: EnvironmentId,
   snapshot: OrchestrationShellSnapshot,
 });
+const StoredShellSnapshotJson = Schema.fromJsonString(StoredShellSnapshot);
 // v2 stores the snapshot sequence alongside the thread so a warm cache can
 // resume via `afterSequence` instead of re-downloading the full thread body.
 // v3 adds windowed (paginated) snapshots carrying `page` metadata. The bump
@@ -92,7 +92,7 @@ const StoredVcsRefsJson = Schema.fromJsonString(StoredVcsRefs);
 const ConnectionCatalogDocumentJson = Schema.fromJsonString(ConnectionCatalogDocument);
 const decodeConnectionCatalogDocument = Schema.decodeUnknownEffect(ConnectionCatalogDocumentJson);
 const encodeConnectionCatalogDocument = Schema.encodeEffect(ConnectionCatalogDocumentJson);
-const decodeStoredShellSnapshot = decodeSavedShell(Schema.decodeUnknownEffect(StoredShellSnapshot));
+const decodeStoredShellSnapshot = Schema.decodeUnknownEffect(StoredShellSnapshotJson);
 const decodeStoredThreadSnapshot = Schema.decodeUnknownEffect(StoredThreadSnapshotJson);
 const encodeStoredThreadSnapshot = Schema.encodeEffect(StoredThreadSnapshotJson);
 const decodeStoredServerConfig = Schema.decodeUnknownEffect(StoredServerConfigJson);
@@ -499,10 +499,6 @@ export function makeBrowserGitHubRoutingPermissions(
 
 export const connectionStorageLayer = Layer.effectContext(
   Effect.gen(function* () {
-    // Starts here so saved icons are normally ready before the first list. The
-    // list never waits for them: each icon joins this shared promise itself,
-    // and it does not reject.
-    void projectFaviconCache.hydrate();
     const database = yield* Effect.acquireRelease(openDatabase(), (database) =>
       Effect.sync(() => database.close()),
     );
@@ -607,6 +603,9 @@ export const connectionStorageLayer = Layer.effectContext(
     const cacheStore = EnvironmentCacheStore.of({
       loadShell: (environmentId) =>
         readSavedValue(database, SHELL_STORE_NAME, environmentId).pipe(
+          // The list never waits for its icons. Each icon joins this shared promise
+          // itself, and the promise does not reject.
+          Effect.tap(() => Effect.sync(() => void projectFaviconCache.hydrate())),
           Effect.flatMap((raw) => {
             if (raw === null) {
               return Effect.succeed(Option.none());
