@@ -7,6 +7,7 @@ import * as ServerConfig from "../config.ts";
 import { SqlitePersistenceMemory, layerConfig } from "../persistence/Layers/Sqlite.ts";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   ProjectId,
   MessageId,
@@ -32,9 +33,17 @@ import {
   AgentCompletionReactor,
   queueManagerResult,
 } from "../orchestration/AgentCompletionReactor.ts";
+import {
+  OrchestrationCommandIdConflictError,
+  OrchestrationCommandInvariantError,
+  OrchestrationCommandPreviouslyRejectedError,
+  type OrchestrationDispatchError,
+} from "../orchestration/Errors.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
-import { PeerError } from "./AgentMachineClient.ts";
+import { PlacedManagerAuthority } from "../mcp/toolkits/agents/placedManagerAuthority.ts";
+import { AgentsUnavailableError } from "../mcp/toolkits/agents/tools.ts";
+import { PeerError, type PeerCommand } from "./AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "./AgentMachines.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
 import { recoverOutageHold } from "./recoverOutageHold.ts";
@@ -43,6 +52,7 @@ import { statusRemoteAgentOfflineAt, statusRemoteAgentLabel } from "@cp/contract
 import { RemoteAgentBridge, makeRemoteAgentBridge } from "./RemoteAgentBridge.ts";
 import { UNRECORDED_START_FAILURE_MS } from "./remoteAgentState.ts";
 import {
+  agentCreateIds,
   agentDeliveryStartId,
   assignmentAnswer,
   CUT_OFF_BY_RESTART,
@@ -52,6 +62,7 @@ import {
   RemoteAgents,
   RemoteAgentsLive,
   remoteSettlementBlockedByWork,
+  type CreateRemoteInput,
 } from "./RemoteAgents.ts";
 import {
   RemoteAgentStore,
@@ -108,10 +119,17 @@ const completedTurn = (turnId = "turn-1") => ({
 
 interface HarnessOptions {
   readonly startError?: () => PeerError | undefined;
+  /** Runs before the machine takes a command. A failure means it never answered. */
+  readonly beforeDispatch?: (command: PeerCommand) => Effect.Effect<void, PeerError>;
   readonly storeLayer?: Layer.Layer<RemoteAgentStore>;
   readonly queuedReply?: Effect.Effect<void>;
   readonly registry?: { readonly store: RemoteAgentStoreShape; readonly sql: SqlClient.SqlClient };
   readonly replayPush?: boolean;
+  /** Answers a command before it is saved, as the engine's receipts and checks would. */
+  readonly beforeAppend?: (
+    command: OrchestrationCommand,
+    appended: ReadonlyArray<OrchestrationCommand>,
+  ) => Effect.Effect<void, OrchestrationDispatchError>;
   /** While it returns true, reading an event fails as a transient store error would. */
   readonly failEventReads?: () => boolean;
   readonly refuseStep?: "thread.session.stop" | "thread.archive";
@@ -203,7 +221,8 @@ const harness = (options: HarnessOptions = {}) => {
       if (error) return Effect.fail(error);
       return args[1].type === options.refuseStep
         ? Effect.fail(new PeerError({ kind: "turn-refused", detail: "Step refused" }))
-        : peer.service.dispatch(...args).pipe(
+        : (options.beforeDispatch?.(args[1]) ?? Effect.void).pipe(
+            Effect.andThen(peer.service.dispatch(...args)),
             Effect.tap(() => {
               if (args[1].type === "thread.settle" && options.settleReply)
                 return options.settleReply;
@@ -234,6 +253,10 @@ const harness = (options: HarnessOptions = {}) => {
           appended.push(command);
           return { sequence: appended.length };
         }).pipe(
+          (append) =>
+            Effect.suspend(() => options.beforeAppend?.(command, appended) ?? Effect.void).pipe(
+              Effect.andThen(append),
+            ),
           Effect.tap(() =>
             command.type === "thread.activity.append" &&
             command.activity.kind === "agent-results.queued"
@@ -4556,6 +4579,947 @@ describe("RemoteAgentBridge machine health", () => {
       expect(h.pushes()).toEqual([]);
     }),
   );
+});
+
+const launchInput = (overrides: Partial<CreateRemoteInput> = {}): CreateRemoteInput => ({
+  machineId: "mini",
+  machineLabel: "Mac Mini",
+  peerProjectId: "peer-project",
+  home: {
+    project: { id: HOME_PROJECT, title: "Acme", workspaceRoot: "/work/acme" },
+    label: "This Mac",
+  },
+  creator: { id: COORDINATOR, title: "Acme" },
+  ids: agentCreateIds(COORDINATOR, "launch"),
+  threadId: "remote-1",
+  title: "Pricing",
+  message: "Compare plans.",
+  runtimeMode: "approval-required",
+  baseModel: { instanceId: "codex" as never, model: "gpt-5.4" },
+  requestedModel: undefined,
+  createdAt: TEST_NOW,
+  ...overrides,
+});
+const noAnswer = Effect.fail(new PeerError({ kind: "timeout", detail: "No answer." }));
+
+const UNCONFIRMED =
+  'Launch of agent "Pricing (on Mac Mini)" (threadId remote-1) is not confirmed. Control Plane does not know whether it started. Check Mac Mini before launching it again, or the same work may run twice. If it did start, you can still use it and its result will still arrive.';
+
+describe("launches nobody confirmed", () => {
+  const launch = Effect.gen(function* () {
+    const remote = yield* RemoteAgents;
+    const { record } = yield* remote.reserve(launchInput());
+    return yield* remote.start(launchInput(), record);
+  });
+  const saved = Effect.gen(function* () {
+    return Option.getOrThrow(yield* (yield* RemoteAgentStore).get("remote-1"));
+  });
+  const poll = Effect.gen(function* () {
+    yield* (yield* RemoteAgentBridge).pollOnce;
+  });
+  const texts = (h: ReturnType<typeof harness>) => h.pushes().map((push) => push.message.text);
+  /** The other machine finished the first message, however late it arrived there. */
+  const arrive = (h: ReturnType<typeof harness>) => {
+    const id = launchInput().ids.messageId;
+    h.peer.threads.set("remote-1", makePeerThread("remote-1", { latestTurn: completedTurn() }));
+    h.peer.details.set("remote-1", {
+      messages: [
+        {
+          id,
+          role: "user",
+          text: "Compare plans.",
+          createdAt: TEST_NOW,
+          streaming: false,
+          source: { kind: "agent", threadId: COORDINATOR },
+        },
+        { id: "a1", role: "assistant", text: "Plan B wins.", streaming: false },
+      ] as never,
+    });
+  };
+
+  for (const lost of ["thread.create", "thread.turn.start"] as const) {
+    it.effect(
+      `reports a launch once when ${lost} got no answer, then takes its late result`,
+      () => {
+        let answering = false;
+        const h = harness({
+          beforeDispatch: (command) =>
+            command.type === lost && !answering ? noAnswer : Effect.void,
+        });
+        return h.run(
+          Effect.gen(function* () {
+            yield* Effect.flip(launch);
+            if (lost === "thread.turn.start")
+              h.peer.threads.set(
+                "remote-1",
+                makePeerThread("remote-1", { latestUserMessageAt: null }),
+              );
+            yield* TestClock.adjust(Duration.seconds(119));
+            yield* poll;
+            expect(h.pushes()).toEqual([]);
+            yield* TestClock.adjust(Duration.seconds(2));
+            yield* poll;
+            yield* poll;
+            expect(h.pushes()).toMatchObject([
+              { threadId: COORDINATOR, message: { text: UNCONFIRMED } },
+            ]);
+            expect(h.enqueued).toContain(HOME_PROJECT);
+            expect((yield* saved).state).toBe("pending");
+            yield* TestClock.adjust(Duration.hours(1));
+            answering = true;
+            arrive(h);
+            yield* poll;
+            yield* poll;
+            expect(texts(h)).toEqual([UNCONFIRMED, expect.stringContaining("Plan B wins.")]);
+            expect(yield* saved).toMatchObject({ state: "open", inFlight: null });
+            const remote = yield* RemoteAgents;
+            yield* remote.send(yield* saved, {
+              text: "Now draft it.",
+              sender: { id: COORDINATOR, title: "Acme" },
+              replyTo: COORDINATOR,
+              runtimeMode: "approval-required",
+            });
+          }),
+        );
+      },
+    );
+  }
+
+  it.effect("sends only the result when the first message did arrive", () => {
+    const h = harness({
+      beforeDispatch: (command) => (command.type === "thread.turn.start" ? noAnswer : Effect.void),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* Effect.flip(launch);
+        arrive(h);
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        yield* poll;
+        expect(texts(h)).toEqual([expect.stringContaining("Plan B wins.")]);
+        expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+      }),
+    );
+  });
+
+  for (const slow of ["thread.create", "thread.turn.start"] as const) {
+    for (const ending of ["accepted", "no answer"] as const) {
+      it.effect(`says nothing while ${slow} is under way, then: ${ending}`, () =>
+        Effect.gen(function* () {
+          const reached = yield* Deferred.make<void>();
+          const answer = yield* Deferred.make<void, PeerError>();
+          const h = harness({
+            beforeDispatch: (command) =>
+              command.type === slow
+                ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+                : Effect.void,
+          });
+          yield* h.run(
+            Effect.gen(function* () {
+              const start = yield* Effect.exit(launch).pipe(Effect.forkChild);
+              yield* Deferred.await(reached);
+              if (slow === "thread.turn.start")
+                h.peer.threads.set(
+                  "remote-1",
+                  makePeerThread("remote-1", { latestUserMessageAt: null }),
+                );
+              yield* TestClock.adjust(Duration.minutes(10));
+              // The report needs the agent's lock, which the start holds.
+              const polling = yield* poll.pipe(Effect.forkChild);
+              for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+              expect(h.pushes()).toEqual([]);
+              expect((yield* saved).state).toBe("pending");
+              yield* ending === "accepted"
+                ? Deferred.succeed(answer, undefined)
+                : Deferred.failSync(
+                    answer,
+                    () => new PeerError({ kind: "timeout", detail: "No answer." }),
+                  );
+              const exit = yield* Fiber.join(start);
+              expect(Exit.isSuccess(exit)).toBe(ending === "accepted");
+              yield* Fiber.join(polling);
+              yield* poll;
+              yield* poll;
+              expect(texts(h)).toEqual(ending === "accepted" ? [] : [UNCONFIRMED]);
+            }),
+          );
+        }),
+      );
+    }
+  }
+
+  it.effect("does not report an earlier attempt while its retry is under way", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      let creates = 0;
+      const h = harness({
+        beforeDispatch: (command) =>
+          command.type !== "thread.create"
+            ? Effect.void
+            : ++creates === 1
+              ? noAnswer
+              : Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(answer))),
+      });
+      yield* h.run(
+        Effect.gen(function* () {
+          yield* Effect.flip(launch);
+          yield* TestClock.adjust(Duration.minutes(3));
+          const retry = yield* launch.pipe(Effect.forkChild);
+          yield* Deferred.await(reached);
+          yield* TestClock.adjust(Duration.minutes(3));
+          const polling = yield* poll.pipe(Effect.forkChild);
+          for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+          yield* Deferred.succeed(answer, undefined);
+          expect((yield* Fiber.join(retry)).state).toBe("open");
+          yield* Fiber.join(polling);
+          yield* poll;
+          expect(h.pushes()).toEqual([]);
+        }),
+      );
+    }),
+  );
+
+  for (const change of ["accepted", "stopping", "retried"] as const) {
+    it.effect(`looks again under the agent's lock and stays quiet when it was ${change}`, () => {
+      const h = harness({ beforeDispatch: () => noAnswer });
+      return h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          yield* Effect.flip(launch);
+          yield* TestClock.adjust(Duration.minutes(3));
+          const locked = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const holder = yield* withRemoteAgentLock(
+            "remote-1",
+            Effect.gen(function* () {
+              yield* Deferred.succeed(locked, undefined);
+              yield* Deferred.await(release);
+              yield* store.update("remote-1", (current) => ({
+                ...current,
+                ...(change === "accepted"
+                  ? { state: "open" as const }
+                  : change === "stopping"
+                    ? { stoppingAt: TEST_NOW }
+                    : { startUnconfirmedAt: "1970-01-01T00:03:00.000Z" }),
+              }));
+            }),
+          ).pipe(Effect.forkChild);
+          yield* Deferred.await(locked);
+          const polling = yield* poll.pipe(Effect.forkChild);
+          for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(holder);
+          yield* Fiber.join(polling);
+          expect(h.pushes()).toEqual([]);
+        }),
+      );
+    });
+  }
+
+  it.effect("reports once from two pollers, and once more is a replay after a crash", () => {
+    const h = harness({ beforeDispatch: () => noAnswer, replayPush: true });
+    return h.run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        yield* Effect.flip(launch);
+        const before = yield* saved;
+        yield* TestClock.adjust(Duration.minutes(3));
+        const other = yield* makeRemoteAgentBridge;
+        yield* Effect.all([poll, other.pollOnce], { concurrency: "unbounded" });
+        expect(texts(h)).toEqual([UNCONFIRMED]);
+        // The server stopped after the report and before it cleared the mark.
+        yield* store.put(before);
+        yield* poll;
+        expect(texts(h)).toEqual([UNCONFIRMED]);
+        expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+      }),
+    );
+  });
+
+  for (const refusal of ["before sending", "capacity on create", "capacity on first message"]) {
+    it.effect(`adds nothing to a refusal its launcher already got: ${refusal}`, () => {
+      const type = refusal === "capacity on create" ? "thread.create" : "thread.turn.start";
+      const h = harness({
+        beforeDispatch: (command) =>
+          command.type === type && refusal.startsWith("capacity")
+            ? Effect.fail(
+                new PeerError({ kind: "deferred", detail: "capacity controller: unsafe" }),
+              )
+            : Effect.void,
+      });
+      return h.run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const { record } = yield* remote.reserve(launchInput());
+          const recheck = Effect.gen(function* () {
+            if (refusal === "before sending" && (yield* saved.pipe(Effect.orDie)).createAttempted)
+              return yield* new RemoteAgentError({ detail: "Nothing was sent." });
+          }).pipe(Effect.provideService(RemoteAgentStore, yield* RemoteAgentStore));
+          yield* Effect.flip(remote.start(launchInput(), record, recheck));
+          const left = yield* remote.get("remote-1");
+          if (refusal === "before sending") expect(left).toEqual(Option.none());
+          else expect(Option.getOrThrow(left)).not.toHaveProperty("startUnconfirmedAt");
+          if (type === "thread.turn.start" && refusal !== "before sending")
+            h.peer.threads.set(
+              "remote-1",
+              makePeerThread("remote-1", { latestUserMessageAt: null }),
+            );
+          yield* TestClock.adjust(Duration.minutes(10));
+          yield* poll;
+          yield* poll;
+          expect(h.pushes()).toEqual([]);
+        }),
+      );
+    });
+  }
+
+  it.effect("keeps and reports a bundled first message that got no answer", () => {
+    const h = harness({ beforeDispatch: () => noAnswer });
+    return h.run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        const input = launchInput({ automatic: true });
+        const { record } = yield* remote.reserve(input);
+        yield* Effect.flip(remote.start(input, record));
+        expect(yield* saved).toMatchObject({
+          state: "pending",
+          createAttempted: true,
+          startUnconfirmedAt: TEST_NOW,
+        });
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        expect(texts(h)).toEqual([UNCONFIRMED]);
+      }),
+    );
+  });
+
+  /** The engine's receipts: an accepted or refused id is never used again for another thread. */
+  const receipts = (refuse: (command: OrchestrationCommand) => boolean = () => false) => {
+    const refused = new Map<string, string>();
+    return (command: OrchestrationCommand, appended: ReadonlyArray<OrchestrationCommand>) => {
+      if (
+        command.type !== "thread.message.user.append" &&
+        command.type !== "thread.activity.append"
+      )
+        return Effect.void;
+      const prior = appended.find((item) => item.commandId === command.commandId);
+      const target = prior && "threadId" in prior ? prior.threadId : refused.get(command.commandId);
+      if (target !== undefined && target !== command.threadId)
+        return Effect.fail(
+          new OrchestrationCommandIdConflictError({
+            commandId: command.commandId,
+            receiptAggregateKind: "thread",
+            receiptAggregateId: target,
+            commandAggregateKind: "thread",
+            commandAggregateId: command.threadId,
+          }),
+        );
+      if (refused.has(command.commandId))
+        return Effect.fail(
+          new OrchestrationCommandPreviouslyRejectedError({
+            commandId: command.commandId,
+            detail: "Refused.",
+          }),
+        );
+      if (!refuse(command)) return Effect.void;
+      refused.set(command.commandId, command.threadId);
+      return Effect.fail(
+        new OrchestrationCommandInvariantError({ commandType: command.type, detail: "Refused." }),
+      );
+    };
+  };
+  const standingInput = launchInput({ creator: { id: STANDING, title: "Lead" } });
+  const startStanding = Effect.gen(function* () {
+    const remote = yield* RemoteAgents;
+    const { record } = yield* remote.reserve(standingInput);
+    yield* Effect.flip(remote.start(standingInput, record));
+  });
+  const closeStanding = (h: ReturnType<typeof harness>) =>
+    h.threads.set(STANDING, homeThread(STANDING, { pinnedAt: TEST_NOW, settledAt: TEST_NOW }));
+  /** Another agent on the same machine that has finished, polled after "remote-1". */
+  const finishOther = (h: ReturnType<typeof harness>) =>
+    Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      yield* store.put(makeRecord({ threadId: "remote-2", title: "Other", inFlight: request() }));
+      h.peer.threads.set("remote-2", makePeerThread("remote-2", { latestTurn: completedTurn() }));
+      h.peer.details.set("remote-2", {
+        messages: finishedMessages.map((message) => ({ streaming: false, ...message })) as never,
+      });
+    });
+  const reports = (h: ReturnType<typeof harness>) =>
+    h
+      .pushes()
+      .filter((push) => push.message.text === UNCONFIRMED)
+      .map((push) => push.threadId);
+
+  it.effect("reports a retry to its new receiver and still delivers other results", () => {
+    const h = harness({
+      beforeDispatch: () => noAnswer,
+      replayPush: true,
+      beforeAppend: receipts(),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* startStanding;
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        expect(reports(h)).toEqual([STANDING]);
+        yield* startStanding;
+        closeStanding(h);
+        yield* finishOther(h);
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        yield* poll;
+        expect(reports(h)).toEqual([STANDING, COORDINATOR]);
+        expect(texts(h)).toContainEqual(expect.stringContaining("Plan B wins."));
+        expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+      }),
+    );
+  });
+
+  it.effect("reports each unanswered retry to the same receiver, once per attempt", () => {
+    const h = harness({
+      beforeDispatch: () => noAnswer,
+      replayPush: true,
+      beforeAppend: receipts(),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        for (const told of [[STANDING], [STANDING, STANDING]]) {
+          yield* startStanding;
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* poll;
+          yield* poll;
+          expect(reports(h)).toEqual(told);
+        }
+      }),
+    );
+  });
+
+  for (const [age, createdAt] of [
+    ["the same time", TEST_NOW],
+    ["an earlier time", "1969-12-31T00:00:00.000Z"],
+  ] as const)
+    it.effect(`never calls a thread it found there unsent: created at ${age}`, () => {
+      const asked: Array<string> = [];
+      const h = harness({
+        beforeDispatch: (command) => {
+          asked.push(command.type);
+          // The other machine refuses to stop a thread with another creation time.
+          return "agentLifecycle" in command && command.agentLifecycle?.createdAt !== createdAt
+            ? Effect.fail(new PeerError({ kind: "turn-refused", detail: "Not that thread." }))
+            : Effect.void;
+        },
+      });
+      return h.run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          // This home lost its record of the start that made this running thread.
+          const thread = makePeerThread("remote-1", {
+            createdAt,
+            session: { status: "running", activeTurnId: "turn-1" } as never,
+          });
+          h.peer.threads.set("remote-1", thread);
+          expect((yield* Effect.flip(launch)).detail).toContain("already on Mac Mini");
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* poll;
+          yield* poll;
+          expect(yield* saved).toMatchObject({ state: "pending", createAttempted: true });
+          expect(h.pushes()).toEqual([]);
+          h.peer.threads.delete("remote-1");
+          expect((yield* Effect.flip(remote.read(yield* saved, 1))).detail).toContain(
+            "Control Plane does not know whether Pricing started.",
+          );
+          h.peer.threads.set("remote-1", thread);
+          const stop = yield* Effect.exit(remote.stop(yield* saved, { archive: false }));
+          expect(asked).toEqual(["thread.session.stop"]);
+          // A refused Stop is an error, never a claim that it stopped.
+          expect(Exit.isSuccess(stop)).toBe(createdAt === TEST_NOW);
+          expect((yield* saved).state).toBe(createdAt === TEST_NOW ? "settled" : "pending");
+        }),
+      );
+    });
+
+  for (const refuses of ["its receiver", "everyone"] as const)
+    it.effect(`does not repeat a report refused by ${refuses}`, () => {
+      const tried: Array<string> = [];
+      const answer = receipts(
+        (command) =>
+          command.type === "thread.message.user.append" &&
+          command.message.text === UNCONFIRMED &&
+          (refuses === "everyone" || command.threadId === STANDING),
+      );
+      const h = harness({
+        beforeDispatch: () => noAnswer,
+        replayPush: true,
+        beforeAppend: (command, appended) => {
+          if (command.type === "thread.message.user.append" && command.message.text === UNCONFIRMED)
+            tried.push(command.threadId);
+          return answer(command, appended);
+        },
+      });
+      return h.run(
+        Effect.gen(function* () {
+          yield* startStanding;
+          yield* finishOther(h);
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* poll;
+          yield* poll;
+          yield* poll;
+          expect(tried).toEqual([STANDING, COORDINATOR]);
+          expect(reports(h)).toEqual(refuses === "everyone" ? [] : [COORDINATOR]);
+          expect(texts(h)).toContainEqual(expect.stringContaining("Plan B wins."));
+          expect(yield* saved).toMatchObject({ state: "pending", createAttempted: true });
+          expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+        }),
+      );
+    });
+
+  it.effect("queues a report for a linked manager once when its notice is refused", () => {
+    const h = harness({
+      beforeAppend: receipts(
+        (command) =>
+          command.type === "thread.activity.append" &&
+          command.activity.kind === "agent-results.queued",
+      ),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const manager = makeRecord({ threadId: "linked-manager", manager: true });
+        yield* store.put(manager);
+        yield* store.put(
+          makeRecord({
+            state: "pending",
+            creatorThreadId: manager.threadId,
+            createAttempted: true,
+            firstMessageId: "first",
+            startUnconfirmedAt: TEST_NOW,
+          }),
+        );
+        // Busy, so the report waits in its queue.
+        h.peer.threads.set(
+          manager.threadId,
+          makePeerThread(manager.threadId, {
+            pinnedAt: TEST_NOW,
+            session: { status: "running", activeTurnId: "turn-1" } as never,
+          }),
+        );
+        yield* finishOther(h);
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+        expect(texts(h)).toEqual([expect.stringContaining("Plan B wins.")]);
+        const queued = Option.getOrThrow(yield* store.get(manager.threadId)).queuedSends;
+        expect(queued.map((send) => send.text)).toEqual([UNCONFIRMED]);
+      }),
+    );
+  });
+
+  it.effect("tells the coordinator when the receiver closed between a report and a crash", () => {
+    const h = harness({
+      beforeDispatch: () => noAnswer,
+      replayPush: true,
+      beforeAppend: receipts(),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        yield* startStanding;
+        const before = yield* saved;
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        for (let crash = 0; crash < 2; crash++) {
+          // The server stopped after the report and before it cleared the mark.
+          yield* store.put(before);
+          closeStanding(h);
+          yield* poll;
+          expect(reports(h)).toEqual([STANDING, COORDINATOR]);
+          expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+        }
+      }),
+    );
+  });
+
+  it.effect("tries a report again after a temporary failure, without holding up others", () => {
+    let failures = 1;
+    const h = harness({
+      beforeDispatch: () => noAnswer,
+      beforeAppend: (command) =>
+        command.type === "thread.message.user.append" &&
+        command.message.text === UNCONFIRMED &&
+        failures-- > 0
+          ? Effect.die("database is locked")
+          : Effect.void,
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* startStanding;
+        yield* finishOther(h);
+        yield* TestClock.adjust(Duration.minutes(3));
+        yield* poll;
+        expect(texts(h)).toEqual([expect.stringContaining("Plan B wins.")]);
+        expect(yield* saved).toHaveProperty("startUnconfirmedAt");
+        yield* poll;
+        expect(reports(h)).toEqual([STANDING]);
+      }),
+    );
+  });
+
+  it.effect("stops at once when the poll is interrupted during a report", () =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const h = harness({
+        beforeDispatch: () => noAnswer,
+        beforeAppend: (command) =>
+          command.type === "thread.message.user.append" && command.message.text === UNCONFIRMED
+            ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.interrupt))
+            : Effect.void,
+      });
+      yield* h.run(
+        Effect.gen(function* () {
+          yield* startStanding;
+          yield* finishOther(h);
+          yield* TestClock.adjust(Duration.minutes(3));
+          yield* poll;
+          expect(yield* Deferred.isDone(reached)).toBe(true);
+          // The pass ended there: nothing after it ran.
+          expect(h.pushes()).toEqual([]);
+          expect(yield* saved).toHaveProperty("startUnconfirmedAt");
+        }),
+      );
+    }),
+  );
+
+  it.effect("covers a machine that stops answering, and its result once it is back", () => {
+    const h = harness({ beforeDispatch: () => noAnswer });
+    return h.run(
+      Effect.gen(function* () {
+        yield* Effect.flip(launch);
+        yield* TestClock.adjust(Duration.minutes(3));
+        h.peer.state.reachable = false;
+        yield* poll;
+        // The first missed answer proves nothing.
+        expect(h.pushes()).toEqual([]);
+        yield* TestClock.adjust(Duration.seconds(61));
+        yield* poll;
+        yield* TestClock.adjust(Duration.minutes(5));
+        yield* poll;
+        expect(texts(h)).toEqual([UNCONFIRMED]);
+        expect((yield* saved).state).toBe("pending");
+        h.peer.state.reachable = true;
+        arrive(h);
+        yield* TestClock.adjust(Duration.minutes(2));
+        yield* poll;
+        yield* poll;
+        expect(texts(h)).toEqual([UNCONFIRMED, expect.stringContaining("Plan B wins.")]);
+      }),
+    );
+  });
+
+  it.effect("gives an unreadable first message five minutes before reporting", () => {
+    const h = harness({
+      beforeDispatch: (command) => (command.type === "thread.turn.start" ? noAnswer : Effect.void),
+    });
+    return h.run(
+      Effect.gen(function* () {
+        yield* Effect.flip(launch);
+        arrive(h);
+        h.detail.failing = true;
+        yield* TestClock.adjust(Duration.minutes(4));
+        yield* poll;
+        expect(h.pushes()).toEqual([]);
+        yield* TestClock.adjust(Duration.minutes(2));
+        yield* poll;
+        yield* poll;
+        expect(texts(h)).toEqual([UNCONFIRMED]);
+      }),
+    );
+  });
+
+  it.effect("leaves entries that were stuck before the update alone", () => {
+    const h = harness();
+    return h.run(
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        const stuck = { state: "pending", createAttempted: true, firstMessageId: "first" } as const;
+        const records = [
+          makeRecord({ ...stuck }),
+          makeRecord({ ...stuck, threadId: "elsewhere", homeProjectId: "other-project" }),
+        ];
+        for (const record of records) yield* store.put(record);
+        yield* TestClock.adjust(Duration.days(9));
+        yield* poll;
+        yield* poll;
+        expect(h.pushes()).toEqual([]);
+        expect(yield* store.list).toEqual(records);
+      }),
+    );
+  });
+
+  for (const accepted of [false, true]) {
+    it.effect(`tells a linked manager once, unless the start landed (landed: ${accepted})`, () => {
+      const h = harness();
+      return h.run(
+        Effect.gen(function* () {
+          const store = yield* RemoteAgentStore;
+          const manager = makeRecord({ threadId: "linked-manager", manager: true });
+          yield* store.put(manager);
+          yield* store.put(
+            makeRecord({
+              state: "pending",
+              creatorThreadId: manager.threadId,
+              createAttempted: true,
+              firstMessageId: "first",
+              startUnconfirmedAt: TEST_NOW,
+            }),
+          );
+          // Its machine answers, but it is busy, so the report waits in its queue.
+          h.peer.threads.set(
+            manager.threadId,
+            makePeerThread(manager.threadId, {
+              pinnedAt: TEST_NOW,
+              session: { status: "running", activeTurnId: "turn-1" } as never,
+            }),
+          );
+          yield* TestClock.adjust(Duration.minutes(3));
+          const locked = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const holder = yield* withRemoteAgentLock(
+            "remote-1",
+            Effect.gen(function* () {
+              yield* Deferred.succeed(locked, undefined);
+              yield* Deferred.await(release);
+              if (accepted)
+                yield* store.update("remote-1", (current) => ({ ...current, state: "open" }));
+            }),
+          ).pipe(Effect.forkChild);
+          yield* Deferred.await(locked);
+          const polling = yield* poll.pipe(Effect.forkChild);
+          for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(holder);
+          yield* Fiber.join(polling);
+          if (!accepted) yield* poll;
+          expect(h.pushes()).toEqual([]);
+          const queued = Option.getOrThrow(yield* store.get(manager.threadId)).queuedSends;
+          expect(queued.map((send) => send.text)).toEqual(accepted ? [] : [UNCONFIRMED]);
+          if (!accepted) expect(yield* saved).not.toHaveProperty("startUnconfirmedAt");
+        }),
+      );
+    });
+  }
+
+  describe("a placed manager whose check times out", () => {
+    const manager = makeRecord({ threadId: "linked-manager", manager: true });
+    const detail =
+      "Could not verify the linked manager on Mac Mini. No answer. Nothing was sent. Try again once that machine answers.";
+    const MAY_HAVE_REACHED =
+      "Could not verify the linked manager on Mac Mini. No answer. Try again once that machine answers. This launch may already have reached Mac Mini. Check there before launching it again, or the same work may run twice.";
+    const input = (automatic: boolean) =>
+      launchInput({
+        creator: { id: manager.threadId, title: "Manager" },
+        ids: agentCreateIds(ThreadId.make(manager.threadId), "launch"),
+        automatic,
+      });
+    const actor = makePeerThread(manager.threadId, {
+      pinnedAt: TEST_NOW,
+      // Busy, so a report waits in its queue.
+      session: { status: "running", activeTurnId: "turn-1" } as never,
+    });
+    /** Starts as that manager. Check number `failAt` of this start times out. */
+    const startAs = (
+      request: CreateRemoteInput,
+      failAt?: number,
+      meanwhile: Effect.Effect<unknown> = Effect.void,
+    ) =>
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        let checks = 0;
+        let counting = false;
+        const authority = {
+          validate: Effect.gen(function* () {
+            if (counting && ++checks === failAt) {
+              yield* meanwhile;
+              return yield* new AgentsUnavailableError({ detail });
+            }
+            return {
+              machineId: manager.machineId,
+              peerProjectId: manager.peerProjectId,
+              project: homeProject(),
+              environmentId: EnvironmentId.make("home"),
+              invocation: null,
+              role: "standing" as const,
+              caller: { ...actor, projectId: HOME_PROJECT },
+              revalidate: Effect.void,
+            };
+          }),
+        };
+        return yield* Effect.gen(function* () {
+          const reserved = yield* remote.reserve(request);
+          counting = true;
+          return yield* remote.start(request, reserved.record);
+        }).pipe(Effect.provideService(PlacedManagerAuthority, authority));
+      });
+    const seedManager = (h: ReturnType<typeof harness>) =>
+      Effect.gen(function* () {
+        yield* (yield* RemoteAgentStore).put(manager);
+        h.peer.threads.set(manager.threadId, actor);
+      });
+    const told = Effect.gen(function* () {
+      const store = yield* RemoteAgentStore;
+      return Option.getOrThrow(yield* store.get(manager.threadId)).queuedSends.map((s) => s.text);
+    });
+
+    for (const [name, automatic, failAt] of [
+      ["before the mark", false, 2],
+      ["after the mark", false, 3],
+      ["after the mark of a bundled create", true, 3],
+      ["just before a bundled create is sent", true, 5],
+    ] as const) {
+      it.effect(`frees a first try: ${name}`, () => {
+        const h = harness();
+        return h.run(
+          Effect.gen(function* () {
+            yield* seedManager(h);
+            const error = yield* Effect.flip(startAs(input(automatic), failAt));
+            expect(error).toMatchObject({ detail });
+            expect(h.peer.commands).toEqual([]);
+            expect(yield* (yield* RemoteAgents).get("remote-1")).toEqual(Option.none());
+            yield* TestClock.adjust(Duration.minutes(10));
+            yield* poll;
+            expect(yield* told).toEqual([]);
+            // The same request, even much later.
+            expect((yield* startAs(input(automatic))).state).toBe("open");
+            expect(h.peer.commands.map((command) => command.type)).toEqual([
+              "thread.create",
+              "thread.turn.start",
+            ]);
+          }),
+        );
+      });
+
+      for (const [change, fields] of [
+        ["Stop", { stoppingAt: TEST_NOW }],
+        ["hold", { waitId: "wait-1" }],
+        ["handoff", { handoff: { id: "handoff-1" } as never }],
+      ] as const)
+        it.effect(`keeps a ${change} that lands meanwhile: ${name}`, () => {
+          const h = harness();
+          return h.run(
+            Effect.gen(function* () {
+              yield* seedManager(h);
+              const store = yield* RemoteAgentStore;
+              const land = store.update("remote-1", (current) => ({ ...current, ...fields }));
+              yield* Effect.flip(startAs(input(automatic), failAt, land.pipe(Effect.orDie)));
+              expect(h.peer.commands).toEqual([]);
+              const left = yield* saved;
+              expect(left).toMatchObject({ state: "pending", createAttempted: false, ...fields });
+              expect(left).not.toHaveProperty("startUnconfirmedAt");
+            }),
+          );
+        });
+    }
+
+    for (const [name, landed, failAt] of [
+      ["after the mark", false, 3],
+      ["just before the first message", true, 4],
+    ] as const)
+      it.effect(`keeps an earlier attempt when its retry fails ${name}`, () => {
+        let answering = false;
+        const h = harness({ beforeDispatch: () => (answering ? Effect.void : noAnswer) });
+        return h.run(
+          Effect.gen(function* () {
+            yield* seedManager(h);
+            yield* Effect.flip(startAs(input(false)));
+            if (landed)
+              h.peer.threads.set(
+                "remote-1",
+                makePeerThread("remote-1", { latestUserMessageAt: null }),
+              );
+            answering = true;
+            const first = yield* saved;
+            expect(first.createAttempted).toBe(true);
+            yield* TestClock.adjust(Duration.seconds(30));
+            const error = yield* Effect.flip(startAs(input(false), failAt));
+            expect(error.detail).toBe(MAY_HAVE_REACHED);
+            expect(h.peer.commands).toEqual([]);
+            expect(yield* saved).toMatchObject(first);
+            // Two minutes after the attempt that may have arrived.
+            yield* TestClock.adjust(Duration.seconds(91));
+            yield* poll;
+            yield* poll;
+            expect(yield* told).toEqual([UNCONFIRMED]);
+          }),
+        );
+      });
+
+    it.effect("still reports a start whose create was sent before the check failed", () => {
+      const h = harness();
+      return h.run(
+        Effect.gen(function* () {
+          yield* seedManager(h);
+          const error = yield* Effect.flip(startAs(input(false), 4));
+          expect(error.detail).toBe(MAY_HAVE_REACHED);
+          expect(h.peer.commands.map((command) => command.type)).toEqual(["thread.create"]);
+          h.peer.threads.set("remote-1", makePeerThread("remote-1", { latestUserMessageAt: null }));
+          expect((yield* saved).createAttempted).toBe(true);
+          yield* TestClock.adjust(Duration.seconds(121));
+          yield* poll;
+          yield* poll;
+          expect(yield* told).toEqual([UNCONFIRMED]);
+          expect((yield* startAs(input(false))).state).toBe("open");
+          expect(h.peer.commands.map((command) => command.type)).toEqual([
+            "thread.create",
+            "thread.turn.start",
+          ]);
+        }),
+      );
+    });
+  });
+
+  for (const ending of ["accepted", "no answer"] as const)
+    it.effect(`keeps a retry that starts while an unsent launch expires: ${ending}`, () =>
+      Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>();
+        const answer = yield* Deferred.make<void, PeerError>();
+        const h = harness({
+          beforeDispatch: (command) =>
+            command.type === "thread.create"
+              ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Deferred.await(answer)))
+              : Effect.void,
+        });
+        yield* h.run(
+          Effect.gen(function* () {
+            const store = yield* RemoteAgentStore;
+            const remote = yield* RemoteAgents;
+            const { record } = yield* remote.reserve(launchInput());
+            yield* TestClock.adjust(Duration.minutes(3));
+            const retry = yield* remote.start(launchInput(), record).pipe(Effect.forkChild);
+            yield* Deferred.await(reached);
+            const marked = yield* saved;
+            // The poll read the registry just before the retry marked it.
+            yield* store.put(record);
+            const polling = yield* poll.pipe(Effect.forkChild);
+            for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+            yield* store.put(marked);
+            if (ending === "accepted") yield* Deferred.succeed(answer, undefined);
+            else
+              yield* Deferred.failSync(
+                answer,
+                () => new PeerError({ kind: "timeout", detail: "No answer." }),
+              );
+            expect(Exit.isSuccess(yield* Fiber.await(retry))).toBe(ending === "accepted");
+            yield* Fiber.join(polling);
+            expect((yield* saved).state).toBe(ending === "accepted" ? "open" : "pending");
+            yield* TestClock.adjust(Duration.minutes(3));
+            yield* poll;
+            expect(texts(h)).toEqual(ending === "accepted" ? [] : [UNCONFIRMED]);
+          }),
+        );
+      }),
+    );
 });
 
 it.layer(NodeServices.layer)("consumed manager receipts", (it) => {
