@@ -348,7 +348,8 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
 ### Resume a waiting agent
 
 Three missed polls in a row mark the machine unreachable. A slow answer is not a miss while its
-bytes still arrive: the bridge reads on for up to 15 seconds. Without one whole answer for a minute,
+bytes still arrive: the bridge reads on for up to 15 seconds. A new connection takes two round trips
+or more, so a poll waits 6 seconds for its identity check and for the first bytes. Without one whole answer for a minute,
 those cut-off reads count as misses too. Other callers keep their 3 second limit, except that a
 request before a send may take up to 10 seconds, inside the time of the whole send. One that got less
 than 3 seconds because that time ran out is not a miss. A slow answer

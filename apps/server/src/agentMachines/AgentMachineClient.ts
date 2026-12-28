@@ -57,6 +57,11 @@ import {
 /** Orchestration protocol this build speaks; a peer that differs is refused. */
 export const AGENT_MACHINE_PROTOCOL_VERSION = 1;
 export const PEER_REQUEST_TIMEOUT = Duration.seconds(3);
+/**
+ * The same for the identity check of a poll and the first bytes of its answer. A new
+ * connection needs two round trips, more with TLS, and each miss makes the next poll open one.
+ */
+export const POLL_REQUEST_TIMEOUT = Duration.seconds(6);
 // A destination may spend five seconds on each controller read, including
 // process startup and parsing. A turn reserves and then rechecks before commit.
 const READINESS_TIMEOUT = Duration.seconds(8);
@@ -263,6 +268,7 @@ const makeClient = (baseUrl: string) => HttpApiClient.make(EnvironmentHttpApi, {
 /** The peer's own descriptor. Its environment id is checked before any token is sent. */
 export const fetchPeerDescriptor = (
   baseUrl: string,
+  limit?: Duration.Duration,
 ): Effect.Effect<ExecutionEnvironmentDescriptor, PeerError, HttpClient.HttpClient> =>
   call(
     Effect.gen(function* () {
@@ -277,11 +283,16 @@ export const fetchPeerDescriptor = (
       }
       return descriptor;
     }),
+    limit,
   );
 
 /** Confirms the server at `baseUrl` is still the machine that was linked. */
-export const requirePeerIdentity = (baseUrl: string, environmentId: string) =>
-  fetchPeerDescriptor(baseUrl).pipe(
+export const requirePeerIdentity = (
+  baseUrl: string,
+  environmentId: string,
+  limit?: Duration.Duration,
+) =>
+  fetchPeerDescriptor(baseUrl, limit).pipe(
     Effect.flatMap((descriptor) =>
       descriptor.environmentId === environmentId
         ? Effect.succeed(descriptor)
@@ -512,8 +523,8 @@ export const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
 /**
  * The peer's shell. It grows with the number of threads, so a slow link can need
  * several seconds for it. A caller gets `PeerRequestLimit` for the whole
- * answer. A `patient` one gets that long for the first bytes and between any
- * two, up to `PATIENT_SHELL_TIMEOUT` in total, so silence still ends it early.
+ * answer. A `patient` one gets `POLL_REQUEST_TIMEOUT` for the first bytes and the
+ * usual limit between any two, up to `PATIENT_SHELL_TIMEOUT` in total, so silence still ends it early.
  */
 export const fetchPeerShell = (
   baseUrl: string,
@@ -521,7 +532,10 @@ export const fetchPeerShell = (
   patient = false,
 ): Effect.Effect<OrchestrationShellSnapshot, PeerError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
-    const limitMs = Duration.toMillis(yield* requestLimit());
+    const limitMs = Duration.toMillis(
+      yield* requestLimit(patient ? POLL_REQUEST_TIMEOUT : undefined),
+    );
+    const pauseMs = Math.min(limitMs, Duration.toMillis(PEER_REQUEST_TIMEOUT));
     const startedAt = yield* Clock.currentTimeMillis;
     let bytesAt: number | undefined;
     // Only a JSON answer is the peer's. A proxy page gets the plain limit.
@@ -550,7 +564,7 @@ export const fetchPeerShell = (
         const now = yield* Clock.currentTimeMillis;
         const deadline = patient
           ? Math.min(
-              (bytesAt ?? startedAt) + limitMs,
+              bytesAt === undefined ? startedAt + limitMs : bytesAt + pauseMs,
               startedAt + Duration.toMillis(PATIENT_SHELL_TIMEOUT),
             )
           : startedAt + limitMs;

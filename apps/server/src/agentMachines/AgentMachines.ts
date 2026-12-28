@@ -82,6 +82,7 @@ import {
   ANSWER_TOO_LONG,
   PATIENT_SHELL_TIMEOUT,
   PeerRequestLimit,
+  POLL_REQUEST_TIMEOUT,
   STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
@@ -411,6 +412,7 @@ const make = Effect.gen(function* () {
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
     freshIdentity: boolean | "remoteManager" = false,
     operation: "machine" | "plan" | "telemetry" = "machine",
+    identityLimit?: Duration.Duration,
   ): Effect.Effect<A, PeerError> =>
     Effect.suspend(() => {
       const stallAtStart = stallMeter();
@@ -430,7 +432,7 @@ const make = Effect.gen(function* () {
         const verifiedAt = identities.get(machineId)?.verifiedAt;
         const now = yield* nowMs;
         if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
-          const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+          const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId, identityLimit);
           if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
             return yield* new PeerError({
               kind: "incompatible",
@@ -558,8 +560,12 @@ const make = Effect.gen(function* () {
           false,
           "telemetry",
         );
-      const snapshot = yield* withPeer(machineId, ({ baseUrl, token }) =>
-        fetchPeerShell(baseUrl, token, options?.patient),
+      const snapshot = yield* withPeer(
+        machineId,
+        ({ baseUrl, token }) => fetchPeerShell(baseUrl, token, options?.patient),
+        false,
+        "machine",
+        options?.patient ? POLL_REQUEST_TIMEOUT : undefined,
       ).pipe(
         // A peer that answers but refuses the shell (such as a missing route on an
         // older build) cannot be polled: show it and let pollers back off.
