@@ -135,7 +135,7 @@ export type ReachResponse = typeof ReachResponse.Type;
 export const MemorySyncInput = Schema.Struct({ bundle: Schema.String });
 export const MemorySyncResult = Schema.Struct({
   bundle: Schema.String,
-  /** The merge commit made here, or null when the caller sent nothing new. */
+  /** The commit this ledger moved to, or null when the caller sent nothing new. */
   commit: Schema.NullOr(Schema.String),
 });
 export type MemorySyncResult = typeof MemorySyncResult.Type;

@@ -62,7 +62,7 @@ export interface MemoryLedgerShape {
   readonly readIndex: (indexScope: string) => Effect.Effect<string, MemoryLedgerError>;
   /** This ledger as a git bundle, for a linked machine. */
   readonly createBundle: Effect.Effect<Buffer, MemoryLedgerError>;
-  /** Merges a linked machine's bundle as one commit; commit is null when nothing was new. */
+  /** Merges a linked machine's bundle; commit is where this ledger moved to, or null when nothing was new. */
   readonly mergeBundle: (
     bundle: Uint8Array,
     peerLabel: string,
