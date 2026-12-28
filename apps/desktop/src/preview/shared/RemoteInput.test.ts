@@ -319,7 +319,7 @@ describe("input from a person elsewhere", () => {
     ).toBe(false);
   });
 
-  it.each(["AltGraph", "ContextMenu", "F13", "AudioVolumeUp"])(
+  it.each(["AltGraph", "Clear", "ContextMenu", "F13", "AudioVolumeUp"])(
     "does not play %s, which would reach the page without a name",
     async (name) => {
       const { input, contents, onSend } = setup();
