@@ -970,6 +970,9 @@ export class LedgerWriter {
         "core.hooksPath=/dev/null",
         "-c",
         "core.autocrlf=false",
+        // Sync resolves conflicts itself. A replayed old answer would hide them from it.
+        "-c",
+        "rerere.enabled=false",
         ...args,
       ],
       {

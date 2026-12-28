@@ -282,6 +282,49 @@ describe("ledger sync", () => {
     expect(await ids(mac.rootDir)).toEqual(["from-mac", "from-pc"]);
   });
 
+  it.each(["the same proposal kept", "the same memory edited by hand"])(
+    "settles crossing syncs when git replays old conflict answers: %s on both machines",
+    async (change) => {
+      const edited = change.includes("edited");
+      await mac.record({
+        ...base,
+        status: edited ? "current" : "proposed",
+        scope: "global",
+        title: "Shared",
+        body: "Text",
+        id: "shared",
+      });
+      await syncRound();
+      for (const [writer, who] of [
+        [mac, "First"],
+        [pc, "Second"],
+      ] as const) {
+        await writer.withExclusiveGit(async (git) => {
+          await git(["config", "--local", "rerere.enabled", "true"]);
+          await git(["config", "--local", "rerere.autoupdate", "true"]);
+          if (!edited) return;
+          const file = NodePath.join(writer.rootDir, "global", "shared.md");
+          const text = await NodeFSP.readFile(file, "utf8");
+          await NodeFSP.writeFile(file, text.replace("Text", `${who} text`));
+          await git(["commit", "-qam", "edit by hand"]);
+        });
+        if (!edited) await writer.keepProposal("shared", { decidedBy: who });
+      }
+      for (let i = 0; i < 3; i++) {
+        const [macBundle, pcBundle] = [await mac.createBundle(), await pc.createBundle()];
+        await mac.mergeBundle(pcBundle, "NickPC");
+        await pc.mergeBundle(macBundle, "MacBook");
+      }
+      await syncRound();
+      expect(await head(mac.rootDir)).toBe(await head(pc.rootDir));
+      for (const { rootDir } of [mac, pc]) {
+        expect(await ids(rootDir)).toEqual(["shared"]);
+        expect(await listInbox(rootDir)).toEqual([]);
+        expect(gitStatus(rootDir)).toBe("");
+      }
+    },
+  );
+
   /** Runs `during` just before `writer` moves to the shared history. */
   const beforeSettling = (writer: LedgerWriter, during: (git: any) => Promise<void>) => {
     const git = (writer as any).git.bind(writer);
