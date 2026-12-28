@@ -1,4 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off globalFetch:off - One test needs a real Node server and a client that hangs up.
 import * as Schema from "effect/Schema";
+import * as NodeHttp from "node:http";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { AgentAdmission } from "../agentMachines/admission.ts";
@@ -6,11 +9,13 @@ import {
   AuthSessionId,
   EnvironmentHttpApi,
   EnvironmentId,
+  LOOKS_UP_START_HEADER,
   ProviderInstanceId,
   ProviderDriverKind,
   type ServerProvider,
 } from "@cp/contracts";
 import { HostProcessEnvironment, HostProcessHomeDirectory } from "@cp/shared/hostProcess";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,9 +27,11 @@ import {
   HttpClientResponse,
   HttpRouter,
   HttpPlatform,
+  HttpServer,
   Etag,
 } from "effect/unstable/http";
 import * as HttpApi from "effect/unstable/httpapi/HttpApi";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 import { fetchPeerReadiness } from "../agentMachines/AgentMachineClient.ts";
 import { linkTokenSubject, UNTAGGED_LINK_SUBJECT } from "../agentMachines/linkToken.ts";
@@ -55,6 +62,7 @@ const makePeer = (
     readonly admit?: () => { reason: string } | { offer: never } | null;
     readonly existing?: ReadonlySet<string>;
     readonly beforeCommit?: (command: { readonly type: string }) => Effect.Effect<void>;
+    readonly database?: Layer.Layer<SqlClient.SqlClient>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -139,7 +147,7 @@ const makePeer = (
             ),
         }),
       ),
-      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(options.database ?? SqlitePersistenceMemory),
       Layer.provideMerge(WorkspacePaths.layer),
       Layer.provideMerge(ServerConfig.layerTest(root, root)),
       Layer.provide(HttpPlatform.layer),
@@ -152,6 +160,10 @@ const makePeer = (
     yield* Effect.addFinalizer(() => Effect.promise(() => web.dispose()));
     return {
       web,
+      routes,
+      services: Layer.mergeAll(WorkspacePaths.layer, ServerConfig.layerTest(root, root)).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
       homes,
       inspections,
       linked,
@@ -504,4 +516,112 @@ it.live("launches a create and its first turn on one check, serialized per machi
       (yield* post({ ...mismatched, turn: { ...mismatched.turn, threadId: "other" } })).status,
     ).toBe(400);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("keeps a turn start of an older linked home unanswered until its answer goes out", () =>
+  Effect.gen(function* () {
+    const database = yield* Layer.build(SqlitePersistenceMemory);
+    const sql = Context.get(database, SqlClient.SqlClient);
+    const reached = yield* Deferred.make<void>();
+    const hungUp = yield* Deferred.make<void>();
+    const { routes, services, commands, linked, setPrincipal } = yield* makePeer({
+      database: Layer.succeedContext(database),
+      beforeCommit: (command) =>
+        Effect.gen(function* () {
+          const { threadId, message } = command as unknown as {
+            threadId: string;
+            message: { messageId: string };
+          };
+          yield* sql`INSERT INTO waiting_turn_starts (thread_id, message_id, sequence, position,
+              last_sequence, accepted_at, unanswered)
+            VALUES (${threadId}, ${message.messageId}, 1, 1, 1, '', 1)`;
+          if (!message.messageId.endsWith(":hangs")) return;
+          yield* Deferred.succeed(reached, undefined);
+          return yield* Effect.never.pipe(
+            Effect.onInterrupt(() => Deferred.succeed(hungUp, undefined)),
+          );
+        }).pipe(Effect.orDie),
+    });
+    const server = yield* Layer.build(
+      HttpRouter.serve(routes, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(() => NodeHttp.createServer(), { host: "127.0.0.1", port: 0 }),
+        ),
+        Layer.provide(services),
+      ),
+    );
+    const { address } = Context.get(server, HttpServer.HttpServer);
+    if (typeof address === "string" || !("port" in address)) throw new Error("no port");
+    const post = (
+      id: string,
+      header?: string,
+      signal?: AbortSignal,
+      messageId = `cp-remote-send:agent:${id}`,
+    ) =>
+      fetch(`http://127.0.0.1:${address.port}/api/orchestration/dispatch`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(header === undefined ? {} : { [LOOKS_UP_START_HEADER]: header }),
+        },
+        body: encodeJson({
+          type: "thread.turn.start",
+          commandId: `command-${id}`,
+          threadId: "agent",
+          message: { messageId, role: "user", text: "test", attachments: [] },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          createdAt: "2026-12-18T03:40:46.423Z",
+        }),
+        ...(signal ? { signal } : {}),
+      });
+    const sent = (...input: Parameters<typeof post>) =>
+      Effect.promise(() => post(...input).then(async (r) => [r.status, await r.text()][0])).pipe(
+        Effect.map((status) => {
+          expect(status).toBe(200);
+          return (commands.at(-1) as { options?: unknown }).options;
+        }),
+      );
+    const unanswered = (id: string) =>
+      sql<{ unanswered: number }>`SELECT unanswered FROM waiting_turn_starts
+        WHERE message_id = ${`cp-remote-send:agent:${id}`}`.pipe(
+        Effect.map((rows) => rows[0]?.unanswered),
+      );
+
+    // Sent directly, or not to be told apart from that. A strange header is no promise.
+    for (const [id, header] of [
+      ["0b6c", undefined],
+      ["instruction-1", undefined],
+      ["peer:reply:1", undefined],
+      ["odd", "yes"],
+      ["empty", ""],
+    ] as const) {
+      expect(yield* sent(id, header), id).toEqual({ unansweredStart: true });
+      expect(yield* unanswered(id), id).toBe(0);
+    }
+    // An older home sends these again itself, and a newer one looks its starts up.
+    const ordinary = [
+      ["result:1", undefined],
+      ["peer:1", undefined],
+      ["a".repeat(64), undefined],
+      ["instruction-2", "1"],
+    ] as const;
+    for (const [id, header] of ordinary) expect(yield* sent(id, header), id).toBeUndefined();
+    expect(yield* sent("other", undefined, undefined, "typed-by-a-user")).toBeUndefined();
+    // Only a machine link is a home.
+    setPrincipal({ ...linked, scopes: [...linked.scopes, "access:write"] });
+    expect(yield* sent("not-a-link")).toBeUndefined();
+    setPrincipal(linked);
+
+    // A home that gave up never got the answer: its request ends here as well.
+    const gaveUp = new AbortController();
+    const lost = post("hangs", undefined, gaveUp.signal).catch(() => "gave up");
+    yield* Deferred.await(reached);
+    gaveUp.abort();
+    expect(yield* Effect.promise(() => lost)).toBe("gave up");
+    yield* Deferred.await(hungUp);
+    yield* sent("later");
+    expect(yield* unanswered("later")).toBe(0);
+    expect(yield* unanswered("hangs")).toBe(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

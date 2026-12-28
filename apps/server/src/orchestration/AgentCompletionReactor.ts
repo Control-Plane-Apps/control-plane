@@ -40,12 +40,14 @@ import {
   isStatusMessageId,
   statusStallMinutesOf,
   type OrchestrationEvent,
+  type OrchestrationSession,
   type OrchestrationThreadActivityTone,
   type ProviderInstanceId,
   type RuntimeMode,
   type ProjectAssistant,
   type ProjectId,
   ThreadId,
+  TurnId,
 } from "@cp/contracts";
 import { makeDrainableWorker } from "@cp/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
@@ -58,9 +60,11 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { Fragment } from "effect/unstable/sql/Statement";
 
 import {
   RemoteAgentStore,
+  type RemoteAgentStoreError,
   type RemoteAgentStoreShape,
   type RemoteAgentRecord,
 } from "../agentMachines/RemoteAgentStore.ts";
@@ -78,10 +82,15 @@ import {
 } from "../persistence/Services/ProjectionThreads.ts";
 import { ProjectionThreadSessionRepository } from "../persistence/Services/ProjectionThreadSessions.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
-import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
+import {
+  ProjectionThreadMessageRepositoryLive,
+  resultBatch,
+} from "../persistence/Layers/ProjectionThreadMessages.ts";
+import { ProjectionThreadMessageRepository } from "../persistence/Services/ProjectionThreadMessages.ts";
 import { forkParked } from "../serverActivation.ts";
 import { AgentLineage } from "./agentLineage.ts";
 import {
+  AGENT_CONTINUATION_PREFIX,
   AGENT_DELIVERY_START_PREFIX,
   AGENT_DELIVERY_RETRY_PREFIX,
   REGISTRY_RETRY_PREFIX,
@@ -93,6 +102,8 @@ import {
   agentDeliveryStartId,
   agentPushFailedId,
   agentPushId,
+  isDeliveryReport,
+  isUndeliveredReport,
 } from "./agentProtocol.ts";
 import {
   followsDeliveryStart,
@@ -101,15 +112,46 @@ import {
   makeAgentPushQueries,
   openMessageQuestions,
   type AgentDelivery,
+  type AgentResult,
   type OwedResult,
 } from "./agentPushes.ts";
+import {
+  answerMarks,
+  markedAnswer,
+  PROJECT_QUESTION_START,
+  shownQuestion,
+  shownReply,
+} from "./answerMarks.ts";
+import {
+  closedQuestions,
+  formatProjectAnswer,
+  formatUnanswerable,
+  questionClosed,
+  lastResumeAttempt,
+  resumesAfterRestart,
+} from "./projectQuestions.ts";
 import { isOrchestrationCommandRejection } from "./Errors.ts";
+import { cutSendProjects, pruneCutSends, reportCutSends } from "./cutSends.ts";
 import { droppedNotice, handOverResults, isHandedOverId, supersededId } from "./resultHandover.ts";
 import { agentStartBlock } from "./sessionStop.ts";
+import { readServerStart } from "./instructionAge.ts";
+import { makeUndeliveredSends, stopsReportedAfter } from "./undeliveredSends.ts";
+import {
+  recoverWaitingStarts,
+  reportUnconfirmedStarts,
+  type DeferredStarts,
+  type LostRequest,
+  type WaitingMessage,
+} from "./waitingStarts.ts";
 import {
   OrchestrationEngineService,
   type OrchestrationEngineShape,
 } from "./Services/OrchestrationEngine.ts";
+
+/** Starts with a row of their own are left to `waitingStarts.ts`, which knows how far they got. */
+const notRecorded = (sql: SqlClient.SqlClient, threadId: Fragment, messageId: Fragment) =>
+  sql`NOT EXISTS (SELECT 1 FROM waiting_turn_starts recorded
+    WHERE recorded.thread_id = ${threadId} AND recorded.message_id = ${messageId})`;
 
 /**
  * User messages an exited server accepted but never recorded as started, oldest
@@ -156,6 +198,7 @@ const lostUserMessages = (sql: SqlClient.SqlClient) =>
       AND m.role = 'user' AND json_extract(m.source_json, '$.kind') IS NOT 'agent'
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND s.status IS NOT 'starting'
+      AND ${notRecorded(sql, sql`m.thread_id`, sql`m.message_id`)}
       -- Sent during a turn that has since ended: the turn may have taken it in
       -- and left no receipt, as versions before those receipts did.
       AND NOT (
@@ -237,11 +280,27 @@ const unfinishedUserStops = (sql: SqlClient.SqlClient) =>
  */
 export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* (
   protectedThreads: ReadonlySet<ThreadId>,
+  /** Threads with a provider session here. The others may only be marked to continue a turn. */
+  live: ReadonlySet<ThreadId> = protectedThreads,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const engine = yield* OrchestrationEngineService;
   // Read before the recovery below releases any pending slot.
   const lost = yield* lostUserMessages(sql);
+  yield* reportUnconfirmedStarts({
+    sql,
+    engine,
+    messages: yield* ProjectionThreadMessageRepository.pipe(
+      Effect.provide(ProjectionThreadMessageRepositoryLive),
+    ),
+    tellLinkedManager: tellLinkedManager(
+      engine,
+      Option.getOrUndefined(yield* Effect.serviceOption(RemoteAgentStore)),
+    ),
+    live,
+  }).pipe(
+    Effect.ignoreCause({ log: true, message: "Could not report messages that may have been sent" }),
+  );
   // A crash after the interrupt but before session shutdown can leave a
   // canceled slot behind. Record its cancellation without reporting a result.
   const canceled = yield* sql<{ threadId: string; requestId: string }>`
@@ -295,6 +354,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
     WHERE p.turn_id IS NULL AND p.state = 'pending' AND p.checkpoint_turn_count IS NULL AND p.pending_message_id GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status IN ('ready', 'starting')) AND s.active_turn_id IS NULL
+      AND ${notRecorded(sql, sql`p.thread_id`, sql`p.pending_message_id`)}
   `;
   for (const row of interrupted) {
     const threadId = ThreadId.make(row.threadId);
@@ -337,6 +397,7 @@ export const recoverUnadoptedAsks = Effect.fn("recoverUnadoptedAsks")(function* 
       AND m.message_id NOT GLOB ${AGENT_PUSH_MESSAGE_PREFIX + "*"}
       AND t.deleted_at IS NULL AND t.archived_at IS NULL
       AND (s.status IS NULL OR s.status = 'ready') AND s.active_turn_id IS NULL
+      AND ${notRecorded(sql, sql`m.thread_id`, sql`m.message_id`)}
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_command_receipts done
         WHERE done.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
@@ -468,6 +529,11 @@ export class AgentCompletionReactor extends Context.Service<
   AgentCompletionReactor,
   {
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
+    /**
+     * Cold startup only: sends or reports every message an exited server had
+     * accepted and not finished delivering. `live` threads are left alone.
+     */
+    readonly recoverWaitingStarts: (live: ReadonlySet<string>) => Effect.Effect<void>;
     /** Resolves once every event committed so far has been handled. */
     readonly drain: Effect.Effect<void>;
     /**
@@ -533,6 +599,11 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   input: {
     readonly pushId: string;
     readonly linkedChild?: RemoteAgentRecord;
+    /** For news without a request: it is queued only if `holds` under this agent's lock. */
+    readonly condition?: {
+      readonly threadId: string;
+      readonly holds: Effect.Effect<boolean, RemoteAgentStoreError>;
+    };
     readonly completed?: boolean;
     readonly replyPath: ReadonlyArray<ThreadId>;
     readonly sender: { readonly id: string; readonly title: string };
@@ -605,6 +676,15 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
       const received = latest.resultReceipts?.includes(input.pushId);
       if (!received && (latest.state !== "open" || latest.stoppingAt || latest.handoff))
         return Option.none<RemoteAgentRecord>();
+      if (!child && input.condition && !received) {
+        const { threadId, holds } = input.condition;
+        return yield* withRemoteAgentLock(
+          threadId,
+          Effect.gen(function* () {
+            return (yield* holds) ? yield* admit() : Option.none<RemoteAgentRecord>();
+          }),
+        );
+      }
       if (!child) return received ? Option.some(latest) : yield* admit();
       const request = child.inFlight;
       if (child.threadId !== input.sender.id || child.manager || !request)
@@ -683,6 +763,44 @@ export const queueManagerResult = Effect.fn("AgentCompletionReactor.queueManager
   return true;
 });
 
+/** Puts the end of a lost message in the queue of the manager that sent it, once, as its result. */
+const tellLinkedManager =
+  (engine: OrchestrationEngineShape, store: RemoteAgentStoreShape | undefined) =>
+  (request: LostRequest) =>
+    Effect.gen(function* () {
+      const { threadId, title, source } = request;
+      const sender = source.replyTo ?? source.threadId;
+      if (!store || !sender) return false;
+      const manager = Option.getOrNull(yield* store.get(sender));
+      if (
+        manager?.manager !== true ||
+        manager.homeProjectId !== request.projectId ||
+        manager.creatorThreadId !== request.coordinatorId
+      )
+        return false;
+      return yield* queueManagerResult(store, engine, manager, {
+        pushId: agentPushId(threadId, request.messageId),
+        replyPath: [...(source.replyPath ?? [sender]), threadId],
+        sender: { id: threadId, title },
+        text: formatAgentResult({
+          agentTitle: title,
+          agentThreadId: threadId,
+          outcome: { kind: "failed", lastError: request.detail },
+          text: `Your message was: ${request.text}`,
+          questions: [],
+        }),
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+    }).pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("could not tell a manager on another machine", { cause }).pipe(
+              Effect.as(false),
+            ),
+      ),
+    );
+
 /** Log and continue, so one bad request or recipient never blocks the rest. */
 const warnOnFailure =
   (message: string, annotations: Record<string, unknown>) =>
@@ -752,14 +870,22 @@ export const make = Effect.gen(function* () {
   const sessions = yield* ProjectionThreadSessionRepository;
   const turns = yield* ProjectionTurnRepository;
   const activities = yield* ProjectionThreadActivityRepository;
+  const messages = yield* ProjectionThreadMessageRepository;
   const lineage = yield* AgentLineage;
   const remoteStore = yield* Effect.serviceOption(RemoteAgentStore);
   const sql = yield* SqlClient.SqlClient;
   const queries = makeAgentPushQueries(sql);
+  const undelivered = makeUndeliveredSends(sql, engine, yield* readServerStart(sql));
+  // Read before the server takes commands. After a failure, the first use tries again.
+  let reportedAfter = yield* stopsReportedAfter(sql).pipe(Effect.orElseSucceed(() => undefined));
 
   const phases = managerPhases(sql);
   const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
   const admission = Option.getOrUndefined(yield* Effect.serviceOption(AgentAdmission));
+  // Startup resumes cut-off turns after this, so later attempts are this server run's own.
+  const earlierAttempts = yield* lastResumeAttempt(sql);
+  /** Starts, by sequence, that a restart left waiting and this server has not decided on yet. */
+  const putAside = new Set<number>();
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
   const getThread = (threadId: ThreadId) =>
     threads.getById({ threadId }).pipe(Effect.map(Option.getOrNull));
@@ -817,6 +943,61 @@ export const make = Effect.gen(function* () {
         );
       }),
     );
+
+  /**
+   * Who takes the answer to a question from another Project's coordinator: the
+   * thread that asked, or the coordinator that replaced it. An archived Project
+   * keeps the answer until it is unarchived. Null for any other request.
+   */
+  const askingCoordinator = Effect.fn("AgentCompletionReactor.askingCoordinator")(function* (
+    agent: ProjectionThread,
+    replyTo: ThreadId,
+  ) {
+    const asker = yield* getThread(replyTo);
+    if (asker === null || asker.projectId === agent.projectId) return null;
+    const home = Option.getOrNull(yield* projects.getById({ projectId: asker.projectId }));
+    if (!home?.assistant || home.assistant.scope === "global" || home.deletedAt !== null)
+      return null;
+    const target = home.assistant.coordinatorThreadId;
+    const recipient = target === replyTo ? asker : yield* getThread(target);
+    return recipient?.projectId === home.projectId &&
+      recipient.deletedAt === null &&
+      recipient.archivedAt === null
+      ? { target, projectId: home.projectId }
+      : null;
+  });
+
+  /**
+   * The part of a result that may leave the Project: its last reply with one
+   * complete marked answer to the question. A continuation is looked up by its question, and
+   * with no answer it only repeats what the asker was already told.
+   */
+  const answerTo = Effect.fn("AgentCompletionReactor.answerTo")(function* (
+    { agentThreadId, requestId }: OwedResult,
+    result: AgentResult,
+  ) {
+    const turnId = requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+      ? TurnId.make(requestId.slice(AGENT_CONTINUATION_PREFIX.length))
+      : null;
+    const questionId = turnId
+      ? (Option.getOrNull(yield* turns.getContinuationRequest({ threadId: agentThreadId, turnId }))
+          ?.messageId ?? requestId)
+      : requestId;
+    const marks = (text: string) => markedAnswer(questionId, text) !== null;
+    const marked =
+      !result.text || marks(result.text)
+        ? result.text
+        : (yield* queries.readAgentReplies({
+            agentThreadId,
+            requestId,
+            containing: answerMarks(questionId).open,
+          })).find(marks);
+    return {
+      questionId,
+      result: { ...result, text: marked ?? result.text },
+      repeatsNoAnswer: turnId !== null && !marked,
+    };
+  });
 
   /** The recipient if it can still take the result, else the coordinator. */
   const resolveTarget = Effect.fn("AgentCompletionReactor.resolveTarget")(function* (
@@ -877,7 +1058,7 @@ export const make = Effect.gen(function* () {
   });
 
   const deliverResult = Effect.fn("AgentCompletionReactor.deliverResult")(function* (
-    project: ActiveProject,
+    project: ActiveProject & { readonly title: string },
     owed: OwedResult,
     terminals: readonly Terminal[],
   ) {
@@ -887,6 +1068,10 @@ export const make = Effect.gen(function* () {
       queries.readAgentResult({ agentThreadId, requestId }),
     ]);
     if (agent === null || result === null) return;
+    // The resumed turn still answers. Its end, or the end of its session, starts a pass.
+    if (yield* resumesAfterRestart(sql, agentThreadId, earlierAttempts)) return;
+    // Whoever gets the whole reply gets it as the user sees it.
+    const reply = result.text && (yield* shownReply(sql, agentThreadId, result.text));
     const pushId = agentPushId(agentThreadId, requestId);
     const createdAt = yield* nowIso;
     if (isReachRequestId(requestId)) {
@@ -896,7 +1081,7 @@ export const make = Effect.gen(function* () {
         agentTitle: agent.title,
         agentThreadId,
         outcome: result.outcome,
-        text: result.text,
+        text: reply,
         questions: openMessageQuestions(
           yield* activities.listUserInputLifecycleByThreadId({ threadId: agentThreadId }),
         ),
@@ -924,12 +1109,35 @@ export const make = Effect.gen(function* () {
       });
       return;
     }
-    const route = yield* resolveTarget(project, agent, owed.replyTo);
+    const asking =
+      project.assistant.scope === "global" ? null : yield* askingCoordinator(agent, owed.replyTo);
+    // Its Project's pass starts the delivery; nothing in this one would.
+    if (asking) yield* enqueueOther(asking.projectId);
+    const answered = asking ? yield* answerTo(owed, result) : null;
+    // A replaced coordinator can have a private title, so another Project sees only this one.
+    const senderTitle = asking ? project.title : agent.title;
+    if (answered?.repeatsNoAnswer) {
+      yield* appendActivity({
+        id: pushId,
+        threadId: agentThreadId,
+        tone: "info",
+        kind: "agent-results.undelivered",
+        summary: "No answer sent",
+        detail:
+          "The coordinator that asked already knows there was no answer, and this turn did not mark one.",
+        createdAt,
+      });
+      return;
+    }
+    const route = asking
+      ? { target: asking.target, blockedManagerId: undefined, manager: null }
+      : yield* resolveTarget(project, agent, owed.replyTo);
     const { manager, blockedManagerId } = route;
     let target = route.target;
     let assistant = project.assistant;
     if (target === agentThreadId) {
-      // Set as coordinator promoted the agent, so the result has nowhere to go.
+      // Set as coordinator promoted the agent, or the thread that asked from
+      // outside the Project is gone, so the result has nowhere to go.
       // The activity takes the push id, which marks the request handled.
       yield* appendActivity({
         id: pushId,
@@ -938,7 +1146,9 @@ export const make = Effect.gen(function* () {
         kind: "agent-results.undelivered",
         summary: "Result not delivered",
         detail:
-          "This thread became the coordinator, so its result for an earlier request was not sent.",
+          (yield* getThread(owed.replyTo))?.projectId === project.id
+            ? "This thread became the coordinator, so its result for an earlier request was not sent."
+            : "The thread that asked, or its Project, is no longer available, so the answer was not sent.",
         createdAt,
       });
       return;
@@ -959,7 +1169,7 @@ export const make = Effect.gen(function* () {
           agentTitle: agent.title,
           agentThreadId,
           outcome: result.outcome,
-          text: result.text,
+          text: reply,
           questions,
           statusNote: undefined,
         }),
@@ -1007,16 +1217,24 @@ export const make = Effect.gen(function* () {
           threadId: target,
           message: {
             messageId: MessageId.make(pushId),
-            text: formatAgentResult({
-              agentTitle: agent.title,
-              agentThreadId,
-              outcome: result.outcome,
-              text: result.text,
-              questions,
-              blockedManagerId,
-              // The board may already describe a different request.
-              statusNote: undefined,
-            }),
+            text: answered
+              ? formatProjectAnswer({
+                  questionId: answered.questionId,
+                  project: project.title,
+                  threadId: agentThreadId,
+                  result: answered.result,
+                  awaitsUser: questions.length > 0,
+                })
+              : formatAgentResult({
+                  agentTitle: agent.title,
+                  agentThreadId,
+                  outcome: result.outcome,
+                  text: reply,
+                  questions,
+                  blockedManagerId,
+                  // The board may already describe a different request.
+                  statusNote: undefined,
+                }),
             attachments: [],
             // No replyTo: a pushed turn never owes a result of its own.
             source: {
@@ -1028,7 +1246,7 @@ export const make = Effect.gen(function* () {
                 ...(owed.replyPath ?? (target === owed.replyTo ? [target] : [])),
                 agentThreadId,
               ],
-              ...(agent.title.trim().length > 0 ? { threadTitle: agent.title } : {}),
+              ...(senderTitle.trim().length > 0 ? { threadTitle: senderTitle } : {}),
             },
           },
           createdAt,
@@ -1038,6 +1256,7 @@ export const make = Effect.gen(function* () {
           !questions.length &&
           !blockedManagerId &&
           !manager &&
+          !asking &&
           target === owed.replyTo
           ? { emptyStoppedNotice: { worker: agentThreadId, request: requestId } }
           : yield* resultPhaseOptions(sql, terminals, owed),
@@ -1064,6 +1283,53 @@ export const make = Effect.gen(function* () {
           ),
         ),
       );
+  });
+
+  /**
+   * Tells the asker once that its question will not be answered, because the
+   * asked thread or Project is gone. It takes the answer's id, so no answer
+   * can follow and a held question is dropped instead of started.
+   */
+  const closeQuestion = Effect.fn("AgentCompletionReactor.closeQuestion")(function* (
+    projectTitle: string,
+    {
+      agentThreadId,
+      requestId,
+      replyTo,
+    }: Pick<OwedResult, "agentThreadId" | "requestId" | "replyTo">,
+  ) {
+    const agent = yield* getThread(agentThreadId);
+    const asking = agent && (yield* askingCoordinator(agent, replyTo));
+    if (!asking) return;
+    const pushId = agentPushId(agentThreadId, requestId);
+    yield* engine
+      .dispatch({
+        type: "thread.message.user.append",
+        commandId: CommandId.make(pushId),
+        threadId: asking.target,
+        message: {
+          messageId: MessageId.make(pushId),
+          text: formatUnanswerable({ project: projectTitle, threadId: agentThreadId }),
+          attachments: [],
+          source: {
+            kind: "agent",
+            threadId: agentThreadId,
+            replyPath: [asking.target, agentThreadId],
+            ...(projectTitle.trim().length > 0 ? { threadTitle: projectTitle } : {}),
+          },
+        },
+        createdAt: yield* nowIso,
+      })
+      .pipe(
+        Effect.catchIf(isOrchestrationCommandRejection, (error) =>
+          Effect.logWarning("closed question notice rejected", {
+            agentThreadId,
+            requestId,
+            detail: error.message,
+          }),
+        ),
+      );
+    yield* enqueueOther(asking.projectId);
   });
 
   const startDelivery = (
@@ -1096,7 +1362,9 @@ export const make = Effect.gen(function* () {
   // Consume an obsolete start like Stop so restart cannot replay it as work.
   const obsoleteRequest = Effect.fn("AgentCompletionReactor.obsoleteRequest")(function* (
     project: ActiveProject | null,
-    delivery: AgentDelivery,
+    delivery: WaitingMessage,
+    /** The message was sent at once instead of queued, so its id says nothing about its kind. */
+    direct = false,
   ) {
     if (delivery.messageId.startsWith(recoveryPrefix)) {
       if (!project || project.assistant.coordinatorThreadId !== delivery.threadId) return true;
@@ -1115,8 +1383,15 @@ export const make = Effect.gen(function* () {
       return true;
     }
     const source = delivery.source;
+    // A question between Projects needs a Project to answer it, and an asker that still waits.
     if (
-      !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
+      source?.kind === "agent" &&
+      source.replyTo &&
+      delivery.text.startsWith(PROJECT_QUESTION_START)
+    )
+      return !project || (yield* questionClosed(sql, delivery.threadId, delivery.messageId));
+    if (
+      (!direct && !delivery.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX)) ||
       source?.kind !== "agent" ||
       !source.replyTo ||
       source.replyTo !== source.threadId
@@ -1159,6 +1434,18 @@ export const make = Effect.gen(function* () {
     const creator = target.pinnedAt === null ? yield* lineage.creatorOf(target.threadId) : null;
     if (source.threadId === coordinator) return creator !== null && creator !== coordinator;
     const sender = yield* getThread(source.threadId);
+    // Any agent may message one it created.
+    if (direct && sender && creator === source.threadId)
+      return (sender.deletedAt ?? sender.archivedAt ?? sender.settledAt) !== null;
+    // Of the senders on other machines, only a manager placed there is known here: by the
+    // agent it created, or by the id of its sends.
+    if (
+      direct &&
+      !sender &&
+      creator !== source.threadId &&
+      !delivery.messageId.startsWith(`agent-message:${target.threadId}:`)
+    )
+      return false;
     if (!sender && Option.isSome(remoteStore)) {
       const remote = Option.getOrNull(yield* remoteStore.value.get(source.threadId));
       if (remote || creator === source.threadId) {
@@ -1185,16 +1472,24 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const directResult = ({ started, source, messageId, threadId }: AgentDelivery) =>
-    !started &&
-    source?.kind === "agent" &&
-    !!source.threadId &&
-    !source.replyTo &&
-    !source.answerTurnId &&
-    messageId.startsWith(agentPushId(source.threadId, "")) &&
-    source.replyPath?.length === 2 &&
-    source.replyPath[0] === threadId &&
-    source.replyPath[1] === source.threadId;
+  /**
+   * What may share a turn with others of its kind: a direct result, or a report
+   * about messages that were not delivered. Its reply path is the agent alone.
+   */
+  const batchKind = ({ started, source, messageId, threadId }: AgentDelivery) => {
+    if (
+      started ||
+      source?.kind !== "agent" ||
+      !source.threadId ||
+      source.replyTo ||
+      source.answerTurnId ||
+      !messageId.startsWith(agentPushId(source.threadId, "")) ||
+      source.replyPath?.at(-1) !== source.threadId
+    )
+      return null;
+    if (source.replyPath.length === 2 && source.replyPath[0] === threadId) return "result";
+    return source.replyPath.length === 1 && isUndeliveredReport(messageId) ? "report" : null;
+  };
 
   const fromAgent = ({ source }: AgentDelivery) => source?.kind === "agent" && !source.scheduleId;
 
@@ -1203,6 +1498,10 @@ export const make = Effect.gen(function* () {
   // A controller recovery does not necessarily produce a domain event.
   // Remember only Projects, never stale delivery payloads or a prior permission.
   const parkedDeliveries = new Set<ProjectId>();
+  // Threads that ran a turn in this process, so none is about to continue there.
+  const ran = new Set<ThreadId>();
+  // Projects with a thread that closed while it had a question to answer.
+  const closing = new Set<ProjectId>();
   /** Starts at most one delivery, and only into an idle thread. */
   const startNextDelivery = Effect.fn("AgentCompletionReactor.startNextDelivery")(function* (
     projectId: ProjectId,
@@ -1216,6 +1515,12 @@ export const make = Effect.gen(function* () {
       turns.getPendingTurnStartByThreadId({ threadId: recipientId }),
     ]);
     if (!isDeliveryIdle(Option.getOrNull(session), Option.getOrNull(pendingStart), createdAt)) {
+      return;
+    }
+    // A resumed turn reports ready before it runs. Its end starts a pass, and the
+    // refresh looks again in case it never runs.
+    if (!ran.has(recipientId) && (yield* resumesAfterRestart(sql, recipientId, earlierAttempts))) {
+      parkedDeliveries.add(projectId);
       return;
     }
     // Reconcile the whole recipient before selecting the FIFO prefix. A
@@ -1240,6 +1545,10 @@ export const make = Effect.gen(function* () {
     // the user has answered.
     const agentSent = deliveries.some((delivery) => !delivery.handled && fromAgent(delivery));
     const held = agentSent ? yield* agentStartBlock(sql, recipientId, false) : null;
+    const isReport = (delivery: AgentDelivery) => isDeliveryReport(delivery.messageId, recipientId);
+    const reportsHeld =
+      deliveries.some((delivery) => !delivery.handled && isReport(delivery)) &&
+      (yield* agentStartBlock(sql, recipientId, true, true)) !== null;
     // A stopped manager's results go to the coordinator and never come back to it.
     if (held?.reason === "stopped" && project) {
       const coordinator = yield* getThread(project.assistant.coordinatorThreadId);
@@ -1257,23 +1566,29 @@ export const make = Effect.gen(function* () {
     if (held?.reason === "waiting") parkedDeliveries.add(projectId);
     // The query orders both first attempts and retries by append order.
     const pending = deliveries.filter(
-      (delivery) => !delivery.handled && !(held && fromAgent(delivery)),
+      (delivery) =>
+        !delivery.handled && !(held && fromAgent(delivery)) && !(reportsHeld && isReport(delivery)),
     );
     let waiting: Effect.Error<ReturnType<typeof startDelivery>> | undefined;
+    const dropped = new Set<MessageId>();
     for (const [index, head] of pending.entries()) {
+      if (dropped.has(head.messageId)) continue;
       const result = head.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX);
       // Only a result may pass a request that is held for its own reasons.
       if (waiting && !result) continue;
+      for (const id of yield* undelivered.resume(head)) dropped.add(id);
+      if (dropped.has(head.messageId)) continue;
       const commandId = head.started ? agentDeliveryRetryId : agentDeliveryStartId;
       if (!(yield* obsoleteRequest(project, head))) {
         const followers: MessageId[] = [];
         let bytes = Buffer.byteLength(head.text);
         // Keep retries, requests, schedules and nonstandard routes as FIFO
-        // boundaries. Direct returns can share a turn with all edges intact.
-        if (directResult(head)) {
+        // boundaries. Direct returns, or reports, can share a turn with all edges intact.
+        const kind = batchKind(head);
+        if (kind !== null) {
           for (const next of pending.slice(index + 1, index + 16)) {
             bytes += Buffer.byteLength(next.text);
-            if (!directResult(next) || bytes > 32 * 1024) break;
+            if (batchKind(next) !== kind || bytes > 32 * 1024) break;
             followers.push(next.messageId);
           }
         }
@@ -1311,7 +1626,14 @@ export const make = Effect.gen(function* () {
           ),
         );
         if (refused) {
-          waiting = refused;
+          const behind = pending.slice(index + 1);
+          const ended = yield* undelivered.dropRefused(
+            head,
+            behind,
+            project?.assistant.coordinatorThreadId,
+          );
+          for (const id of ended) dropped.add(id);
+          if (!ended.length) waiting = refused;
           continue;
         }
         if (head.started) {
@@ -1341,19 +1663,45 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * Tells each sender whose message a settle ended, then takes the message's
+   * Tells each sender whose message a settle or Stop ended, then takes the message's
    * start id so it never runs. Both ids are fixed, so a restart in between
    * repeats neither. A sender on another machine is reported to the coordinator.
    */
   const reportSettledRequests = Effect.fn("AgentCompletionReactor.reportSettledRequests")(
-    function* (projectId: ProjectId, coordinatorId: ThreadId | undefined) {
-      for (const request of yield* queries.listSettledRequests(projectId)) {
-        const { threadId, messageId, senderId } = request;
-        const sender = senderId === null ? null : yield* getThread(senderId);
-        const target =
-          sender && sender.deletedAt === null && sender.archivedAt === null
-            ? sender.threadId
-            : coordinatorId;
+    function* (
+      project: { readonly id: ProjectId; readonly title: string },
+      coordinatorId: ThreadId | undefined,
+    ) {
+      const ended = yield* queries.listSettledRequests(project.id);
+      if (ended.length === 0) return;
+      const after = (reportedAfter ??= yield* stopsReportedAfter(sql));
+      const senderOf = (request: (typeof ended)[number]) =>
+        request.senderId === null ? Effect.succeed(null) : getThread(request.senderId);
+      const targetOf = (sender: Effect.Success<ReturnType<typeof senderOf>>) =>
+        sender && sender.deletedAt === null && sender.archivedAt === null
+          ? sender.threadId
+          : coordinatorId;
+      for (const request of ended)
+        if (request.stop !== null && request.stop <= after)
+          yield* undelivered.endQuietly(request, request.messageId);
+      for (const requests of Map.groupBy(
+        ended.filter((request) => request.stop !== null && request.stop > after),
+        (request) => `${request.stop}:${request.senderId}`,
+      ).values()) {
+        const first = requests[0]!;
+        const target = targetOf(yield* senderOf(first));
+        yield* undelivered.dropStopped(
+          first,
+          first.stop!,
+          target === first.threadId ? undefined : target,
+          requests,
+        );
+      }
+      for (const request of ended) {
+        if (request.stop !== null) continue;
+        const { threadId, messageId } = request;
+        const sender = yield* senderOf(request);
+        const target = targetOf(sender);
         const createdAt = yield* nowIso;
         if (target !== undefined)
           yield* appendActivity({
@@ -1361,7 +1709,9 @@ export const make = Effect.gen(function* () {
             threadId: target,
             tone: "error",
             kind: "agent-send.dropped",
-            ...droppedNotice(request.title, request.text),
+            ...(sender && sender.projectId !== project.id
+              ? droppedNotice(project.title, shownQuestion(messageId, request.text))
+              : droppedNotice(request.title, request.text)),
             messageId,
             createdAt,
           });
@@ -1384,16 +1734,35 @@ export const make = Effect.gen(function* () {
     terminals: readonly Terminal[],
   ) {
     const row = Option.getOrNull(yield* projects.getById({ projectId }));
-    if (row === null || row.deletedAt !== null) {
+    if (row === null) {
       parkedDeliveries.delete(projectId);
       return;
     }
     const assistant = row.assistant;
+    const closed = row.deletedAt !== null || assistant == null;
+    // Before any delivery starts: a held question must not run once nobody can answer it.
+    if (closing.has(projectId) || closed) {
+      // First, so a thread that closes during this pass is read by the next one.
+      closing.delete(projectId);
+      yield* closedQuestions(sql, { projectId, closed }).pipe(
+        Effect.flatMap(Effect.forEach((question) => closeQuestion(row.title, question))),
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            closing.add(projectId);
+            parkedDeliveries.add(projectId);
+          }),
+        ),
+      );
+    }
+    if (row.deletedAt !== null) {
+      parkedDeliveries.delete(projectId);
+      return;
+    }
     // Archive holds everything; Unarchive delivers.
     if (assistant?.archivedAt != null) return;
     if (assistant != null) {
-      const project: ActiveProject = { id: projectId, assistant };
-      for (const owed of yield* queries.listOwedResults(projectId)) {
+      const project = { id: projectId, title: row.title, assistant };
+      for (const owed of yield* queries.listOwedResults(projectId, putAside)) {
         yield* deliverResult(project, owed, terminals).pipe(
           warnOnFailure("agent result not delivered", {
             agentThreadId: owed.agentThreadId,
@@ -1415,8 +1784,12 @@ export const make = Effect.gen(function* () {
       }
       yield* Effect.yieldNow;
     }
-    yield* reportSettledRequests(projectId, assistant?.coordinatorThreadId).pipe(
-      warnOnFailure("dropped messages not reported", { projectId }),
+    yield* reportSettledRequests(
+      { id: projectId, title: row.title },
+      assistant?.coordinatorThreadId,
+    ).pipe(warnOnFailure("dropped messages not reported", { projectId }));
+    yield* reportCutSends(sql, engine, projectId).pipe(
+      warnOnFailure("cut off sends not reported", { projectId }),
     );
     // Without a marker (Move to Tasks) nothing new is owed, but what was
     // already held still starts, so a queued send is never stranded.
@@ -1471,6 +1844,65 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  // Waiting messages to and from threads whose interrupted turn continues first.
+  const deferredStarts: DeferredStarts = new Map();
+  const keepDeferred = (later: DeferredStarts) => {
+    for (const [threadId, starts] of later) {
+      deferredStarts.set(threadId, new Set([...(deferredStarts.get(threadId) ?? []), ...starts]));
+      for (const start of starts) putAside.add(start);
+    }
+  };
+  const recoverStarts = (
+    scope: Pick<Parameters<typeof recoverWaitingStarts>[0], "live" | "deferred">,
+  ) =>
+    recoverWaitingStarts({
+      sql,
+      engine,
+      messages,
+      tellLinkedManager: tellLinkedManager(engine, Option.getOrUndefined(remoteStore)),
+      ...scope,
+      obsolete: (message) =>
+        Effect.gen(function* () {
+          const thread = yield* getThread(message.threadId);
+          if (thread === null) return true;
+          const project = Option.getOrNull(yield* projects.getById(thread));
+          const assistant = project?.assistant;
+          return yield* obsoleteRequest(
+            project && assistant ? { id: project.projectId, assistant } : null,
+            message,
+            !message.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX),
+          );
+        }),
+    });
+  const recoverWaiting = (live: ReadonlySet<string>) =>
+    recoverStarts({ live }).pipe(
+      Effect.map(keepDeferred),
+      warnOnFailure("waiting messages not recovered", {}),
+    );
+  /** The interrupted turn runs again, or will not: its waiting messages follow now. */
+  const sendDeferred = (threadId: ThreadId, session?: OrchestrationSession) => {
+    const starts = deferredStarts.get(threadId);
+    // A provider reports ready before the turn is submitted.
+    if (
+      !starts ||
+      session?.status === "starting" ||
+      session?.status === "ready" ||
+      (session?.status === "running" && session.activeTurnId === null)
+    )
+      return Effect.void;
+    deferredStarts.delete(threadId);
+    return recoverStarts({
+      live: new Set(),
+      deferred: { threadId, starts, earlierAttempts },
+    }).pipe(
+      // Only now: each was sent or given up, so its agent's result counts again.
+      Effect.tap(() => Effect.sync(() => starts.forEach((start) => putAside.delete(start)))),
+      // Some wait for the other end's interrupted turn as well.
+      Effect.map(keepDeferred),
+      warnOnFailure("waiting messages not recovered", { threadId }),
+    );
+  };
+
   // Project ids with a pass queued but not begun. That pass reads everything
   // after it begins, so it covers later events for the same Project too.
   const queued = new Map<ProjectId, Terminal[]>();
@@ -1490,6 +1922,11 @@ export const make = Effect.gen(function* () {
             ),
           ),
           warnOnFailure("manager capacity refresh skipped", {}),
+          Effect.andThen(pruneCutSends(sql, Option.getOrUndefined(remoteStore))),
+          // Such as one that waited for a repeat to end. Normally there is none.
+          Effect.andThen(cutSendProjects(sql)),
+          Effect.flatMap(Effect.forEach((row) => enqueueOther(row.projectId), { discard: true })),
+          warnOnFailure("cut off sends not looked at", {}),
         );
       }
       const terminals = queued.get(projectId) ?? [];
@@ -1525,9 +1962,23 @@ export const make = Effect.gen(function* () {
       if (thread === null) return;
       const project = Option.getOrNull(yield* projects.getById({ projectId: thread.projectId }));
       if (project === null || project.deletedAt !== null) return;
-      if (project.assistant != null || always || (yield* queries.hasHeldDelivery(threadId))) {
+      if (
+        project.assistant != null ||
+        always ||
+        (yield* queries.hasHeldDelivery(threadId)) ||
+        (yield* cutSendProjects(sql, threadId)).length > 0
+      ) {
         yield* enqueue(thread.projectId, terminal);
       }
+    });
+
+  /** Queues the notice for each question another Project asked a thread that just closed. */
+  const closeThreadQuestions = (threadId: ThreadId) =>
+    Effect.gen(function* () {
+      const [question] = yield* closedQuestions(sql, { threadId });
+      if (!question) return;
+      closing.add(question.projectId);
+      yield* enqueue(question.projectId);
     });
 
   /** Results a manager had not read when it was closed go to the coordinator. */
@@ -1556,10 +2007,18 @@ export const make = Effect.gen(function* () {
       // Turn ends are frequent, so a plain workspace checks for a held delivery
       // first; the rest are rare.
       case "thread.session-set":
-        return event.payload.session.status === "starting" ||
-          event.payload.session.status === "running"
-          ? Effect.void
-          : enqueueThreadProject(event.payload.threadId, false, event);
+        if (event.payload.session.activeTurnId !== null) ran.add(event.payload.threadId);
+        return sendDeferred(event.payload.threadId, event.payload.session).pipe(
+          Effect.andThen(
+            event.payload.session.status === "starting" ||
+              event.payload.session.status === "running"
+              ? Effect.void
+              : enqueueThreadProject(event.payload.threadId, false, event),
+          ),
+        );
+      // The interrupted turn is gone, so nothing else lets its waiting messages go.
+      case "thread.reverted":
+        return sendDeferred(event.payload.threadId);
       case "thread.message-sent":
         return event.payload.messageId.startsWith(AGENT_SEND_MESSAGE_PREFIX) ||
           isScheduleMessageId(event.payload.messageId) ||
@@ -1578,7 +2037,14 @@ export const make = Effect.gen(function* () {
           Effect.andThen(enqueueThreadProject(event.payload.threadId, true)),
         );
       case "thread.archived":
-        return handOverClosed(event.payload.threadId, event.sequence, "settled");
+        return handOverClosed(event.payload.threadId, event.sequence, "settled").pipe(
+          Effect.andThen(closeThreadQuestions(event.payload.threadId)),
+          Effect.andThen(sendDeferred(event.payload.threadId)),
+        );
+      case "thread.deleted":
+        return closeThreadQuestions(event.payload.threadId).pipe(
+          Effect.andThen(sendDeferred(event.payload.threadId)),
+        );
       case "thread.session-stop-requested":
       case "thread.turn-interrupt-requested":
         // Settling and moving an agent also stop its session. Neither is a Stop.
@@ -1618,8 +2084,16 @@ export const make = Effect.gen(function* () {
           const rows = yield* projects.listAll();
           const withMarker = rows.filter((row) => row.deletedAt === null && row.assistant != null);
           const withHeld = yield* queries.listProjectsWithHeldDeliveries();
+          const withCut = yield* cutSendProjects(sql);
+          for (const { projectId } of yield* closedQuestions(sql, "everywhere"))
+            closing.add(projectId);
           yield* Effect.forEach(
-            [...withMarker.map((row) => row.projectId), ...withHeld],
+            [
+              ...withMarker.map((row) => row.projectId),
+              ...withHeld,
+              ...withCut.map((row) => row.projectId),
+              ...closing,
+            ],
             (id) => enqueue(id),
             {
               discard: true,
@@ -1653,7 +2127,12 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  return { start, drain, enqueueProject: enqueue } satisfies AgentCompletionReactor["Service"];
+  return {
+    start,
+    recoverWaitingStarts: recoverWaiting,
+    drain,
+    enqueueProject: enqueue,
+  } satisfies AgentCompletionReactor["Service"];
 });
 
 const RepositoriesLive = Layer.mergeAll(
@@ -1662,6 +2141,7 @@ const RepositoriesLive = Layer.mergeAll(
   ProjectionThreadSessionRepositoryLive,
   ProjectionTurnRepositoryLive,
   ProjectionThreadActivityRepositoryLive,
+  ProjectionThreadMessageRepositoryLive,
 );
 
 /** Needs `AgentLineage`; tests provide a stub. */

@@ -34,6 +34,7 @@ import {
 } from "./ProjectionSnapshotQuery.ts";
 import * as ThreadBackgroundLiveness from "../ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../ThreadPlanProgress.ts";
+import { questionKeyRows } from "../answerMarks.ts";
 import { ProjectionSnapshotQuery } from "../Services/ProjectionSnapshotQuery.ts";
 import { encodeThreadDetailPageCursor } from "../threadDetailCursor.ts";
 import { projectThreadDetailSnapshot } from "../ActivityPayloadProjection.ts";
@@ -229,6 +230,69 @@ it.effect("bounds coordinator notice payloads across 50 Projects without N+1 she
     );
     yield* sql`UPDATE projection_thread_messages SET source_json=NULL WHERE message_id='report'`;
     assert.isDefined((yield* snapshot).threads.find((t) => t.id === "manager-1")?.noticePreview);
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("hides lines shaped like answer marks in a coordinator's preview without a query", () => {
+  const layer = OrchestrationProjectionSnapshotQueryLive.pipe(
+    Layer.provide(ThreadBackgroundLiveness.layer),
+    Layer.provide(ThreadPlanProgress.layer),
+    Layer.provide(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: () => Effect.succeed(null),
+      }),
+    ),
+    Layer.provideMerge(SqlitePersistenceMemory),
+  );
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const query = yield* ProjectionSnapshotQuery;
+    const thread = ThreadId.make("coordinator");
+    const now = "2026-12-22T00:00:00.000Z";
+    yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
+      VALUES ('p','Project','/tmp/p','[]',json_object('coordinatorThreadId',${thread}),${now},${now})`;
+    yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,latest_turn_id,created_at,updated_at)
+      VALUES (${thread},'p','Coordinator','{"provider":"codex","model":"gpt-5-codex"}','turn',${now},${now})`;
+    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,assistant_message_id,state,requested_at,completed_at,checkpoint_files_json)
+      VALUES (${thread},'turn','reply','completed',${now},${now},'[]')`;
+    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,turn_id,role,text,is_streaming,created_at,updated_at)
+      WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ids WHERE n < 100)
+      SELECT printf('ask-%08d', n), ${thread}, NULL, 'user', 'Hello', 0, ${now}, ${now} FROM ids
+      UNION ALL SELECT 'reply', ${thread}, 'turn', 'assistant', '', 0, ${now}, ${now}`;
+    const read = Effect.fnUntraced(function* (reply: string) {
+      yield* sql`UPDATE projection_thread_messages SET text=${reply} WHERE message_id='reply'`;
+      const counter = makeSqlStatementCounter();
+      const shell = yield* query.getThreadShellById(thread).pipe(Effect.withTracer(counter.tracer));
+      const single = counter.count();
+      const list = yield* query.getShellSnapshot().pipe(Effect.withTracer(counter.tracer));
+      const text = Option.getOrThrow(shell).noticePreview?.text ?? "";
+      assert.strictEqual(list.threads[0]?.noticePreview?.text, text);
+      return { text, single, list: counter.count() - single };
+    });
+
+    const plain = yield* read("The answer is in the report.");
+    const ordinary = yield* read("The answer 00000001] and [answers are ready.");
+    assert.strictEqual(ordinary.text, "The answer 00000001] and [answers are ready.");
+    assert.deepStrictEqual([ordinary.single, ordinary.list], [plain.single, plain.list]);
+
+    const marked = yield* read(
+      ["[answer 00000001]", "Port 4100.", "[/answer 00000001]", "[answer 00000099]", "x [answer a]"]
+        .concat("```", "[answer 00000001]", "```")
+        .join("\n"),
+    );
+    assert.include(marked.text, "Port 4100.");
+    assert.include(marked.text, "x [answer a]");
+    assert.notInclude(marked.text, "00000099");
+    assert.deepStrictEqual([marked.single, marked.list], [plain.single, plain.list]);
+
+    const plan = yield* sql<{
+      detail: string;
+    }>`EXPLAIN QUERY PLAN ${questionKeyRows(sql, thread, ["00000001", "00000002"])}`;
+    assert.match(
+      plan[0]!.detail,
+      /^SEARCH m USING INDEX idx_projection_thread_messages_user_requests \(thread_id=\?\)/,
+    );
+    assert.isFalse(plan.some((step) => step.detail.startsWith("SCAN m")));
   }).pipe(Effect.provide(layer));
 });
 

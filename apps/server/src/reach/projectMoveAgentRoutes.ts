@@ -2,6 +2,7 @@ import { ThreadId, type RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import type { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
 import type { ReachShape } from "./Reach.ts";
@@ -98,7 +99,13 @@ export function hasUnresolvedCreate(record: RemoteAgentRecord) {
 
 export function moveRecord(record: RemoteAgentRecord): RemoteAgentRecord {
   if (record.state !== "pending" || hasUnresolvedCreate(record)) return record;
-  return { ...record, state: "lost", lastPhase: "failed", unstartedMove: true };
+  // An older version drops startUnconfirmedAt, which would change the checksum.
+  return {
+    ...Struct.omit(record, ["startUnconfirmedAt"]),
+    state: "lost",
+    lastPhase: "failed",
+    unstartedMove: true,
+  };
 }
 
 const settledManager = (record: RemoteAgentRecord) =>
@@ -677,6 +684,9 @@ export const routePlacedPeer = <A, E>(
       },
       { threadId: scope.threadId, threadTitle: "" },
       Schema.Unknown,
-      { fresh: true },
+      {
+        fresh: true,
+        relay: { callerId: request.caller.environmentId, requestId: request.requestId },
+      },
     );
   });

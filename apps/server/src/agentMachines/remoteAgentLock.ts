@@ -3,6 +3,9 @@ import * as Semaphore from "effect/Semaphore";
 
 const locks = new Map<string, { semaphore: Semaphore.Semaphore; users: number }>();
 
+/** Whether someone holds this lock or waits for it. */
+export const isRemoteAgentLocked = (threadId: string) => locks.has(threadId);
+
 /** Serialize delivery, stop and bridge completion for one agent, including peer acknowledgements. */
 export function withRemoteAgentLock<A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) {
   return Effect.acquireUseRelease(

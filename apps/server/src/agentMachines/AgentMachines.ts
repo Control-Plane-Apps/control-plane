@@ -190,7 +190,8 @@ export interface AgentMachinesShape {
     manager?: RemoteManagerIdentity,
     /** With a first turn: create the thread and start the turn under one peer launch check. */
     bundledCreate?: PeerCommand,
-  ) => Effect.Effect<void, PeerError>;
+    /** `sequence` is the original one when the peer already had this command. */
+  ) => Effect.Effect<{ readonly sequence: number } | void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
   readonly isReachable: (machineId: string) => Effect.Effect<boolean>;
@@ -200,6 +201,7 @@ export interface AgentMachinesShape {
   readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
+  readonly managerInstructionsFor?: (id: string) => boolean | undefined;
   readonly linked: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly label: string }>>;
   /** Posts one cross-server reach op; fails fast for a few seconds after a failed call. */
   readonly reach: (
@@ -327,6 +329,7 @@ const make = Effect.gen(function* () {
       statusCard: boolean;
       statusActions: boolean;
       statusQuestions: boolean;
+      managerInstructions: boolean;
       remoteManagerV1: boolean;
     }
   >();
@@ -420,6 +423,7 @@ const make = Effect.gen(function* () {
               statusCard: descriptor.capabilities.statusCard === true,
               statusActions: supportsAssistantStatusActions(descriptor),
               statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+              managerInstructions: descriptor.capabilities.managerInstructions === true,
               remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
             });
         }
@@ -1371,6 +1375,7 @@ const make = Effect.gen(function* () {
       if (agent.waitId !== waitId || agent.handoff) return yield* stale();
       const status = yield* waitingStatus(agent, waitId);
       if (!status.canResume) return yield* new AgentMachinesError({ detail: status.detail });
+      const availableSince = DateTime.formatIso(yield* DateTime.now);
       const updated = Option.getOrNull(
         yield* store
           .update(threadId, (current) =>
@@ -1381,6 +1386,7 @@ const make = Effect.gen(function* () {
               ? {
                   ...current,
                   waitId: null,
+                  availableSince,
                   lastResumedWaitId: waitId,
                   resumeCheckpoint: agent.workspaceCheckpoint ?? null,
                 }
@@ -2119,6 +2125,7 @@ const make = Effect.gen(function* () {
     statusCardFor: (id) => identities.get(id)?.statusCard,
     statusActionsFor: (id) => identities.get(id)?.statusActions,
     statusQuestionsFor: (id) => identities.get(id)?.statusQuestions,
+    managerInstructionsFor: (id) => identities.get(id)?.managerInstructions,
     linked: settingsService.getSettings.pipe(
       Effect.map((settings) =>
         Object.entries(settings.agentPlacement.machines).map(([id, config]) => ({

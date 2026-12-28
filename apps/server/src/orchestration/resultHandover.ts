@@ -29,6 +29,9 @@ export const isHandedOverId = (messageId: string) =>
 /** Names the one notice about a queued message that was dropped. */
 export const supersededId = (messageId: string) => `cp-queued-superseded:${messageId}`;
 
+/** Names the record of a queued message the home gave up on (`agent-send.failed`). It may have arrived. */
+export const failedSendId = (messageId: string) => `cp-queued-failed:${messageId}`;
+
 /** What the sender of a queued message hears once its agent was settled or moved on. */
 export const droppedNotice = (title: string, text: string) => ({
   summary: `Queued message dropped: ${title} was settled or moved on`,
