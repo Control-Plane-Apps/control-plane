@@ -325,6 +325,10 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
   (before the local thread check and before placement, so a retry cannot land on another machine),
   place, write `pending`, dispatch, then `open`. Once dispatch begins, the receipt survives an ambiguous outcome and keeps retries on that machine.
   Records are pruned 7 days after settling.
+  The database can hold the same records instead (`linkedAgentDatabase.ts`). That is switched off for one
+  release on purpose: a server that finds `linked_agent_store.active` set uses the database, so going back
+  one version from the release that switches over loses nothing. Only the import transaction sets it. Never
+  clear it by hand or rename `remote-agents.before-database.json` back, because both revive an old list.
 
 ## Failure modes
 
