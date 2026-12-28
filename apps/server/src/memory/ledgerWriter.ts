@@ -847,7 +847,16 @@ export class LedgerWriter {
     await confirm(["ls-files", "-z"]);
     const message = trailers.length > 0 ? `${subject}\n\n${trailers.join("\n")}` : subject;
     // Git names the commit it made as "[main <id>] subject". HEAD may already be another one.
-    const made = await this.git(["-c", "core.abbrev=40", "commit", "--no-verify", "-m", message]);
+    const made = await this.git([
+      "-c",
+      "core.abbrev=40",
+      "-c",
+      "i18n.logOutputEncoding=UTF-8",
+      "commit",
+      "--no-verify",
+      "-m",
+      message,
+    ]);
     const id = /^\[[^\]\n]* ([0-9a-f]{40,})\]/m.exec(made)?.[1];
     if (!id) throw new Error("git commit did not name the commit it made");
     const commit = (await this.git(["rev-parse", "--verify", id])).trim();

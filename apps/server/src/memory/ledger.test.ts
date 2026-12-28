@@ -723,6 +723,18 @@ describe("writer leases", () => {
     expect(gitStatus(root)).toBe("");
   });
 
+  it("reports a save whatever encoding git prints its log in", async () => {
+    const commits = commitCount(root);
+    for (const encoding of ["UTF-16", "UTF-32"]) {
+      await writer.withExclusiveGit((git) =>
+        git(["config", "--local", "i18n.logOutputEncoding", encoding]),
+      );
+      await writer.record({ ...input, id: encoding.toLowerCase() });
+    }
+    expect(commitCount(root)).toBe(commits + 2);
+    expect((await listCurrent(root)).map((m) => m.id).toSorted()).toEqual(["utf-16", "utf-32"]);
+  });
+
   it("gives the lock file advice only for a lock file that is there", async () => {
     const folder = NodePath.join(root, "it's here");
     const quoted = new LedgerWriter({ root: folder });
