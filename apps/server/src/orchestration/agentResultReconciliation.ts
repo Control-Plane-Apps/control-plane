@@ -17,6 +17,7 @@ export function resultMayWake(sql: SqlClient.SqlClient) {
             SELECT result_sequence FROM orchestration_command_receipts
             WHERE command_id = m.message_id
           )
+          AND boundary.event_type IN ('thread.settled', 'thread.session-stop-requested', 'thread.turn-interrupt-requested')
           AND (
             boundary.event_type = 'thread.settled'
             OR (boundary.event_type = 'thread.session-stop-requested' AND (

@@ -9,7 +9,12 @@ import {
   type RemoteAgentRecord,
 } from "@cp/contracts";
 import * as Effect from "effect/Effect";
-import { assignmentEvidence } from "./assignmentReceipts.ts";
+import {
+  assignmentEvidence,
+  readAssignments,
+  readEach,
+  readInPieces,
+} from "./assignmentReceipts.ts";
 import {
   recoveryPrefix as resumePrefix,
   stoppedNoticePrefix,
@@ -137,11 +142,37 @@ export function withLinkedOwner(row: Handoff, records: readonly RemoteAgentRecor
 
 // All three consumers use the same evidence, including when rechecking a
 // notification after the coordinator was busy. This path never dispatches work.
+// With `agents`, it reads only the assignments `handoffStatus` can use for those agents.
 export const currentHandoffs = (
   sql: SqlClient.SqlClient,
   records: readonly RemoteAgentRecord[] | null,
   project?: ProjectId,
   includeVerified = false,
+  agents?: ReadonlySet<string>,
+): ReturnType<typeof readCurrent> =>
+  project === undefined
+    ? // One Project at a time, so a write in between repeats only that Project's read.
+      sql<{
+        id: ProjectId;
+      }>`SELECT project_id AS id FROM projection_projects WHERE deleted_at IS NULL`.pipe(
+        Effect.flatMap((projects) =>
+          readEach(sql, projects, ({ id }) =>
+            currentHandoffs(sql, records, id, includeVerified, agents),
+          ),
+        ),
+        Effect.map((rows) => rows.flat()),
+      )
+    : readInPieces(sql, (pause) =>
+        readCurrent(sql, records, project, includeVerified, agents, pause),
+      );
+
+const readCurrent = (
+  sql: SqlClient.SqlClient,
+  records: readonly RemoteAgentRecord[] | null,
+  project: ProjectId,
+  includeVerified: boolean,
+  agents: ReadonlySet<string> | undefined,
+  pause: Effect.Effect<void> | null,
 ) =>
   Effect.gen(function* () {
     const phases = yield* readHandoffs(sql, project, includeVerified);
@@ -159,14 +190,19 @@ export const currentHandoffs = (
       AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.settled_at IS NULL AND c.settled_override IS NOT 'settled'
       AND NOT EXISTS(SELECT 1 FROM project_move_fences f WHERE f.project_id=p.project_id)`;
     for (const home of homes) {
-      const ordinary = yield* assignmentEvidence(
+      const wanted = (target: string, manager: string) =>
+        !agents || agents.has(target) || (manager !== home.coordinator && agents.has(manager));
+      const ordinary = yield* readAssignments(
         sql,
         home.project,
         home.coordinator,
         records ?? [],
         true,
+        pause,
+        wanted,
       );
       for (const q of ordinary) {
+        if (!wanted(q.targetId, q.managerId)) continue;
         if (q.receiptState === "not-needed" || (q.receiptState === "verified" && !includeVerified))
           continue;
         // An approved phase bound to the same worker owns its recovery clock.
@@ -321,20 +357,22 @@ export const pendingInterruption = Effect.fnUntraced(function* (
   return !!pending;
 });
 
+const followsHandoffs = (status: ProjectStatus) =>
+  isStatusBoardVisible(status) &&
+  !status.decision &&
+  !["your-move", "decide", "waiting"].includes(statusKindOf(status));
+
+/** The agents whose assignments can change what `handoffStatus` returns for this board. */
+export const handoffAgents = (statuses: readonly ProjectStatus[]): ReadonlySet<string> =>
+  new Set(statuses.filter(followsHandoffs).flatMap((status) => status.agents ?? []));
+
 export function handoffStatus(status: ProjectStatus, rows: readonly Handoff[]): ProjectStatus {
-  if (
-    !isStatusBoardVisible(status) ||
-    status.decision ||
-    statusKindOf(status) === "your-move" ||
-    statusKindOf(status) === "decide"
-  )
-    return status;
+  if (!followsHandoffs(status)) return status;
   const linked = rows.filter(
     (row) =>
       status.agents?.includes(row.target) ||
       (row.manager !== row.coordinator && status.agents?.includes(row.manager)),
   );
-  if (statusKindOf(status) === "waiting") return status;
   const exact = linked.filter((row) => row.assignment === status.id);
   const direct = linked.filter((row) => status.agents?.includes(row.target));
   const candidates = exact.length ? exact : linked;

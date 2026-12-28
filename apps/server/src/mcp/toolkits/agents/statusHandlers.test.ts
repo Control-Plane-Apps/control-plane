@@ -2002,16 +2002,6 @@ describe("checking off finished workstreams", () => {
         yield* TestClock.adjust("1 minute");
         yield* tools.set(COORDINATOR, DONE);
         const done = yield* payouts;
-        const model = dispatch({
-          type: "project.status.set",
-          commandId: nextCommandId(),
-          projectId: PROJECT_ID,
-          actor: "status-model",
-          expectedRevision: done.updatedAt,
-          change: { kind: "upsert", id: "payouts", close: "shipped" },
-          createdAt: done.updatedAt,
-        });
-        expect((yield* model.pipe(Effect.flip)).message).toContain("status model cannot change");
         yield* closeByRelease(NOW).pipe(Effect.flip);
         expect(yield* payouts).toEqual(done);
 
@@ -2046,16 +2036,6 @@ describe("checking off finished workstreams", () => {
             .pipe(Effect.flip);
           expect(refused.message).toContain("can change shipped or closed work");
         }
-        const model = yield* dispatch({
-          type: "project.status.set",
-          commandId: nextCommandId(),
-          projectId: PROJECT_ID,
-          actor: "status-model",
-          expectedRevision: closed.updatedAt,
-          change: { kind: "upsert", id: "payouts", statusKind: "in-progress", summary: "Resumed" },
-          createdAt: NOW,
-        }).pipe(Effect.flip);
-        expect(model.message).toContain("can change shipped or closed work");
         expect(yield* payouts).toEqual(closed);
         yield* dismiss(false, closed.updatedAt);
         expect((yield* payouts).closed).toBeUndefined();

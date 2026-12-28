@@ -5,6 +5,8 @@ export interface EnvironmentRuntimeState {
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
+  /** The sign-in expired or was revoked: offer pairing, not a retry. */
+  readonly signInEnded?: true;
   readonly serverConfig: ServerConfig | null;
 }
 
@@ -18,6 +20,8 @@ export interface ConnectedEnvironmentSummary {
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
+  /** The sign-in expired or was revoked: offer pairing, not a retry. */
+  readonly signInEnded?: true;
 }
 
 export interface SelectedThreadRef {

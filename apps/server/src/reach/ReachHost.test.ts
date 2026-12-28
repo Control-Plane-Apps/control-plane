@@ -1,5 +1,6 @@
 import { answerReceipts } from "../orchestration/quietStatus.ts";
 import * as Legacy from "./status139.fixture.ts";
+import * as Release149 from "./status149.fixture.ts";
 import { readStatusUpdates } from "../orchestration/statusUpdates.ts";
 import { TestClock } from "effect/testing";
 import {
@@ -461,14 +462,13 @@ describe("ReachHost", () => {
           const trusted = {
             ...write,
             commandId: cid(),
-            actor: "status-model",
-            expectedRevision: null,
+            actorThreadId: ACME_COORD,
           } as const;
           for (const command of [
             { ...write, commandId: cid() },
-            { ...trusted, commandId: cid(), actorThreadId: ACME_COORD },
+            { ...write, commandId: cid(), actorThreadId: ThreadId.make("nobody") },
             {
-              ...trusted,
+              ...write,
               commandId: cid(),
               remoteActor: { ...MINI, threadId: ThreadId.make("mini-assistant") },
             },
@@ -484,7 +484,7 @@ describe("ReachHost", () => {
           yield* dispatch(decode(encoded));
           expect(yield* read).toMatchObject({
             board: [{ id: "identity", summary: "Ready" }],
-            history: { updates: [{ actor: "status-model", text: "Ready" }] },
+            history: { updates: [{ actor: "coordinator", text: "Ready" }] },
           });
         }),
       ),
@@ -533,6 +533,58 @@ describe("ReachHost", () => {
     ),
   );
 
+  it.effect("serves lines and history to a linked 0.0.149 Assistant and takes its writes", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(AT));
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: { kind: "upsert", id: "work", title: "Work", summary: "Started" },
+        });
+        // A line the retired model wrote before the update stays in the history.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE projection_status_latest SET actor='status-model'`;
+        yield* sql`UPDATE projection_status_updates SET actor='status-model'`;
+        const input = Release149.decodeWrite({
+          id: "work",
+          kind: "in-progress",
+          summary: "Checked",
+          clarification: "Only a hint for the model",
+        });
+        expect(input.clarification).toBeDefined();
+        expect(
+          yield* call(
+            "status.setNonDecision",
+            { projectId: ACME, note: false, input },
+            Legacy.StatusSetResult,
+          ),
+        ).toMatchObject({ ok: true, value: { status: { summary: "Checked" } } });
+        const listed = yield* call("status.list", { projectId: ACME }, Schema.Unknown);
+        expect(listed).toMatchObject({ ok: true, value: { statuses: [{ summary: "Checked" }] } });
+        expect(JSON.stringify(listed)).not.toContain("Only a hint");
+        expect(
+          yield* call(
+            "status.history",
+            { environmentId: SELF, projectId: ACME, statusId: "work", limit: 4 },
+            Release149.StatusHistoryResult,
+          ),
+        ).toEqual({
+          ok: true,
+          value: {
+            updates: [
+              { text: "Checked", actor: "assistant", at: AT },
+              { text: "Started", actor: "status-model", at: AT },
+            ],
+          },
+        });
+      }),
+    ),
+  );
+
   it.effect("round trips new work through the 0.0.139 client and linked server", () =>
     run(
       Effect.gen(function* () {
@@ -561,8 +613,7 @@ describe("ReachHost", () => {
           type: "project.status.set",
           commandId: cid(),
           projectId: ACME,
-          actor: "status-model",
-          expectedRevision: AT,
+          actorThreadId: ACME_COORD,
           createdAt: AT,
           change: {
             kind: "upsert",
@@ -613,7 +664,7 @@ describe("ReachHost", () => {
         if (!first.ok) return;
         expect(first.value.updates).toEqual([
           { text: "Checked", actor: "assistant", at: AT },
-          { text: update, actor: "status-model", at: AT },
+          { text: update, actor: "coordinator", at: AT },
         ]);
         expect(first.value.before).toBeDefined();
         expect(yield* page(first.value.before)).toEqual({
@@ -864,17 +915,6 @@ describe("ReachHost", () => {
             return project.assistant!.statuses![0]!;
           });
           const row = yield* read;
-          const update = "The review finished.";
-          yield* dispatch({
-            type: "project.status.set",
-            commandId: cid(),
-            projectId: ACME,
-            actor: "status-model",
-            expectedRevision: row.updatedAt,
-            createdAt: AT,
-            change: { kind: "upsert", id: "ship", update },
-          });
-          expect(yield* read).toEqual(row);
           const answers = row
             .questions!.slice(0, 2)
             .map(({ openedAt }) => ({ openedAt, response: "Yes" }));
@@ -941,7 +981,7 @@ describe("ReachHost", () => {
           expect((yield* read).nextDeploy).toBe(true);
           expect(yield* call("status.history", target, Schema.Unknown)).toMatchObject({
             ok: true,
-            value: { updates: [{ text: update, actor: "status-model" }, { text: "Waiting" }] },
+            value: { updates: [{ text: "Waiting" }] },
           });
           const sql = yield* SqlClient.SqlClient;
           expect(yield* makeAgentPushQueries(sql).hasHeldDelivery(ACME_COORD)).toBe(true);

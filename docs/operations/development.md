@@ -116,6 +116,32 @@ Use `vp run lint:mobile` for native mobile changes. CI owns the full suite; see
 The [manual Windows lane](../../.github/workflows/windows-tests.yml) is available for focused
 Windows investigation while that suite is not a required gate.
 
+### Large database check
+
+SQLite runs on the server's main thread, so one slow statement freezes every client. Run this before a
+release, and after changing `agentPushes.ts`, database retention, or an index they use:
+
+```sh
+node apps/server/scripts/large-database-check.ts --dir ~/cp-large-db                  # 1.7 GB
+node apps/server/scripts/large-database-check.ts --dir ~/cp-large-db --size office-1  # 3.6 GB
+```
+
+The first run writes a synthetic database into `--dir` and keeps it. Each run then sweeps a temporary copy,
+so allow twice the size in free disk. The check fails when one statement takes more than 250 ms, when the
+event loop gets no turn for more than 500 ms, or when a delivery query answers wrongly. It also fails when
+retention loses a row it must keep, or sweeps again within five minutes of a sweep that deleted nothing. The
+first sweep that deletes rows is reported on its own. Fix the cause rather than raising a limit.
+
+The lookup a server runs at startup is also timed with the database out of memory, as after a restart, and
+judged by the same limits. Only that one file is dropped from memory. If any of the file
+is still in memory, the output says NOT A COLD RUN and the check fails. Dropping the file needs Linux with GNU
+`dd` and `fincore`, so on macOS the check prints its other measurements but never passes. In a virtual machine
+the host may still hold the file in its own memory, which the check cannot see.
+
+Run it on a quiet machine at normal priority: other work, or a wrapper that lowers CPU or disk priority,
+inflates the times. The time to open the database, migrations included, is printed but not judged. To see what
+new migrations cost, generate the database from the previous release first.
+
 ### Unused code
 
 `vp run knip:check` checks unused files and dependencies across the repo, then

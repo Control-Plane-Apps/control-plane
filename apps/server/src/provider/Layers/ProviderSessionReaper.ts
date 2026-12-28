@@ -8,7 +8,7 @@ import * as Schedule from "effect/Schedule";
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import {
   ProviderSessionDirectory,
-  type ProviderRuntimeBinding,
+  type ProviderRuntimeBindingWithMetadata,
 } from "../Services/ProviderSessionDirectory.ts";
 import {
   ProviderSessionReaper,
@@ -28,7 +28,7 @@ export interface ProviderSessionReaperLiveOptions {
 }
 
 interface IdleReapCandidate {
-  readonly binding: ProviderRuntimeBinding;
+  readonly binding: ProviderRuntimeBindingWithMetadata;
   readonly lastActivityMs: number;
   readonly idleDurationMs: number;
 }
@@ -50,20 +50,33 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
     );
 
     const stopIdleBinding = (
-      binding: ProviderRuntimeBinding,
+      binding: ProviderRuntimeBindingWithMetadata,
       idleDurationMs: number,
       reason: "inactivity_threshold" | "idle_session_cap",
-    ) =>
-      providerService.stopSession({ threadId: binding.threadId }).pipe(
-        Effect.tap(() =>
-          Effect.logInfo("provider.session.reaped", {
-            threadId: binding.threadId,
-            provider: binding.provider,
-            idleDurationMs,
-            reason,
-          }),
+    ) => {
+      // Earlier stops in the same sweep take time. A session that resumed or
+      // took a turn meanwhile has a newer binding than the one judged idle.
+      const stillIdle = directory
+        .listBindings()
+        .pipe(
+          Effect.map((bindings) =>
+            bindings.some(
+              (current) =>
+                current.threadId === binding.threadId && current.lastSeenAt === binding.lastSeenAt,
+            ),
+          ),
+        );
+      return providerService.stopIdleSession(binding.threadId, stillIdle).pipe(
+        Effect.tap((stopped) =>
+          stopped
+            ? Effect.logInfo("provider.session.reaped", {
+                threadId: binding.threadId,
+                provider: binding.provider,
+                idleDurationMs,
+                reason,
+              })
+            : Effect.void,
         ),
-        Effect.as(true),
         Effect.catchCause((cause) =>
           Effect.logWarning("provider.session.reaper.stop-failed", {
             threadId: binding.threadId,
@@ -74,6 +87,7 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
           }).pipe(Effect.as(false)),
         ),
       );
+    };
 
     const sweep = Effect.gen(function* () {
       const bindings = yield* directory.listBindings();
@@ -81,12 +95,18 @@ const makeProviderSessionReaper = (options?: ProviderSessionReaperLiveOptions) =
       let reapedCount = 0;
 
       const activeBindings: Array<{
-        readonly binding: ProviderRuntimeBinding;
+        readonly binding: ProviderRuntimeBindingWithMetadata;
         readonly lastSeenMs: number;
       }> = [];
 
       for (const binding of bindings) {
         if (binding.status === "stopped") {
+          continue;
+        }
+        if (yield* providerService.isSessionBusy(binding.threadId)) {
+          yield* Effect.logDebug("provider.session.reaper.skipped-busy", {
+            threadId: binding.threadId,
+          });
           continue;
         }
 

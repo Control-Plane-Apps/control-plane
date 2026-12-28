@@ -2,7 +2,7 @@ import { statusQuestionTagFor } from "./statusReplyStore";
 import type { ScopedProjectRef, ThreadId } from "@cp/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/unstable/reactivity";
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { serverEnvironment } from "~/state/server";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { environmentSession } from "~/state/session";
@@ -22,21 +22,6 @@ export function useStatusCardActions(
   const history = useAtomCommand(serverEnvironment.statusHistory, { reportFailure: false });
   const move = useAtomCommand(serverEnvironment.statusMove);
   const submit = useAtomCommand(serverEnvironment.statusSubmit);
-  const live = useMemo(
-    () =>
-      Atom.make((get) => {
-        if (!project || !supportsCard) return [];
-        const result = get(
-          serverEnvironment.statusUpdating({
-            environmentId: project.environmentId,
-            input: { projectId: project.projectId },
-          }),
-        );
-        return result._tag === "Success" ? result.value.ids : [];
-      }),
-    [project, supportsCard],
-  );
-  const updating = useAtomValue(live);
   const load = useCallback(
     async (statusId: string, before?: number) => {
       if (!project) return { updates: [] };
@@ -55,16 +40,15 @@ export function useStatusCardActions(
       : noSession,
   );
   const canWrite = canWriteStatusCard(project !== null, desktopPrimary, session);
-  if (!project) return { updating };
+  if (!project) return {};
   if (!supportsCard) {
-    return coordinatorThreadId && canWrite ? { updating, legacy } : { updating };
+    return coordinatorThreadId && canWrite ? { legacy } : {};
   }
   if (!coordinatorThreadId || !canWrite) {
-    return { updating, history: load };
+    return { history: load };
   }
   const { environmentId } = project;
   return {
-    updating,
     history: load,
     ...(supportsReplies
       ? {

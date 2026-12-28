@@ -53,6 +53,12 @@ export class PrimaryEnvironmentAuth extends Context.Service<
   PrimaryEnvironmentAuth,
   {
     readonly bearerToken: Effect.Effect<Option.Option<string>, ConnectionAttemptError>;
+    /**
+     * Whether the primary still accepts this browser's cookie. A browser cannot
+     * see why a WebSocket upgrade was refused, so reconnects ask here first.
+     * Must answer true whenever the server gives no definite answer.
+     */
+    readonly hasSession?: Effect.Effect<boolean>;
   }
 >()("@cp/client-runtime/platform/capabilities/PrimaryEnvironmentAuth") {}
 

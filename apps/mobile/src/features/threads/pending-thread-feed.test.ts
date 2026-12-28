@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
-import {
-  CommandId,
-  ComposerContextId,
-  EnvironmentId,
-  MessageId,
-  ThreadId,
-} from "@cp/contracts";
+import { CommandId, ComposerContextId, EnvironmentId, MessageId, ThreadId } from "@cp/contracts";
 import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
+import {
+  deriveThreadFeedPresentation,
+  LIVE_ACTIVITY_ROW_ID,
+  type ThreadFeedEntry,
+} from "../../lib/threadActivity";
 import { appendPendingThreadMessages } from "./pending-thread-feed";
 
 const pending = (id: string): QueuedThreadMessage => ({
@@ -38,6 +37,17 @@ describe("pending timeline messages", () => {
       expect(visible.filter((entry) => entry.id === queued.messageId)).toEqual([delivered]);
       expect(visible.at(-1)?.pendingMessage).toBe(next);
     }
+  });
+
+  it("keeps one live line under the message from pending to delivered", () => {
+    const sent = pending("sent");
+    const live = (feed: ThreadFeedEntry[]) =>
+      deriveThreadFeedPresentation(feed, null, new Set(), new Set(), sent.createdAt);
+    const waiting = appendPendingThreadMessages(live([]), [], [sent]);
+    const { pendingMessage: _pending, ...delivered } = waiting[0]!;
+    const arrived = appendPendingThreadMessages(live([delivered]), [delivered], []);
+    for (const rows of [waiting, arrived])
+      expect(rows.map((row) => row.id)).toEqual(["sent", LIVE_ACTIVITY_ROW_ID]);
   });
 
   it("retains context records while a message is waiting for delivery", () => {

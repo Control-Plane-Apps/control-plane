@@ -1,5 +1,6 @@
 import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
+  EventId,
   CommandId,
   EnvironmentId,
   isStatusProgress,
@@ -23,7 +24,6 @@ import {
   withStatus,
 } from "./statusDecider.ts";
 import { answerReceipts } from "./quietStatus.ts";
-import { makeStatusUpdating } from "./statusUpdates.ts";
 import * as Legacy from "../reach/status139.fixture.ts";
 
 const now = "2026-12-21T00:00:00.000Z";
@@ -114,6 +114,7 @@ it.effect(
         { coordinatorThreadId: threadId, statuses: [status] },
         status.id,
         payload.status,
+        { eventId: EventId.make("answered"), commandId: null },
       );
       const partial = marker.statuses![0]!;
       expect(partial.decision?.question).toBe("Archive?");
@@ -162,14 +163,12 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("rejects indirect decision changes and untrusted model writes", () =>
+it.effect("rejects indirect decision changes and unattributed writes", () =>
   Effect.gen(function* () {
     const command = {
       type: "project.status.set",
       commandId,
       projectId,
-      actor: "status-model",
-      expectedRevision: null,
       createdAt: now,
     } as const;
     const blocked: ProjectStatusChange[] = [
@@ -193,12 +192,10 @@ it.effect("rejects indirect decision changes and untrusted model writes", () =>
     ]) {
       yield* Effect.flip(decideStatusSet(model([]), { ...command, change }));
     }
-    yield* Effect.flip(
-      decideStatusSet(model([]), { ...command, actorThreadId: threadId, change: row }),
-    );
-    expect(yield* decideStatusSet(model([]), { ...command, change: row })).toMatchObject({
-      payload: { update: { actor: "status-model" } },
-    });
+    yield* Effect.flip(decideStatusSet(model([]), { ...command, change: row }));
+    expect(
+      yield* decideStatusSet(model([]), { ...command, actorThreadId: threadId, change: row }),
+    ).toMatchObject({ payload: { update: { actor: "coordinator" } } });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -218,17 +215,6 @@ it("validates deploy outcomes and sentence limits", () => {
   expect(typeof upsert(outcomes, "First. Second. Third.")).toBe("string");
 });
 
-it("forgets live indicators on restart and ignores stale completions", () => {
-  const live = makeStatusUpdating();
-  const finish = live.begin(projectId, row.id);
-  const current = live.begin(projectId, row.id);
-  finish();
-  expect(live.has(projectId, row.id)).toBe(true);
-  expect(makeStatusUpdating().has(projectId, row.id)).toBe(false);
-  current();
-  expect(live.has(projectId, row.id)).toBe(false);
-});
-
 it("keeps question versions on reorder and changes only the edited version", () => {
   const original = create();
   const result = applyStatusUpsert({
@@ -244,83 +230,28 @@ it("keeps question versions on reorder and changes only the edited version", () 
   expect(original.questions?.map((q) => q.openedAt)).not.toContain(result.questions?.[1]?.openedAt);
 });
 
-it.effect(
-  "refuses anonymous and stale writes and preserves answered versions after work resumes",
-  () =>
-    Effect.gen(function* () {
-      const original = create();
-      const answered = original.questions!.map((question) => ({
-        ...question,
-        answeredAt: now,
-        response: "Yes",
-      }));
-      const status = { ...original, decision: answered[0]!, questions: answered };
-      const command = {
-        type: "project.status.set",
-        commandId,
-        projectId,
-        createdAt: now,
-        change: { ...row, statusKind: "in-progress" },
-      } as const;
-      yield* Effect.flip(decideStatusSet(model([]), command));
-      const write = {
-        ...command,
-        actor: "status-model",
-        expectedRevision: status.updatedAt,
-      } as const;
-      yield* Effect.flip(
-        decideStatusSet(model([{ ...status, updatedAt: "2026-12-22T00:00:00.000Z" }]), write),
-      );
-      expect(yield* decideStatusSet(model([status]), write)).toMatchObject({
-        payload: { status: { kind: "in-progress", questions: answered } },
-      });
-    }).pipe(Effect.provide(NodeServices.layer)),
-);
-
-it.effect("allows only attributed history on open questions and legacy user actions", () =>
+it.effect("refuses anonymous writes and preserves answered versions after work resumes", () =>
   Effect.gen(function* () {
-    const action: ProjectStatus = {
-      id: row.id,
-      title: row.title,
-      summary: "Sign in",
-      state: "needs-you",
-      action: "Sign in",
-      url: "https://example.org",
-      updatedAt: now,
-    };
-    for (const stored of [create(), action]) {
-      const write = {
-        type: "project.status.set",
-        commandId,
-        projectId,
-        actor: "status-model",
-        expectedRevision: stored.updatedAt,
-        createdAt: "2026-12-21T00:05:00.000Z",
-        change: { kind: "upsert", id: stored.id, update: "The next check is ready." },
-      } as const;
-      const event = yield* decideStatusSet(model([stored]), write);
-      if (!("payload" in event) || !("statusId" in event.payload) || !("status" in event.payload))
-        throw new Error("Missing history event");
-      expect(event.payload.status).toEqual(stored);
-      expect(event.payload).toMatchObject({
-        update: { actor: "status-model", text: write.change.update, at: write.createdAt },
-      });
-      for (const change of [
-        { statusKind: "in-progress" as const },
-        { title: "Renamed" },
-        { action: "Changed" },
-        { url: "https://example.com" },
-        { summary: "Edited" },
-        { clearDecision: true },
-        { update: "One. Two. Three." },
-      ]) {
-        yield* Effect.flip(
-          decideStatusSet(model([stored]), { ...write, change: { ...write.change, ...change } }),
-        );
-      }
-      yield* Effect.flip(decideStatusSet(model([stored]), { ...write, expectedRevision: null }));
-      yield* Effect.flip(decideStatusSet(model([stored]), { ...write, actorThreadId: threadId }));
-    }
+    const original = create();
+    const answered = original.questions!.map((question) => ({
+      ...question,
+      answeredAt: now,
+      response: "Yes",
+    }));
+    const status = { ...original, decision: answered[0]!, questions: answered };
+    const command = {
+      type: "project.status.set",
+      commandId,
+      projectId,
+      createdAt: now,
+      change: { ...row, statusKind: "in-progress" },
+    } as const;
+    yield* Effect.flip(decideStatusSet(model([]), command));
+    expect(
+      yield* decideStatusSet(model([status]), { ...command, actorThreadId: threadId }),
+    ).toMatchObject({
+      payload: { status: { kind: "in-progress", questions: answered } },
+    });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -353,8 +284,15 @@ it("keeps only the release the coordinator names and drops one an older server f
   ).toMatchObject({ nextDeploy: false, outcomes: research });
   expect(planned.deployVersion).toBeUndefined();
   const assigned = write([planned], { ...row, deployVersion: "4.2.1", statusKind: "done" });
-  for (const statusKind of ["done", "in-progress"] as const)
-    expect(write([assigned], { ...row, statusKind }).deployVersion).toBe("4.2.1");
+  expect(write([assigned], { ...row, statusKind: "done" }).deployVersion).toBe("4.2.1");
+  // Reopened work must be given its next release.
+  expect(write([assigned], { ...row, statusKind: "in-progress" }).deployVersion).toBeUndefined();
+  // Nor does work that left the release before it was finished and reopened.
+  const left = write([assigned], { ...row, statusKind: "done", nextDeploy: false });
+  expect(left.removedDeploy?.version).toBe("4.2.1");
+  const again = write([left], { ...row, statusKind: "in-progress", nextDeploy: true });
+  expect(again).not.toHaveProperty("deployVersion");
+  expect(write([left], { ...row, statusKind: "in-progress" })).not.toHaveProperty("removedDeploy");
   expect(write([assigned], { ...row, nextDeploy: false }).deployVersion).toBeUndefined();
   const { deployVersionExplicit: _, ...defaulted } = assigned;
   expect(write([defaulted], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();
@@ -403,4 +341,25 @@ it("filters old diagnostics on both card surfaces without losing authored progre
   expect(
     statusDisplayUpdates(status, [{ text: "Receipt received.", at: now, actor: "coordinator" }]),
   ).toEqual([{ text: status.summary, at: status.updatedAt }]);
+});
+
+it("records each row's newest event and newest edit until the row is removed", () => {
+  const status = create();
+  const write = (eventId: string, command: string, removed = false) =>
+    [
+      removed ? null : status,
+      { eventId: EventId.make(eventId), commandId: CommandId.make(command) },
+    ] as const;
+  let marker = withStatus(
+    { coordinatorThreadId: threadId },
+    "ship",
+    ...write("e1", "mcp-status:1"),
+  );
+  marker = withStatus(marker, "ship", ...write("e2", "status-model:ship"));
+  marker = withStatus(marker, "ship", ...write("e3", "status-expire:ship"));
+  // Automatic writes are newer events, but nothing a writer must have read.
+  expect(marker.statusEvents).toEqual({ ship: { last: "e3", edit: "e1" } });
+  marker = withStatus(marker, "ship", ...write("e4", "user"));
+  expect(marker.statusEvents).toEqual({ ship: { last: "e4", edit: "e4" } });
+  expect(withStatus(marker, "ship", ...write("e5", "remove", true)).statusEvents).toBeUndefined();
 });

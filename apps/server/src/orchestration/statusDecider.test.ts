@@ -305,7 +305,9 @@ describe("a line moved out of Next deploy", () => {
           const moved = yield* out[leaving]({ ...bare, ...restored });
           expect(moved).toMatchObject({ nextDeploy: false, removedDeploy });
           // A phone or linked machine on an older version still reads the line.
-          expect(Legacy.decodeStatus(moved)).toMatchObject({ id: "release", nextDeploy: false });
+          const older = Legacy.decodeStatus(moved);
+          expect(older).toMatchObject({ id: "release", state: "working" });
+          expect(older).not.toHaveProperty("removedDeploy");
           for (const key of ["deployVersion", "deployVersionExplicit"])
             expect(moved).not.toHaveProperty(key);
           const edited = yield* save(moved, { summary: "Nearly done" });

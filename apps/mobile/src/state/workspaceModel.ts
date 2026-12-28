@@ -14,6 +14,8 @@ export interface WorkspaceEnvironment {
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly connectionErrorTraceId: string | null;
+  /** The sign-in expired or was revoked: offer pairing, not a retry. */
+  readonly signInEnded?: true;
 }
 
 export interface WorkspaceState {
@@ -47,6 +49,7 @@ export function projectWorkspaceEnvironment(
     connectionState: environment.connection.phase,
     connectionError: environment.connection.error,
     connectionErrorTraceId: environment.connection.traceId,
+    ...(environment.connection.signInEnded ? { signInEnded: true as const } : {}),
   };
 }
 

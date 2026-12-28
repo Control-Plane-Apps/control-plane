@@ -20,6 +20,7 @@ import {
   PROJECT_STATUS_WHY_MAX,
   agentManagerRole,
   isAssistantChannel,
+  type OrchestrationEvent,
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type OrchestrationThread,
@@ -63,7 +64,7 @@ type StatusDismissCommand = Extract<
 >;
 type UpsertChange = Extract<StatusSetCommand["change"], { kind: "upsert" }>;
 
-export function invariant(commandType: string, detail: string) {
+function invariant(commandType: string, detail: string) {
   return new OrchestrationCommandInvariantError({ commandType, detail });
 }
 
@@ -80,7 +81,7 @@ function optionalText(value: string | undefined, stored: string | undefined): st
   return trimmed.length === 0 ? undefined : trimmed;
 }
 
-export function validStatusUpdate(text: string): boolean {
+function validStatusUpdate(text: string): boolean {
   return (
     text.trim().length > 0 &&
     text.length <= PROJECT_STATUS_DETAIL_MAX &&
@@ -205,13 +206,13 @@ function nextDecision(
 
 /** UI commands and nudges use this timestamp as a version. Two writes can
  * legitimately share a clock tick, including edits queued while offline. */
-export function nextStatusVersion(prior: string | undefined, now: string): string {
+function nextStatusVersion(prior: string | undefined, now: string): string {
   if (!prior) return now;
   const previous = Date.parse(prior);
   return Date.parse(now) > previous ? now : DateTime.formatIso(DateTime.makeUnsafe(previous + 1));
 }
 
-export function latestVersion(...versions: Array<string | undefined>) {
+function latestVersion(...versions: Array<string | undefined>) {
   return versions.reduce<string | undefined>(
     (latest, value) =>
       value && (!latest || Date.parse(value) > Date.parse(latest)) ? value : latest,
@@ -219,7 +220,7 @@ export function latestVersion(...versions: Array<string | undefined>) {
   );
 }
 
-export function rowVersion(status: ProjectStatus | undefined) {
+function rowVersion(status: ProjectStatus | undefined) {
   return latestVersion(
     status?.updatedAt,
     status?.decision?.openedAt,
@@ -524,10 +525,16 @@ export function applyStatusUpsert(input: {
     state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
   // Only the coordinator names a release. Older servers filled in this app's own
-  // next version on every board, so a target they stored is dropped.
+  // next version on every board, so a target they stored is dropped. Reopened
+  // work no longer ships in the release it was finished for.
+  const reopened = stored?.state === "done" && state !== "done";
   const deployVersion = nextDeploy
     ? (change.deployVersion ??
-      (stored?.deployVersionExplicit ? stored.deployVersion : restoredDeploy(stored)))
+      (reopened
+        ? undefined
+        : stored?.deployVersionExplicit
+          ? stored.deployVersion
+          : restoredDeploy(stored)))
     : undefined;
   // Closing an action the user finished keeps what their Undo restores, or its task.
   const userDone =
@@ -547,7 +554,7 @@ export function applyStatusUpsert(input: {
     ...(deployVersion ? { deployVersion } : {}),
     ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
-    ...(nextDeploy ? {} : rememberedDeploy(stored)),
+    ...(nextDeploy || reopened ? {} : rememberedDeploy(stored)),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
     kind,
@@ -600,7 +607,7 @@ function syncQuestion(status: ProjectStatus): ProjectStatus {
   return { ...status, questions: updated, decision: currentQuestion(updated) };
 }
 
-export function statusEvent(
+function statusEvent(
   command:
     | StatusSetCommand
     | StatusDeadlineCommand
@@ -627,7 +634,7 @@ export function statusEvent(
       payload: {
         projectId: command.projectId,
         statusId,
-        status: update?.actor === "status-model" ? status : status && syncQuestion(status),
+        status: status && syncQuestion(status),
         ...(update ? { update } : {}),
       },
     }),
@@ -697,13 +704,11 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     actor.deletedAt === null &&
     actor.archivedAt === null &&
     actor.settledAt == null;
-  const model = command.actor === "status-model";
-  const owner = !model && local && agentManagerRole(project, actor) === "coordinator";
+  const owner = local && agentManagerRole(project, actor) === "coordinator";
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
   if (
-    !model &&
     command.expectedRevision !== undefined &&
     command.expectedRevision !== (stored?.updatedAt ?? null)
   )
@@ -722,44 +727,22 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       "Only the owning Project coordinator can change shipped or closed work.",
     );
   if (!owner) {
-    // A history entry must not advance the revision or change an outstanding request.
     const action = stored && statusKindOf(stored) === "your-move";
-    if (
-      model &&
-      stored &&
-      (action ||
-        stored.questions?.some((q) => !q.answeredAt) ||
-        (stored.decision && !stored.decision.answeredAt)) &&
-      command.actorThreadId === undefined &&
-      command.remoteActor === undefined &&
-      command.expectedRevision === stored.updatedAt &&
-      change.kind === "upsert" &&
-      change.update !== undefined &&
-      validStatusUpdate(change.update) &&
-      Object.keys(change).every((key) => key === "kind" || key === "id" || key === "update")
-    ) {
-      return yield* statusEvent(command, stored.id, stored, {
-        actor: "status-model",
-        at: command.createdAt,
-        text: change.update,
-      });
-    }
     // Check the current row before removal or a change of kind can discard it.
     if (
       stored?.questions?.some((question) => !question.answeredAt) ||
-      (stored?.decision !== undefined && (!model || !stored.decision.answeredAt)) ||
-      (stored?.kind === "decide" && (!model || !stored.decision?.answeredAt)) ||
+      stored?.decision !== undefined ||
+      stored?.kind === "decide" ||
       requestsStatusDecision(change)
     ) {
       return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
     }
     if (
-      !model &&
-      (change.kind === "upsert"
+      change.kind === "upsert"
         ? change.nextDeploy !== undefined ||
           change.outcomes !== undefined ||
           change.close !== undefined
-        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined)
+        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined
     ) {
       return yield* invariant(
         command.type,
@@ -789,30 +772,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       command.remoteActor.threadId === command.actorThreadId &&
       actor === undefined &&
       project.assistant.scope !== "global";
-    if (model) {
-      if (command.expectedRevision !== (stored?.updatedAt ?? null))
-        return yield* invariant(command.type, "The workstream changed during this update.");
-      const allowed = new Set([
-        "kind",
-        "id",
-        "title",
-        "summary",
-        "update",
-        "statusKind",
-        "waitingOn",
-        "signal",
-      ]);
-      if (
-        command.actorThreadId !== undefined ||
-        command.remoteActor ||
-        change.kind !== "upsert" ||
-        Object.keys(change).some((key) => !allowed.has(key))
-      )
-        return yield* invariant(
-          command.type,
-          "The status model cannot change outcomes or other coordinator fields.",
-        );
-    } else if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
+    if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
       return yield* invariant(
         command.type,
         "Only the Project's coordinator or the user's Assistant can write Status.",
@@ -848,7 +808,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       ? {
           text,
           at: command.createdAt,
-          actor: model ? "status-model" : owner ? "coordinator" : "assistant",
+          actor: owner ? "coordinator" : "assistant",
         }
       : undefined,
   );
@@ -1179,11 +1139,16 @@ export function withoutLapsedOptIns(
   });
 }
 
-/** The marker with one record written (in place, or appended) or removed (`null`). */
+/** Rewording by the retired status model and hiding on a timer are not edits a writer must have read. */
+const isAutomaticStatusEvent = (commandId: string | null) =>
+  /^status-(?:model|expire):/.test(commandId ?? "");
+
+/** The marker with one record written (in place, or appended) or removed (`null`) by `event`. */
 export function withStatus(
   assistant: ProjectAssistant,
   statusId: string,
   status: ProjectStatus | null,
+  event: Pick<OrchestrationEvent, "eventId" | "commandId">,
 ): ProjectAssistant {
   const stored = assistant.statuses ?? [];
   const normalized = status && withStatusKind(status);
@@ -1193,7 +1158,12 @@ export function withStatus(
       : stored.some((entry) => entry.id === statusId)
         ? stored.map((entry) => (entry.id === statusId ? normalized : entry))
         : [...stored, normalized];
-  const { statuses: _statuses, ...marker } = assistant;
+  const { statuses: _statuses, statusEvents, ...marker } = assistant;
+  const { [statusId]: prior, ...events } = statusEvents ?? {};
+  if (normalized !== null) {
+    const edit = isAutomaticStatusEvent(event.commandId) ? prior?.edit : event.eventId;
+    events[statusId] = { last: event.eventId, ...(edit ? { edit } : {}) };
+  }
   const removedStatusVersion =
     normalized === null
       ? latestVersion(
@@ -1204,6 +1174,7 @@ export function withStatus(
   return {
     ...marker,
     ...(removedStatusVersion ? { removedStatusVersion } : {}),
+    ...(Object.keys(events).length ? { statusEvents: events } : {}),
     ...(next.length ? { statuses: next } : {}),
   };
 }

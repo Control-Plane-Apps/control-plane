@@ -27,8 +27,10 @@ import { createModelSelection } from "@cp/shared/model";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Crypto from "effect/Crypto";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Random from "effect/Random";
@@ -50,6 +52,7 @@ import {
 import { SqlitePersistenceMemory } from "../../persistence/Layers/Sqlite.ts";
 import * as ProviderSessionRuntime from "../../persistence/ProviderSessionRuntime.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
+import { recoveredClaudeCursor } from "../claudeResume.ts";
 import { ProviderAdapterRegistry } from "../Services/ProviderAdapterRegistry.ts";
 import { ProviderService } from "../Services/ProviderService.ts";
 import { makeAdapterRegistryMock } from "../testUtils/providerAdapterRegistryMock.ts";
@@ -190,6 +193,8 @@ function makeHarness(config?: {
   readonly environment?: ClaudeAdapterLiveOptions["environment"];
   readonly getSessionMessages?: ClaudeAdapterLiveOptions["getSessionMessages"];
   readonly forkSession?: ClaudeAdapterLiveOptions["forkSession"];
+  /** Runs before each identifier the adapter generates, to hold it at that point. */
+  readonly beforeUuid?: Effect.Effect<void>;
 }) {
   const query = new FakeClaudeQuery();
   const queries = [query];
@@ -229,7 +234,13 @@ function makeHarness(config?: {
       ClaudeAdapter,
       Effect.gen(function* () {
         const claudeConfig = decodeClaudeSettings(config?.claudeConfig ?? {});
-        return yield* makeClaudeAdapter(claudeConfig, adapterOptions);
+        const crypto = yield* Crypto.Crypto;
+        return yield* makeClaudeAdapter(claudeConfig, adapterOptions).pipe(
+          Effect.provideService(Crypto.Crypto, {
+            ...crypto,
+            randomUUIDv4: Effect.andThen(config?.beforeUuid ?? Effect.void, crypto.randomUUIDv4),
+          }),
+        );
       }),
     ).pipe(
       Layer.provideMerge(
@@ -741,6 +752,502 @@ describe("ClaudeAdapterLive", () => {
     },
   );
 
+  /**
+   * A session where a background task can wake Claude at a chosen moment.
+   * Records every turn boundary and every prompt Claude received.
+   */
+  const startWakeSession = (harness: ReturnType<typeof makeHarness>) =>
+    Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events: Array<ProviderRuntimeEvent> = [];
+      const seen = new Map<string, () => void>();
+      const collector = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            events.push(event);
+            if (event.type === "hook.started") seen.get(event.payload.hookId)?.();
+          }),
+        ),
+        Effect.forkChild,
+      );
+      harness.query.initializationResult = async () => ({ account: { apiProvider: "firstParty" } });
+      harness.query.getContextUsage = async () => ({ model: opus });
+      yield* adapter.startSession(assignedSession);
+      const query = harness.getLastCreateQueryInput()!;
+      const prompts: Array<SDKUserMessage> = [];
+      const reader = (async () => {
+        for await (const prompt of query.prompt) prompts.push(prompt);
+      })();
+      const emit = (message: Record<string, unknown>) =>
+        harness.query.emit({
+          session_id: query.options.sessionId,
+          ...message,
+        } as unknown as SDKMessage);
+      let markers = 0;
+      return {
+        adapter,
+        events,
+        say: (text: string, model = opus) =>
+          emit({
+            type: "assistant",
+            uuid: `assistant-${text}`,
+            parent_tool_use_id: null,
+            message: { id: text, model, content: [{ type: "text", text }] },
+          }),
+        /** A result for the given prompt, or for the turn a background task started. */
+        end: (turnId?: string) =>
+          emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            uuid: `result-${turnId ?? "wake"}`,
+            ...(turnId
+              ? { user_message_uuids: [turnId] }
+              : { origin: { kind: "task-notification" } }),
+          }),
+        /** Waits until the adapter handled everything emitted so far. */
+        settle: Effect.promise(() => {
+          const id = `marker-${++markers}`;
+          const { promise, resolve } = Promise.withResolvers<void>();
+          seen.set(id, resolve);
+          emit({ type: "system", subtype: "hook_started", hook_id: id, uuid: id });
+          return promise;
+        }),
+        /** Stops the session and returns its turn boundaries and prompts, in order. */
+        finish: Effect.gen(function* () {
+          yield* adapter.stopSession(THREAD_ID);
+          yield* Fiber.join(collector);
+          yield* Effect.promise(() => reader);
+          return {
+            boundaries: events.flatMap((event) =>
+              event.type === "turn.started" || event.type === "turn.completed"
+                ? [`${event.type === "turn.started" ? "start" : "end"} ${event.turnId}`]
+                : [],
+            ),
+            prompts: prompts.map((prompt) => prompt.message.content),
+          };
+        }),
+      };
+    });
+
+  /** The id of the one turn Claude started without a prompt. */
+  const wakeTurnId = (events: ReadonlyArray<ProviderRuntimeEvent>) => {
+    const starts = events.filter(
+      (event) =>
+        event.type === "turn.started" && event.raw?.method === "claude/synthetic-turn-start",
+    );
+    assert.equal(starts.length, 1);
+    return starts[0]!.turnId!;
+  };
+
+  for (const kind of ["ordinary", "authorized", "assigned"] as const) {
+    for (const wake of ["still running", "already finished"] as const) {
+      it.effect(
+        `ends a turn a background task started while a message was being sent (${kind}, ${wake})`,
+        () => {
+          const harness = makeHarness();
+          return Effect.gen(function* () {
+            const session = yield* startWakeSession(harness);
+            const preparing = Promise.withResolvers<void>();
+            const release = Promise.withResolvers<void>();
+            Object.assign(harness.query, {
+              setPermissionMode: () => {
+                preparing.resolve();
+                return release.promise;
+              },
+            });
+            const input = { ...assignedPrompt, interactionMode: "default" as const };
+            // ProviderService confirms the model before the send and checks it again after.
+            const confirmation = yield* session.adapter.confirmedModel!(THREAD_ID);
+            assert.ok(typeof confirmation === "object");
+            const sending = yield* (
+              kind === "ordinary"
+                ? session.adapter.sendTurn(input)
+                : session.adapter.sendTurn(
+                    input,
+                    Effect.sync(() => kind === "authorized" || confirmation.isCurrent()),
+                    kind === "assigned" ? opus : undefined,
+                  )
+            ).pipe(Effect.forkChild);
+            yield* Effect.promise(() => preparing.promise);
+            session.say("woken");
+            if (wake === "already finished") session.end();
+            yield* session.settle;
+            const woken = wakeTurnId(session.events);
+            release.resolve();
+
+            const turn = yield* Fiber.join(sending);
+            // The woken turn's own result can still arrive before the prompt runs.
+            if (wake === "still running") session.end();
+            session.say("answer");
+            session.end(turn.turnId);
+            yield* session.settle;
+            assert.equal((yield* session.adapter.listSessions())[0]?.activeTurnId, undefined);
+            const { boundaries, prompts } = yield* session.finish;
+            assert.deepEqual(boundaries, [
+              `start ${woken}`,
+              `end ${woken}`,
+              `start ${turn.turnId}`,
+              `end ${turn.turnId}`,
+            ]);
+            assert.deepEqual(prompts, [[{ type: "text", text: "assignment" }]]);
+          }).pipe(Effect.provide(harness.layer));
+        },
+      );
+    }
+  }
+
+  it.effect("ends a turn a background task started while a send was being authorized", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const session = yield* startWakeSession(harness);
+      const authorizing = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<boolean>();
+      const sending = yield* session.adapter
+        .sendTurn(
+          assignedPrompt,
+          Effect.andThen(Deferred.succeed(authorizing, undefined), Deferred.await(release)),
+        )
+        .pipe(Effect.forkChild);
+      yield* Deferred.await(authorizing);
+      session.say("woken");
+      yield* session.settle;
+      const woken = wakeTurnId(session.events);
+      yield* Deferred.succeed(release, true);
+      const turn = yield* Fiber.join(sending);
+      session.end(turn.turnId);
+      yield* session.settle;
+      const { boundaries, prompts } = yield* session.finish;
+      assert.deepEqual(boundaries, [
+        `start ${woken}`,
+        `end ${woken}`,
+        `start ${turn.turnId}`,
+        `end ${turn.turnId}`,
+      ]);
+      assert.equal(prompts.length, 1);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("still refuses an assigned message when the woken turn ran on another model", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const session = yield* startWakeSession(harness);
+      const authorizing = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<boolean>();
+      const failure = yield* Effect.flip(
+        session.adapter.sendTurn(
+          assignedPrompt,
+          Effect.andThen(Deferred.succeed(authorizing, undefined), Deferred.await(release)),
+          opus,
+        ),
+      ).pipe(Effect.forkChild);
+      yield* Deferred.await(authorizing);
+      session.say("woken", "claude-haiku-4-5");
+      session.end();
+      yield* session.settle;
+      yield* Deferred.succeed(release, true);
+      assert.instanceOf(yield* Fiber.join(failure), ProviderAdapterValidationError);
+      const woken = wakeTurnId(session.events);
+      const { boundaries, prompts } = yield* session.finish;
+      assert.deepEqual(boundaries, [`start ${woken}`, `end ${woken}`]);
+      assert.deepEqual(prompts, []);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  for (const held of ["starting", "ending"] as const) {
+    it.effect(`keeps a message's turn when it starts while a woken turn is ${held}`, () => {
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let hold = false;
+      const harness = makeHarness({
+        beforeUuid: Effect.suspend(() => {
+          if (!hold) return Effect.void;
+          hold = false;
+          reached.resolve();
+          return Effect.promise(() => release.promise);
+        }),
+      });
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        // The first message with a session id also announces the thread. Get that
+        // done first, so the hold lands on the woken turn itself.
+        if (held === "ending") session.say("woken");
+        else session.end();
+        yield* session.settle;
+        hold = true;
+        if (held === "ending") session.end();
+        else session.say("woken");
+        yield* Effect.promise(() => reached.promise);
+        const turn = yield* session.adapter.sendTurn(assignedPrompt);
+        release.resolve();
+        yield* session.settle;
+        assert.equal((yield* session.adapter.listSessions())[0]?.activeTurnId, turn.turnId);
+        session.end(turn.turnId);
+        yield* session.settle;
+        const { boundaries } = yield* session.finish;
+        const real = [`start ${turn.turnId}`, `end ${turn.turnId}`];
+        if (held === "starting") {
+          assert.deepEqual(boundaries, real);
+        } else {
+          const woken = wakeTurnId(session.events);
+          assert.deepEqual(boundaries, [`start ${woken}`, `end ${woken}`, ...real]);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  /** Holds the next send while it prepares, before anything reaches Claude. */
+  const holdNextSend = (harness: ReturnType<typeof makeHarness>) => {
+    const preparing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    Object.assign(harness.query, {
+      setPermissionMode: () => {
+        preparing.resolve();
+        return release.promise;
+      },
+    });
+    return {
+      input: { ...assignedPrompt, interactionMode: "default" as const },
+      preparing: Effect.promise(() => preparing.promise),
+      release: release.resolve,
+    };
+  };
+
+  for (const late of ["the woken turn", "another model"] as const) {
+    it.effect(`does not confirm an assigned turn from late output of ${late}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        const hold = holdNextSend(harness);
+        const sending = yield* session.adapter
+          .sendTurn(hold.input, undefined, opus)
+          .pipe(Effect.forkChild);
+        yield* hold.preparing;
+        session.say("woken");
+        yield* session.settle;
+        hold.release();
+        const turn = yield* Fiber.join(sending);
+        session.say("late", late === "another model" ? "claude-haiku-4-5" : opus);
+        session.end();
+        // An answer from the right model does not make up for another one.
+        if (late === "another model") session.say("answer");
+        session.end(turn.turnId);
+        yield* session.settle;
+        const ended = session.events.find(
+          (event) => event.type === "turn.completed" && event.turnId === turn.turnId,
+        );
+        assert.equal(ended?.type === "turn.completed" && ended.payload.state, "failed");
+        yield* session.finish;
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("keeps a woken turn's tool and text when a stop interrupts the send ending it", () =>
+    Effect.gen(function* () {
+      // Ending the turn makes one id per event. Hold each in turn, then stop.
+      for (const skip of [0, 1, 2, 3]) {
+        const reached = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let left = -1;
+        const harness = makeHarness({
+          beforeUuid: Effect.suspend(() => {
+            if (left < 0 || left-- > 0) return Effect.void;
+            reached.resolve();
+            return Effect.promise(() => release.promise);
+          }),
+        });
+        yield* Effect.gen(function* () {
+          const session = yield* startWakeSession(harness);
+          const block = (index: number, content_block: Record<string, unknown>) =>
+            harness.query.emit({
+              type: "stream_event",
+              session_id: harness.getLastCreateQueryInput()!.options.sessionId,
+              uuid: `block-${index}`,
+              parent_tool_use_id: null,
+              event: { type: "content_block_start", index, content_block },
+            } as unknown as SDKMessage);
+          const sending = yield* Effect.flip(
+            session.adapter.sendTurn(
+              assignedPrompt,
+              Effect.gen(function* () {
+                session.say("woken");
+                block(1, { type: "text", text: "last text" });
+                block(2, { type: "tool_use", id: "tool", name: "Bash", input: { command: "ls" } });
+                yield* session.settle;
+                left = skip;
+                return true;
+              }),
+            ),
+          ).pipe(Effect.forkChild);
+          yield* Effect.promise(() => reached.promise);
+          // The stop finishes while the send is still held.
+          const { prompts } = yield* session.finish;
+          release.resolve();
+          assert.instanceOf(yield* Fiber.join(sending), ProviderAdapterValidationError);
+          assert.deepEqual(prompts, []);
+          const woken = wakeTurnId(session.events);
+          const events = session.events.filter((event) => event.turnId === woken);
+          const last = events.findIndex((event) => event.type === "turn.completed");
+          assert.equal(last, events.length - 1);
+          const ended = events.flatMap((event) =>
+            event.type === "item.completed" ? [event.payload.itemType] : [],
+          );
+          assert.deepEqual(ended.toSorted(), [
+            "assistant_message",
+            "assistant_message",
+            "command_execution",
+          ]);
+          assert.equal(
+            events.filter((e) => e.type === "content.delta" && e.payload.delta === "last text")
+              .length,
+            1,
+          );
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }
+    }),
+  );
+
+  for (const kind of ["ordinary", "authorized", "assigned"] as const) {
+    it.effect(`refuses a steer whose turn finished and leaves a woken turn open (${kind})`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        const real = yield* session.adapter.sendTurn(assignedPrompt);
+        const hold = holdNextSend(harness);
+        const failure = yield* Effect.flip(
+          session.adapter.sendTurn(
+            { ...hold.input, input: "steer" },
+            kind === "authorized" ? Effect.succeed(true) : undefined,
+            kind === "assigned" ? opus : undefined,
+          ),
+        ).pipe(Effect.forkChild);
+        yield* hold.preparing;
+        session.end(real.turnId);
+        session.say("woken");
+        yield* session.settle;
+        hold.release();
+        assert.instanceOf(yield* Fiber.join(failure), ProviderAdapterValidationError);
+        const active = (yield* session.adapter.listSessions())[0]?.activeTurnId;
+        assert.equal(active, wakeTurnId(session.events));
+        assert.equal((yield* session.finish).prompts.length, 1);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  for (const change of ["reroute", "other session"] as const) {
+    it.effect(`refuses an assigned message after a woken turn's ${change}`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const session = yield* startWakeSession(harness);
+        const hold = holdNextSend(harness);
+        const failure = yield* Effect.flip(
+          session.adapter.sendTurn(hold.input, undefined, opus),
+        ).pipe(Effect.forkChild);
+        yield* hold.preparing;
+        session.say("woken");
+        harness.query.emit({
+          uuid: "change",
+          ...(change === "reroute"
+            ? {
+                type: "system",
+                subtype: "model_refusal_fallback",
+                session_id: harness.getLastCreateQueryInput()!.options.sessionId,
+                direction: "retry",
+                trigger: "refusal",
+                original_model: opus,
+                fallback_model: "claude-haiku-4-5",
+                content: "rerouted",
+              }
+            : {
+                type: "assistant",
+                session_id: "11111111-1111-4111-8111-111111111111",
+                parent_tool_use_id: null,
+                message: { id: "other", model: opus, content: [{ type: "text", text: "other" }] },
+              }),
+        } as unknown as SDKMessage);
+        session.end();
+        yield* session.settle;
+        hold.release();
+        assert.instanceOf(yield* Fiber.join(failure), ProviderAdapterValidationError);
+        assert.deepEqual((yield* session.finish).prompts, []);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect.each([
+    ["required model", "claude-sonnet-5-5", undefined],
+    ["selected model", opus, ["claudeAgent", "claude-sonnet-5-5"]],
+    ["instance", opus, ["other", opus]],
+  ] as const)("refuses an assigned message with the wrong %s", ([, required, selected]) => {
+    const harness = makeHarness({ catalog: assignmentCatalog });
+    return Effect.gen(function* () {
+      const session = yield* startWakeSession(harness);
+      session.say("woken");
+      yield* session.settle;
+      const failure = yield* Effect.flip(
+        session.adapter.sendTurn(
+          {
+            ...assignedPrompt,
+            ...(selected && {
+              modelSelection: createModelSelection(
+                ProviderInstanceId.make(selected[0]),
+                selected[1],
+              ),
+            }),
+          },
+          undefined,
+          required,
+        ),
+      );
+      assert.instanceOf(failure, ProviderAdapterValidationError);
+      assert.deepEqual(harness.query.setModelCalls, []);
+      assert.deepEqual((yield* session.finish).prompts, []);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("never delivers a guarded message over a turn that woke after its approval", () =>
+    Effect.gen(function* () {
+      // Moves the wake one step later each time, across the last check.
+      const outcomes = new Set<string>();
+      for (let delay = 0; delay < 40; delay++) {
+        const harness = makeHarness();
+        yield* Effect.gen(function* () {
+          const session = yield* startWakeSession(harness);
+          const wake = async () => {
+            for (let step = 0; step < delay; step++) await Promise.resolve();
+            session.say("woken");
+          };
+          const sent = yield* Effect.exit(
+            session.adapter.sendTurn(
+              assignedPrompt,
+              Effect.sync(() => {
+                void wake();
+                return true;
+              }),
+            ),
+          );
+          yield* session.settle;
+          outcomes.add(sent._tag);
+          session.end(sent._tag === "Success" ? sent.value.turnId : undefined);
+          yield* session.settle;
+          const { boundaries, prompts } = yield* session.finish;
+          assert.equal(prompts.length, sent._tag === "Success" ? 1 : 0);
+          // Every turn ends before the next one starts.
+          boundaries.forEach((line, index) =>
+            assert.equal(
+              line,
+              index % 2 ? boundaries[index - 1]!.replace("start", "end") : `start ${line.slice(6)}`,
+            ),
+          );
+        }).pipe(Effect.provide(harness.layer), Effect.scoped);
+      }
+      // Both must happen, or the wake no longer lands on the last check.
+      assert.deepEqual([...outcomes].toSorted(), ["Failure", "Success"]);
+    }),
+  );
+
   it.effect("does not turn a queued clarification into a new Claude turn", () => {
     const harness = makeHarness();
     return Effect.gen(function* () {
@@ -1167,6 +1674,227 @@ describe("ClaudeAdapterLive", () => {
       },
     );
   }
+
+  for (const verifyClaudeResume of [false, true]) {
+    it.effect(
+      `never leaves an unknown process when a start is interrupted at launch (verify=${verifyClaudeResume})`,
+      () => {
+        const query = new FakeClaudeQuery();
+        query.initializationResult = () => new Promise(() => {});
+        let interruptStart = () => {};
+        const layer = Layer.effect(
+          ClaudeAdapter,
+          makeClaudeAdapter(decodeClaudeSettings({}), {
+            createQuery: () => {
+              interruptStart();
+              return query;
+            },
+          }),
+        ).pipe(
+          Layer.provideMerge(ServerConfig.layerTest("/tmp/claude-adapter-test", "/tmp")),
+          Layer.provideMerge(ServerSettingsService.layerTest()),
+          Layer.provideMerge(NodeServices.layer),
+        );
+        return Effect.gen(function* () {
+          const adapter = yield* ClaudeAdapter;
+          const starting = yield* adapter
+            .startSession({
+              threadId: THREAD_ID,
+              runtimeMode: "full-access",
+              verifyClaudeResume,
+              resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+            })
+            .pipe(Effect.forkChild);
+          interruptStart = () => starting.interruptUnsafe();
+          assert.isTrue(Exit.isFailure(yield* Fiber.await(starting)));
+          // Either the start closed its process, or whoever cleans up can see it.
+          assert.equal(query.closeCalls, verifyClaudeResume ? 1 : 0);
+          assert.equal(yield* adapter.hasSession(THREAD_ID), !verifyClaudeResume);
+        }).pipe(Effect.provide(layer));
+      },
+    );
+  }
+
+  // The CLI answers a resume it cannot find with this result, then exits.
+  const refuseMissingConversation = (query: FakeClaudeQuery) => {
+    const text = `No conversation found with session ID: ${CLAUDE_ORIGINAL_SESSION_ID}`;
+    query.emit({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      num_turns: 0,
+      errors: [text],
+      session_id: CLAUDE_ORIGINAL_SESSION_ID,
+    } as unknown as SDKMessage);
+    query.fail(new Error(`Claude Code returned an error result: ${text}`));
+  };
+
+  for (const reason of ["missing", "signed out"] as const) {
+    it.effect(`tells a missing conversation from other resume failures (${reason})`, () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        harness.query.initializationResult = () => new Promise(() => {});
+        if (reason === "missing") refuseMissingConversation(harness.query);
+        else harness.query.fail(new Error("Not logged in"));
+        const error = yield* adapter
+          .startSession({
+            threadId: THREAD_ID,
+            runtimeMode: "full-access",
+            verifyClaudeResume: true,
+            resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+          })
+          .pipe(Effect.flip);
+        assert.equal(error._tag, "ProviderAdapterRequestError");
+        assert.equal(
+          error._tag === "ProviderAdapterRequestError" && error.method,
+          reason === "missing" ? "claude.resume.missing" : "claude.account.resume",
+        );
+        assert.isFalse(yield* adapter.hasSession(THREAD_ID));
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("refuses an undo when the turns before a recovered cursor are unknown", () => {
+    const earlier = "11111111-1111-4111-8111-111111111111";
+    const harness = makeHarness({
+      getSessionMessages: async () =>
+        [earlier, "22222222-2222-4222-8222-222222222222"].map((uuid) => ({
+          type: "user" as const,
+          uuid,
+          session_id: CLAUDE_ORIGINAL_SESSION_ID,
+          parent_tool_use_id: null,
+          message: { role: "user", content: "work" },
+        })) as never,
+    });
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: {
+          threadId: THREAD_ID,
+          ...recoveredClaudeCursor(CLAUDE_ORIGINAL_SESSION_ID),
+        },
+      });
+      const done = yield* Stream.filter(
+        adapter.streamEvents,
+        (event) => event.type === "turn.completed",
+      ).pipe(Stream.runHead, Effect.forkChild);
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "after recovery", attachments: [] });
+      harness.query.emit({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        errors: [],
+        session_id: CLAUDE_ORIGINAL_SESSION_ID,
+        uuid: "result",
+      } as unknown as SDKMessage);
+      yield* Fiber.join(done);
+      const spawned = harness.queries.length;
+      const error = yield* adapter.rollbackThread(THREAD_ID, 1).pipe(Effect.flip);
+      assert.include(error.message, "exact Claude turn boundary is unavailable");
+      assert.equal(harness.queries.length, spawned);
+      assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  // Claude's history shows one human message in every case.
+  for (const [name, origin] of [
+    ["refuses to empty a recovered conversation that shows only one message", "recovered"],
+    ["still undoes the only turn of a conversation saved by an older version", "older"],
+    ["still undoes the only turn sent in a normal conversation", "sent"],
+  ] as const) {
+    it.effect(name, () => {
+      const harness = makeHarness({
+        getSessionMessages: async () =>
+          [
+            {
+              type: "user" as const,
+              uuid: "11111111-1111-4111-8111-111111111111",
+              session_id: CLAUDE_ORIGINAL_SESSION_ID,
+              parent_tool_use_id: null,
+              message: { role: "user", content: "work" },
+            },
+          ] as never,
+      });
+      const resumeCursor = {
+        recovered: { ...recoveredClaudeCursor(CLAUDE_ORIGINAL_SESSION_ID), threadId: THREAD_ID },
+        older: { threadId: THREAD_ID, resume: CLAUDE_ORIGINAL_SESSION_ID, turnCount: 1 },
+        sent: undefined,
+      }[origin];
+      return Effect.gen(function* () {
+        const adapter = yield* ClaudeAdapter;
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor,
+        });
+        if (origin === "sent") {
+          const done = yield* Stream.filter(
+            adapter.streamEvents,
+            (event) => event.type === "turn.completed",
+          ).pipe(Stream.runHead, Effect.forkChild);
+          yield* adapter.sendTurn({ threadId: THREAD_ID, input: "work", attachments: [] });
+          harness.query.emit({
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            errors: [],
+            session_id: CLAUDE_ORIGINAL_SESSION_ID,
+            uuid: "result",
+          } as unknown as SDKMessage);
+          yield* Fiber.join(done);
+        }
+        const saved = (yield* adapter.listSessions())[0]?.resumeCursor;
+        // The marker has to survive the cursor being saved and loaded again.
+        yield* adapter.stopSession(THREAD_ID);
+        yield* adapter.startSession({
+          threadId: THREAD_ID,
+          runtimeMode: "full-access",
+          resumeCursor: saved,
+        });
+        const spawned = harness.queries.length;
+        if (origin !== "recovered") {
+          yield* adapter.rollbackThread(THREAD_ID, 1);
+          assert.equal(harness.queries.length, spawned + 1);
+          assert.isUndefined(harness.getLastCreateQueryInput()?.options.resume);
+          return;
+        }
+        const error = yield* adapter.rollbackThread(THREAD_ID, 1).pipe(Effect.flip);
+        assert.include(error.message, "exact Claude turn boundary is unavailable");
+        assert.equal(harness.queries.length, spawned);
+        assert.equal(harness.getLastCreateQueryInput()?.options.resume, CLAUDE_ORIGINAL_SESSION_ID);
+      }).pipe(Effect.provide(harness.layer));
+    });
+  }
+
+  it.effect("reports a missing conversation once, in plain words", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const events = yield* adapter.streamEvents.pipe(
+        Stream.takeUntil((event) => event.type === "session.exited"),
+        Stream.runCollect,
+        Effect.forkChild,
+      );
+      yield* adapter.startSession({
+        threadId: THREAD_ID,
+        runtimeMode: "full-access",
+        resumeCursor: { resume: CLAUDE_ORIGINAL_SESSION_ID },
+      });
+      yield* adapter.sendTurn({ threadId: THREAD_ID, input: "Continue", attachments: [] });
+      refuseMissingConversation(harness.query);
+      const errors = Array.from(yield* Fiber.join(events)).filter(
+        (event) => event.type === "runtime.error",
+      );
+      assert.equal(errors.length, 1);
+      assert.include(
+        errors[0]?.type === "runtime.error" ? errors[0].payload.message : "",
+        "Claude no longer has this conversation saved",
+      );
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   it.effect("runs Claude SDK sessions with the configured CLAUDE_CONFIG_DIR", () => {
     const harness = makeHarness({ claudeConfig: { homePath: "~/.claude-work" } });

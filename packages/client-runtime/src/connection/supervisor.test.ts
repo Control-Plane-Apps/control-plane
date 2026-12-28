@@ -677,6 +677,26 @@ describe("EnvironmentSupervisor", () => {
     }),
   );
 
+  it.effect("forgets an earlier failure once a session is established", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({
+        prepare: (attempt) =>
+          attempt === 1 ? Effect.fail(blocked()) : Effect.succeed(PREPARED_CONNECTION),
+      });
+      const supervisor = yield* EnvironmentSupervisor.make(TARGET_ENTRY, {
+        initiallyDesired: true,
+      }).pipe(Effect.provide(harness.dependencies));
+
+      yield* awaitState(supervisor.state, (state) => state.phase === "blocked");
+      yield* harness.wake("credentials-changed");
+      yield* awaitState(supervisor.state, (state) => state.phase === "connected");
+
+      yield* harness.setNetworkStatus("offline");
+      const offline = yield* awaitState(supervisor.state, (state) => state.phase === "offline");
+      expect(offline.lastFailure).toBeNull();
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("retries a blocked connection when platform credentials change", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({

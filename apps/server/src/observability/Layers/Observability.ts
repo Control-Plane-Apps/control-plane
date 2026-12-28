@@ -3,6 +3,7 @@ import {
   makeLocalFileTracer,
   makeTraceSink,
   otlpSerializationLayer,
+  SpanActivity,
 } from "@cp/shared/observability";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -16,12 +17,15 @@ import * as ServerConfig from "../../config.ts";
 import * as ResourceAttribution from "../../resourceTelemetry/ResourceAttribution.ts";
 import { ServerLoggerLive } from "../../serverLogger.ts";
 import * as BrowserTraceCollector from "../BrowserTraceCollector.ts";
+import { startMainThreadGauge } from "../mainThreadGauge.ts";
 
 export const ObservabilityLive = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const serializationLayer = otlpSerializationLayer(config.otlpProtocol);
     const attribution = yield* ResourceAttribution.ResourceAttribution;
+
+    const activity = new SpanActivity();
 
     const traceReferencesLayer = Layer.mergeAll(
       Layer.succeed(Tracer.MinimumTraceLevel, config.traceMinLevel),
@@ -67,6 +71,7 @@ export const ObservabilityLive = Layer.unwrap(
           maxFiles: config.traceMaxFiles,
           batchWindowMs: config.traceBatchWindowMs,
           sink,
+          activity,
           ...(delegate ? { delegate } : {}),
         });
 
@@ -93,6 +98,9 @@ export const ObservabilityLive = Layer.unwrap(
             },
           }).pipe(Layer.provideMerge(serializationLayer));
 
-    return Layer.mergeAll(ServerLoggerLive, traceReferencesLayer, tracerLayer, metricsLayer);
+    const loggingLayer = Layer.mergeAll(ServerLoggerLive, traceReferencesLayer, tracerLayer);
+    const gaugeLayer = Layer.effectDiscard(startMainThreadGauge(activity));
+
+    return Layer.merge(gaugeLayer.pipe(Layer.provideMerge(loggingLayer)), metricsLayer);
   }),
 );

@@ -92,21 +92,3 @@ export const readStatusUpdates = Effect.fnUntraced(function* (
     ...(rows.length > limit ? { before: rows[limit - 1]!.sequence } : {}),
   };
 });
-
-// One instance per server lifetime. A late completion cannot clear a newer run.
-export function makeStatusUpdating() {
-  const active = new Map<string, symbol>();
-  return {
-    begin(projectId: string, statusId: string) {
-      const key = JSON.stringify([projectId, statusId]);
-      const token = Symbol();
-      active.set(key, token);
-      return () => {
-        if (active.get(key) === token) active.delete(key);
-      };
-    },
-    has(projectId: string, statusId: string) {
-      return active.has(JSON.stringify([projectId, statusId]));
-    },
-  };
-}

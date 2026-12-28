@@ -265,6 +265,23 @@ function findPullRequestLink(
   return thread.pullRequests.find((link) => threadPullRequestKeysEqual(link, key));
 }
 
+/**
+ * The pull request sweep works from a list of threads it read earlier. A thread archived
+ * or deleted since then keeps the pull request state it had.
+ */
+const requireLiveForPullRequestSync = (
+  command: OrchestrationCommand,
+  thread: Pick<OrchestrationThread, "id" | "archivedAt" | "deletedAt">,
+) =>
+  thread.archivedAt === null && thread.deletedAt === null
+    ? Effect.void
+    : Effect.fail(
+        new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: `thread ${thread.id} was archived or deleted before pull request sync`,
+        }),
+      );
+
 type DecideOrchestrationCommandResult =
   | PlannedOrchestrationEvent
   | ReadonlyArray<PlannedOrchestrationEvent>;
@@ -1772,6 +1789,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      if (command.source === "stack") yield* requireLiveForPullRequestSync(command, thread);
       const key = normalizeThreadPullRequestKey(command);
       const existing = findPullRequestLink(thread, key);
       // An explicit link on a dismissed stack member un-dismisses it; any
@@ -1872,6 +1890,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
         command,
         threadId: command.threadId,
       });
+      yield* requireLiveForPullRequestSync(command, thread);
       const key = normalizeThreadPullRequestKey(command);
       if (findPullRequestLink(thread, key) === undefined) {
         return yield* new OrchestrationCommandInvariantError({

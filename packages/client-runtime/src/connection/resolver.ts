@@ -28,6 +28,7 @@ import {
   environmentMismatchError,
   mapRemoteEnvironmentError,
   profileMissingError,
+  signInEndedError,
 } from "./errors.ts";
 import {
   GitHubRoutingPermissions,
@@ -41,7 +42,11 @@ import type {
   RelayConnectionTarget,
   SshConnectionTarget,
 } from "./model.ts";
-import { ConnectionBlockedError, type ConnectionAttemptError } from "./model.ts";
+import {
+  ConnectionBlockedError,
+  type ConnectionAttemptError,
+  pairedConnectionId,
+} from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import {
   appendOrchestrationProtocol,
@@ -90,6 +95,7 @@ function primarySocketUrl(
 const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary")(function* () {
   const auth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
   const presentation = yield* ClientCapabilities.ClientPresentation;
+  const preparedBefore = yield* Ref.make(false);
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
 
   return Effect.fn("clientRuntime.connection.broker.primary")(function* (
@@ -97,6 +103,11 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
   ): Effect.fn.Return<BrokerPreparedConnection, ConnectionAttemptError> {
     const bearerToken = yield* auth.bearerToken;
     if (Option.isNone(bearerToken)) {
+      // The app only starts once signed in, so the first attempt needs no check.
+      const reconnecting = yield* Ref.getAndSet(preparedBefore, true);
+      if (reconnecting && auth.hasSession !== undefined && !(yield* auth.hasSession)) {
+        return yield* signInEndedError();
+      }
       return {
         prepared: {
           environmentId: target.environmentId,
@@ -165,19 +176,38 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
     if (!isBearerCredential(credential)) {
       return yield* credentialMissingError(target.connectionId);
     }
-    const authorized = yield* remote.authorizeBearer({
-      expectedEnvironmentId: target.environmentId,
-      httpBaseUrl: profile.httpBaseUrl,
-      wsBaseUrl: profile.wsBaseUrl,
-      bearerToken: credential.token,
-      connectionMethod: "direct",
-    });
+    // Shared by the first ticket request and the one after a failed header upgrade.
+    const reportEndedSignIn = (error: ConnectionAttemptError) =>
+      error.reason === "authentication" &&
+      target.connectionId === pairedConnectionId(target.environmentId)
+        ? signInEndedError(error.traceId)
+        : error;
+    const authorized = yield* remote
+      .authorizeBearer({
+        expectedEnvironmentId: target.environmentId,
+        httpBaseUrl: profile.httpBaseUrl,
+        wsBaseUrl: profile.wsBaseUrl,
+        bearerToken: credential.token,
+        connectionMethod: "direct",
+        allowSocketUpgrade: true,
+      })
+      .pipe(Effect.mapError(reportEndedSignIn));
     return {
       prepared: {
         environmentId: authorized.environmentId,
         label: authorized.label,
         httpBaseUrl: authorized.httpBaseUrl,
         socketUrl: authorized.socketUrl,
+        ...(authorized.socketUpgrade === undefined
+          ? {}
+          : {
+              socketUpgrade: {
+                ...authorized.socketUpgrade,
+                ticketSocketUrl: authorized.socketUpgrade.ticketSocketUrl.pipe(
+                  Effect.mapError(reportEndedSignIn),
+                ),
+              },
+            }),
         httpAuthorization: authorized.httpAuthorization,
         target,
       },
@@ -368,7 +398,20 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    return { ...prepared, socketUrl: appendOrchestrationProtocol(prepared.socketUrl) };
+    return {
+      ...prepared,
+      socketUrl: appendOrchestrationProtocol(prepared.socketUrl),
+      ...(prepared.socketUpgrade === undefined
+        ? {}
+        : {
+            socketUpgrade: {
+              ...prepared.socketUpgrade,
+              ticketSocketUrl: prepared.socketUpgrade.ticketSocketUrl.pipe(
+                Effect.map(appendOrchestrationProtocol),
+              ),
+            },
+          }),
+    };
   });
 
   return ConnectionResolver.of({ prepare });

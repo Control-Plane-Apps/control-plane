@@ -92,6 +92,7 @@ import Migration0080 from "./Migrations/080_ManagerPhaseReceipts.ts";
 import Migration0081 from "./Migrations/081_RestartLineage.ts";
 import Migration0082 from "./Migrations/082_RestartAttempts.ts";
 import Migration0083 from "./Migrations/083_StatusUpdates.ts";
+import Migration0084 from "./Migrations/084_RetentionEventIndex.ts";
 import Migration0078 from "./Migrations/078_ProjectionThreadsCreatedBy.ts";
 
 /**
@@ -186,6 +187,7 @@ const migrationEntries = [
   [81, "RestartLineage", Migration0081],
   [82, "RestartAttempts", Migration0082],
   [83, "StatusUpdates", Migration0083],
+  [84, "RetentionEventIndex", Migration0084],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

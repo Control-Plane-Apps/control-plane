@@ -2320,8 +2320,8 @@ const ProjectStatusSetCommand = Schema.Struct({
   commandId: CommandId,
   projectId: ProjectId,
   actorThreadId: Schema.optionalKey(ThreadId),
+  /** The row's `updatedAt` the writer read. A row changed since is refused. */
   expectedRevision: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
-  actor: Schema.optionalKey(Schema.Literal("status-model")),
   /** The user's Assistant on a linked server; then `actorThreadId` is its thread there. */
   remoteActor: Schema.optional(ReachRemoteActor),
   change: ProjectStatusChange,

@@ -351,10 +351,11 @@ export function liveActivityLabel(input: {
   settingUp: boolean;
   isPreparingWorktree: boolean;
   sessionActivity: SessionActivityLabel;
+  coordinatorActivity?: string | undefined;
 }) {
   if (input.settingUp || input.isPreparingWorktree) return "Setting up worktree…";
   if (input.sessionActivity) return input.sessionActivity;
-  return "Thinking";
+  return input.coordinatorActivity ?? "Thinking";
 }
 
 type ActivityEntry = Extract<TimelineEntry, { kind: "message" | "work" }>;

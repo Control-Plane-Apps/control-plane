@@ -5392,6 +5392,7 @@ describe("agent browser access", () => {
         getEventReplayStats: () => Effect.die("unused"),
         getActiveProjectByWorkspaceRoot: () => Effect.die("unused"),
         getProjectShells: () => Effect.die("unused"),
+        getProjectRepositories: () => Effect.die("unused"),
         // Every session start reads the project for its Project role block.
         getProjectShellById: () => Effect.succeedNone,
         getFirstActiveThreadIdByProjectId: () => Effect.die("unused"),

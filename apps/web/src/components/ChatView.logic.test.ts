@@ -14,13 +14,15 @@ import {
 } from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AsyncResult } from "effect/unstable/reactivity";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { useQueuedMessageStore } from "../queuedMessageStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentThreadDetails } from "../state/threads";
 
 import type { Thread, ThreadShell, TurnDiffSummary } from "../types";
 import { deriveProviderInstanceEntries, NO_PROVIDER_MODEL_SELECTION } from "../providerInstances";
 import type { CodexArtifactTemplate } from "@cp/client-runtime/codex-artifact-templates";
-import { scopeThreadRef } from "@cp/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@cp/client-runtime/environment";
 import {
   type RightPanelSurface,
   pullRequestSurface,
@@ -59,6 +61,8 @@ import {
   resolveBackgroundDraftWorkspaceOptions,
   resolveComposerInteractionMode,
   restorePlanFollowUpComposer,
+  returnFailedPlanFollowUp,
+  composerIsFree,
   resolveComposerProviderSelection,
   resolveDraftPromotionNavigationTarget,
   findRecordedWorktreeSetup,
@@ -75,7 +79,6 @@ import {
   rememberReadyThreadTimeline,
   resetHeldThreadTimeline,
   resolveThreadSwitchTimeline,
-  threadKeysShareEnvironment,
   timelineHasEphemeralPreviewUrls,
   scheduleEnvironmentReconnectWarning,
   startNewThreadForProject,
@@ -673,15 +676,15 @@ describe("resolveThreadSwitchTimeline", () => {
 
   const held = { threadKey: "env-1:thread-a", entries: ["a1", "a2"] };
 
-  it("keeps the previous thread's entries while the next thread is loading", () => {
+  it("never shows another thread's entries while the next thread is loading", () => {
+    rememberReadyThreadTimeline(held);
     expect(
       resolveThreadSwitchTimeline({
         loading: true,
         activeThreadKey: "env-1:thread-b",
         nextEntries: [],
-        lastReady: held,
       }),
-    ).toEqual({ entries: ["a1", "a2"], displayThreadKey: "env-1:thread-a" });
+    ).toEqual({ entries: [], displayThreadKey: "env-1:thread-b" });
   });
 
   it("shows the new thread once its detail is ready", () => {
@@ -690,7 +693,6 @@ describe("resolveThreadSwitchTimeline", () => {
         loading: false,
         activeThreadKey: "env-1:thread-b",
         nextEntries: ["b1"],
-        lastReady: held,
       }),
     ).toEqual({ entries: ["b1"], displayThreadKey: "env-1:thread-b" });
   });
@@ -701,7 +703,6 @@ describe("resolveThreadSwitchTimeline", () => {
         loading: true,
         activeThreadKey: "env-1:thread-a",
         nextEntries: [],
-        lastReady: null,
       }),
     ).toEqual({ entries: [], displayThreadKey: "env-1:thread-a" });
   });
@@ -722,13 +723,6 @@ describe("resolveThreadSwitchTimeline", () => {
   it("survives a ChatView remount by remembering the last ready timeline", () => {
     rememberReadyThreadTimeline(held);
     expect(peekHeldThreadTimeline<string[]>()).toEqual(held);
-    expect(
-      resolveThreadSwitchTimeline({
-        loading: true,
-        activeThreadKey: "env-1:thread-b",
-        nextEntries: [],
-      }),
-    ).toEqual({ entries: ["a1", "a2"], displayThreadKey: "env-1:thread-a" });
   });
 
   it("paints a remembered destination instead of the last-viewed thread", () => {
@@ -764,18 +758,6 @@ describe("resolveThreadSwitchTimeline", () => {
         nextEntries: [],
       }),
     ).toEqual({ entries: [], displayThreadKey: "env-1:thread-a" });
-  });
-
-  it("does not hold another environment's timeline across a jump", () => {
-    expect(threadKeysShareEnvironment("env-1:thread-a", "env-2:thread-b")).toBe(false);
-    expect(
-      resolveThreadSwitchTimeline({
-        loading: true,
-        activeThreadKey: "env-2:thread-b",
-        nextEntries: [],
-        lastReady: held,
-      }),
-    ).toEqual({ entries: [], displayThreadKey: "env-2:thread-b" });
   });
 
   it("treats a foreign held timeline as paint-only", () => {
@@ -986,6 +968,14 @@ describe("resolveChatConnectionNotice", () => {
         reconnectGraceElapsed: false,
       }),
     ).toEqual({ kind: "unreachable", text: "Can’t reach this machine" });
+    expect(
+      resolveChatConnectionNotice({
+        phase: "error",
+        signInEnded: true,
+        machineLabel: "Office-1",
+        reconnectGraceElapsed: false,
+      }),
+    ).toEqual({ kind: "offline", text: "Your sign-in has ended" });
     expect(
       resolveChatConnectionNotice({
         phase: "unsupported",
@@ -2574,6 +2564,91 @@ describe("restorePlanFollowUpComposer", () => {
       prompt: "Follow up on the plan",
       detectTrigger: true,
     });
+  });
+});
+
+describe("a failed plan follow-up", () => {
+  const sentFrom = scopeThreadRef(EnvironmentId.make("plan-env"), ThreadId.make("plan-a"));
+  const other = scopeThreadRef(EnvironmentId.make("plan-env"), ThreadId.make("plan-b"));
+  const key = scopedThreadKey(sentFrom);
+  const drafts = () => useComposerDraftStore.getState();
+  const stored = (ref: typeof sentFrom) => drafts().getComposerDraft(ref)?.prompt ?? "";
+  const queue = () => useQueuedMessageStore.getState().queuesByThreadKey[key] ?? [];
+
+  /** Fails a reply sent from plan-a; `live` is the text in the composer on screen by then. */
+  const fail = (live: string, movedOn: boolean, reply = "Use tabs") => {
+    const screen = { text: live, cursorResets: 0 };
+    const snapshot = {
+      prompt: reply,
+      terminalContexts: [],
+      reviewComments: [],
+      previewAnnotations: [],
+    };
+    returnFailedPlanFollowUp({
+      threadKey: key,
+      composerMovedOn: movedOn,
+      composerFree: composerIsFree(
+        drafts().getComposerDraft(sentFrom),
+        movedOn ? null : { prompt: live, images: [], files: [], terminalContexts: [] },
+      ),
+      submitted: {
+        ...snapshot,
+        id: "plan-reply",
+        images: [],
+        files: [],
+        submissionIntent: "foreground",
+        createdAt: now,
+      },
+      snapshot,
+      writeLive: ({ prompt }) => {
+        screen.text = prompt;
+      },
+      writePrompt: (prompt) => drafts().setPrompt(sentFrom, prompt),
+      writeTerminalContexts: () => {},
+      writeReviewComments: () => {},
+      writePreviewAnnotations: () => {},
+      resetCursor: () => {
+        screen.cursorResets += 1;
+      },
+    });
+    return screen;
+  };
+
+  beforeEach(() => {
+    useQueuedMessageStore.getState().drain(key);
+    drafts().setPrompt(sentFrom, "");
+    drafts().setPrompt(other, "");
+  });
+
+  it("goes back into the composer it left", () => {
+    expect(fail("", false)).toEqual({ text: "Use tabs", cursorResets: 1 });
+    expect(stored(sentFrom)).toBe("Use tabs");
+    expect(queue()).toEqual([]);
+  });
+
+  it("goes back to its own thread after a switch, leaving the other draft alone", () => {
+    drafts().setPrompt(other, "Draft in B");
+    expect(fail("Draft in B", true)).toEqual({ text: "Draft in B", cursorResets: 0 });
+    expect(stored(other)).toBe("Draft in B");
+    expect(stored(sentFrom)).toBe("Use tabs");
+    expect(queue()).toEqual([]);
+  });
+
+  it.each([false, true])("is held when its thread has newer text (switched: %s)", (movedOn) => {
+    drafts().setPrompt(sentFrom, "Newer text");
+    const live = movedOn ? "" : "Newer text";
+    expect(fail(live, movedOn)).toEqual({ text: live, cursorResets: 0 });
+    expect(stored(sentFrom)).toBe("Newer text");
+    expect(queue()).toMatchObject([
+      { id: "plan-reply", prompt: "Use tabs", holdUntilUserAction: true },
+    ]);
+  });
+
+  it("holds nothing for Implement, which the plan still offers", () => {
+    drafts().setPrompt(sentFrom, "Newer text");
+    fail("Newer text", false, "");
+    expect(stored(sentFrom)).toBe("Newer text");
+    expect(queue()).toEqual([]);
   });
 });
 

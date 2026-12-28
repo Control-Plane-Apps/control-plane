@@ -734,7 +734,7 @@ function reduceOrchestrationEvent(
             ...basePatch,
             project: {
               ...project,
-              assistant: withStatus(project.assistant, payload.statusId, payload.status),
+              assistant: withStatus(project.assistant, payload.statusId, payload.status, event),
             },
           };
         }),

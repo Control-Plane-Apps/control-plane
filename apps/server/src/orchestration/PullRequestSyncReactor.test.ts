@@ -26,6 +26,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import { MAX_PER_TURN, makeTurnCounter } from "./eventLoopTurns.testHelper.ts";
 import { PullRequestService } from "../pullRequest/PullRequestService.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import {
@@ -286,6 +287,132 @@ function applySync(
 }
 
 describe("PullRequestSyncReactor", () => {
+  it.effect("lets waiting requests run between pull requests it cannot read", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(
+            Array.from({ length: 400 }, (_, index) =>
+              makeThread(`thread-${index}`, { pullRequests: [makeLink(index + 1, {})] }),
+            ),
+          ),
+          // A host that is down answers from memory, so nothing else makes the sweep wait.
+          summary: () =>
+            turns.count.pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new PullRequestOperationError({
+                    operation: "summary",
+                    detail: "host unavailable",
+                  }),
+                ),
+              ),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          yield* startAndSweep(fixture);
+          assert.strictEqual((yield* Ref.get(fixture.summaryCalls)).length, 400);
+          assert.isAtMost(turns.most(), MAX_PER_TURN);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("lets waiting requests run between threads that share a pull request", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const turns = yield* makeTurnCounter;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot(
+            Array.from({ length: 400 }, (_, index) =>
+              makeThread(`thread-${index}`, { pullRequests: [makeLink(1)] }),
+            ),
+          ),
+          onDispatch: () => turns.count,
+        });
+        yield* Effect.gen(function* () {
+          yield* startAndSweep(fixture);
+          assert.strictEqual((yield* Ref.get(fixture.syncCommands)).length, 400);
+          assert.isAtMost(turns.most(), MAX_PER_TURN);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("syncs a new link at once while the first timed sweep waits for its slot", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const link = makeLink(1);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("thread-1", { pullRequests: [link] })]),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* PullRequestSyncReactor.PullRequestSyncReactor;
+          yield* reactor.start({ offset: "20 seconds" });
+          yield* Deferred.succeed(fixture.activation, undefined);
+          yield* TestClock.adjust("19 seconds");
+          assert.strictEqual(yield* Queue.size(fixture.snapshotReads), 0);
+
+          yield* reactor.requestSync(link);
+          yield* reactor.drain;
+          assert.strictEqual(yield* Queue.size(fixture.snapshotReads), 1);
+          assert.strictEqual((yield* Ref.get(fixture.syncCommands)).length, 1);
+
+          yield* TestClock.adjust("1 second");
+          yield* reactor.drain;
+          assert.strictEqual(yield* Queue.size(fixture.snapshotReads), 2);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+  );
+
+  it.effect("never runs two sweeps at once and stops cleanly in the middle of one", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const reading = yield* Queue.unbounded<number>();
+        const release = yield* Queue.unbounded<void>();
+        let active = 0;
+        let interrupted = 0;
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([makeThread("thread-1", { pullRequests: [makeLink(1)] })]),
+          summary: (input) =>
+            Effect.sync(() => ++active).pipe(
+              Effect.tap((count) => Queue.offer(reading, count)),
+              Effect.andThen(Queue.take(release)),
+              Effect.onInterrupt(() => Effect.sync(() => void (interrupted += 1))),
+              Effect.ensuring(Effect.sync(() => void (active -= 1))),
+              Effect.as(makeSummary(input)),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const reactor = yield* PullRequestSyncReactor.PullRequestSyncReactor;
+          yield* reactor.start();
+          yield* Deferred.succeed(fixture.activation, undefined);
+          assert.strictEqual(yield* Queue.take(reading), 1);
+          // Asked for during a sweep, so it waits, and the slots that pass are skipped.
+          yield* reactor.requestSync(makeLink(1));
+          yield* TestClock.adjust("5 minutes");
+          assert.strictEqual(yield* Queue.size(reading), 0);
+          assert.strictEqual(yield* Queue.size(fixture.snapshotReads), 1);
+          yield* Queue.offer(release, undefined);
+          assert.strictEqual(yield* Queue.take(reading), 1);
+          assert.strictEqual(yield* Queue.size(fixture.snapshotReads), 2);
+        }).pipe(Effect.scoped, Effect.provide(fixture.layer));
+        // The layer is closed now, with the second sweep waiting on the host.
+        assert.strictEqual(interrupted, 1);
+        assert.strictEqual(active, 0);
+        assert.strictEqual((yield* Ref.get(fixture.syncCommands)).length, 1);
+        yield* TestClock.adjust("5 minutes");
+        assert.strictEqual(yield* Queue.size(fixture.snapshotReads), 2);
+      }),
+    ),
+  );
+
   it.effect("syncs a newly linked merged PR without waiting for the periodic sweep", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -1,5 +1,4 @@
 import type { ProjectionRepositoryError } from "./persistence/Errors.ts";
-import { subscribeStatusUpdating } from "./statusLive.ts";
 import { admit, drainingMessage, serviceDrain } from "./serviceDrain.ts";
 import { claudeInstanceSettings } from "./claudePlans/accounts.ts";
 import { claudeCursorAccount } from "./claudePlans/cursor.ts";
@@ -97,7 +96,12 @@ import {
   MAX_PEER_MESSAGES,
 } from "@cp/contracts";
 import { resolveServerBackgroundActivitySettings } from "@cp/shared/backgroundActivitySettings";
-import { HttpRouter, HttpServerRequest, HttpServerRespondable } from "effect/unstable/http";
+import {
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerRespondable,
+  HttpServerResponse,
+} from "effect/unstable/http";
 import { RpcSerialization, RpcServer } from "effect/unstable/rpc";
 
 import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
@@ -3088,7 +3092,9 @@ const makeWsRpcLayer = (
         [WS_METHODS.serverStatusHistory]: (input) => assistantNeedsYou.statusHistory!(input),
         [WS_METHODS.serverStatusMove]: (input) => assistantNeedsYou.statusMove!(input),
         [WS_METHODS.serverStatusSubmit]: (input) => assistantNeedsYou.statusSubmit!(input),
-        [WS_METHODS.subscribeStatusUpdating]: (input) => subscribeStatusUpdating(input.projectId),
+        // Nothing updates Status in the background now. Older clients still subscribe.
+        [WS_METHODS.subscribeStatusUpdating]: () =>
+          Stream.concat(Stream.make({ ids: [] }), Stream.never),
         [WS_METHODS.serverAssistantStatusAction]: (input) =>
           observeRpcEffect(
             WS_METHODS.serverAssistantStatusAction,
@@ -4415,7 +4421,14 @@ export const websocketRpcRouteLayer = Layer.unwrap(
         );
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
-          () => rpcWebSocketHttpEffect,
+          () =>
+            // Revoking a paired device closes its open socket too, not just its next connection.
+            Effect.raceFirst(
+              rpcWebSocketHttpEffect,
+              sessions
+                .holdDeviceSession(session.sessionId)
+                .pipe(Effect.as(HttpServerResponse.empty())),
+            ),
           () => sessions.markDisconnected(session.sessionId),
         );
       }).pipe(
