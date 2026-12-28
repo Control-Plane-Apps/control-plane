@@ -16,6 +16,7 @@ import * as ServerConfig from "../config.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
 import receipts from "../persistence/Migrations/002_OrchestrationCommandReceipts.ts";
 import phases from "../persistence/Migrations/067_ManagerPhases.ts";
+import linkedAgents from "../persistence/Migrations/087_LinkedAgents.ts";
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
 import * as reader from "../serviceReader.ts";
 import { Launcher, backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
@@ -100,6 +101,8 @@ const fixture = Effect.gen(function* () {
       }),
     );
   yield* writeRegistry([]);
+  // The store looks for its tables as soon as it starts.
+  yield* linkedAgents.pipe(Effect.provide(Client.layer({ filename: database })));
   yield* Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* receipts;
