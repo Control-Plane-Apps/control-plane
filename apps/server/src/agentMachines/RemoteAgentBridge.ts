@@ -151,6 +151,7 @@ const answerFits = (before: RemoteAgentRecord | undefined, now: RemoteAgentRecor
   (before.stoppingAt ?? null) === (now.stoppingAt ?? null) &&
   before.createAttempted === now.createAttempted &&
   before.firstMessageId === now.firstMessageId &&
+  before.firstMessageAccepted === now.firstMessageAccepted &&
   before.queuedSends[0]?.messageId === now.queuedSends[0]?.messageId &&
   Equal.equals(before.inFlight, now.inFlight) &&
   Equal.equals(before.handoff ?? null, now.handoff ?? null);

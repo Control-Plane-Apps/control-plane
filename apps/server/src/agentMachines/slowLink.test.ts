@@ -266,14 +266,41 @@ describe("a machine that answers slowly", () => {
       ),
     );
 
-  it.effect("is not marked when its answer outlasts even a patient read", () =>
+  it.effect("is marked when no whole answer comes for a minute, though bytes do", () =>
     slowLink(({ mini, poll }) =>
       Effect.gen(function* () {
-        mini.bodyMs = 30_000;
+        // The same for a peer too slow to finish and a proxy that trickles JSON.
+        mini.bodyMs = 600_000;
         const asked = mini.shells.length;
-        expect(yield* poll(90_000)).toBeNull();
+        expect(yield* poll(60_000)).toBeNull();
         // Each read is given up after 15 s and asked again.
-        expect(mini.shells.length - asked).toBeGreaterThanOrEqual(4);
+        expect(mini.shells.length - asked).toBeGreaterThanOrEqual(3);
+        expect(yield* poll(60_000)).not.toBeNull();
+        // One whole answer starts the minute anew.
+        mini.bodyMs = 0;
+        yield* poll(40_000);
+        expect((yield* agent).unreachableSince).toBeUndefined();
+        mini.bodyMs = 600_000;
+        expect(yield* poll(60_000)).toBeNull();
+      }),
+    ),
+  );
+
+  it.effect("neither forgives misses nor brings a lost link back with a cut-off answer", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        mini.gone = "silent";
+        expect(yield* poll(10_000)).toBeNull();
+        mini.gone = null;
+        mini.bodyMs = 600_000;
+        expect(yield* poll(18_000)).toBeNull();
+        mini.gone = "silent";
+        expect(yield* poll(16_000)).not.toBeNull();
+        expect(yield* machines.isReachable("mini")).toBe(false);
+        mini.gone = null;
+        yield* poll(40_000);
+        expect(yield* machines.isReachable("mini")).toBe(false);
       }),
     ),
   );
