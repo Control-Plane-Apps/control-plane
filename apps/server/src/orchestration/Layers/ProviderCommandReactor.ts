@@ -2690,6 +2690,14 @@ const make = Effect.gen(function* () {
         return appendTurnStartFailure("Worker clarification was not sent", detail).pipe(
           Effect.asVoid,
         );
+      // The session is fine, and "error" would end the messages that still wait for it.
+      if (
+        only &&
+        Cause.isFailReason(only) &&
+        isProviderValidationError(only.error) &&
+        only.error.untracked
+      )
+        return appendTurnStartFailure("Provider turn start failed", detail).pipe(Effect.asVoid);
       return setThreadSessionErrorOnTurnStartFailure({
         threadId: event.payload.threadId,
         detail,
@@ -3258,8 +3266,17 @@ const make = Effect.gen(function* () {
         markedSent = yield* markRotationSent(thread.id);
         dispatched = true;
         if (linked) resultDelivery = "uncertain";
-        return yield* phaseAuthorized || requiredModel !== undefined
+        // A turn that starts late, with no row left that names this request, would
+        // answer nobody. Its sender is told that it did not start instead.
+        const isTracked = sql`
+          SELECT 1 FROM projection_turns
+          WHERE thread_id = ${thread.id} AND pending_message_id = ${message.id} LIMIT 1`.pipe(
+          Effect.map((rows) => rows.length > 0),
+          Effect.orElseSucceed(() => false),
+        );
+        return yield* phaseAuthorized || requiredModel !== undefined || owner
           ? providerService.sendTurn(input, {
+              ...(owner ? { isTracked } : {}),
               ...(requiredModel !== undefined ? { requiredModel } : {}),
               ...(phaseAuthorized ? { phaseAuthorized } : {}),
               ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
