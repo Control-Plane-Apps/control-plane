@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -17,6 +18,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import { layerConfig } from "../persistence/Layers/Sqlite.ts";
+import { backupDatabaseOnce, restoreDatabaseBackup } from "../serviceLauncher.ts";
 import type { UrgentChange } from "./linkedAgentCopy.ts";
 import { writeLinkedAgentFile } from "./linkedAgentRepair.ts";
 import { RemoteAgentRecord, RemoteAgentStore, remoteAgentStoreLayer } from "./RemoteAgentStore.ts";
@@ -76,6 +78,7 @@ const setup = Effect.gen(function* () {
     );
   return {
     baseDir,
+    stateDir,
     file,
     server,
     repair: writeLinkedAgentFile(stateDir).pipe(
@@ -336,6 +339,52 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
         Effect.map(store.list, (agents) => assert.deepEqual(agents, expected)),
       );
     }),
+  );
+
+  it.effect.each([false, true])(
+    "lets a failed service update go back only if the trial changed nothing (changed: %s)",
+    (changed) =>
+      Effect.gen(function* () {
+        const { baseDir, file, seed, server, stateDir } = yield* setup;
+        const pending = {
+          id: "trial",
+          status: "pending",
+          dbPath: `${stateDir}/state.sqlite`,
+          fromVersion: "0.0.149",
+          targetVersion: "0.0.151",
+        } as const;
+        // Two updates in a row: the first one imports, the second finds the database in charge.
+        for (const [round, title] of ["First", "Second"].entries()) {
+          const update = { ...pending, id: `trial-${round}` };
+          if (round === 0) {
+            seed([record("a", { state: "settled", endedAt: iso(NOW) })]);
+            yield* server(() => Effect.void);
+            const db = new NodeSqlite.DatabaseSync(pending.dbPath);
+            db.exec(`DELETE FROM linked_agents; UPDATE linked_agent_store SET active = 0,
+              revision = 0, imported_hash = NULL, copy_kind = NULL, copy_hash = NULL`);
+            db.close();
+          }
+          yield* Effect.promise(() => backupDatabaseOnce(baseDir, update));
+          yield* server(({ store }) =>
+            changed ? store.update("a", (agent) => ({ ...agent, title })) : Effect.void,
+          );
+          const text = NodeFS.readFileSync(file, "utf8");
+          const restored = yield* Effect.promise(() =>
+            restoreDatabaseBackup(baseDir, update).then(
+              () => "restored",
+              (error: Error) => error.message,
+            ),
+          );
+          if (changed) assert.match(restored, /rollback blocked: placement registry changed/);
+          else assert.strictEqual(restored, "restored");
+          assert.strictEqual(NodeFS.readFileSync(file, "utf8"), text);
+          yield* server(({ store }) =>
+            Effect.map(store.list, (agents) =>
+              assert.strictEqual(agents[0]!.title, changed ? title : "a"),
+            ),
+          );
+        }
+      }),
   );
 
   it.effect("says so after three failed copies in a row, and stops saying it", () =>
