@@ -52,6 +52,7 @@ import { ProviderCommandReactor } from "./Services/ProviderCommandReactor.ts";
 import { ProviderRuntimeIngestionService } from "./Services/ProviderRuntimeIngestion.ts";
 import * as ThreadBackgroundLiveness from "./ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "./ThreadPlanProgress.ts";
+import { markAccepted } from "./waitingStarts.ts";
 
 const provider = ProviderDriverKind.make("codex");
 const providerInstanceId = ProviderInstanceId.make("codex");
@@ -427,6 +428,27 @@ describe("a worker's result in a quiet Project", () => {
         }),
       ),
     );
+
+  it.effect("keeps the start of a message that was requested again since", () =>
+    withTeam((fake) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* leaveStart("again", null);
+        const { turnId } = fake.sentTo(COORDINATOR)[0]!;
+        const accepted = (sequence: number) =>
+          markAccepted(
+            sql,
+            { threadId: COORDINATOR, messageId: "again", sequence },
+            turnId,
+            true,
+          );
+        yield* accepted(0);
+        assert.deepStrictEqual(yield* waitingStart, [{ id: "again" }]);
+        yield* accepted(1);
+        assert.deepStrictEqual(yield* waitingStart, []);
+      }),
+    ),
+  );
 
   it.effect("says once in the log that it waits", () => {
     const lines: string[] = [];

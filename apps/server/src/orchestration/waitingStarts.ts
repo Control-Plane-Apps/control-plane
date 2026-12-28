@@ -189,6 +189,7 @@ export const markAccepted = (
     yield* sql`DELETE FROM projection_turns WHERE thread_id = ${start.threadId}
       AND turn_id IS NULL AND state = 'pending' AND checkpoint_turn_count IS NULL
       AND pending_message_id = ${start.messageId}
+      AND EXISTS (SELECT 1 FROM waiting_turn_starts WHERE ${own})
       AND EXISTS (SELECT 1 FROM projection_turns ran
         WHERE ran.thread_id = ${start.threadId} AND ran.turn_id = ${turnId}
           AND (ran.state <> 'running' OR EXISTS (SELECT 1 FROM projection_thread_sessions s
