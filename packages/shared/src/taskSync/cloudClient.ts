@@ -124,7 +124,14 @@ export interface TaskSyncRequestLimits {
 
 const DEFAULT_LIMITS: TaskSyncRequestLimits = { answerMs: 20_000, dataMs: 60_000 };
 
-/** A push has no page size, so a big outbox gets extra time: 1 ms per 10 bytes (10 KB/s). */
+/** Most rows (tasks, periods and memberships together) in one page or one push. */
+export const TASK_SYNC_MAX_ROWS = 500;
+
+/**
+ * Extra time for a push, at 10 KB/s. Rows are capped but long notes are not
+ * small: 500 of them make a push of megabytes, and one that never fits its
+ * limit would be sent again forever.
+ */
 const UPLOAD_BYTES_PER_MS = 10;
 
 /** The answer as a JSON object, or null when it is empty, cut short or something else. */
@@ -310,7 +317,7 @@ export function makeTaskSyncCloudClient(
       return { token, email: typeof user?.email === "string" ? user.email : email };
     },
     changes: async (token, since) => {
-      const body = await call(`/api/planning/changes?since=${since}&limit=500`, {
+      const body = await call(`/api/planning/changes?since=${since}&limit=${TASK_SYNC_MAX_ROWS}`, {
         method: "GET",
         bearer: token,
         zoned: true,

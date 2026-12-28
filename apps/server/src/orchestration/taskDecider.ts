@@ -877,6 +877,9 @@ function withLocalFields(remote: Task, stored: Task | undefined): Task {
   };
 }
 
+/** Why `task.sync.apply` is refused when every record is already here: the quiet case. */
+export const TASK_SYNC_UNCHANGED = "Nothing changed.";
+
 /**
  * `task.sync.apply`: records pulled from the synced store. Only real
  * changes become events, so a quiet poll writes nothing.
@@ -928,7 +931,7 @@ export const decideTaskSyncApply = Effect.fn("decideTaskSyncApply")(function* (
     events.push(yield* intentEvent(command, removed.horizon, removed.startsOn, null));
   }
   if (events.length === 0) {
-    return yield* invariant(command.type, "Nothing changed.");
+    return yield* invariant(command.type, TASK_SYNC_UNCHANGED);
   }
   return events;
 });

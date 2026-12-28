@@ -31,6 +31,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { ServerConfig } from "../config.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
 import { listTaskIntents, listTasks } from "../persistence/ProjectionTasks.ts";
+import { TASK_SYNC_UNCHANGED } from "../orchestration/taskDecider.ts";
 import { forkParked } from "../serverActivation.ts";
 import { makeTaskSyncCloudClient, TaskSyncCloudError } from "@cp/shared/taskSync/cloudClient";
 import { readTaskSyncConfig } from "./config.ts";
@@ -224,8 +225,16 @@ const make = Effect.gen(function* () {
             removedIntents: changes.removedIntents,
             createdAt: new Date(Date.now()).toISOString(),
           })
-          // "Nothing changed" is the quiet case.
-          .pipe(Effect.ignore),
+          // Any other refusal or failure means the records were not stored:
+          // the sync fails and the engine applies them again.
+          .pipe(
+            Effect.catchIf(
+              (error) =>
+                error._tag === "OrchestrationCommandInvariantError" &&
+                error.detail === TASK_SYNC_UNCHANGED,
+              () => Effect.void,
+            ),
+          ),
       );
     },
   });

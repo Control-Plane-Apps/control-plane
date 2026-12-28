@@ -24,6 +24,7 @@ import { upsertTaskIntentRow, upsertTaskRow } from "../persistence/ProjectionTas
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as TaskSync from "./TaskSyncService.ts";
 
+const feed = vi.hoisted(() => ({ onlyFirstPage: false }));
 vi.mock("./config.ts", () => ({ readTaskSyncConfig: () => ({}) }));
 vi.mock("@cp/shared/taskSync/cloudClient", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@cp/shared/taskSync/cloudClient")>()),
@@ -31,7 +32,11 @@ vi.mock("@cp/shared/taskSync/cloudClient", async (importOriginal) => ({
     availability: async () => true,
     verify: async () => ({ email: "test@example.com", token: "test" }),
     subscription: async () => ({ status: "active" }),
+    revoke: async () => undefined,
     changes: async (_token: string, since: number) => {
+      if (feed.onlyFirstPage && since > 0) {
+        return { nextSince: since, hasMore: false, tasks: [], periods: [], memberships: [] };
+      }
       const initial = "2026-11-01T12:00:00.000Z";
       const deleted = "2026-11-02T12:00:00.000Z";
       const restored = "2026-11-03T12:00:00.000Z";
@@ -96,6 +101,32 @@ it.effect("keeps a synced tombstone through a stale page and accepts a newer res
     yield* sync.syncNow;
     expect(yield* tasks).toHaveLength(1);
   }).pipe(Effect.provide(testLayer)),
+);
+
+it.effect("shows a pulled task after the database refused it the first time", () =>
+  Effect.gen(function* () {
+    feed.onlyFirstPage = true;
+    const sql = yield* SqlClient.SqlClient;
+    const sync = yield* TaskSync.TaskSyncService;
+    const snapshots = yield* ProjectionSnapshotQuery;
+    const tasks = snapshots.getCommandReadModel().pipe(Effect.map((model) => model.tasks ?? []));
+    yield* sync.setPreview(true);
+    yield* sql`CREATE TRIGGER refuse BEFORE INSERT ON orchestration_events
+      BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END`;
+    expect((yield* sync.verify("test@example.com", "123456")).state).toBe("error");
+    expect(yield* tasks).toHaveLength(0);
+    yield* sql`DROP TRIGGER refuse`;
+    expect((yield* sync.syncNow).state).toBe("synced");
+    expect(yield* tasks).toHaveLength(1);
+    // Applying what is already there is the quiet case, not a failure.
+    feed.onlyFirstPage = false;
+    yield* sync.signOut;
+    expect((yield* sync.verify("test@example.com", "123456")).state).toBe("synced");
+    expect(yield* tasks).toHaveLength(1);
+  }).pipe(
+    Effect.ensuring(Effect.sync(() => void (feed.onlyFirstPage = false))),
+    Effect.provide(testLayer),
+  ),
 );
 
 it.effect("reads the same tasks and intents, in the same order, as the command read model", () =>

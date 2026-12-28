@@ -1,6 +1,6 @@
 // @effect-diagnostics globalDate:off - the engine under test takes a plain clock.
 import type { Task, TaskIntent, TaskSyncSubscription } from "@cp/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   TaskSyncCloudError,
@@ -130,6 +130,9 @@ class FakeCloud implements TaskSyncCloudClient {
   };
 
   push = async (_token: string, batch: PushBatch) => {
+    if (batch.tasks.length + batch.periods.length + batch.memberships.length > 500) {
+      throw new TaskSyncCloudError("server", 400);
+    }
     if (!this.active) throw new TaskSyncCloudError("inactive", 402);
     if (this.duringPush !== null) await this.duringPush();
     this.pushes.push(batch);
@@ -926,7 +929,7 @@ let deviceIds = 0;
 function launch(
   cloud: FakeCloud,
   disk: Disk,
-  apply: (changes: TaskSyncApply) => void = () => undefined,
+  apply: (changes: TaskSyncApply) => void | Promise<void> = () => undefined,
   loadState = async () => (disk.file === null ? emptyTaskSyncState() : saved(disk)),
 ) {
   return new TaskSyncEngine({
@@ -941,7 +944,7 @@ function launch(
       disk.token = token;
     },
     apply: async (changes) => {
-      apply(changes);
+      await apply(changes);
       const gone = new Set([...changes.removedTaskIds, ...changes.tasks.map((t) => t.id)]);
       disk.tasks = [...disk.tasks.filter((t) => !gone.has(t.id)), ...changes.tasks];
     },
@@ -962,10 +965,15 @@ const inWeek = (id: string) =>
     home: { kind: "period", horizon: "week", startsOn: "2026-11-09", endsOn: "2026-11-15" },
   } as Partial<Task>);
 
-/** The cloud takes the next push, but its answer never arrives. */
-function loseNextPushAnswer(cloud: FakeCloud) {
+/** The cloud takes the next push (or a later one), but its answer never arrives. */
+function loseNextPushAnswer(cloud: FakeCloud, after = 0) {
   const push = cloud.push;
+  let answered = 0;
   cloud.push = async (token, batch) => {
+    if (answered < after) {
+      answered += 1;
+      return push(token, batch);
+    }
     cloud.push = push;
     await push(token, batch);
     throw new TaskSyncCloudError("network");
@@ -1166,5 +1174,191 @@ describe("TaskSyncEngine on a bad connection", () => {
     await engine.sync();
     expect(atApply).toMatchObject({ cursor: cloud.seq, weekStartsOn: 0, applyPending: true });
     expect(Object.keys(atApply!.mirror.tasks)).toEqual(["t1"]);
+  });
+
+  it("applies pulled rows again after the task list could not store them", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    let failing = false;
+    const engine = launch(cloud, disk, () => {
+      if (failing) throw new Error("database is locked");
+    });
+    await engine.verify("fixture@example.invalid", "123456");
+    cloud.seedTask({ id: "t1", scheduledDate: "2026-11-13" });
+    failing = true;
+    await engine.sync();
+    expect((await engine.status()).state).toBe("error");
+    expect(saved(disk)).toMatchObject({ cursor: cloud.seq, applyPending: true });
+    failing = false;
+    // There is nothing new to pull, whether or not the app restarted.
+    const restarted = { ...disk };
+    await engine.sync();
+    await launch(cloud, restarted).sync();
+    for (const each of [disk, restarted]) {
+      expect(each.tasks.map((t) => t.id)).toEqual(["t1"]);
+      expect(saved(each).applyPending).toBeUndefined();
+    }
+    expect((await engine.status()).state).toBe("synced");
+  });
+
+  it("applies a rolled commitment again after the task list could not store it", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedPeriod("last-week", "week", "2026-11-02", "2026-11-08");
+    cloud.seedTask({ id: "t1" });
+    cloud.seedCommitment("m1", "last-week", "t1");
+    const disk = emptyDisk();
+    let failing = false;
+    const engine = launch(cloud, disk, () => {
+      if (failing) throw new Error("database is locked");
+    });
+    await engine.verify("fixture@example.invalid", "123456");
+    failing = true;
+    await expect(engine.rollExpiredCommitments("2026-11-13")).rejects.toThrow("locked");
+    failing = false;
+    expect(saved(disk).applyPending).toBe(true);
+    await launch(cloud, disk).reapply();
+    expect(disk.tasks[0]?.home).toMatchObject({ kind: "period", startsOn: "2026-11-09" });
+  });
+
+  it("runs one sync at a time, and shows a row that arrives while another is applied", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    cloud.seedTask({ id: "a", scheduledDate: "2026-11-13" });
+    const changes = cloud.changes;
+    let pulling = 0;
+    let most = 0;
+    cloud.changes = async (token, since) => {
+      pulling += 1;
+      most = Math.max(most, pulling);
+      const page = await changes(token, since);
+      if (!cloud.tasks.has("b")) cloud.seedTask({ id: "b", scheduledDate: "2026-11-13" });
+      await Promise.resolve();
+      pulling -= 1;
+      return page;
+    };
+    await Promise.all([engine.sync(), engine.sync(), engine.syncFresh()]);
+    expect(most).toBe(1);
+    // The fresh one started after the first finished, so it has the new row.
+    expect(disk.tasks.map((t) => t.id).sort()).toEqual(["a", "b"]);
+    expect(saved(disk).applyPending).toBeUndefined();
+  });
+
+  it("keeps the mark of rows that arrive while earlier ones are being applied", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedPeriod("last-week", "week", "2026-11-02", "2026-11-08");
+    cloud.seedTask({ id: "t1" });
+    cloud.seedCommitment("m1", "last-week", "t1");
+    const disk = emptyDisk();
+    const applies: Array<() => void | Promise<void>> = [];
+    const engine = launch(cloud, disk, () => applies.shift()?.());
+    await engine.verify("fixture@example.invalid", "123456");
+    // A rollover runs inside a pull's apply, and its own apply fails.
+    cloud.seedTask({ id: "t2", scheduledDate: "2026-11-13" });
+    applies.push(
+      async () => {
+        await expect(engine.rollExpiredCommitments("2026-11-13")).rejects.toThrow("locked");
+      },
+      () => {
+        throw new Error("database is locked");
+      },
+    );
+    await engine.sync();
+    expect(applies).toHaveLength(0);
+    expect(saved(disk).applyPending).toBe(true);
+    await engine.sync();
+    expect(disk.tasks.find((t) => t.id === "t1")?.home).toMatchObject({ startsOn: "2026-11-09" });
+    expect(saved(disk).applyPending).toBeUndefined();
+  });
+
+  it("merges a new sign-in even when a sync was already checking the old state", async () => {
+    const cloud = new FakeCloud();
+    cloud.seedTask({ id: "t1", scheduledDate: "2026-11-13" });
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    let release = () => {};
+    const availability = cloud.availability;
+    await engine.refreshAvailability();
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    engine.setPreview(false);
+    cloud.availability = async () => {
+      cloud.availability = availability;
+      await held;
+      return true;
+    };
+    const early = engine.sync();
+    const signedIn = engine.verify("fixture@example.invalid", "123456");
+    await vi.waitFor(() => expect(disk.token).not.toBeNull());
+    release();
+    await early;
+    expect((await signedIn).state).toBe("synced");
+    expect(disk.tasks.map((t) => t.id)).toEqual(["t1"]);
+  });
+
+  it("uploads 300 week tasks, more rows than one push may hold", async () => {
+    const cloud = new FakeCloud();
+    // The week exists already, so its id is replaced in the first batch.
+    cloud.seedPeriod("their-week", "week", "2026-11-09", "2026-11-15");
+    const changes = cloud.changes;
+    cloud.changes = async (token, since) => {
+      cloud.changes = changes;
+      return { ...(await changes(token, since)), periods: [] };
+    };
+    const disk = emptyDisk(Array.from({ length: 300 }, (_, i) => inWeek(`local-${i}`)));
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    expect((await engine.status()).state).toBe("synced");
+    expect(
+      cloud.pushes.map((b) => [b.periods, b.tasks, b.memberships].map((r) => r.length)),
+    ).toEqual([
+      [1, 300, 199],
+      [0, 0, 101],
+    ]);
+    expect(cloud.pushes[1]!.memberships.every((m) => m.periodId === "their-week")).toBe(true);
+    expect(cloud.tasks.size).toBe(300);
+    expect(saved(disk).outbox).toEqual({ tasks: {}, periods: {}, memberships: {} });
+  });
+
+  it("goes on after the second of three batches lost its answer and the app restarted", async () => {
+    const cloud = new FakeCloud();
+    const disk = emptyDisk();
+    const engine = launch(cloud, disk);
+    await engine.verify("fixture@example.invalid", "123456");
+    // 1,200 edits made offline.
+    const file = saved(disk);
+    for (let i = 0; i < 1200; i += 1) {
+      const row = { id: `t${i}`, title: `t${i}`, status: "todo", scheduledDate: "2026-11-13" };
+      file.outbox.tasks[row.id] = {
+        ...{ notes: null, reminderTime: null, backlogHorizon: null, completedAt: null },
+        ...{ sortOrder: i, isTemplate: false, templateId: null, recurrence: null, ...row },
+        ...{ createdAt: T0, updatedAt: T0, deletedAt: null },
+      };
+    }
+    file.mirror.tasks = structuredClone(file.outbox.tasks) as never;
+    disk.file = JSON.stringify(file);
+    const offline = launch(cloud, disk);
+    // An edit during the first batch, to a row that batch carries.
+    cloud.duringPush = async () => {
+      cloud.duringPush = null;
+      await edit(offline, disk, localTask("t0", { title: "edited" }));
+    };
+    loseNextPushAnswer(cloud, 1);
+    await offline.sync();
+    expect((await offline.status()).state).toBe("error");
+    expect(cloud.tasks.size).toBe(1000);
+    expect(Object.keys(saved(disk).outbox.tasks)).toHaveLength(701);
+    expect(saved(disk).outbox.tasks["t0"]?.title).toBe("edited");
+
+    const restarted = launch(cloud, disk);
+    await restarted.sync();
+    expect((await restarted.status()).pendingChanges).toBe(0);
+    expect(cloud.tasks.size).toBe(1200);
+    expect(cloud.tasks.get("t0")?.title).toBe("edited");
+    expect(cloud.pushes.map((b) => b.tasks.length)).toEqual([500, 500, 500, 201]);
+    expect(new Set(disk.tasks.map((t) => t.id)).size).toBe(1200);
+    expect(disk.tasks).toHaveLength(1200);
   });
 });

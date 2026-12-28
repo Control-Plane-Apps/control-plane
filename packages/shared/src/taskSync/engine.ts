@@ -31,6 +31,7 @@ import {
 } from "../taskSyncRecords.ts";
 
 import {
+  TASK_SYNC_MAX_ROWS,
   TaskSyncCloudError,
   type TaskSyncCloudClient,
   type WireMembershipFull,
@@ -116,7 +117,10 @@ export interface TaskSyncEngineDeps {
   readonly saveState: (state: TaskSyncPersistedState) => Promise<void>;
   readonly getToken: () => Promise<string | null>;
   readonly setToken: (token: string | null) => Promise<void>;
-  /** Applies pulled records to the event store (`task.sync.apply`). */
+  /**
+   * Applies pulled records to the event store (`task.sync.apply`). Must reject
+   * when they were not stored, so the next sync applies them again.
+   */
   readonly apply: (changes: TaskSyncApply) => Promise<void>;
   /** The server's current tasks and intents. */
   readonly readLocal: () => Promise<{
@@ -183,6 +187,8 @@ export class TaskSyncEngine {
   /** Whether `/changes` reported the account's week start since this process started. */
   private weekStartReceived = false;
   private appliedSinceNotify = false;
+  /** Counts changes marked `applyPending`, so an apply never clears a later one's mark. */
+  private unappliedChanges = 0;
   /** The last availability check could not reach the service (offline). */
   private availabilityUnreachable = false;
   private readonly deps: TaskSyncEngineDeps;
@@ -360,7 +366,8 @@ export class TaskSyncEngine {
     this.lastError = undefined;
     await this.save();
     await this.refreshSubscription().catch(() => undefined);
-    await this.sync();
+    // Not `sync`: one that began before the sign-in would skip the merge.
+    await this.syncFresh();
     return this.status();
   }
 
@@ -407,6 +414,25 @@ export class TaskSyncEngine {
 
   async sync(): Promise<void> {
     if (this.syncing || this.deps.client === null) return;
+    // Claimed before the first await, so two callers never sync at once.
+    this.syncing = true;
+    let settleSync = () => {};
+    this.syncSettled = new Promise((resolve) => {
+      settleSync = resolve;
+    });
+    try {
+      await this.syncOnce();
+    } finally {
+      this.syncing = false;
+      settleSync();
+    }
+    if (this.appliedSinceNotify) {
+      this.appliedSinceNotify = false;
+      this.deps.onApplied?.();
+    }
+  }
+
+  private async syncOnce(): Promise<void> {
     if (!(await this.refreshAvailability())) {
       if (this.availabilityUnreachable && (await this.load()).account !== undefined) {
         this.lastError = OFFLINE_MESSAGE;
@@ -416,11 +442,6 @@ export class TaskSyncEngine {
     const token = await this.deps.getToken();
     const state = await this.load();
     if (token === null || state.account === undefined) return;
-    this.syncing = true;
-    let settleSync = () => {};
-    this.syncSettled = new Promise((resolve) => {
-      settleSync = resolve;
-    });
     try {
       if (state.initialMergeDone === true) await this.push(token);
       const requeued = await this.pull(token);
@@ -458,30 +479,43 @@ export class TaskSyncEngine {
             : "Sync failed. Changes are saved here and will sync.";
         this.deps.log?.("task sync failed", error);
       }
-    } finally {
-      this.syncing = false;
-      settleSync();
-    }
-    if (this.appliedSinceNotify) {
-      this.appliedSinceNotify = false;
-      this.deps.onApplied?.();
     }
   }
 
+  /**
+   * Sends what is in the outbox now, periods first and memberships last, so a
+   * row never goes up before the ones it points at. Each batch is saved as
+   * done on its own: a failure or a crash resumes at the first unsent row.
+   */
   private async push(token: string): Promise<void> {
     const state = await this.load();
-    if (this.pendingCount(state) === 0) return;
-    const sent = {
-      tasks: { ...state.outbox.tasks },
-      periods: { ...state.outbox.periods },
-      memberships: { ...state.outbox.memberships },
-    };
-    const batch = {
+    const waiting = (["periods", "tasks", "memberships"] as const).flatMap((kind) =>
+      Object.keys(state.outbox[kind]).map((id) => ({ kind, id })),
+    );
+    for (let start = 0; start < waiting.length; start += TASK_SYNC_MAX_ROWS) {
+      // Signed out meanwhile: the rest is not this account's to send.
+      if (this.state !== state) return;
+      await this.pushBatch(token, state, waiting.slice(start, start + TASK_SYNC_MAX_ROWS));
+    }
+  }
+
+  private async pushBatch(
+    token: string,
+    state: TaskSyncPersistedState,
+    rows: ReadonlyArray<{ kind: keyof TaskSyncPersistedState["outbox"]; id: string }>,
+  ): Promise<void> {
+    // Read now, not when the push began: an earlier batch may have replaced a
+    // period id, and an edit may have replaced a row.
+    const sent: TaskSyncPersistedState["outbox"] = { tasks: {}, periods: {}, memberships: {} };
+    for (const { kind, id } of rows) {
+      const record = state.outbox[kind][id];
+      if (record !== undefined) sent[kind][id] = record;
+    }
+    const result = await this.requireClient().push(token, {
       periods: Object.values(sent.periods),
       tasks: Object.values(sent.tasks),
       memberships: Object.values(sent.memberships),
-    };
-    const result = await this.requireClient().push(token, batch);
+    });
     for (const remap of result.remaps?.periods ?? []) {
       // Another device created the same period first: adopt its id.
       const period = state.mirror.periods[remap.from];
@@ -506,7 +540,7 @@ export class TaskSyncEngine {
         if (state.outbox[kind][id] === record) delete state.outbox[kind][id];
       }
     }
-    // One of those may point at a period the cloud just replaced.
+    // What stays may point at a period the cloud just replaced.
     for (const remap of result.remaps?.periods ?? []) {
       for (const [id, membership] of Object.entries(state.outbox.memberships)) {
         if (membership.periodId === remap.from) {
@@ -544,7 +578,7 @@ export class TaskSyncEngine {
         state.mirror.memberships[membership.id] = membership;
       }
       if (result.tasks.length + result.periods.length + result.memberships.length > 0) {
-        state.applyPending = true;
+        this.markUnapplied(state);
         unsaved = true;
       }
       const weekStartsOn = result.settings?.weekStartsOn;
@@ -569,7 +603,6 @@ export class TaskSyncEngine {
     if (unsaved) await this.save();
     if (state.applyPending === true) {
       await this.applyMirror();
-      delete state.applyPending;
       this.appliedSinceNotify = true;
     }
     return requeued;
@@ -614,9 +647,18 @@ export class TaskSyncEngine {
     return true;
   }
 
-  /** Every cloud record as Control Plane sees it, applied in one command. */
+  private markUnapplied(state: TaskSyncPersistedState): void {
+    state.applyPending = true;
+    this.unappliedChanges += 1;
+  }
+
+  /**
+   * Every cloud record as Control Plane sees it, applied in one command.
+   * Clears `applyPending` once that worked, unless rows arrived meanwhile.
+   */
   private async applyMirror(): Promise<void> {
     const state = await this.load();
+    const changes = this.unappliedChanges;
     const mirror = {
       tasks: Object.values(state.mirror.tasks),
       periods: Object.values(state.mirror.periods),
@@ -639,6 +681,7 @@ export class TaskSyncEngine {
       )
       .map((period) => ({ horizon: period.horizon as TaskHorizon, startsOn: period.startsOn }));
     await this.deps.apply({ tasks, removedTaskIds, removedTaskVersions, intents, removedIntents });
+    if (changes === this.unappliedChanges) delete state.applyPending;
   }
 
   private localDate(): string {
@@ -697,6 +740,7 @@ export class TaskSyncEngine {
         deletedAt: null,
       });
     }
+    this.markUnapplied(state);
     await this.save();
     await this.applyMirror();
     return {
