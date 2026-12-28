@@ -343,6 +343,9 @@ export const makeLinkedAgentCopies = (options: {
   const start = Effect.gen(function* () {
     yield* Effect.try(() => removeLeftovers(stateDir)).pipe(Effect.ignore);
     yield* settle.pipe(
+      // One number for all copies of this run, saved before any of them.
+      Effect.andThen(registryWrite(holdNumber)),
+      Effect.tap((number) => Effect.sync(() => (hold = number))),
       Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), failed),
       Effect.orDie,
     );

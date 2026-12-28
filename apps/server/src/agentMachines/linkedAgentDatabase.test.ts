@@ -472,10 +472,13 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
 
   it.effect("does not import over what another server imported and saved meanwhile", () =>
     Effect.gen(function* () {
-      const { server, stateDir, write } = yield* setup;
-      const text = encodeWhole({ version: 1, agents: [record("a")] });
-      write(text);
-      yield* server(true, ({ store }) => store.put(record("saved-later")));
+      const { file, read, server, stateDir, write } = yield* setup;
+      write(encodeWhole({ version: 1, agents: [record("a")] }));
+      const running = yield* server(true, ({ store }) =>
+        Effect.map(store.put(record("saved-later")), () => read(file)),
+      );
+      assert.notInclude(running, "saved-later");
+      write(running);
       // As this server finds it: not active yet, then switched on while it waits for the lock.
       const other = new NodeSqlite.DatabaseSync(`${stateDir}/state.sqlite`);
       other.exec("UPDATE linked_agent_store SET active = 0");
