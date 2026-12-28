@@ -64,6 +64,7 @@ export const makeOrchestrationReactor = Effect.gen(function* () {
 
   return {
     start,
+    recoverWaitingStarts: agentCompletionReactor.recoverWaitingStarts,
     drain: (sequence: number) =>
       Effect.gen(function* () {
         yield* providerCommandReactor.drain;

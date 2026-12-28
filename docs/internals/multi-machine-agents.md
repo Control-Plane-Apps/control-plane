@@ -236,7 +236,13 @@ peer's own reactor never mistakes them for deliveries.
 - `standing: true` stays on this machine; asking for a remote standing agent is an error.
 - `cp_agent_list` entries gain `machine` (label or null).
 - `cp_agent_read`, `cp_agent_stop`, `cp_thread_send` resolve a threadId or exact title across
-  local and remote agents the caller manages; their parameters do not change.
+  local and remote agents the caller manages.
+- What an agent sends an agent it created is new work unless it sets `as: "answer"`, whoever
+  started the sender's turn. The sender's choice decides, never the wording or the reply chain:
+  inferring an answer from a turn that a report had started turned new work into "existing
+  assignment only". `deliveredAs` reports the outcome. Update a manager's home before the
+  manager's machine: an older home refuses new work in such a turn, and an older manager's
+  machine still sends it as an answer, which the home says in the returned title.
 - `cp_agent_message` (and `cp_thread_send` from an agent that does not manage the target) reaches
   any open remote agent in the home Project as a peer message. A send from the home to a
   placed agent retains its result delivery for compatibility.

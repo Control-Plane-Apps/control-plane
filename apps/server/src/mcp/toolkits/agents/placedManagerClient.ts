@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as Schema from "effect/Schema";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
+import type { SqlError } from "effect/unstable/sql/SqlError";
 import { verifiedRemoteManager } from "../../../agentMachines/remoteManager.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { Reach, type ReachShape } from "../../../reach/Reach.ts";
@@ -29,12 +30,21 @@ import {
   AgentsUnavailableError,
 } from "./tools.ts";
 
+/**
+ * What a home without separate instructions says when a send is refused only for lack of them:
+ * its one refusal for everything, or a refusal about the report that started the turn.
+ * An update helps with these, not with an archived worker or a hold.
+ */
+const needsInstructions =
+  /Only a one-off agent you manage can receive this request|Sending it again in this turn will not help|another message is waiting for you/;
+
 export const callManagerHome = <A, I>(
   reach: ReachShape,
   thread: OrchestrationThreadShell,
   home: RemoteManagerIdentity,
   operation: PlacedManagerOperation,
   result: Schema.Codec<A, I>,
+  onRecording?: (requestId: string) => Effect.Effect<void, SqlError>,
 ) =>
   Effect.gen(function* () {
     if (thread.archivedAt || thread.settledAt || !thread.pinnedAt)
@@ -60,13 +70,20 @@ export const callManagerHome = <A, I>(
         request,
         { threadId: thread.id, threadTitle: thread.title },
         result,
-        { fresh: true, timeout: Duration.minutes(2) },
+        { fresh: true, timeout: Duration.minutes(2), ...(onRecording ? { onRecording } : {}) },
       )
       .pipe(
         Effect.mapError(
           (cause) =>
             new AgentToolFailedError({
-              detail: cause.detail,
+              detail:
+                cause.unsent &&
+                operation.op === "send" &&
+                operation.input.instruction &&
+                reach.managerInstructionsFor?.(machine.id) === false &&
+                needsInstructions.test(cause.detail)
+                  ? `${cause.detail}${cause.detail.includes("Nothing was sent.") ? "" : " Nothing was sent."} ${machine.label} runs an older Control Plane, which takes only one answer to each report of a worker, and no new work in that turn. Update Control Plane on ${machine.label}. Until then, a first answer to a report can still go out with as set to answer.`
+                  : cause.detail,
               ...(cause.unsent ? { unsent: true } : {}),
             }),
         ),
