@@ -117,7 +117,11 @@ export const makeLinkedAgentCopies = (options: {
     const mark = readCopyMark(bytes);
     if (mark) {
       // Killed after the file was replaced and before that was recorded.
-      if (mark.revision > (state.copy_revision ?? -1) && mark.revision <= state.revision)
+      const recorded = state.copy_revision ?? -1;
+      if (
+        mark.revision <= state.revision &&
+        (mark.revision > recorded || (mark.revision === recorded && mark.kind !== state.copy_kind))
+      )
         yield* recordCopy(mark.revision, mark.kind, null);
     } else if (fileDigest(bytes) !== state.copy_hash) return bytes;
     seen = now;
