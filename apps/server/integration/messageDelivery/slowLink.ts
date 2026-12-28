@@ -229,5 +229,10 @@ export async function sendOverSlowLink(
   // A refusal before the message left can be right, but then the fault was never tried.
   if (!struck && grade(messages[0]!.outcome) === "pass")
     throw new Error(`The message never reached the link: ${describe(message.tool)}`);
-  return { messages, problems: findProblems(world, message, messages[0]!.deliveries) };
+  const { outcome, deliveries } = messages[0]!;
+  const problems = findProblems(world, message, deliveries);
+  // The link works, so being told that a message failed is not good enough here.
+  if (fault === "no-fault" && outcome !== "delivered once")
+    problems.push("nothing was broken, so it had to arrive once without a failure notice");
+  return { messages, problems };
 }

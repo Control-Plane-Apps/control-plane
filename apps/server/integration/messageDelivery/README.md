@@ -124,11 +124,11 @@ Group 22 sends the same messages over a link that is slow in both directions. It
 
 The message goes to a worker that is `idle`, `busy` or `settled`, is the `first-start` of a new one,
 or is a `manager-follow-up` from a linked manager to its own worker, which crosses the link to the
-home and back. There the killed receiver is the home. `result` is the worker's answer on its way to the
-coordinator, who has to read the real one exactly once: a report that it is missing is a FAIL. The agents get ready on a fast link. Nothing
-is a known limit in this group, also not after a crash. Over a slow link that works, a single
-failure notice for a message that did not arrive is still a pass by the rule above, so read what
-`no-fault` says and not only its result.
+home and back. There the killed receiver is the home. `result` is the worker's answer on its way to
+the coordinator, who has to read the real one exactly once: a report that it is missing is a FAIL.
+The agents get ready on a fast link. Nothing is a known limit in this group, also not after a crash.
+In `no-fault` nothing is broken, so only one delivery without a failure notice is a pass, also with
+an older release on either side. The other faults follow the usual rule.
 
 `link-down-60s` loses the message and then breaks every request in both directions for a minute. For
 `dead-machine` the machine is gone for good just before the send, and its address does not refuse
