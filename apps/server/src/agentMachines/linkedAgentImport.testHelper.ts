@@ -39,7 +39,7 @@ let inserted = 0;
 const { run } = NodeSqlite.StatementSync.prototype;
 NodeSqlite.StatementSync.prototype.run = function (this: NodeSqlite.StatementSync, ...params) {
   if (step === "before-commit" && inserted > 0 && this.sourceSQL === "COMMIT") die();
-  const result = run.apply(this, params);
+  const result = Reflect.apply(run, this, params) as ReturnType<typeof run>;
   if (/INSERT INTO linked_agents /.test(this.sourceSQL)) inserted++;
   if (step === "inserting" && inserted === 60) die();
   if (step === "after-commit" && inserted > 0 && this.sourceSQL === "COMMIT") die();
