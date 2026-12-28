@@ -251,6 +251,8 @@ const COMPACTION_COMPLETION_TIMEOUT = "10 minutes";
  * it only ends an agent that will never answer.
  */
 const SESSION_START_TIMEOUT_MINUTES = 5;
+/** How often one message is prepared again. The waits add up to about five seconds. */
+const SEND_ATTEMPTS = 20;
 
 interface PendingCompaction {
   readonly completion: Deferred.Deferred<string>;
@@ -1027,6 +1029,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
   // it is gone, so interleaving two of these leaves a live agent holding a
   // revoked credential.
   const sessionLocks = makeKeyedSemaphore<ThreadId>();
+  // Claude sends of one thread, in the order they came. A send that has to be
+  // prepared again keeps its place. Take this before `sessionLocks`.
+  const sendOrder = makeKeyedSemaphore<ThreadId>();
   // Starts and sends in progress. While a thread has entries it is never idle.
   // Completing `stop` tells an entry that a stop has taken over the thread.
   interface SessionWork {
@@ -1938,7 +1943,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
     });
     let metricProvider = "unknown";
     let metricModel = input.modelSelection?.model;
-    const send = (checkStopped: Effect.Effect<void, ProviderValidationError>) =>
+    let sentTo: string | undefined;
+    const sessionEnded = toValidationError(
+      "ProviderService.sendTurn",
+      "The session ended before this message was sent. Send it again to continue.",
+    );
+    const send = (checkStopped: Effect.Effect<void, ProviderValidationError>, again = false) =>
       Effect.gen(function* () {
         const routed = yield* changeSession(
           input.threadId,
@@ -1961,6 +1971,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                 `Provider '${current.adapter.provider}' requires an explicit continuation prompt`,
               );
             }
+            if (again && !current.isActive) return yield* sessionEnded;
             if (current.isActive) return current;
             if (guard?.expectedTurnId)
               return yield* toValidationError(
@@ -1975,6 +1986,12 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           }),
           true,
         );
+        // Only the same session gets a message again, never the one after it.
+        const sessions =
+          routed.adapter.provider === "claudeAgent" ? yield* routed.adapter.listSessions() : [];
+        const startedAt = sessions.find(({ threadId }) => threadId === input.threadId)?.createdAt;
+        if (again && startedAt !== sentTo) return yield* sessionEnded;
+        sentTo = startedAt;
         metricProvider = routed.adapter.provider;
         metricModel = input.modelSelection?.model;
         yield* Effect.annotateCurrentSpan({
@@ -2042,6 +2059,7 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
                   ? new ProviderValidationError({
                       operation: "ProviderService.sendTurn",
                       modelRefusedBeforeSend: true,
+                      ...(error.superseded ? { superseded: true as const } : {}),
                       issue: error.issue,
                     })
                   : error;
@@ -2099,13 +2117,18 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
               }
               // Last chance for a Stop to keep the turn from the agent.
               yield* checkStopped;
-              const turn = yield* guard?.requiredModel !== undefined
-                ? routed.adapter
-                    .sendTurn(input, beforeDispatch, guard.requiredModel)
-                    .pipe(Effect.mapError(mapAssignmentError))
-                : beforeDispatch
-                  ? routed.adapter.sendTurn(input, beforeDispatch)
-                  : routed.adapter.sendTurn(input);
+              const sending =
+                guard?.requiredModel !== undefined
+                  ? routed.adapter
+                      .sendTurn(input, beforeDispatch, guard.requiredModel)
+                      .pipe(Effect.mapError(mapAssignmentError))
+                  : beforeDispatch
+                    ? routed.adapter.sendTurn(input, beforeDispatch)
+                    : routed.adapter.sendTurn(input);
+              // A Stop closes Claude's session, which fails a send it had not taken yet.
+              const turn = yield* routed.adapter.provider === "claudeAgent"
+                ? sending.pipe(Effect.tapError(() => checkStopped))
+                : sending;
               yield* associateTurnAnalytics({
                 providerInstanceId: routed.instanceId,
                 threadId: input.threadId,
@@ -2150,11 +2173,63 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         });
         return turn;
       });
+    /**
+     * Prepares a message again when the turn or session it was meant for changed
+     * before anything was sent. An answer belongs to one turn, so it never moves on.
+     */
+    const sendUntilCurrent = (
+      checkStopped: Effect.Effect<void, ProviderValidationError>,
+      attempt = 1,
+    ): ReturnType<typeof send> =>
+      send(checkStopped, attempt > 1).pipe(
+        Effect.catchIf(
+          (error) =>
+            "superseded" in error &&
+            error.superseded === true &&
+            !guard?.expectedTurnId &&
+            attempt < SEND_ATTEMPTS,
+          () =>
+            Effect.sleep(attempt * 25).pipe(
+              Effect.andThen(sendUntilCurrent(checkStopped, attempt + 1)),
+            ),
+        ),
+      );
+    /**
+     * Waits for the thread's earlier sends. A Stop ends the wait, and frees the
+     * place of a send that has begun without cutting it off.
+     */
+    const inOrder = <A, E, R>(
+      stopped: Effect.Effect<never, ProviderValidationError>,
+      sending: Effect.Effect<A, E, R>,
+    ) =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>();
+        const sent = yield* Deferred.make<void>();
+        yield* sendOrder
+          .withPermit(
+            input.threadId,
+            Deferred.succeed(ready, undefined).pipe(
+              Effect.andThen(Effect.raceFirst(Deferred.await(sent), stopped)),
+            ),
+          )
+          .pipe(Effect.ignore, Effect.forkChild({ startImmediately: true }));
+        yield* Effect.raceFirst(Deferred.await(ready), stopped);
+        return yield* sending.pipe(Effect.ensuring(Deferred.succeed(sent, undefined)));
+      });
     // The agent this send routes to must not be reaped before the turn reaches it.
     return yield* withSessionWork(
       input.threadId,
       "ProviderService.sendTurn",
-      ({ checkStopped }) => send(checkStopped),
+      ({ stopped, checkStopped }) =>
+        directory
+          .getBinding(input.threadId)
+          .pipe(
+            Effect.flatMap((binding) =>
+              Option.getOrUndefined(binding)?.provider === "claudeAgent"
+                ? inOrder(stopped, sendUntilCurrent(checkStopped))
+                : send(checkStopped),
+            ),
+          ),
       true,
     ).pipe(
       withMetrics({
@@ -2343,6 +2418,10 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           operation: "ProviderService.interruptTurn",
           allowRecovery: true,
         });
+        // Claude has no interrupt for one turn. Its whole session ends, and
+        // no message that was on its way may move to the next one.
+        if (routed.adapter.provider === "claudeAgent")
+          yield* cancelWork(input.threadId, (work) => work.isSend);
         metricProvider = routed.adapter.provider;
         yield* Effect.annotateCurrentSpan({
           "provider.operation": "interrupt-turn",

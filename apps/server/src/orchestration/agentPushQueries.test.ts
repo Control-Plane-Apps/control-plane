@@ -107,6 +107,27 @@ const planOf = Effect.fn("planOf")(function* <A, E>(query: Effect.Effect<A, E>) 
   return rows.map((row) => row.detail);
 });
 
+it.effect("owed results read each dropped message once, and scan no table", () =>
+  Effect.gen(function* () {
+    yield* prepare;
+    const queries = makeAgentPushQueries(yield* SqlClient.SqlClient);
+    const plan = yield* planOf(queries.listOwedResults(project));
+    const times = (step: string) => plan.filter((line) => line.startsWith(step)).length;
+    assert.strictEqual(
+      times("SEARCH m USING INDEX idx_projection_thread_messages_user_requests (thread_id=?)"),
+      1,
+    );
+    // Outside the materialized step, a lookup here would parse them for every request.
+    assert.strictEqual(times("MATERIALIZE dropped"), 1);
+    assert.strictEqual(
+      times("SEARCH d USING INDEX idx_projection_thread_activities_thread_kind"),
+      1,
+    );
+    const scans = plan.filter((line) => line.startsWith("SCAN"));
+    assert.deepStrictEqual([...new Set(scans)].toSorted(), ["SCAN u", "SCAN unreported"]);
+  }).pipe(Effect.provide(NodeSqliteClient.layerMemory())),
+);
+
 it.layer(NodeSqliteClient.layerMemory())("agent push query plans", (it) => {
   it.effect("every caller seeks to a delivery's start failures by request id", () =>
     Effect.gen(function* () {

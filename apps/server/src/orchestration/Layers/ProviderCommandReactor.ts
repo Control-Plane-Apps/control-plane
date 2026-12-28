@@ -640,12 +640,15 @@ const make = Effect.gen(function* () {
     readonly threadId: ThreadId;
     readonly detail: string;
     readonly createdAt: string;
+    readonly refused?: boolean;
   }) {
     const thread = yield* resolveThreadShell(input.threadId);
     if (!thread) {
       return;
     }
     const session = thread.session;
+    // The agent never saw this message, so a turn it is working on goes on.
+    if (input.refused && session?.status === "running" && session.activeTurnId) return;
     yield* setThreadSession({
       threadId: input.threadId,
       session: {
@@ -2613,20 +2616,18 @@ const make = Effect.gen(function* () {
           { canceledPushSequence: event.sequence },
         );
       if (owner) {
-        // The Stop itself settles a managed request. Only one that nothing
-        // else will release needs an outcome of its own.
-        const waiting = yield* sql`
-          SELECT 1 FROM projection_turns
-          WHERE thread_id = ${thread.id} AND turn_id IS NULL AND state = 'pending'
-            AND pending_message_id = ${event.payload.messageId}
-            AND NOT EXISTS (
-              SELECT 1 FROM orchestration_events
-              WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
-                AND sequence > ${event.sequence}
-                AND event_type = 'thread.session-stop-requested'
-            )
+        // The manager's own Stop or a session stop settles a managed request.
+        // After any other Stop, only this entry tells its sender.
+        const settled = yield* sql`
+          SELECT 1 FROM orchestration_command_receipts
+          WHERE command_id = ${stopId ?? null} AND status = 'accepted'
+          UNION ALL
+          SELECT 1 FROM orchestration_events
+          WHERE aggregate_kind = 'thread' AND stream_id = ${thread.id}
+            AND sequence > ${event.sequence}
+            AND event_type = 'thread.session-stop-requested'
           LIMIT 1`;
-        if (!waiting.length) return;
+        if (settled.length) return;
       }
       yield* appendTurnStartFailure(
         "Message was not sent",
@@ -2664,6 +2665,7 @@ const make = Effect.gen(function* () {
         threadId: event.payload.threadId,
         detail,
         createdAt: event.payload.createdAt,
+        refused: refusedBeforeDispatch(cause),
       }).pipe(
         Effect.flatMap(() => appendTurnStartFailure("Provider turn start failed", detail)),
         Effect.asVoid,

@@ -191,37 +191,51 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     Request: Schema.Struct({ projectId: Schema.String, foldedSince: Schema.String }),
     Result: OwedResultRow,
     execute: ({ projectId, foldedSince }) => sql`
+      -- Rule out reported, stopped and busy requests by key first. Few remain,
+      -- and only their threads' dropped messages are read below.
+      WITH unreported AS MATERIALIZED (
+        SELECT m.rowid AS id, m.thread_id
+        FROM projection_thread_messages m
+        JOIN projection_threads a ON a.thread_id = m.thread_id
+        LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
+        WHERE a.project_id = ${projectId} AND a.deleted_at IS NULL AND a.archived_at IS NULL
+          -- Both terms are answered by idx_projection_thread_messages_user_requests,
+          -- so only requests from agents reach the message rows. A NULL source
+          -- has no replyTo, which is why it needs no test of its own.
+          AND m.role = 'user'
+          AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
+          -- Results are terminal even if replayed history carries a stale replyTo.
+          AND m.message_id NOT GLOB ${pushPattern}
+          AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_command_receipts c
+            WHERE c.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_command_receipts c
+            WHERE c.status = 'accepted'
+              AND c.command_id = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
+                                 || ':' || m.thread_id || ':' || m.message_id
+          )
+      ),
+      -- A long thread holds hundreds of these. Parse each once, not once per
+      -- request, or this query freezes the server for seconds.
+      dropped AS MATERIALIZED (
+        SELECT d.thread_id, json_extract(d.payload_json, '$.messageId') AS message_id
+        FROM projection_thread_activities d
+        WHERE d.thread_id IN (SELECT thread_id FROM unreported) AND d.kind = 'agent-send.dropped'
+      )
       SELECT m.thread_id AS "agentThreadId", m.message_id AS "requestId",
              json_extract(m.source_json, '$.replyTo') AS "replyTo",
              json_extract(m.source_json, '$.replyPath') AS "replyPath"
-      FROM projection_thread_messages m
-      JOIN projection_threads a ON a.thread_id = m.thread_id
-      LEFT JOIN projection_thread_sessions s ON s.thread_id = a.thread_id
-      WHERE a.project_id = ${projectId} AND a.deleted_at IS NULL AND a.archived_at IS NULL
-        -- Both terms are answered by idx_projection_thread_messages_user_requests,
-        -- so only requests from agents reach the message rows. A NULL source
-        -- has no replyTo, which is why it needs no test of its own.
-        AND m.role = 'user'
-        AND json_extract(m.source_json, '$.replyTo') IS NOT NULL
-        -- Results are terminal even if replayed history carries a stale replyTo.
-        AND m.message_id NOT GLOB ${pushPattern}
-        -- Stop consumes the start receipt with an activity to prevent replay.
-        -- That is a cancellation, never a request awaiting an answer.
-        AND NOT EXISTS (
-          SELECT 1 FROM projection_thread_activities dropped
-          WHERE dropped.thread_id = m.thread_id AND dropped.kind = 'agent-send.dropped'
-            AND json_extract(dropped.payload_json, '$.messageId') = m.message_id
-        )
-        AND (s.status IS NULL OR s.status NOT IN ('starting', 'running'))
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_command_receipts c
-          WHERE c.command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || m.thread_id || ':' || m.message_id
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_command_receipts c
-          WHERE c.status = 'accepted'
-            AND c.command_id = ${AGENT_STOP_PREFIX} || json_extract(m.source_json, '$.replyTo')
-                               || ':' || m.thread_id || ':' || m.message_id
+      FROM unreported u
+      CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = u.id
+      LEFT JOIN projection_thread_sessions s ON s.thread_id = m.thread_id
+      -- Stop consumes the start receipt with an activity to prevent replay.
+      -- That is a cancellation, never a request awaiting an answer.
+      WHERE NOT EXISTS (
+          SELECT 1 FROM dropped
+          WHERE dropped.thread_id = m.thread_id AND dropped.message_id = m.message_id
         )
         AND (
           EXISTS (

@@ -9,6 +9,8 @@ export class ProviderAdapterValidationError extends Schema.TaggedError<ProviderA
   "ProviderAdapterValidationError",
   {
     modelRefusedBeforeSend: Schema.optional(Schema.Literal(true)),
+    /** The turn or session changed before anything was sent. Preparing it again is safe. */
+    superseded: Schema.optional(Schema.Literal(true)),
     provider: Schema.String,
     operation: Schema.String,
     issue: Schema.String,
@@ -109,6 +111,7 @@ export class ProviderValidationError extends Schema.TaggedError<ProviderValidati
   "ProviderValidationError",
   {
     modelRefusedBeforeSend: Schema.optional(Schema.Literal(true)),
+    superseded: Schema.optional(Schema.Literal(true)),
     /** A stop took over the thread. Retrying the start would undo it. */
     stoppedWhileStarting: Schema.optional(Schema.Literal(true)),
     operation: Schema.String,

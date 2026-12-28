@@ -5527,6 +5527,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     const { query, querySessionId, dispatchGeneration, expectedModel } = context;
     const turnState = promptedTurn(context);
     if (!expectedModel) return undefined;
+    const moved = () => superseded(threadId, context, turnState, dispatchGeneration);
     const isCurrent = () =>
       sessions.get(threadId) === context &&
       context.query === query &&
@@ -5540,6 +5541,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       context.session.threadId === threadId &&
       context.resumeSessionId === querySessionId &&
       context.currentApiModelId === expectedModel.apiModelId;
+    if (moved()) return yield* refused(undefined, true);
     if (!isCurrent()) return undefined;
     const model = yield* Effect.tryPromise(async () => {
       if (!firstParty(await query.initializationResult()) || !isCurrent()) return undefined;
@@ -5548,6 +5550,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       Effect.timeout("10 seconds"),
       Effect.catch(() => Effect.succeed(undefined)),
     );
+    if (moved()) return yield* refused(undefined, true);
     if (!model || !isCurrent()) return undefined;
     if (!expectedModel.acceptsReport(model)) return yield* refused(model);
     return {
@@ -5558,11 +5561,25 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     };
   });
 
-  const refused = (reported?: string) =>
+  /** Whether the turn or session a message was prepared for is no longer the live one. */
+  const superseded = (
+    threadId: ThreadId,
+    context: ClaudeSessionContext,
+    turn: ClaudeTurnState | undefined,
+    generation: number,
+  ) =>
+    sessions.get(threadId) !== context ||
+    context.stopped ||
+    promptedTurn(context) !== turn ||
+    turn?.finishing === true ||
+    context.dispatchGeneration !== generation;
+
+  const refused = (reported?: string, moved = false) =>
     new ProviderAdapterValidationError({
       provider: PROVIDER,
       operation: "sendTurn",
       modelRefusedBeforeSend: true,
+      ...(moved ? { superseded: true as const } : {}),
       issue:
         (reported ? `Claude reported ${reported}. ` : "") +
         "Claude could not verify the assigned model, session or ownership. No work was sent.",
@@ -5598,7 +5615,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       ((requiredModel !== undefined || beforeDispatch) &&
         (promptedTurn(context) !== originalTurn || context.dispatchGeneration !== generation))
     )
-      return yield* refused();
+      return yield* refused(undefined, true);
     if (
       requiredModel !== undefined &&
       (!context.expectedModel?.acceptsSelection(requiredModel) ||
@@ -5762,7 +5779,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         (steeringTurnState.finishing || context.turnState !== steeringTurnState)) ||
       ((beforeDispatch || requiredModel) && context.dispatchGeneration !== generation)
     )
-      return yield* refused();
+      return yield* refused(undefined, true);
     const outgoing =
       steeringTurnState === null
         ? { ...message, uuid: turnId as NonNullable<SDKUserMessage["uuid"]> }
@@ -5843,7 +5860,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         ),
       );
       // A timeout racing a completed handoff must never produce a refusal.
-      if (!committed) return yield* refusal ?? refused();
+      if (!committed)
+        return yield* (
+          refusal ??
+            refused(
+              undefined,
+              superseded(input.threadId, context, steeringTurnState ?? undefined, generation),
+            )
+        );
     } else {
       context.dispatchGeneration++;
       start?.();

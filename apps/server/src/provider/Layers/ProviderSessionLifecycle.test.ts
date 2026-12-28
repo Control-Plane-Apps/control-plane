@@ -666,10 +666,8 @@ describe("a rewind that never finishes", () => {
         .resume(threadId)
         .pipe(Effect.flip, Effect.orDie, Effect.forkChild({ startImmediately: true }));
 
+      // Claude's whole session ends, whichever turn the interrupt names.
       yield* h.service.interruptTurn({ threadId }, { olderTurn: true });
-      yield* Effect.yieldNow;
-      assert.isUndefined(sending.pollUnsafe());
-      yield* h.service.interruptTurn({ threadId });
 
       const error = yield* Fiber.join(sending);
       // What the reactor turns into "Message was not sent".
