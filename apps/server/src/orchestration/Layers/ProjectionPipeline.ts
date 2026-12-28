@@ -312,6 +312,13 @@ function retainProjectionMessagesAfterRevert(
   return messages.filter((message) => retainedMessageIds.has(message.messageId));
 }
 
+/** A manager's instruction stays sent when its turn is undone, so its hourly limit counts it. */
+const isManagerClaim = ({ kind, payload }: ProjectionThreadActivity) =>
+  kind === "agent-instruction.claim" &&
+  typeof payload === "object" &&
+  payload !== null &&
+  "manager" in payload;
+
 function retainProjectionActivitiesAfterRevert(
   activities: ReadonlyArray<ProjectionThreadActivity>,
   turns: ReadonlyArray<ProjectionTurn>,
@@ -328,7 +335,8 @@ function retainProjectionActivitiesAfterRevert(
       .flatMap((turn) => (turn.turnId === null ? [] : [turn.turnId])),
   );
   return activities.filter(
-    (activity) => activity.turnId === null || retainedTurnIds.has(activity.turnId),
+    (activity) =>
+      activity.turnId === null || retainedTurnIds.has(activity.turnId) || isManagerClaim(activity),
   );
 }
 

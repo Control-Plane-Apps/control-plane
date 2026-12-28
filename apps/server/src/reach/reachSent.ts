@@ -44,6 +44,11 @@ export function noteSent(request: SentRequest, nowMs: number): void {
   sent.set(request.requestId, { request, at: nowMs });
 }
 
+/** Stops vouching for a request, so a copy still on its way is refused. */
+export function forgetSent(requestId: string): void {
+  sent.delete(requestId);
+}
+
 /** Whether this server sent exactly this request, to this receiver, in the window. */
 export function wasSent(request: SentRequest, nowMs: number): boolean {
   const entry = sent.get(request.requestId);

@@ -420,6 +420,7 @@ export const makeOrchestrationIntegrationHarness = (
       ),
       Layer.provideMerge(
         Layer.succeed(AgentCompletionReactor.AgentCompletionReactor, {
+          recoverWaitingStarts: () => Effect.void,
           start: () => Effect.void,
           drain: Effect.void,
           enqueueProject: () => Effect.void,
