@@ -1485,6 +1485,7 @@ describe("ProviderCommandReactor", () => {
         );
         expect(yield* Effect.promise(() => harness.readPendingTurnStarts())).toEqual([]);
         expect(harness.tryHandlePromptCommand).toHaveBeenCalledWith({
+          beforeHandover: expect.anything(),
           instanceId,
           text: "/logout",
           hasAttachments: false,
@@ -1602,6 +1603,7 @@ describe("ProviderCommandReactor", () => {
       yield* Effect.promise(() => harness.drain());
 
       expect(harness.tryHandlePromptCommand).toHaveBeenCalledWith({
+        beforeHandover: expect.anything(),
         instanceId: ProviderInstanceId.make("codex"),
         text,
         hasAttachments: attachments.length > 0,
@@ -5544,7 +5546,11 @@ describe("ProviderCommandReactor", () => {
         for (const _ of [1, 2]) await restarted.coldStart();
         expect(await restarted.reports()).toEqual({
           pending: [],
-          failures: [],
+          // Only a message that was on its way to the provider may have arrived.
+          failures:
+            point === "during the first turn"
+              ? [expect.objectContaining({ summary: "Message interrupted by restart" })]
+              : [],
           session: {
             status: "error",
             lastError: expect.stringContaining("did not survive a server restart"),
@@ -6143,6 +6149,15 @@ describe("ProviderCommandReactor", () => {
     const sql = await h.runEffect(Effect.service(SqlClient.SqlClient));
     const createdAt = "2026-01-01T00:00:00.000Z";
     const recipients = [ThreadId.make("thread-1"), ThreadId.make("thread-2")];
+    // Only the first recipient owns the Status board.
+    await h.runEffect(
+      h.engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("batch-coordinator"),
+        projectId: asProjectId("project-1"),
+        assistant: { coordinatorThreadId: recipients[0]! },
+      }),
+    );
     // Old starts can have other command ids. The exact adopted, completed
     // recipient turn survives in the projection even without a cp-start receipt.
     for (const threadId of recipients) {
@@ -6231,7 +6246,11 @@ describe("ProviderCommandReactor", () => {
       expect(request.input.split("Same answer.")).toHaveLength(3);
       expect(request.input).toContain("Build blocked");
       expect(request.input).toContain("Which build?");
-      expect(request.input).toContain("Never reopen completed or unlinked work");
+      expect(request.input).toContain("Never reopen completed work");
+      const owner = request.threadId === recipients[0];
+      const routine = "one open row the result clearly concerns";
+      expect(request.input.includes(routine)).toBe(owner);
+      expect(request.input.includes("Take no Status action for these results.")).toBe(!owner);
     }
     const receipts = await h.runEffect(sql`
       SELECT COUNT(*) AS total FROM orchestration_command_receipts
@@ -6324,7 +6343,7 @@ describe("ProviderCommandReactor", () => {
       expect(request.input.split(text)).toHaveLength(2);
       const note = request.input.slice(request.input.indexOf(text) + text.length);
       expect(note).toContain("supersedes all Status instructions");
-      expect(note).toContain("Never reopen completed or unlinked work");
+      expect(note).toContain("Never reopen completed work");
       if (standing) {
         expect(note).toContain("first eligible review");
         expect(note).toContain("cp_agent_settle");
@@ -6337,7 +6356,13 @@ describe("ProviderCommandReactor", () => {
       if (!standing && state === "linked") {
         expect(note).toContain("Visible links at delivery include build");
         expect(note).toContain("cp_status_list");
-      } else expect(note).toContain("Take no Status action");
+      } else if (standing) expect(note).toContain("Take no Status action for this result");
+      else {
+        // The Status model used to match such a result to a line by its title.
+        expect(note).toContain("No visible row lists this agent. Use cp_status_list.");
+        expect(note).toContain("a routine update");
+        expect(note).toContain("Otherwise take no Status action");
+      }
       if (index === 0) {
         expect(harness.startSession).toHaveBeenCalledTimes(rotated ? 1 : 0);
         // The provider accepted a send but did not adopt it. A retry reuses
@@ -6945,7 +6970,7 @@ describe("ProviderCommandReactor", () => {
       if (scenario === "rotate" || scenario === "recovery" || scenario === "result")
         expect(request.input).toContain('"workerId":"worker"');
       expect(request.input.split(userInput)).toHaveLength(2);
-      if (result) expect(request.input).toContain("Take no Status action");
+      if (result) expect(request.input).toContain("Otherwise take no Status action");
       else expect(request.input.endsWith(userInput)).toBe(true);
       expect((await readThread(harness))?.messages.map((m) => m.text)).toContain(
         "old summary sentinel",

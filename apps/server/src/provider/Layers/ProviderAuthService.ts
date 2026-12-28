@@ -139,6 +139,7 @@ export const makeProviderAuthService = Effect.gen(function* () {
           ),
         );
         if (checkPhase) yield* checkPhase;
+        if (input.beforeHandover) yield* input.beforeHandover;
         yield* instance.auth.logout(
           stopSessions(input.instanceId, checkPhase, input.phaseAuthorized),
           checkPhase,

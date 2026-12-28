@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import {
+  EventId,
   ForwardCompatibleOptional,
   IsoDateTime,
   type ProjectId,
@@ -138,6 +139,17 @@ export const ProjectAssistant = Schema.Struct({
   scheduleRuns: Schema.optional(Schema.Record(Schema.String, ProjectScheduleRun)),
   /** Prevent a recreated row from reusing a removed question's version. */
   removedStatusVersion: Schema.optionalKey(IsoDateTime),
+  /**
+   * The newest stored event of each Status row, and its newest edit that was not
+   * automatic, so a save can check them without searching the board's history.
+   * An older server drops this. Never on the shell.
+   */
+  statusEvents: Schema.optionalKey(
+    Schema.Record(
+      Schema.String,
+      Schema.Struct({ last: EventId, edit: Schema.optionalKey(EventId) }),
+    ),
+  ),
   /** The Status board, written by the coordinator. */
   statuses: Schema.optional(Schema.Array(ProjectStatus)),
 });
@@ -201,11 +213,11 @@ export const ProjectScheduleAgentChange = Schema.Union([
 ]);
 export type ProjectScheduleAgentChange = typeof ProjectScheduleAgentChange.Type;
 
-/** The marker as the shell carries it: every field except the prompts. */
-export function withoutSchedulePrompts<A extends { readonly schedulePrompts?: unknown }>(
-  assistant: A,
-): Omit<A, "schedulePrompts"> {
-  const { schedulePrompts: _prompts, ...rest } = assistant;
+/** The marker as the shell carries it: every field except the prompts and event ids. */
+export function withoutSchedulePrompts<
+  A extends { readonly schedulePrompts?: unknown; readonly statusEvents?: unknown },
+>(assistant: A): Omit<A, "schedulePrompts" | "statusEvents"> {
+  const { schedulePrompts: _prompts, statusEvents: _events, ...rest } = assistant;
   return rest;
 }
 

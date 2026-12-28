@@ -11,21 +11,6 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import type { TextGenerationPolicy } from "./TextGenerationPolicy.ts";
 
-export interface StatusInput {
-  readonly modelSelection: ModelSelection;
-  readonly prompt: string;
-  readonly instructions: string;
-}
-export interface StatusProvider {
-  readonly open: (input: StatusInput) => Effect.Effect<
-    {
-      readonly generate: (prompt: string) => Effect.Effect<string, unknown>;
-      readonly close: Effect.Effect<void, unknown>;
-    },
-    unknown,
-    import("effect/Scope").Scope
-  >;
-}
 export type TextGenerationProvider = "codex" | "claudeAgent" | "cursor" | "grok" | "opencode";
 
 export interface CommitMessageGenerationInput {
@@ -99,12 +84,6 @@ export interface ThreadTitleGenerationResult {
 export class TextGeneration extends Context.Service<
   TextGeneration,
   {
-    readonly statusPoolKey?: string | undefined;
-    readonly openStatusProvider?: Effect.Effect<
-      StatusProvider,
-      unknown,
-      import("effect/Scope").Scope
-    >;
     /** Optional only on providers with a tool-free, independent generation path. */
     readonly generateCoordinatorAnswer?: (
       input: CoordinatorAnswerInput,

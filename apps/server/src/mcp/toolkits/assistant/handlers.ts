@@ -44,7 +44,8 @@ import { McpServer } from "effect/unstable/ai";
 
 import { agentSendId } from "../../../orchestration/agentProtocol.ts";
 import { Reach, type ReachMachine } from "../../../reach/Reach.ts";
-import { ReachBridge } from "../../../reach/ReachBridge.ts";
+import { withSendDeadline } from "../../../agentMachines/patientShell.ts";
+import { askRecord, ReachBridge } from "../../../reach/ReachBridge.ts";
 import { assistantNoteText } from "../../../reach/reachText.ts";
 import {
   AskResult as ReachAskResult,
@@ -85,7 +86,12 @@ function threadPhase(thread: OrchestrationThreadShell | undefined): string {
 /** A Project the Assistant can read and ask: live, marked, not the Assistant itself. */
 export function isReachableProject(project: OrchestrationProjectShell): boolean {
   const marker = project.assistant;
-  return marker != null && marker.archivedAt == null && marker.retiredAt == null && marker.scope !== "global";
+  return (
+    marker != null &&
+    marker.archivedAt == null &&
+    marker.retiredAt == null &&
+    marker.scope !== "global"
+  );
 }
 
 /** Every reachable Project on this server as the overview lists it; the caller applies reach. */
@@ -94,10 +100,17 @@ export function overviewProjectsOf(snapshot: OrchestrationShellSnapshot) {
   return snapshot.projects.filter(isReachableProject).map((project) => {
     const marker = project.assistant!;
     const statuses = sortProjectStatuses(marker.statuses ?? []).filter(isStatusBoardVisible);
-    const failedAnswerIds = threadsById.get(marker.coordinatorThreadId)?.quietThread?.items
-      .flatMap((item) => item.kind === "failed" && item.answerMessageId &&
-        statuses.some((s) => s.id === item.statusId && s.decision?.answerMessageId === item.answerMessageId)
-        ? [item.answerMessageId] : []);
+    const failedAnswerIds = threadsById
+      .get(marker.coordinatorThreadId)
+      ?.quietThread?.items.flatMap((item) =>
+        item.kind === "failed" &&
+        item.answerMessageId &&
+        statuses.some(
+          (s) => s.id === item.statusId && s.decision?.answerMessageId === item.answerMessageId,
+        )
+          ? [item.answerMessageId]
+          : [],
+      );
     return {
       projectId: project.id as string,
       ...(project.mark ? { mark: project.mark } : {}),
@@ -392,30 +405,33 @@ const make = Effect.gen(function* () {
         startedNow: phase !== "running" && phase !== "starting",
       });
     }
-    for (const target of remoteTargets) {
-      const sent = yield* reach
-        .call(
-          target.machine,
-          "ask",
-          { askId, projectId: target.projectId, question: input.question },
-          { threadId: caller.id, threadTitle: "Assistant" },
-          ReachAskResult,
-        )
-        .pipe(Effect.result);
+    const remoteAnswers = yield* Effect.forEach(
+      remoteTargets,
+      (target) =>
+        reach
+          .call(
+            target.machine,
+            "ask",
+            { askId, projectId: target.projectId, question: input.question },
+            { threadId: caller.id, threadTitle: "Assistant" },
+            ReachAskResult,
+            {
+              onDelivered: (answer) =>
+                bridge.track(askRecord(target.machine, answer, caller.id, createdAt)),
+            },
+          )
+          .pipe(
+            Effect.result,
+            Effect.map((sent) => ({ target, sent })),
+          ),
+      { concurrency: 4 },
+    );
+    for (const { target, sent } of remoteAnswers) {
       if (sent._tag === "Failure") {
         skipped.push({ projectId: target.projectId, reason: sent.failure.detail });
         continue;
       }
       const answer = sent.success;
-      yield* bridge.track({
-        machineId: target.machine.id,
-        machineLabel: target.machine.label,
-        coordinatorThreadId: answer.coordinatorThreadId,
-        coordinatorTitle: answer.title,
-        messageId: answer.messageId,
-        replyTo: caller.id,
-        askedAt: createdAt,
-      });
       asked.push({
         projectId: answer.projectId,
         title: answer.title,
@@ -589,8 +605,8 @@ const make = Effect.gen(function* () {
 
   return AssistantToolkit.of({
     cp_assistant_overview: () => overview(),
-    cp_assistant_ask: (input) => ask(input),
-    cp_assistant_ping: (input) => ping(input),
+    cp_assistant_ask: (input) => withSendDeadline(ask(input)),
+    cp_assistant_ping: (input) => withSendDeadline(ping(input)),
   });
 });
 

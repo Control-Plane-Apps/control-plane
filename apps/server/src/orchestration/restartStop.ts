@@ -1,5 +1,17 @@
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
+/** The session errors that say a restart ended the turn. Nothing runs or continues it any more. */
+export const ENDED_BY_RESTART = {
+  orphaned: "Provider session did not survive a server restart. Send a new message to continue.",
+  interrupted:
+    "The server stopped again while it continued this turn, so the turn may not be finished. Check what was done, then send a new message to continue.",
+  unstarted:
+    "This turn did not start again after the server restart. Send a new message to continue.",
+  failed:
+    "Could not continue this thread after the server restart. Send a new message to continue.",
+  replaced: "Provider session did not survive a server restart.",
+} as const;
+
 // A restart has no pending message. Only walk server receipts for this
 // incarnation, one adjacent turn at a time. Decreasing row IDs bound the
 // walk even for corrupt cycles. Never infer a parent from recency alone.

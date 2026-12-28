@@ -231,7 +231,7 @@ describe("searchSettings", () => {
 
   it("ranks keybinding commands after other settings", () => {
     const ids = searchSettings("model").map((item) => item.id);
-    expect(ids.slice(0, 2).sort()).toEqual(["status-model", "text-generation-model"]);
+    expect(ids[0]).toBe("text-generation-model");
     expect(ids.indexOf("keybinding-modelPicker.toggle")).toBeGreaterThan(
       ids.indexOf("text-generation-model"),
     );

@@ -9,7 +9,6 @@ import {
   ClaudeSettings,
   DEFAULT_CLIENT_SETTINGS,
   DEFAULT_SERVER_SETTINGS,
-  statusModelDisabledReason,
   resolveProviderInstanceEnabled,
   ServerSettings,
   ServerSettingsPatch,
@@ -1081,9 +1080,16 @@ describe("ServerSettings.agentPlacement", () => {
   });
 });
 
-it("limits the status tool restriction to Grok and Cursor drivers", () => {
-  for (const driver of ["grok", "cursor"])
-    expect(statusModelDisabledReason(ProviderDriverKind.make(driver))).toContain("tools");
-  for (const driver of ["codex", "claudeAgent", "opencode", "antigravity"])
-    expect(statusModelDisabledReason(ProviderDriverKind.make(driver))).toBeNull();
+it("ignores the retired status model in saved settings, project overrides and older clients", () => {
+  const statusModelSelection = { instanceId: "codex", model: "gpt-6.1-luna" };
+  for (const saved of [statusModelSelection, null]) {
+    const settings = decodeServerSettings({
+      statusModelSelection: saved,
+      sidebarAutoSettleAfterDays: 7,
+      projectSettingsOverrides: { acme: { statusModelSelection: saved, defaultAutoPull: true } },
+    });
+    expect(settings).not.toHaveProperty("statusModelSelection");
+    expect(settings.sidebarAutoSettleAfterDays).toBe(7);
+    expect(decodeServerSettingsPatch({ statusModelSelection: saved })).toEqual({});
+  }
 });

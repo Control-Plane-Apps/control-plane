@@ -9,8 +9,6 @@
  * which drops the user's opt-in, and its deadline is handled at most once per
  * version. Only the user's own client command arms auto-accept.
  */
-import packageJson from "../../package.json" with { type: "json" };
-import { compareSemverVersions, parseSemver } from "@cp/shared/semver";
 import {
   PROJECT_STATUS_AGENTS_MAX,
   PROJECT_STATUS_ANSWER_MAX,
@@ -22,6 +20,7 @@ import {
   PROJECT_STATUS_WHY_MAX,
   agentManagerRole,
   isAssistantChannel,
+  type OrchestrationEvent,
   type OrchestrationCommand,
   type OrchestrationReadModel,
   type OrchestrationThread,
@@ -226,31 +225,6 @@ function rowVersion(status: ProjectStatus | undefined) {
     status?.decision?.openedAt,
     ...(status?.questions ?? []).map((q) => q.openedAt),
   );
-}
-
-// The fork releases successive patches. Bind that plan on entry only. Never
-// infer a target for an existing, unversioned deployment during a sweep.
-export function plannedRelease(version: string) {
-  const parts = /^(\d+\.\d+\.)(\d+)$/.exec(version);
-  if (!parts || !Number.isSafeInteger(Number(parts[2]) + 1)) return;
-  return parts[1] + String(Number(parts[2]) + 1);
-}
-
-/** True when `version` includes `target`. An unreadable version never does. */
-export function includesRelease(version: string, target: string) {
-  return (
-    /^\d+\.\d+\.\d+$/.test(target) &&
-    parseSemver(version) !== null &&
-    compareSemverVersions(version, target) >= 0
-  );
-}
-
-/** Work finished after its automatic target went live ships in the next release instead. */
-function releaseWhenDone(status: ProjectStatus | undefined) {
-  const target = status?.deployVersion;
-  return target && !status.deployVersionExplicit && includesRelease(packageJson.version, target)
-    ? (plannedRelease(packageJson.version) ?? target)
-    : target;
 }
 
 function hasDeployOutcomes(outcomes: ProjectStatus["outcomes"]) {
@@ -505,22 +479,17 @@ export function applyStatusUpsert(input: {
   const doneAt =
     state === "done" ? (stored?.state === "done" ? statusKindSince(stored) : now) : undefined;
   const pinned = change.pinned ?? stored?.pinned;
-  const entering =
-    nextDeploy && (!stored?.nextDeploy || (stored.state === "done" && state !== "done"));
+  // Only the coordinator names a release. Older servers filled in this app's own
+  // next version on every board, so a target they stored is dropped. Reopened
+  // work no longer ships in the release it was finished for.
+  const reopened = stored?.state === "done" && state !== "done";
   const deployVersion = nextDeploy
     ? (change.deployVersion ??
-      (entering
-        ? plannedRelease(packageJson.version)
-        : state === "done" && stored?.state !== "done"
-          ? releaseWhenDone(stored)
-          : stored?.deployVersion))
+      (stored?.deployVersionExplicit && !reopened ? stored.deployVersion : undefined))
     : undefined;
-  const deployVersionExplicit =
-    nextDeploy &&
-    (change.deployVersion !== undefined || (!entering && stored?.deployVersionExplicit));
   const next: ProjectStatus = {
     ...(deployVersion ? { deployVersion } : {}),
-    ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
+    ...(deployVersion ? { deployVersionExplicit: true } : {}),
     ...(questions ? { questions } : {}),
     ...(nextDeploy !== undefined ? { nextDeploy } : {}),
     ...(outcomes ? { outcomes } : {}),
@@ -590,6 +559,9 @@ function statusEvent(
       aggregateId: command.projectId,
       occurredAt: command.createdAt,
       commandId: command.commandId,
+      ...(command.type === "project.status.set" && command.actorThreadId && !command.remoteActor
+        ? { metadata: { statusAuthor: command.actorThreadId } }
+        : {}),
     }),
     (base): PlannedOrchestrationEvent => ({
       ...base,
@@ -597,7 +569,7 @@ function statusEvent(
       payload: {
         projectId: command.projectId,
         statusId,
-        status: update?.actor === "status-model" ? status : status && syncQuestion(status),
+        status: status && syncQuestion(status),
         ...(update ? { update } : {}),
       },
     }),
@@ -664,53 +636,38 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
     actor.deletedAt === null &&
     actor.archivedAt === null &&
     actor.settledAt == null;
-  const model = command.actor === "status-model";
-  const owner = !model && local && agentManagerRole(project, actor) === "coordinator";
+  const owner = local && agentManagerRole(project, actor) === "coordinator";
   const statuses = project.assistant.statuses ?? [];
   const { change } = command;
   const stored = statuses.find((status) => status.id === change.id);
+  if (
+    command.expectedRevision !== undefined &&
+    command.expectedRevision !== (stored?.updatedAt ?? null)
+  )
+    return yield* invariant(
+      command.type,
+      "This workstream changed since you read it. Read it again with cp_status_list, then save if your update still holds.",
+    );
   if (!owner && change.kind === "upsert" && change.deployVersion !== undefined)
     return yield* invariant(
       command.type,
       "Only the owning coordinator can set a deployment version.",
     );
   if (!owner) {
-    // A history entry must not advance the revision or change an outstanding request.
     const action = stored && statusKindOf(stored) === "your-move";
-    if (
-      model &&
-      stored &&
-      (action ||
-        stored.questions?.some((q) => !q.answeredAt) ||
-        (stored.decision && !stored.decision.answeredAt)) &&
-      command.actorThreadId === undefined &&
-      command.remoteActor === undefined &&
-      command.expectedRevision === stored.updatedAt &&
-      change.kind === "upsert" &&
-      change.update !== undefined &&
-      validStatusUpdate(change.update) &&
-      Object.keys(change).every((key) => key === "kind" || key === "id" || key === "update")
-    ) {
-      return yield* statusEvent(command, stored.id, stored, {
-        actor: "status-model",
-        at: command.createdAt,
-        text: change.update,
-      });
-    }
     // Check the current row before removal or a change of kind can discard it.
     if (
       stored?.questions?.some((question) => !question.answeredAt) ||
-      (stored?.decision !== undefined && (!model || !stored.decision.answeredAt)) ||
-      (stored?.kind === "decide" && (!model || !stored.decision?.answeredAt)) ||
+      stored?.decision !== undefined ||
+      stored?.kind === "decide" ||
       requestsStatusDecision(change)
     ) {
       return yield* invariant(command.type, STATUS_DECISION_OWNER_ONLY);
     }
     if (
-      !model &&
-      (change.kind === "upsert"
+      change.kind === "upsert"
         ? change.nextDeploy !== undefined || change.outcomes !== undefined
-        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined)
+        : stored?.nextDeploy !== undefined || stored?.outcomes !== undefined
     ) {
       return yield* invariant(
         command.type,
@@ -740,30 +697,7 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       command.remoteActor.threadId === command.actorThreadId &&
       actor === undefined &&
       project.assistant.scope !== "global";
-    if (model) {
-      if (command.expectedRevision !== (stored?.updatedAt ?? null))
-        return yield* invariant(command.type, "The workstream changed during this update.");
-      const allowed = new Set([
-        "kind",
-        "id",
-        "title",
-        "summary",
-        "update",
-        "statusKind",
-        "waitingOn",
-        "signal",
-      ]);
-      if (
-        command.actorThreadId !== undefined ||
-        command.remoteActor ||
-        change.kind !== "upsert" ||
-        Object.keys(change).some((key) => !allowed.has(key))
-      )
-        return yield* invariant(
-          command.type,
-          "The status model cannot change outcomes or other coordinator fields.",
-        );
-    } else if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
+    if (!command.actorThreadId || (!assistant && !remoteAssistant)) {
       return yield* invariant(
         command.type,
         "Only the Project's coordinator or the user's Assistant can write Status.",
@@ -794,16 +728,16 @@ export const decideStatusSet = Effect.fn("decideStatusSet")(function* (
       ? {
           text,
           at: command.createdAt,
-          actor: model ? "status-model" : owner ? "coordinator" : "assistant",
+          actor: owner ? "coordinator" : "assistant",
         }
       : undefined,
   );
 });
 
-/** Undefined keeps the row, null expires by age, a version requires fresh fleet evidence. */
+/** Undefined keeps the row, null expires by age. Next deploy rows stay: only their coordinator knows what shipped. */
 export function statusExpiry(status: ProjectStatus, now: number) {
-  if (status.state !== "done" || status.scheduleId || status.dismissedAt) return undefined;
-  if (status.nextDeploy) return status.deployVersion;
+  if (status.state !== "done" || status.scheduleId || status.dismissedAt || status.nextDeploy)
+    return undefined;
   return now - Date.parse(statusKindSince(status)) >= 86_400_000 ? null : undefined;
 }
 
@@ -842,9 +776,7 @@ export const decideStatusDismiss = Effect.fn("decideStatusDismiss")(function* (
       {
         actor: "status-model",
         at: command.createdAt,
-        text: command.deployVersion
-          ? "Cleared after the release was running on every machine."
-          : "Cleared 24 hours after completion.",
+        text: "Cleared 24 hours after completion.",
       },
     );
   }
@@ -1124,11 +1056,16 @@ export function withoutLapsedOptIns(
   });
 }
 
-/** The marker with one record written (in place, or appended) or removed (`null`). */
+/** Rewording by the retired status model and hiding on a timer are not edits a writer must have read. */
+const isAutomaticStatusEvent = (commandId: string | null) =>
+  /^status-(?:model|expire):/.test(commandId ?? "");
+
+/** The marker with one record written (in place, or appended) or removed (`null`) by `event`. */
 export function withStatus(
   assistant: ProjectAssistant,
   statusId: string,
   status: ProjectStatus | null,
+  event: Pick<OrchestrationEvent, "eventId" | "commandId">,
 ): ProjectAssistant {
   const stored = assistant.statuses ?? [];
   const normalized = status && withStatusKind(status);
@@ -1138,7 +1075,12 @@ export function withStatus(
       : stored.some((entry) => entry.id === statusId)
         ? stored.map((entry) => (entry.id === statusId ? normalized : entry))
         : [...stored, normalized];
-  const { statuses: _statuses, ...marker } = assistant;
+  const { statuses: _statuses, statusEvents, ...marker } = assistant;
+  const { [statusId]: prior, ...events } = statusEvents ?? {};
+  if (normalized !== null) {
+    const edit = isAutomaticStatusEvent(event.commandId) ? prior?.edit : event.eventId;
+    events[statusId] = { last: event.eventId, ...(edit ? { edit } : {}) };
+  }
   const removedStatusVersion =
     normalized === null
       ? latestVersion(
@@ -1149,6 +1091,7 @@ export function withStatus(
   return {
     ...marker,
     ...(removedStatusVersion ? { removedStatusVersion } : {}),
+    ...(Object.keys(events).length ? { statusEvents: events } : {}),
     ...(next.length ? { statuses: next } : {}),
   };
 }
@@ -1180,17 +1123,10 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
     if (status.updatedAt !== command.version || marker.retiredAt != null)
       return yield* invariant(command.type, "Refresh the workstream before moving it.");
     const { deployVersion, deployVersionExplicit, ...rest } = status;
-    const planned =
-      command.action === "next-deploy" ? plannedRelease(packageJson.version) : undefined;
     const target =
-      command.action === "next-deploy" && status.nextDeploy
-        ? {
-            ...(deployVersion ? { deployVersion } : {}),
-            ...(deployVersionExplicit ? { deployVersionExplicit } : {}),
-          }
-        : planned
-          ? { deployVersion: planned }
-          : {};
+      command.action === "next-deploy" && status.nextDeploy && deployVersionExplicit
+        ? { ...(deployVersion ? { deployVersion } : {}), deployVersionExplicit }
+        : {};
     return yield* statusEvent(command, status.id, {
       ...rest,
       ...target,
@@ -1201,7 +1137,6 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "undo-done") {
     if (statusKindOf(status) !== "done" || status.userDoneFrom !== command.version)
       return yield* invariant(command.type, "This workstream changed after you marked it done.");
-    // Undo keeps the target. Marking it done again moves a target that has since shipped.
     const { doneAt: _done, userDoneFrom: _from, taskId: _task, ...rest } = status;
     return yield* statusEvent(command, status.id, {
       ...rest,
@@ -1229,10 +1164,8 @@ export const decideStatusAction = Effect.fn("decideStatusAction")(function* (
   if (command.action === "task-added" && !status.taskId) {
     return yield* invariant(command.type, "Reserve the task before marking it added.");
   }
-  const deployVersion = releaseWhenDone(status);
   return yield* statusEvent(command, status.id, {
     ...status,
-    ...(deployVersion ? { deployVersion } : {}),
     ...(command.action === "done"
       ? { userDoneFrom: command.version }
       : { taskAddedFrom: command.version }),

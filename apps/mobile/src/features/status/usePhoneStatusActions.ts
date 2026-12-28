@@ -1,8 +1,7 @@
 import { squashAtomCommandFailure, type AtomCommandResult } from "@cp/client-runtime/state/runtime";
 import type { ProjectStatus } from "@cp/contracts";
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 import { useEnvironmentPresentation } from "../../state/presentation";
-import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import type { AssistantFeedTimeline } from "../projects/useAssistantThreadView";
@@ -27,18 +26,6 @@ export function usePhoneStatusActions(
   const history = useAtomCommand(serverEnvironment.statusHistory, quiet);
   const move = useAtomCommand(serverEnvironment.statusMove, quiet);
   const answer = useAtomCommand(serverEnvironment.statusSubmit, quiet);
-  const live = useEnvironmentQuery(
-    supported && project
-      ? serverEnvironment.statusUpdating({
-          environmentId: project.environmentId,
-          input: { projectId: project.id },
-        })
-      : null,
-  );
-  const updating = useMemo(
-    () => new Set(supported && !live.error ? live.data?.ids : []),
-    [supported, live.data, live.error],
-  );
   const environmentId = project?.environmentId;
   const projectId = project?.id;
   const coordinatorThreadId = project?.assistant?.coordinatorThreadId;
@@ -87,7 +74,6 @@ export function usePhoneStatusActions(
         }
       : {}),
     legacyHost: host?.capabilities.statusCard === true ? null : { label, online },
-    updating,
     history: read,
     async move(status, nextDeploy) {
       const input = target(status);

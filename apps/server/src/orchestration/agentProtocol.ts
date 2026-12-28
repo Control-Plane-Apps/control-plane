@@ -20,7 +20,11 @@ export const resumeAssignment = "Continue the existing assignment within its ori
 // selects a bounded payload, never an agent-written instruction or a new scope.
 export const followUpPattern =
   /^(?:capacity-ready|review-ready|verification-ready|missing-field:[a-zA-Z_][a-zA-Z0-9_]{0,63})$/;
-const observationPrefix = resumeAssignment + "\nReported observation (verify independently): ";
+export const observationLine = "\nReported observation (verify independently): ";
+const observationPrefix = resumeAssignment + observationLine;
+/** Whether a message ends with the observation that every `followUp` carries. */
+export const hasObservation = (message: string) =>
+  followUpPattern.test(message.split(observationLine).at(-1)!);
 export const followUpMessage = (observation: string) => observationPrefix + observation;
 export const isFollowUp = (message: string) =>
   message.startsWith(observationPrefix) &&
@@ -44,6 +48,9 @@ export const AGENT_PEER_PAIR_BUDGET = DEFAULT_PEER_MESSAGE_LIMITS.perSender;
 export const AGENT_RESULT_CAP_BYTES = 16_384;
 /** How long a sent message counts as a queued start. Mirrors ThreadSettlementPolicy. */
 export const AGENT_QUEUED_START_GRACE_MS = 120_000;
+
+/** A request that a provider put into a turn that ran before it. The activity names that turn. */
+export const REQUEST_JOINED_KIND = "agent-request.joined";
 
 /** Both local and linked creates use this first-message ID for destination admission. */
 export const AGENT_FIRST_MESSAGE_PREFIX = "cp-agent-message:";
@@ -97,6 +104,19 @@ export function agentSendId(targetThreadId: string, uuid: string): string {
   return `${AGENT_SEND_MESSAGE_PREFIX}${targetThreadId}:${uuid}`;
 }
 
+/** Message id of what the reach link reports to a thread about a message it sent. */
+export function deliveryReportId(threadId: string, sendId: string): string {
+  return agentSendId(threadId, `${DELIVERY_REPORT}${sendId}`);
+}
+const DELIVERY_REPORT = "reach-report:";
+
+/** Message id of a report about messages that were not delivered, from here or a linked agent. */
+export const isUndeliveredReport = (messageId: string) =>
+  messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) && /:undelivered(:|$)/.test(messageId);
+/** Whether a message is Control Plane's own word on what became of an earlier one. */
+export const isDeliveryReport = (messageId: string, threadId: string) =>
+  messageId.startsWith(deliveryReportId(threadId, "")) || isUndeliveredReport(messageId);
+
 /**
  * Message id of a `cp_agent_message` from `senderThreadId`. It sits in the
  * held-send namespace, so a busy recipient starts it like a held send.
@@ -107,6 +127,22 @@ export function agentPeerMessageId(
   uuid: string,
 ): string {
   return agentSendId(targetThreadId, `peer:${senderThreadId}:${uuid}`);
+}
+
+/**
+ * Message id of an automatic notice about `senderThreadId`. It is delivered like a held
+ * send. Control Plane writes it, so no agent's message budget pays for it or restarts.
+ */
+export function agentNoticeId(
+  targetThreadId: string,
+  senderThreadId: string,
+  about: string,
+): string {
+  return agentSendId(targetThreadId, `notice:${senderThreadId}:${about}`);
+}
+
+export function isAgentNoticeId(id: string): boolean {
+  return id.startsWith(AGENT_SEND_MESSAGE_PREFIX) && id.includes(":notice:");
 }
 
 /** Command id and activity id of the coordinator's heads-up about a peer message. */
@@ -170,3 +206,7 @@ export function capUtf8(text: string, maxBytes: number, marker: string): string 
   while (cut > 0 && ((bytes[cut] ?? 0) & 0xc0) === 0x80) cut -= 1;
   return `${bytes.subarray(0, cut).toString("utf8")}${marker}`;
 }
+
+/** What a result says about a turn that a restart cut off and nothing went on with. */
+export const CUT_OFF_BY_RESTART =
+  "a restart of Control Plane cut it off. Any text below is only what it had written so far.";

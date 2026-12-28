@@ -1,5 +1,6 @@
 import { answerReceipts } from "../orchestration/quietStatus.ts";
 import * as Legacy from "./status139.fixture.ts";
+import * as Release149 from "./status149.fixture.ts";
 import { readStatusUpdates } from "../orchestration/statusUpdates.ts";
 import { TestClock } from "effect/testing";
 import {
@@ -461,14 +462,13 @@ describe("ReachHost", () => {
           const trusted = {
             ...write,
             commandId: cid(),
-            actor: "status-model",
-            expectedRevision: null,
+            actorThreadId: ACME_COORD,
           } as const;
           for (const command of [
             { ...write, commandId: cid() },
-            { ...trusted, commandId: cid(), actorThreadId: ACME_COORD },
+            { ...write, commandId: cid(), actorThreadId: ThreadId.make("nobody") },
             {
-              ...trusted,
+              ...write,
               commandId: cid(),
               remoteActor: { ...MINI, threadId: ThreadId.make("mini-assistant") },
             },
@@ -484,7 +484,7 @@ describe("ReachHost", () => {
           yield* dispatch(decode(encoded));
           expect(yield* read).toMatchObject({
             board: [{ id: "identity", summary: "Ready" }],
-            history: { updates: [{ actor: "status-model", text: "Ready" }] },
+            history: { updates: [{ actor: "coordinator", text: "Ready" }] },
           });
         }),
       ),
@@ -533,6 +533,58 @@ describe("ReachHost", () => {
     ),
   );
 
+  it.effect("serves lines and history to a linked 0.0.149 Assistant and takes its writes", () =>
+    run(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(AT));
+        yield* dispatch({
+          type: "project.status.set",
+          commandId: cid(),
+          projectId: ACME,
+          actorThreadId: ACME_COORD,
+          createdAt: AT,
+          change: { kind: "upsert", id: "work", title: "Work", summary: "Started" },
+        });
+        // A line the retired model wrote before the update stays in the history.
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE projection_status_latest SET actor='status-model'`;
+        yield* sql`UPDATE projection_status_updates SET actor='status-model'`;
+        const input = Release149.decodeWrite({
+          id: "work",
+          kind: "in-progress",
+          summary: "Checked",
+          clarification: "Only a hint for the model",
+        });
+        expect(input.clarification).toBeDefined();
+        expect(
+          yield* call(
+            "status.setNonDecision",
+            { projectId: ACME, note: false, input },
+            Legacy.StatusSetResult,
+          ),
+        ).toMatchObject({ ok: true, value: { status: { summary: "Checked" } } });
+        const listed = yield* call("status.list", { projectId: ACME }, Schema.Unknown);
+        expect(listed).toMatchObject({ ok: true, value: { statuses: [{ summary: "Checked" }] } });
+        expect(JSON.stringify(listed)).not.toContain("Only a hint");
+        expect(
+          yield* call(
+            "status.history",
+            { environmentId: SELF, projectId: ACME, statusId: "work", limit: 4 },
+            Release149.StatusHistoryResult,
+          ),
+        ).toEqual({
+          ok: true,
+          value: {
+            updates: [
+              { text: "Checked", actor: "assistant", at: AT },
+              { text: "Started", actor: "status-model", at: AT },
+            ],
+          },
+        });
+      }),
+    ),
+  );
+
   it.effect("round trips new work through the 0.0.139 client and linked server", () =>
     run(
       Effect.gen(function* () {
@@ -561,8 +613,7 @@ describe("ReachHost", () => {
           type: "project.status.set",
           commandId: cid(),
           projectId: ACME,
-          actor: "status-model",
-          expectedRevision: AT,
+          actorThreadId: ACME_COORD,
           createdAt: AT,
           change: {
             kind: "upsert",
@@ -613,7 +664,7 @@ describe("ReachHost", () => {
         if (!first.ok) return;
         expect(first.value.updates).toEqual([
           { text: "Checked", actor: "assistant", at: AT },
-          { text: update, actor: "status-model", at: AT },
+          { text: update, actor: "coordinator", at: AT },
         ]);
         expect(first.value.before).toBeDefined();
         expect(yield* page(first.value.before)).toEqual({
@@ -864,17 +915,6 @@ describe("ReachHost", () => {
             return project.assistant!.statuses![0]!;
           });
           const row = yield* read;
-          const update = "The review finished.";
-          yield* dispatch({
-            type: "project.status.set",
-            commandId: cid(),
-            projectId: ACME,
-            actor: "status-model",
-            expectedRevision: row.updatedAt,
-            createdAt: AT,
-            change: { kind: "upsert", id: "ship", update },
-          });
-          expect(yield* read).toEqual(row);
           const answers = row
             .questions!.slice(0, 2)
             .map(({ openedAt }) => ({ openedAt, response: "Yes" }));
@@ -941,7 +981,7 @@ describe("ReachHost", () => {
           expect((yield* read).nextDeploy).toBe(true);
           expect(yield* call("status.history", target, Schema.Unknown)).toMatchObject({
             ok: true,
-            value: { updates: [{ text: update, actor: "status-model" }, { text: "Waiting" }] },
+            value: { updates: [{ text: "Waiting" }] },
           });
           const sql = yield* SqlClient.SqlClient;
           expect(yield* makeAgentPushQueries(sql).hasHeldDelivery(ACME_COORD)).toBe(true);
@@ -1638,6 +1678,7 @@ describe("ReachHost", () => {
         expect(refused).toMatchObject({
           ok: false,
           unsent: true,
+          retry: true,
           error: expect.stringMatching(/Mac mini.*nothing was sent/),
         });
         // Nothing was spent, so the same request goes through once it answers.
@@ -1661,12 +1702,92 @@ describe("ReachHost", () => {
             receiver: SELF,
           },
         ]);
-        // The same id again, even with the same op and input, is refused without asking.
-        const again = yield* call("thread.send", input, ThreadSendResult, MINI, "replay123");
-        expect(again).toEqual({ ok: false, error: "This request was already used." });
         // The confirmation never reuses a recent "offline" verdict for the caller.
         expect(scripted.calls.findLast((entry) => entry.op === "confirm")?.fresh).toBe(true);
-        expect(confirmsAsked).toHaveLength(1);
+        // The same message again gets its outcome, and still only for the machine that sent it.
+        const messages = Effect.flatMap(ProjectionThreadMessageRepository, (repository) =>
+          repository.listByThreadId({ threadId: ACME_COORD }),
+        );
+        const sent = (yield* messages).length;
+        expect(yield* call("thread.send", input, ThreadSendResult, MINI, "replay123")).toEqual(
+          first,
+        );
+        expect(confirmsAsked).toHaveLength(2);
+        confirms = false;
+        expect(
+          yield* call("thread.send", input, ThreadSendResult, MINI, "replay123"),
+        ).toMatchObject({ ok: false });
+        confirms = true;
+        // Another message under the same id is refused.
+        const other = { ...input, message: "something else" };
+        expect(yield* call("thread.send", other, ThreadSendResult, MINI, "replay123")).toEqual({
+          ok: false,
+          error: "This request was already used for something else.",
+        });
+        expect(yield* messages).toHaveLength(sent);
+        // Every other write keeps accepting an id once, without asking again.
+        const asked = confirmsAsked.length;
+        const status = { projectId: ACME, input: {}, note: false };
+        yield* call("status.setNonDecision", status, Schema.Unknown, MINI, "replay456");
+        expect(
+          yield* call("status.setNonDecision", status, Schema.Unknown, MINI, "replay456"),
+        ).toEqual({ ok: false, error: "This request was already used." });
+        expect(confirmsAsked).toHaveLength(asked + 1);
+      }),
+    ),
+  );
+
+  it.effect("remembers a message across a restart, and never runs one that was withdrawn", () =>
+    run(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const input = { threadId: ACME_COORD, message: "hi" };
+        const send = (requestId: string, message = input) =>
+          Effect.gen(function* () {
+            // A new host has no memory of the last one: only the database is left.
+            const host = yield* makeReachHost;
+            return yield* host.handle(
+              {
+                op: "thread.send",
+                requestId,
+                caller: { ...MINI, threadId: "mini-assistant", threadTitle: "Assistant" },
+                input: message,
+              },
+              { subject: "agent-machine:env-mini" },
+            );
+          });
+        const outcomeOf = (requestId: string, close = false) =>
+          call(
+            "outcome",
+            { requestId, op: "thread.send", inputHash: reachInputHash(input), close },
+            Schema.Unknown,
+          ).pipe(Effect.map((answer) => (answer.ok ? answer.value : answer)));
+        const messages = Effect.flatMap(ProjectionThreadMessageRepository, (repository) =>
+          repository.listByThreadId({ threadId: ACME_COORD }),
+        );
+        const before = (yield* messages).length;
+
+        const first = yield* send("restart1");
+        expect(first.ok).toBe(true);
+        expect(yield* send("restart1")).toEqual(first);
+        expect(yield* outcomeOf("restart1")).toEqual({ state: "done", response: first });
+        expect(yield* messages).toHaveLength(before + 1);
+
+        // It was delivered, but the server stopped before it noted the outcome.
+        yield* sql`UPDATE orchestration_command_receipts
+          SET status = 'running', error = json_remove(error, '$.response')
+          WHERE command_id = 'cp-reach:env-mini:restart1'`;
+        expect(yield* outcomeOf("restart1")).toEqual({ state: "interrupted" });
+        expect((yield* send("restart1")).ok).toBe(true);
+        expect(yield* messages).toHaveLength(before + 1);
+
+        // Asking changes nothing; closing keeps a late copy from ever running.
+        expect(yield* outcomeOf("late1234")).toEqual({ state: "unknown" });
+        expect(yield* outcomeOf("late1234", true)).toEqual({ state: "unknown" });
+        expect(yield* send("late1234")).toMatchObject({ ok: false, unsent: true });
+        expect(yield* messages).toHaveLength(before + 1);
+        confirms = false;
+        expect(yield* outcomeOf("restart1")).toMatchObject({ ok: false });
       }),
     ),
   );

@@ -35,6 +35,7 @@ import * as Schema from "effect/Schema";
 import * as Predicate from "effect/Predicate";
 
 import { isPeerDelivery } from "./agentPeers.ts";
+import { isAgentNoticeId } from "./agentProtocol.ts";
 import { toProjectorDecodeError, type OrchestrationProjectorDecodeError } from "./Errors.ts";
 import {
   MessageSentPayloadSchema,
@@ -135,7 +136,8 @@ function retainCommandThreadMessages(
     if (
       message.role === "user" &&
       !isPeerDelivery(message.id) &&
-      !isAgentPushMessageId(message.id)
+      !isAgentPushMessageId(message.id) &&
+      !isAgentNoticeId(message.id)
     ) {
       lastReleaseIndex = index;
       break;
@@ -734,7 +736,7 @@ function reduceOrchestrationEvent(
             ...basePatch,
             project: {
               ...project,
-              assistant: withStatus(project.assistant, payload.statusId, payload.status),
+              assistant: withStatus(project.assistant, payload.statusId, payload.status, event),
             },
           };
         }),

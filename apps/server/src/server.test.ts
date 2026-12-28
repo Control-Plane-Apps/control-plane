@@ -1,4 +1,5 @@
 import * as Legacy from "./reach/status139.fixture.ts";
+import * as Release149 from "./reach/status149.fixture.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -7470,6 +7471,55 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
       const persisted = yield* fs.readFileString(path.join(workspaceDir, "nested", "created.txt"));
       assert.equal(persisted, "written-by-rpc");
     }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect("keeps a 0.0.149 client's settings and Status calls working", () =>
+    Effect.gen(function* () {
+      const serverSettings = yield* ServerSettings.ServerSettingsService;
+      yield* buildAppUnderTest({ layers: { serverSettings } });
+      const wsUrl = yield* getWsServerUrl("/ws");
+      const messages: Array<string> = [];
+      yield* RpcClient.make(Release149.ClientRpcs).pipe(
+        Effect.flatMap((client) =>
+          Effect.gen(function* () {
+            // The setting is gone from the wire. The client falls back to its own default.
+            const before = yield* client["server.getSettings"]({});
+            assert.strictEqual(before.statusModelSelection, null);
+            for (const statusModelSelection of [
+              { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-luna" },
+              null,
+            ]) {
+              const on = statusModelSelection !== null;
+              const saved = yield* client["server.updateSettings"]({
+                patch: {
+                  statusModelSelection,
+                  enableAgentBrowserAccess: on,
+                  projectSettingsOverrides: {
+                    [defaultProjectId]: { statusModelSelection, defaultAutoPull: on },
+                  },
+                },
+              });
+              assert.strictEqual(saved.statusModelSelection, null);
+              assert.strictEqual(saved.enableAgentBrowserAccess, on);
+              assert.deepStrictEqual(saved.projectSettingsOverrides, {
+                [defaultProjectId]: { defaultAutoPull: on },
+              });
+              assert.deepStrictEqual(yield* client["server.getSettings"]({}), saved);
+            }
+            const updating = yield* client
+              .subscribeStatusUpdating({ projectId: defaultProjectId })
+              .pipe(Stream.runHead);
+            assert.deepStrictEqual(Option.getOrThrow(updating), { ids: [] });
+          }),
+        ),
+        Effect.provide(wsRpcProtocolLayer(wsUrl, (message) => messages.push(message))),
+      );
+      assert.isAbove(messages.length, 0);
+      assert.notInclude(messages.join(), "statusModelSelection");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.merge(NodeHttpServer.layerTest, ServerSettings.layerTest())),
+    ),
   );
 
   it.effect(

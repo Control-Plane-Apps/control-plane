@@ -2,6 +2,7 @@ import * as NodeUtil from "node:util";
 import {
   MessageId,
   ThreadId,
+  OrchestrationEventMetadata,
   ProjectId,
   type ProjectStatus,
   type RemoteAgentRecord,
@@ -23,6 +24,7 @@ import { isActiveManager, remotePhase, managerReport } from "../agentMachines/re
 import { resultBatch } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import type { AgentLineageShape } from "./agentLineage.ts";
 import { noticeHandoff, recoveryPrefix } from "./handoffRecovery.ts";
+import { requestsStatusDecision } from "./statusDecider.ts";
 import { openStatusesForAgent } from "./statusFreshness.ts";
 import {
   AGENT_DELIVERY_START_PREFIX,
@@ -71,8 +73,105 @@ function matchesReportingChild(child: RemoteAgentRecord, manager: RemoteAgentRec
   );
 }
 
+/** Verified, but in a turn an agent's work started rather than the user. */
+const AGENT_RESULT = { agentResult: true } as const;
+
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeStatusAssignment = Schema.decodeUnknownSync(
+  OrchestrationEventMetadata.fields.statusAssignment.schema,
+);
 const decodeStoredJson = (json: string) => decodeJson(json).pipe(Effect.orDie);
+
+/**
+ * How many of a board's newest Status events one save may read when the row has
+ * no recorded event. Rows are recorded as they are written, so this only bounds
+ * new rows, first links and rows last written by an older version.
+ */
+const STATUS_EVENT_WINDOW = 500;
+
+/** The oldest event in that window, or 0 when it holds the board's whole history. */
+const statusWindowStart = (sql: SqlClient.SqlClient, projectId: ProjectId) =>
+  sql<{ sequence: number }>`SELECT sequence FROM orchestration_events
+    WHERE aggregate_kind='project' AND stream_id=${projectId}
+      AND event_type='project.status-updated'
+    ORDER BY sequence DESC LIMIT 1 OFFSET ${STATUS_EVENT_WINDOW}`.pipe(
+    Effect.map(([row]) => (row ? row.sequence + 1 : 0)),
+  );
+
+/**
+ * The stored event a board records for a row. Undefined when nothing is recorded
+ * or the event is gone, as after an older version or a move wrote the board.
+ */
+const recordedStatusEvent = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  projectId: ProjectId,
+  statusId: string,
+  which: "last" | "edit",
+) {
+  const eventId = model.projects.find((p) => p.id === projectId)?.assistant?.statusEvents?.[
+    statusId
+  ]?.[which];
+  if (!eventId) return undefined;
+  const [event] = yield* sql<StatusEventRow>`SELECT ${statusEventColumns(sql)}
+    FROM orchestration_events WHERE event_id=${eventId} AND +aggregate_kind='project'
+      AND +stream_id=${projectId} AND event_type='project.status-updated'
+      AND json_extract(payload_json,'$.statusId')=${statusId}`;
+  return event;
+});
+
+interface StatusEventRow {
+  readonly sequence: number;
+  readonly commandId: string | null;
+  readonly occurredAt: string;
+  readonly author: string | null;
+  readonly actor: string | null;
+  readonly assignment: string | null;
+  /** `updatedAt` of the row this event stored, or null when it removed the row. */
+  readonly revision: string | null;
+}
+const statusEventColumns = (sql: SqlClient.SqlClient) => sql`sequence, command_id AS "commandId",
+  occurred_at AS "occurredAt", json_extract(metadata_json,'$.statusAuthor') AS author,
+  json_extract(payload_json,'$.update.actor') AS actor,
+  json_extract(metadata_json,'$.statusAssignment') AS assignment,
+  json_extract(payload_json,'$.status.updatedAt') AS revision`;
+
+/**
+ * An event found by searching, if it stored the row as the board has it now. A
+ * Project move that is rolled back returns the board with edits made on the
+ * other machine, which left no event here, beside the events from before it.
+ */
+const ifCurrent = (
+  model: OrchestrationReadModel,
+  projectId: ProjectId,
+  statusId: string,
+  found: StatusEventRow | undefined,
+) => {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  const row = board?.statuses?.find((s) => s.id === statusId);
+  return found && row && found.revision === row.updatedAt ? found : undefined;
+};
+
+/**
+ * The newest revision of a row by anyone. Only a row without a recorded one is
+ * searched for, back to `from`, and only an event that matches the board counts.
+ */
+const newestRevision = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  projectId: ProjectId,
+  statusId: string,
+  from = 0,
+) {
+  const recorded = yield* recordedStatusEvent(sql, model, projectId, statusId, "last");
+  if (recorded) return recorded;
+  const [found] = yield* sql<StatusEventRow>`SELECT ${statusEventColumns(sql)}
+    FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=${projectId}
+      AND event_type='project.status-updated' AND sequence>=${from}
+      AND json_extract(payload_json,'$.statusId')=${statusId}
+    ORDER BY sequence DESC LIMIT 1`;
+  return ifCurrent(model, projectId, statusId, found);
+});
 
 const assignmentOf = (record: RemoteAgentRecord, coordinator: ThreadId, assignment: string) => ({
   coordinator,
@@ -134,12 +233,25 @@ export const statusAssignmentAtWrite = Effect.fnUntraced(function* (
     return;
   const assignment = manager.firstMessageId;
   if (request.messageId !== assignment && !managerReport(manager, request.messageId)) return;
+  const from = yield* statusWindowStart(sql, projectId);
   const prior = yield* sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='project'
-    AND stream_id=${projectId} AND event_type='project.status-updated'
+    AND stream_id=${projectId} AND event_type='project.status-updated' AND sequence>=${from}
     AND (json_extract(metadata_json,'$.statusAssignment.manager')=${manager.threadId}
       OR EXISTS (SELECT 1 FROM json_each(payload_json,'$.status.agents') WHERE value=${manager.threadId}))
-    LIMIT 1`;
-  if (!prior.length) return assignmentOf(manager, actorThreadId, assignment);
+    ORDER BY sequence DESC LIMIT 1`;
+  if (prior.length) return;
+  // Nothing before the manager existed can link it. Unless the window reaches back
+  // that far, an earlier link may be out of sight, so record no evidence. Only this
+  // server stamps an author, so only those rows carry its own clock.
+  if (from > 0) {
+    const [older] = yield* sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='project'
+      AND stream_id=${projectId} AND event_type='project.status-updated' AND sequence>=${from}
+      AND occurred_at<${manager.createdAt}
+      AND json_type(metadata_json,'$.statusAuthor') IS NOT NULL
+      ORDER BY sequence LIMIT 1`;
+    if (!older) return;
+  }
+  return assignmentOf(manager, actorThreadId, assignment);
 });
 
 // A write verified against the manager's result keeps the assignment only
@@ -203,8 +315,10 @@ const serverNotice = (sql: SqlClient.SqlClient) => sql`
       OR (m.message_id GLOB 'cp-send:*:task-handoff:*' AND m.source_json IS NULL
         AND json_type(original.payload_json,'$.source') IS NULL)))
   AND (request.command_id=${AGENT_DELIVERY_START_PREFIX} || m.message_id
-    -- Compaction reissues a start it held. A notice that already ran cannot return.
-    OR (request.command_id GLOB 'server:after-compaction:*'
+    -- Compaction reissues a start it held, and a restart one that was never sent.
+    -- A notice that already ran cannot return.
+    OR ((request.command_id GLOB 'server:after-compaction:*'
+        OR request.command_id GLOB 'cp-resend:*')
       AND EXISTS (SELECT 1 FROM orchestration_events held
         WHERE +held.aggregate_kind='thread' AND held.stream_id=m.thread_id
           AND held.event_type='thread.turn-start-requested' AND held.sequence<request.sequence
@@ -281,19 +395,242 @@ const permitsHandoffWrite = Effect.fnUntraced(function* (
   // A thread link alone cannot distinguish concurrent assignments.
   const [row, extra] = exact.length ? exact : openStatusesForAgent(board.statuses, handoff.target);
   if (!row || extra || row.id !== change.id || row.decision) return refused;
+  const recorded = yield* recordedStatusEvent(sql, model, projectId, row.id, "last");
+  // The retired status model only reworded progress. Its edits are still stored.
+  const revision = recorded?.commandId?.startsWith("status-model:") ? undefined : recorded;
   const [current] = yield* sql`SELECT 1 FROM orchestration_events notice
     WHERE notice.aggregate_kind='thread' AND notice.stream_id=${coordinator}
       AND notice.event_type='thread.message-sent' AND notice.command_id=${notice}
-      AND notice.sequence > (SELECT max(sequence) FROM orchestration_events
+      AND notice.sequence > coalesce(${revision?.sequence ?? null},
+        (SELECT sequence FROM orchestration_events
         WHERE aggregate_kind='project' AND stream_id=${projectId}
           AND event_type='project.status-updated'
-          AND json_extract(payload_json,'$.statusId')=${row.id})`;
-  return current ? true : refused;
+          AND command_id NOT GLOB 'status-model:*'
+          AND json_extract(payload_json,'$.statusId')=${row.id}
+        ORDER BY sequence DESC LIMIT 1))`;
+  return current ? AGENT_RESULT : refused;
+});
+
+type StatusSetCommand = Extract<OrchestrationCommand, { type: "project.status.set" }>;
+
+const ROUTINE_KINDS: ReadonlySet<string> = new Set(["in-progress", "waiting", "queued", "done"]);
+
+/** The owning coordinator reporting on work. Questions, answers and user actions are not routine. */
+function isRoutineCoordinatorWrite(model: OrchestrationReadModel, command: StatusSetCommand) {
+  const { actorThreadId, change } = command;
+  const board = model.projects.find((p) => p.id === command.projectId)?.assistant;
+  if (
+    !actorThreadId ||
+    command.remoteActor ||
+    board?.coordinatorThreadId !== actorThreadId ||
+    board.archivedAt ||
+    board.retiredAt
+  )
+    return false;
+  const row = board.statuses?.find((s) => s.id === change.id);
+  if (
+    row &&
+    (row.decision ||
+      row.questions?.some((q) => !q.answeredAt) ||
+      !ROUTINE_KINDS.has(statusKindOf(row)))
+  )
+    return false;
+  return (
+    change.kind === "remove" ||
+    (!requestsStatusDecision(change) &&
+      change.state !== "needs-you" &&
+      change.action === undefined &&
+      change.url === undefined &&
+      (change.statusKind === undefined || ROUTINE_KINDS.has(change.statusKind)))
+  );
+}
+
+const finishes = (change: StatusSetCommand["change"]) =>
+  change.kind === "remove" || change.statusKind === "done" || change.state === "done";
+
+/**
+ * Why a routine line cannot be saved in this turn, or undefined. The message
+ * that started the turn may have waited behind newer edits, or be a replay, so
+ * its text must not overwrite a row changed since it arrived, except by this
+ * turn's own writes. A coordinator that has read the newer row passes its
+ * revision instead, which the decider compares.
+ */
+const refusesRoutineWrite = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { actorThreadId, projectId, change, expectedRevision }: StatusSetCommand,
+) {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  const row = board?.statuses?.find((s) => s.id === change.id);
+  if (row?.userDoneFrom || row?.taskAddedFrom)
+    return "The user marked this row done or added it to Tasks. Leave it as it is unless they ask for a change." as const;
+  const turn = model.threads.find((t) => t.id === actorThreadId)?.session?.activeTurnId ?? null;
+  // An append stores its message under the message's own id, or under the id a
+  // managed send names in it, and a start that brings its message shares its
+  // command id. The unary + looks them up by command id, since walking the thread
+  // reads every message in it. A message an earlier turn already ran is a replay,
+  // and its own start cannot date it.
+  const [start] = yield* sql<{ sequence: number; message: number | null; stopped: number }>`
+    SELECT start.sequence,
+      coalesce((SELECT min(sequence) FROM orchestration_events
+        WHERE +aggregate_kind='thread' AND stream_id=${actorThreadId}
+          AND event_type='thread.message-sent' AND command_id IN (start.message_id,
+            substr(start.message_id, instr(start.message_id,'managed-v2:') + 11))
+          AND json_extract(payload_json,'$.messageId')=start.message_id),
+        (SELECT min(sequence) FROM orchestration_events
+        WHERE +aggregate_kind='thread' AND stream_id=${actorThreadId}
+          AND event_type='thread.message-sent' AND command_id=start.command_id
+          AND NOT EXISTS (SELECT 1 FROM projection_turns ran
+            WHERE ran.thread_id=${actorThreadId} AND ran.pending_message_id=start.message_id
+              AND ran.turn_id IS NOT NULL AND ran.turn_id IS NOT ${turn}))) AS message,
+      EXISTS (SELECT 1 FROM orchestration_events stop
+        WHERE stop.aggregate_kind='thread' AND stop.stream_id=${actorThreadId}
+          AND stop.sequence > start.sequence AND stop.event_type IN
+            ('thread.session-stop-requested','thread.turn-interrupt-requested')) AS stopped
+    FROM (SELECT sequence, command_id, json_extract(payload_json,'$.messageId') AS message_id
+      FROM orchestration_events
+      WHERE aggregate_kind='thread' AND stream_id=${actorThreadId}
+        AND event_type='thread.turn-start-requested'
+        AND (${turn} IS NULL OR json_extract(payload_json,'$.messageId')=(
+          SELECT pending_message_id FROM projection_turns
+          WHERE thread_id=${actorThreadId} AND turn_id=${turn}))
+      ORDER BY sequence DESC LIMIT 1) start`;
+  if (start?.stopped)
+    return "This turn was stopped, so it can no longer change the board." as const;
+  const from = yield* statusWindowStart(sql, projectId);
+  const newestEdit = (since: number) =>
+    sql<StatusEventRow>`SELECT ${statusEventColumns(sql)}
+    FROM orchestration_events WHERE aggregate_kind='project' AND stream_id=${projectId}
+      AND event_type='project.status-updated' AND sequence>=${since}
+      AND json_extract(payload_json,'$.statusId')=${change.id}
+      AND command_id NOT GLOB 'status-model:*' AND command_id NOT GLOB 'status-expire:*'
+    ORDER BY sequence DESC LIMIT 1`.pipe(Effect.map(([event]) => event));
+  // The newest edit decides: this turn could only write over an earlier one after
+  // reading it. Without a known message or start, every edit counts as newer.
+  const arrived = start?.message ?? 0;
+  const changedSince = (edit: StatusEventRow) =>
+    edit.sequence > arrived &&
+    !(start && edit.sequence > start.sequence && edit.author === actorThreadId);
+  if (!row) {
+    const edit = yield* newestEdit(Math.max(from, arrived + 1));
+    if (edit && changedSince(edit))
+      return "This row was removed after the message that started this turn arrived. Use a new id if the work still needs a row." as const;
+    return edit || from <= arrived + 1
+      ? undefined
+      : ("Too much changed on this board since the message that started this turn arrived to tell whether this row was removed. Save it in your next turn." as const);
+  }
+  if (expectedRevision === undefined) {
+    const edit =
+      (yield* recordedStatusEvent(sql, model, projectId, change.id, "edit")) ??
+      ifCurrent(model, projectId, change.id, yield* newestEdit(from));
+    // Events from before authors were recorded name the coordinator only with
+    // their text. An edit that cannot be found is never taken for its own.
+    const own =
+      edit && (edit.author ? edit.author === actorThreadId : edit.actor === "coordinator");
+    if (!edit || !own || changedSince(edit))
+      return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
+  }
+  // Checking a row off keeps its revision, so a matching one cannot show it.
+  if (row.dismissedAt && !finishes(change)) {
+    const last = yield* recordedStatusEvent(sql, model, projectId, change.id, "last");
+    const [hidden] =
+      last?.commandId?.startsWith("status-expire:") && last.occurredAt === row.dismissedAt
+        ? [{ expired: 1 }]
+        : yield* sql<{ expired: number }>`
+      SELECT command_id GLOB 'status-expire:*' AS expired FROM orchestration_events
+      WHERE aggregate_kind='project' AND stream_id=${projectId}
+        AND event_type='project.status-updated' AND sequence>=${from}
+        AND json_extract(payload_json,'$.statusId')=${change.id}
+        AND json_extract(payload_json,'$.status.dismissedAt')=${row.dismissedAt}
+        -- Later edits keep the mark. Only hiding the row happened at that time.
+        AND occurred_at=${row.dismissedAt}
+      ORDER BY sequence DESC LIMIT 1`;
+    if (!hidden?.expired)
+      return "The user checked this row off. Leave it hidden unless they ask for it." as const;
+  }
+  // An agent's result is not proof its assigned work was accepted.
+  if (
+    row.agents?.length &&
+    finishes(change) &&
+    (change.kind === "remove" || row.state !== "done")
+  ) {
+    const open = yield* Effect.forEach(
+      row.agents,
+      (agent) => sql<{ open: number }>`
+        SELECT q.receipt_state!='verified' AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r
+          WHERE r.request_id=q.request_id AND r.scope_version=q.scope_version
+            AND r.revision=q.receipt_revision AND r.state='not-needed') AS open
+        FROM manager_phases q WHERE q.project_id=${projectId} AND q.receipt_state IS NOT NULL
+          AND (q.manager_id=${agent} OR q.next_worker_id=${agent})
+        ORDER BY q.rowid DESC LIMIT 1`,
+    );
+    if (open.some(([phase]) => phase?.open))
+      return "An agent linked to this row has an assignment that is not verified. Record it as verified or not-needed with cp_agent_receipt first, or unlink the agent if this row is other work." as const;
+  }
+  return undefined;
+});
+
+/**
+ * Whether this turn may write the row. A turn the user started may write
+ * anything its coordinator can. In a turn an agent started, the coordinator
+ * still saves routine lines on its own board, while a question or a user
+ * action needs the verified result behind it.
+ */
+export const permitsStatusWrite = Effect.fn("permitsStatusWrite")(function* (
+  ...args: Parameters<typeof permitsResultStatusWrite>
+) {
+  const [sql, model, command] = args;
+  const verified = yield* permitsResultStatusWrite(...args).pipe(
+    Effect.orElseSucceed(
+      () =>
+        "Could not read delivery or linked machine evidence. Check connectivity before retrying." as const,
+    ),
+  );
+  const routine = isRoutineCoordinatorWrite(model, command);
+  const agentResult = typeof verified === "object";
+  if (!routine && !agentResult) return verified;
+  if (verified === true) {
+    const held = yield* heldStatusAssignment(sql, model, command);
+    return held ? Effect.succeed(held) : true;
+  }
+  // Even a verified result can be older than what the user did to the row.
+  const refused = yield* refusesRoutineWrite(sql, model, command);
+  if (refused) return refused;
+  // A verified result also renews its assignment on the new revision.
+  const renews = typeof verified === "object" && !("agentResult" in verified) ? verified : null;
+  if (!routine) return renews ?? true;
+  const held = yield* heldStatusAssignment(sql, model, command);
+  if (!renews) return held ? Effect.succeed(held) : true;
+  return renews.pipe(
+    Effect.orElseSucceed(() => false as const),
+    Effect.map((assignment) => assignment || held),
+  );
+});
+
+/**
+ * The assignment on the row's newest revision, if this write keeps its manager
+ * linked. Every routine save by the coordinator carries it, whoever started the
+ * turn. That spends no result and earns none: the manager must report after this
+ * revision. An edit by anyone else stores a revision without one.
+ */
+const heldStatusAssignment = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  model: OrchestrationReadModel,
+  { projectId, change }: StatusSetCommand,
+) {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  const row = board?.statuses?.find((s) => s.id === change.id);
+  if (!row?.agents?.length || change.kind !== "upsert") return undefined;
+  const from = yield* statusWindowStart(sql, projectId);
+  const newest = yield* newestRevision(sql, model, projectId, row.id, from);
+  if (!newest?.assignment) return undefined;
+  const held = decodeStatusAssignment(yield* decodeStoredJson(newest.assignment));
+  return carriedStatusAssignment(held, { ...row, agents: change.agents ?? row.agents });
 });
 
 // Run inside serialized command processing. Appended results may still be
 // waiting behind a different turn, so a message alone cannot identify the actor's task.
-export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
+const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function* (
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
   command: Extract<OrchestrationCommand, { type: "project.status.set" }>,
@@ -301,7 +638,7 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
   lineage: AgentLineageShape,
   peer: Pick<AgentMachinesShape, "thread" | "shell"> | undefined,
 ) {
-  if (command.remoteActor || command.actor === "status-model") return true;
+  if (command.remoteActor) return true;
   if (!command.actorThreadId) return false;
   const { actorThreadId, projectId, change } = command;
   const latestStart = (threadId: string, messageId?: string) => sql<{
@@ -536,24 +873,28 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
             inFlight: null,
             lastPhase: "completed",
             lastActivityAt: live.lastActivityAt,
+            // Set in the same write that sees the turn end.
+            ...(live.availableSince ? { availableSince: live.availableSince } : {}),
           }))
       )
         return false;
       if (childId) {
         // managerReport proved the request. Resolve its queued activity to check
         // the recorded placement, including replacement children with the same ID.
-        const queued = yield* sql<{
+        const receipt = live.resultReceipts?.find(
+          (push) =>
+            `cp-remote-send:${sender}:result:${encodeURIComponent(push)}` === binding.requestId,
+        );
+        // The unary + finds it by command id, not by reading the thread's activities.
+        const [report, other] = yield* sql<{
           push: string;
         }>`SELECT command_id AS push FROM orchestration_events
-          WHERE aggregate_kind='thread' AND stream_id=${actorThreadId} AND sequence<${start.sequence}
+          WHERE +aggregate_kind='thread' AND stream_id=${actorThreadId} AND sequence<${start.sequence}
+          AND command_id=${receipt ?? null}
           AND event_type='thread.activity-appended'
           AND json_extract(payload_json,'$.activity.kind')='agent-results.queued'
           AND json_extract(payload_json,'$.activity.payload.managerThreadId')=${sender}
           AND json_extract(payload_json,'$.activity.payload.agentThreadId')=${childId}`;
-        const [report, other] = queued.filter(
-          ({ push }) =>
-            `cp-remote-send:${sender}:result:${encodeURIComponent(push)}` === binding.requestId,
-        );
         if (!report || other) return false;
         const prior = live.resultPlacements?.[report.push];
         const local = model.threads.find((t) => t.id === childId);
@@ -577,15 +918,15 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
         )
           return false;
       }
+      const newest = yield* newestRevision(sql, model, projectId, row.id);
+      if (!newest) return false;
       const rows = yield* sql<{
         original: string;
         assignment: string | null;
       }>`SELECT json_extract(delivery.payload_json,'$.source') AS original,
         json_extract(revision.metadata_json,'$.statusAssignment') AS assignment
         FROM orchestration_events delivery
-        JOIN orchestration_events revision ON revision.sequence=(SELECT MAX(sequence) FROM orchestration_events
-          WHERE aggregate_kind='project' AND stream_id=${projectId} AND event_type='project.status-updated'
-          AND json_extract(payload_json,'$.statusId')=${row.id})
+        JOIN orchestration_events revision ON revision.sequence=${newest.sequence}
         JOIN orchestration_events start ON start.sequence=${start.sequence}
         JOIN orchestration_command_receipts receipt ON receipt.command_id=start.command_id
           AND receipt.result_sequence=start.sequence AND receipt.status='accepted'
@@ -604,7 +945,8 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
           AND (start.command_id=${agentDeliveryStartId(start.messageId)}
             OR (start.command_id=${agentDeliveryRetryId(start.messageId)}
               AND EXISTS (SELECT 1 FROM orchestration_command_receipts initial
-                JOIN orchestration_events failure ON failure.stream_id=a.thread_id
+                JOIN orchestration_events failure ON failure.aggregate_kind='thread'
+                  AND failure.stream_id=a.thread_id
                   AND failure.event_type='thread.activity-appended'
                   AND json_extract(failure.payload_json,'$.activity.kind')='provider.turn.start.failed'
                   AND json_extract(failure.payload_json,'$.activity.payload.requestId')=delivery.command_id
@@ -644,6 +986,11 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
     worker.latestTurn?.state !== "completed"
   )
     return false;
+  // A turn a restart cut off still reads as completed, but its result says it failed.
+  const [cutOff] = yield* sql`SELECT 1 FROM provider_restart_attempts
+    WHERE thread_id=${sender} AND thread_created_at=${worker.createdAt}
+      AND previous_turn=${worker.latestTurn.turnId}`;
+  if (cutOff) return false;
   const [request] = yield* latestStart(sender);
   if (!request || agentPushId(sender, request.messageId) !== start.messageId) return false;
   // A returned turn can predate a scope change even when the board was untouched.
@@ -677,12 +1024,6 @@ export const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(fu
 
   // Compare durable revisions, including changes before append, same-clock
   // edits, removal and recreation. A missing history cannot prove a match.
-  const [revision] = yield* sql<{ sequence: number }>`
-    SELECT sequence FROM orchestration_events
-    WHERE aggregate_kind = 'project' AND stream_id = ${projectId}
-      AND event_type = 'project.status-updated'
-      AND json_extract(payload_json, '$.statusId') = ${row.id}
-    ORDER BY sequence DESC LIMIT 1
-  `;
-  return revision !== undefined && revision.sequence < latest.sequence;
+  const revision = yield* newestRevision(sql, model, projectId, row.id);
+  return revision !== undefined && revision.sequence < latest.sequence && AGENT_RESULT;
 });
