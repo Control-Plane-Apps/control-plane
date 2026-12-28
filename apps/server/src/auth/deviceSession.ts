@@ -34,7 +34,7 @@ export const DEVICE_SESSION_RENEW_INTERVAL = Duration.days(1);
 export const DEVICE_SESSION_GRACE = Duration.days(DEVICE_SESSION_GRACE_DAYS);
 
 /** Subjects of the pairing links people open on a device: a normal one and the startup one. */
-const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([
+export const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([
   "one-time-token",
   "administrative-bootstrap",
 ]);

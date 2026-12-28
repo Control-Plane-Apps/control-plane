@@ -34,6 +34,16 @@ const layer = SessionStore.layer.pipe(
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-device-renewal-test-" })),
 );
 
+/** Everything a store needs, so a test can start several on one database, as restarts do. */
+const databaseLayer = Layer.mergeAll(
+  SqlitePersistenceMemory,
+  ServerSecretStore.layer,
+  environmentLayer,
+).pipe(
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "cp-device-renewal-test-" })),
+);
+const startServer = SessionStore.SessionStore.pipe(Effect.provide(Layer.fresh(SessionStore.layer)));
+
 type IssueInput = NonNullable<Parameters<SessionStore.SessionStore["Service"]["issue"]>[0]>;
 
 /** What a phone gets when it exchanges a normal pairing link. */
@@ -175,6 +185,83 @@ it.layer(NodeServices.layer)("SessionStore device renewal", (it) => {
       yield* Fiber.join(socket);
       expect(yield* store.listActive()).toEqual([]);
     }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("a ticket does not carry a browser renewed by 0.0.149 past day 30", () =>
+    Effect.gen(function* () {
+      const old = yield* startServer;
+      const browser = yield* pairPhone({ method: "browser-session-cookie" }).pipe(
+        Effect.provideService(SessionStore.SessionStore, old),
+      );
+      yield* renewedByOldVersion(browser, 20);
+      yield* TestClock.adjust(Duration.millis(days(30) - Duration.toMillis("1 minute")));
+
+      const store = yield* startServer;
+      const ticket = yield* store.issueWebSocketToken(browser.sessionId);
+      expect((yield* store.verifyWebSocketToken(ticket.token)).sessionId).toBe(browser.sessionId);
+      const socket = yield* store.holdDeviceSession(browser.sessionId).pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.minutes(1));
+      // The ticket itself is good for four more minutes.
+      const refused = yield* Effect.flip(store.verifyWebSocketToken(ticket.token));
+      expect(refused._tag).toBe("WebSocketSessionExpiredError");
+      expect(yield* store.listActive()).toEqual([]);
+      yield* TestClock.adjust(Duration.minutes(1));
+      expect(socket.pollUnsafe()).toBeDefined();
+      yield* Fiber.interrupt(socket);
+    }).pipe(Effect.provide(databaseLayer)),
+  );
+
+  it.effect("starting up shortens only browsers renewed by 0.0.149, and only once", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const old = yield* startServer;
+      const pair = (input?: IssueInput) =>
+        pairPhone(input).pipe(Effect.provideService(SessionStore.SessionStore, old));
+      const rows = sql<{ readonly sessionId: string; readonly expiresAt: string }>`
+        SELECT session_id AS "sessionId", expires_at AS "expiresAt", subject, scopes, method,
+          issued_at AS "issuedAt", revoked_at AS "revokedAt"
+        FROM auth_sessions ORDER BY session_id
+      `;
+      const cookie = { method: "browser-session-cookie" } as const;
+      const renewed = [
+        yield* pair(cookie),
+        yield* pair({ ...cookie, subject: "administrative-bootstrap" }),
+      ];
+      const revoked = yield* pair(cookie);
+      const untouched = [
+        revoked,
+        yield* pair(),
+        yield* pair({ client: { deviceType: "desktop" } }),
+        yield* pair({ subject: "agent-machine:env-macbook" }),
+        yield* pair({ ...cookie, subject: "agent-machine-link" }),
+        yield* pair({ ...cookie, subject: "reusable-dev-token" }),
+        yield* pair({ ...cookie, subject: "cli-issued-session" }),
+        yield* pair({ ...cookie, subject: "desktop-bootstrap" }),
+        yield* pair({ ...cookie, client: { deviceType: "bot" } }),
+        yield* pair({ method: "dpop-access-token", proofKeyThumbprint: "key" }),
+      ];
+      for (const session of [...renewed, ...untouched]) yield* renewedByOldVersion(session, 20);
+      yield* old.revoke(revoked.sessionId);
+      // These already end on time or sooner, so nothing may move them later.
+      yield* pair(cookie);
+      yield* pair({ ...cookie, ttl: Duration.days(3) });
+
+      const before = yield* rows;
+      const store = yield* startServer;
+      const after = yield* rows;
+      const limits = new Map<string, string>(
+        renewed.map((session) => [session.sessionId, DateTime.formatIso(session.expiresAt)]),
+      );
+      expect(after).toEqual(
+        before.map((row) => ({ ...row, expiresAt: limits.get(row.sessionId) ?? row.expiresAt })),
+      );
+      expect(after).not.toEqual(before);
+      yield* startServer;
+      expect(yield* rows).toEqual(after);
+
+      const refused = yield* Effect.flip(store.verify(revoked.token));
+      expect(refused._tag).toBe("SessionTokenRevokedError");
+    }).pipe(Effect.provide(databaseLayer)),
   );
 
   it.effect("a browser's open socket does not renew it and closes when it expires", () =>

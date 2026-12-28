@@ -40,6 +40,7 @@ import {
   DEVICE_SESSION_GRACE,
   DEVICE_SESSION_IDLE_LIMIT,
   DEVICE_SESSION_RENEW_INTERVAL,
+  DEVICE_SUBJECTS,
   isDeviceSession,
   renewsWithUse,
 } from "./deviceSession.ts";
@@ -581,6 +582,28 @@ export const make = Effect.gen(function* () {
         ),
       );
   }
+
+  // 0.0.149 renewed browsers for 180 days, which would keep their open sockets and their
+  // place in the list past day 30. This only ever shortens, and requests check the signed
+  // expiry anyway, so a failed write must not stop the server.
+  const browserExpiryLimit = sql`strftime(
+    '%Y-%m-%dT%H:%M:%fZ', issued_at, ${`+${Duration.toSeconds(DEFAULT_SESSION_TTL)} seconds`}
+  )`;
+  yield* sql`
+    UPDATE auth_sessions
+    SET expires_at = ${browserExpiryLimit}
+    WHERE method = 'browser-session-cookie'
+      AND ${sql.in("subject", Array.from(DEVICE_SUBJECTS))}
+      AND client_device_type <> 'bot'
+      AND revoked_at IS NULL
+      AND expires_at > ${browserExpiryLimit}
+  `.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Failed to shorten browser sessions renewed by an older version.").pipe(
+        Effect.annotateLogs({ cause }),
+      ),
+    ),
+  );
 
   const emitUpsert = (clientSession: AuthClientSession) =>
     PubSub.publish(changesPubSub, {
