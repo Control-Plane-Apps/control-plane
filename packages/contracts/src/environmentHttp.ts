@@ -71,6 +71,12 @@ const OptionalBearerHeaders = Schema.Struct({
   dpop: Schema.optionalKey(Schema.String),
 });
 
+/**
+ * A home sends it with a turn start that it looks up later if it gets no answer. Older homes
+ * never send it, and older servers ignore it. It grants nothing.
+ */
+export const LOOKS_UP_START_HEADER = "x-cp-looks-up-start";
+
 const OptionalDpopProofHeaders = Schema.Struct({
   dpop: Schema.optionalKey(Schema.String),
 });
@@ -742,7 +748,10 @@ export class EnvironmentOrchestrationHttpApi extends HttpApiGroup.make("orchestr
   )
   .add(
     HttpApiEndpoint.post("dispatch", "/api/orchestration/dispatch", {
-      headers: OptionalBearerHeaders,
+      headers: Schema.Struct({
+        ...OptionalBearerHeaders.fields,
+        [LOOKS_UP_START_HEADER]: Schema.optionalKey(Schema.String),
+      }),
       payload: ClientOrchestrationCommand,
       success: DispatchResult,
       error: EnvironmentOrchestrationDispatchErrors,

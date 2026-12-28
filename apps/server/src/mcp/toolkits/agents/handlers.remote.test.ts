@@ -37,6 +37,7 @@ import {
   RemoteAgentError,
   RemoteAgents,
   RemoteAgentsLive,
+  remoteSettlementBlocked,
 } from "../../../agentMachines/RemoteAgents.ts";
 import {
   RemoteAgentStore,
@@ -1675,11 +1676,15 @@ describe("linked settlement authority", () => {
       expect(h.peer.commands.slice(1)).toMatchObject([
         { type: "thread.session.stop", threadId: "queued" },
       ]);
-      expect(yield* h.records).toEqual(
-        settled.map((record) =>
+      const after = yield* h.records;
+      expect(after.find((record) => record.threadId === "queued")?.queuedSends).toMatchObject([
+        { messageId: "q", superseded: true, failure: { notice: "q" } },
+      ]);
+      const others = (records: typeof after) =>
+        records.map((record) =>
           record.threadId === "queued" ? { ...record, stoppingAt: null, queuedSends: [] } : record,
-        ),
-      );
+        );
+      expect(others(after)).toEqual(others(settled));
       expect(h.peer.threads.get("approval")?.hasPendingApprovals).toBe(true);
       expect(h.commands).toEqual([]);
     }),
@@ -1723,7 +1728,12 @@ describe("linked settlement authority", () => {
       const stopped = yield* h.stop({ agent: "remote-1" });
       expect(stopped).toMatchObject({ stopped: true, archived: false });
       expect(types(h.peer.commands)).toEqual(["thread.session.stop"]);
-      expect((yield* h.records)[0]?.queuedSends).toEqual([]);
+      // Its sender is still to be told, and that does not keep the agent from being settled.
+      const [left] = yield* h.records;
+      expect(left?.queuedSends).toMatchObject([
+        { messageId: "q", superseded: true, failure: { notice: "q" } },
+      ]);
+      expect(remoteSettlementBlocked(left!)).toBe(false);
     }),
   );
 });

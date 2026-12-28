@@ -1,6 +1,6 @@
-import { fleetOnRelease } from "./StatusDeadlineReactor.ts";
 import { withStatusPlacements } from "../agentMachines/statusPlacements.ts";
 import {
+  EventId,
   CommandId,
   EnvironmentId,
   isStatusProgress,
@@ -18,7 +18,6 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import {
   applyStatusUpsert,
-  plannedRelease,
   statusExpiry,
   decideStatusSet,
   statusReplyEvents,
@@ -117,6 +116,7 @@ it.effect(
         { coordinatorThreadId: threadId, statuses: [status] },
         status.id,
         payload.status,
+        { eventId: EventId.make("answered"), commandId: null },
       );
       const partial = marker.statuses![0]!;
       expect(partial.decision?.question).toBe("Archive?");
@@ -327,7 +327,7 @@ it.effect("allows only attributed history on open questions and legacy user acti
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("keeps scheduled, already hidden and unversioned deploy rows, using doneAt across edits", () => {
+it("keeps scheduled, already hidden and Next deploy rows, using doneAt across edits", () => {
   const done = {
     ...create(),
     kindSince: undefined,
@@ -344,20 +344,13 @@ it("keeps scheduled, already hidden and unversioned deploy rows, using doneAt ac
     { scheduleId: "daily" },
     { dismissedAt: now },
     { nextDeploy: true },
+    { nextDeploy: true, deployVersion: "0.0.1" },
     { state: "working" as const },
   ])
     expect(statusExpiry({ ...done, ...patch }, time)).toBeUndefined();
 });
 
-it("accepts a version at or above the target and blocks older, offline or unknown machines", () => {
-  expect(fleetOnRelease("0.0.142", ["0.0.142", "0.0.143", "0.1.0"])).toBe(true);
-  expect(fleetOnRelease("0.0.99", ["0.0.142"])).toBe(true);
-  for (const version of [null, "", "unknown", "0.0.99", "0.0.141", "0.0.142-beta.1"])
-    expect(fleetOnRelease("0.0.142", ["0.0.142", version])).toBe(false);
-  expect(fleetOnRelease("unknown", ["0.0.142"])).toBe(false);
-});
-
-it("uses a planned release only on entry, retains its target and never binds legacy updates", () => {
+it("keeps only the release the coordinator names and drops one an older server filled in", () => {
   const outcomes = ["Search works", "Tested", "In the build"].map((label) => ({
     label,
     complete: false,
@@ -384,15 +377,14 @@ it("uses a planned release only on entry, retains its target and never binds leg
   expect(
     write([], { ...row, statusKind: "in-progress", nextDeploy: false, outcomes: research }),
   ).toMatchObject({ nextDeploy: false, outcomes: research });
-  expect(planned.deployVersion).toMatch(/^\d+\.\d+\.\d+$/);
-  expect(plannedRelease("2.3.9")).toBe("2.3.10");
-  expect(plannedRelease("unknown")).toBeUndefined();
+  expect(planned.deployVersion).toBeUndefined();
   const assigned = write([planned], { ...row, deployVersion: "4.2.1", statusKind: "done" });
   expect(write([assigned], { ...row, statusKind: "done" }).deployVersion).toBe("4.2.1");
-  expect(write([assigned], { ...row, statusKind: "in-progress" }).deployVersion).not.toBe("4.2.1");
-  const { deployVersion: _, ...legacy } = assigned;
-  expect(write([legacy], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();
+  // Reopened work must be given its next release.
+  expect(write([assigned], { ...row, statusKind: "in-progress" }).deployVersion).toBeUndefined();
   expect(write([assigned], { ...row, nextDeploy: false }).deployVersion).toBeUndefined();
+  const { deployVersionExplicit: _, ...defaulted } = assigned;
+  expect(write([defaulted], { ...row, statusKind: "done" }).deployVersion).toBeUndefined();
 });
 
 it("keeps a queued manager in progress while a linked child runs", () => {
@@ -438,4 +430,25 @@ it("filters old diagnostics on both card surfaces without losing authored progre
   expect(
     statusDisplayUpdates(status, [{ text: "Receipt received.", at: now, actor: "coordinator" }]),
   ).toEqual([{ text: status.summary, at: status.updatedAt }]);
+});
+
+it("records each row's newest event and newest edit until the row is removed", () => {
+  const status = create();
+  const write = (eventId: string, command: string, removed = false) =>
+    [
+      removed ? null : status,
+      { eventId: EventId.make(eventId), commandId: CommandId.make(command) },
+    ] as const;
+  let marker = withStatus(
+    { coordinatorThreadId: threadId },
+    "ship",
+    ...write("e1", "mcp-status:1"),
+  );
+  marker = withStatus(marker, "ship", ...write("e2", "status-model:ship"));
+  marker = withStatus(marker, "ship", ...write("e3", "status-expire:ship"));
+  // Automatic writes are newer events, but nothing a writer must have read.
+  expect(marker.statusEvents).toEqual({ ship: { last: "e3", edit: "e1" } });
+  marker = withStatus(marker, "ship", ...write("e4", "user"));
+  expect(marker.statusEvents).toEqual({ ship: { last: "e4", edit: "e4" } });
+  expect(withStatus(marker, "ship", ...write("e5", "remove", true)).statusEvents).toBeUndefined();
 });

@@ -47,6 +47,7 @@ import {
   NUDGE_INTERVAL_MS,
   nudgeDue,
 } from "../quietThreads/coordinatorNudge.ts";
+import { shownQuestion } from "./answerMarks.ts";
 import { currentHandoffs } from "./handoffRecovery.ts";
 import { AgentCompletionReactor } from "./AgentCompletionReactor.ts";
 import {
@@ -534,7 +535,7 @@ export const layer = Layer.effect(
                 ...(source.threadId ? { threadId: source.threadId } : {}),
                 action: "Reported",
                 messageId,
-                result: text.slice(0, 240),
+                result: shownQuestion(messageId, text).slice(0, 240),
               });
             } else if (
               source?.kind !== "agent" &&

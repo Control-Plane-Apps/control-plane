@@ -142,6 +142,17 @@ describe("quiet coordinator timeline", () => {
     expect(quietTimeline(undefined, messages, internal).work).toBe(internal);
     expect(quietTimeline(state, messages, internal, true).work).toEqual(internal);
   });
+  it("shows the user that their own message was not delivered, unlike an agent's", () => {
+    const row = (kind: string) => ({
+      ...work[0]!,
+      id: kind,
+      tone: "error" as const,
+      sourceActivityKind: kind,
+    });
+    const own = [row("user-message.undelivered"), row("user-message.waiting")];
+    const result = quietTimeline(state, messages, [row("agent-send.waiting"), ...own]);
+    expect(result.work).toEqual(own);
+  });
   it("never rebuilds Assistant reports or automated commands", () => {
     const result = quietTimeline(state, messages, work, true);
     expect(result.hidden).toEqual([]);

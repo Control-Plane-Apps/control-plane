@@ -6,13 +6,15 @@ import {
 } from "../agentMachines/linkToken.ts";
 import { Reach } from "../reach/Reach.ts";
 import { linkedCreationTime } from "./linkedCreation.ts";
-import { AGENT_FIRST_MESSAGE_PREFIX } from "./agentProtocol.ts";
+import { AGENT_FIRST_MESSAGE_PREFIX, CUT_OFF_BY_RESTART } from "./agentProtocol.ts";
 import { AgentAdmission, inspectAdmission } from "../agentMachines/admission.ts";
 import {
+  LOOKS_UP_START_HEADER,
   type AgentWorkloadEstimate,
   type RemoteManagerIdentity,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  type EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
   EnvironmentTurnRefusedError,
   EnvironmentCapacityDeferredError,
@@ -20,6 +22,7 @@ import {
   isGuardedHandoffCommand,
   type ClientOrchestrationCommand,
   type OrchestrationCommand,
+  type ThreadId,
   MAX_PEER_MESSAGES,
 } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
@@ -31,6 +34,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as HttpEffect from "effect/unstable/http/HttpEffect";
 import * as HttpServerResponse from "effect/unstable/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { OrchestrationCommandReceiptRepository } from "../persistence/Services/OrchestrationCommandReceipts.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -58,6 +62,8 @@ import {
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import { OrchestrationEngineService } from "./Services/OrchestrationEngine.ts";
 import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
+import { cutOffTurns, lastResumeAttempt } from "./projectQuestions.ts";
+import { markAnswered, mayBeReportedByHome } from "./waitingStarts.ts";
 
 function withHttpAgentMessageSource(command: OrchestrationCommand): OrchestrationCommand {
   if (command.type !== "thread.turn.start" || command.message.source !== undefined) {
@@ -85,6 +91,20 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
     const admission = Option.getOrNull(yield* Effect.serviceOption(AgentAdmission));
     const admittedLaunches = yield* Semaphore.make(1);
     const reach = yield* Reach;
+    const sql = yield* SqlClient.SqlClient;
+    // The routes are built before the server resumes the turns a restart cut off.
+    const earlierAttempts = yield* lastResumeAttempt(sql).pipe(Effect.orDie);
+    /** Only a linked home reads these. Everything else sees the turns as they are stored. */
+    const cutOffFor = (
+      principal: EnvironmentAuthenticatedPrincipal["Service"],
+      reason: Parameters<typeof failEnvironmentInternal>[0],
+      threadId?: ThreadId,
+    ) =>
+      principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes])
+        ? cutOffTurns(sql, earlierAttempts, threadId).pipe(
+            Effect.catch((cause) => failEnvironmentInternal(reason, cause)),
+          )
+        : Effect.succeed([]);
     const providers = yield* ProviderRegistry;
     const turns = yield* ProjectionTurnRepository;
     const receipts = yield* OrchestrationCommandReceiptRepository;
@@ -98,6 +118,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
       estimate?: AgentWorkloadEstimate,
       remoteManager?: RemoteManagerIdentity,
       launchMeasured?: true,
+      looksUp?: string,
     ) {
       yield* annotateEnvironmentRequest(endpoint);
       const principal = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
@@ -142,12 +163,21 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         normalized.type === "thread.create" && createdAt !== undefined
           ? { ...normalized, createdAt }
           : normalized;
+      const linked =
+        principal.method === "bearer-access-token" && isLinkTokenScopes([...principal.scopes]);
+      const unanswered =
+        endpoint === "dispatch" &&
+        linked &&
+        looksUp !== "1" &&
+        normalizedCommand.type === "thread.turn.start" &&
+        mayBeReportedByHome(normalizedCommand.threadId, normalizedCommand.message.messageId)
+          ? normalizedCommand
+          : null;
       const holder =
         (endpoint === "agentStart" ||
           endpoint === "estimatedAgentStart" ||
           endpoint === "admittedAgentLaunchTurn") &&
-        principal.method === "bearer-access-token" &&
-        isLinkTokenScopes([...principal.scopes])
+        linked
           ? linkSubjectHolder(principal.subject)
           : null;
       const options =
@@ -161,7 +191,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             ? { remoteManager }
             : estimate
               ? { agentEstimate: estimate }
-              : undefined;
+              : unanswered
+                ? { unansweredStart: true as const }
+                : undefined;
       const result = yield* orchestrationEngine.dispatch(normalizedCommand, options).pipe(
         Effect.tapError(() => cleanupFailedUploadedAttachments(payload, normalizedCommand)),
         Effect.catch((cause) =>
@@ -178,7 +210,9 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
             }
             if (
               ((normalizedCommand.type === "thread.turn.start" &&
-                isPeerDelivery(normalizedCommand.message.messageId)) ||
+                // Any linked send: its home must know that a repeat cannot work.
+                (isPeerDelivery(normalizedCommand.message.messageId) ||
+                  normalizedCommand.message.messageId.startsWith("cp-remote-send:"))) ||
                 (endpoint === "agentLifecycle" &&
                   "agentLifecycle" in normalizedCommand &&
                   normalizedCommand.agentLifecycle)) &&
@@ -212,6 +246,13 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         projectCloneTracker,
         normalizedCommand,
       );
+      if (unanswered) {
+        // Before the answer, so a start whose home got one always runs. If the home hung up
+        // or this process dies earlier, the start stays unanswered.
+        yield* markAnswered(sql, unanswered.threadId, unanswered.message.messageId).pipe(
+          Effect.catch((cause) => failEnvironmentInternal("orchestration_dispatch_failed", cause)),
+        );
+      }
       return result;
     });
     return handlers
@@ -449,10 +490,36 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "shellSnapshot",
         Effect.fn("environment.orchestration.shellSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          // A home ends a request on its turn's state, and one that a restart cut off can
+          // look completed. A home sees it as running while this server still resumes it,
+          // and as failed when nothing goes on with it. `threadSnapshot` has to agree.
+          const cutOff = yield* cutOffFor(principal, "orchestration_snapshot_failed");
           return yield* projectionSnapshotQuery.getShellSnapshot().pipe(
             Effect.map((snapshot) => ({
               ...snapshot,
+              threads: cutOff.length
+                ? snapshot.threads.map((thread) => {
+                    const turn = thread.latestTurn;
+                    const cut = cutOff.find(
+                      (item) => item.threadId === thread.id && item.turnId === turn?.turnId,
+                    );
+                    if (!turn || !cut) return thread;
+                    if (cut.resumes)
+                      return {
+                        ...thread,
+                        latestTurn: { ...turn, state: "running" as const, completedAt: null },
+                      };
+                    return {
+                      ...thread,
+                      latestTurn: { ...turn, state: "error" as const },
+                      session: thread.session && {
+                        ...thread.session,
+                        lastError: CUT_OFF_BY_RESTART,
+                      },
+                    };
+                  })
+                : snapshot.threads,
               projectPeerMessageLimits: true,
               projectRequiredModel: true,
               projectPeerMessageMaxTotal: MAX_PEER_MESSAGES,
@@ -467,7 +534,7 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         "threadSnapshot",
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const principal = yield* requireEnvironmentScope(AuthOrchestrationReadScope);
           const snapshot = yield* projectionSnapshotQuery
             .getThreadDetailSnapshot(
               args.params.threadId,
@@ -493,10 +560,28 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
           if (Option.isNone(snapshot)) {
             return yield* failEnvironmentNotFound("thread_not_found");
           }
-          return projectThreadDetailSnapshot(
+          const detail = projectThreadDetailSnapshot(
             snapshot.value,
             args.payload.reasoningMessages === "true",
           );
+          const cutOff = (yield* cutOffFor(
+            principal,
+            "orchestration_thread_snapshot_failed",
+            args.params.threadId,
+          )).filter((turn) => !turn.resumes);
+          if (!cutOff.length) return detail;
+          const failed = <T extends { readonly turnId: string }>(turn: T) =>
+            cutOff.some((cut) => cut.turnId === turn.turnId)
+              ? { ...turn, state: "error" as const }
+              : turn;
+          const { page, thread } = detail;
+          return {
+            ...detail,
+            thread: { ...thread, latestTurn: thread.latestTurn && failed(thread.latestTurn) },
+            ...(page?.agentTurns
+              ? { page: { ...page, agentTurns: page.agentTurns.map(failed) } }
+              : {}),
+          };
         }),
       )
       .handle("remoteManagerCreate", (args) =>
@@ -562,7 +647,16 @@ export const orchestrationHttpApiLayer = HttpApiBuilder.group(
         dispatch("estimatedAgentStart", args.payload.command, args.payload.estimate),
       )
       .handle("agentStart", (args) => dispatch("agentStart", args.payload))
-      .handle("dispatch", (args) => dispatch("dispatch", args.payload))
+      .handle("dispatch", (args) =>
+        dispatch(
+          "dispatch",
+          args.payload,
+          undefined,
+          undefined,
+          undefined,
+          args.headers[LOOKS_UP_START_HEADER],
+        ),
+      )
       .handle("agentLifecycle", (args) => dispatch("agentLifecycle", args.payload))
       .handle("handoffDispatch", (args) => dispatch("handoffDispatch", args.payload));
   }),

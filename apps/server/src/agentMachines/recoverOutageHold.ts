@@ -1,4 +1,5 @@
 import type { AgentWorkspaceProbe, RemoteAgentRecord } from "@cp/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Struct from "effect/Struct";
 import * as Option from "effect/Option";
@@ -72,6 +73,7 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
     (kind === "checkpoint" && resumeBlocker(record.workspaceCheckpoint, probe) !== null)
   )
     return record;
+  const availableSince = DateTime.formatIso(yield* DateTime.now);
   return Option.getOrNull(
     yield* store.update(record.threadId, (current) => {
       if (
@@ -94,6 +96,7 @@ export const recoverOutageHold = Effect.fn("recoverOutageHold")(function* (
         ...(kind === "checkpoint" ? { resumeCheckpoint: current.workspaceCheckpoint ?? null } : {}),
         waitId: null,
         lastResumedWaitId: waitId,
+        availableSince,
       };
     }),
   );
