@@ -196,26 +196,32 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       )
       .pipe(Effect.ignore);
 
+  /** Saves what a check observed. `observed` is applied first, in the same save as the phase. */
   const setPhase = (
     record: RemoteAgentRecord,
     phase: RemoteAgentRecord["lastPhase"],
     at: string | null,
-  ) =>
-    phase === record.lastPhase && (at === null || at === record.lastActivityAt)
-      ? Effect.void
-      : nowIso.pipe(
-          Effect.flatMap((now) =>
-            update(record, (current) => ({
-              ...current,
-              // Background work ends without a turn time, so note when it was seen to end.
-              ...(WORKING_PHASES.has(current.lastPhase) && !WORKING_PHASES.has(phase)
-                ? { availableSince: now }
-                : {}),
-              lastPhase: phase,
-              lastActivityAt: at ?? current.lastActivityAt,
-            })),
-          ),
-        );
+    observed: ((current: RemoteAgentRecord) => RemoteAgentRecord) | null,
+  ) => {
+    if (phase === record.lastPhase && (at === null || at === record.lastActivityAt))
+      return observed ? update(record, observed) : Effect.void;
+    return nowIso.pipe(
+      Effect.flatMap((now) =>
+        update(record, (latest) => {
+          const current = observed ? observed(latest) : latest;
+          return {
+            ...current,
+            // Background work ends without a turn time, so note when it was seen to end.
+            ...(WORKING_PHASES.has(current.lastPhase) && !WORKING_PHASES.has(phase)
+              ? { availableSince: now }
+              : {}),
+            lastPhase: phase,
+            lastActivityAt: at ?? current.lastActivityAt,
+          };
+        }),
+      ),
+    );
+  };
 
   /** The recipient the reactor would pick: the asker if live and allowed, else the coordinator. */
   const resolveRecipient = Effect.fn("RemoteAgentBridge.resolveRecipient")(function* (
@@ -1866,6 +1872,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
       }
       const thread = candidate?.archivedAt === null ? candidate : undefined;
       if (record.unreachableSince) {
+        // On its own and first: the agent refuses instructions until this is saved.
         const availableSince = yield* nowIso;
         yield* update(record, (current) => ({
           ...Struct.omit(current, ["unreachableSince"]),
@@ -1955,6 +1962,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         });
         continue;
       }
+      // Saved together with the phase below. Nothing in between saves, sends or waits.
+      let observation: ((current: RemoteAgentRecord) => RemoteAgentRecord) | null = null;
       if (
         record.state === "open" &&
         !record.waitId &&
@@ -1963,8 +1972,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         const checkpoint = yield* machines
           .workspace(record.machineId, record.peerProjectId, record.threadId)
           .pipe(Effect.orElseSucceed(() => null));
-        if (checkpoint) {
-          yield* update(record, (current) =>
+        if (checkpoint)
+          observation = (current) =>
             current.waitId ||
             current.stoppingAt ||
             current.state !== "open" ||
@@ -1981,9 +1990,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
                   workspacePosition: checkpoint.position ?? checkpoint.workspace,
                   workspaceCheckpoint: checkpoint.workspace,
                   workspaceObservedFor: thread.updatedAt,
-                },
-          );
-        }
+                };
       }
       const request = record.inFlight;
       const verdict =
@@ -2021,6 +2028,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               requestPending: verdict !== null && (verdict.kind === "waiting" || unstarted),
             }),
         thread.updatedAt,
+        observation,
       );
       // Session events can overwrite the error with "starting". Probe just
       // the newest page for assigned requests without a provider turn.
@@ -2304,8 +2312,14 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   // Clearing a lost Stop response updates the registry without a local
   // orchestration event. Recheck owed local results once when it resolves.
   let pendingStops = new Set<string>();
+  // Whether the last pass saw agents to watch. The loop picks its pace from it.
+  let busy = false;
   const pollOnce = Effect.gen(function* () {
-    const records = yield* store.list;
+    busy = false;
+    let records = yield* store.list;
+    busy = records.some(isBusyRecord);
+    // Read the list again only when this pass may have changed it.
+    let changed = false;
     if (pendingStops.size) {
       const projects = new Set(
         records
@@ -2313,6 +2327,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           .map((r) => r.homeProjectId),
       );
       for (const id of projects) yield* reactor.enqueueProject(ProjectId.make(id));
+      changed = projects.size > 0;
     }
     pendingStops = new Set(
       records.filter((r) => r.manager === true && r.stoppingAt).map((r) => r.threadId),
@@ -2323,7 +2338,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         record.queuedSends.some(
           (send) => send.handover || (!isBusyRecord(record) && isAttemptedResult(record, send)),
         )
-      )
+      ) {
+        changed = true;
         yield* handOverQueued(record.threadId).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("waiting results not handed over", {
@@ -2332,7 +2348,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             }),
           ),
         );
-      if (record.queuedSends.some((send) => send.failure))
+      }
+      if (record.queuedSends.some((send) => send.failure)) {
+        changed = true;
         yield* reportFailed(record).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("undeliverable messages not reported", {
@@ -2341,7 +2359,9 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             }),
           ),
         );
-      if (record.queuedSends.some((send) => send.superseded && !send.failure))
+      }
+      if (record.queuedSends.some((send) => send.superseded && !send.failure)) {
+        changed = true;
         yield* dropSuperseded(record).pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("replaced messages not reported", {
@@ -2350,10 +2370,15 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             }),
           ),
         );
-      if (record.state === "lost" && record.queuedSends.length > 0)
+      }
+      if (record.state === "lost" && record.queuedSends.length > 0) {
+        changed = true;
         yield* dropDismissedQueue(record);
+      }
     }
-    const open = (yield* store.list).filter(isBusyRecord);
+    if (changed) records = yield* store.list;
+    const open = records.filter(isBusyRecord);
+    busy = open.length > 0;
     if (detailWaits.size > 0) {
       const pending = new Set(
         open.flatMap((r) => (r.inFlight ? [agentPushId(r.threadId, r.inFlight.messageId)] : [])),
@@ -2381,8 +2406,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
     while (true) {
       yield* wakeBacklog;
       yield* pollOnce;
-      const any = (yield* store.list.pipe(Effect.orElseSucceed(() => []))).some(isBusyRecord);
-      const base = any ? BRIDGE_ACTIVE_INTERVAL : BRIDGE_IDLE_INTERVAL;
+      const base = busy ? BRIDGE_ACTIVE_INTERVAL : BRIDGE_IDLE_INTERVAL;
       // Jitter, so several homes do not poll a machine in step.
       const jitter = yield* Random.next;
       const delay = Duration.toMillis(base) * (0.8 + jitter * 0.4);

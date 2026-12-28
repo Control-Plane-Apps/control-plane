@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeFS from "node:fs";
 import * as FileSystem from "effect/FileSystem";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as Exit from "effect/Exit";
@@ -19,6 +20,7 @@ import {
   type OrchestrationThreadShell,
 } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -125,6 +127,8 @@ interface HarnessOptions {
   readonly queuedReply?: Effect.Effect<void>;
   readonly registry?: { readonly store: RemoteAgentStoreShape; readonly sql: SqlClient.SqlClient };
   readonly replayPush?: boolean;
+  /** Runs before the machine reports a workspace. A failure means it never answered. */
+  readonly beforeWorkspace?: (threadId: string) => Effect.Effect<void, PeerError>;
   /** Answers a command before it is saved, as the engine's receipts and checks would. */
   readonly beforeAppend?: (
     command: OrchestrationCommand,
@@ -216,6 +220,10 @@ const harness = (options: HarnessOptions = {}) => {
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
     thread: (...args) => thread(...args).pipe(Effect.tap(() => detail.afterRead)),
+    workspace: (...args) =>
+      (options.beforeWorkspace?.(args[2]) ?? Effect.void).pipe(
+        Effect.andThen(Effect.suspend(() => peer.service.workspace(...args))),
+      ),
     dispatch: (...args) => {
       const error = args[1].type === "thread.turn.start" && options.startError?.();
       if (error) return Effect.fail(error);
@@ -5736,4 +5744,340 @@ describe("restart-split linked results", () => {
       );
     });
   }
+});
+
+it.layer(NodeServices.layer)("RemoteAgentBridge saves per check", (it) => {
+  const AGENTS = ["remote-1", "remote-2", "remote-3"];
+  const at = (minutes: number) => DateTime.formatIso(DateTime.makeUnsafe(minutes * 60_000 + 1_000));
+
+  /** A home with the real registry file. Each `open` is a new server on the same data. */
+  const makeHome = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "bridge-saves-" });
+    const file = `${dir}/userdata/remote-agents.json`;
+    const contents = () => (NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : "");
+    const registry = RemoteAgentStoreLive.pipe(
+      Layer.provideMerge(layerConfig),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), dir)),
+      Layer.fresh,
+    );
+    const open = <A, E>(
+      body: (home: {
+        readonly h: ReturnType<typeof harness>;
+        readonly store: RemoteAgentStoreShape;
+        readonly get: (id: string) => Effect.Effect<RemoteAgentRecord>;
+        readonly poll: Effect.Effect<void>;
+        /** One pass, with the agents it wrote to the file and how often it read the list. */
+        readonly check: Effect.Effect<{ writes: string[]; lists: number }>;
+        /** List reads since the server started or the last check began. */
+        readonly lists: () => number;
+      }) => Effect.Effect<A, E, RemoteAgentBridge>,
+      options: HarnessOptions = {},
+    ) =>
+      Effect.gen(function* () {
+        const real = yield* RemoteAgentStore;
+        const sql = yield* SqlClient.SqlClient;
+        let writes: string[] = [];
+        let lists = 0;
+        const counted = <A, E>(id: string, save: Effect.Effect<A, E>) =>
+          Effect.suspend(() => {
+            const before = contents();
+            return save.pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  if (contents() !== before) writes.push(id);
+                }),
+              ),
+            );
+          });
+        const store: RemoteAgentStoreShape = {
+          ...real,
+          list: Effect.suspend(() => {
+            lists++;
+            return real.list;
+          }),
+          put: (record) => counted(record.threadId, real.put(record)),
+          update: (id, change) => counted(id, real.update(id, change)),
+        };
+        const h = harness({ ...options, registry: { store, sql } });
+        return yield* h.run(
+          Effect.gen(function* () {
+            const poll = (yield* RemoteAgentBridge).pollOnce;
+            return yield* body({
+              h,
+              store,
+              get: (id) => real.get(id).pipe(Effect.map(Option.getOrThrow), Effect.orDie),
+              poll,
+              lists: () => lists,
+              check: Effect.suspend(() => {
+                writes = [];
+                lists = 0;
+                return poll.pipe(Effect.map(() => ({ writes, lists })));
+              }),
+            });
+          }),
+        );
+      }).pipe(Effect.provide(registry));
+    return { open, contents };
+  });
+
+  const seedAgents = (store: RemoteAgentStoreShape, record: Partial<RemoteAgentRecord> = {}) =>
+    Effect.forEach(AGENTS, (threadId) =>
+      store.put(makeRecord({ threadId, lastPhase: "running", lastActivityAt: at(0), ...record })),
+    );
+  const showThreads = (
+    h: ReturnType<typeof harness>,
+    updatedAt: string,
+    overrides: Partial<OrchestrationThreadShell> = {},
+  ) => {
+    for (const id of AGENTS)
+      h.peer.threads.set(id, makePeerThread(id, { updatedAt, ...overrides }));
+  };
+  const observedAt = (updatedAt: string) => ({
+    lastPhase: "idle",
+    lastActivityAt: updatedAt,
+    workspaceObservedFor: updatedAt,
+    workspaceRoot: "/work/acme",
+  });
+
+  it.effect("writes the file once per changed agent and reads the list once", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      yield* home.open(({ h, store, get, check }) =>
+        Effect.gen(function* () {
+          yield* seedAgents(store);
+          showThreads(h, at(1));
+          expect(yield* check).toEqual({ writes: AGENTS, lists: 1 });
+          for (const id of AGENTS) expect(yield* get(id)).toMatchObject(observedAt(at(1)));
+          expect(yield* check).toEqual({ writes: [], lists: 1 });
+          h.peer.state.reachable = false;
+          expect(yield* check).toEqual({ writes: AGENTS, lists: 1 });
+          h.peer.state.reachable = true;
+          showThreads(h, at(2));
+          yield* TestClock.adjust(Duration.minutes(2));
+          // Being back is saved before the workspace is asked for, and then what was seen.
+          expect(yield* check).toEqual({ writes: AGENTS.flatMap((id) => [id, id]), lists: 1 });
+          for (const id of AGENTS) {
+            const agent = yield* get(id);
+            expect(agent).toMatchObject(observedAt(at(2)));
+            expect(agent.unreachableSince).toBeUndefined();
+          }
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps its pace with one list read per pass", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      let passes = 0;
+      yield* home.open(({ h, store, lists }) =>
+        Effect.gen(function* () {
+          const bridge = yield* RemoteAgentBridge;
+          // Second by second, so every pass in between gets its turn.
+          const wait = (seconds: number) =>
+            Effect.gen(function* () {
+              for (let second = 0; second < seconds; second++) {
+                yield* TestClock.adjust(Duration.seconds(1));
+                for (let i = 0; i < 100; i++) yield* Effect.yieldNow;
+              }
+            });
+          yield* bridge.start();
+          // Nothing to watch: 12 to 18 seconds between passes.
+          yield* wait(11);
+          expect(lists()).toBe(1);
+          yield* seedAgents(store);
+          showThreads(h, at(1));
+          yield* wait(8);
+          passes = lists();
+          expect(passes).toBeGreaterThan(1);
+          // Agents to watch: 2.4 to 3.6 seconds.
+          yield* wait(36);
+          expect(lists() - passes).toBeGreaterThanOrEqual(10);
+          expect(lists() - passes).toBeLessThanOrEqual(15);
+          yield* Effect.forEach(AGENTS, store.remove);
+          yield* wait(4);
+          passes = lists();
+          yield* wait(7);
+          expect(lists()).toBe(passes);
+        }).pipe(Effect.scoped),
+      );
+    }),
+  );
+
+  it.effect("reads the list again after the pass changed it, and polls what is left", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      yield* home.open(({ h, store, get, check }) =>
+        Effect.gen(function* () {
+          yield* seedAgents(store);
+          showThreads(h, at(1));
+          const send = { queuedAt: TEST_NOW, replyTo: COORDINATOR as string };
+          yield* store.update("remote-2", (agent) => ({
+            ...agent,
+            queuedSends: [
+              { ...send, messageId: "replaced", text: "Old.", superseded: true },
+              { ...send, messageId: "current", text: "New." },
+            ],
+          }));
+          expect((yield* check).lists).toBe(2);
+          expect(h.appended.filter((c) => c.type === "thread.activity.append")).toHaveLength(1);
+          const starts = () => h.peer.commands.filter((c) => c.type === "thread.turn.start");
+          expect(starts().map((c) => c.commandId)).toEqual(["current"]);
+          expect((yield* get("remote-2")).queuedSends).toEqual([]);
+          expect((yield* check).lists).toBe(1);
+          expect(starts()).toHaveLength(1);
+        }),
+      );
+    }),
+  );
+
+  it.effect("leaves whole records and sends nothing twice when it stops between two agents", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      const reached = yield* Deferred.make<void>();
+      const flight = (id: string) => request({ messageId: `cp-agent-message:coordinator:${id}` });
+      const prepare = (h: ReturnType<typeof harness>) => {
+        showThreads(h, at(1), { latestTurn: completedTurn() });
+        for (const id of AGENTS)
+          h.peer.details.set(id, {
+            messages: [
+              { id: flight(id).messageId, role: "user", text: "Go.", streaming: false },
+              { id: `${id}-reply`, role: "assistant", text: `Done ${id}.`, streaming: false },
+            ] as never,
+          });
+      };
+      const before = yield* home.open(
+        ({ h, store, get, poll }) =>
+          Effect.gen(function* () {
+            for (const threadId of AGENTS)
+              yield* store.put(
+                makeRecord({ threadId, lastPhase: "running", inFlight: flight(threadId) }),
+              );
+            prepare(h);
+            const untouched = yield* get("remote-2");
+            const polling = yield* poll.pipe(Effect.forkChild);
+            yield* Deferred.await(reached);
+            // The server ends here, while the second agent's workspace is being read.
+            yield* Fiber.interrupt(polling);
+            return { untouched, pushes: h.pushes() };
+          }),
+        {
+          beforeWorkspace: (id) =>
+            id === "remote-2"
+              ? Deferred.succeed(reached, undefined).pipe(Effect.andThen(Effect.never))
+              : Effect.void,
+        },
+      );
+      expect(before.pushes).toHaveLength(1);
+      const after = yield* home.open(({ h, get, poll }) =>
+        Effect.gen(function* () {
+          expect(yield* get("remote-1")).toMatchObject({
+            workspaceObservedFor: at(1),
+            lastPhase: "completed",
+            inFlight: null,
+          });
+          expect(yield* get("remote-2")).toEqual(before.untouched);
+          prepare(h);
+          yield* poll;
+          yield* poll;
+          for (const id of AGENTS)
+            expect(yield* get(id)).toMatchObject({
+              workspaceObservedFor: at(1),
+              lastPhase: "completed",
+              inFlight: null,
+            });
+          return h.pushes();
+        }),
+      );
+      const texts = [...before.pushes, ...after].map((push) => push.message.text);
+      expect(texts).toHaveLength(AGENTS.length);
+      for (const id of AGENTS)
+        expect(texts.filter((text) => text.includes(`Done ${id}.`))).toHaveLength(1);
+    }),
+  );
+
+  it.effect("handles a machine that drops during the check and one that just returned", () =>
+    Effect.gen(function* () {
+      const home = yield* makeHome;
+      let onWorkspace: (id: string) => Effect.Effect<void, PeerError> = () => Effect.void;
+      yield* home.open(
+        ({ h, store, get, poll }) =>
+          Effect.gen(function* () {
+            yield* seedAgents(store);
+            showThreads(h, at(1));
+            onWorkspace = (id) =>
+              Effect.sync(() => {
+                if (id === "remote-2") h.peer.state.reachable = false;
+              });
+            yield* poll;
+            expect(yield* get("remote-1")).toMatchObject(observedAt(at(1)));
+            for (const id of ["remote-2", "remote-3"]) {
+              const agent = yield* get(id);
+              // The phase it saw is saved. The missing workspace is asked for again later.
+              expect(agent).toMatchObject({ lastPhase: "idle", lastActivityAt: at(1) });
+              expect(agent.workspaceObservedFor).toBeUndefined();
+              expect(agent.unreachableSince).toBeUndefined();
+            }
+            yield* poll;
+            const since = (yield* get("remote-1")).unreachableSince;
+            expect(since).toBeDefined();
+            h.peer.state.reachable = true;
+            showThreads(h, at(2));
+            const duringRead: Array<string | undefined | null> = [];
+            onWorkspace = (id) =>
+              get(id).pipe(Effect.map((agent) => void duringRead.push(agent.unreachableSince)));
+            yield* TestClock.adjust(Duration.minutes(2));
+            yield* poll;
+            // No agent looks unreachable while its machine is asked something.
+            expect(duringRead).toEqual([undefined, undefined, undefined]);
+            for (const id of AGENTS) {
+              const agent = yield* get(id);
+              expect(agent).toMatchObject(observedAt(at(2)));
+              expect(agent.unreachableSince).toBeUndefined();
+              expect(agent.waitId).toBeFalsy();
+            }
+            expect(h.peer.commands).toEqual([]);
+            expect(h.pushes()).toEqual([]);
+          }),
+        { beforeWorkspace: (id) => onWorkspace(id) },
+      );
+    }),
+  );
+
+  const queued = {
+    messageId: "added",
+    text: "Continue.",
+    queuedAt: TEST_NOW,
+    replyTo: COORDINATOR as string,
+  };
+  for (const [name, change, expected] of [
+    ["held", { waitId: "manual" }, { lastPhase: "idle", waitId: "manual" }],
+    ["stopping", { stoppingAt: TEST_NOW }, { lastPhase: "idle", stoppingAt: TEST_NOW }],
+    ["settled", { state: "settled", endedAt: TEST_NOW }, { lastPhase: "idle", state: "settled" }],
+    ["moved", { machineId: "other" }, { lastPhase: "running", machineId: "other" }],
+    ["given a message", { queuedSends: [queued] }, { ...observedAt(at(1)), queuedSends: [queued] }],
+  ] as const)
+    it.effect(`checks the agent again when it saves: ${name} during the workspace read`, () =>
+      Effect.gen(function* () {
+        const home = yield* makeHome;
+        let during: Effect.Effect<void> = Effect.void;
+        yield* home.open(
+          ({ h, store, get, poll }) =>
+            Effect.gen(function* () {
+              yield* store.put(makeRecord({ lastPhase: "running" }));
+              h.peer.threads.set("remote-1", makePeerThread("remote-1", { updatedAt: at(1) }));
+              during = store
+                .update("remote-1", (agent) => ({ ...agent, ...change }) as RemoteAgentRecord)
+                .pipe(Effect.orDie, Effect.asVoid);
+              yield* poll;
+              const agent = yield* get("remote-1");
+              expect(agent).toMatchObject(expected);
+              if (name !== "given a message") expect(agent.workspaceObservedFor).toBeUndefined();
+              expect(h.peer.commands).toEqual([]);
+            }),
+          { beforeWorkspace: () => Effect.suspend(() => during) },
+        );
+      }),
+    );
 });
