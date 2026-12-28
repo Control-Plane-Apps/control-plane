@@ -15,9 +15,20 @@ import { expect, it, vi } from "vite-plus/test";
 
 const answers = vi.hoisted((): Array<Promise<unknown>> => []);
 vi.mock("~/state/preview", () => {
-  const list = Atom.make(Effect.promise(() => answers.shift()!)).pipe(Atom.keepAlive);
+  // The real list is wrapped like this too.
+  const list = Atom.family((_threadId: string) =>
+    Atom.make(Effect.promise(() => answers.shift() ?? new Promise(() => undefined))).pipe(
+      Atom.swr({ staleTime: 5_000, revalidateOnMount: true }),
+      Atom.keepAlive,
+    ),
+  );
   const events = Atom.make(AsyncResult.initial());
-  return { previewEnvironment: { list: () => list, events: () => events } };
+  return {
+    previewEnvironment: {
+      list: ({ input }: { input: { threadId: string } }) => list(input.threadId),
+      events: () => events,
+    },
+  };
 });
 
 import {
@@ -45,14 +56,17 @@ const tab: PreviewSessionSnapshot = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
-function Watching() {
-  usePreviewSession(threadRef);
+function Watching({ thread = threadRef }: { readonly thread?: ScopedThreadRef }) {
+  usePreviewSession(thread);
   return null;
 }
 
 // Its page would be destroyed and loaded again.
 it("keeps a tab an agent opened after the last list while it asks for a new one", async () => {
-  const list = previewEnvironment.list({} as never);
+  const list = previewEnvironment.list({
+    environmentId: threadRef.environmentId,
+    input: { threadId: threadRef.threadId },
+  });
   const before: PreviewListResult = { sessions: [], serverEpoch: "epoch", revision: 0 };
   answers.push(Promise.resolve(before));
   appAtomRegistry.mount(list);
@@ -77,6 +91,24 @@ it("keeps a tab an agent opened after the last list while it asks for a new one"
   resolve({ sessions: [tab, other], serverEpoch: "epoch", revision: 2 });
   await vi.waitFor(() =>
     expect(Object.keys(readThreadPreviewState(threadRef).sessions)).toEqual(["tab_1", "tab_2"]),
+  );
+  await act(async () => root.unmount());
+});
+
+it("asks for the list when nothing else in the window has", async () => {
+  const other = { ...threadRef, threadId: "other" as ThreadId };
+  for (let ask = 0; ask < 3; ask += 1)
+    answers.push(Promise.resolve({ sessions: [tab], serverEpoch: "epoch", revision: 1 }));
+  const root = createRoot(document.createElement("div"));
+  await act(async () =>
+    root.render(
+      <AppAtomRegistryProvider>
+        <Watching thread={other} />
+      </AppAtomRegistryProvider>,
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(Object.keys(readThreadPreviewState(other).sessions)).toEqual(["tab_1"]),
   );
   await act(async () => root.unmount());
 });
