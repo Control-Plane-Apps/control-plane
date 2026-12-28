@@ -30,9 +30,55 @@ function shiftPositions(node: Root | RootContent, offset: number, lines: number)
   }
 }
 
-/** Keep the full document pipeline while avoiding parsing a completed code-heavy
- * prefix on every token. A closed top-level fence followed by a blank line is a
- * parsing boundary. Definitions are document-wide, so they require a full parse.
+/** Parsed nodes are plain data, which this copies much faster than structuredClone. */
+function cloneData<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(cloneData) as T;
+  if (value === null || typeof value !== "object") return value;
+  const copy: Record<string, unknown> = {};
+  for (const key in value) copy[key] = cloneData(value[key]);
+  return copy as T;
+}
+
+const lineStart = (source: string, offset: number) => source.lastIndexOf("\n", offset - 1) + 1;
+
+/** micromark treats the line after indented code and a blank line as if it
+ * interrupted a paragraph: `3) text` is a list there only when parsed alone.
+ * Indented code directly after an empty list item is affected as well.
+ */
+function isIndentedCode(node: RootContent | undefined, source: string): boolean {
+  if (node?.type !== "code") return false;
+  const start = lineStart(source, node.position?.start.offset ?? 0);
+  return !/^ {0,3}[`~]/.test(source.slice(start, start + 4));
+}
+
+/** Finds the last top-level block that starts after a blank line. The parser
+ * itself decided that this line continues nothing above it, so no quote, HTML
+ * block or fence is still open there and later text cannot change the blocks
+ * before it. Only a list can still grow: `1` after a list is a paragraph until
+ * the line becomes `1. next`, so there the line has to be complete.
+ */
+function findBoundary(root: Root, source: string, after: number) {
+  for (let index = root.children.length - 1; index > 0; index--) {
+    const start = root.children[index]?.position?.start;
+    if (start?.offset === undefined) continue;
+    const offset = lineStart(source, start.offset);
+    if (offset <= after) return undefined;
+    const previous = root.children[index - 1];
+    if (
+      (previous?.type !== "list" || source.includes("\n", start.offset)) &&
+      /^ {0,3}[^ \t]/.test(source.slice(offset, offset + 4)) &&
+      source.slice(offset, start.offset).trim() === "" &&
+      /^[ \t]*$/.test(source.slice(lineStart(source, offset - 1), offset - 1)) &&
+      !isIndentedCode(previous, source)
+    ) {
+      return { index, offset, line: start.line };
+    }
+  }
+  return undefined;
+}
+
+/** Keep the full document pipeline while avoiding parsing completed blocks on
+ * every update. Definitions are document-wide, so they require a full parse.
  */
 function createIncrementalMarkdownParser(parse: Parser): Parser {
   let cached: ParsedPrefix | undefined;
@@ -43,42 +89,32 @@ function createIncrementalMarkdownParser(parse: Parser): Parser {
     if (source.includes("\r") || source.includes("\uFEFF")) return parse(source, file);
 
     const prefix = cached && source.startsWith(cached.source) ? cached : undefined;
-    let root: Root;
+    const root = parse(prefix ? source.slice(prefix.offset) : source, file);
+    if (hasDefinitions(root)) {
+      // Without a cache, later updates of this document parse it only once.
+      cached = undefined;
+      return prefix ? parse(source, file) : root;
+    }
     if (prefix) {
-      root = parse(source.slice(prefix.offset), file);
-      if (hasDefinitions(root)) return parse(source, file);
       shiftPositions(root, prefix.offset, prefix.line - 1);
       if (root.position) root.position.start = { line: 1, column: 1, offset: 0 };
-      // Remark transforms mutate their input. The cache owns pristine nodes and
-      // each render receives its own copy, including source positions.
-      root.children.unshift(...structuredClone(prefix.children));
-    } else {
-      root = parse(source, file);
-      if (hasDefinitions(root)) return root;
     }
 
-    for (let index = root.children.length - 1; index >= 0; index--) {
-      const node = root.children[index];
-      if (node?.type !== "code") continue;
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      if (start === undefined || end === undefined) continue;
-      if (prefix && end < prefix.offset) break;
-      const value = source.slice(start, end);
-      const opening = /^ {0,3}(`{3,}|~{3,})[^\n]*\n/.exec(value)?.[1];
-      if (!opening) continue;
-      const lastLine = value.slice(value.lastIndexOf("\n") + 1);
-      const closing = new RegExp(`^ {0,3}${opening[0]}{${opening.length},}[ \\t]*$`);
-      const separator = /^\n[ \t]*\n/.exec(source.slice(end))?.[0];
-      if (!closing.test(lastLine) || !separator) continue;
-      const offset = end + separator.length;
+    // A stray `[ ]` after an empty list item sets `checked` on the root, which
+    // the cached blocks could not restore.
+    const boundary =
+      "checked" in root ? undefined : findBoundary(root, source, prefix?.offset ?? 0);
+    const completed = boundary ? cloneData(root.children.slice(0, boundary.index)) : [];
+    // Remark transforms mutate their input. The cache owns pristine nodes and
+    // each render receives its own copy, including source positions.
+    if (prefix) root.children = [...cloneData(prefix.children), ...root.children];
+    if (boundary) {
       cached = {
-        source: source.slice(0, offset),
-        offset,
-        line: node.position!.end.line + 2,
-        children: structuredClone(root.children.slice(0, index + 1)),
+        source: source.slice(0, boundary.offset),
+        offset: boundary.offset,
+        line: boundary.line,
+        children: prefix ? [...prefix.children, ...completed] : completed,
       };
-      break;
     }
     return root;
   };
