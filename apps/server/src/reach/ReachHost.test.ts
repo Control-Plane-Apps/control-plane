@@ -2171,6 +2171,102 @@ describe("ReachHost reads", () => {
     );
   }
 
+  it.effect("keeps the phase and failed answers of a settled coordinator", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedMixed;
+        const sql = yield* SqlClient.SqlClient;
+        const status = {
+          id: "q",
+          title: "Q",
+          state: "needs-you",
+          summary: "Made up",
+          updatedAt: AT,
+          decision: {
+            question: "Go?",
+            recommendation: "Go",
+            openedAt: AT,
+            answeredAt: AT,
+            answerMessageId: "answer-1",
+          },
+        };
+        const quiet = {
+          revision: 1,
+          updatedAt: AT,
+          decisions: [],
+          activity: [],
+          activeCount: 0,
+          readRevision: 0,
+          alertIds: [],
+          history: [],
+          items: [
+            {
+              id: "i",
+              projectId: "p-settled",
+              statusId: "q",
+              answerMessageId: "answer-1",
+              text: "Failed",
+              kind: "failed",
+              updatedAt: AT,
+            },
+          ],
+        };
+        yield* sql`UPDATE projection_projects
+          SET assistant_json = json_set(assistant_json, '$.statuses', json(${toWire([status])}))
+          WHERE project_id = 'p-settled'`;
+        yield* sql`UPDATE projection_threads
+          SET quiet_thread_json = ${toWire(quiet)}, pending_user_input_count = 1
+          WHERE thread_id = 'coord-settled'`;
+        const full = yield* (yield* ProjectionSnapshotQuery).getShellSnapshot();
+        const projects = overviewProjectsOf(full);
+        const settled = projects.find((entry) => entry.projectId === "p-settled");
+        expect(settled?.coordinatorPhase).toBe("waiting_for_input");
+        expect(settled?.failedAnswerIds).toEqual(["answer-1"]);
+        expect(yield* withoutFullList(wire("overview", {}))).toBe(
+          ok({
+            snapshotSequence: full.snapshotSequence,
+            projects,
+            workspaces: overviewWorkspacesOf(full),
+          }),
+        );
+
+        yield* sql`UPDATE projection_threads SET settled_at = ${AT}, settled_override = 'settled'
+          WHERE thread_id = ${ASSISTANT}`;
+        expect(yield* withoutFullList(wire("thread.find", { ref: "Assistant" }))).toBe(
+          ok({ matches: [{ threadId: ASSISTANT, title: "Assistant" }] }),
+        );
+        yield* sql`UPDATE projection_threads SET archived_at = ${AT} WHERE thread_id = ${ASSISTANT}`;
+        expect(yield* withoutFullList(wire("thread.find", { ref: "Assistant" }))).toBe(
+          ok({ matches: [] }),
+        );
+      }),
+      true,
+    ),
+  );
+
+  it.effect("ignores a damaged row it does not need and refuses on one it does", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedMixed;
+        const sql = yield* SqlClient.SqlClient;
+        const failed = refused("Could not read this machine's Projects.");
+        const damage = (id: string) =>
+          sql`UPDATE projection_threads SET model_selection_json = 'broken' WHERE thread_id = ${id}`;
+        yield* damage("plain-settled"); // settled and named by nobody
+        expect(yield* wire("overview", {})).toContain('"ok":true');
+        yield* damage("agent-settled"); // named on Acme's board
+        expect(yield* wire("overview", {})).toBe(failed);
+        yield* damage("many-1"); // unsettled, unrelated
+        expect(yield* wire("status.list", { projectId: ACME })).toContain('"ok":true');
+        expect(yield* wire("thread.find", { ref: "Many 3" })).toBe(failed);
+        yield* sql`UPDATE projection_projects SET assistant_json = 'broken' WHERE project_id = 'p-live'`;
+        expect(yield* wire("status.list", { projectId: "p-live" })).toBe(failed);
+        expect(yield* wire("describe", {})).toBe(failed);
+      }),
+      true,
+    ),
+  );
+
   it.effect("runs asks, Status writes and notes without the full thread list", () =>
     run(
       withoutFullList(
