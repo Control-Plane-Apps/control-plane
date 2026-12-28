@@ -487,7 +487,8 @@ Then `remote-agents.json` is a copy for older versions.
   `linked-agents.before-repair.<time>.json` and `.sqlite`.
 - **Going back over a version that has the tables but writes no copies** (the first one with them): go
   directly to the older version instead. That one in between leaves the file as it found it, so the older
-  version would send messages again that were sent meanwhile.
+  version misses what happened meanwhile and tries to send messages again. The receiving machine ignores a
+  repeat only while it still has the receipt.
 - **After restoring `state.sqlite` from a backup by hand**, start the server as usual. It uses the
   database, keeps a newer `remote-agents.json` as `remote-agents.json.newer`, and reports that. If an older
   version saved the file since, or the backup is from before the switch, move the file out of the state

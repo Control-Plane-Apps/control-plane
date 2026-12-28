@@ -13,8 +13,18 @@ it.effect("adds to 087 without changing its rows, and the release with 087 can s
       Effect.andThen(
         sql`UPDATE linked_agent_store SET revision = ${revision}`,
         sql.unsafe(januaryAgent, [
-          ...[id, "project", "office", "coordinator", "open", 0, 0, 0, null, 0],
-          ...[revision, record],
+          id,
+          "project",
+          "office",
+          "coordinator",
+          "open",
+          0,
+          0,
+          0,
+          null,
+          0,
+          revision,
+          record,
         ]),
       );
     const result = (id: string) => sql.unsafe(januaryResult, ["a", id, 0, null, null]);
