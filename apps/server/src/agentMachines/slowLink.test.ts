@@ -36,7 +36,12 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { AGENT_MACHINE_PROTOCOL_VERSION, STILL_ANSWERING } from "./AgentMachineClient.ts";
+import {
+  AGENT_MACHINE_PROTOCOL_VERSION,
+  provesUnsent,
+  REACH_ROUTE_PATH,
+  STILL_ANSWERING,
+} from "./AgentMachineClient.ts";
 import { AgentMachines, AgentMachinesLive, type AgentMachinesShape } from "./AgentMachines.ts";
 import { LocalStallMeter } from "./linkLiveness.ts";
 import { encodeTokenSecret } from "./machineToken.ts";
@@ -87,6 +92,8 @@ interface Peer {
   readonly shells: Array<number>;
   /** Ids of the commands it took. */
   readonly took: Array<string>;
+  /** How many cross-server requests reached it. It never answers one. */
+  reached: number;
 }
 
 const makePeer = (id: string): Peer => ({
@@ -105,6 +112,7 @@ const makePeer = (id: string): Peer => ({
   workspaceRoot: "/work/acme",
   shells: [],
   took: [],
+  reached: 0,
 });
 
 const descriptor = (environmentId: string) => ({
@@ -174,6 +182,10 @@ const slowLink = <A, E>(
               idle: true,
             }),
           );
+        if (url.pathname === REACH_ROUTE_PATH) {
+          peer.reached++;
+          return yield* Effect.never;
+        }
         if (request.method === "POST" && request.body._tag === "Uint8Array") {
           const command = decodeCommand(new TextDecoder().decode(request.body.body));
           if (!peer.took.includes(command.commandId)) peer.took.push(command.commandId);
@@ -1020,6 +1032,53 @@ describe("an order over a slow link", () => {
         }),
       ),
     );
+
+  /** Asks `mini` across servers after `spentMs` of the send, with a slow identity check first. */
+  const reach = (poll: (ms: number) => Effect.Effect<number | null>, spentMs: number, limitS = 8) =>
+    Effect.gen(function* () {
+      const machines = yield* AgentMachines;
+      yield* settled;
+      // The identity last confirmed is forgotten after a minute.
+      yield* poll(61_000);
+      const from = yield* Clock.currentTimeMillis;
+      const asked = Effect.sleep(spentMs).pipe(
+        Effect.andThen(
+          machines.reach("mini", {}, { fresh: true, timeout: Duration.seconds(limitS) }),
+        ),
+        Effect.flip,
+        Effect.flatMap((error) =>
+          Effect.map(Clock.currentTimeMillis, (now) => ({ error, ms: now - from })),
+        ),
+      );
+      const fiber = yield* withSendDeadline(asked).pipe(Effect.forkScoped);
+      while (!fiber.pollUnsafe()) yield* poll(STEP_MS);
+      return yield* Fiber.join(fiber);
+    });
+
+  for (const limitS of [16, 20, 25])
+    it.effect(`ends within 27 s across servers with its own limit of ${limitS} s`, () =>
+      slowLink(({ mini, poll }) =>
+        Effect.gen(function* () {
+          mini.delayMs = 8_500;
+          const { error, ms } = yield* reach(poll, 4_000, limitS);
+          expect(ms).toBeLessThanOrEqual(27_000);
+          expect(mini.reached).toBe(1);
+          expect(provesUnsent(error)).toBe(false);
+        }),
+      ),
+    );
+
+  it.effect("says that nothing was sent when the check before it is cut short", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.delayMs = 8_500;
+        const { error, ms } = yield* reach(poll, 25_000);
+        expect(ms).toBeLessThanOrEqual(27_000);
+        expect(mini.reached).toBe(0);
+        expect(provesUnsent(error)).toBe(true);
+      }),
+    ),
+  );
 
   it.effect("ends after 3 s when the machine is known to be away", () =>
     slowLink(({ mini, poll }) =>

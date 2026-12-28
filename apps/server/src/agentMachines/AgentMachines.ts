@@ -2208,7 +2208,8 @@ const make = Effect.gen(function* () {
           );
         }).pipe(
           Effect.mapError((error) =>
-            posted || error.code
+            // A check that was cut short came before the request, so this never left.
+            posted || (error.code && error.code !== CUT_SHORT)
               ? error
               : new PeerError({ kind: error.kind, detail: error.detail, code: NOT_SENT }),
           ),

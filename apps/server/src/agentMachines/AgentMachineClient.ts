@@ -820,42 +820,45 @@ export const postPeerReach = (
   body: unknown,
   timeout: Duration.Duration = REACH_REQUEST_TIMEOUT,
 ): Effect.Effect<unknown, PeerError, HttpClient.HttpClient> =>
-  Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
-    const request = HttpClientRequest.post(new URL(REACH_ROUTE_PATH, baseUrl).toString()).pipe(
-      HttpClientRequest.setHeader("authorization", `Bearer ${token}`),
-      HttpClientRequest.bodyJsonUnsafe(body),
-    );
-    const response = yield* client.execute(request);
-    const page = (response.headers["content-type"] ?? "").includes("text/html");
-    if (!page && (response.status === 401 || response.status === 403)) {
-      return yield* new PeerError({
-        kind: "unauthorized",
-        detail: "The linked machine rejected the token.",
-      });
-    }
-    if (!page && response.status === 404) {
-      return yield* new PeerError({
-        kind: "incompatible",
-        detail: "The linked machine does not serve cross-server reach yet. Update it.",
-      });
-    }
-    if (response.status < 200 || response.status >= 300) {
-      const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
-      const reason = text.trim().slice(0, 200);
-      if (page || reason.startsWith("<") || (response.status !== 400 && response.status !== 413))
+  call(
+    Effect.gen(function* () {
+      const client = yield* HttpClient.HttpClient;
+      const request = HttpClientRequest.post(new URL(REACH_ROUTE_PATH, baseUrl).toString()).pipe(
+        HttpClientRequest.setHeader("authorization", `Bearer ${token}`),
+        HttpClientRequest.bodyJsonUnsafe(body),
+      );
+      const response = yield* client.execute(request);
+      const page = (response.headers["content-type"] ?? "").includes("text/html");
+      if (!page && (response.status === 401 || response.status === 403)) {
+        return yield* new PeerError({
+          kind: "unauthorized",
+          detail: "The linked machine rejected the token.",
+        });
+      }
+      if (!page && response.status === 404) {
+        return yield* new PeerError({
+          kind: "incompatible",
+          detail: "The linked machine does not serve cross-server reach yet. Update it.",
+        });
+      }
+      if (response.status < 200 || response.status >= 300) {
+        const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+        const reason = text.trim().slice(0, 200);
+        if (page || reason.startsWith("<") || (response.status !== 400 && response.status !== 413))
+          return yield* new PeerError({
+            kind: "rejected",
+            detail: `The link answered with an error (${response.status}) that did not come from Control Plane there.`,
+          });
         return yield* new PeerError({
           kind: "rejected",
-          detail: `The link answered with an error (${response.status}) that did not come from Control Plane there.`,
+          code: REACH_REFUSED,
+          detail: `The linked machine refused the request (${response.status}${reason.length > 0 ? `: ${reason}` : ""}).`,
         });
-      return yield* new PeerError({
-        kind: "rejected",
-        code: REACH_REFUSED,
-        detail: `The linked machine refused the request (${response.status}${reason.length > 0 ? `: ${reason}` : ""}).`,
-      });
-    }
-    return yield* response.json;
-  }).pipe(Effect.timeout(timeout), noRedirects, Effect.mapError(classifyPeerFailure));
+      }
+      return yield* response.json;
+    }),
+    timeout,
+  );
 
 const RenewedTokenBody = Schema.Struct({
   access_token: Schema.String,
