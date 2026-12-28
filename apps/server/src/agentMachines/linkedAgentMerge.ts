@@ -35,8 +35,17 @@ const withUnknown = <A>(file: A, copied: unknown, names: readonly string[]): A =
     : { ...file, ...Object.fromEntries(lost.map((name) => [name, known[name]])) };
 };
 
+/** What one of our copies had of an agent. */
+interface Copy {
+  readonly kind: CopyKind;
+  /** The record it was made from, or nothing when that copy did not have this agent. */
+  readonly record: RemoteAgentRecord | undefined;
+}
+/** The copies the older release may have started from. Two when a copy was being replaced. */
+export type Copies = readonly Copy[];
+
 /** The file's record without what our own copy put there, whether or not it was cleared since. */
-const readFileRecord = (file: RemoteAgentRecord, copied: RemoteAgentRecord | undefined) => {
+const withoutOurHold = (file: RemoteAgentRecord, copied: RemoteAgentRecord | undefined) => {
   const restore = (record: Fields, names: readonly string[]) => {
     const next: Record<string, unknown> = { ...record };
     const known = fields(copied);
@@ -54,8 +63,11 @@ const readFileRecord = (file: RemoteAgentRecord, copied: RemoteAgentRecord | und
     next = restore(next, ["lastResumedWaitId", "availableSince"]);
     if (file.waitId == null) next = restore(next, ["waitId", "unreachableSince"]);
   }
-  const record = withUnknown(next as unknown as RemoteAgentRecord, copied, NEW_FIELDS);
-  if (!copied) return record;
+  return next as unknown as RemoteAgentRecord;
+};
+
+const withNewFields = (file: RemoteAgentRecord, copied: RemoteAgentRecord): RemoteAgentRecord => {
+  const record = withUnknown(file, copied, NEW_FIELDS);
   const sends = new Map(copied.queuedSends.map((send) => [send.messageId, send]));
   return {
     ...record,
@@ -69,27 +81,28 @@ const readFileRecord = (file: RemoteAgentRecord, copied: RemoteAgentRecord | und
   };
 };
 
-/** Adds what the older release added, and drops only what it dropped itself. */
+/** Adds what the older release added, and drops only what it surely dropped itself. */
 const joinLists = <A>(
-  copied: readonly A[] | undefined,
+  copies: readonly (readonly A[] | undefined)[],
   saved: readonly A[] | undefined,
   file: readonly A[] | undefined,
   id: (item: A) => string,
 ) => {
   if (!saved && !file) return undefined;
-  const [before, after] = [
-    new Map(copied?.map((i) => [id(i), i])),
-    new Map(file?.map((i) => [id(i), i])),
-  ];
+  const before = copies.map((list) => new Map(list?.map((i) => [id(i), i])));
+  const after = new Map(file?.map((i) => [id(i), i]));
   const mine = new Set(saved?.map(id));
   return [
     ...(saved ?? []).flatMap((item) => {
-      const [old, now] = [before.get(id(item)), after.get(id(item))];
-      if (old !== undefined && now === undefined) return [];
-      return [now !== undefined && old !== undefined && !same(old, now) ? now : item];
+      const now = after.get(id(item));
+      const old = before.flatMap((list) => list.get(id(item)) ?? []);
+      if (now === undefined) return before.length > 0 && old.length === before.length ? [] : [item];
+      return [old.length > 0 && !old.some((o) => same(o, now)) ? now : item];
     }),
     // One missing here was removed after the last copy, unless the older release added it.
-    ...(file ?? []).filter((item) => !mine.has(id(item)) && !before.has(id(item))),
+    ...(file ?? []).filter(
+      (item) => !mine.has(id(item)) && !before.some((list) => list.has(id(item))),
+    ),
   ];
 };
 
@@ -109,16 +122,15 @@ const placed = (record: RemoteAgentRecord) => [
 
 /** Whether the older release gave this agent work, or took it somewhere else. */
 const startedWork = (
-  copied: RemoteAgentRecord | undefined,
+  copied: readonly RemoteAgentRecord[],
   saved: RemoteAgentRecord,
   file: RemoteAgentRecord,
 ) => {
-  const known = new Set([copied?.inFlight?.messageId, saved.inFlight?.messageId]);
-  const receipts = new Set(
-    [copied, saved].flatMap((r) => r?.peerReceipts?.map((p) => p.messageId)),
-  );
+  const ours = [...copied, saved];
+  const known = new Set(ours.map((r) => r.inFlight?.messageId));
+  const receipts = new Set(ours.flatMap((r) => r.peerReceipts?.map((p) => p.messageId)));
   const changed = (read: (record: RemoteAgentRecord) => unknown) =>
-    !same(read(file), read(copied ?? saved)) && !same(read(file), read(saved));
+    !ours.some((record) => same(read(file), read(record)));
   return (
     (file.inFlight !== null && !known.has(file.inFlight.messageId)) ||
     changed((record) => record.assignment?.requestId) ||
@@ -159,9 +171,7 @@ export interface MergedAgent {
 }
 
 export const mergeAgent = (options: {
-  /** What the last copy was made from, or nothing when that copy did not have this agent. */
-  readonly copied: RemoteAgentRecord | undefined;
-  readonly kind: CopyKind;
+  readonly copies: Copies;
   readonly saved: RemoteAgentRecord;
   readonly file: RemoteAgentRecord;
   /** Results the database received after the last copy. The file has one only if it came again. */
@@ -169,26 +179,34 @@ export const mergeAgent = (options: {
   /** Names a hold that only a person can clear. */
   readonly holdId: string;
 }): MergedAgent => {
-  const { copied, saved, kind, lateResults } = options;
-  const file = readFileRecord(options.file, copied);
-  const listed = copied ? queueInCopy(copied, kind) : [];
+  const { copies, saved, lateResults } = options;
+  const copied = copies.flatMap(({ record }) => record ?? []);
+  // Only a paused copy puts a hold on an agent.
+  const held = copies.find(({ kind, record }) => kind === "paused" && record)?.record;
+  const file = copied.reduce(withNewFields, withoutOurHold(options.file, held ?? copied[0]));
+  const listed = copies.map(
+    ({ kind, record }) =>
+      new Map((record ? queueInCopy(record, kind) : []).map((send) => [send.messageId, send])),
+  );
   const differences: Difference[] = [];
   const note = (outcome: Difference["outcome"], about: string, detail: string) =>
     differences.push(difference(saved, outcome, about, detail));
 
   // The older release ran last, so its value stands where both changed one.
-  const names = new Set([copied ?? {}, saved, file].flatMap(Object.keys));
+  const names = new Set([...copied, saved, file].flatMap(Object.keys));
   const joined: Record<string, unknown> = {};
   for (const name of names) {
-    const [old, mine, theirs] = [copied, saved, file].map((record) => fields(record)[name]);
-    const value = copied !== undefined && same(theirs, old) ? mine : theirs;
+    const [mine, theirs] = [saved, file].map((record) => fields(record)[name]);
+    const value = copied.some((old) => same(theirs, fields(old)[name])) ? mine : theirs;
     if (value !== undefined) joined[name] = value;
   }
 
   const busy = startedWork(copied, saved, file);
-  const moved = !same(placed(file), placed(copied ?? saved));
+  const before = copied.length > 0 ? copied : [saved];
+  const moved = !before.some((record) => same(placed(file), placed(record)));
   const newRequest =
-    saved.inFlight !== null && saved.inFlight.messageId !== copied?.inFlight?.messageId;
+    saved.inFlight !== null &&
+    !copies.every(({ record }) => record?.inFlight?.messageId === saved.inFlight?.messageId);
   let inFlight = joined.inFlight as RemoteAgentRecord["inFlight"];
   if (newRequest && file.inFlight?.messageId !== saved.inFlight.messageId) {
     // One agent has one running request, and its answer is read from its latest turn.
@@ -203,7 +221,7 @@ export const mergeAgent = (options: {
       note(
         "result-collected",
         saved.inFlight.messageId,
-        "The older version did not know its last request. Its result is collected now.",
+        "The older version may not have known its last request. Its result is collected now.",
       );
   }
 
@@ -219,13 +237,25 @@ export const mergeAgent = (options: {
       : (send.decision !== undefined && file.deliveredDecision === send.decision.answer) ||
         file.reconciledDecisions?.includes(send.messageId) === true;
   const inFile = new Map(file.queuedSends.map((send) => [send.messageId, send]));
-  const inCopy = new Map(listed.map((send) => [send.messageId, send]));
   const unsent = new Set<string>();
   const queuedSends = saved.queuedSends.flatMap((send): RemoteAgentQueuedSend[] => {
-    const [old, theirs] = [inCopy.get(send.messageId), inFile.get(send.messageId)];
-    if (theirs) return [old && same(old, theirs) ? send : theirs];
+    const old = listed.flatMap((copy) => copy.get(send.messageId) ?? []);
+    const theirs = inFile.get(send.messageId);
+    if (theirs) return [old.some((listed) => same(listed, theirs)) ? send : theirs];
     // The older release had this one and is done with it.
-    if (old || sentThere(send)) return [];
+    if (old.length === copies.length || sentThere(send)) return [];
+    if (old.length > 0) {
+      // It had this one and is done with it, or it never saw it. Its receipt stays, so that
+      // nothing sends the same words again by itself.
+      note(
+        "needs-check",
+        send.messageId,
+        isResult(saved.threadId, send)
+          ? `A result from "${send.sender?.title ?? "a worker"}" waited for it, and the older version may have passed it on. Check whether it arrived.`
+          : `A message waited for it, and the older version may have sent it. If it did not arrive and still matters, send it again in other words: ${quote(send.text)}`,
+      );
+      return [];
+    }
     if (isResult(saved.threadId, send)) {
       note(
         "sent-now",
@@ -248,32 +278,29 @@ export const mergeAgent = (options: {
   });
   const mine = new Set(saved.queuedSends.map((send) => send.messageId));
   queuedSends.push(
-    ...file.queuedSends.filter((send) => !mine.has(send.messageId) && !inCopy.has(send.messageId)),
+    ...file.queuedSends.filter(
+      (send) => !mine.has(send.messageId) && !listed.some((copy) => copy.has(send.messageId)),
+    ),
   );
 
   const peerReceipts = joinLists(
-    copied?.peerReceipts,
+    copies.map(({ record }) => record?.peerReceipts),
     saved.peerReceipts,
     file.peerReceipts,
     (receipt) => receipt.messageId,
     // Its sender has to be able to send it again.
   )?.filter((receipt) => !unsent.has(receipt.messageId));
-  const resultReceipts = joinLists(
-    undefined,
-    saved.resultReceipts,
-    file.resultReceipts,
-    (id) => id,
-  );
+  const resultReceipts = joinLists([], saved.resultReceipts, file.resultReceipts, (id) => id);
   const resultAssignments = joinRecords(saved.resultAssignments, file.resultAssignments);
   const resultPlacements = joinRecords(saved.resultPlacements, file.resultPlacements);
   const reconciledDecisions = joinLists(
-    copied?.reconciledDecisions,
+    copies.map(({ record }) => record?.reconciledDecisions),
     saved.reconciledDecisions,
     file.reconciledDecisions,
     (id) => id,
   );
   const abandonedHolds = joinLists(
-    copied?.abandonedHolds,
+    copies.map(({ record }) => record?.abandonedHolds),
     saved.abandonedHolds,
     file.abandonedHolds,
     (hold) => `${hold.waitId}\n${hold.key}`,
@@ -282,7 +309,7 @@ export const mergeAgent = (options: {
   // Both sent it somewhere else. Nobody can tell from here which machine has it.
   const unclear =
     moved &&
-    !same(placed(saved), placed(copied ?? saved)) &&
+    !before.some((record) => same(placed(saved), placed(record))) &&
     !same(placed(saved), placed(file)) &&
     file.state === "open";
   if (unclear)
@@ -314,4 +341,4 @@ export const mergeAgent = (options: {
 };
 
 /** An agent only the older release knew. A hold from one of our copies says nothing here. */
-export const adoptAgent = (file: RemoteAgentRecord) => readFileRecord(file, undefined);
+export const adoptAgent = (file: RemoteAgentRecord) => withoutOurHold(file, undefined);

@@ -5,13 +5,20 @@
  *
  * @module linkedAgentReports
  */
-import { LinkedAgentDifference, type LinkedAgentNotices } from "@cp/contracts";
+import {
+  CommandId,
+  LinkedAgentDifference,
+  type LinkedAgentNotices,
+  MessageId,
+  ThreadId,
+} from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 
+import { agentNoticeId } from "../orchestration/agentProtocol.ts";
 import type { RegistryWrite } from "./linkedAgentDatabase.ts";
 import { type RemoteAgentStoreError, storeFailure } from "./remoteAgentStoreError.ts";
 
@@ -143,8 +150,35 @@ const outcomes: Record<LinkedAgentDifference["outcome"], string> = {
   kept: "Kept",
 };
 
-/** What a Project's coordinator reads. */
-export const linkedAgentReportText = (reports: readonly LinkedAgentDifference[]) =>
+/**
+ * Tells a Project's coordinator what one merge found. The id is that of an automatic notice, so
+ * the message starts a turn, and it is fixed, so a restart cannot repeat it.
+ */
+export const linkedAgentReportMessage = (
+  coordinator: ThreadId,
+  reports: readonly LinkedAgentDifference[],
+) => {
+  const { at, threadId, title } = reports[0]!;
+  const id = agentNoticeId(coordinator, threadId!, `linked-agents:${at}`);
+  return {
+    type: "thread.message.user.append",
+    commandId: CommandId.make(id),
+    threadId: coordinator,
+    message: {
+      messageId: MessageId.make(id),
+      text: linkedAgentReportText(reports),
+      attachments: [],
+      source: {
+        kind: "agent",
+        threadId: ThreadId.make(threadId!),
+        threadTitle: reports.length === 1 ? title : "Linked agents",
+      },
+    },
+    createdAt: at,
+  } as const;
+};
+
+const linkedAgentReportText = (reports: readonly LinkedAgentDifference[]) =>
   [
     "An older version of Control Plane ran on this machine and did not know the latest changes to these agents. Both lists are joined again. Before you repeat any work, check the ones that need it with cp_agent_read.",
     "",

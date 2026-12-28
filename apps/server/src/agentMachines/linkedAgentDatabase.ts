@@ -113,9 +113,9 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
     return next;
   }).pipe(Effect.mapError(storeFailure("read")));
 
-  const nextRevision = sql<{ revision: number; kind: string | null; copied: number | null }>`
+  const nextRevision = sql<{ revision: number; kind: string | null }>`
     UPDATE linked_agent_store SET revision = revision + 1 WHERE id = 1
-    RETURNING revision, copy_kind AS kind, copy_revision AS copied`.pipe(
+    RETURNING revision, copy_kind AS kind`.pipe(
     Effect.flatMap((rows) =>
       rows[0]
         ? Effect.succeed(rows[0])
@@ -149,17 +149,11 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
     }
   });
 
-  // What the file says about an agent, kept from its first change after that copy was written.
-  const keepCopied = (copied: number) => sql`copied = CASE
-    WHEN copied IS NULL AND removed_at IS NULL AND linked_agents.revision <= ${copied}
-    THEN linked_agents.record ELSE copied END`;
-
   const saveAgent = Effect.fnUntraced(function* (
     previous: RemoteAgentRecord | undefined,
     next: RemoteAgentRecord,
     position: number,
     revision: number,
-    copied: number,
   ) {
     yield* saveResults(previous, next, revision);
     yield* sql`INSERT INTO linked_agents (thread_id, project_id, machine_id, creator_thread_id,
@@ -168,7 +162,7 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
         ${next.state}, ${next.manager === true ? 1 : 0}, ${next.waitId != null ? 1 : 0},
         ${next.queuedSends.length > 0 ? 1 : 0}, ${next.endedAt}, ${position}, ${revision}, NULL,
         ${toRows(next).record})
-      ON CONFLICT (thread_id) DO UPDATE SET ${keepCopied(copied)}, project_id = excluded.project_id,
+      ON CONFLICT (thread_id) DO UPDATE SET project_id = excluded.project_id,
         machine_id = excluded.machine_id, creator_thread_id = excluded.creator_thread_id,
         state = excluded.state, manager = excluded.manager, held = excluded.held,
         queued = excluded.queued, ended_at = excluded.ended_at, position = excluded.position,
@@ -187,13 +181,12 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
 
   /**
    * Makes `next` the whole list, in this order, and writes only the agents that differ.
-   * `beforeRunning` gets the list as it was, before the first change after a complete copy, and
-   * says whether the file now has exactly that.
+   * `beforeRunning` gets the list as it was, before the first change after a complete copy.
    */
   const save = Effect.fnUntraced(
     function* (
       next: readonly RemoteAgentRecord[],
-      beforeRunning?: (saved: Saved) => Effect.Effect<boolean>,
+      beforeRunning?: (saved: Saved) => Effect.Effect<void>,
     ) {
       const saved = yield* read;
       for (const { threadId } of next) {
@@ -222,20 +215,19 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
       const removed = [...saved.entries.keys()].filter((id) => !kept.has(id));
       if (changes.length + removed.length === 0)
         return { revision: saved.revision, changed: false, urgent: [] };
-      const { revision, kind, copied } = yield* nextRevision;
-      const written = kind !== "paused" && beforeRunning ? yield* beforeRunning(saved) : false;
-      const inFile = written ? saved.revision : (copied ?? -1);
+      const { revision, kind } = yield* nextRevision;
+      if (kind !== "paused" && beforeRunning) yield* beforeRunning(saved);
       const urgent: UrgentChange[] = [];
       for (const { record, position } of changes) {
         const previous = saved.entries.get(record.threadId)?.record;
-        yield* saveAgent(previous, record, position, revision, inFile);
+        yield* saveAgent(previous, record, position, revision);
         const reason = urgentChange(previous, record);
         if (reason) urgent.push(reason);
       }
       const now = DateTime.formatIso(yield* DateTime.now);
       for (const id of removed)
-        yield* sql`UPDATE linked_agents SET ${keepCopied(inFile)}, removed_at = ${now},
-          revision = ${revision} WHERE thread_id = ${id}`;
+        yield* sql`UPDATE linked_agents SET removed_at = ${now}, revision = ${revision}
+          WHERE thread_id = ${id}`;
       return { revision, changed: true, urgent };
     },
     Effect.mapError((cause) =>

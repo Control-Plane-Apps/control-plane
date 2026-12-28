@@ -62,7 +62,7 @@ export const makeCopyCounter = (made: "written" | "would-write") => {
       lastCopy = now;
     } else if (waiting && now - lastCopy >= MINUTE_MS) {
       reasons.push("minute");
-      lastCopy += MINUTE_MS;
+      lastCopy = now;
     }
     // Unchanged agents are the same objects, so only the changed ones are looked at.
     const same = new Set(before);

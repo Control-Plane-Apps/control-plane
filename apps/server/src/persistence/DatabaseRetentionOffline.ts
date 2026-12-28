@@ -51,7 +51,7 @@ export class OfflinePruneDatabaseInUseError extends Schema.TaggedError<OfflinePr
   { dbPath: Schema.String, detail: Schema.String },
 ) {
   override get message(): string {
-    return `Refusing to prune ${this.dbPath}: the database is in use (${this.detail}). Quit Control Plane and try again.`;
+    return `Refusing to change ${this.dbPath}: the database is in use (${this.detail}). Quit Control Plane and try again.`;
   }
 }
 
@@ -96,9 +96,9 @@ export const assertNoLiveServerProcess = (input: {
  * Takes an exclusive lock on the database for the life of the connection.
  * Any other open connection (an idle server included) makes this fail with
  * SQLITE_BUSY immediately, and while it is held a server cannot open the
- * database, so the app cannot start in the middle of a prune.
+ * database, so the app cannot start in the middle of the work.
  */
-const acquireExclusiveLock = (dbPath: string) =>
+export const lockDatabaseOffline = (dbPath: string) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const inUse = (detail: string) => new OfflinePruneDatabaseInUseError({ dbPath, detail });
@@ -112,6 +112,13 @@ const acquireExclusiveLock = (dbPath: string) =>
         Effect.mapError((e) => inUse(`another connection holds the database open (${e.message})`)),
       );
     yield* sql.unsafe("COMMIT").pipe(Effect.mapError((e) => inUse(e.message)));
+  });
+
+const acquireExclusiveLock = (dbPath: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const inUse = (detail: string) => new OfflinePruneDatabaseInUseError({ dbPath, detail });
+    yield* lockDatabaseOffline(dbPath);
     yield* sql.unsafe("PRAGMA foreign_keys = ON").pipe(Effect.mapError((e) => inUse(e.message)));
     // Connection-scoped tuning only (nothing here is stored in the file). Deleting
     // millions of rows touches pages across the table and every index, so a large

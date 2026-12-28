@@ -42,7 +42,7 @@ export const linkedAgentsFileCommand = Command.make("linked-agents-file", {
         dbPath,
         serverRuntimeStatePath: config.serverRuntimeStatePath,
       });
-      const written = yield* writeLinkedAgentFile(config.stateDir).pipe(
+      const written = yield* writeLinkedAgentFile({ stateDir: config.stateDir, dbPath }).pipe(
         Effect.provide(NodeSqliteClient.layer({ filename: dbPath })),
       );
       if (written === null) {
@@ -50,6 +50,7 @@ export const linkedAgentsFileCommand = Command.make("linked-agents-file", {
         return;
       }
       yield* Console.log(`Wrote ${written.agents} agents to remote-agents.json.`);
+      yield* Console.log(`What was there before is in ${written.backup}.json and .sqlite.`);
       if (written.unreadable > 0)
         yield* Console.log(
           `${written.unreadable} more can only be read by a newer version and are not in the file.`,
