@@ -120,6 +120,11 @@ export interface OrchestrationEngineShape {
       readonly handedOver?: { readonly from: ThreadId; readonly claim: string };
       /** Server-only. Release a canceled startup only while it still owns the session. */
       readonly canceledPushSequence?: number;
+      /**
+       * Server-only. This start was accepted before the last restart and never
+       * reached a provider: its message is stored and its send limits are spent.
+       */
+      readonly resendsWaitingStart?: true;
       /** Local startup only. Persist the directory marker inside the session write transaction. */
       readonly restartPreparation?: {
         readonly previousTurnId?: string;

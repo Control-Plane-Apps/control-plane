@@ -1,0 +1,725 @@
+/**
+ * The record of accepted turn starts without an outcome, and what a server does
+ * with the ones an exited server left behind. Fork-owned.
+ *
+ * Between its commit and the provider, a message waits only in memory: behind
+ * a session start, a compaction, a rotation or the thread's own queue. Events do
+ * not replay, so a killed process forgets it. Each start therefore keeps one row
+ * from the commit until its outcome:
+ * - the engine writes it in the transaction that accepts the start, and removes
+ *   it in the one that records its turn, its steer receipt or its failure;
+ * - the command reactor stamps `handed_over_at` right before the provider call,
+ *   and notes the turn the provider answered with.
+ *
+ * So a row without a stamp proves the provider never saw the message, and it can
+ * be sent under its own id. A stamped one may have arrived. It is reported, never
+ * repeated. A release that does not know the table proves nothing about its own
+ * sends. `last_sequence` follows every event this release writes, so an event it
+ * did not write breaks the chain for good and the row is only ever reported.
+ *
+ * This holds for a killed or crashed process. A power failure or a kernel crash
+ * can take the last commits with it: a message together with its row, or a stamp
+ * alone, and then a message may be sent twice. Syncing each write would close
+ * that, but it blocks the main thread for milliseconds per message.
+ */
+import {
+  AGENT_PUSH_MESSAGE_PREFIX,
+  CommandId,
+  EventId,
+  MessageId,
+  ThreadId,
+  ThreadTurnStartRequestedPayload,
+  type OrchestrationEvent,
+  type OrchestrationAgentMessageSource,
+  type OrchestrationMessageSource,
+  type ProviderInstanceId,
+  type RuntimeMode,
+} from "@cp/contracts";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import type * as SqlClient from "effect/unstable/sql/SqlClient";
+
+import type { ProjectionThreadMessageRepositoryShape } from "../persistence/Services/ProjectionThreadMessages.ts";
+import {
+  AGENT_DELIVERY_RETRY_PREFIX,
+  AGENT_SEND_MESSAGE_PREFIX,
+  AGENT_STOP_PREFIX,
+  MANAGER_PHASE_PREFIX,
+} from "./agentProtocol.ts";
+import { instructionBlock } from "./coordinatorInstruction.ts";
+import type { OrchestrationEngineShape } from "./Services/OrchestrationEngine.ts";
+
+/** A message that takes the server down on every start is given up after this many resends. */
+const MAX_RESENDS = 3;
+
+/** After this long a message is reported instead: what it asked for may no longer apply. */
+const MAX_WAIT_MS = 24 * 60 * 60 * 1000;
+
+/** Keeps the rows in step with an event, inside the transaction that commits it. */
+export const recordWaitingStart = Effect.fnUntraced(function* (
+  sql: SqlClient.SqlClient,
+  event: OrchestrationEvent,
+  resent: boolean,
+) {
+  // Retention may drop an event in between, hence no strict equality.
+  yield* sql`UPDATE waiting_turn_starts SET last_sequence = ${event.sequence}
+    WHERE last_sequence >= (
+      SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events WHERE sequence < ${event.sequence}
+    )`;
+  if (event.type === "thread.turn-start-requested") {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    // A start that is requested again keeps its place in the thread's order.
+    yield* sql`INSERT INTO waiting_turn_starts
+        (thread_id, message_id, sequence, position, last_sequence, accepted_at)
+      VALUES (${event.payload.threadId}, ${event.payload.messageId}, ${event.sequence},
+        ${event.sequence}, ${event.sequence}, ${now})
+      ON CONFLICT (thread_id, message_id) DO UPDATE SET sequence = excluded.sequence,
+        last_sequence = excluded.last_sequence, handed_over_at = NULL, accepted_turn = NULL,
+        accepted_at = ${resent ? sql`accepted_at` : now}, attempts = attempts + ${resent ? 1 : 0}`;
+    return;
+  }
+  if (event.type === "thread.session-set") {
+    const { threadId, session } = event.payload;
+    if (session.status === "running" && session.activeTurnId !== null)
+      // A turn can adopt a message that still waits. Only a stamp says it was sent.
+      yield* sql`DELETE FROM waiting_turn_starts
+        WHERE thread_id = ${threadId} AND handed_over_at IS NOT NULL
+          AND (accepted_turn = ${session.activeTurnId} OR message_id = (
+            SELECT pending_message_id FROM projection_turns
+            WHERE thread_id = ${threadId} AND turn_id = ${session.activeTurnId}))`;
+    else if (
+      session.status === "error" ||
+      session.status === "stopped" ||
+      session.status === "interrupted"
+    )
+      yield* sql`DELETE FROM waiting_turn_starts
+        WHERE thread_id = ${threadId} AND accepted_turn IS NOT NULL`;
+    return;
+  }
+  if (event.type !== "thread.activity-appended") return;
+  const { kind, payload } = event.payload.activity;
+  if (!OUTCOMES.has(kind)) return;
+  const about = payload as { readonly requestId?: unknown; readonly messageId?: unknown } | null;
+  const messageId = about?.requestId ?? about?.messageId;
+  if (typeof messageId === "string")
+    yield* removeWaitingStart(sql, event.payload.threadId, messageId);
+});
+
+const OUTCOMES = new Set([
+  "provider.turn.start.failed",
+  "agent-send.dropped",
+  "provider.user-steer.accepted",
+  "context-compaction",
+]);
+
+/** The message has its outcome, or nothing will send it any more. */
+export const removeWaitingStart = (sql: SqlClient.SqlClient, threadId: string, messageId: string) =>
+  sql`DELETE FROM waiting_turn_starts WHERE thread_id = ${threadId} AND message_id = ${messageId}`.pipe(
+    Effect.asVoid,
+  );
+
+/**
+ * Call right before anything that may give the message to a provider. If this
+ * fails, the message must not be sent: a restart would send it again.
+ */
+export const markHandedOver = (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  messageId: string,
+  sequence: number,
+) =>
+  DateTime.now.pipe(
+    Effect.flatMap(
+      (now) =>
+        sql`UPDATE waiting_turn_starts SET handed_over_at = ${DateTime.formatIso(now)}
+        WHERE thread_id = ${threadId} AND message_id = ${messageId} AND sequence = ${sequence}`,
+    ),
+    Effect.asVoid,
+  );
+
+/**
+ * The provider answered with a turn. The row stays until that turn is recorded:
+ * until then nothing else shows that the message arrived.
+ */
+export const markAccepted = (
+  sql: SqlClient.SqlClient,
+  start: { readonly threadId: string; readonly messageId: string; readonly sequence: number },
+  turnId: string,
+  /** A receipt for this message follows, and it removes the row. */
+  receiptFollows: boolean,
+) =>
+  Effect.gen(function* () {
+    const own = sql`thread_id = ${start.threadId} AND message_id = ${start.messageId}
+      AND sequence = ${start.sequence}`;
+    yield* sql`UPDATE waiting_turn_starts SET accepted_turn = ${turnId} WHERE ${own}`;
+    if (!receiptFollows)
+      yield* sql`DELETE FROM waiting_turn_starts WHERE ${own} AND EXISTS (
+        SELECT 1 FROM projection_turns WHERE thread_id = ${start.threadId} AND turn_id = ${turnId})`;
+  });
+
+interface WaitingRow {
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly sequence: number;
+  readonly position: number;
+  readonly lastSequence: number;
+  readonly handedOverAt: string | null;
+  readonly acceptedAt: string;
+  readonly acceptedTurn: string | null;
+  readonly attempts: number;
+  /** Another release wrote events since, so nothing here proves what became of the message. */
+  readonly foreign: number;
+  /** Startup prepared this thread to continue its interrupted turn, and has not yet asked to. */
+  readonly continuing: number;
+  /** The start as it was requested. */
+  readonly start: string | null;
+  /** The command that first asked for the start. */
+  readonly requestedBy: string | null;
+  readonly title: string;
+  readonly deletedAt: string | null;
+  readonly archivedAt: string | null;
+  readonly settledAt: string | null;
+  readonly needsUser: number;
+  readonly projectId: string | null;
+  readonly projectClosed: number;
+  readonly coordinatorId: ThreadId | null;
+  readonly sessionStatus: string | null;
+  readonly activeTurnId: string | null;
+  readonly providerName: string | null;
+  readonly providerInstanceId: ProviderInstanceId | null;
+  readonly runtimeMode: RuntimeMode | null;
+  readonly retried: number;
+}
+
+/** Only messages without an outcome have a row, so this reads a handful of threads by key. */
+const listWaitingStarts = (sql: SqlClient.SqlClient) =>
+  sql<WaitingRow>`
+    SELECT w.thread_id AS "threadId", w.message_id AS "messageId", w.sequence, w.position,
+      w.last_sequence AS "lastSequence",
+      w.handed_over_at AS "handedOverAt", w.accepted_at AS "acceptedAt",
+      w.accepted_turn AS "acceptedTurn", w.attempts,
+      w.last_sequence < (SELECT MAX(sequence) FROM orchestration_events) AS "foreign",
+      EXISTS (
+        SELECT 1 FROM provider_session_runtime r
+        WHERE r.thread_id = w.thread_id AND r.status = 'starting'
+          AND json_extract(r.runtime_payload_json, '$.continueAfterServerUpdatePrepared') = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM provider_restart_attempts tried
+            WHERE tried.thread_id = r.thread_id AND tried.thread_created_at = t.created_at
+              AND tried.previous_turn
+                = json_extract(r.runtime_payload_json, '$.continueAfterServerUpdate')
+          )
+      ) AS continuing,
+      e.payload_json AS start, first.command_id AS "requestedBy",
+      COALESCE(t.title, '') AS title, t.deleted_at AS "deletedAt",
+      t.archived_at AS "archivedAt", t.settled_at AS "settledAt",
+      COALESCE(t.pending_approval_count > 0 OR t.pending_user_input_count > 0, 0) AS "needsUser",
+      t.project_id AS "projectId",
+      p.deleted_at IS NOT NULL OR json_extract(p.assistant_json, '$.archivedAt') IS NOT NULL
+        AS "projectClosed",
+      json_extract(p.assistant_json, '$.coordinatorThreadId') AS "coordinatorId",
+      s.status AS "sessionStatus", s.active_turn_id AS "activeTurnId",
+      s.provider_name AS "providerName", s.provider_instance_id AS "providerInstanceId",
+      COALESCE(s.runtime_mode, t.runtime_mode) AS "runtimeMode",
+      EXISTS (
+        SELECT 1 FROM orchestration_command_receipts retry
+        WHERE retry.command_id = ${AGENT_DELIVERY_RETRY_PREFIX} || w.message_id
+      ) AS retried
+    FROM waiting_turn_starts w
+    LEFT JOIN projection_threads t ON t.thread_id = w.thread_id
+    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+    LEFT JOIN projection_thread_sessions s ON s.thread_id = w.thread_id
+    LEFT JOIN orchestration_events e ON e.sequence = w.sequence
+    LEFT JOIN orchestration_events first ON first.sequence = w.position
+    ORDER BY w.position
+  `;
+
+/** Stops an agent or the server itself asked for. The user's own Stop has a client's id. */
+const STOPS_NOT_BY_THE_USER = [
+  AGENT_STOP_PREFIX,
+  "mcp-agent-stop:",
+  "mcp-agent-session-stop:",
+  "cp-remote-stop:",
+  "cp-remote-session-stop:",
+  "session-stop-for-archive:",
+  "assistant-home:yield-interrupt:",
+];
+
+/** Who stopped the thread after this message was accepted, or null. */
+const stoppedBy = (sql: SqlClient.SqlClient, row: WaitingRow) =>
+  sql<{ commandId: string | null }>`
+    SELECT command_id AS "commandId" FROM orchestration_events
+    WHERE aggregate_kind = 'thread' AND stream_id = ${row.threadId}
+      AND event_type IN ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+      AND sequence > ${row.sequence}
+      -- An interrupt that names a turn is about that turn alone.
+      AND (event_type = 'thread.session-stop-requested'
+        OR json_extract(payload_json, '$.turnId') IS NULL)
+      -- Settling and moving a thread also stop its session. Neither is a Stop.
+      AND (command_id GLOB 'session-stop-for-settle:*'
+        OR command_id GLOB 'cp-handoff-stop:*') IS NOT 1`.pipe(
+    Effect.map((stops) =>
+      stops.length === 0
+        ? null
+        : stops.every(({ commandId }) =>
+              STOPS_NOT_BY_THE_USER.some((prefix) => commandId?.startsWith(prefix)),
+            )
+          ? ("agent" as const)
+          : ("user" as const),
+    ),
+  );
+
+/** Whether the thread's own history already shows what became of the message. */
+const isConcluded = (sql: SqlClient.SqlClient, row: WaitingRow) =>
+  sql`
+    SELECT 1 FROM projection_turns
+    WHERE thread_id = ${row.threadId} AND turn_id IS NOT NULL
+      AND (turn_id = ${row.acceptedTurn} OR (pending_message_id = ${row.messageId}
+        -- A turn also adopts the message that waited when it began. This release
+        -- saw that turn begin and still had not sent the message.
+        AND NOT (${row.handedOverAt === null ? 1 : 0} AND EXISTS (
+          SELECT 1 FROM orchestration_events began
+          WHERE began.aggregate_kind = 'thread' AND began.stream_id = ${row.threadId}
+            AND began.sequence > ${row.position} AND began.sequence <= ${row.lastSequence}
+            AND began.event_type = 'thread.session-set'
+            AND json_extract(began.payload_json, '$.session.activeTurnId')
+              = projection_turns.turn_id
+        ))))
+    UNION ALL
+    SELECT 1 FROM projection_thread_activities
+    WHERE thread_id = ${row.threadId}
+      AND kind IN ('provider.user-steer.accepted', 'agent-send.dropped', 'context-compaction')
+      AND COALESCE(json_extract(payload_json, '$.requestId'),
+        json_extract(payload_json, '$.messageId')) = ${row.messageId}
+    UNION ALL
+    -- The sender already has its result.
+    SELECT 1 FROM orchestration_command_receipts
+    WHERE command_id = ${AGENT_PUSH_MESSAGE_PREFIX} || ${row.threadId} || ':' || ${row.messageId}
+      AND status = 'accepted'
+    UNION ALL
+    -- A retry reuses the id, so only a failure after this start counts.
+    SELECT 1 FROM orchestration_events
+    WHERE aggregate_kind = 'thread' AND stream_id = ${row.threadId}
+      AND event_type = 'thread.activity-appended' AND json_valid(payload_json)
+      AND json_extract(payload_json, '$.activity.kind') = 'provider.turn.start.failed'
+      AND json_extract(payload_json, '$.activity.payload.requestId') = ${row.messageId}
+      AND sequence > ${row.sequence}
+    LIMIT 1`.pipe(Effect.map((found) => found.length > 0));
+
+/**
+ * Whether the agent ran a message that was sent after this one. A message that
+ * waited behind a compaction is requested a second time, so its first request
+ * decides which of the two came later.
+ */
+const isOvertaken = (sql: SqlClient.SqlClient, row: WaitingRow) =>
+  sql`
+    SELECT 1 FROM orchestration_events later
+    WHERE later.aggregate_kind = 'thread' AND later.stream_id = ${row.threadId}
+      AND later.event_type = 'thread.turn-start-requested' AND later.sequence > ${row.position}
+      -- IN, not a join: SQLite then reads the thread's turns once.
+      AND json_extract(later.payload_json, '$.messageId') IN (
+        SELECT ran.pending_message_id FROM projection_turns ran
+        WHERE ran.thread_id = ${row.threadId} AND ran.turn_id IS NOT NULL
+          AND ran.pending_message_id <> ${row.messageId}
+      )
+      AND json_extract(later.payload_json, '$.messageId') NOT IN (
+        SELECT message_id FROM waiting_turn_starts
+        WHERE thread_id = ${row.threadId} AND handed_over_at IS NULL
+      )
+      AND json_extract(later.payload_json, '$.messageId') NOT IN (
+        SELECT json_extract(earlier.payload_json, '$.messageId') FROM orchestration_events earlier
+        WHERE earlier.aggregate_kind = 'thread' AND earlier.stream_id = ${row.threadId}
+          AND earlier.event_type = 'thread.turn-start-requested'
+          AND earlier.sequence < ${row.position}
+      )
+    LIMIT 1`.pipe(Effect.map((found) => found.length > 0));
+
+const decodeStart = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ThreadTurnStartRequestedPayload),
+);
+
+const INSTRUCTION_PREFIX = "cp-managed-send:instruction-";
+
+/** The coordinator turn's claim behind an instruction, whether it was sent at once or queued. */
+const instructionClaim = (row: WaitingRow) => {
+  const queued = `${AGENT_SEND_MESSAGE_PREFIX}${row.threadId}:managed-v2:`;
+  const command = row.messageId.startsWith(queued)
+    ? row.messageId.slice(queued.length)
+    : row.requestedBy;
+  return command?.startsWith(INSTRUCTION_PREFIX) ? command.slice(INSTRUCTION_PREFIX.length) : null;
+};
+
+export interface WaitingMessage {
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly source: OrchestrationMessageSource | null;
+  readonly text: string;
+}
+
+interface Deps {
+  readonly sql: SqlClient.SqlClient;
+  readonly engine: OrchestrationEngineShape;
+  readonly messages: Pick<ProjectionThreadMessageRepositoryShape, "getByMessageId">;
+  /** Tells a manager on another machine that its request ended. False if that is not possible. */
+  readonly tellLinkedManager: (request: LostRequest) => Effect.Effect<boolean>;
+}
+
+/** A request of a manager on another machine whose agent here is archived or deleted. */
+export interface LostRequest {
+  readonly threadId: ThreadId;
+  readonly title: string;
+  readonly projectId: string | null;
+  readonly coordinatorId: ThreadId | null;
+  readonly messageId: MessageId;
+  readonly source: OrchestrationAgentMessageSource;
+  readonly text: string;
+  readonly detail: string;
+}
+
+/** Starts by the thread they wait in, as `sequence`. A start requested again gets a new one. */
+export type DeferredStarts = Map<ThreadId, ReadonlySet<number>>;
+
+const makeRecovery = ({ sql, engine, messages, tellLinkedManager }: Deps) => {
+  const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+
+  const append = (input: {
+    readonly id: string;
+    readonly threadId: ThreadId;
+    readonly kind: string;
+    readonly summary: string;
+    readonly payload: Record<string, unknown>;
+  }) =>
+    Effect.gen(function* () {
+      const createdAt = yield* nowIso;
+      yield* engine.dispatch({
+        type: "thread.activity.append",
+        commandId: CommandId.make(input.id),
+        threadId: input.threadId,
+        activity: {
+          id: EventId.make(input.id),
+          turnId: null,
+          createdAt,
+          tone: "error",
+          kind: input.kind,
+          summary: input.summary,
+          payload: input.payload,
+        },
+        createdAt,
+      });
+    });
+
+  /**
+   * The thread that hears about a message whose sender gets no result back. A
+   * sender that asked for one gets it, unless the agent is gone from its lists.
+   * The coordinator stands in for a sender that is gone or cannot be reached.
+   */
+  const noticeThread = (row: WaitingRow, source: OrchestrationMessageSource | null) =>
+    Effect.gen(function* () {
+      if (source?.kind !== "agent" || source.scheduleId) return null;
+      if (row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)) return null;
+      const closed = row.archivedAt !== null || row.deletedAt !== null;
+      if (source.replyTo && !closed) return null;
+      const sender = source.replyTo ?? source.threadId ?? null;
+      const [local] = yield* sql<{ id: ThreadId; isSender: number }>`
+        SELECT thread_id AS id, thread_id = ${sender} AS "isSender" FROM projection_threads
+        WHERE thread_id IN (${sender}, ${row.coordinatorId})
+          AND thread_id <> ${row.threadId} AND deleted_at IS NULL AND archived_at IS NULL
+        ORDER BY thread_id = ${sender} DESC LIMIT 1`;
+      if (!local) return null;
+      const route = local.isSender ? "To" : `From "${source.threadTitle ?? "another agent"}" to`;
+      return { threadId: local.id, route: `${route} "${row.title}"` };
+    });
+
+  /**
+   * Records the one outcome. That removes the row in its own commit, so it comes
+   * last. Every id is fixed, so a restart in between repeats nothing.
+   */
+  const report = (
+    row: WaitingRow,
+    source: OrchestrationMessageSource | null,
+    text: string,
+    /** Why it was not sent. Null when it may have been. */
+    reason: string | null,
+  ) =>
+    Effect.gen(function* () {
+      const fromUser = source?.kind !== "agent";
+      const unconfirmed = reason === null;
+      const summary = !unconfirmed
+        ? "Message was not sent after a restart"
+        : row.foreign
+          ? "Message may not have been sent"
+          : "Message interrupted by restart";
+      const detail = !unconfirmed
+        ? `Control Plane restarted before this message was sent. ${reason} It was not sent. Send it again if it still applies.`
+        : `${
+            row.foreign
+              ? "Another version of Control Plane ran while this message waited, so it may or may not have been sent."
+              : fromUser
+                ? "Control Plane restarted before this message was confirmed as started."
+                : "Control Plane restarted while this message was being handed to the agent, so it may have arrived."
+          } It was not sent again. ${
+            fromUser
+              ? "Check the conversation, then send it again if needed."
+              : "Check what the agent did before sending it again."
+          }`;
+      const closed = row.archivedAt !== null || row.deletedAt !== null;
+      const managerTold =
+        closed && source?.kind === "agent" && source.replyTo !== undefined
+          ? yield* tellLinkedManager({ ...row, source, text, detail })
+          : false;
+      const listener = managerTold ? null : yield* noticeThread(row, source);
+      if (listener !== null)
+        yield* append({
+          id: `cp-waiting-notice:${row.sequence}`,
+          threadId: listener.threadId,
+          kind: "agent-send.dropped",
+          summary: `${unconfirmed ? "Message may not have arrived" : "Message was not sent"}: ${row.title}`,
+          payload: { messageId: row.messageId, detail: `${detail}\n\n${listener.route}: ${text}` },
+        });
+      if (row.deletedAt !== null)
+        return yield* removeWaitingStart(sql, row.threadId, row.messageId);
+      if (managerTold || (listener !== null && source?.kind === "agent" && source.replyTo))
+        // A failure would become a second result once the agent is unarchived.
+        return yield* append({
+          id: `cp-stopped-start:waiting:${row.sequence}`,
+          threadId: row.threadId,
+          kind: "agent-send.dropped",
+          summary,
+          payload: { messageId: row.messageId, requestId: row.messageId, detail },
+        });
+      yield* append({
+        id: `cp-waiting-failed:${row.sequence}`,
+        threadId: row.threadId,
+        kind: "provider.turn.start.failed",
+        summary,
+        payload: {
+          requestId: row.messageId,
+          detail,
+          // Bars the automatic second attempt that a failed result otherwise gets.
+          ...(unconfirmed && row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)
+            ? { resultDelivery: "uncertain" }
+            : {}),
+        },
+      });
+    });
+
+  const getMessage = (row: WaitingRow) =>
+    messages
+      .getByMessageId({ messageId: row.messageId })
+      .pipe(
+        Effect.map((message) =>
+          Option.getOrNull(Option.filter(message, (found) => found.role === "user")),
+        ),
+      );
+
+  /** A message that may have been sent already: by this release, or by another one. */
+  const mayHaveBeenSent = (row: WaitingRow) => row.handedOverAt !== null || row.foreign === 1;
+
+  /** Reports such a message, unless its outcome shows elsewhere. */
+  const reportUnconfirmed = Effect.fnUntraced(function* (row: WaitingRow) {
+    const message = yield* getMessage(row);
+    const settledElsewhere =
+      message === null ||
+      ((row.foreign === 1 || row.acceptedTurn !== null) && (yield* isConcluded(sql, row))) ||
+      (row.acceptedTurn !== null && (yield* isOvertaken(sql, row))) ||
+      // The user stopped their own message. That is not news to them.
+      (message.source?.kind !== "agent" && (yield* stoppedBy(sql, row)) === "user");
+    if (settledElsewhere) return yield* removeWaitingStart(sql, row.threadId, row.messageId);
+    yield* report(row, message.source ?? null, message.text, null);
+  });
+
+  /** One message that cannot be recovered keeps its row and never holds up the rest. */
+  const isolated =
+    (row: WaitingRow) =>
+    <A, E>(effect: Effect.Effect<A, E>) =>
+      effect.pipe(
+        Effect.asVoid,
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("waiting message not recovered", {
+                threadId: row.threadId,
+                messageId: row.messageId,
+                cause: Cause.pretty(cause),
+              }),
+        ),
+      );
+
+  return { nowIso, append, report, getMessage, mayHaveBeenSent, reportUnconfirmed, isolated };
+};
+
+/**
+ * Cold startup only, before interrupted turns are continued: a message that may
+ * have reached the provider holds the thread's one pending slot, and a turn is
+ * not continued while an unexplained start holds it.
+ */
+export const reportUnconfirmedStarts = Effect.fn("reportUnconfirmedStarts")(function* (
+  deps: Deps & { readonly live: ReadonlySet<string> },
+) {
+  const recovery = makeRecovery(deps);
+  for (const row of yield* listWaitingStarts(deps.sql))
+    if (!deps.live.has(row.threadId) && recovery.mayHaveBeenSent(row))
+      yield* recovery.reportUnconfirmed(row).pipe(recovery.isolated(row));
+});
+
+/**
+ * At cold startup this runs after orphaned sessions are settled, and before the
+ * server accepts commands or its reactors run, so nothing can pass a waiting
+ * message. Messages to a thread that is about to continue its interrupted turn
+ * are returned instead: sent now, they would cancel that turn or be taken for its
+ * prompt. The caller passes them in as `deferred` once the turn runs or has failed.
+ *
+ * The engine refuses both a send and a report while a Project is being moved, so
+ * such a row stays for the next start.
+ */
+export const recoverWaitingStarts = Effect.fn("recoverWaitingStarts")(function* <E>(
+  deps: Deps & {
+    /** Threads with a provider session in this process keep their messages. */
+    readonly live: ReadonlySet<string>;
+    readonly deferred?: { readonly threadId: ThreadId; readonly starts: ReadonlySet<number> };
+    /** Whether the sender may no longer give this agent work. */
+    readonly obsolete: (message: WaitingMessage) => Effect.Effect<boolean, E>;
+  },
+) {
+  const { sql, engine, deferred } = deps;
+  const { nowIso, append, report, getMessage, mayHaveBeenSent, reportUnconfirmed, isolated } =
+    makeRecovery(deps);
+  const settled = new Set<ThreadId>();
+
+  /** Why a message that was never sent must not be sent now, or null. */
+  const heldBack = Effect.fnUntraced(function* (
+    row: WaitingRow,
+    source: OrchestrationMessageSource | null,
+    stopped: "agent" | "user" | null,
+    text: string,
+  ) {
+    if (row.messageId.startsWith(MANAGER_PHASE_PREFIX))
+      return "An approved phase is only ever sent once. Its manager has to assign it again.";
+    if (row.deletedAt !== null) return "The agent was deleted while this message waited.";
+    if (stopped !== null)
+      return source?.kind !== "agent" && stopped === "agent"
+        ? "The agent was stopped, but not by you, while this message waited."
+        : "The agent was stopped while this message waited.";
+    if (row.projectClosed || row.archivedAt !== null)
+      return "The agent was archived while this message waited.";
+    if (row.settledAt !== null) return "The agent was settled while this message waited.";
+    if (row.needsUser) return "The agent is waiting for an approval or an answer from the user.";
+    if (DateTime.toEpochMillis(yield* DateTime.now) - Date.parse(row.acceptedAt) > MAX_WAIT_MS)
+      return "It waited for more than a day.";
+    if (row.attempts >= MAX_RESENDS)
+      return `The server stopped ${row.attempts + 1} times before it could send this message.`;
+    if (yield* isOvertaken(sql, row)) return "The agent already worked on a later message.";
+    const claim = instructionClaim(row);
+    if (claim !== null && source?.kind === "agent") {
+      const block = yield* instructionBlock(sql, claim, source.threadId ?? "", row.threadId, true);
+      if (block) return block;
+    }
+    const { threadId, messageId } = row;
+    return (yield* deps.obsolete({ threadId, messageId, source, text }))
+      ? "Its sender no longer manages this agent."
+      : null;
+  });
+
+  const recover = Effect.fnUntraced(function* (row: WaitingRow) {
+    const { threadId, messageId } = row;
+    const message = yield* getMessage(row);
+    if (row.start === null || message === null)
+      return yield* removeWaitingStart(sql, threadId, messageId);
+    const source = message.source ?? null;
+    const stopped = yield* stoppedBy(sql, row);
+    // A result has its own retry, which takes the whole batch and checks every
+    // hold again. It gets one, so only a second interruption is handled here.
+    if (messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX) && !row.retried && row.deletedAt === null)
+      return yield* append({
+        id: `cp-waiting-failed:${row.sequence}`,
+        threadId,
+        kind: "provider.turn.start.failed",
+        summary: "Agent result delivery interrupted by restart",
+        payload: {
+          requestId: messageId,
+          detail: "The server exited before it sent this result. It is sent again.",
+        },
+      });
+    const reason = yield* heldBack(row, source, stopped, message.text);
+    if (reason !== null) return yield* report(row, source, message.text, reason);
+
+    const start = yield* decodeStart(row.start);
+    const createdAt = yield* nowIso;
+    // At startup no process runs this turn, and it would take the message as a steer.
+    if (
+      !deferred &&
+      !settled.has(threadId) &&
+      (row.activeTurnId !== null ||
+        row.sessionStatus === "running" ||
+        row.sessionStatus === "starting")
+    ) {
+      yield* engine.dispatch({
+        type: "thread.session.set",
+        commandId: CommandId.make(`cp-waiting-session:${row.sequence}`),
+        threadId,
+        session: {
+          threadId,
+          status: "error",
+          providerName: row.providerName,
+          ...(row.providerInstanceId ? { providerInstanceId: row.providerInstanceId } : {}),
+          runtimeMode: row.runtimeMode ?? start.runtimeMode,
+          activeTurnId: null,
+          lastError: "Provider session did not survive a server restart.",
+          updatedAt: createdAt,
+        },
+        createdAt,
+      });
+      settled.add(threadId);
+    }
+    const { messageId: _, threadId: __, createdAt: ___, ...request } = start;
+    yield* engine
+      .dispatch(
+        {
+          type: "thread.turn.start",
+          commandId: CommandId.make(`cp-resend:${row.sequence}`),
+          threadId,
+          ...request,
+          message: {
+            messageId,
+            role: "user",
+            text: message.text,
+            attachments: message.attachments ?? [],
+            ...(source ? { source } : {}),
+          },
+          createdAt,
+        },
+        { resendsWaitingStart: true },
+      )
+      .pipe(
+        Effect.catch((error) =>
+          report(
+            row,
+            source,
+            message.text,
+            ("detail" in error ? error.detail : undefined) ?? error.message,
+          ),
+        ),
+      );
+  });
+
+  const later: DeferredStarts = new Map();
+  for (const row of yield* listWaitingStarts(sql)) {
+    if (deps.live.has(row.threadId)) continue;
+    if (deferred) {
+      // Anything else in the thread was accepted since and is on its way.
+      if (row.threadId !== deferred.threadId || !deferred.starts.has(row.sequence)) continue;
+      if (mayHaveBeenSent(row)) continue;
+    } else if (mayHaveBeenSent(row)) {
+      yield* reportUnconfirmed(row).pipe(isolated(row));
+      continue;
+    } else if (row.continuing) {
+      later.set(row.threadId, new Set([...(later.get(row.threadId) ?? []), row.sequence]));
+      continue;
+    }
+    yield* recover(row).pipe(isolated(row));
+  }
+  return later;
+});

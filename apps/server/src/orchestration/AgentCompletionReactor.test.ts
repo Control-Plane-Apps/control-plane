@@ -127,6 +127,14 @@ const EngineLayer = withEngineDependencies(
   ),
 );
 
+/** Recovers starts from a release that kept no `waiting_turn_starts`, as after an upgrade. */
+const recoverUnadoptedAsks = (live: ReadonlySet<ThreadId>) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`DELETE FROM waiting_turn_starts`;
+    yield* AgentCompletionReactor.recoverUnadoptedAsks(live);
+  });
+
 const NOW = "2026-09-28T12:00:00.000Z";
 const PROJECT = ProjectId.make("project-personal");
 const COORDINATOR = ThreadId.make("coordinator");
@@ -2152,7 +2160,7 @@ describe("AgentCompletionReactor", () => {
         `accepted cp-start:${heldSend}`,
       ]);
       // A cold orphan is discovered even after the Project marker is gone.
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* recoverUnadoptedAsks(new Set());
       yield* f.withReactor(() => Effect.void);
       assert.strictEqual(yield* f.turnStartsOf(pushId), 2);
       // A plain workspace owes no new results.
@@ -2288,12 +2296,12 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
         ids.slice(0, 2),
       );
       yield* TestClock.setTime(Date.parse(NOW) + 86400000);
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([COORDINATOR]));
+      yield* recoverUnadoptedAsks(new Set([COORDINATOR]));
       yield* f.withReactor(() => Effect.void);
       assert.strictEqual(yield* f.turnStartsOf(schedule), 0);
       assert.strictEqual(yield* f.turnStartsOf(head), 1);
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* recoverUnadoptedAsks(new Set());
+      yield* recoverUnadoptedAsks(new Set());
       yield* f.withReactor((drain) =>
         Effect.gen(function* () {
           assert.strictEqual(yield* f.turnStartsOf(head), 2);
@@ -2568,15 +2576,15 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
           });
         }
         yield* TestClock.setTime(Date.parse(NOW) + 180_000);
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([agent]));
+        yield* recoverUnadoptedAsks(new Set([agent]));
         yield* f.withReactor(() => Effect.void);
         assert.strictEqual(yield* f.turnStartsOf(next), 0);
         assert.isEmpty(yield* f.activities(agent, "provider.turn.start.failed"));
         if (mode === "legacy-cleared") {
           yield* sql`DELETE FROM projection_turns WHERE pending_message_id = ${first} AND turn_id IS NULL`;
         }
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
         yield* f.withReactor(() => Effect.void);
         assert.lengthOf(yield* f.activities(agent, "provider.turn.start.failed"), 1);
         assert.strictEqual(yield* f.turnStartsOf(first), 1);
@@ -2586,7 +2594,7 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
         assert.strictEqual(messages[0]?.id, pushIdOf(agent, first));
         assert.include(messages[0]?.text ?? "", "Ask again.");
         yield* f.finishTurn(agent, T("next"), "Second answer.");
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
         yield* f.withReactor(() => Effect.void);
         assert.lengthOf(yield* f.activities(agent, "provider.turn.start.failed"), 1);
         const replies = yield* f.userMessages(manager);
@@ -2624,11 +2632,11 @@ describe("AgentCompletionReactor with scheduled prompts", () => {
       `;
       assert.isEmpty(yield* pending);
       yield* sql`INSERT INTO projection_turns SELECT * FROM legacy_pending`;
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([agent]));
+      yield* recoverUnadoptedAsks(new Set([agent]));
       assert.deepStrictEqual(yield* pending, [{ id: first }]);
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* recoverUnadoptedAsks(new Set());
       assert.isEmpty(yield* pending);
-      yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+      yield* recoverUnadoptedAsks(new Set());
       assert.lengthOf(yield* f.activities(agent, "agent-send.dropped"), 1);
       assert.isEmpty(yield* f.activities(agent, "provider.turn.start.failed"));
       assert.isEmpty(yield* f.userMessages(COORDINATOR));
@@ -2974,10 +2982,10 @@ describe("Assistant ask delivery", () => {
             yield* sql`DELETE FROM projection_turns WHERE pending_message_id = ${first} AND turn_id IS NULL`;
           }
         }
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set([COORDINATOR]));
+        yield* recoverUnadoptedAsks(new Set([COORDINATOR]));
         assert.isEmpty(yield* f.activities(COORDINATOR, "provider.turn.start.failed"));
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
         assert.lengthOf(yield* f.activities(COORDINATOR, "provider.turn.start.failed"), 1);
         yield* f.withReactor(() => Effect.void);
         yield* f.withReactor(() => Effect.void);
@@ -3009,7 +3017,7 @@ describe("Assistant ask delivery", () => {
           yield* f.startTurn(COORDINATOR, M("later-user"));
           yield* f.finishTurn(COORDINATOR, T("later"), "Actual replacement answer.");
         }
-        yield* AgentCompletionReactor.recoverUnadoptedAsks(new Set());
+        yield* recoverUnadoptedAsks(new Set());
         yield* f.withReactor(() => Effect.void);
         const replies = yield* f.userMessages(assistant);
         assert.lengthOf(replies, 1);

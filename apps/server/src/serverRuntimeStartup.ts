@@ -31,6 +31,7 @@ import * as Crypto from "effect/Crypto";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -355,6 +356,12 @@ const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>)
 
 const ORPHANED_PROVIDER_SESSION_ERROR =
   "Provider session did not survive a server restart. Send a new message to continue.";
+const INTERRUPTED_CONTINUATION_ERROR =
+  "The server stopped again while it continued this turn, so the turn may not be finished. Check what was done, then send a new message to continue.";
+const UNSTARTED_CONTINUATION_ERROR =
+  "This turn did not start again after the server restart. Send a new message to continue.";
+/** Longer than a provider session may take to start, so only a lost continuation gets here. */
+const CONTINUATION_START_LIMIT = "10 minutes";
 const SERVER_UPDATE_CONTINUATION_KEY = "continueAfterServerUpdate";
 const SERVER_UPDATE_CONTINUATION_PROMPT = "Continue where you left off.";
 
@@ -674,14 +681,18 @@ export const reconcileProviderSessions = Effect.gen(function* () {
           USING(thread_id,thread_created_at,previous_turn)
         WHERE a.thread_id=${thread.id} AND a.thread_created_at=${thread.createdAt} AND a.previous_turn=${previous}`;
       if (prior) {
-        // A provider call cannot share our transaction. Only an exact
-        // receipt permits cleanup. An unresolved attempt must never replay.
-        if (prior.resumed && continuationMarked)
+        // A provider call cannot share our transaction, so the provider may have
+        // run this attempt. It must never replay. No process runs it any more
+        // either, so end it, or everyone waiting for its result waits forever.
+        if (preparedWhileReady && thread.latestTurn && thread.latestTurn.turnId !== previous) {
           yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(Effect.ignore);
-        else if (!prior.resumed)
-          yield* Effect.logWarning("Unconfirmed provider restart, withholding replay", {
-            threadId: thread.id,
-          });
+          continue;
+        }
+        yield* Effect.logWarning("Interrupted provider restart, withholding replay", {
+          threadId: thread.id,
+          confirmed: prior.resumed !== null,
+        });
+        yield* settleAsError(INTERRUPTED_CONTINUATION_ERROR);
         continue;
       }
       const transition = (stopped: boolean) =>
@@ -758,16 +769,30 @@ export const reconcileProviderSessions = Effect.gen(function* () {
       if (!prepared.value) {
         // A committed Stop can outlive its provider. The same transaction
         // guard checks the inverse Stop condition and exact snapshot owner.
-        yield* transition(true).pipe(
+        const stopped = yield* transition(true).pipe(
           Effect.retry({ times: 1 }),
           Effect.catch((cause) =>
-            Effect.logWarning("Failed to settle a stopped restart", { threadId: thread.id, cause }),
+            Effect.logWarning("Failed to settle a stopped restart", {
+              threadId: thread.id,
+              cause,
+            }).pipe(Effect.as(false)),
           ),
         );
+        if (stopped) continue;
+        // Neither continued nor stopped, for example because it asked the user
+        // something. Its provider is gone, unless someone else took over since.
+        const [untouched] = yield* sql`SELECT 1 FROM projection_thread_sessions
+          WHERE thread_id=${thread.id} AND status=${session.status}
+            AND active_turn_id IS ${session.activeTurnId} AND updated_at=${session.updatedAt}
+            AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+              AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+              AND event_type IN ('thread.session-stop-requested','thread.session-set','thread.turn-start-requested'))`;
+        if (untouched) yield* settleAsError(ORPHANED_PROVIDER_SESSION_ERROR);
         continue;
       }
       yield* forkParked(
         Effect.gen(function* () {
+          let abandoned = false;
           const continuation = Effect.gen(function* () {
             const providerInstanceId = binding.value.providerInstanceId;
             if (providerInstanceId === undefined) {
@@ -889,29 +914,93 @@ export const reconcileProviderSessions = Effect.gen(function* () {
               ),
             );
           });
-          const continuationExit = yield* Effect.exit(continuation);
-          if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
-            if (Exit.isSuccess(continuationExit) && continuationExit.value) {
-              yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(
-                Effect.uninterruptible,
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("failed to clear completed provider session continuation", {
-                    threadId: thread.id,
-                    cause,
-                  }),
-                ),
-              );
+          const resuming = yield* Effect.gen(function* () {
+            const continuationExit = yield* Effect.exit(continuation);
+            if (Exit.isSuccess(continuationExit) || Cause.hasInterrupts(continuationExit.cause)) {
+              if (Exit.isSuccess(continuationExit) && continuationExit.value) {
+                yield* clearContinuationMarkers(directory, [thread.id], previous).pipe(
+                  Effect.uninterruptible,
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("failed to clear completed provider session continuation", {
+                      threadId: thread.id,
+                      cause,
+                    }),
+                  ),
+                );
+              }
+              return;
             }
-            return;
-          }
-          yield* Effect.logWarning("failed to continue provider session after server restart", {
-            threadId: thread.id,
-            cause: continuationExit.cause,
+            if (abandoned) return;
+            yield* Effect.logWarning("failed to continue provider session after server restart", {
+              threadId: thread.id,
+              cause: continuationExit.cause,
+            });
+            yield* settleAsError(
+              "Could not continue this thread after the server restart. Send a new message to continue.",
+            ).pipe(Effect.ignoreCause);
+          }).pipe(Effect.forkChild);
+
+          // Neither a new turn nor a failure: end it, or its result and every
+          // message behind it wait for ever. An open provider call says nothing,
+          // because some answer only when the turn ends, so anything the turn
+          // left in the log counts. The log also survives a rewind.
+          const began = sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+            AND stream_id=${thread.id} AND sequence>${snapshotSequence} AND CASE event_type
+              WHEN 'thread.session-set' THEN json_extract(payload_json,'$.session.status')='running'
+                AND json_extract(payload_json,'$.session.activeTurnId') IS NOT NULL
+              WHEN 'thread.message-sent' THEN json_extract(payload_json,'$.role')='assistant'
+                AND json_extract(payload_json,'$.turnId')<>${previous}
+              WHEN 'thread.activity-appended' THEN
+                json_extract(payload_json,'$.activity.turnId')<>${previous}
+                OR json_extract(payload_json,'$.activity.kind')
+                  IN ('approval.requested','user-input.requested')
+              WHEN 'thread.turn-diff-completed' THEN json_extract(payload_json,'$.turnId')<>${previous}
+              ELSE 0 END LIMIT 1`;
+          // A newer message, a Stop or another change to the thread decides from here on.
+          const takenOver = sql`SELECT 1 FROM orchestration_events WHERE aggregate_kind='thread'
+            AND stream_id=${thread.id} AND sequence>${snapshotSequence}
+            AND event_type IN ('thread.session-stop-requested','thread.turn-start-requested',
+              'thread.reverted','thread.settled','thread.archived','thread.deleted') LIMIT 1`;
+          const unstarted = Effect.gen(function* () {
+            const waits = yield* sql`SELECT 1 FROM projection_thread_sessions
+              WHERE thread_id=${thread.id} AND status IN ('starting','ready','running')
+                AND active_turn_id IS NULL`;
+            return (
+              waits.length > 0 && (yield* began).length === 0 && (yield* takenOver).length === 0
+            );
           });
-          yield* settleAsError(
-            "Could not continue this thread after the server restart. Send a new message to continue.",
-          ).pipe(Effect.ignoreCause);
-        }),
+          // Another permission mode replaces the provider session, which gets its own time.
+          let sessionSince = snapshotSequence;
+          for (;;) {
+            yield* Effect.sleep(CONTINUATION_START_LIMIT);
+            if (!(yield* unstarted)) return yield* Fiber.await(resuming);
+            const [replaced] = yield* sql<{
+              sequence: number | null;
+            }>`SELECT MAX(sequence) AS sequence
+              FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=${thread.id}
+                AND sequence>${sessionSince} AND event_type='thread.runtime-mode-set'`;
+            if (!replaced?.sequence) break;
+            sessionSince = replaced.sequence;
+          }
+          abandoned = true;
+          yield* Effect.logWarning("Continued turn never started", { threadId: thread.id });
+          yield* Fiber.interrupt(resuming).pipe(Effect.timeoutOption("30 seconds"));
+          if (!(yield* unstarted)) return;
+          // Its provider must not start the turn after all.
+          yield* providerService
+            .stopSession({ threadId: thread.id })
+            .pipe(Effect.timeoutOption("30 seconds"), Effect.ignoreCause({ log: true }));
+          if (yield* unstarted) yield* settleAsError(UNSTARTED_CONTINUATION_ERROR);
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Cause.hasInterrupts(cause)
+              ? Effect.failCause(cause)
+              : Effect.logWarning("failed to end a continued turn", {
+                  threadId: thread.id,
+                  cause,
+                }),
+          ),
+        ),
       );
       continue;
     }
@@ -1176,13 +1265,14 @@ export const make = (options?: StartupOptions) =>
         "assistant-asks.reconcile",
         Effect.gen(function* () {
           const provider = yield* ProviderService.ProviderService;
-          const protectedThreads = new Set((yield* provider.listSessions()).map((s) => s.threadId));
+          const live = new Set((yield* provider.listSessions()).map((s) => s.threadId));
+          const protectedThreads = new Set(live);
           for (const binding of yield* providerSessionDirectory.listBindings()) {
             if (readServerUpdateContinuationTurnId(binding.runtimePayload) !== null) {
               protectedThreads.add(binding.threadId);
             }
           }
-          yield* recoverUnadoptedAsks(protectedThreads);
+          yield* recoverUnadoptedAsks(protectedThreads, live);
         }).pipe(
           Effect.ignore({
             log: true,
@@ -1201,6 +1291,18 @@ export const make = (options?: StartupOptions) =>
       );
 
       yield* runStartupPhase("provider-sessions.reconcile", reconcileProviderSessions);
+      // The reactors listen but do not run yet, and no client can send. So what
+      // was waiting goes first, in the order it was sent.
+      const recoverWaiting = orchestrationReactor.recoverWaitingStarts;
+      if (recoverWaiting)
+        yield* runStartupPhase(
+          "waiting-messages.recover",
+          Effect.gen(function* () {
+            const provider = yield* ProviderService.ProviderService;
+            const live = yield* provider.listSessions();
+            yield* recoverWaiting(new Set(live.map((session) => session.threadId)));
+          }).pipe(Effect.ignoreCause({ log: true, message: "Could not recover waiting messages" })),
+        );
       yield* runStartupPhase("worktree-setups.reconcile", reconcileWorktreeSetups);
 
       yield* Effect.logDebug("startup phase: syncing clean projects");
