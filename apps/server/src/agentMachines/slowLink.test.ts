@@ -7,10 +7,14 @@ import {
 } from "@cp/shared/hostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
@@ -28,8 +32,9 @@ import { AGENT_MACHINE_PROTOCOL_VERSION, STILL_ANSWERING } from "./AgentMachineC
 import { AgentMachines, AgentMachinesLive, type AgentMachinesShape } from "./AgentMachines.ts";
 import { LocalStallMeter } from "./linkLiveness.ts";
 import { encodeTokenSecret } from "./machineToken.ts";
+import { limitBeforeSend, withSendDeadline } from "./patientShell.ts";
 import { makeRemoteAgentBridge, RemoteAgentBridge } from "./RemoteAgentBridge.ts";
-import { RemoteAgentsLive } from "./RemoteAgents.ts";
+import { RemoteAgents, RemoteAgentsLive } from "./RemoteAgents.ts";
 import { RemoteAgentStore } from "./RemoteAgentStore.ts";
 import {
   makePeerThread,
@@ -41,11 +46,20 @@ import {
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+const decodeCommand = Schema.decodeUnknownSync(
+  Schema.fromJsonString(Schema.Struct({ commandId: Schema.String })),
+);
 const LINK_DELAY_MS = 750;
 const CHUNK_MS = 500;
 const STEP_MS = 250;
 
 interface Peer {
+  /** How long any answer takes to begin. */
+  delayMs: number;
+  /** How much longer a read of one thread takes. */
+  threadMs: number;
+  /** How long its answer to a start takes. It has the message at once. */
+  startMs: number;
   /** How long the shell's body takes after its first bytes. */
   bodyMs: number;
   /** Where the peer stops: refuses connections, never answers, or goes silent this far into a body. */
@@ -57,9 +71,14 @@ interface Peer {
   workspaceRoot: string;
   /** When each shell was asked for. */
   readonly shells: Array<number>;
+  /** Ids of the commands it took. */
+  readonly took: Array<string>;
 }
 
 const makePeer = (id: string): Peer => ({
+  delayMs: LINK_DELAY_MS,
+  threadMs: 0,
+  startMs: 0,
   bodyMs: 0,
   gone: null,
   status: 200,
@@ -68,6 +87,7 @@ const makePeer = (id: string): Peer => ({
   threads: [makePeerThread(`${id}-agent`)],
   workspaceRoot: "/work/acme",
   shells: [],
+  took: [],
 });
 
 const descriptor = (environmentId: string) => ({
@@ -78,6 +98,10 @@ const descriptor = (environmentId: string) => ({
   orchestrationProtocolVersion: AGENT_MACHINE_PROTOCOL_VERSION,
   capabilities: {},
 });
+
+/** The effect with the services of here, to run beside the polls. */
+const bound = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.map(Effect.context<R>(), (context) => Effect.provideContext(effect, context));
 
 /** Lets every promise a body read is made of settle. Nothing here waits for time or the disk. */
 const settle = Effect.promise(async () => {
@@ -92,7 +116,11 @@ const slowLink = <A, E>(
     readonly stall: { ms: number };
     /** Polls as the server does for this long and returns when `mini` was first marked, in ms. */
     readonly poll: (ms: number) => Effect.Effect<number | null>;
-  }) => Effect.Effect<A, E, RemoteAgentBridge | RemoteAgentStore | AgentMachines>,
+  }) => Effect.Effect<
+    A,
+    E,
+    RemoteAgentBridge | RemoteAgentStore | AgentMachines | RemoteAgents | Scope.Scope
+  >,
 ) =>
   Effect.gen(function* () {
     const peers: Record<string, Peer> = { mini: makePeer("mini"), mac: makePeer("mac") };
@@ -104,7 +132,7 @@ const slowLink = <A, E>(
         if (peer.gone === "refused") return yield* Effect.fail(new Error("ECONNREFUSED") as never);
         const isShell = url.pathname === "/api/orchestration/shell";
         if (isShell) peer.shells.push(yield* Clock.currentTimeMillis);
-        yield* Effect.sleep(LINK_DELAY_MS);
+        yield* Effect.sleep(peer.delayMs);
         if (peer.gone === "silent") return yield* Effect.never;
         const answer = (body: string | ReadableStream<Uint8Array>, status = 200) =>
           HttpClientResponse.fromWeb(
@@ -118,6 +146,29 @@ const slowLink = <A, E>(
             encodeJson({
               workspace: { root: peer.workspaceRoot, branch: "main", commit: "a".repeat(40) },
               idle: true,
+            }),
+          );
+        if (request.method === "POST" && request.body._tag === "Uint8Array") {
+          const command = decodeCommand(new TextDecoder().decode(request.body.body));
+          if (!peer.took.includes(command.commandId)) peer.took.push(command.commandId);
+          yield* Effect.sleep(peer.startMs);
+          return answer(encodeJson({ sequence: peer.took.length }));
+        }
+        const read = peer.threads.find((one) => url.pathname.endsWith(`/threads/${one.id}`));
+        if (read) yield* Effect.sleep(peer.threadMs);
+        if (read)
+          return answer(
+            encodeJson({
+              snapshotSequence: 1,
+              thread: {
+                ...read,
+                deletedAt: null,
+                messages: [],
+                proposedPlans: [],
+                activities: [],
+                checkpoints: [],
+              },
+              page: { snapshotSequence: 1, beforeCursor: null, hasMore: false, agentTurns: [] },
             }),
           );
         if (!isShell) return answer("{}", 404);
@@ -193,7 +244,7 @@ const slowLink = <A, E>(
       Layer.provide(Layer.succeed(HostProcessHomeDirectory, "/synthetic/home")),
     );
     const layer = Layer.effect(RemoteAgentBridge, makeRemoteAgentBridge).pipe(
-      Layer.provide(RemoteAgentsLive),
+      Layer.provideMerge(RemoteAgentsLive),
       Layer.provideMerge(machines),
       Layer.provideMerge(MemoryRemoteAgentStore),
       Layer.provide(
@@ -545,5 +596,205 @@ describe("a machine that is gone", () => {
         }
       }),
     ),
+  );
+});
+
+describe("an order over a slow link", () => {
+  /** Sends as a tool does. Polls until it answered, and says how and after how long. */
+  const order = (
+    poll: (ms: number) => Effect.Effect<number | null>,
+    send: Effect.Effect<{ readonly queued: boolean }, { readonly detail: string }>,
+  ) =>
+    Effect.gen(function* () {
+      const from = yield* Clock.currentTimeMillis;
+      let ms = 0;
+      const fiber = yield* withSendDeadline(send).pipe(
+        Effect.ensuring(Effect.map(Clock.currentTimeMillis, (now) => void (ms = now - from))),
+        Effect.forkScoped,
+      );
+      while (!fiber.pollUnsafe()) yield* poll(STEP_MS);
+      const exit = yield* Fiber.await(fiber);
+      return {
+        ms,
+        sent: Exit.isSuccess(exit),
+        ...(Exit.isSuccess(exit) && exit.value.queued ? { queued: true } : {}),
+      };
+    });
+  const message = Effect.gen(function* () {
+    const remote = yield* RemoteAgents;
+    const record = yield* agent;
+    return yield* remote.send(record, {
+      text: "Check the total",
+      sender: { id: record.creatorThreadId, title: "Acme" },
+      replyTo: record.creatorThreadId,
+      runtimeMode: "approval-required",
+    });
+  });
+  const settled = Effect.gen(function* () {
+    const store = yield* RemoteAgentStore;
+    yield* store.update("mini-agent", (record) => ({
+      ...record,
+      state: "settled" as const,
+      endedAt: TEST_NOW,
+    }));
+  });
+
+  for (const wakes of [false, true])
+    it.effect(
+      `goes out once after a list that takes 4 s${wakes ? " and wakes its agent" : ""}`,
+      () =>
+        slowLink(({ mini, poll }) =>
+          Effect.gen(function* () {
+            if (wakes) {
+              mini.threads = [
+                makePeerThread("mini-agent", { settledAt: TEST_NOW, settledOverride: "settled" }),
+              ];
+              yield* settled;
+            }
+            mini.bodyMs = 4_000;
+            const result = yield* order(poll, yield* bound(message));
+            expect(result.sent).toBe(true);
+            expect(result.ms).toBeLessThanOrEqual(10_000);
+            yield* poll(20_000);
+            expect(mini.took).toHaveLength(1);
+          }),
+        ),
+    );
+
+  it.effect("goes out when each small request takes 4 s, and leaves the machine up", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        const store = yield* RemoteAgentStore;
+        const send = yield* bound(message);
+        // Without a poll beside it: these are the send's own requests.
+        yield* store.update("mini-agent", (record) => ({ ...record, state: "settled" as const }));
+        yield* poll(3_000);
+        mini.delayMs = 4_000;
+        for (let round = 1; round <= 4; round++) {
+          yield* store.update("mini-agent", (record) => ({
+            ...record,
+            state: "settled" as const,
+            inFlight: null,
+            queuedSends: [],
+          }));
+          yield* order(poll, send);
+          expect(yield* machines.isReachable("mini")).toBe(true);
+          expect(mini.took).toHaveLength(round);
+        }
+      }),
+    ),
+  );
+
+  it.effect("ends after 10 s when the machine is silent, and nothing was sent", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        yield* settled;
+        yield* poll(1_000);
+        mini.gone = "silent";
+        const result = yield* order(poll, yield* bound(message));
+        expect(result).toEqual({ sent: false, ms: 10_000 });
+        expect(mini.took).toHaveLength(0);
+      }),
+    ),
+  );
+
+  it.effect("is never called failed when it went out and its answer comes too late", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        // The list takes most of the time, so the start gets less than its usual 13 s.
+        mini.bodyMs = 9_000;
+        mini.startMs = 20_000;
+        const result = yield* order(poll, yield* bound(message));
+        expect(result.sent).toBe(true);
+        expect(result.ms).toBeGreaterThan(20_000);
+        expect(result.ms).toBeLessThanOrEqual(23_250);
+        expect((yield* agent).queuedSends).toHaveLength(1);
+        mini.startMs = 0;
+        yield* poll(60_000);
+        // Asked about again under the same id only.
+        expect(mini.took).toHaveLength(1);
+      }),
+    ),
+  );
+
+  for (const [delayMs, bodyMs, startMs] of [
+    [2_500, 7_000, 60_000],
+    [2_900, 0, 60_000],
+    [6_000, 3_500, 60_000],
+    [9_500, 0, 0],
+    [9_900, 0, 60_000],
+  ] as const)
+    it.effect(`ends within 27 s and arrives once or not at all: ${delayMs}+${bodyMs} ms`, () =>
+      slowLink(({ mini, poll }) =>
+        Effect.gen(function* () {
+          yield* settled;
+          Object.assign(mini, { delayMs, bodyMs, startMs });
+          const result = yield* order(poll, yield* bound(message));
+          expect(result.ms).toBeLessThanOrEqual(27_000);
+          const record = yield* agent;
+          const kept = record.queuedSends.length + (record.inFlight ? 1 : 0);
+          // The sender hears a failure only when nothing left and nothing waits here.
+          expect({ kept, took: result.sent ? 0 : mini.took.length }).toEqual({
+            kept: result.sent ? 1 : 0,
+            took: 0,
+          });
+          // Without having arrived it is only ever called queued.
+          if (result.sent && mini.took.length === 0) expect(result.queued).toBe(true);
+          Object.assign(mini, { delayMs: LINK_DELAY_MS, bodyMs: 0, startMs: 0 });
+          yield* poll(60_000);
+          expect(mini.took).toHaveLength(result.sent ? 1 : 0);
+        }),
+      ),
+    );
+
+  it.effect("ends after 3 s when the machine is known to be away", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        mini.gone = "silent";
+        yield* poll(40_000);
+        expect(yield* machines.isReachable("mini")).toBe(false);
+        const result = yield* order(poll, yield* bound(message));
+        expect(result).toEqual({ sent: false, ms: 3_000 });
+        expect(mini.took).toHaveLength(0);
+      }),
+    ),
+  );
+
+  it.effect("does not hold up the polls of another machine", () =>
+    slowLink(({ mini, mac, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        yield* store.put(makeRecord({ threadId: "mac-agent", machineId: "mac" }));
+        yield* settled;
+        yield* poll(3_000);
+        const send = yield* bound(message);
+        mini.gone = "silent";
+        const before = mac.shells.length;
+        yield* order(poll, send);
+        const gaps = mac.shells.slice(before).map((at, i, all) => (i ? at - all[i - 1]! : 0));
+        expect(gaps.length).toBeGreaterThan(1);
+        expect(Math.max(...gaps)).toBeLessThanOrEqual(4_500);
+      }),
+    ),
+  );
+
+  it.effect("leaves less time to a request the later it begins, and none after 27 s", () =>
+    Effect.gen(function* () {
+      const limits: Array<number> = [];
+      const at = (ms: number) =>
+        Effect.gen(function* () {
+          yield* Effect.sleep(ms);
+          limits.push(Duration.toMillis(yield* limitBeforeSend(true)()));
+        });
+      const fiber = yield* withSendDeadline(
+        Effect.all([at(0), at(6_000), at(3_000), at(15_000), at(9_000)]),
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust(40_000);
+      yield* Fiber.join(fiber);
+      expect(limits).toEqual([10_000, 8_000, 5_000, 3_000, 0]);
+      expect(Duration.toMillis(yield* limitBeforeSend(true)())).toBe(3_000);
+    }),
   );
 });

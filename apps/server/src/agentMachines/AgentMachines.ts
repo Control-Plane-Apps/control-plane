@@ -72,18 +72,22 @@ import {
   fetchPeerWorkspace,
   fetchPeerThread,
   PeerError,
+  CUT_SHORT,
   NOT_SENT,
+  OUT_OF_TIME,
   postPeerReach,
   renewPeerToken,
   sendClaudePlanAssignment,
   requirePeerIdentity,
   ANSWER_TOO_LONG,
   PATIENT_SHELL_TIMEOUT,
+  PeerRequestLimit,
   STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
   type PeerCommand,
 } from "./AgentMachineClient.ts";
+import { limitBeforeSend } from "./patientShell.ts";
 import {
   LinkRenewRefusal,
   MAX_RENEWAL_SLEEP_MS,
@@ -410,6 +414,8 @@ const make = Effect.gen(function* () {
   ): Effect.Effect<A, PeerError> =>
     Effect.suspend(() => {
       const stallAtStart = stallMeter();
+      // A machine already known to be away gets the usual time only.
+      const mayWait = operation === "machine" && !liveness.get(machineId)?.down;
       return Effect.gen(function* () {
         const config = yield* machineConfig(machineId);
         const stored = yield* readToken(machineId);
@@ -459,6 +465,7 @@ const make = Effect.gen(function* () {
         }
         return result;
       }).pipe(
+        Effect.provideService(PeerRequestLimit, limitBeforeSend(mayWait)),
         withHttp,
         Effect.tapError((error) =>
           Effect.flatMap(nowMs, (failedAt) => {
@@ -467,6 +474,8 @@ const make = Effect.gen(function* () {
             if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
             // Its answer was still arriving, so this is neither a miss nor a whole answer.
             if (error.code === STILL_ANSWERING) return Effect.void;
+            // It got no request, or less than the usual time for its answer.
+            if (error.code === OUT_OF_TIME || error.code === CUT_SHORT) return Effect.void;
             // Bytes alone do not keep a machine up: it must finish an answer now and then.
             if (error.code === ANSWER_TOO_LONG) {
               const since =

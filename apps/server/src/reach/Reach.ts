@@ -23,7 +23,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import {
-  NOT_SENT,
+  provesUnsent,
   REACH_REFUSED,
   REACH_REQUEST_TIMEOUT,
 } from "../agentMachines/AgentMachineClient.ts";
@@ -385,7 +385,7 @@ export const make = Effect.gen(function* () {
       const outcome = yield* agentMachines.reach(machine.id, body, bound).pipe(Effect.result);
       if (Result.isFailure(outcome)) {
         const error = outcome.failure;
-        const unsent = error.code === NOT_SENT;
+        const unsent = provesUnsent(error);
         // Only a request that never left, or a refused token, proves nothing was sent.
         // A connection that dropped later may have delivered it.
         switch (error.kind) {

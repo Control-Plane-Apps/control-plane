@@ -264,19 +264,21 @@ describe("a wake without an answer", () => {
       expect(h.pushes()).toEqual([expect.stringContaining("Done.")]);
     }));
 
-  test("runs before a correction that follows it", (h) =>
-    Effect.gen(function* () {
-      yield* seed(h);
-      h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
-      expect(yield* send()).toEqual({ queued: true });
-      expect(yield* send({ text: "Only its first page." })).toEqual({ queued: true });
-      const order = (yield* saved).queuedSends.map((item) => item.messageId);
-      expect(order).toHaveLength(2);
-      expect(order[0]).toBe(h.asked[0]);
-      yield* poll(3);
-      expect(h.ran).toEqual(order);
-      expect(h.pushes()).toHaveLength(2);
-    }));
+  // The machine may have the first one already: the second still waits, and each runs once.
+  for (const first of ["never arrives", "answer lost"] as const)
+    test(`runs before a correction that follows it: ${first}`, (h) =>
+      Effect.gen(function* () {
+        yield* seed(h);
+        h.link.start = (n) => (n === 0 ? first : "answered");
+        expect(yield* send()).toEqual({ queued: true });
+        expect(yield* send({ text: "Only its first page." })).toEqual({ queued: true });
+        const order = (yield* saved).queuedSends.map((item) => item.messageId);
+        expect(order).toHaveLength(2);
+        expect(order[0]).toBe(h.asked[0]);
+        yield* poll(3);
+        expect(h.ran).toEqual(order);
+        expect(h.pushes()).toHaveLength(2);
+      }));
 
   test("waits with one notice while its machine is gone, and goes out when it is back", (h) =>
     Effect.gen(function* () {
