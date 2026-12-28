@@ -6,14 +6,14 @@ import {
 import type { ExecutionEnvironmentDescriptor } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
-import { askAgainWhenSilent } from "./askAgain";
+import { type AskOptions, askAgainWhenSilent } from "./askAgain";
 import {
   isRefusedRequest,
   lateStartupRefusalReporter,
   PrimaryEnvironmentRequestError,
   retryTransientBootstrap,
 } from "./auth";
-import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { pastBrowserCache, PrimaryEnvironmentHttpClient } from "./httpClient";
 
 import { runPrimaryHttp } from "../../lib/runtime";
 import { readPrimaryEnvironmentTarget } from "./target";
@@ -41,16 +41,18 @@ function createPrimaryKnownEnvironment(input: {
   );
 }
 
-async function requestPrimaryEnvironmentDescriptor(
-  limitMs?: number,
-): Promise<ExecutionEnvironmentDescriptor> {
+async function requestPrimaryEnvironmentDescriptor({
+  limitMs,
+  signal,
+}: AskOptions): Promise<ExecutionEnvironmentDescriptor> {
   try {
     const request = PrimaryEnvironmentHttpClient.pipe(
       Effect.flatMap((client) => client.metadata.descriptor()),
+      pastBrowserCache,
     );
     return await (limitMs === undefined
-      ? runPrimaryHttp(request)
-      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs))));
+      ? runPrimaryHttp(request, { signal })
+      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs)), { signal }));
   } catch (error) {
     throw PrimaryEnvironmentRequestError.fromCause({
       operation: "fetch-environment-descriptor",

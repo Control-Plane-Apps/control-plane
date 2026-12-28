@@ -18,8 +18,8 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "../../pairingUrl";
 
-import { askAgainWhenSilent } from "./askAgain";
-import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { type AskOptions, askAgainWhenSilent } from "./askAgain";
+import { pastBrowserCache, PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
 import { signInMark } from "./signInMark";
 
@@ -196,14 +196,15 @@ export function askSessionState(
   });
 }
 
-let lateRefusalHandler = () => {};
+let lateRefusalHandler: (stands: () => boolean) => void = () => {};
 let signInsHere = 0;
 
 /**
  * Sets what happens when a startup request is refused after another one like it
  * was already accepted. Startup has moved on by then, so its result cannot say so.
+ * `stands` turns false once this page signs in anew.
  */
-export function onLateStartupRefusal(handler: () => void): void {
+export function onLateStartupRefusal(handler: (stands: () => boolean) => void): void {
   lateRefusalHandler = handler;
 }
 
@@ -213,9 +214,16 @@ export function onLateStartupRefusal(handler: () => void): void {
  */
 export function lateStartupRefusalReporter(): () => void {
   const askedAt = signInsHere;
+  const stands = () => askedAt === signInsHere;
   return () => {
-    if (askedAt === signInsHere) lateRefusalHandler();
+    if (stands()) lateRefusalHandler(stands);
   };
+}
+
+function askStartupSessionState(): Promise<AuthSessionState> {
+  return retryTransientBootstrap(() =>
+    askSessionState({ onLateRefusal: lateStartupRefusalReporter() }),
+  );
 }
 
 /** Whether the server answered that this browser may not ask. */
@@ -223,15 +231,19 @@ export function isRefusedRequest(error: unknown): boolean {
   return isPrimaryEnvironmentRequestError(error) && (error.status === 401 || error.status === 403);
 }
 
-/** Asks the server once, without retrying. Waits for as long as it takes unless `limitMs` is set. */
-export async function requestSessionState(limitMs?: number): Promise<AuthSessionState> {
+/** Asks the server once, without retrying. */
+export async function requestSessionState({
+  limitMs,
+  signal,
+}: Partial<AskOptions> = {}): Promise<AuthSessionState> {
   try {
     const request = PrimaryEnvironmentHttpClient.pipe(
       Effect.flatMap((client) => client.auth.session({ headers: {} })),
+      pastBrowserCache,
     );
     return await (limitMs === undefined
-      ? runPrimaryHttp(request)
-      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs))));
+      ? runPrimaryHttp(request, { signal })
+      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs)), { signal }));
   } catch (error) {
     throw PrimaryEnvironmentRequestError.fromCause({
       operation: "fetch-session-state",
@@ -253,6 +265,7 @@ export function hasPrimarySession(): Promise<boolean> {
     PrimaryEnvironmentHttpClient.pipe(
       Effect.flatMap((client) => client.auth.session({ headers: {} })),
       Effect.map((session) => session.authenticated),
+      pastBrowserCache,
       Effect.timeout(SESSION_CHECK_TIMEOUT_MS),
     ),
   ).catch(() => true);
@@ -336,7 +349,7 @@ async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionS
   const startedAt = Date.now();
 
   while (true) {
-    const session = await fetchSessionState();
+    const session = await askStartupSessionState();
     if (session.authenticated) {
       return session;
     }
@@ -417,9 +430,7 @@ export function isTransientBootstrapError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  const currentSession = await retryTransientBootstrap(() =>
-    askSessionState({ onLateRefusal: lateStartupRefusalReporter() }),
-  );
+  const currentSession = await askStartupSessionState();
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
   }

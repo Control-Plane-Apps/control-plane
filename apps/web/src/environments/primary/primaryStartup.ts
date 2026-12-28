@@ -21,7 +21,7 @@ export const primaryStartup = createStartupCheck({
   publish: (state) => appAtomRegistry.set(primaryStartupAtom, state),
 });
 
-onLateStartupRefusal(primaryStartup.signInEnded);
+onLateStartupRefusal(primaryStartup.refusedLate);
 
 /** The desktop app picks its own server's port at each launch, so the address is no key there. */
 export function primaryServerKey(target: PrimaryEnvironmentTarget): string {

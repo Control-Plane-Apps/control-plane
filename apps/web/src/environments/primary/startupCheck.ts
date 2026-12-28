@@ -49,6 +49,8 @@ export function createStartupCheck<G extends SignIn>(deps: {
   let remembered: RememberedPrimary | null = null;
   let refusal: G | null = null;
   let signedIn = false;
+  /** A late refusal from before the sign-in was accepted here, see `refusedLate`. */
+  let earlyRefusal: (() => boolean) | null = null;
   let identity: (Identity & { readonly server: string }) | null = null;
   let waiting: Array<() => void> = [];
 
@@ -86,10 +88,22 @@ export function createStartupCheck<G extends SignIn>(deps: {
   };
 
   const signedInResult = (result: G) => {
+    const refusedBefore = earlyRefusal?.() ?? false;
+    earlyRefusal = null;
     if (result.status !== "authenticated") return refuse(result);
     signedIn = true;
     refusal = null;
+    if (refusedBefore) return signInEnded();
     settle();
+  };
+
+  const signInEnded = () => {
+    forgetPrimary(deps.storage());
+    // The pairing screen also tries to connect. It has nothing to hide, and
+    // loading it again would lose a half-typed code.
+    if (!signedIn) return;
+    signedIn = false;
+    move("ended");
   };
 
   const identified = (server: string, found: Identity) => {
@@ -128,13 +142,16 @@ export function createStartupCheck<G extends SignIn>(deps: {
     /** Reports a sign-in result that startup or pairing got the ordinary way. */
     signInChecked: signedInResult,
     /** The server ended this sign-in after startup, so nothing of it may show. */
-    signInEnded() {
-      forgetPrimary(deps.storage());
-      // The pairing screen also tries to connect. It has nothing to hide, and
-      // loading it again would lose a half-typed code.
-      if (!signedIn) return;
-      signedIn = false;
-      move("ended");
+    signInEnded,
+    /**
+     * A startup request was refused after another one like it was accepted. When
+     * that comes before the sign-in counts here, saved content goes at once and
+     * the refusal is kept, so an accepted answer cannot undo it while it `stands`.
+     */
+    refusedLate(stands: () => boolean) {
+      if (signedIn) return signInEnded();
+      earlyRefusal = stands;
+      refuse(null);
     },
     /** Reports the identity a server gave the ordinary way. */
     identified,

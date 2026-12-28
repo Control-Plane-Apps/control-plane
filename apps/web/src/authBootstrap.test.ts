@@ -321,7 +321,9 @@ describe("resolveInitialServerAuthGateState", () => {
   it("gives up on one session check only when it was sent with a limit", async () => {
     await installAuthApi({ session: () => authenticatedSession(LOOPBACK_AUTH) });
     const { requestSessionState } = await import("./environments/primary/auth");
-    await expect(requestSessionState(10_000)).resolves.toMatchObject({ authenticated: true });
+    await expect(requestSessionState({ limitMs: 10_000 })).resolves.toMatchObject({
+      authenticated: true,
+    });
 
     await disposeHttpTest?.();
     const silent = await installEnvironmentHttpTest({ session: () => Effect.never });
@@ -329,7 +331,7 @@ describe("resolveInitialServerAuthGateState", () => {
     vi.useFakeTimers();
     const limited = vi.fn();
     const unlimited = vi.fn();
-    void requestSessionState(10_000).catch(limited);
+    void requestSessionState({ limitMs: 10_000 }).catch(limited);
     void requestSessionState().catch(unlimited);
     await vi.advanceTimersByTimeAsync(9_000);
     expect(limited).not.toHaveBeenCalled();
@@ -545,6 +547,23 @@ describe("resolveInitialServerAuthGateState", () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(requests).toHaveLength(1);
       expect(onAnswer).not.toHaveBeenCalled();
+    });
+
+    it("reports a late refusal of the check right after pairing", async () => {
+      const { requests, onLateRefusal, cancel } = await startRecovery();
+      cancel();
+      const { submitServerAuthCredential } = await import("./environments/primary");
+      const paired = submitServerAuthCredential("code");
+      requests.at(-1)!.answer(browserSession([]));
+      await vi.advanceTimersByTimeAsync(10_000);
+      const [first, repeat] = requests.slice(-2);
+      repeat!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await paired;
+      expect(onLateRefusal).not.toHaveBeenCalled();
+
+      first!.answer(unauthenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onLateRefusal).toHaveBeenCalledTimes(1);
     });
 
     it("does not count a refusal from before the desktop signed in again", async () => {

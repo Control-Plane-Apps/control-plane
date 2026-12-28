@@ -96,6 +96,23 @@ describe("signInMark", () => {
       }
     });
 
+    it("moves on again when the other code is accepted later", () => {
+      const tabs = twoTabs();
+      tabs.pairA.accepted();
+      // The other code still waits, and this sign-in already works.
+      const first = tabs.load();
+      const saved = sealSaved(first.page, "first");
+      expect(first.isCurrent()).toBe(true);
+      expect(openSaved(first.page, tabs.saved)).toBeNull();
+
+      tabs.pairB.accepted();
+      expect(first.isCurrent()).toBe(false);
+      expect(first.hasNewSignIn()).toBe(true);
+      const second = tabs.load();
+      expect(openSaved(second.page, saved)).toBeNull();
+      expect(openSaved(second.page, tabs.saved)).toBeNull();
+    });
+
     it("lets both tabs go on when both codes are refused, in either order", () => {
       for (const first of ["pairA", "pairB"] as const) {
         const tabs = twoTabs();

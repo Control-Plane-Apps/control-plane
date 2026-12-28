@@ -8,6 +8,7 @@ type Answer = "yes" | "no";
 function start() {
   const requests: Array<{
     readonly limitMs: number | undefined;
+    readonly signal: AbortSignal;
     readonly answer: (answer: Answer) => void;
     readonly fail: (error: unknown) => void;
   }> = [];
@@ -15,9 +16,10 @@ function start() {
   const cancel = new AbortController();
   const settled = vi.fn();
   void askAgainWhenSilent<Answer>({
-    ask: (limitMs) =>
+    ask: ({ limitMs, signal }) =>
       new Promise((answer, fail) => {
-        requests.push({ limitMs, answer, fail });
+        signal.addEventListener("abort", () => fail(signal.reason));
+        requests.push({ limitMs, signal, answer, fail });
       }),
     isRefusal: (outcome) =>
       outcome.status === "fulfilled" ? outcome.value === "no" : outcome.reason === "401",
@@ -116,12 +118,34 @@ describe("askAgainWhenSilent", () => {
     const run = start();
     await vi.advanceTimersByTimeAsync(5_000);
     run.cancel();
-    await vi.advanceTimersByTimeAsync(120_000);
-    expect(run.requests).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(4_999);
     expect(run.settled.mock.calls).toEqual([[{ error: "cancelled" }]]);
     run.requests[0]!.answer("no");
     await flush();
     expect(run.onLateRefusal).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(run.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["the repeat was accepted", (run: ReturnType<typeof start>) => run.requests[1]!.answer("yes")],
+    ["the question was cancelled", (run: ReturnType<typeof start>) => run.cancel()],
+  ])("ends the first request a short time after %s", async (_, finish) => {
+    const run = start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    finish(run);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(run.requests[0]!.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(run.requests[0]!.signal.aborted).toBe(true);
+    expect(run.settled).toHaveBeenCalledTimes(1);
+    expect(run.onLateRefusal).not.toHaveBeenCalled();
+  });
+
+  it("never ends the first request while the question is open", async () => {
+    const run = start();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(run.requests[0]!.signal.aborted).toBe(false);
   });
 
   it("keeps two requests open at most and gives each repeat longer", async () => {
