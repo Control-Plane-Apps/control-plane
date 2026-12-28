@@ -97,7 +97,7 @@ const slowLink = <A, E>(
   Effect.gen(function* () {
     const peers: Record<string, Peer> = { mini: makePeer("mini"), mac: makePeer("mac") };
     const stall = { ms: 0 };
-    const clock = yield* Clock.Clock;
+    const scope = yield* Effect.scope;
     const http = HttpClient.make((request, url) =>
       Effect.gen(function* () {
         const peer = peers[url.hostname.split(".")[0]!]!;
@@ -132,24 +132,21 @@ const slowLink = <A, E>(
         );
         const chunks = Math.ceil(peer.bodyMs / CHUNK_MS) + 1;
         const size = Math.ceil(bytes.length / chunks);
-        let sent = 0;
-        return answer(
-          new ReadableStream<Uint8Array>(
-            {
-              pull: async (controller) => {
-                if (typeof peer.gone === "number" && sent * CHUNK_MS >= peer.gone)
-                  return new Promise(() => {});
-                if (sent > 0)
-                  await Effect.runPromise(
-                    Effect.provideService(Effect.sleep(CHUNK_MS), Clock.Clock, clock),
-                  );
-                controller.enqueue(bytes.subarray(sent * size, (sent + 1) * size));
-                if (++sent === chunks) controller.close();
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-        );
+        let body!: ReadableStreamDefaultController<Uint8Array>;
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => void (body = controller),
+        });
+        yield* Effect.gen(function* () {
+          for (let sent = 0; sent < chunks; sent++) {
+            if (typeof peer.gone === "number" && sent * CHUNK_MS >= peer.gone) return;
+            if (sent > 0) yield* Effect.sleep(CHUNK_MS);
+            // The reader may have hung up, or the peer may be gone by now.
+            if (peer.gone === "silent" || body.desiredSize === null) return;
+            yield* Effect.try(() => body.enqueue(bytes.subarray(sent * size, (sent + 1) * size)));
+          }
+          yield* Effect.try(() => body.close());
+        }).pipe(Effect.ignore, Effect.forkIn(scope));
+        return answer(stream);
       }),
     );
     const home = {
@@ -162,7 +159,7 @@ const slowLink = <A, E>(
       label: id,
       baseUrl: `https://${id}.example.test`,
       enabled: true,
-      preference: 50,
+      preference: 50 as const,
     });
     const machines = AgentMachinesLive.pipe(
       Layer.provide(Layer.succeed(LocalStallMeter, () => stall.ms)),
@@ -273,7 +270,26 @@ describe("a machine that answers slowly", () => {
     slowLink(({ mini, poll }) =>
       Effect.gen(function* () {
         mini.bodyMs = 30_000;
+        const asked = mini.shells.length;
         expect(yield* poll(90_000)).toBeNull();
+        // Each read is given up after 15 s and asked again.
+        expect(mini.shells.length - asked).toBeGreaterThanOrEqual(4);
+      }),
+    ),
+  );
+
+  it.effect("is not marked while it flaps between fast, slow and one lost answer", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        for (let round = 0; round < 5; round++) {
+          mini.bodyMs = 0;
+          expect(yield* poll(6_000)).toBeNull();
+          mini.bodyMs = 8_000;
+          expect(yield* poll(16_000)).toBeNull();
+          mini.gone = "silent";
+          expect(yield* poll(4_000)).toBeNull();
+          mini.gone = null;
+        }
       }),
     ),
   );
@@ -352,7 +368,8 @@ describe("a machine that answers slowly", () => {
         const store = yield* RemoteAgentStore;
         mini.bodyMs = 8_000;
         const asked = mini.shells.length;
-        while (mini.shells.length === asked) yield* poll(STEP_MS);
+        for (let step = 0; step < 40 && mini.shells.length === asked; step++) yield* poll(STEP_MS);
+        expect(mini.shells.length).toBe(asked + 1);
         // Created and started while the read is under way, so its answer lacks both.
         yield* poll(6_000);
         mini.threads = [makePeerThread("mini-agent"), makePeerThread("mini-new")];
@@ -385,6 +402,22 @@ describe("a machine that is gone", () => {
         }),
       ),
     );
+
+  it.effect("is still marked when it vanishes in the middle of a slow body", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.bodyMs = 8_000;
+        const asked = mini.shells.length;
+        for (let step = 0; step < 40 && mini.shells.length === asked; step++) yield* poll(STEP_MS);
+        yield* poll(2_500);
+        mini.gone = "silent";
+        const marked = yield* poll(60_000);
+        expect(marked).not.toBeNull();
+        // Before slow answers were waited for, this took 12.5 seconds.
+        expect(marked).toBeLessThanOrEqual(20_000);
+      }),
+    ),
+  );
 
   it.effect("is still marked when a page that is not the peer's trickles in", () =>
     slowLink(({ mini, poll }) =>

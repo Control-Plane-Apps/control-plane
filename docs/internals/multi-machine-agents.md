@@ -337,7 +337,9 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
 
 ### Resume a waiting agent
 
-A missed poll marks the machine unreachable. Polling backs off, and a continuous outage
+Three missed polls in a row mark the machine unreachable. A slow answer is not a miss while its bytes
+still arrive: the bridge reads on for up to 15 seconds, and only silence counts. Other callers keep
+their 3 second limit. Polling backs off, and a continuous outage
 of at least one minute puts its open agents on hold. On reconnect, the home server can clear
 an outage hold after verifying the original machine, Project, thread and workspace root. This
 also works for an outstanding turn and for outage holds written by 0.0.107. The original

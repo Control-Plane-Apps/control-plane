@@ -460,7 +460,7 @@ export const STILL_ANSWERING = "still-answering";
 /** Silence longer than this at the time limit counts as no answer. */
 const STILL_ANSWERING_MS = 2_000;
 /** The longest a patient shell read may take, however steadily its bytes arrive. */
-export const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
+const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
 
 /**
  * The peer's shell. It grows with the number of threads, so a slow link can need
