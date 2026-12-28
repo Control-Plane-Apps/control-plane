@@ -2217,3 +2217,78 @@ for (const on of [
       ),
   );
 }
+
+for (const worker of ["home", "peer"] as const)
+  for (const cause of [
+    "another worker's report waits",
+    "a coordinator message waits",
+    "the report is unconfirmed",
+    "the report is closed",
+  ] as const)
+    it.effect(`a refused answer says its worker is still owned (${worker} worker, ${cause})`, () =>
+      withTeam({ manager: "peer", worker }, (team, link) =>
+        Effect.gen(function* () {
+          const send = outcome(
+            team.asManager(
+              team.managerTools.send({ threadId: team.worker, message: "Redo part two" }),
+            ),
+          );
+          yield* team.poll;
+          yield* team.finish(team.worker, "draft", "Draft corrected");
+          if (cause === "the report is unconfirmed") link.race.loseReply = true;
+          yield* team.poll;
+          yield* team.begin(team.manager, "review");
+          if (cause === "another worker's report waits") {
+            const { threadId: other } = yield* team.asManager(
+              team.managerTools.create({
+                title: "Checker",
+                message: "Check the draft",
+                machine: worker === "peer" ? "peer" : "local",
+              }),
+            );
+            team.place(other, worker);
+            yield* team.begin(other, "check");
+            yield* team.finish(other, "check", "Checked");
+            yield* team.poll;
+          } else if (cause === "a coordinator message waits") {
+            expect(
+              yield* outcome(
+                link.home(team.owner.send({ threadId: team.manager, message: "One more thing" })),
+              ),
+            ).toBe("sent");
+          } else if (cause === "the report is closed") {
+            yield* team.finish(team.manager, "review", "Reviewed");
+            yield* team.poll;
+            // The provider went on by itself, for example after background work.
+            yield* team.begin(team.manager, "background");
+          }
+          delete link.silent.read;
+          const listed = yield* team.asManager(team.managerTools.list());
+          expect(listed.agents.map((agent) => agent.threadId)).toContain(team.worker);
+          const told = yield* send;
+          expect(told).toMatch(/"Writer" is still yours, but .* Nothing was sent\.$/);
+          expect(told).toContain(
+            {
+              "another worker's report waits": "another message is waiting for you",
+              "a coordinator message waits": "another message is waiting for you",
+              "the report is unconfirmed": "has not confirmed yet",
+              "the report is closed": "already closed",
+            }[cause],
+          );
+          // The refusal's advice works, and the refused message never arrives by itself.
+          yield* team.finish(
+            team.manager,
+            cause === "the report is closed" ? "background" : "review",
+            "Reviewed",
+          );
+          yield* TestClock.adjust("2 minutes");
+          yield* team.poll;
+          if (!cause.endsWith("waits")) yield* team.human(team.manager, "Go on");
+          yield* team.begin(team.manager, "next");
+          expect(yield* team.received(team.worker, "Redo part two")).toBe(0);
+          expect(yield* send).toBe("sent");
+          yield* team.poll;
+          expect(yield* team.received(team.worker, "Redo part two")).toBe(1);
+        }),
+      ),
+    );

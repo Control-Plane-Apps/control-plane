@@ -129,16 +129,17 @@ export const makePlacedAgentPeerHost = Effect.gen(function* () {
             caller.placementOrigin?.machineId !== relay.origin ||
             caller.placementOrigin.projectId !== relay.project)) ||
         caller.machineId !== request.caller.environmentId ||
-        caller.peerProjectId !== input.projectId ||
-        (caller.state !== "open" && caller.state !== "pending")
+        caller.peerProjectId !== input.projectId
       )
         return yield* denied;
-      if (yield* projectMoveFenceOwner(sql, caller.homeProjectId))
-        return yield* opFailed("The coordinator is paused while its worker route is verified.");
+      // Refuses a settled manager and a moving Project itself, with the reason.
       if (input.action === "manage") {
         if (caller.manager !== true || Option.isNone(managers)) return yield* denied;
         return yield* managers.value(request, input, caller.homeProjectId);
       }
+      if (caller.state !== "open" && caller.state !== "pending") return yield* denied;
+      if (yield* projectMoveFenceOwner(sql, caller.homeProjectId))
+        return yield* opFailed("The coordinator is paused while its worker route is verified.");
       const snapshot = yield* query.getShellSnapshot();
       const project = snapshot.projects.find((p) => p.id === caller.homeProjectId);
       if (!project?.assistant || project.assistant.archivedAt != null) return yield* denied;
