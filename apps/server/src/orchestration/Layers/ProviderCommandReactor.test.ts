@@ -306,6 +306,7 @@ describe("ProviderCommandReactor", () => {
     );
     let nextSessionIndex = 1;
     const runtimeSessions: Array<ProviderSession> = [];
+    const busyThreads = new Set<ThreadId>();
     const modelSelection = input?.threadModelSelection ?? {
       instanceId: ProviderInstanceId.make("codex"),
       model: "gpt-5-codex",
@@ -499,7 +500,7 @@ describe("ProviderCommandReactor", () => {
           },
         });
       },
-      isSessionBusy: () => Effect.succeed(false),
+      isSessionBusy: (threadId) => Effect.sync(() => busyThreads.has(threadId)),
       stopIdleSession: () => unsupported(),
       rollbackConversation: () => unsupported(),
       uploadFeedback: () => unsupported(),
@@ -906,6 +907,7 @@ describe("ProviderCommandReactor", () => {
       generateCoordinatorAnswer,
       generateThreadTitle,
       runtimeSessions,
+      busyThreads,
       sessionDirectory,
       stateDir,
       drain,
@@ -4519,8 +4521,14 @@ describe("ProviderCommandReactor", () => {
     });
   });
 
-  for (const status of ["starting", "running", "error"] as const) {
-    it(`does not run a message for another Claude instance in the live turn (${status})`, async () => {
+  for (const [status, sending] of [
+    ["starting", false],
+    ["running", false],
+    ["error", false],
+    ["error", true],
+    ["ready", true],
+  ] as const) {
+    it(`does not run a message for another Claude instance in the live turn (${status}${sending ? ", still sending" : ""})`, async () => {
       const claude = ProviderInstanceId.make("claudeAgent");
       const selection = { instanceId: claude, model: "claude-sonnet-4-6" };
       const other = { ...selection, instanceId: ProviderInstanceId.make("claude_shared") };
@@ -4566,7 +4574,8 @@ describe("ProviderCommandReactor", () => {
       await send("first");
       await waitFor(() => harness.sendTurn.mock.calls.length === 1);
       const live = harness.runtimeSessions[0]!;
-      harness.runtimeSessions[0] = { ...live, activeTurnId: asTurnId("live-turn") };
+      if (sending) harness.busyThreads.add(threadId);
+      else harness.runtimeSessions[0] = { ...live, activeTurnId: asTurnId("live-turn") };
       await show("busy", status);
 
       await send("second", other);
@@ -4586,6 +4595,7 @@ describe("ProviderCommandReactor", () => {
       expect(harness.sendTurn).toHaveBeenCalledTimes(1);
 
       // Once the turn is over the same choice is used.
+      harness.busyThreads.clear();
       harness.runtimeSessions[0] = live;
       await show("idle", "ready");
       await send("third", other);

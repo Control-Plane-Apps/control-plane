@@ -329,9 +329,19 @@ class LinkedRegistryUnavailable extends Data.TaggedError("LinkedRegistryUnavaila
   message: string;
 }> {}
 
-/** A refused message can leave the thread on "error" while the live turn goes on. */
-const hasTurn = (session: OrchestrationSession | null, live: ProviderSession | undefined) =>
-  session?.status === "starting" || session?.status === "running" || Boolean(live?.activeTurnId);
+/**
+ * A refused message can leave the thread on "error" while the live turn goes on.
+ * `busy` covers a message that is still on its way and has no turn yet.
+ */
+const hasTurn = (
+  session: OrchestrationSession | null,
+  live: ProviderSession | undefined,
+  busy: boolean,
+) =>
+  busy ||
+  session?.status === "starting" ||
+  session?.status === "running" ||
+  Boolean(live?.activeTurnId);
 
 const make = Effect.gen(function* () {
   const crypto = yield* Crypto.Crypto;
@@ -853,7 +863,7 @@ const make = Effect.gen(function* () {
     const otherClaude =
       claude !== undefined &&
       claude.providerInstanceId !== input.modelSelection.instanceId &&
-      hasTurn(input.session, claude);
+      hasTurn(input.session, claude, yield* providerService.isSessionBusy(claude.threadId));
     if (input.session?.status !== "running" && !otherClaude) return undefined;
     const desiredInfo = yield* providerService
       .getInstanceInfo(input.modelSelection.instanceId)
@@ -1793,7 +1803,9 @@ const make = Effect.gen(function* () {
         !Equal.equals(liveModelSelection, requestedModelSelection);
       // Replacing the session would cut off a turn that is starting or running.
       const postponeModelSelection =
-        modelSelectionChanged && !instanceChanged && hasTurn(thread.session, activeSession);
+        modelSelectionChanged &&
+        !instanceChanged &&
+        hasTurn(thread.session, activeSession, yield* providerService.isSessionBusy(threadId));
       const shouldRestartForModelSelectionChange = modelSelectionChanged && !postponeModelSelection;
 
       if (

@@ -396,6 +396,52 @@ it.live("a refused message leaves the running turn alone, and so does the next c
   ),
 );
 
+// The thread shows "error" or "ready" here, although a message is still on its way.
+for (const before of [
+  "the first turn is starting",
+  "a message is held as its turn ends",
+] as const) {
+  it.live(`a change waits while ${before}`, () =>
+    scenario((world) =>
+      Effect.gen(function* () {
+        const starting = before === "the first turn is starting";
+        const { claude, release } = yield* begin(world, starting ? "starting" : "running");
+        let letGo = release;
+        if (starting) {
+          yield* world.send("second", {
+            ...selection,
+            instanceId: ProviderInstanceId.make("missing"),
+          });
+          yield* until("the refusal", () => world.failures().length === 1);
+        } else {
+          const calls = claude.modeCalls;
+          letGo = claude.hold();
+          yield* world.send("second", selection);
+          yield* until("the second send", () => claude.modeCalls > calls);
+          yield* endTurn(world, claude);
+        }
+        yield* world.send("third", otherEffort);
+        // Nothing shows that the third message waits behind a held one.
+        yield* Effect.sleep(300);
+        letGo();
+        yield* until("the third prompt", () =>
+          world.processes.some((process) => process.texts().includes("third")),
+        );
+        assert.equal(world.processes.length, 1);
+        assert.equal(claude.closed, false);
+        // Sent or refused, each message has one outcome, in the order they came.
+        const refused = world.failures().map((failure) => failure.message);
+        assert.deepEqual(
+          claude.texts(),
+          ["first", "second", "third"].filter((id) => !refused.includes(id)),
+        );
+        assert.notInclude(refused, "first");
+        assert.isAtMost(refused.length, 1);
+      }),
+    ),
+  );
+}
+
 for (const [name, choice] of [
   ["the same model", selection],
   ["another effort", otherEffort],
