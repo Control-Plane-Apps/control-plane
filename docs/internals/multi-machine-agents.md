@@ -337,12 +337,16 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
 
 ### Resume a waiting agent
 
-A missed poll marks the machine unreachable. Polling backs off, and a continuous outage
-of at least one minute puts its open agents on hold. On reconnect, the home server can clear
-an outage hold after verifying the original machine, Project, thread and workspace root. This
-also works for an outstanding turn and for outage holds written by 0.0.107. The original
-request keeps its result recipient. A changed or unverified workspace, a pending stop or a
-handoff still needs attention.
+Three missed polls in a row mark the machine unreachable. A slow answer is not a miss while its
+bytes still arrive: the bridge reads on for up to 15 seconds. Without one whole answer for a minute,
+those cut-off reads count as misses too. Other callers keep their 3 second limit. A slow answer
+shows the machine as it was when the read began, so it does not judge an agent that was sent to,
+started, stopped, settled, held or moved since, and no agent is judged by an answer older than 25
+seconds. Polling backs off, and a continuous outage of at least one minute puts its open agents on
+hold. On reconnect, the home server can clear an outage hold after verifying the original machine,
+Project, thread and workspace root. This also works for an outstanding turn and for outage holds
+written by 0.0.107. The original request keeps its result recipient. A changed or unverified
+workspace, a pending stop or a handoff still needs attention.
 
 For a hold that persists, open **Settings > Connections > Agent machines** on the coordinator's
 machine. **Waiting agents** shows the original machine, known branch and commit, and the current eligibility reason. After
