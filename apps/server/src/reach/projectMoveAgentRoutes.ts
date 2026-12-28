@@ -677,6 +677,9 @@ export const routePlacedPeer = <A, E>(
       },
       { threadId: scope.threadId, threadTitle: "" },
       Schema.Unknown,
-      { fresh: true },
+      {
+        fresh: true,
+        relay: { callerId: request.caller.environmentId, requestId: request.requestId },
+      },
     );
   });
