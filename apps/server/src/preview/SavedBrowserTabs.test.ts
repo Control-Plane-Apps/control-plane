@@ -132,6 +132,18 @@ it.each([
   ],
   ["https://a.test/#/settings/profile", "https://a.test/#/settings/profile"],
   ["https://a.test/#access_token=abc", "https://a.test/"],
+  ["https://a.test/reset/made-up-7", "https://a.test/"],
+  ["https://a.test/u/Qm9v-ZGU_x1y2z3w4v5u6/edit?page=2", "https://a.test/"],
+  ["https://a.test/invite/4f9c2b7a", "https://a.test/"],
+  ["https://a.test/reset/password", "https://a.test/reset/password"],
+  [
+    "https://a.test/blog/ten-tips-for-your-2026-garden",
+    "https://a.test/blog/ten-tips-for-your-2026-garden",
+  ],
+  [
+    "https://a.test/board/0b8f7c1e-1111-4222-8333-944444444444",
+    "https://a.test/board/0b8f7c1e-1111-4222-8333-944444444444",
+  ],
   ["file:///tmp/a.html", null],
   ["not an address", null],
 ])("keeps only what is safe in %s", (address, expected) => {

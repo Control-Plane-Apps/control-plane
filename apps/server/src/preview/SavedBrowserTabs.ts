@@ -41,14 +41,27 @@ const encodeFile = Schema.encodeEffect(SavedTabsFile);
 const SECRET_NAME =
   /token|secret|passw|pwd|auth(?!or)|session|sess?id|sid$|sig$|signature|jwt|credential|ticket|otp|nonce|assertion|saml|invite|magic|^(code|state|key|sas|hash|h|k|t|pin)$|api.?key|access.?key/i;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const looksOpaque = (value: string) =>
-  value.length >= 24 && !/\s/.test(value) && /\d/.test(value) && /[a-z]/i.test(value);
+const looksMixed = (value: string) => /\d/.test(value) && /[a-z]/i.test(value);
+const looksOpaque = (value: string) => value.length >= 24 && !/\s/.test(value) && looksMixed(value);
+
+/** A readable name such as `ten-tips-for-2026`, however long. */
+const WORDS = /^([a-z]+|\d+)([-_.]([a-z]+|\d+))*$/i;
+/** What follows one of these in a path is usually a code for one person. */
+const CODE_FOLLOWS = /reset|token|invit|magic|verif|confirm|activat|passw|recover|one.?time/i;
+/** Links in mails carry their code in the path, such as `/reset/<code>`. */
+const pathHasSecret = (path: string) =>
+  path.split("/").some((part, index, parts) => {
+    if (CODE_FOLLOWS.test(parts[index - 1] ?? "") && part.length >= 6 && /\d/.test(part))
+      return true;
+    return part.length >= 20 && looksMixed(part) && !WORDS.test(part) && !UUID.test(part);
+  });
 
 /** Removes sign-in details from an address. Returns null when nothing safe is left to keep. */
 export const withoutSecrets = (address: string): string | null => {
   if (!URL.canParse(address)) return null;
   const url = new URL(address);
   if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (pathHasSecret(url.pathname)) return `${url.origin}/`;
   url.username = "";
   url.password = "";
   for (const name of new Set(url.searchParams.keys())) {
