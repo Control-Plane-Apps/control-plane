@@ -152,6 +152,38 @@ describe("pictures of a watched page", () => {
     expect(pictures.at(-1)?.jpeg.toString("latin1")).toContain("typed");
   });
 
+  it("stays sharp while a text cursor blinks, and shows every state of it", async () => {
+    const { feed, pictures, frame, setSharp } = setup();
+    await feed.start("normal");
+    for (let blink = 0; blink < 40; blink += 1) {
+      const cursor = blink % 2 === 0 ? "off" : "on";
+      setSharp(`sharp ${cursor}`);
+      frame(cursor);
+      await vi.advanceTimersByTimeAsync(500);
+      feed.acknowledged();
+      feed.acknowledged();
+    }
+    expect(pictures[0]?.quality).toBe("normal");
+    expect(pictures.slice(1).every(({ quality }) => quality === "sharp")).toBe(true);
+    const shown = pictures.slice(1).map(({ jpeg }) => jpeg.toString("latin1").slice(-2));
+    expect(new Set(shown).size).toBe(2);
+    expect(pictures.length).toBeLessThanOrEqual(41);
+  });
+
+  it("shows a page that starts to move with its second change", async () => {
+    const { feed, pictures, frame } = setup();
+    await feed.start("normal");
+    frame("a");
+    await vi.advanceTimersByTimeAsync(2_000);
+    feed.acknowledged();
+    feed.acknowledged();
+    expect(pictures.at(-1)?.quality).toBe("sharp");
+    frame("b");
+    await vi.advanceTimersByTimeAsync(100);
+    frame("c");
+    expect(pictures.at(-1)?.jpeg.toString("latin1")).toContain("c");
+  });
+
   it("raises the view when the page changes size, and drops the waiting picture", async () => {
     const { feed, pictures, page, frame, onResize } = setup();
     await feed.start("normal");

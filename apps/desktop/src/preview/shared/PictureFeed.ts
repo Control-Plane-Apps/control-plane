@@ -26,8 +26,11 @@ const CAST = {
 const SHARP_QUALITY = 85;
 /** Nothing changed for this long: the page is still. */
 const STILL_MS = 300;
-/** A page with a ticking clock gets at most one sharp picture in this time. */
-const SHARP_EVERY_MS = 1_000;
+/**
+ * At most one sharp picture in this time. Shorter than the 500 ms of a blinking
+ * text cursor: with one each second the cursor would always be on, or always off.
+ */
+const SHARP_EVERY_MS = 400;
 /** Taking a sharp picture makes Chromium repaint, which looks like a change. */
 const ECHO_MS = 120;
 const CAPTURE_TIMEOUT_MS = 3_000;
@@ -105,6 +108,7 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
   let changeExpected = false;
   let sharpWanted = false;
   let sharpAt = Number.NEGATIVE_INFINITY;
+  let changedAt = Number.NEGATIVE_INFINITY;
   let echoUntil = Number.NEGATIVE_INFINITY;
   let echoes: Array<string> = [];
   let unknownEchoes: Array<string> = [];
@@ -294,6 +298,7 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
       last = null;
       size = null;
       sharpAt = Number.NEGATIVE_INFINITY;
+      changedAt = Number.NEGATIVE_INFINITY;
       echoUntil = Number.NEGATIVE_INFINITY;
       await startCast();
       // A page that never paints again still owes one picture.
@@ -380,7 +385,14 @@ export const createPictureFeed = (options: PictureFeedOptions) => {
       }
       const zoom = options.zoom();
       setSize(frame.width, frame.height, zoom);
-      if (last?.hash !== hash) {
+      const moving = performance.now() - changedAt < STILL_MS;
+      if (last?.hash !== hash) changedAt = performance.now();
+      if (last?.sharp && last.hash !== hash && !moving && !changeExpected) {
+        // One small change on a still page, such as a blinking text cursor. An
+        // ordinary picture would blur the whole page each time, so the next
+        // sharp one shows it.
+        scheduleStill();
+      } else if (last?.hash !== hash) {
         const jpeg = Buffer.from(frame.data, "base64");
         const pixels = jpegWidth(jpeg);
         offer(
