@@ -350,7 +350,11 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
   ) => Effect.Effect<
     unknown,
     SqlError,
-    SqlClient.SqlClient | OrchestrationEngineService | ProviderSessionDirectory
+    | SqlClient.SqlClient
+    | OrchestrationEngineService
+    | ProviderSessionDirectory
+    | ProviderCommandReactor
+    | AgentCompletionReactor.AgentCompletionReactor
   >;
   /** Threads that already have a provider session when the server recovers. */
   readonly live?: ReadonlySet<ThreadId>;
@@ -425,13 +429,13 @@ const killAndRestart = <A, E, R, B, E2, R2>(options: {
 let commands = 0;
 const commandId = (label: string) => CommandId.make(`${label}-${++commands}`);
 
-const createThread = (threadId: ThreadId, createdByThreadId?: ThreadId) =>
+const createThread = (threadId: ThreadId, createdByThreadId?: ThreadId, projectId = PROJECT) =>
   Effect.gen(function* () {
     yield* (yield* OrchestrationEngineService).dispatch({
       type: "thread.create",
       commandId: commandId("create"),
       threadId,
-      projectId: PROJECT,
+      projectId,
       title: threadId,
       modelSelection: { instanceId: providerInstanceId, model: "gpt-5-codex" },
       runtimeMode: "full-access",
@@ -1013,6 +1017,138 @@ describe("messages waiting when the server is killed", () => {
           },
         );
 
+  const MOVED = ProjectId.make("moved");
+  /** The thread that a coordinator leaves behind here when its Project moves to another machine. */
+  const oldCopy = (state: "fenced" | "archived" | "open") =>
+    Effect.gen(function* () {
+      const engine = yield* OrchestrationEngineService;
+      yield* engine.dispatch({
+        type: "project.create",
+        commandId: commandId("project"),
+        projectId: MOVED,
+        title: "Moved",
+        workspaceRoot: "/synthetic/moved",
+        createdAt,
+      });
+      yield* createThread(linkedHome, undefined, MOVED);
+      if (state === "fenced")
+        yield* change(
+          (sql) =>
+            sql`INSERT INTO project_move_fences (project_id, move_id) VALUES (${MOVED}, 'm')`,
+        );
+      if (state === "archived")
+        yield* change(
+          (sql) => sql`UPDATE projection_threads SET archived_at = ${createdAt}
+            WHERE thread_id = ${linkedHome}`,
+        );
+    });
+  const linkedSend = `cp-remote-send:${WORKER}`;
+
+  for (const [who, sender, prepare] of [
+    ["its home", linkedHome, Effect.void],
+    ["a coordinator that moved away", linkedHome, oldCopy("fenced")],
+    ["a coordinator that moved away and is archived here", linkedHome, oldCopy("archived")],
+    ["a coordinator that moved away and is open here", linkedHome, oldCopy("open")],
+    ["a linked agent on this machine", OTHER, Effect.void],
+    ["a linked agent on another machine", ThreadId.make("elsewhere"), Effect.void],
+  ] as const)
+    for (const [form, id] of [
+      ["direct", `${linkedSend}:one`],
+      ["peer", `${linkedSend}:peer:one`],
+      ["first", `cp-agent-message:${sender}:one`],
+      ["one-way", `${linkedSend}:peer:${agentPeerMessageId(WORKER, sender, "one")}`],
+    ] as const)
+      for (const needsModel of [false, true])
+        for (const [cause, lose] of [
+          ["a restart", handedOver(id)],
+          ["an update to a later release", handedOver(id)],
+          ["going back and forward again", olderRelease()],
+        ] as const)
+          it.live(
+            `reports a ${form} message of ${who} once after ${cause}${needsModel ? ", with a required model" : ""}`,
+            () => {
+              let read: ShellRoute;
+              const baselineTurnId = form === "first" ? null : "earlier-turn";
+              const oneWay = form === "one-way";
+              return killAndRestart({
+                reactors: false,
+                route: (route) => void (read = route),
+                before: () =>
+                  Effect.gen(function* () {
+                    yield* prepare;
+                    if (form !== "first") yield* ranBefore;
+                    yield* send(WORKER, id, undefined, {
+                      kind: "agent",
+                      threadId: sender,
+                      ...(needsModel ? { requiredModel: "gpt-5-codex" } : {}),
+                    });
+                    // The agent's latest message, as its home expects.
+                    yield* change(
+                      (sql) => sql`UPDATE projection_thread_messages
+                        SET created_at = '2026-01-01T00:00:01.000Z' WHERE message_id = ${id}`,
+                    );
+                  }),
+                whileDown:
+                  cause === "an update to a later release"
+                    ? lose.pipe(
+                        // A later release brings tables that this one does not know.
+                        Effect.andThen(change((sql) => sql`CREATE TABLE later (id TEXT)`)),
+                      )
+                    : lose,
+                // Nothing is told again when the server starts once more.
+                killedAgain: () => settle,
+                after: (fake, second) =>
+                  Effect.gen(function* () {
+                    yield* settle;
+                    assert.deepStrictEqual(
+                      [sentTo(second, WORKER), sentTo(fake, WORKER), yield* waitingRows],
+                      [[], [], []],
+                    );
+                    assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id]);
+                    // The home stops waiting in every case, or its queue would be stuck.
+                    const thread = (yield* read(WORKER))!;
+                    assert.deepInclude(judgeRequest({ baselineTurnId, thread, sentAgeMs: 0 }), {
+                      kind: "done",
+                      startFailure: true,
+                    });
+                    const { thread: full } = yield* read.detail(WORKER);
+                    const detail = remoteStartFailureDetail({
+                      activities: full.activities,
+                      requestMessageId: id,
+                    });
+                    assert.isNotNull(detail);
+                    const inFlight = {
+                      messageId: id,
+                      replyTo: sender,
+                      sentAt: createdAt,
+                      baselineTurnId,
+                      suppressed: false,
+                      ...(oneWay ? { noResult: true as const } : {}),
+                    };
+                    const record = makeRecord({ requiredModel: "gpt-5-codex", inFlight });
+                    assert.strictEqual(
+                      assignedStartRefusal(record, full),
+                      needsModel && !oneWay ? detail : null,
+                    );
+                    // The home tells who is owed a result. Otherwise the sender hears it here,
+                    // or this machine's coordinator if the sender cannot be reached.
+                    const listener = !oneWay
+                      ? null
+                      : who === "a linked agent on this machine" || who.endsWith("open here")
+                        ? sender
+                        : COORDINATOR;
+                    for (const threadId of new Set([sender, OTHER, COORDINATOR]))
+                      assert.deepStrictEqual(
+                        [threadId, yield* notices(threadId)],
+                        [threadId, threadId === listener ? [id] : []],
+                      );
+                    assert.deepStrictEqual(toldAboutWorker(fake), []);
+                    assert.deepStrictEqual(toldAboutWorker(second), []);
+                  }),
+              });
+            },
+          );
+
   for (const [name, id, source, before, status] of [
     [
       "a message that still waits",
@@ -1158,6 +1294,12 @@ describe("messages waiting when the server is killed", () => {
                     judgeRequest({ baselineTurnId: "earlier-turn", thread, sentAgeMs: 0 }),
                     { kind: "done", startFailure: true },
                   );
+                  // It says what became of the message that its home waits for.
+                  if (source !== linkedAsk)
+                    assert.include(
+                      thread.session?.lastError,
+                      cause === "may have arrived" ? HANDED_OVER : "It was not sent",
+                    );
                   if (source === ask) assert.lengthOf(toldAboutWorker(fake), 1);
                 }),
             });

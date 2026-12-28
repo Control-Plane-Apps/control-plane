@@ -51,10 +51,12 @@ import type * as Statement from "effect/unstable/sql/Statement";
 import type { ProjectionThreadMessageRepositoryShape } from "../persistence/Services/ProjectionThreadMessages.ts";
 import {
   AGENT_DELIVERY_RETRY_PREFIX,
+  AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   MANAGER_PHASE_PREFIX,
   REQUEST_JOINED_KIND,
+  agentSendId,
 } from "./agentProtocol.ts";
 import { instructionBlock, managerTurnUndone } from "./coordinatorInstruction.ts";
 import { resumingTurn } from "./projectQuestions.ts";
@@ -148,6 +150,24 @@ export const mayBeReportedByHome = (threadId: string, messageId: string) => {
     messageId.startsWith(prefix) &&
     !/^(result:|peer:(?!reply:)|[0-9a-f]{64}$)/.test(messageId.slice(prefix.length))
   );
+};
+
+/**
+ * What the home of a linked agent does about this message. It `waits` until the thread shows
+ * an outcome, with everything it has queued behind it, and `tells` the sender if that is
+ * owed a result. Null if no home waits. Only the message shows this: its sender can be
+ * another agent of that home on this machine, or a coordinator that moved away and left its
+ * old thread here. A home's messages never say `replyTo`, and a first message from here does.
+ */
+export const homeRole = (threadId: string, messageId: string, replyTo: string | null) => {
+  if (messageId.startsWith(AGENT_FIRST_MESSAGE_PREFIX)) return replyTo === null ? "tells" : null;
+  const prefix = `cp-remote-send:${threadId}:`;
+  if (!messageId.startsWith(prefix)) return null;
+  const id = messageId.slice(prefix.length);
+  // A reply joins the turn of an earlier request, and the home waits for that one.
+  if (/^(peer:)?reply:/.test(id)) return null;
+  // Between linked agents, and for an answer to one, no result is owed.
+  return id.startsWith(`peer:${agentSendId(threadId, "peer:")}`) ? "waits" : "tells";
 };
 
 /**
@@ -482,6 +502,8 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
         SELECT thread_id AS id, thread_id = ${sender} AS "isSender" FROM projection_threads
         WHERE thread_id IN (${sender}, ${row.coordinatorId})
           AND thread_id <> ${row.threadId} AND deleted_at IS NULL AND archived_at IS NULL
+          -- A Project that moves or has moved takes no more writes here.
+          AND project_id NOT IN (SELECT project_id FROM project_move_fences)
         ORDER BY thread_id = ${sender} DESC LIMIT 1`;
       if (!local) return null;
       const route = local.isSender ? "To" : `From "${source.threadTitle ?? "another agent"}" to`;
@@ -516,29 +538,22 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
     });
   });
 
-  /** Whether a home on another machine sent this, and so waits for its outcome there. */
-  const isFromHome = (row: WaitingRow, sender: OrchestrationAgentMessageSource | null) =>
-    sender === null || !/^cp-(remote-send|agent-message):/.test(row.messageId)
-      ? Effect.succeed(false)
-      : sql`SELECT 1 FROM projection_threads WHERE thread_id = ${sender.threadId ?? null}`.pipe(
-          Effect.map((here) => here.length === 0),
-        );
-
-  /** Whether a home still waits for an earlier message, whose report left the session to this one. */
-  const hidesEarlier = (row: WaitingRow) =>
-    sql<{ messageId: MessageId; sequence: number }>`
-      SELECT m.message_id AS "messageId", e.sequence FROM projection_thread_activities f
+  /** The report on an earlier message whose home still waits, because it left the session to this one. */
+  const hiddenDetail = (row: WaitingRow) =>
+    sql<{ messageId: MessageId; replyTo: string | null; detail: string; sequence: number }>`
+      SELECT m.message_id AS "messageId", json_extract(m.source_json, '$.replyTo') AS "replyTo",
+        json_extract(f.payload_json, '$.detail') AS detail, e.sequence FROM projection_thread_activities f
       JOIN projection_thread_messages m
         ON m.message_id = json_extract(f.payload_json, '$.requestId') AND m.thread_id = f.thread_id
       JOIN orchestration_events e
         ON e.sequence = CAST(substr(f.activity_id, length('cp-waiting-failed:') + 1) AS INTEGER)
       WHERE f.thread_id = ${row.threadId} AND f.kind = 'provider.turn.start.failed'
         AND f.activity_id GLOB 'cp-waiting-failed:*'
-        AND (m.message_id GLOB 'cp-remote-send:*' OR m.message_id GLOB 'cp-agent-message:*')
-        AND NOT EXISTS (SELECT 1 FROM projection_threads here
-          WHERE here.thread_id = json_extract(m.source_json, '$.threadId'))
-      ORDER BY e.sequence DESC LIMIT 1`.pipe(
-      Effect.flatMap(([earlier]) =>
+      ORDER BY e.sequence DESC`.pipe(
+      Effect.map((reported) =>
+        reported.find((earlier) => homeRole(row.threadId, earlier.messageId, earlier.replyTo)),
+      ),
+      Effect.flatMap((earlier) =>
         earlier
           ? Effect.map(
               isOvertaken(sql, {
@@ -546,9 +561,9 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
                 messageId: earlier.messageId,
                 position: earlier.sequence,
               }),
-              (overtaken) => !overtaken,
+              (overtaken) => (overtaken ? null : earlier.detail),
             )
-          : Effect.succeed(false),
+          : Effect.succeed(null),
       ),
     );
 
@@ -612,14 +627,16 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
       const closed = row.archivedAt !== null || row.deletedAt !== null;
       const sender = source?.kind === "agent" && !source.scheduleId ? source : null;
       const owesResult = sender?.replyTo !== undefined;
+      const home = sender && homeRole(row.threadId, row.messageId, sender.replyTo ?? null);
       // The home that sent an unanswered message reports it itself.
+      const toldByHome = home === "tells" || row.unanswered;
       const managerTold =
-        !row.unanswered &&
+        !toldByHome &&
         sender &&
         (owesResult ? closed : !row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX))
           ? yield* tellLinkedManager({ ...row, source: sender, text, detail })
           : false;
-      const listener = managerTold || row.unanswered ? null : yield* noticeThread(row, source);
+      const listener = managerTold || toldByHome ? null : yield* noticeThread(row, source);
       if (listener !== null)
         yield* append({
           id: `cp-waiting-notice:${row.sequence}`,
@@ -639,11 +656,10 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
           summary,
           payload: { messageId: row.messageId, requestId: row.messageId, detail },
         });
-      const fromHome = yield* isFromHome(row, sender);
       // A home reads a failed start from the session. This comes first, because the
       // failure removes the row that a restart would go by.
-      if ((fromHome || (yield* hidesEarlier(row))) && (yield* staysIdle(row)))
-        yield* setSession(row, detail);
+      const toHome = home ? detail : yield* hiddenDetail(row);
+      if (toHome !== null && (yield* staysIdle(row))) yield* setSession(row, toHome);
       yield* append({
         id: `cp-waiting-failed:${row.sequence}`,
         threadId: row.threadId,
@@ -655,9 +671,7 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
           ...(row.unanswered ? { unanswered: true } : {}),
           // An older home believes a failed start of an agent with a required model only
           // with this. It passes on the detail, which says if the message may have arrived.
-          ...(fromHome && !row.unanswered && sender?.requiredModel
-            ? { refusedBeforeSend: true }
-            : {}),
+          ...(home && !row.unanswered && sender?.requiredModel ? { refusedBeforeSend: true } : {}),
           // Bars the automatic second attempt that a failed result otherwise gets.
           ...(unconfirmed && row.messageId.startsWith(AGENT_PUSH_MESSAGE_PREFIX)
             ? { resultDelivery: "uncertain" }
