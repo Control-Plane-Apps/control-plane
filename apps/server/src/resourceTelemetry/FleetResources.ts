@@ -29,6 +29,12 @@ import { readLinkedCapacityWaitCountsByMachine, readLocalCapacityWaits } from ".
 
 export const FLEET_RESOURCES_CACHE_TTL = "500 millis" as const;
 
+/**
+ * How long a whole answer to the agent poll vouches for a machine whose reads here time out.
+ * That poll takes up to 15 seconds on a slow link and starts again a few seconds later.
+ */
+const SEEN_RECENTLY_MS = 25_000;
+
 export interface FleetResourcesShape {
   readonly read: (input?: FleetResourcesInput) => Effect.Effect<FleetResourcesSnapshot>;
 }
@@ -151,6 +157,8 @@ export const make = Effect.fn("makeFleetResources")(function* () {
     machineId: string,
     config: { readonly label: string; readonly enabled: boolean },
     linkedWaitCount: number,
+    /** An agent runs there, so the agent poll notices when the machine goes away. */
+    hasAgents: boolean,
     fresh: boolean,
     nowMs: number,
   ): Effect.Effect<FleetMachineResources> =>
@@ -207,10 +215,25 @@ export const make = Effect.fn("makeFleetResources")(function* () {
       }
 
       const reachable = resourcesOk || shellOk;
+      // The reads here have a short limit and do not update the health. A machine that is
+      // only slow keeps answering the agent poll. Old health says nothing about now.
+      // An answer from the future means this clock was set back, so its age is not known.
+      const seenAgoMs =
+        health.lastSeenAt === null
+          ? null
+          : DateTime.toEpochMillis(yield* DateTime.now) - Date.parse(health.lastSeenAt);
+      const slow =
+        resourcesErr?.kind === "timeout" &&
+        shellErr?.kind === "timeout" &&
+        hasAgents &&
+        health.status === "connected" &&
+        seenAgoMs !== null &&
+        seenAgoMs >= 0 &&
+        seenAgoMs <= SEEN_RECENTLY_MS;
       let status: AgentMachineStatusKind;
       let statusDetail: string | null;
 
-      if (reachable) {
+      if (reachable || slow) {
         status = "connected";
         statusDetail = resourcesOk ? null : (resourcesErr?.detail ?? null);
       } else {
@@ -263,6 +286,11 @@ export const make = Effect.fn("makeFleetResources")(function* () {
           Effect.orElseSucceed((): ReadonlyArray<RemoteAgentRecord> => []),
         )
       : [];
+    const machinesWithAgents = new Set(
+      remoteAgents
+        .filter((agent) => agent.state === "open" || agent.state === "pending")
+        .map((agent) => agent.machineId),
+    );
     const linkedWaitCounts = yield* readLinkedCapacityWaitCountsByMachine(sql, remoteAgents);
 
     const agentMachines = Option.getOrUndefined(agentMachinesOpt);
@@ -278,6 +306,7 @@ export const make = Effect.fn("makeFleetResources")(function* () {
                   machineId,
                   config,
                   linkedWaitCounts.get(machineId) ?? 0,
+                  machinesWithAgents.has(machineId),
                   fresh,
                   nowMs,
                 ),
