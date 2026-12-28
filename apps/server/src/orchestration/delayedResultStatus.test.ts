@@ -19,6 +19,11 @@ import { ProjectionSnapshotQuery } from "./Services/ProjectionSnapshotQuery.ts";
 import { RemoteAgentStore } from "../agentMachines/RemoteAgentStore.ts";
 
 import * as Option from "effect/Option";
+import {
+  acquireProjectMoveFence,
+  releaseProjectMoveFence,
+  withProjectMovePermit,
+} from "../reach/projectMoveFence.ts";
 import { AgentMachines } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
@@ -783,12 +788,47 @@ for (const { manager, answered } of [
   );
 }
 
+const LATER = "2026-09-28T12:05:00.000Z";
+/** Undoes a Project move: the board returns with what the other machine did to its rows, and no events for it. */
+const moveBack = (
+  f: Effect.Success<typeof makeFixture>,
+  alter: (row: ProjectStatus) => ProjectStatus = (row) => row,
+) =>
+  Effect.gen(function* () {
+    const board = (yield* (yield* ProjectionSnapshotQuery).getCommandReadModel()).projects.find(
+      (project) => project.id === PROJECT,
+    )!.assistant!;
+    const { statusEvents, ...assistant } = board;
+    assert.isDefined(statusEvents);
+    const move = f.nextId("move");
+    yield* acquireProjectMoveFence(PROJECT, move);
+    yield* withProjectMovePermit(
+      PROJECT,
+      move,
+      f.dispatch({
+        type: "project.coordinator.restore",
+        commandId: CommandId.make(f.nextId("move-back")),
+        projectId: PROJECT,
+        events: [],
+        removeThreads: [],
+        meta: {
+          projectId: PROJECT,
+          assistant: { ...assistant, statuses: assistant.statuses?.map(alter) },
+          updatedAt: NOW,
+        },
+      }),
+    );
+    yield* releaseProjectMoveFence(PROJECT, move);
+  });
+
 for (const variant of [
   "direct",
   "bridge finishing",
   "follow-up",
   "follow-up stale",
   "follow-up stale, then saved",
+  "follow-up edited elsewhere",
+  "follow-up edited after a move back",
   "follow-up edited",
   "user turn",
   "follow-up implicit",
@@ -817,6 +857,7 @@ for (const variant of [
       variant !== "direct" &&
       variant !== "follow-up" &&
       variant !== "follow-up edited" &&
+      variant !== "follow-up edited after a move back" &&
       variant !== "user turn" &&
       variant !== "follow-up implicit" &&
       variant !== "follow-up relinked" &&
@@ -998,8 +1039,12 @@ for (const variant of [
         if (variant.startsWith("follow-up stale")) yield* assistantEdit;
         // Saving again after someone else's edit does not bring the assignment back.
         if (variant === "follow-up stale, then saved") yield* write("edit", true);
+        // Neither does an edit made on another machine before the Project came back.
+        if (variant === "follow-up edited elsewhere")
+          yield* moveBack(f, (row) => ({ ...row, updatedAt: LATER }));
+        if (variant === "follow-up edited after a move back") yield* moveBack(f);
         // The coordinator's own edit keeps the assignment, in any turn.
-        if (variant === "follow-up edited") yield* write("edit", true);
+        if (variant.startsWith("follow-up edited")) yield* write("edit", true);
       }
       if (variant === "ambiguous linked")
         yield* core.set(
@@ -1111,7 +1156,7 @@ for (const variant of [
         variant === "before append" ||
         variant === "after append edit" ||
         variant === "follow-up stale, then saved" ||
-        variant === "follow-up edited" ||
+        variant.startsWith("follow-up edited") ||
         variant === "user turn"
           ? reviewer
           : writer,
@@ -1120,6 +1165,7 @@ for (const variant of [
         variant === "before append" ||
         variant === "before append ABA" ||
         variant === "follow-up edited" ||
+        variant === "follow-up edited after a move back" ||
         variant === "user turn"
       ) {
         // The coordinator's own saves came before the report, so it still counts, once.
@@ -2785,6 +2831,56 @@ describe("Status writes in turns the server starts", () => {
         WHERE event_type='project.status-updated' ORDER BY sequence DESC LIMIT 1`;
       yield* other(removal!.id, "{}");
       yield* f.refusedWith(f.set("gone"), "was removed after the message");
+    }),
+  );
+
+  for (const [name, alter, unread] of [
+    ["edited", (row: ProjectStatus) => ({ ...row, summary: "Elsewhere", updatedAt: LATER }), true],
+    ["left alone", (row: ProjectStatus) => row, false],
+  ] as const)
+    test(
+      `a line ${name} on another machine before its Project came back`,
+      Effect.gen(function* () {
+        const f = yield* makeResultTurn((turn) =>
+          turn.set("plan").pipe(Effect.andThen(moveBack(turn, alter))),
+        );
+        if (unread) {
+          yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
+          assert.strictEqual((yield* f.row).summary, "Elsewhere");
+          yield* f.set("plan", {}, false, (yield* f.row).updatedAt);
+        }
+        // From here on the board has recorded the coordinator's own save again.
+        yield* f.set("plan");
+        yield* f.set("plan");
+      }),
+    );
+
+  test(
+    "asks once about a line edited elsewhere, also after an automatic event on it",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) =>
+        Effect.gen(function* () {
+          yield* turn.set("plan");
+          yield* moveBack(turn, (row) => ({
+            ...row,
+            state: "done",
+            kind: "done",
+            updatedAt: LATER,
+          }));
+          yield* turn.dispatch({
+            type: "project.status.dismiss",
+            commandId: CommandId.make("status-expire:plan"),
+            projectId: PROJECT,
+            statusId: "plan",
+            updatedAt: LATER,
+            dismissed: true,
+            createdAt: LATER,
+          });
+        }),
+      );
+      yield* f.refusedWith(f.set("plan"), "changed since you last wrote it");
+      yield* f.set("plan", {}, false, LATER);
+      yield* f.set("plan");
     }),
   );
 
