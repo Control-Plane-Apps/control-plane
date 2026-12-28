@@ -1240,7 +1240,7 @@ describe("RpcSessionFactory", () => {
       yield* completeInitialConfig(socket);
       yield* Fiber.join(readyFiber);
       // The config subscription is outstanding too, but never holds a list.
-      expect(yield* session.loadingList).toBe(false);
+      expect(yield* session.loadingList!).toBe(false);
 
       yield* session.client[ORCHESTRATION_WS_METHODS.subscribeShell]({}).pipe(
         Stream.runDrain,
@@ -1248,15 +1248,15 @@ describe("RpcSessionFactory", () => {
       );
       const request = yield* awaitRequest(socket, 1);
       expect(request.tag).toBe(ORCHESTRATION_WS_METHODS.subscribeShell);
-      expect(yield* session.loadingList).toBe(true);
+      expect(yield* session.loadingList!).toBe(true);
 
       socket.serverMessage(
         encodeJson({ _tag: "Chunk", requestId: request.id, values: [{ kind: "synchronized" }] }),
       );
-      for (let turn = 0; turn < 20 && (yield* session.loadingList); turn += 1) {
+      for (let turn = 0; turn < 20 && (yield* session.loadingList!); turn += 1) {
         yield* Effect.yieldNow;
       }
-      expect(yield* session.loadingList).toBe(false);
+      expect(yield* session.loadingList!).toBe(false);
     }).pipe(Effect.scoped),
   );
 
@@ -1273,12 +1273,12 @@ describe("RpcSessionFactory", () => {
         );
       });
       const session = yield* factory.connect(PREPARED);
-      yield* session.askServer;
+      yield* session.askServer!;
       expect(requests).toEqual([
         { url: `${PREPARED.httpBaseUrl}/.well-known/t3/environment`, authorization: null },
       ]);
       // A proxy answering for a missing server is not an answer.
-      expect((yield* Effect.exit(session.askServer))._tag).toBe("Failure");
+      expect((yield* Effect.exit(session.askServer!))._tag).toBe("Failure");
     }).pipe(Effect.scoped),
   );
 
