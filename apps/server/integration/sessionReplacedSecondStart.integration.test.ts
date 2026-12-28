@@ -431,14 +431,13 @@ for (const before of [
         );
         assert.equal(world.processes.length, 1);
         assert.equal(claude.closed, false);
-        // Sent or refused, each message has one outcome, in the order they came.
-        const refused = world.failures().map((failure) => failure.message);
+        // Only the message for the missing instance is refused. One whose turn ends
+        // while it is prepared is sent, and nothing is sent twice or out of order.
         assert.deepEqual(
           claude.texts(),
-          ["first", "second", "third"].filter((id) => !refused.includes(id)),
+          starting ? ["first", "third"] : ["first", "second", "third"],
         );
-        assert.notInclude(refused, "first");
-        assert.isAtMost(refused.length, 1);
+        assert.deepEqual(world.failures(), starting ? [{ message: "second" }] : []);
       }),
     ),
   );
