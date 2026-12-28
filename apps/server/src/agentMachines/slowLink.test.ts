@@ -74,6 +74,8 @@ interface Peer {
   messages: Record<string, ReadonlyArray<object>>;
   /** How long the shell's body takes after its first bytes. */
   bodyMs: number;
+  /** How much longer it is silent once, in the middle of a body. */
+  pauseMs: number;
   /** Where the peer stops: refuses connections, never answers, or goes silent this far into a body. */
   gone: "refused" | "silent" | number | null;
   status: number;
@@ -94,6 +96,7 @@ const makePeer = (id: string): Peer => ({
   connectMs: 0,
   messages: {},
   bodyMs: 0,
+  pauseMs: 0,
   gone: null,
   status: 200,
   contentType: "application/json",
@@ -223,6 +226,7 @@ const slowLink = <A, E>(
           for (let sent = 0; sent < chunks; sent++) {
             if (typeof peer.gone === "number" && sent * CHUNK_MS >= peer.gone) return;
             if (sent > 0) yield* Effect.sleep(CHUNK_MS);
+            if (sent === chunks >> 1) yield* Effect.sleep(peer.pauseMs);
             // The reader may have hung up, or the peer may be gone by now.
             if (peer.gone === "silent" || body.desiredSize === null) return;
             yield* Effect.try(() => body.enqueue(bytes.subarray(sent * size, (sent + 1) * size)));
@@ -702,7 +706,7 @@ describe("a poll that has to connect first", () => {
     ),
   );
 
-  for (const lag of [0.1, 0.15])
+  for (const lag of [0.1, 0.15, 0.2, 0.3])
     it.effect(`marks a silent machine while this one lags by ${lag * 100} %`, () =>
       slowLink(({ mini, stall, poll }) =>
         Effect.gen(function* () {
@@ -714,6 +718,39 @@ describe("a poll that has to connect first", () => {
           }
           expect(marked).not.toBeNull();
           expect(marked).toBeLessThanOrEqual(30_000);
+        }),
+      ),
+    );
+
+  for (const lag of [0.2, 0.3])
+    it.effect(`leaves a slow machine up while this one lags by ${lag * 100} %`, () =>
+      slowLink(({ mini, stall, poll }) =>
+        Effect.gen(function* () {
+          Object.assign(farAway(mini), { bodyMs: 8_000 });
+          for (let ms = 0; ms < 150_000; ms += STEP_MS) {
+            stall.ms += STEP_MS * lag;
+            expect(yield* poll(STEP_MS)).toBeNull();
+          }
+        }),
+      ),
+    );
+
+  for (const hangMs of [1_500, 1_900])
+    it.effect(`leaves it up when this machine hangs for ${hangMs} ms while a body pauses`, () =>
+      slowLink(({ mini, stall, poll }) =>
+        Effect.gen(function* () {
+          const machines = yield* AgentMachines;
+          Object.assign(farAway(mini), { bodyMs: 4_000, pauseMs: 3_000 });
+          let reads = mini.shells.length;
+          for (let ms = 0; ms < 150_000; ms += STEP_MS) {
+            // Once in each read, so every one of them is cut while this machine hangs.
+            if (mini.shells.length > reads) {
+              reads = mini.shells.length;
+              stall.ms += hangMs;
+            }
+            expect(yield* poll(STEP_MS)).toBeNull();
+          }
+          expect(yield* machines.isReachable("mini")).toBe(true);
         }),
       ),
     );

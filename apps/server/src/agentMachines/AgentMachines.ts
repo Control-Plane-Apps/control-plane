@@ -83,6 +83,7 @@ import {
   PATIENT_SHELL_TIMEOUT,
   PeerRequestLimit,
   POLL_REQUEST_TIMEOUT,
+  POLL_UNANSWERED,
   STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
@@ -108,6 +109,7 @@ import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import {
   classifyMiss,
+  POLL_STALL_INCONCLUSIVE_MS,
   LINK_UP,
   LocalStallMeter,
   observeLink,
@@ -495,7 +497,11 @@ const make = Effect.gen(function* () {
             )
               return Effect.void;
             if (error.kind === "timeout" || error.kind === "unreachable") {
-              const observation = classifyMiss(error.kind, stallMeter() - stallAtStart);
+              const observation = classifyMiss(
+                error.kind,
+                stallMeter() - stallAtStart,
+                error.code === POLL_UNANSWERED ? POLL_STALL_INCONCLUSIVE_MS : undefined,
+              );
               if (observation === "inconclusive") {
                 return Effect.logInfo("linked machine call timed out while this machine stalled", {
                   machineId,
