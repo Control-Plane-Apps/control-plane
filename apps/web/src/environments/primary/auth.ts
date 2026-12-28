@@ -18,6 +18,7 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "../../pairingUrl";
 
+import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 import { PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
 
@@ -348,8 +349,27 @@ export function isTransientBootstrapError(error: unknown): boolean {
   return error instanceof DOMException && error.name === "AbortError";
 }
 
+/**
+ * The app's own session can end while no window looks, for example when another
+ * device signs everyone else out. Asks the app once for another one.
+ */
+async function replaceEndedDesktopSession(ended: AuthSessionState): Promise<AuthSessionState> {
+  if (!window.desktopBridge) return ended;
+  try {
+    const refused = await readDesktopPrimaryBearerToken();
+    if (!refused || (await readDesktopPrimaryBearerToken(refused)) === refused) return ended;
+  } catch {
+    // The app cannot get one now, so signing in goes on as usual.
+    return ended;
+  }
+  return fetchSessionState();
+}
+
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  const currentSession = await fetchSessionState();
+  const firstSession = await fetchSessionState();
+  const currentSession = firstSession.authenticated
+    ? firstSession
+    : await replaceEndedDesktopSession(firstSession);
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
   }

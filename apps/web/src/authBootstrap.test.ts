@@ -178,6 +178,55 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(testApi.calls.browserSession).toEqual([{ credential: "desktop-bootstrap-token" }]);
   });
 
+  describe("when the app's own session ended before the window loaded", () => {
+    const load = async (replacement: (refused: string) => Promise<string>, accepted: string) => {
+      let token = "made-up-ended";
+      const ask = vi.fn(async (refused?: string) => {
+        if (refused !== undefined) token = await replacement(refused);
+        return token;
+      });
+      installDesktopBootstrap();
+      Object.assign(window.desktopBridge!, { getLocalEnvironmentBearerToken: ask });
+      const session = vi.fn(() =>
+        token === accepted
+          ? authenticatedSession(DESKTOP_AUTH)
+          : unauthenticatedSession(DESKTOP_AUTH),
+      );
+      const exchange = vi.fn(() =>
+        Effect.fail(
+          new EnvironmentAuthInvalidError({
+            code: "auth_invalid",
+            reason: "invalid_credential",
+            traceId: "made-up",
+          }),
+        ),
+      );
+      await installAuthApi({ session, browserSession: exchange });
+      const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+      const { status } = await resolveInitialServerAuthGateState();
+      return { status, session, exchange, refused: ask.mock.calls.flatMap(([sent]) => sent ?? []) };
+    };
+
+    it("asks the app for another one and goes on", async () => {
+      const { status, exchange, refused } = await load(async () => "made-up-new", "made-up-new");
+      expect(status).toBe("authenticated");
+      expect(refused).toEqual(["made-up-ended"]);
+      expect(exchange).not.toHaveBeenCalled();
+    });
+
+    it("asks only once", async () => {
+      const other = await load(async () => "made-up-other", "never");
+      expect([other.status, other.refused.length]).toEqual(["requires-auth", 1]);
+      expect(other.session).toHaveBeenCalledTimes(2);
+    });
+
+    it("goes on as before when the app has no other", async () => {
+      const none = await load(async () => Promise.reject(new Error("No session.")), "never");
+      expect([none.status, none.refused.length]).toEqual(["requires-auth", 1]);
+      expect(none.session).toHaveBeenCalledOnce();
+    });
+  });
+
   it("treats the sign-in as ended only when the server says so", async () => {
     const { hasPrimarySession } = await import("./environments/primary/auth");
     const nextSession = sequence(
