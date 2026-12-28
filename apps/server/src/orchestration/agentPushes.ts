@@ -28,6 +28,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
+import type * as Statement from "effect/unstable/sql/Statement";
 import * as SqlSchema from "effect/unstable/sql/SqlSchema";
 import type { Fragment } from "effect/unstable/sql/Statement";
 
@@ -37,6 +38,7 @@ import {
   type ProjectionRepositoryError,
 } from "../persistence/Errors.ts";
 import {
+  CUT_OFF_BY_RESTART,
   AGENT_CONTINUATION_PREFIX,
   AGENT_DELIVERY_RETRY_PREFIX,
   REGISTRY_RETRY_PREFIX,
@@ -48,6 +50,7 @@ import {
   AGENT_SEND_MESSAGE_PREFIX,
   AGENT_STOP_PREFIX,
   capUtf8,
+  REQUEST_JOINED_KIND,
 } from "./agentProtocol.ts";
 import { resultMayWake } from "./agentResultReconciliation.ts";
 
@@ -107,8 +110,12 @@ const OwedResultRow = Schema.Struct({
   replyPath: Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadId))),
 });
 
+const decodeReplies = Schema.decodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
+
 const AgentResultRow = Schema.Struct({
   latestTurnState: Schema.NullOr(Schema.String),
+  /** A restart ended that turn, and none went on with it. It then reads as completed. */
+  cutOff: Schema.BooleanFromBit,
   requestStarted: Schema.BooleanFromBit,
   displaced: Schema.BooleanFromBit,
   sessionStatus: Schema.NullOr(Schema.String),
@@ -124,6 +131,9 @@ const SettledRequestRow = Schema.Struct({
   messageId: MessageId,
   text: Schema.String,
   senderId: Schema.NullOr(ThreadId),
+  queuedAt: Schema.String,
+  /** The event of the Stop that ended the message, or null when a settle did. */
+  stop: Schema.NullOr(Schema.Number),
 });
 
 const AgentDeliveryRow = Schema.Struct({
@@ -164,6 +174,13 @@ export const DROPPED_REQUEST_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 /** How far back a folded request (answered inside another turn) is still owed its result. */
 export const FOLDED_RESULT_WINDOW_MS = 6 * 60 * 60 * 1000;
 
+/** The turn that request `m` joined, as `t`. */
+const joinedTurn = (sql: SqlClient.SqlClient, threadId: Fragment, requestId: Fragment) => sql`
+  projection_thread_activities j
+  JOIN projection_turns t ON t.thread_id = j.thread_id AND t.turn_id = j.turn_id
+  WHERE j.thread_id = ${threadId} AND j.kind = ${REQUEST_JOINED_KIND}
+    AND json_extract(j.payload_json, '$.requestId') = ${requestId}`;
+
 /**
  * For a queued request, a newer message can already have finished before
  * the request actually starts. Require a later start event for candidate
@@ -188,11 +205,15 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // Receipts are keyed by `agentPushId` and `agentStopId`; the concatenations
   // below build the same ids.
   const findOwedResults = SqlSchema.findAll({
-    Request: Schema.Struct({ projectId: Schema.String, foldedSince: Schema.String }),
+    Request: Schema.Struct({
+      projectId: Schema.String,
+      foldedSince: Schema.String,
+      putAside: Schema.Array(Schema.Number),
+    }),
     Result: OwedResultRow,
-    execute: ({ projectId, foldedSince }) => sql`
+    execute: ({ projectId, foldedSince, putAside }) => sql`
       -- Rule out reported, stopped and busy requests by key first. Few remain,
-      -- and only their threads' dropped messages are read below.
+      -- and only their threads' dropped and joined messages are read below.
       WITH unreported AS MATERIALIZED (
         SELECT m.rowid AS id, m.thread_id
         FROM projection_thread_messages m
@@ -224,6 +245,14 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         SELECT d.thread_id, json_extract(d.payload_json, '$.messageId') AS message_id
         FROM projection_thread_activities d
         WHERE d.thread_id IN (SELECT thread_id FROM unreported) AND d.kind = 'agent-send.dropped'
+      ),
+      -- Requests that joined a turn that has ended. Read once, for the same reason.
+      joined AS MATERIALIZED (
+        SELECT j.thread_id, json_extract(j.payload_json, '$.requestId') AS message_id
+        FROM projection_thread_activities j
+        JOIN projection_turns t ON t.thread_id = j.thread_id AND t.turn_id = j.turn_id
+        WHERE j.thread_id IN (SELECT thread_id FROM unreported) AND j.kind = ${REQUEST_JOINED_KIND}
+          AND t.state IN ('completed', 'error', 'interrupted')
       )
       SELECT m.thread_id AS "agentThreadId", m.message_id AS "requestId",
              json_extract(m.source_json, '$.replyTo') AS "replyTo",
@@ -242,6 +271,10 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             SELECT 1 FROM projection_turns t
             WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
               AND t.turn_id IS NOT NULL AND t.state IN ('completed', 'error', 'interrupted')
+          )
+          OR EXISTS (
+            SELECT 1 FROM joined
+            WHERE joined.thread_id = m.thread_id AND joined.message_id = m.message_id
           )
           OR EXISTS (
             SELECT 1 FROM projection_thread_activities f
@@ -277,6 +310,21 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
             -- else reports it. A later turn means the request was folded into
             -- it; a held send that never started is still a delivery.
             s.status IN ('error', 'stopped', 'interrupted')
+            -- Unless it is still to be sent: a restart put it aside, or sent it again
+            -- and it waits for its session. Giving it up is recorded as a failure.
+            AND NOT EXISTS (
+              SELECT 1 FROM waiting_turn_starts w
+              WHERE w.thread_id = m.thread_id AND w.message_id = m.message_id
+                AND (w.attempts > 0 OR ${putAside.length > 0 ? sql`w.sequence IN ${sql.in(putAside)}` : sql`0`})
+                AND w.handed_over_at IS NULL
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_events halt
+                  WHERE halt.aggregate_kind = 'thread' AND halt.stream_id = w.thread_id
+                    AND halt.event_type IN
+                      ('thread.session-stop-requested', 'thread.turn-interrupt-requested')
+                    AND halt.sequence > w.sequence
+                )
+            )
             AND NOT EXISTS (
               SELECT 1 FROM projection_turns t
               WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id
@@ -370,33 +418,52 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
+  // One reply, or with `containing` every reply with that text in it, as JSON. Newest first.
+  const replyLimit = (containing: string | undefined) => (containing === undefined ? 1 : -1);
+  const replyColumn = (containing: string | undefined) =>
+    containing === undefined ? sql`text` : sql`json_group_array(text)`;
+  const replyContaining = (text: string | undefined) =>
+    text === undefined ? sql`` : sql`AND instr(am.text, ${text}) > 0`;
+
+  // Reads by key. A turn that goes on under a new id leaves this one behind.
+  const cutOff = (threadId: Statement.Fragment, turnId: Statement.Fragment) => sql`EXISTS (
+    SELECT 1 FROM projection_threads t JOIN provider_restart_attempts a
+      ON a.thread_id = t.thread_id AND a.thread_created_at = t.created_at
+    WHERE t.thread_id = ${threadId} AND a.previous_turn = ${turnId})`;
+
   // Only a completed continuation is owed. Read its own state even if a
   // later, unrelated turn failed before the next reconciliation.
   const findContinuationResult = SqlSchema.findOne({
-    Request: Schema.Struct({ agentThreadId: Schema.String, turnId: Schema.String }),
+    Request: Schema.Struct({
+      agentThreadId: Schema.String,
+      turnId: Schema.String,
+      containing: Schema.optional(Schema.String),
+    }),
     Result: AgentResultRow,
-    execute: ({ agentThreadId, turnId }) => sql`
+    execute: ({ agentThreadId, turnId, containing }) => sql`
       WITH reply AS (
         SELECT am.text AS text
         FROM projection_thread_messages am
         WHERE am.thread_id = ${agentThreadId} AND am.role = 'assistant'
           AND am.turn_id = ${turnId}
           AND am.is_streaming = 0 AND length(trim(am.text)) > 0
+          ${replyContaining(containing)}
         ORDER BY am.rowid DESC
-        LIMIT 1
+        LIMIT ${replyLimit(containing)}
       )
       SELECT
         (
           SELECT state FROM projection_turns
           WHERE thread_id = ${agentThreadId} AND turn_id = ${turnId}
         ) AS "latestTurnState",
+        ${cutOff(sql`${agentThreadId}`, sql`${turnId}`)} AS "cutOff",
         1 AS "requestStarted",
         0 AS "displaced",
         NULL AS "sessionStatus",
         NULL AS "lastError",
         0 AS "startFailed",
         NULL AS "startFailureDetail",
-        (SELECT text FROM reply) AS "text"
+        (SELECT ${replyColumn(containing)} FROM reply) AS "text"
     `,
   });
 
@@ -404,18 +471,24 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   // started before it (a held request appended mid-turn) is not its result,
   // and a request no turn took has no reply at all.
   const findAgentResult = SqlSchema.findOneOption({
-    Request: Schema.Struct({ agentThreadId: Schema.String, requestId: Schema.String }),
+    Request: Schema.Struct({
+      agentThreadId: Schema.String,
+      requestId: Schema.String,
+      containing: Schema.optional(Schema.String),
+    }),
     Result: AgentResultRow,
-    execute: ({ agentThreadId, requestId }) => sql`
+    execute: ({ agentThreadId, requestId, containing }) => sql`
       WITH own AS (
         SELECT rowid AS message_row,
-               (
+               COALESCE((
                  SELECT t.row_id FROM projection_turns t
                  WHERE t.thread_id = ${agentThreadId} AND t.pending_message_id = ${requestId}
                    AND t.turn_id IS NOT NULL
                  ORDER BY t.row_id DESC
                  LIMIT 1
-               ) AS own_row
+               ), (
+                 SELECT t.row_id FROM ${joinedTurn(sql, sql`${agentThreadId}`, sql`${requestId}`)}
+               )) AS own_row
         FROM projection_thread_messages
         WHERE message_id = ${requestId} AND thread_id = ${agentThreadId}
       ),
@@ -469,6 +542,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       )
       SELECT
         (SELECT state FROM answers ORDER BY row_id DESC LIMIT 1) AS "latestTurnState",
+        ${cutOff(sql`${agentThreadId}`, sql`(SELECT turn_id FROM answers ORDER BY row_id DESC LIMIT 1)`)} AS "cutOff",
         request.turn_row IS NOT NULL AS "requestStarted",
         request.turn_row IS NULL AND EXISTS (
           SELECT 1 FROM projection_turns t
@@ -500,15 +574,17 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
           LIMIT 1
         ) AS "startFailureDetail",
         (
-          SELECT am.text FROM projection_thread_messages am
+          SELECT ${replyColumn(containing)} FROM (SELECT am.text AS text
+          FROM projection_thread_messages am
           WHERE request.turn_row IS NOT NULL
             AND am.thread_id = ${agentThreadId} AND am.role = 'assistant'
             AND am.is_streaming = 0 AND length(trim(am.text)) > 0
             AND am.rowid > request.message_row
             AND (request.folded_turn IS NULL OR am.turn_id = request.folded_turn)
             AND am.turn_id IN (SELECT turn_id FROM answers)
+            ${replyContaining(containing)}
           ORDER BY am.rowid DESC
-          LIMIT 1
+          LIMIT ${replyLimit(containing)})
         ) AS "text"
       FROM request
     `,
@@ -767,14 +843,31 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
     `,
   });
 
-  // Messages from agents that never started before their thread was settled. The
-  // settle ended them, so reopening the thread does not run them.
+  // Messages from agents that never started before their thread was settled, or
+  // managed requests before it was stopped (see isDelivery). That ended them, so
+  // they do not run later. A move to another machine is no one's Stop. The unary
+  // plus keeps SQLite on idx_orch_events_stream_type: ordering by the bare column
+  // makes it walk every event after the message instead.
   const findSettledRequests = SqlSchema.findAll({
     Request: Schema.Struct({ projectId: Schema.String, since: Schema.String }),
     Result: SettledRequestRow,
     execute: ({ projectId, since }) => sql`
+      SELECT "threadId", title, "messageId", text, "senderId", "queuedAt",
+             CASE WHEN boundary.event_type = 'thread.settled' THEN NULL ELSE boundary.sequence END AS stop
+      FROM (
       SELECT m.thread_id AS "threadId", r.title, m.message_id AS "messageId", m.text,
-             json_extract(m.source_json, '$.threadId') AS "senderId"
+             json_extract(m.source_json, '$.threadId') AS "senderId",
+             m.created_at AS "queuedAt", m.rowid AS position,
+             (SELECT ended.sequence FROM orchestration_events ended
+              WHERE ended.aggregate_kind = 'thread' AND ended.stream_id = m.thread_id
+                AND ended.event_type IN ('thread.settled', 'thread.session-stop-requested', 'thread.turn-interrupt-requested')
+                AND (ended.event_type = 'thread.settled'
+                  OR (m.message_id GLOB 'cp-send:*:managed-v2:cp-managed-send:*'
+                    AND (ended.command_id GLOB 'cp-handoff-stop:*') IS NOT 1))
+                AND ended.sequence > (SELECT own.result_sequence FROM orchestration_command_receipts own
+                  WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
+                    substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1)))
+              ORDER BY +ended.sequence LIMIT 1) AS "endedBy"
       FROM (${unstarted(liveThreads(projectId))}) u
       CROSS JOIN projection_thread_messages m NOT INDEXED ON m.rowid = u.id
       CROSS JOIN projection_threads r ON r.thread_id = m.thread_id
@@ -785,13 +878,8 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
         AND ${notStarted}
         AND NOT EXISTS (SELECT 1 FROM projection_turns t
           WHERE t.thread_id = m.thread_id AND t.pending_message_id = m.message_id)
-        AND EXISTS (SELECT 1 FROM orchestration_events settled
-          WHERE settled.aggregate_kind = 'thread' AND settled.stream_id = m.thread_id
-            AND settled.event_type = 'thread.settled'
-            AND settled.sequence > (SELECT own.result_sequence FROM orchestration_command_receipts own
-              WHERE own.status = 'accepted' AND own.command_id IN (m.message_id,
-                substr(m.message_id, length('cp-send:' || m.thread_id || ':managed-v2:') + 1))))
-      ORDER BY m.rowid
+      ) JOIN orchestration_events boundary ON boundary.sequence = "endedBy"
+      ORDER BY position
     `,
   });
 
@@ -824,13 +912,16 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
 
   /**
    * Requests owed a result. `foldedSince` bounds recovery of folded requests
-   * (see findOwedResults) to recent ones.
+   * (see findOwedResults) to recent ones. `putAside` are the starts, by sequence, that
+   * this server still sends or gives up itself.
    */
   const listOwedResults = (
     projectId: ProjectId,
+    putAside: ReadonlySet<number> = new Set(),
   ): Effect.Effect<ReadonlyArray<OwedResult>, ProjectionRepositoryError> =>
     Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
       findOwedResults({
+        putAside: [...putAside],
         projectId,
         foldedSince: DateTime.formatIso(DateTime.makeUnsafe(nowMs - FOLDED_RESULT_WINDOW_MS)),
       }),
@@ -844,18 +935,36 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
       Effect.mapError(toRepositoryError("listOwedContinuations")),
     );
 
+  const readResultRow = (input: {
+    readonly agentThreadId: ThreadId;
+    readonly requestId: MessageId;
+    readonly containing?: string;
+  }) =>
+    (input.requestId.startsWith(AGENT_CONTINUATION_PREFIX)
+      ? findContinuationResult({
+          agentThreadId: input.agentThreadId,
+          containing: input.containing,
+          turnId: input.requestId.slice(AGENT_CONTINUATION_PREFIX.length),
+        }).pipe(Effect.map(Option.some))
+      : findAgentResult(input)
+    ).pipe(Effect.mapError(toRepositoryError("readAgentResult")));
+
+  /** The replies to a request that contain `containing`, newest first. */
+  const readAgentReplies = (input: {
+    readonly agentThreadId: ThreadId;
+    readonly requestId: MessageId;
+    readonly containing: string;
+  }): Effect.Effect<ReadonlyArray<string>, ProjectionRepositoryError> =>
+    readResultRow(input).pipe(
+      Effect.flatMap((row) => decodeReplies(Option.getOrUndefined(row)?.text ?? "[]")),
+      Effect.mapError(toRepositoryError("readAgentReplies")),
+    );
+
   const readAgentResult = (input: {
     readonly agentThreadId: ThreadId;
     readonly requestId: MessageId;
   }): Effect.Effect<AgentResult | null, ProjectionRepositoryError> =>
-    (input.requestId.startsWith(AGENT_CONTINUATION_PREFIX)
-      ? findContinuationResult({
-          agentThreadId: input.agentThreadId,
-          turnId: input.requestId.slice(AGENT_CONTINUATION_PREFIX.length),
-        }).pipe(Effect.map(Option.some))
-      : findAgentResult(input)
-    ).pipe(
-      Effect.mapError(toRepositoryError("readAgentResult")),
+    readResultRow(input).pipe(
       Effect.map(
         Option.match({
           onNone: () => null,
@@ -951,6 +1060,7 @@ export function makeAgentPushQueries(sql: SqlClient.SqlClient) {
   return {
     listOwedResults,
     listOwedContinuations,
+    readAgentReplies,
     readAgentResult,
     listDeliveries,
     listSettledRequests,
@@ -978,7 +1088,12 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
       case "interrupted":
         return { kind: "stopped" };
       default:
-        return { kind: "finished" };
+        return row.cutOff
+          ? {
+              kind: "failed",
+              lastError: CUT_OFF_BY_RESTART,
+            }
+          : { kind: "finished" };
     }
   }
   if (row.startFailed) return { kind: "failed-to-start", detail: row.startFailureDetail };
@@ -996,7 +1111,7 @@ function resultOutcome(row: typeof AgentResultRow.Type): AgentResultOutcome {
 const ERROR_CAP_BYTES = 500;
 const TRUNCATED_MARKER = "\n[truncated: use cp_agent_read for the rest]";
 
-function outcomeLabel(outcome: AgentResultOutcome): string {
+export function outcomeLabel(outcome: AgentResultOutcome): string {
   const cutError = (text: string | null) =>
     text === null || text.trim().length === 0
       ? ""

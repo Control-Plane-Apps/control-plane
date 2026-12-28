@@ -16,10 +16,25 @@ import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import { agentStopId } from "../src/orchestration/agentProtocol.ts";
 import { makeAgentPushQueries } from "../src/orchestration/agentPushes.ts";
+import { OrchestrationEngineLive } from "../src/orchestration/Layers/OrchestrationEngine.ts";
+import { OrchestrationProjectionPipelineLive } from "../src/orchestration/Layers/ProjectionPipeline.ts";
+import { OrchestrationProjectionSnapshotQueryLive } from "../src/orchestration/Layers/ProjectionSnapshotQuery.ts";
+import { OrchestrationEngineService } from "../src/orchestration/Services/OrchestrationEngine.ts";
+import * as ThreadBackgroundLiveness from "../src/orchestration/ThreadBackgroundLiveness.ts";
+import * as ThreadPlanProgress from "../src/orchestration/ThreadPlanProgress.ts";
+import { recoverWaitingStarts } from "../src/orchestration/waitingStarts.ts";
+import { ServerConfig } from "../src/config.ts";
+import { OrchestrationCommandReceiptRepositoryLive } from "../src/persistence/Layers/OrchestrationCommandReceipts.ts";
+import { OrchestrationEventStoreLive } from "../src/persistence/Layers/OrchestrationEventStore.ts";
+import { ProjectionThreadMessageRepositoryLive } from "../src/persistence/Layers/ProjectionThreadMessages.ts";
+import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
+import { ProjectionThreadMessageRepository } from "../src/persistence/Services/ProjectionThreadMessages.ts";
+import * as RepositoryIdentityResolver from "../src/project/RepositoryIdentityResolver.ts";
 import type { ClaudeAdapterLiveOptions } from "../src/provider/Layers/ClaudeAdapter.ts";
 import { SYNTHETIC_CLAUDE_STANDARD_MODEL } from "../src/provider/ClaudeModelCatalog.testFixtures.ts";
 import {
@@ -622,3 +637,129 @@ it.live("a manager's own Stop settles its request without a second report", () =
     true,
   ),
 );
+
+/** What the next server does with the messages in a copy of the database, taken now. */
+const killAndRecover = (world: World) =>
+  Effect.gen(function* () {
+    const copy = `${world.harness.rootDir}/killed.sqlite`;
+    const db = new NodeSqlite.DatabaseSync(world.harness.dbPath);
+    db.prepare("VACUUM INTO ?").run(copy);
+    db.close();
+    return yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const [last] = yield* sql<{
+        at: number;
+      }>`SELECT MAX(sequence) AS at FROM orchestration_events`;
+      yield* recoverWaitingStarts({
+        sql,
+        engine: yield* OrchestrationEngineService,
+        messages: yield* ProjectionThreadMessageRepository,
+        tellLinkedManager: () => Effect.succeed(false),
+        live: new Set(),
+        obsolete: () => Effect.succeed(false),
+      });
+      return {
+        sentAgain: yield* sql`SELECT json_extract(payload_json, '$.messageId') AS message
+          FROM orchestration_events
+          WHERE event_type = 'thread.turn-start-requested' AND sequence > ${last!.at}`,
+        reported:
+          yield* sql`SELECT json_extract(payload_json, '$.activity.payload.requestId') AS message
+          FROM orchestration_events
+          WHERE event_type = 'thread.activity-appended' AND sequence > ${last!.at}`,
+        waiting: yield* sql`SELECT message_id AS message FROM waiting_turn_starts`,
+      };
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ProjectionThreadMessageRepositoryLive,
+          OrchestrationEngineLive.pipe(
+            Layer.provide(OrchestrationProjectionSnapshotQueryLive),
+            Layer.provide(OrchestrationProjectionPipelineLive),
+            Layer.provide(OrchestrationEventStoreLive),
+            Layer.provide(OrchestrationCommandReceiptRepositoryLive),
+            Layer.provide(RepositoryIdentityResolver.layer),
+            Layer.provide(ThreadBackgroundLiveness.layer),
+            Layer.provide(ThreadPlanProgress.layer),
+          ),
+        ).pipe(
+          Layer.provideMerge(makeSqlitePersistenceLive(copy)),
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "cp-refused-start-" }),
+          ),
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    );
+  });
+
+/** A second message that was refused once, held while it is prepared again. */
+const holdSecondAgain = (world: World, kind: Kind) =>
+  Effect.gen(function* () {
+    const { claude, release, endFirst } = yield* holdSecond(world, kind);
+    const turn = world.session().activeTurn!;
+    endFirst();
+    yield* until("the turn to end", () => world.session().status === "ready");
+    const { modeCalls } = claude;
+    release();
+    const releaseAgain = claude.hold();
+    yield* until("the second attempt", () => claude.modeCalls > modeCalls);
+    assert.deepEqual(claude.texts(), ["warm-up", "first"]);
+    return { claude, turn, releaseAgain };
+  });
+
+for (const kind of KINDS)
+  it.live(
+    `a server killed while an earlier refused ${kind} message is prepared again never sends it too`,
+    () =>
+      scenario((world) =>
+        Effect.gen(function* () {
+          const { claude, releaseAgain } = yield* holdSecondAgain(world, kind);
+          // This server may still send it, so the next one only reports it.
+          assert.deepEqual(yield* killAndRecover(world), {
+            sentAgain: [],
+            reported: [{ message: "second" }],
+            waiting: [],
+          });
+          releaseAgain();
+          yield* until("the second prompt", () => claude.prompts.length === 3);
+          yield* until("its turn", () => world.session().status === "running");
+          assert.deepEqual(claude.texts(), ["warm-up", "first", "second"]);
+          assert.deepEqual(world.failures(), []);
+        }),
+      ),
+  );
+
+for (const named of [true, false])
+  it.live(
+    `a Stop that names ${named ? "the ended turn" : "no turn"} ends a message prepared again for good`,
+    () =>
+      scenario((world) =>
+        Effect.gen(function* () {
+          const { turn, releaseAgain } = yield* holdSecondAgain(world, "user");
+          yield* world.harness.engine.dispatch({
+            type: "thread.turn.interrupt",
+            commandId: CommandId.make("stop"),
+            threadId: THREAD_ID,
+            ...(named ? { turnId: TurnId.make(turn) } : {}),
+            createdAt: AT,
+          });
+          yield* failureOf(world, "second");
+          releaseAgain();
+          // Neither this server nor the next one has anything left to send.
+          assert.deepEqual(yield* killAndRecover(world), {
+            sentAgain: [],
+            reported: [],
+            waiting: [],
+          });
+          yield* Effect.sleep(300);
+          assert.deepEqual(
+            world.processes.flatMap((process) => process.texts()),
+            ["warm-up", "first"],
+          );
+          assert.deepEqual(
+            world.failures().map(({ message }) => message),
+            ["second"],
+          );
+        }),
+      ),
+  );

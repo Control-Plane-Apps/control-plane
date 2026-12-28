@@ -13,7 +13,7 @@ import {
   type RemoteAgentRecord,
 } from "@cp/contracts";
 
-import { agentPushId } from "../orchestration/agentProtocol.ts";
+import { agentPushId, CUT_OFF_BY_RESTART } from "../orchestration/agentProtocol.ts";
 import type { AgentResultOutcome } from "../orchestration/agentPushes.ts";
 import type { AgentPhase } from "./agentPhase.ts";
 
@@ -97,7 +97,10 @@ export type RequestVerdict =
   | {
       readonly kind: "done";
       readonly outcome: AgentResultOutcome;
-      /** The request never became a turn: the caller looks for the start failure's detail. */
+      /**
+       * No turn took the request and its session is down. The caller looks for the
+       * recorded failure, and waits `UNRECORDED_START_FAILURE_MS` when there is none.
+       */
       readonly startFailure: boolean;
     };
 
@@ -105,16 +108,49 @@ export type RequestVerdict =
 export const REMOTE_START_GRACE_MS = 15_000;
 
 /**
+ * How long a request may show a session that is down, with no turn, before it
+ * counts as failed to start when its machine recorded no failure and no Stop.
+ * That machine may still be about to start it: the session of an earlier turn
+ * stays down until then, and so does every session right after a restart.
+ */
+export const UNRECORDED_START_FAILURE_MS = 2 * 60_000;
+
+/** The most it waits in all while short link failures keep starting that time again. */
+export const UNRECORDED_START_LIMIT_MS = 10 * 60_000;
+
+/** How long a repeated request waits for a turn that the peer's thread no longer shows. */
+export const REPEATED_REQUEST_GRACE_MS = 2 * 60_000;
+
+/**
+ * Whether a turn took the thread's latest message: it started from that message,
+ * or was still running when the message joined it. The peer stamps all these times.
+ */
+export function latestMessageRan(
+  thread: Pick<PeerThreadView, "latestTurn" | "latestUserMessageAt">,
+): boolean {
+  if (thread.latestTurn === null || thread.latestUserMessageAt === null) return false;
+  const sentAt = Date.parse(thread.latestUserMessageAt);
+  const { requestedAt, completedAt } = thread.latestTurn;
+  return [requestedAt, completedAt].some((at) => at !== null && Date.parse(at) >= sentAt);
+}
+
+/** Why a request did not start. That a restart cut off the turn before it is not the reason. */
+export const startError = ({ session }: PeerThreadView) =>
+  session?.lastError === CUT_OFF_BY_RESTART ? null : (session?.lastError ?? null);
+
+/**
  * Whether the request in flight has finished. A request is matched to its
  * turn by `baselineTurnId`, the peer thread's latest turn before the request
  * was sent, because the peer stores its own message times and does not report
  * which message started a turn. `sentAgeMs` is measured on the home clock and
- * only bounds how long a stopped session may still be starting.
+ * only bounds how long a stopped session may still be starting. The turn of a
+ * `repeated` request may be the baseline itself, or gone after a reset.
  */
 export function judgeRequest(input: {
   readonly baselineTurnId: string | null;
   readonly thread: PeerThreadView;
   readonly sentAgeMs: number;
+  readonly repeated?: boolean | undefined;
 }): RequestVerdict {
   const { thread, baselineTurnId } = input;
   const status = thread.session?.status;
@@ -143,6 +179,12 @@ export function judgeRequest(input: {
         return { kind: "done", outcome: { kind: "stopped" }, startFailure: false };
     }
   }
+  // The linked machine resumes this turn after a restart. The request waits behind it.
+  if (turn?.state === "running" && (status === "ready" || status === "idle")) {
+    return { kind: "waiting" };
+  }
+  if (input.repeated && (latestMessageRan(thread) || input.sentAgeMs > REPEATED_REQUEST_GRACE_MS))
+    return { kind: "done", outcome: { kind: "finished" }, startFailure: false };
   // No turn took the request: the start failed, or the agent was stopped first.
   if (
     status === "error" ||
@@ -150,7 +192,7 @@ export function judgeRequest(input: {
   ) {
     return {
       kind: "done",
-      outcome: { kind: "failed-to-start", detail: thread.session?.lastError ?? null },
+      outcome: { kind: "failed-to-start", detail: startError(thread) },
       startFailure: true,
     };
   }
