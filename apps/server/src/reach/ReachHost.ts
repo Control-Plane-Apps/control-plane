@@ -72,6 +72,7 @@ import { assistantNoteText, remoteSenderTitle } from "./reachText.ts";
 import { ProjectMoveStep } from "./projectMoveProtocol.ts";
 import { ProjectCoordinatorMove } from "./ProjectCoordinatorMove.ts";
 import { AssistantHome } from "./AssistantHome.ts";
+import { statusAgentTitles } from "./statusAgentTitles.ts";
 import { makeStatusUserAction } from "./statusUserAction.ts";
 import { makeStatusAnswerHold, makeStatusQuestionReply } from "./statusQuestionReply.ts";
 import {
@@ -276,37 +277,50 @@ export const make = Effect.gen(function* () {
 
   const overview = Effect.gen(function* () {
     // The Projects, unsettled threads and sequence come from one transaction. Settled threads
-    // only matter when a Project names them, so those few are read after it: they can be newer
-    // than the sequence, never older.
+    // only matter when a Project names them, so those are read after it: they can be newer than
+    // the sequence, never older. A board can name many settled agents and shows only their
+    // titles, so one query fetches those. Only a coordinator needs its whole thread.
     const snapshot = yield* snapshots
       .getShellSnapshot({ unsettledOnly: true })
       .pipe(Effect.mapError(readFailed));
+    const reachable = snapshot.projects.filter(isReachableProject);
     const listed = new Set(snapshot.threads.map((thread) => thread.id));
-    const named = new Set(
-      snapshot.projects
-        .filter(isReachableProject)
-        .flatMap(({ assistant }) => [
-          assistant!.coordinatorThreadId,
-          ...(assistant!.statuses ?? [])
-            .filter(isStatusBoardVisible)
-            .flatMap((status) => status.agents ?? []),
-        ]),
-    );
-    const settled = yield* Effect.forEach(
-      [...named].filter((threadId) => !listed.has(threadId)),
+    const unlisted = (ids: ReadonlyArray<ThreadId>) =>
+      [...new Set(ids)].filter((threadId) => !listed.has(threadId));
+    const coordinators = yield* Effect.forEach(
+      unlisted(reachable.map(({ assistant }) => assistant!.coordinatorThreadId)),
       (threadId) => snapshots.getThreadShellById(threadId).pipe(Effect.mapError(readFailed)),
+    );
+    const agents = unlisted(
+      reachable.flatMap(({ assistant }) =>
+        (assistant!.statuses ?? [])
+          .filter(isStatusBoardVisible)
+          .flatMap((status) => status.agents ?? []),
+      ),
+    );
+    const agentRows =
+      agents.length === 0
+        ? []
+        : yield* sql<{ id: ThreadId; projectId: ProjectId; title: string }>`
+            SELECT thread_id AS "id", project_id AS "projectId", title
+            FROM projection_threads
+            WHERE deleted_at IS NULL AND archived_at IS NULL AND ${sql.in("thread_id", agents)}
+          `.pipe(Effect.mapError(readFailed));
+    const titled = new Map(
+      [...snapshot.threads, ...agentRows].map(({ id, projectId, title }) => [
+        id,
+        { projectId, title: title.trim() },
+      ]),
     );
     return {
       snapshotSequence: snapshot.snapshotSequence,
       projects: overviewProjectsOf({
         ...snapshot,
-        threads: [
-          ...snapshot.threads,
-          ...settled
-            .flatMap(Option.toArray)
-            .map((thread) => ({ ...thread, title: thread.title.trim() })),
-        ],
-      }),
+        threads: [...snapshot.threads, ...coordinators.flatMap(Option.toArray)],
+      }).map((project) => ({
+        ...project,
+        agentTitles: statusAgentTitles(project.projectId, project.statuses, titled),
+      })),
       workspaces: overviewWorkspacesOf(snapshot),
     } satisfies OverviewResult;
   });

@@ -2254,7 +2254,9 @@ describe("ReachHost reads", () => {
           sql`UPDATE projection_threads SET model_selection_json = 'broken' WHERE thread_id = ${id}`;
         yield* damage("plain-settled"); // settled and named by nobody
         expect(yield* wire("overview", {})).toContain('"ok":true');
-        yield* damage("agent-settled"); // named on Acme's board
+        yield* damage("agent-settled"); // on Acme's board, which only needs its title
+        expect(yield* wire("overview", {})).toContain('"agent-settled":"Title agent-settled"');
+        yield* damage("coord-settled"); // a coordinator, needed whole
         expect(yield* wire("overview", {})).toBe(failed);
         yield* damage("many-1"); // unsettled, unrelated
         expect(yield* wire("status.list", { projectId: ACME })).toContain('"ok":true');
@@ -2336,7 +2338,7 @@ describe("ReachHost reads", () => {
           list: { getShellSnapshot: () => failure },
           project: { getProjectShellById: () => failure },
           thread: { getThreadRuntimeContext: () => failure },
-          settled: { getThreadShellById: () => failure },
+          coordinator: { getThreadShellById: () => failure },
           rows: {},
         };
         const cases: ReadonlyArray<readonly [ReachOp, unknown, keyof typeof failing]> = [
@@ -2347,7 +2349,7 @@ describe("ReachHost reads", () => {
           ["thread.find", { ref: "Assistant" }, "thread"],
           ["thread.find", { ref: "Same title" }, "list"],
           ["overview", {}, "list"],
-          ["overview", {}, "settled"],
+          ["overview", {}, "coordinator"],
           ["results", { requests }, "thread"],
           ["ask", ask, "project"],
           ["ask", ask, "thread"],
