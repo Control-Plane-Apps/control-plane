@@ -1057,6 +1057,7 @@ const make = Effect.gen(function* () {
               (live.latestTurn?.turnId === input.revisionOf &&
                 live.latestTurn.state === "completed" &&
                 isResting(live)));
+      // Adoption takes a message that its machine already has, without sending it.
       const adopted = input.adoptedQueueId !== undefined;
       if (input.revisionOf && !adopted) {
         const live = yield* verifyRevisionTarget(current);
@@ -1073,15 +1074,11 @@ const make = Effect.gen(function* () {
       );
       // startQueued only admits an attempted delivery after the peer
       // proves adoption. Apply the normal acknowledgement without resending.
+      const attempted = queued !== undefined && mayHaveArrived(queued);
       if (
-        adopted !==
-          !!(
-            queued &&
-            (queued.decision || instruction || followsTurn(queued)) &&
-            queued.baselineTurnId !== undefined &&
-            !queued.decisionPrepared
-          ) ||
-        (adopted && input.adoptedQueueId !== input.messageId)
+        adopted
+          ? !attempted || input.adoptedQueueId !== input.messageId
+          : attempted && (queued.decision || instruction || followsTurn(queued))
       )
         return yield* placementChanged();
       if (queued?.decision) {
@@ -3171,9 +3168,12 @@ const make = Effect.gen(function* () {
     DateTime.now.pipe(
       Effect.map((time) => {
         const now = DateTime.toEpochMillis(time);
+        // A settle does not hold back the message that wakes the agent.
+        const woken =
+          "settledAt" in view && record.queuedSends.some((send) => send.wakes === view.settledAt);
         const since = Math.max(
           unresolved.get(messageId)?.since ?? now,
-          Math.min(now, ableSince(record, view) ?? now),
+          Math.min(now, ableSince(record, woken ? { ...view, settledAt: null } : view) ?? now),
         );
         unresolved.set(messageId, { since, seen: true });
         return now - since >= UNRESOLVED_HEAD_MS;
@@ -3259,8 +3259,9 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const head = record.queuedSends[0];
           if (!head) return yield* error;
+          // The poll just read this machine, so no answer here counts as well.
           const tooLong =
-            (error.unexplained || error.uncertain) &&
+            (error.unexplained || error.uncertain || error.noAnswer) &&
             (yield* unresolvedTooLong(head.messageId, record, view));
           if (tooLong && neverGivenUp(record, head)) {
             yield* letOthersPass(record, head);
@@ -3268,15 +3269,24 @@ const make = Effect.gen(function* () {
           }
           const final = error.final || tooLong;
           if (!final) return yield* error;
+          // Without an answer the message may not even have left. Its own mark tells.
+          const latest = error.noAnswer
+            ? Option.getOrUndefined(
+                yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
+              )?.queuedSends[0]
+            : undefined;
+          const unsent = latest?.messageId === head.messageId && !mayHaveArrived(latest);
           yield* failHead(
             record,
             view,
             error.final
               ? { reason: error.detail, ...(error.uncertain ? { uncertain: true } : {}) }
-              : {
-                  reason: `${error.detail} It may or may not have arrived.`,
-                  uncertain: true,
-                },
+              : unsent
+                ? { reason: `${error.detail} It was not sent.` }
+                : {
+                    reason: `${error.detail} It may or may not have arrived.`,
+                    uncertain: true,
+                  },
             error.turnRefused ? error.detail : undefined,
           );
           return yield* error;
@@ -3299,8 +3309,9 @@ const make = Effect.gen(function* () {
     const current = Option.getOrNull(
       yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed)),
     );
-    const head = record.queuedSends[0];
-    if (!current || !head || current.queuedSends[0]?.messageId !== head.messageId) return;
+    // The attempt that just failed may have marked it as sent since `record` was read.
+    const head = current?.queuedSends[0];
+    if (!current || !head || head.messageId !== record.queuedSends[0]?.messageId) return;
     const manager = Option.getOrNull(
       yield* store.get(head.replyTo).pipe(Effect.mapError(storeFailed)),
     );
@@ -3503,6 +3514,9 @@ const make = Effect.gen(function* () {
           ) {
             // Restore preparation only for a post-upgrade claim. The next poll
             // revalidates scope and dispatches with the original command id.
+            // Its machine still never took it, so the time it has left goes on.
+            const waiting = unresolved.get(next.messageId);
+            if (waiting) waiting.seen = true;
             yield* store
               .update(current.threadId, (latest) => {
                 const head = latest.queuedSends[0];
@@ -3608,13 +3622,22 @@ const make = Effect.gen(function* () {
           return;
         }
       }
+      // After an attempt without an answer, its machine may already have the message. Then
+      // it is taken from there, even if that machine never answers a repeated send.
+      const arrived =
+        attempted &&
+        !lookedUp &&
+        !next.decision &&
+        !isPeerAnswer(next.messageId) &&
+        unresolved.has(next.messageId) &&
+        (yield* findAttempt(machines, current, next).pipe(Effect.orElseSucceed(() => null))) ===
+          "arrived";
       const createdAt = yield* nowIso;
       yield* startRequest(current, {
         origin: "queue",
         recheckCaller: instruction && !attempted ? recheck : undefined,
-        ...((next.decision || lookedUp) &&
-        next.baselineTurnId !== undefined &&
-        !next.decisionPrepared
+        ...(arrived ||
+        ((next.decision || lookedUp) && next.baselineTurnId !== undefined && !next.decisionPrepared)
           ? { adoptedQueueId: next.messageId }
           : {}),
         managed,
