@@ -1287,6 +1287,19 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
+  it.effect("asks once more about a stuck setup when the first question stays open", () =>
+    Effect.gen(function* () {
+      const asked = yield* Ref.make(0);
+      const setup = yield* stuckSetup(
+        Ref.updateAndGet(asked, (count) => count + 1).pipe(
+          Effect.flatMap((count) => (count === 1 ? Effect.never : Effect.sleep("1500 millis"))),
+        ),
+      );
+      yield* setup.replacedAfter(4_500);
+      expect(yield* Ref.get(asked)).toBe(2);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("never waits longer than 15 seconds for a stuck setup", () =>
     Effect.gen(function* () {
       const setup = yield* stuckSetup(Effect.sleep("8 seconds"));
@@ -1357,12 +1370,9 @@ describe("EnvironmentSupervisor", () => {
     readonly probe?: Effect.Effect<void>;
     readonly lastInboundAt?: Effect.Effect<number | null>;
   }) {
-    const asked = yield* Deferred.make<void>();
     const harness = yield* makeHarness({
       probe: (attempt) => (attempt === 1 ? (options.probe ?? Effect.never) : Effect.void),
-      askServer: Deferred.succeed(asked, undefined).pipe(
-        Effect.andThen(options.askServer ?? Effect.never),
-      ),
+      askServer: options.askServer ?? Effect.never,
       loadingList: Effect.succeed(options.loadingList ?? false),
       ...(options.lastInboundAt === undefined
         ? {}
@@ -1373,8 +1383,6 @@ describe("EnvironmentSupervisor", () => {
     }).pipe(Effect.provide(harness.dependencies));
     yield* awaitState(supervisor.state, (state) => state.phase === "connected");
     yield* harness.wake(options.reason ?? "application-active-probe");
-    // The question goes out with the wake, before any time passes.
-    yield* Deferred.await(asked);
     return {
       wake: harness.wake,
       /** Still on the first session just before `millis`, replaced right at it. */
@@ -1396,26 +1404,14 @@ describe("EnvironmentSupervisor", () => {
     (reason) =>
       Effect.gen(function* () {
         const socket = yield* silentSocket({ reason, askServer: Effect.sleep("100 millis") });
-        yield* socket.replacedAfter(2_100);
+        yield* socket.replacedAfter(4_100);
       }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("gives a silent socket as long as the slow answer elsewhere took", () =>
     Effect.gen(function* () {
       const socket = yield* silentSocket({ askServer: Effect.sleep("4 seconds") });
-      yield* socket.replacedAfter(8_000);
-    }).pipe(Effect.provide(TestClock.layer())),
-  );
-
-  it.effect("asks once more when the first question went out on a dead connection", () =>
-    Effect.gen(function* () {
-      const asked = yield* Ref.make(0);
-      const socket = yield* silentSocket({
-        askServer: Ref.updateAndGet(asked, (count) => count + 1).pipe(
-          Effect.flatMap((count) => (count === 1 ? Effect.never : Effect.sleep("100 millis"))),
-        ),
-      });
-      yield* socket.replacedAfter(4_100);
+      yield* socket.replacedAfter(10_000);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
@@ -1429,8 +1425,7 @@ describe("EnvironmentSupervisor", () => {
         yield* TestClock.adjust("2 seconds");
         yield* socket.wake("network-path-changed");
       }
-      // Once at the wake, and once more because that stayed open.
-      expect(yield* Ref.get(asked)).toBe(2);
+      expect(yield* Ref.get(asked)).toBe(1);
       yield* socket.replacedAfter(9_000);
     }).pipe(Effect.provide(TestClock.layer())),
   );
@@ -1473,10 +1468,10 @@ describe("EnvironmentSupervisor", () => {
       const socket = yield* silentSocket({
         askServer: Effect.void,
         lastInboundAt: Effect.map(Clock.currentTimeMillis, (now) =>
-          now >= startedAt + 1_500 ? startedAt + 1_500 : startedAt,
+          now >= startedAt + 3_000 ? startedAt + 3_000 : startedAt,
         ),
       });
-      yield* socket.replacedAfter(3_500);
+      yield* socket.replacedAfter(5_000);
     }).pipe(Effect.provide(TestClock.layer())),
   );
 

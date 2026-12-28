@@ -43,11 +43,13 @@ const CONNECTION_ESTABLISHMENT_TIMEOUT = "30 seconds";
 const CONNECTION_PROBE_TIMEOUT = "25 seconds";
 // Mobile OSes routinely freeze sockets while backgrounded without delivering a
 // close event. Silence alone does not tell a dead socket from a slow link or a
-// busy server, so the server is asked over plain HTTP at the same moment. Once
-// it has answered there, the socket gets as long again as that answer took, and
-// at least this long so one lost packet does not decide.
+// busy server, so after this long the server is also asked over plain HTTP.
+// Asking at once closed a working socket on a lossy link: the answer overtook a
+// health check that was waiting for lost packets.
+const MOBILE_ASK_SERVER_AFTER_MS = 2_000;
+// Once the server has answered there, the socket gets as long as that answer
+// took, and at least this long so one lost packet does not decide.
 const MOBILE_MIN_GRACE_MS = 2_000;
-const MOBILE_ASK_AGAIN_AFTER_MS = 2_000;
 // Silence on both paths means a stalled server or no route. Long enough to sit
 // out a 12 s stall.
 const MOBILE_SILENCE_LIMIT_MS = 15_000;
@@ -244,27 +246,22 @@ interface ServerAnswer {
   readonly took: number;
 }
 
-/**
- * Asks in the background, and once more when the first question stays open: it
- * may have gone out on a kept HTTP connection that died with the socket.
- * Resolves with when the first answer came and how long it took, or never.
- */
 const timeServerAnswer = Effect.fnUntraced(function* (
   ask: Effect.Effect<void, ConnectionAttemptError>,
 ) {
+  const askedAt = yield* Clock.currentTimeMillis;
+  yield* ask;
+  const at = yield* Clock.currentTimeMillis;
+  return { at, took: at - askedAt } satisfies ServerAnswer;
+});
+
+/** Waits for an answer in the background. No answer decides nothing: a silence limit covers it. */
+const awaitInBackground = Effect.fnUntraced(function* (
+  answered: Effect.Effect<ServerAnswer, ConnectionAttemptError>,
+) {
   const answer = yield* Deferred.make<ServerAnswer>();
-  const askOnce = Effect.gen(function* () {
-    const askedAt = yield* Clock.currentTimeMillis;
-    yield* ask;
-    const at = yield* Clock.currentTimeMillis;
-    return { at, took: at - askedAt };
-  });
-  yield* Effect.raceAll([
-    askOnce,
-    Effect.sleep(MOBILE_ASK_AGAIN_AFTER_MS).pipe(Effect.andThen(askOnce)),
-  ]).pipe(
+  yield* answered.pipe(
     Effect.flatMap((first) => Deferred.succeed(answer, first)),
-    // No answer decides nothing: the silence limit covers it.
     Effect.ignore,
     Effect.forkChild,
   );
@@ -282,7 +279,8 @@ const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
   askServer: Effect.Effect<void, ConnectionAttemptError>,
 ) {
   const startedAt = yield* Clock.currentTimeMillis;
-  const firstAnswer = yield* timeServerAnswer(askServer);
+  yield* Effect.sleep(MOBILE_ASK_SERVER_AFTER_MS);
+  const firstAnswer = yield* awaitInBackground(timeServerAnswer(askServer));
   let answer: ServerAnswer | undefined;
   for (;;) {
     const lastInboundAt = yield* session.lastInboundAt ?? Effect.succeed(null);
@@ -541,7 +539,16 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
           ) {
             wake ??= {
               at: yield* Clock.currentTimeMillis,
-              answer: yield* timeServerAnswer(askServer),
+              // The first question may go out on a kept HTTP connection that
+              // died with the old socket, so ask once more if it stays open.
+              answer: yield* awaitInBackground(
+                Effect.raceAll([
+                  timeServerAnswer(askServer),
+                  Effect.sleep(MOBILE_ASK_SERVER_AFTER_MS).pipe(
+                    Effect.andThen(timeServerAnswer(askServer)),
+                  ),
+                ]),
+              ),
             };
           }
           if (next.reason === "credentials-changed" && target._tag === "RelayConnectionTarget") {
