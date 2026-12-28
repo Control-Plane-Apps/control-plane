@@ -2230,6 +2230,65 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
       `,
   });
 
+  // Checkpoints and proposed plans are not windowed on the first page: the
+  // changes panel and the phone's review screen list every turn, loaded or
+  // not. A client that asks for an older page already holds all of them, so
+  // that page carries only those of its own turns.
+  // The unary pluses keep the planner on the (thread_id, requested_at,
+  // turn_id) index: the checkpoint count index would walk the whole thread.
+  const listCheckpointRowsByThreadWindow = SqlSchema.findAll({
+    Request: ThreadTurnRangeLookupInput,
+    Result: ProjectionCheckpointDbRowSchema,
+    execute: ({ threadId, minAnchorAt, minTurnKey, beforeAnchorAt, beforeTurnKey }) =>
+      sql`
+        SELECT
+          thread_id AS "threadId",
+          turn_id AS "turnId",
+          checkpoint_turn_count AS "checkpointTurnCount",
+          checkpoint_ref AS "checkpointRef",
+          checkpoint_status AS "status",
+          checkpoint_files_json AS "files",
+          assistant_message_id AS "assistantMessageId",
+          completed_at AS "completedAt"
+        FROM projection_turns
+        WHERE thread_id = ${threadId}
+          AND requested_at >= ${minAnchorAt}
+          AND requested_at <= ${beforeAnchorAt}
+          AND (requested_at > ${minAnchorAt} OR turn_id >= ${minTurnKey})
+          AND (requested_at < ${beforeAnchorAt} OR turn_id < ${beforeTurnKey})
+          AND +checkpoint_turn_count IS NOT NULL
+        ORDER BY +checkpoint_turn_count ASC
+      `,
+  });
+
+  const listThreadProposedPlanRowsByThreadWindow = SqlSchema.findAll({
+    Request: ThreadTurnRangeLookupInput,
+    Result: ProjectionThreadProposedPlanDbRowSchema,
+    execute: ({ threadId, minAnchorAt, minTurnKey, beforeAnchorAt, beforeTurnKey }) =>
+      sql`
+        SELECT
+          plan_id AS "planId",
+          thread_id AS "threadId",
+          turn_id AS "turnId",
+          plan_markdown AS "planMarkdown",
+          implemented_at AS "implementedAt",
+          implementation_thread_id AS "implementationThreadId",
+          created_at AS "createdAt",
+          updated_at AS "updatedAt"
+        FROM projection_thread_proposed_plans
+        WHERE thread_id = ${threadId}
+          AND turn_id IN (
+            SELECT turn_id FROM projection_turns
+            WHERE thread_id = ${threadId}
+              AND requested_at >= ${minAnchorAt}
+              AND requested_at <= ${beforeAnchorAt}
+              AND (requested_at > ${minAnchorAt} OR turn_id >= ${minTurnKey})
+              AND (requested_at < ${beforeAnchorAt} OR turn_id < ${beforeTurnKey})
+          )
+        ORDER BY created_at ASC, plan_id ASC
+      `,
+  });
+
   // Resolves a page of recent turns for a windowed thread detail read. Walks
   // back from the exclusive (beforeAnchorAt, beforeTurnKey) keyset boundary
   // (sentinels "~"/"" mean unbounded, i.e. the first page) until it has seen
@@ -2323,8 +2382,7 @@ const makeProjectionSnapshotQuery = Effect.gen(function* () {
   // projection_turns; rows with no turn linkage (user messages always, and
   // turnless activities like pre-turn context-window updates) are bounded by
   // the matching turn-anchor time range so they land on the same page as the
-  // turns around them. Proposed plans and checkpoints stay unwindowed: they
-  // are metadata-scale.
+  // turns around them.
   const listThreadMessageRowsByThreadWindow = SqlSchema.findAll({
     Request: ThreadTurnRangeLookupInput,
     Result: ProjectionThreadMessageDbRowSchema,
@@ -3999,6 +4057,9 @@ pending_approval_requests AS (
     }));
   });
 
+  // Sentinel for the unbounded newest end; "~" sorts after any ISO timestamp.
+  const ANCHOR_UNBOUNDED = "~";
+
   // Contiguous turn range bounding a windowed detail read; undefined loads the
   // full thread. Resolved from a window request inside the snapshot
   // transaction (see getThreadDetailSnapshot).
@@ -4105,6 +4166,8 @@ pending_approval_requests AS (
         return Option.none();
       }
 
+      const olderPage =
+        bounds !== undefined && bounds.beforeAnchorAt !== ANCHOR_UNBOUNDED ? bounds : undefined;
       const messageTurnId =
         activityRead.mode === "raw" ? activityRead.query?.messageTurnId : undefined;
       const activitiesEffect =
@@ -4183,7 +4246,10 @@ pending_approval_requests AS (
             ),
           ),
         ),
-        listThreadProposedPlanRowsByThread({ threadId }).pipe(
+        (olderPage === undefined
+          ? listThreadProposedPlanRowsByThread({ threadId })
+          : listThreadProposedPlanRowsByThreadWindow({ threadId, ...olderPage })
+        ).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listPlans:query",
@@ -4200,7 +4266,10 @@ pending_approval_requests AS (
           ),
         ),
         activitiesEffect,
-        listCheckpointRowsByThread({ threadId }).pipe(
+        (olderPage === undefined
+          ? listCheckpointRowsByThread({ threadId })
+          : listCheckpointRowsByThreadWindow({ threadId, ...olderPage })
+        ).pipe(
           Effect.mapError(
             toPersistenceSqlOrDecodeError(
               "ProjectionSnapshotQuery.getThreadDetailById:listCheckpoints:query",
@@ -4351,7 +4420,19 @@ pending_approval_requests AS (
         }),
         proposedPlans: core.proposedPlanRows.map(mapProposedPlanRow),
         activities: core.activities,
-        checkpoints: core.checkpointRows.map((row) => ({
+        // The row schema has already checked these, file lists included, and a
+        // long thread has thousands. They are added back after the decode.
+        checkpoints: [],
+        session: Option.isSome(core.sessionRow) ? mapSessionRow(core.sessionRow.value) : null,
+      };
+
+      const decoded: OrchestrationThread = {
+        ...(yield* decodeThread(thread).pipe(
+          Effect.mapError(
+            toPersistenceDecodeError("ProjectionSnapshotQuery.getThreadDetailById:decodeThread"),
+          ),
+        )),
+        checkpoints: core.checkpointRows.map((row): OrchestrationCheckpointSummary => ({
           turnId: row.turnId,
           checkpointTurnCount: row.checkpointTurnCount,
           checkpointRef: row.checkpointRef,
@@ -4360,14 +4441,7 @@ pending_approval_requests AS (
           assistantMessageId: row.assistantMessageId,
           completedAt: row.completedAt,
         })),
-        session: Option.isSome(core.sessionRow) ? mapSessionRow(core.sessionRow.value) : null,
       };
-
-      const decoded = yield* decodeThread(thread).pipe(
-        Effect.mapError(
-          toPersistenceDecodeError("ProjectionSnapshotQuery.getThreadDetailById:decodeThread"),
-        ),
-      );
       if (core.clientActivitiesProjected) {
         markActivitiesProjected(decoded.activities);
       }
@@ -4394,8 +4468,6 @@ pending_approval_requests AS (
   // fan-out group across pages (the cursor continues the same group). Also
   // structurally bounds the window scan via the candidates CTE's LIMIT.
   const THREAD_DETAIL_MAX_RAW_TURNS_PER_PAGE = 150;
-  // Sentinels for unbounded keyset ends; "~" sorts after any ISO timestamp.
-  const ANCHOR_UNBOUNDED = "~";
 
   const getThreadDetailSnapshot: ProjectionSnapshotQueryShape["getThreadDetailSnapshot"] = (
     threadId,
