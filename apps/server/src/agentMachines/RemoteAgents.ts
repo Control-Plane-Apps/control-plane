@@ -3035,12 +3035,15 @@ const make = Effect.gen(function* () {
       // Completion clears inFlight before the next poll starts the queue.
       // During that gap a new manager request still joins behind the head.
       // Nothing queued may wake a settled agent, so its owner's new message goes
-      // first and whatever waits follows it. Only a user's decision precedes it.
+      // first and whatever waits follows it. Only a user's decision precedes it, or
+      // an earlier message that wakes the agent from the same settle.
       const wakes = input.peer ? null : view.settledAt;
       if (
         (busy ||
           userDecision ||
-          latest.queuedSends.some((send) => wakes === null || send.decision) ||
+          latest.queuedSends.some(
+            (send) => wakes === null || send.decision || send.wakes === wakes,
+          ) ||
           (input.revisionOf && isContinuation(input.text))) &&
         !answering
       ) {
