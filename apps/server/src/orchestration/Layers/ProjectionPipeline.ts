@@ -1629,23 +1629,20 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
             if (settledTurnState === null) {
               return;
             }
-            const existingTurns = yield* projectionTurnRepository.listByThreadId({
+            const runningTurns = yield* projectionTurnRepository.listRunningByThreadId({
               threadId: event.payload.threadId,
             });
             yield* Effect.forEach(
-              existingTurns.filter((turn) => turn.turnId !== null && turn.state === "running"),
+              runningTurns,
               (turn) =>
-                turn.turnId === null
-                  ? Effect.void
-                  : projectionTurnRepository.upsertByTurnId({
-                      ...turn,
-                      turnId: turn.turnId,
-                      state: settledTurnState,
-                      // A running turn's completedAt can only hold a mid-turn
-                      // placeholder checkpoint timestamp — the session leaving
-                      // "running" is the authoritative turn end.
-                      completedAt: event.payload.session.updatedAt,
-                    }),
+                projectionTurnRepository.upsertByTurnId({
+                  ...turn,
+                  state: settledTurnState,
+                  // A running turn's completedAt can only hold a mid-turn
+                  // placeholder checkpoint timestamp — the session leaving
+                  // "running" is the authoritative turn end.
+                  completedAt: event.payload.session.updatedAt,
+                }),
               { concurrency: 1 },
             );
             return;
@@ -1654,22 +1651,17 @@ const makeOrchestrationProjectionPipeline = Effect.fn("makeOrchestrationProjecti
           // A new active turn supersedes any still-running turn on the same
           // thread — steering can open a new turn without the provider ever
           // completing the previous one.
-          const otherRunningTurns = yield* projectionTurnRepository.listByThreadId({
+          const runningTurns = yield* projectionTurnRepository.listRunningByThreadId({
             threadId: event.payload.threadId,
           });
           yield* Effect.forEach(
-            otherRunningTurns.filter(
-              (turn) => turn.turnId !== null && turn.turnId !== turnId && turn.state === "running",
-            ),
+            runningTurns.filter((turn) => turn.turnId !== turnId),
             (turn) =>
-              turn.turnId === null
-                ? Effect.void
-                : projectionTurnRepository.upsertByTurnId({
-                    ...turn,
-                    turnId: turn.turnId,
-                    state: "completed",
-                    completedAt: event.payload.session.updatedAt,
-                  }),
+              projectionTurnRepository.upsertByTurnId({
+                ...turn,
+                state: "completed",
+                completedAt: event.payload.session.updatedAt,
+              }),
             { concurrency: 1 },
           );
 
