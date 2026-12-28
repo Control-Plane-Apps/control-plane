@@ -380,6 +380,27 @@ it.layer(NodeServices.layer)("EnvironmentAuth.layer", (it) => {
     }).pipe(Effect.provide(makeEnvironmentAuthLayer({ mode: "web", host: "192.168.1.50" }))),
   );
 
+  it.effect("a browser's cookie token sent as a bearer token is not renewed either", () =>
+    Effect.gen(function* () {
+      const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+      const sessions = yield* SessionStore.SessionStore;
+      const browser = yield* sessions.issue({
+        subject: "one-time-token",
+        method: "browser-session-cookie",
+        scopes: AuthStandardClientScopes,
+        client: { deviceType: "desktop" },
+      });
+      const request = serverAuth.authenticateHttpRequest(makeBearerRequest(browser.token));
+      yield* TestClock.adjust("29 days");
+      const used = yield* request;
+      expect(used.sessionId).toBe(browser.sessionId);
+      expect(used.expiresAt?.epochMilliseconds).toBe(browser.expiresAt.epochMilliseconds);
+      yield* TestClock.adjust("1 day");
+      const refused = yield* Effect.flip(request);
+      expect(EnvironmentAuth.isServerAuthCredentialError(refused)).toBe(true);
+    }).pipe(Effect.provide(makeEnvironmentAuthLayer())),
+  );
+
   it.effect("does not exchange ordinary pairing grants for administrative access tokens", () =>
     Effect.gen(function* () {
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

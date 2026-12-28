@@ -40,7 +40,9 @@ import {
   DEVICE_SESSION_GRACE,
   DEVICE_SESSION_IDLE_LIMIT,
   DEVICE_SESSION_RENEW_INTERVAL,
+  DEVICE_SUBJECTS,
   isDeviceSession,
+  renewsWithUse,
 } from "./deviceSession.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import {
@@ -453,9 +455,10 @@ export class SessionStore extends Context.Service<
       readonly afterLock?: Effect.Effect<void>;
     }) => Effect.Effect<LinkRenewOutcome, SessionCredentialInternalError>;
     /**
-     * Keeps a paired device signed in while its socket stays open, and completes
-     * once the device is revoked, so the caller can close the socket. Never
-     * completes for any other kind of session.
+     * Keeps a paired phone or desktop app signed in while its socket stays open.
+     * Completes once a paired device, browsers included, is revoked or its stored
+     * expiry passes, so the caller can close the socket. Never completes for any
+     * other kind of session.
      */
     readonly holdDeviceSession: (sessionId: AuthSessionId) => Effect.Effect<void>;
     readonly markConnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
@@ -579,6 +582,28 @@ export const make = Effect.gen(function* () {
         ),
       );
   }
+
+  // 0.0.149 renewed browsers for 180 days, which would keep their open sockets and their
+  // place in the list past day 30. This only ever shortens, and requests check the signed
+  // expiry anyway, so a failed write must not stop the server.
+  const browserExpiryLimit = sql`strftime(
+    '%Y-%m-%dT%H:%M:%fZ', issued_at, ${`+${Duration.toSeconds(DEFAULT_SESSION_TTL)} seconds`}
+  )`;
+  yield* sql`
+    UPDATE auth_sessions
+    SET expires_at = ${browserExpiryLimit}
+    WHERE method = 'browser-session-cookie'
+      AND ${sql.in("subject", Array.from(DEVICE_SUBJECTS))}
+      AND client_device_type <> 'bot'
+      AND revoked_at IS NULL
+      AND expires_at > ${browserExpiryLimit}
+  `.pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Failed to shorten browser sessions renewed by an older version.").pipe(
+        Effect.annotateLogs({ cause }),
+      ),
+    ),
+  );
 
   const emitUpsert = (clientSession: AuthClientSession) =>
     PubSub.publish(changesPubSub, {
@@ -814,9 +839,9 @@ export const make = Effect.gen(function* () {
   );
 
   /**
-   * Pushes a used device's expiry out, about once a day. Returns the expiry now in
-   * force. Best effort: a failed write must not fail the request that triggered it,
-   * and the next use tries again.
+   * Pushes a used device's expiry out, about once a day, unless it is a browser.
+   * Returns the stored expiry now in force. Best effort: a failed write must not fail
+   * the request that triggered it, and the next use tries again.
    */
   const renewDeviceSession = (row: AuthSessions.AuthSessionRecord, now: DateTime.Utc) =>
     Effect.gen(function* () {
@@ -824,6 +849,7 @@ export const make = Effect.gen(function* () {
       const ifExpiresBefore = DateTime.subtractDuration(expiresAt, DEVICE_SESSION_RENEW_INTERVAL);
       const firstRenewal = DateTime.addDuration(row.issuedAt, DEVICE_SESSION_RENEW_INTERVAL);
       if (
+        !renewsWithUse(row) ||
         now.epochMilliseconds < firstRenewal.epochMilliseconds ||
         row.expiresAt.epochMilliseconds >= ifExpiresBefore.epochMilliseconds
       ) {
@@ -997,9 +1023,9 @@ export const make = Effect.gen(function* () {
           (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
         ),
       );
-      const device = Option.isSome(row) && isDeviceSession(row.value);
-      // A paired device outlives its signed expiry: its stored one, checked below, decides.
-      if (!device && claims.exp <= observedAt.epochMilliseconds) {
+      const renews = Option.isSome(row) && renewsWithUse(row.value);
+      // A session that renews outlives its signed expiry: its stored one, checked below, decides.
+      if (!renews && claims.exp <= observedAt.epochMilliseconds) {
         return yield* new SessionTokenExpiredError({
           sessionId: claims.sid,
           expiresAt: expiresAt.value,
@@ -1029,7 +1055,7 @@ export const make = Effect.gen(function* () {
         token,
         method: claims.method,
         client: toClientMetadata(row.value.client),
-        expiresAt: device ? yield* renewDeviceSession(row.value, observedAt) : expiresAt.value,
+        expiresAt: renews ? yield* renewDeviceSession(row.value, observedAt) : expiresAt.value,
         subject: claims.sub,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),

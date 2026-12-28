@@ -1,9 +1,9 @@
 /**
- * How long a paired phone, desktop app or browser stays signed in. Using the
- * device pushes its expiry out again, so only a device left alone for the whole
- * period has to pair again.
+ * How long a paired phone or desktop app stays signed in. Using the device pushes
+ * its expiry out again, so only a device left alone for the whole period has to
+ * pair again. A paired browser is a device too, but keeps its fixed expiry.
  *
- * The stored expiry is what counts for these sessions, not the `exp` signed into
+ * The stored expiry is what counts for sessions that renew, not the `exp` signed into
  * the token. The device keeps the token it was paired with, so there is no
  * replacement to lose, and an app version from before renewal existed gets it too.
  *
@@ -34,7 +34,7 @@ export const DEVICE_SESSION_RENEW_INTERVAL = Duration.days(1);
 export const DEVICE_SESSION_GRACE = Duration.days(DEVICE_SESSION_GRACE_DAYS);
 
 /** Subjects of the pairing links people open on a device: a normal one and the startup one. */
-const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([
+export const DEVICE_SUBJECTS: ReadonlySet<string> = new Set([
   "one-time-token",
   "administrative-bootstrap",
 ]);
@@ -53,10 +53,10 @@ const DEVICE_SCOPES: ReadonlyArray<AuthEnvironmentScope> = [
 ];
 
 /**
- * Whether a session belongs to a paired device and so stays signed in with use.
- * Everything else keeps its fixed expiry: machine links (they renew through
- * agentMachines/linkToken.ts), command line and bot tokens, proof-bound relay
- * tokens, the desktop app's local token, development tokens, and any token
+ * Whether a session belongs to a paired device, browsers included, so that revoking
+ * it closes its open sockets. Everything else is not a device: machine links (they
+ * renew through agentMachines/linkToken.ts), command line and bot tokens, proof-bound
+ * relay tokens, the desktop app's local token, development tokens, and any token
  * narrower than a normal client.
  */
 export function isDeviceSession(
@@ -68,4 +68,12 @@ export function isDeviceSession(
     session.client.deviceType !== "bot" &&
     DEVICE_SCOPES.every((scope) => session.scopes.includes(scope))
   );
+}
+
+/**
+ * Whether using a session extends it. A browser drops its cookie on the date set at
+ * pairing, so renewing one would only help a copied cookie.
+ */
+export function renewsWithUse(session: Parameters<typeof isDeviceSession>[0]): boolean {
+  return isDeviceSession(session) && session.method !== "browser-session-cookie";
 }

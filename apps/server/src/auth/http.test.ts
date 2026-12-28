@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi } from "@cp/contracts";
+import { AuthStandardClientScopes, EnvironmentHttpApi } from "@cp/contracts";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Context from "effect/Context";
 import * as Crypto from "effect/Crypto";
 import * as Effect from "effect/Effect";
@@ -13,12 +15,14 @@ import * as HttpPlatform from "effect/unstable/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/unstable/httpapi/HttpApiBuilder";
 import * as HttpApi from "effect/unstable/httpapi/HttpApi";
 import * as HttpRouter from "effect/unstable/http/HttpRouter";
+import * as SqlClient from "effect/unstable/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
+import * as SessionStore from "./SessionStore.ts";
 import { authHttpApiLayer, environmentAuthenticatedAuthLayer } from "./http.ts";
 
 const DEV_TOKEN = "reusable-dev-auth-token-that-is-long-enough";
@@ -43,9 +47,11 @@ const environmentAuthLayer = EnvironmentAuth.layer.pipe(
   Layer.provide(ServerEnvironment.identityLayer),
   Layer.provide(configLayer),
 );
-const routesLayer = HttpApiBuilder.layer(AuthTestApi).pipe(
+const apiLayer = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(authHttpApiLayer),
   Layer.provide(environmentAuthenticatedAuthLayer),
+);
+const routesLayer = apiLayer.pipe(
   Layer.provideMerge(environmentAuthLayer),
   Layer.provide(configLayer),
   Layer.provideMerge(
@@ -134,4 +140,84 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+/** A server other machines can reach, which still accepts the cookie name from before. */
+const remoteConfigLayer = Layer.effect(
+  ServerConfig.ServerConfig,
+  Effect.map(ServerConfig.ServerConfig, (config) => ({
+    ...config,
+    mode: "web" as const,
+    host: "192.168.1.50",
+  })),
+).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-auth-http-test-" })));
+const remoteServerLayer = EnvironmentAuth.layer.pipe(
+  Layer.provideMerge(SqlitePersistenceMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(ServerEnvironment.identityLayer),
+  Layer.provideMerge(remoteConfigLayer),
+  Layer.provideMerge(
+    HttpPlatform.layer.pipe(
+      Layer.provideMerge(NodeServices.layer),
+      Layer.provideMerge(Etag.layerWeak),
+    ),
+  ),
+);
+
+// The web handler runs on the real clock, so this test does too.
+it.live("the old cookie name keeps a browser's date from pairing and ends with it", () =>
+  Effect.gen(function* () {
+    const context = yield* Effect.context<Layer.Success<typeof remoteServerLayer>>();
+    const sessions = yield* SessionStore.SessionStore;
+    const sql = yield* SqlClient.SqlClient;
+    const pairBrowser = (ttl?: Duration.Duration) =>
+      Effect.gen(function* () {
+        const browser = yield* sessions.issue({
+          subject: "one-time-token",
+          method: "browser-session-cookie",
+          scopes: AuthStandardClientScopes,
+          client: { deviceType: "desktop" },
+          ...(ttl ? { ttl } : {}),
+        });
+        // As 0.0.149 left it: only the stored expiry moved.
+        const storedExpiry = DateTime.formatIso(DateTime.add(browser.expiresAt, { days: 170 }));
+        yield* sql`
+          UPDATE auth_sessions SET expires_at = ${storedExpiry}
+          WHERE session_id = ${browser.sessionId}
+        `;
+        return browser;
+      });
+    const current = yield* pairBrowser();
+    const ended = yield* pairBrowser(Duration.zero);
+
+    yield* Effect.acquireUseRelease(
+      Effect.sync(() =>
+        HttpRouter.toWebHandler(apiLayer.pipe(Layer.provide(Layer.succeedContext(context))), {
+          disableLogger: true,
+        }),
+      ),
+      (server) =>
+        Effect.promise(async () => {
+          const checkSession = (token: string) =>
+            server.handler(
+              new Request("http://192.168.1.50/api/auth/session", {
+                headers: { cookie: `${sessions.legacyCookieName}=${token}` },
+              }),
+              context,
+            );
+          const accepted = await checkSession(current.token);
+          expect(await accepted.json()).toMatchObject({ authenticated: true });
+          const [cookie, ...others] = accepted.headers.getSetCookie();
+          expect(others).toEqual([]);
+          expect(cookie).toContain(`${sessions.cookieName}=${current.token};`);
+          const expires = Date.parse(/Expires=([^;]+)/i.exec(cookie ?? "")?.[1] ?? "");
+          expect(expires).toBe(Math.floor(current.expiresAt.epochMilliseconds / 1000) * 1000);
+
+          const refused = await checkSession(ended.token);
+          expect(await refused.json()).toMatchObject({ authenticated: false });
+          expect(refused.headers.getSetCookie()).toEqual([]);
+        }),
+      (server) => Effect.promise(() => server.dispose()),
+    );
+  }).pipe(Effect.provide(remoteServerLayer)),
 );
