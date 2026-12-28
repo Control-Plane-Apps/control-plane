@@ -410,14 +410,26 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
               ["a", "b", "c", "d"].map((id) => record(id, { homeProjectId: "moving", title })),
               false,
             );
+          const plain = sql<{ title: string }>`SELECT json_extract(record, '$.title') AS title
+            FROM linked_agents`;
           yield* save("0");
+          let reached = 0;
           for (let readerPause = 10; readerPause < 70; readerPause += 3)
             for (let writerPause = 100; writerPause < 900; writerPause += 20) {
               const title = `${readerPause} ${writerPause}`;
               const seen = yield* readBeside(store.list, readerPause, writerPause, save(title));
               assert.strictEqual(new Set(titles(seen)).size, 1);
               assert.deepEqual(titles(yield* store.list), [title, title, title, title]);
+              // The same pauses do let a statement of its own see half a save.
+              const rows = yield* readBeside(
+                plain,
+                readerPause,
+                writerPause,
+                save(`${title} plain`),
+              );
+              if (new Set(rows.map((row) => row.title)).size > 1) reached++;
             }
+          assert.isAbove(reached, 0);
         }),
       );
     }),
