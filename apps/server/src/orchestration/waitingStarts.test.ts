@@ -1095,6 +1095,102 @@ describe("messages waiting when the server is killed", () => {
       });
     });
 
+  for (const [name, source] of [
+    ["the user", undefined],
+    ["an agent of this machine", ask],
+    ["the home", linkedAsk],
+  ] as const)
+    for (const [cause, lose] of [
+      ["may have arrived", handedOver],
+      [
+        "was not sent",
+        (id: string) =>
+          change(
+            (sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}
+              WHERE message_id = ${id}`,
+          ),
+      ],
+    ] as const)
+      for (const killed of [false, true])
+        it.live(
+          `tells a linked home that a message ${cause} when a later one of ${name} is held back${killed ? " and the server is killed in between" : ""}`,
+          () => {
+            const id = `cp-remote-send:${WORKER}:one`;
+            const later = source === linkedAsk ? `cp-remote-send:${WORKER}:two` : "later";
+            return killAndRestart({
+              reactors: false,
+              before: () =>
+                Effect.gen(function* () {
+                  yield* ranBefore;
+                  yield* send(WORKER, id, undefined, linkedAsk);
+                  yield* send(WORKER, later, undefined, source);
+                  yield* lose(id);
+                  yield* change(
+                    (sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}
+                      WHERE message_id = ${later}`,
+                  );
+                  if (killed)
+                    yield* change(
+                      (sql) => sql`CREATE TRIGGER killed BEFORE INSERT ON orchestration_events
+                        WHEN NEW.command_id GLOB 'cp-waiting-failed:*'
+                          AND json_extract(NEW.payload_json, '$.activity.payload.requestId')
+                            <> 'cp-remote-send:worker:one'
+                        BEGIN SELECT RAISE(ABORT, 'killed'); END`,
+                    );
+                }),
+              ...(killed
+                ? {
+                    killedAgain: () =>
+                      Effect.gen(function* () {
+                        assert.deepStrictEqual(yield* waitingRows, [later]);
+                        yield* change((sql) => sql`DROP TRIGGER killed`);
+                      }),
+                  }
+                : {}),
+              after: (fake) =>
+                Effect.gen(function* () {
+                  yield* settle;
+                  assert.deepStrictEqual(sentTo(fake, WORKER), []);
+                  assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id, later]);
+                  const query = yield* ProjectionSnapshotQuery;
+                  const thread = Option.getOrThrow(yield* query.getThreadShellById(WORKER));
+                  assert.deepInclude(
+                    judgeRequest({ baselineTurnId: "earlier-turn", thread, sentAgeMs: 0 }),
+                    { kind: "done", startFailure: true },
+                  );
+                  if (source === ask) assert.lengthOf(toldAboutWorker(fake), 1);
+                }),
+            });
+          },
+        );
+
+  it.live("leaves the session alone when a message is held back long after a home was told", () => {
+    const id = `cp-remote-send:${WORKER}:one`;
+    return killAndRestart({
+      reactors: false,
+      before: () =>
+        Effect.gen(function* () {
+          yield* ranBefore;
+          yield* send(WORKER, id, undefined, linkedAsk);
+          yield* handedOver(id);
+        }),
+      killedAgain: () =>
+        Effect.gen(function* () {
+          yield* send(WORKER, "next");
+          yield* began(WORKER, "next", "next-turn");
+          yield* setSession(WORKER, "ready");
+          yield* send(WORKER, "later");
+          yield* change((sql) => sql`UPDATE waiting_turn_starts SET accepted_at = ${createdAt}`);
+        }).pipe(Effect.orDie),
+      after: () =>
+        Effect.gen(function* () {
+          yield* settle;
+          assert.deepStrictEqual((yield* outcome(WORKER)).failed, [id, "later"]);
+          assert.strictEqual((yield* session)?.status, "ready");
+        }),
+    });
+  });
+
   it.live("reports a message of a linked home once when it is killed during the report", () => {
     const id = `cp-remote-send:${WORKER}:one`;
     return killAndRestart({

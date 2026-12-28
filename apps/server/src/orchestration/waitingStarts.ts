@@ -524,6 +524,34 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
           Effect.map((here) => here.length === 0),
         );
 
+  /** Whether a home still waits for an earlier message, whose report left the session to this one. */
+  const hidesEarlier = (row: WaitingRow) =>
+    sql<{ messageId: MessageId; sequence: number }>`
+      SELECT m.message_id AS "messageId", e.sequence FROM projection_thread_activities f
+      JOIN projection_thread_messages m
+        ON m.message_id = json_extract(f.payload_json, '$.requestId') AND m.thread_id = f.thread_id
+      JOIN orchestration_events e
+        ON e.sequence = CAST(substr(f.activity_id, length('cp-waiting-failed:') + 1) AS INTEGER)
+      WHERE f.thread_id = ${row.threadId} AND f.kind = 'provider.turn.start.failed'
+        AND f.activity_id GLOB 'cp-waiting-failed:*'
+        AND (m.message_id GLOB 'cp-remote-send:*' OR m.message_id GLOB 'cp-agent-message:*')
+        AND NOT EXISTS (SELECT 1 FROM projection_threads here
+          WHERE here.thread_id = json_extract(m.source_json, '$.threadId'))
+      ORDER BY e.sequence DESC LIMIT 1`.pipe(
+      Effect.flatMap(([earlier]) =>
+        earlier
+          ? Effect.map(
+              isOvertaken(sql, {
+                ...row,
+                messageId: earlier.messageId,
+                position: earlier.sequence,
+              }),
+              (overtaken) => !overtaken,
+            )
+          : Effect.succeed(false),
+      ),
+    );
+
   /**
    * Whether the thread is idle and stays so. A turn that runs, resumes or came later
    * tells the home as well, and so does a message that is about to be sent.
@@ -614,7 +642,8 @@ const makeRecovery = ({ sql, engine, messages, tellLinkedManager, only }: Deps) 
       const fromHome = yield* isFromHome(row, sender);
       // A home reads a failed start from the session. This comes first, because the
       // failure removes the row that a restart would go by.
-      if (fromHome && (yield* staysIdle(row))) yield* setSession(row, detail);
+      if ((fromHome || (yield* hidesEarlier(row))) && (yield* staysIdle(row)))
+        yield* setSession(row, detail);
       yield* append({
         id: `cp-waiting-failed:${row.sequence}`,
         threadId: row.threadId,
