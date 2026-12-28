@@ -4,11 +4,10 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
-import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 
-import { BearerConnectionProfile, type ConnectionCatalogEntry } from "./catalog.ts";
+import type { ConnectionCatalogEntry } from "./catalog.ts";
 import type {
   ConnectionAttemptError,
   ConnectionAttemptStage,
@@ -22,8 +21,6 @@ import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 // The caller stops asking as soon as its question is settled.
 const ASK_SERVER_TIMEOUT_MS = 30_000;
 
-const isBearerProfile = Schema.is(BearerConnectionProfile);
-
 export type ConnectionDriverProgress =
   | {
       readonly stage: "preparing";
@@ -31,6 +28,8 @@ export type ConnectionDriverProgress =
   | {
       readonly stage: Exclude<ConnectionAttemptStage, "preparing">;
       readonly prepared: PreparedConnection;
+      /** Clock time of the last frame on the new socket. Each one is progress too. */
+      readonly lastInboundAt?: RpcSession.RpcSession["lastInboundAt"];
     };
 
 export interface EnvironmentConnectionLease {
@@ -48,12 +47,12 @@ export class ConnectionDriver extends Context.Service<
     /**
      * Succeeds when the server answers a small public request outside the
      * socket. It says nothing about the sign-in or the server's identity.
-     * Never answers while the address is unknown, or without a real server.
+     * Never answers for an environment without a real server.
      * Optional so test doubles can omit it.
      */
     readonly askServer?: (
       entry: ConnectionCatalogEntry,
-      prepared: Option.Option<PreparedConnection>,
+      prepared: PreparedConnection,
     ) => Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@cp/client-runtime/connection/driver/ConnectionDriver") {}
@@ -143,22 +142,19 @@ export const make = Effect.gen(function* () {
     const resolved = yield* resolver.prepare(entry);
     yield* reportProgress({ stage: "opening", prepared: resolved });
     const { prepared, session } = yield* openSession(resolved);
-    yield* reportProgress({ stage: "synchronizing", prepared });
+    yield* reportProgress({
+      stage: "synchronizing",
+      prepared,
+      lastInboundAt: session.lastInboundAt,
+    });
     yield* session.ready;
     return { prepared, session } satisfies EnvironmentConnectionLease;
   });
 
-  const askServer = (
-    entry: ConnectionCatalogEntry,
-    prepared: Option.Option<PreparedConnection>,
-  ) => {
+  const askServer = (entry: ConnectionCatalogEntry, prepared: PreparedConnection) => {
     if (Option.isSome(override.connect(entry))) return Effect.never;
-    const httpBaseUrl = Option.isSome(prepared)
-      ? prepared.value.httpBaseUrl
-      : Option.getOrUndefined(Option.filter(entry.profile, isBearerProfile))?.httpBaseUrl;
-    if (httpBaseUrl === undefined) return Effect.never;
     return fetchRemoteEnvironmentDescriptor({
-      httpBaseUrl,
+      httpBaseUrl: prepared.httpBaseUrl,
       timeoutMs: ASK_SERVER_TIMEOUT_MS,
     }).pipe(
       Effect.mapError(mapRemoteEnvironmentError),

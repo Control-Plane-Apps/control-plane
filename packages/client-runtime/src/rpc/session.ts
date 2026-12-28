@@ -84,6 +84,8 @@ export interface RpcSessionOptions {
   readonly usageLimitSources?: boolean;
   /** This client answers /usage-limits itself, so the server may advertise it. */
   readonly usageLimitsCommand?: boolean;
+  /** How long waiting frames may take to arrive after the app was frozen. */
+  readonly thawGraceMs?: number;
 }
 
 export class RpcSessionFactory extends Context.Service<
@@ -244,7 +246,7 @@ export const make = Effect.fn("RpcSessionFactory.make")(function* (
               writer: socket.writer,
             }),
       ),
-      Effect.flatMap((socket) => makeSocketLiveness(socket)),
+      Effect.flatMap((socket) => makeSocketLiveness(socket, { thawGraceMs: options.thawGraceMs })),
     );
     const socketLayer = Layer.succeed(Socket.Socket, liveness.socket);
     const protocolLayer = Layer.effect(

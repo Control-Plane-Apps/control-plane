@@ -79,7 +79,7 @@ describe("makeSocketLiveness", () => {
    * Reads a socket that goes silent, with a clock that can jump ahead of its
    * timers the way it does for an app that was frozen.
    */
-  const silentReader = Effect.gen(function* () {
+  const silentReader = Effect.fnUntraced(function* (options?: { readonly thawGraceMs: number }) {
     const testClock = yield* Clock.Clock;
     let frozenMs = 0;
     const clock: Clock.Clock = {
@@ -106,7 +106,7 @@ describe("makeSocketLiveness", () => {
       }),
       writer: Effect.succeed({ write: () => Effect.void, writeAll: () => Effect.void }),
     });
-    const liveness = yield* makeSocketLiveness(inner).pipe(
+    const liveness = yield* makeSocketLiveness(inner, options).pipe(
       Effect.provideService(Clock.Clock, clock),
     );
     const reader = yield* liveness.socket.reader.pipe(Effect.provideService(Clock.Clock, clock));
@@ -126,7 +126,7 @@ describe("makeSocketLiveness", () => {
 
   it.effect("closes at 45 seconds of ordinary silence", () =>
     Effect.gen(function* () {
-      const socket = yield* silentReader;
+      const socket = yield* silentReader();
       yield* TestClock.adjust("44999 millis");
       expect(socket.closed()).toBe(false);
       yield* TestClock.adjust("1 milli");
@@ -136,7 +136,7 @@ describe("makeSocketLiveness", () => {
 
   it.effect("gives waiting frames five seconds after the app was frozen", () =>
     Effect.gen(function* () {
-      const socket = yield* silentReader;
+      const socket = yield* silentReader();
       yield* TestClock.adjust("40 seconds");
       socket.freeze(60_000);
       yield* TestClock.adjust("5 seconds");
@@ -150,7 +150,7 @@ describe("makeSocketLiveness", () => {
 
   it.effect("keeps the connection when a waiting frame arrives after a freeze", () =>
     Effect.gen(function* () {
-      const socket = yield* silentReader;
+      const socket = yield* silentReader();
       yield* TestClock.adjust("40 seconds");
       socket.freeze(60_000);
       yield* TestClock.adjust("5 seconds");
@@ -158,6 +158,49 @@ describe("makeSocketLiveness", () => {
       yield* TestClock.adjust("44 seconds");
       expect(socket.closed()).toBe(false);
       yield* TestClock.adjust("1 second");
+      expect(socket.closed()).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("closes a dead socket although every timer fires late", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentReader();
+      yield* TestClock.adjust("40 seconds");
+      // A hidden tab runs its timers once a minute.
+      socket.freeze(55_000);
+      yield* TestClock.adjust("5 seconds");
+      expect(socket.closed()).toBe(false);
+      socket.freeze(55_000);
+      yield* TestClock.adjust("5 seconds");
+      expect(socket.closed()).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("allows a new grace once a frame arrived", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentReader();
+      yield* TestClock.adjust("40 seconds");
+      socket.freeze(60_000);
+      yield* TestClock.adjust("5 seconds");
+      socket.frame();
+      yield* TestClock.adjust("40 seconds");
+      socket.freeze(60_000);
+      yield* TestClock.adjust("9999 millis");
+      expect(socket.closed()).toBe(false);
+      yield* TestClock.adjust("1 milli");
+      expect(socket.closed()).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("waits as long as the platform asks for after a freeze", () =>
+    Effect.gen(function* () {
+      const socket = yield* silentReader({ thawGraceMs: 15_000 });
+      yield* TestClock.adjust("44 seconds");
+      socket.freeze(60_000);
+      yield* TestClock.adjust("1 second");
+      yield* TestClock.adjust("14999 millis");
+      expect(socket.closed()).toBe(false);
+      yield* TestClock.adjust("1 milli");
       expect(socket.closed()).toBe(true);
     }).pipe(Effect.scoped),
   );

@@ -16,7 +16,7 @@ export const SOCKET_LIVENESS_TIMEOUT_MS = 45_000;
 // A deadline noticed this late means the whole app was frozen (a suspended
 // phone, a sleeping laptop), so frames may be waiting that nobody could read.
 const FROZEN_AFTER_MS = 2_000;
-const THAW_GRACE_MS = 5_000;
+const DEFAULT_THAW_GRACE_MS = 5_000;
 
 // The RPC protocol's keepalive frames under the JSON serialization this
 // runtime uses (`RpcSerialization.layerJson`).
@@ -37,26 +37,34 @@ export interface SocketLiveness {
  * server has sent anything within `timeoutMs`, still forwards the real ping so
  * an idle connection keeps producing traffic, and fails the read side itself
  * once nothing has arrived for `timeoutMs`. After the app itself was frozen past
- * that point, waiting frames get a few seconds to arrive first.
+ * that point, waiting frames get `thawGraceMs` to arrive first. That happens once
+ * per silence: slowed timers in a hidden tab look like a freeze every time, and
+ * would otherwise keep a dead socket open for ever.
  */
 export const makeSocketLiveness = Effect.fnUntraced(function* (
   inner: Socket.Socket,
-  options?: { readonly timeoutMs?: number },
+  options?: { readonly timeoutMs?: number; readonly thawGraceMs?: number | undefined },
 ) {
   const timeoutMs = options?.timeoutMs ?? SOCKET_LIVENESS_TIMEOUT_MS;
+  const thawGraceMs = options?.thawGraceMs ?? DEFAULT_THAW_GRACE_MS;
   const localPongs = yield* Queue.sliding<void>(1);
   let lastInboundAt: number | null = null;
   let silentAt = 0;
+  let graceUsed = false;
 
   /** Time left before the connection counts as silent, zero or less once it does. */
   const remainingMs = Effect.map(Clock.currentTimeMillis, (now) => {
-    if (now - silentAt > FROZEN_AFTER_MS) silentAt = now + THAW_GRACE_MS;
+    if (!graceUsed && now - silentAt > FROZEN_AFTER_MS) {
+      graceUsed = true;
+      silentAt = now + thawGraceMs;
+    }
     return silentAt - now;
   });
   const isAlive = Effect.map(remainingMs, (remaining) => lastInboundAt !== null && remaining > 0);
   const markInbound = Effect.map(Clock.currentTimeMillis, (now) => {
     lastInboundAt = now;
     silentAt = now + timeoutMs;
+    graceUsed = false;
   });
 
   const reader: Socket.Socket["reader"] = Effect.gen(function* () {

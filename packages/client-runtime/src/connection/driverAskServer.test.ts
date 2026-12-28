@@ -3,10 +3,10 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 
 import { remoteHttpClientLayer } from "../rpc/http.ts";
 import { RpcSessionFactory } from "../rpc/session.ts";
-import { BearerConnectionProfile } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import { BearerConnectionTarget, type PreparedConnection } from "./model.ts";
 import * as ConnectionResolver from "./resolver.ts";
@@ -16,19 +16,7 @@ const TARGET = new BearerConnectionTarget({
   connectionId: "connection-1",
   label: "Test environment",
 });
-const ENTRY = {
-  target: TARGET,
-  profile: Option.some(
-    new BearerConnectionProfile({
-      environmentId: TARGET.environmentId,
-      connectionId: TARGET.connectionId,
-      label: TARGET.label,
-      httpBaseUrl: "https://saved.example.test",
-      wsBaseUrl: "wss://saved.example.test",
-    }),
-  ),
-  enabled: true,
-};
+const ENTRY = { target: TARGET, profile: Option.none(), enabled: true };
 const PREPARED: PreparedConnection = {
   environmentId: TARGET.environmentId,
   label: TARGET.label,
@@ -58,7 +46,7 @@ const makeAskServer = Effect.fnUntraced(function* (respond: () => Response) {
 });
 
 describe("ConnectionDriver.askServer", () => {
-  it.effect("asks without the sign-in, at the saved address until setup resolved one", () =>
+  it.effect("asks without the sign-in, at the address of the connection", () =>
     Effect.gen(function* () {
       const { askServer, requests } = yield* makeAskServer(() =>
         Response.json({
@@ -69,10 +57,8 @@ describe("ConnectionDriver.askServer", () => {
           capabilities: { repositoryIdentity: true },
         }),
       );
-      yield* askServer(ENTRY, Option.none());
-      yield* askServer(ENTRY, Option.some(PREPARED));
+      yield* askServer(ENTRY, PREPARED);
       expect(requests).toEqual([
-        { url: "https://saved.example.test/.well-known/t3/environment", authorization: null },
         { url: "https://prepared.example.test/.well-known/t3/environment", authorization: null },
       ]);
     }),
@@ -83,8 +69,22 @@ describe("ConnectionDriver.askServer", () => {
       const { askServer } = yield* makeAskServer(
         () => new Response("Bad gateway", { status: 502 }),
       );
-      const exit = yield* Effect.exit(askServer(ENTRY, Option.some(PREPARED)));
+      const exit = yield* Effect.exit(askServer(ENTRY, PREPARED));
       expect(exit._tag).toBe("Failure");
     }),
+  );
+
+  it.effect("never asks for an environment that runs inside the app", () =>
+    Effect.gen(function* () {
+      const { askServer, requests } = yield* makeAskServer(() => Response.json({})).pipe(
+        Effect.provideService(ConnectionDriver.ConnectionDriverOverride, {
+          connect: () => Option.some(Effect.never),
+        }),
+      );
+      const question = yield* Effect.forkChild(askServer(ENTRY, PREPARED));
+      yield* TestClock.adjust("1 minute");
+      expect(question.pollUnsafe()).toBeUndefined();
+      expect(requests).toEqual([]);
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 });

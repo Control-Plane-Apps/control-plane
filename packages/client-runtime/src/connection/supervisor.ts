@@ -50,13 +50,9 @@ const MOBILE_ASK_SERVER_AFTER_MS = 2_000;
 // Once the server has answered there, the socket gets as long as that answer
 // took, and at least this long so one lost packet does not decide.
 const MOBILE_MIN_GRACE_MS = 2_000;
-// Silence on both paths means a stalled server or no route. Long enough to sit
-// out a 12 s stall.
+// Silence on both paths, or during a connection setup the user came back to,
+// means a stalled server or no route. Long enough to sit out a 12 s stall.
 const MOBILE_SILENCE_LIMIT_MS = 15_000;
-// A connection setup the user came back to is stuck when the server answered
-// over HTTP and no new stage came within three such answers, and at least this
-// long. One stage takes up to two round trips.
-const MOBILE_MIN_SETUP_WAIT_MS = 3_000;
 // A list is one large frame that holds back everything behind it, and only
 // shows once it is complete. An answer over HTTP then says nothing about the
 // socket.
@@ -255,19 +251,6 @@ const timeServerAnswer = Effect.fnUntraced(function* (
   return { at, took: at - askedAt } satisfies ServerAnswer;
 });
 
-/** Waits for an answer in the background. No answer decides nothing: a silence limit covers it. */
-const awaitInBackground = Effect.fnUntraced(function* (
-  answered: Effect.Effect<ServerAnswer, ConnectionAttemptError>,
-) {
-  const answer = yield* Deferred.make<ServerAnswer>();
-  yield* answered.pipe(
-    Effect.flatMap((first) => Deferred.succeed(answer, first)),
-    Effect.ignore,
-    Effect.forkChild,
-  );
-  return answer;
-});
-
 /**
  * Fails once a silent mobile socket has to be given up. Race it with the
  * session's probe, whose answer is what proves the socket works. A frame only
@@ -280,7 +263,13 @@ const giveUpOnSilentMobileSocket = Effect.fnUntraced(function* (
 ) {
   const startedAt = yield* Clock.currentTimeMillis;
   yield* Effect.sleep(MOBILE_ASK_SERVER_AFTER_MS);
-  const firstAnswer = yield* awaitInBackground(timeServerAnswer(askServer));
+  // No answer decides nothing: the silence limit covers it.
+  const firstAnswer = yield* Deferred.make<ServerAnswer>();
+  yield* timeServerAnswer(askServer).pipe(
+    Effect.flatMap((first) => Deferred.succeed(firstAnswer, first)),
+    Effect.ignore,
+    Effect.forkChild,
+  );
   let answer: ServerAnswer | undefined;
   for (;;) {
     const lastInboundAt = yield* session.lastInboundAt ?? Effect.succeed(null);
@@ -339,8 +328,10 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   // Set while a mobile wake probe is in flight so a dead socket that closes
   // immediately upon probe write also gets the immediate reconnect fast-path.
   const activeMobileWakeProbe = yield* Ref.make(false);
-  // When the current attempt last reached a new setup stage.
-  const setupProgressAt = yield* Ref.make(0);
+  // When the current attempt last reached a new setup stage, and when its new
+  // socket last received a frame.
+  const setupStageAt = yield* Ref.make(0);
+  const setupInboundAt = yield* Ref.make<Effect.Effect<number | null>>(Effect.succeed(null));
   const state = yield* SubscriptionRef.make<SupervisorConnectionState>(
     !initialIntent.desired
       ? availableState(initialIntent, 0)
@@ -390,8 +381,9 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
     lastFailure: ConnectionAttemptError | null,
     progress: ConnectionDriver.ConnectionDriverProgress,
   ) {
-    yield* Ref.set(setupProgressAt, yield* Clock.currentTimeMillis);
+    yield* Ref.set(setupStageAt, yield* Clock.currentTimeMillis);
     if ("prepared" in progress) {
+      yield* Ref.set(setupInboundAt, progress.lastInboundAt ?? Effect.succeed(null));
       yield* SubscriptionRef.set(prepared, Option.some(progress.prepared));
     }
     yield* setState(
@@ -478,45 +470,37 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
   });
 
   const askServer = SubscriptionRef.get(prepared).pipe(
-    Effect.flatMap((current) => driver.askServer?.(entry, current) ?? Effect.never),
+    Effect.flatMap((current) =>
+      Option.isSome(current) && driver.askServer !== undefined
+        ? driver.askServer(entry, current.value)
+        : Effect.never,
+    ),
   );
 
+  const lastSetupProgressAt = Effect.gen(function* () {
+    const inboundAt = yield* Effect.flatten(Ref.get(setupInboundAt));
+    return Math.max(yield* Ref.get(setupStageAt), inboundAt ?? 0);
+  });
+
   const waitForEstablishmentInterrupt = Effect.fnUntraced(function* () {
-    // The first wake counts. Later ones neither extend nor shorten the wait,
-    // and do not ask the server again.
-    let wake:
-      | { at: number; answer: Deferred.Deferred<ServerAnswer>; answerTook?: number }
-      | undefined;
+    // The first wake counts. Later ones neither extend nor shorten the wait.
+    let wokenAt: number | undefined;
     for (;;) {
-      let next: SupervisorSignal | undefined;
-      if (wake === undefined) {
-        next = yield* Queue.take(signals);
-      } else {
-        const current = wake;
-        const wait =
-          current.answerTook === undefined
-            ? MOBILE_SILENCE_LIMIT_MS
-            : Math.min(
-                MOBILE_SILENCE_LIMIT_MS,
-                Math.max(MOBILE_MIN_SETUP_WAIT_MS, 3 * current.answerTook),
-              );
-        const lastSignAt = Math.max(current.at, yield* Ref.get(setupProgressAt));
-        const remaining = lastSignAt + wait - (yield* Clock.currentTimeMillis);
-        if (remaining <= 0) return true;
-        next = yield* Effect.raceAllFirst([
-          Queue.take(signals),
-          Effect.sleep(remaining).pipe(Effect.as(undefined)),
-          current.answerTook === undefined
-            ? Deferred.await(current.answer).pipe(
-                Effect.map((answer) => {
-                  current.answerTook = answer.took;
-                  return undefined;
-                }),
-              )
-            : Effect.never,
-        ]);
-      }
-      // Progress or the answer may have moved the deadline meanwhile.
+      const remaining =
+        wokenAt === undefined
+          ? undefined
+          : Math.max(wokenAt, yield* lastSetupProgressAt) +
+            MOBILE_SILENCE_LIMIT_MS -
+            (yield* Clock.currentTimeMillis);
+      if (remaining !== undefined && remaining <= 0) return true;
+      const next =
+        remaining === undefined
+          ? yield* Queue.take(signals)
+          : yield* Queue.take(signals).pipe(
+              Effect.timeoutOption(remaining),
+              Effect.map(Option.getOrUndefined),
+            );
+      // Progress may have moved the deadline meanwhile.
       if (next === undefined) continue;
       switch (next._tag) {
         case "DisconnectRequested":
@@ -537,19 +521,7 @@ export const make = Effect.fn("EnvironmentSupervisor.make")(function* (
             next.reason === "application-active-probe" ||
             next.reason === "network-path-changed"
           ) {
-            wake ??= {
-              at: yield* Clock.currentTimeMillis,
-              // The first question may go out on a kept HTTP connection that
-              // died with the old socket, so ask once more if it stays open.
-              answer: yield* awaitInBackground(
-                Effect.raceAll([
-                  timeServerAnswer(askServer),
-                  Effect.sleep(MOBILE_ASK_SERVER_AFTER_MS).pipe(
-                    Effect.andThen(timeServerAnswer(askServer)),
-                  ),
-                ]),
-              ),
-            };
+            wokenAt ??= yield* Clock.currentTimeMillis;
           }
           if (next.reason === "credentials-changed" && target._tag === "RelayConnectionTarget") {
             yield* logManagedRelayAccountChange;
