@@ -257,6 +257,11 @@ describe("reports to the sender", () => {
       "unconfirmed",
     );
   });
+  it("reads a request that the home could not check as not sent", () => {
+    const refused =
+      "Could not confirm with B that it sent this request, so nothing was sent or done: B did not answer in time. Nothing was sent; try again.";
+    expect(readNotice("tool error", refused).meaning).toBe("failed");
+  });
   const report = [
     'A queued message to agent "Demo" (threadId x) could not be delivered.\n',
     "This message did not run. Send it again only if it still applies:",

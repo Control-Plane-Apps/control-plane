@@ -105,8 +105,12 @@ const UNCONFIRMED =
 /** The answer to a repeat of words that got there before. The refusal itself says so. */
 const ARRIVED = /These words were already delivered to /;
 
+/** What could not be confirmed here is who asked, so the message never left. */
+const NOT_SENT = /, so nothing was sent or done: /;
+
 export function readNotice(via: string, text: string): Notice {
   if (ARRIVED.test(text)) return { meaning: "arrived", via, text };
+  if (NOT_SENT.test(text)) return { meaning: "failed", via, text };
   const meaning = WAITING.test(text)
     ? "waiting"
     : UNCONFIRMED.test(text)
