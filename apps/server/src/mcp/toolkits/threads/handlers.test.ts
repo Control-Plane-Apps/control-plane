@@ -54,7 +54,7 @@ import {
 } from "../../../persistence/Services/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepository } from "../../../persistence/Services/ProjectionTurns.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
-import { instructionWindow, ThreadsToolkitHandlers } from "./handlers.ts";
+import { ThreadsToolkitHandlers } from "./handlers.ts";
 import { AgentMessageResult, AgentPeersResult, ThreadSendResult, ThreadsToolkit } from "./tools.ts";
 
 const NOW = "2026-08-20T00:00:00.000Z";
@@ -1607,50 +1607,3 @@ describe("cp_agent_message and cp_agent_peers", () => {
 function assertTrue(value: unknown): asserts value is true {
   expect(value).toBe(true);
 }
-
-it.effect("resolves instruction resets without scanning history for each message", () =>
-  Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
-    const active = TurnId.make("t3000");
-    const read = instructionWindow(
-      sql,
-      SENDER_ID,
-      TARGET_ID,
-      active,
-      MessageId.make("parent"),
-      "key",
-    );
-    yield* sql`INSERT INTO projection_thread_sessions(thread_id,status,active_turn_id,updated_at)
-      VALUES (${SENDER_ID},'running',${active},${NOW})`;
-    yield* sql`INSERT INTO projection_turns(thread_id,turn_id,pending_message_id,state,requested_at,checkpoint_files_json)
-      WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<3001)
-      SELECT ${SENDER_ID}, 't'||n, 'm'||n, CASE WHEN n=3000 THEN 'running' ELSE 'completed' END,
-        ${NOW}, '[]' FROM history`;
-    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
-      SELECT pending_message_id,thread_id,'user','',0,${NOW},${NOW} FROM projection_turns`;
-    const plan = yield* sql<{ detail: string }>`EXPLAIN QUERY PLAN ${read}`;
-    const steps = plan.map((row) => row.detail).join("\n");
-    // Only the refused-answer lookup depends on the outer claim row.
-    expect(steps.match(/CORRELATED/g)).toHaveLength(1);
-    expect(steps).toMatch(
-      /SEARCH a .*thread_id=\? AND kind=\?.*\nSEARCH t .*thread_id=\? AND turn_id=\?/,
-    );
-    expect(steps).toContain("idx_projection_thread_activities_thread_kind");
-    expect((yield* read)[0]?.reset).toBe("m3000");
-    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,tone,kind,summary,payload_json,created_at)
-      WITH RECURSIVE claims(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM claims WHERE n<32)
-      SELECT 'claim'||n,${SENDER_ID},'info','agent-instruction.claim','',
-        json_object('target',${TARGET_ID},'reset','m3000','key',CASE WHEN n=1 THEN 'key' ELSE n END,'parent','parent'),${NOW} FROM claims`;
-    expect((yield* read)[0]).toMatchObject({ serial: 32, used: 32, duplicate: 1 });
-    yield* sql`INSERT INTO orchestration_command_receipts(command_id,aggregate_kind,aggregate_id,accepted_at,result_sequence,status)
-      VALUES ('cp-instruction-refused:claim1','thread',${SENDER_ID},${NOW},1,'accepted')`;
-    expect((yield* read)[0]).toMatchObject({ serial: 32, used: 31, duplicate: 0 });
-    yield* sql`INSERT INTO projection_thread_messages(message_id,thread_id,role,text,is_streaming,created_at,updated_at)
-      VALUES ('cp-status:id:answer',${SENDER_ID},'user','',0,${NOW},${NOW})`;
-    expect((yield* read)[0]?.reset).toBe("m3000");
-    yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
-      VALUES ('steer',${SENDER_ID},${active},'info','provider.user-steer.accepted','',
-        json_object('requestId','cp-status:id:answer'),${NOW})`;
-    expect((yield* read)[0]).toMatchObject({ reset: "cp-status:id:answer", used: 0, serial: 32 });
-  }).pipe(Effect.provide(SqlitePersistenceMemory)),
-);
