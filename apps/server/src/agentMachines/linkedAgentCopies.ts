@@ -502,28 +502,35 @@ const mergeFile = Effect.fn("linkedAgents.merge")(function* (options: {
   }
 
   const { revision } = yield* rows.save(next);
-  // The next merge compares with this file, so remember how it has each agent.
+  // The next merge compares with this file, so remember how it has each agent. Whatever is not
+  // in it as it is here counts as changed after it, so the next copy has something to write.
   yield* sql`UPDATE linked_agents SET copied = NULL WHERE copied IS NOT NULL`;
   const later = revision + 1;
-  let extra = false;
+  const newer: string[] = [];
   for (const record of next) {
-    const theirs = inFile.get(record.threadId);
+    const id = record.threadId;
+    const theirs = inFile.get(id);
     if (!theirs) {
-      extra = true;
-      yield* sql`UPDATE linked_agents SET revision = ${later} WHERE thread_id = ${record.threadId}`;
+      newer.push(id);
       continue;
     }
-    const [ours, text] = [toRows(record).record, toRows(theirs).record];
-    if (ours !== text)
-      yield* sql`UPDATE linked_agents SET copied = ${text} WHERE thread_id = ${record.threadId}`;
+    const text = toRows(theirs).record;
+    if (toRows(record).record !== text) {
+      newer.push(id);
+      yield* sql`UPDATE linked_agents SET copied = ${text} WHERE thread_id = ${id}`;
+    }
     const listed = new Set(theirs.resultReceipts);
-    const missing = record.resultReceipts?.filter((id) => !listed.has(id)) ?? [];
-    for (const id of missing) {
-      extra = true;
+    for (const result of record.resultReceipts ?? []) {
+      if (listed.has(result)) continue;
+      newer.push(id);
       yield* sql`UPDATE linked_agent_results SET revision = ${later}
-        WHERE thread_id = ${record.threadId} AND result_id = ${id}`;
+        WHERE thread_id = ${id} AND result_id = ${result}`;
     }
   }
+  const kept = new Set(next.map((record) => record.threadId));
+  newer.push(...[...inFile.keys()].filter((id) => !kept.has(id)));
+  for (const id of new Set(newer))
+    yield* sql`UPDATE linked_agents SET revision = ${later} WHERE thread_id = ${id}`;
   if (unreadable.length > 0) {
     const [row] = yield* sql<{ unreadable: string }>`SELECT unreadable FROM linked_agent_store`;
     const texts = Option.getOrElse(decodeTexts(row?.unreadable ?? "[]"), () => [] as const);
@@ -531,7 +538,7 @@ const mergeFile = Effect.fn("linkedAgents.merge")(function* (options: {
       SET unreadable = ${encodeJson([...new Set([...texts, ...unreadable])])} WHERE id = 1`;
   }
   yield* sql`UPDATE linked_agent_store SET copy_kind = 'complete', copy_revision = ${revision},
-    copy_hash = ${hash}, revision = ${extra ? later : revision} WHERE id = 1`;
+    copy_hash = ${hash}, revision = ${newer.length > 0 ? later : revision} WHERE id = 1`;
   yield* addLinkedAgentReports(sql, reports, at);
   yield* Effect.logInfo("took in linked agents changed by an older version", {
     agents: inFile.size,

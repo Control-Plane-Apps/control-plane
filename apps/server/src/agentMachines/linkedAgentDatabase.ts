@@ -252,6 +252,19 @@ export type RegistryWrite = <A, E, R>(
   work: Effect.Effect<A, E, R>,
 ) => Effect.Effect<A, RemoteAgentStoreError, R>;
 
+export const makeRegistryWrite =
+  (sql: SqlClient.SqlClient): RegistryWrite =>
+  (work) =>
+    sql
+      .withTransaction(
+        sql`UPDATE project_move_fences SET move_id=move_id WHERE 0`.pipe(Effect.andThen(work)),
+      )
+      .pipe(
+        Effect.mapError((cause) =>
+          isRemoteAgentStoreError(cause) ? cause : storeFailure("write registry")(cause),
+        ),
+      );
+
 /** The database store when it is switched on, or null while the file is in charge. */
 export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
   readonly sql: SqlClient.SqlClient;

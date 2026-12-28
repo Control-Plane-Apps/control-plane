@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - checks the real files, and kills real processes.
+import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
@@ -17,6 +18,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as ServerConfig from "../config.ts";
 import { layerConfig } from "../persistence/Layers/Sqlite.ts";
 import type { UrgentChange } from "./linkedAgentCopy.ts";
+import { writeLinkedAgentFile } from "./linkedAgentRepair.ts";
 import { RemoteAgentRecord, RemoteAgentStore, remoteAgentStoreLayer } from "./RemoteAgentStore.ts";
 import { makeRecord } from "./testFixtures.ts";
 
@@ -76,6 +78,9 @@ const setup = Effect.gen(function* () {
     baseDir,
     file,
     server,
+    repair: writeLinkedAgentFile(stateDir).pipe(
+      Effect.provide(NodeSqliteClient.layer({ filename: `${stateDir}/state.sqlite` })),
+    ),
     inFile,
     seed: (agents: readonly RemoteAgentRecord[]) =>
       NodeFS.writeFileSync(file, encodeWhole({ version: 1, agents })),
@@ -85,6 +90,16 @@ const setup = Effect.gen(function* () {
     leftovers: () => NodeFS.readdirSync(stateDir).filter((name) => name.endsWith(".tmp")),
   };
 });
+const helper = NodeURL.fileURLToPath(new URL("./linkedAgentCopies.testHelper.ts", import.meta.url));
+const killedAt = (baseDir: string, step: string) =>
+  new Promise<string | null>((resolve, reject) => {
+    const child = NodeChildProcess.spawn(process.execPath, [helper, baseDir, step], {
+      stdio: "ignore",
+    });
+    child.on("error", reject);
+    child.on("close", (_code, signal) => resolve(signal));
+  });
+
 const differences = (store: RemoteAgentStore["Service"]) =>
   Effect.map(store.notebook!.read, (notices) =>
     (notices?.differences ?? []).map((found) => `${found.outcome} ${found.title}`),
@@ -291,6 +306,38 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
     }),
   );
 
+  it.effect("writes everything into the file without a server, and joins what was there", () =>
+    Effect.gen(function* () {
+      const { baseDir, inFile, older, repair, seed, server } = yield* setup;
+      assert.isNull(yield* repair);
+      seed([record("a"), record("b", { queuedSends: [send("m1")] })]);
+      yield* server(() => Effect.void);
+      assert.strictEqual(
+        yield* Effect.promise(() => killedAt(baseDir, "urgent/before-rename")),
+        "SIGKILL",
+      );
+      // What the crash left: a minute behind, on hold and without the waiting message.
+      assert.deepEqual(
+        inFile().map((agent) => [agent.title, agent.waitId, agent.queuedSends.length]),
+        [
+          ["a", "a:2", 0],
+          ["b", "b:2", 0],
+        ],
+      );
+      older((agents) => [...agents, record("theirs")]);
+      assert.deepEqual(yield* repair, { agents: 3, unreadable: 0 });
+      assert.deepEqual(inFile(), [
+        record("a", { title: "Urgent", peerReceipts: [receipt("p1")] }),
+        record("b", { queuedSends: [send("m1")] }),
+        record("theirs"),
+      ]);
+      const expected = inFile();
+      yield* server(({ store }) =>
+        Effect.map(store.list, (agents) => assert.deepEqual(agents, expected)),
+      );
+    }),
+  );
+
   it.effect("says so after three failed copies in a row, and stops saying it", () =>
     Effect.gen(function* () {
       const { file, inFile, seed, server } = yield* setup;
@@ -319,16 +366,6 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
     }),
   );
 });
-
-const helper = NodeURL.fileURLToPath(new URL("./linkedAgentCopies.testHelper.ts", import.meta.url));
-const killedAt = (baseDir: string, step: string) =>
-  new Promise<string | null>((resolve, reject) => {
-    const child = NodeChildProcess.spawn(process.execPath, [helper, baseDir, step], {
-      stdio: "ignore",
-    });
-    child.on("error", reject);
-    child.on("close", (_code, signal) => resolve(signal));
-  });
 
 // [step, title in the file an older release finds, title in the database]
 it.live.each([

@@ -11,6 +11,7 @@ import { authCommand } from "./cli/auth.ts";
 import { appCommand } from "./cli/app.ts";
 import { connectCommand } from "./cli/connect.ts";
 import { dbPruneCommand } from "./cli/dbPrune.ts";
+import { linkedAgentsFileCommand } from "./cli/linkedAgentsFile.ts";
 import { dbRetentionDryRunCommand } from "./cli/dbRetentionDryRun.ts";
 import { pairCommand } from "./cli/pair.ts";
 import { hasCloudPublicConfig } from "./cloud/publicConfig.ts";
@@ -79,6 +80,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
       schedulesCommand,
       dbRetentionDryRunCommand,
       dbPruneCommand,
+      linkedAgentsFileCommand,
       cloudEnabled ? connectCommand : connectUnavailableCommand,
     ]),
   );

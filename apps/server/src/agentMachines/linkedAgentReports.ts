@@ -74,7 +74,7 @@ export interface LinkedAgentNotebook {
   /** What a person has not dismissed yet, or null when there is nothing to say. */
   readonly read: Effect.Effect<LinkedAgentNotices | null, RemoteAgentStoreError>;
   readonly dismiss: (ids: readonly string[]) => Effect.Effect<void, RemoteAgentStoreError>;
-  /** What the coordinators have not been told yet. */
+  /** What the coordinators have not been told yet. Differences without a Project have none. */
   readonly untold: Effect.Effect<readonly LinkedAgentReport[], RemoteAgentStoreError>;
   readonly markTold: (ids: readonly string[]) => Effect.Effect<void, RemoteAgentStoreError>;
 }
@@ -82,11 +82,13 @@ export interface LinkedAgentNotebook {
 export const makeLinkedAgentNotebook = (options: {
   readonly sql: SqlClient.SqlClient;
   readonly registryWrite: RegistryWrite;
+  /** Differences only exist once the database is in charge. */
+  readonly active: boolean;
   readonly copyFailing: Effect.Effect<boolean>;
   /** Ids of rows that only another version can read. */
   readonly unreadableRows: Effect.Effect<ReadonlySet<string>, RemoteAgentStoreError>;
 }): LinkedAgentNotebook => {
-  const { sql, registryWrite, copyFailing, unreadableRows } = options;
+  const { sql, registryWrite, active, copyFailing, unreadableRows } = options;
   const mark = (ids: readonly string[], name: "seen" | "told") => {
     const chosen = new Set(ids);
     return registryWrite(
@@ -122,10 +124,32 @@ export const makeLinkedAgentNotebook = (options: {
       };
     }).pipe(Effect.mapError(storeFailure("read linked-agent notices"))),
     dismiss: (ids) => mark(ids, "seen"),
-    untold: readLinkedAgentReports(sql).pipe(
-      Effect.map((reports) => reports.filter((report) => !report.told)),
-      Effect.mapError(storeFailure("read linked-agent notices")),
-    ),
+    untold: active
+      ? readLinkedAgentReports(sql).pipe(
+          Effect.map((reports) => reports.filter((report) => report.projectId && !report.told)),
+          Effect.mapError(storeFailure("read linked-agent notices")),
+        )
+      : Effect.succeed([]),
     markTold: (ids) => mark(ids, "told"),
   };
 };
+
+const outcomes: Record<LinkedAgentDifference["outcome"], string> = {
+  "sent-now": "Sent now",
+  "result-collected": "Result collected",
+  "needs-check": "Needs a check",
+  "on-hold": "On hold",
+  removed: "Removed",
+  kept: "Kept",
+};
+
+/** What a Project's coordinator reads. */
+export const linkedAgentReportText = (reports: readonly LinkedAgentDifference[]) =>
+  [
+    "An older version of Control Plane ran on this machine and did not know the latest changes to these agents. Both lists are joined again. Before you repeat any work, check the ones that need it with cp_agent_read.",
+    "",
+    ...reports.map(
+      (report) =>
+        `- ${outcomes[report.outcome]}: ${report.title}${report.machineLabel ? ` on ${report.machineLabel}` : ""} (${report.threadId}). ${report.detail}`,
+    ),
+  ].join("\n");

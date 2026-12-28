@@ -25,7 +25,7 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeFS from "node:fs";
 import { projectMoveFenceOwner, withProjectWriter } from "../reach/projectMoveFence.ts";
 import * as ServerConfig from "../config.ts";
-import { openLinkedAgentDatabase } from "./linkedAgentDatabase.ts";
+import { makeRegistryWrite, openLinkedAgentDatabase } from "./linkedAgentDatabase.ts";
 import type { UrgentChange } from "./linkedAgentCopy.ts";
 import { makeCopyCounter } from "./linkedAgentCopyCount.ts";
 import { makeLinkedAgentNotebook, type LinkedAgentNotebook } from "./linkedAgentReports.ts";
@@ -107,16 +107,7 @@ const make = Effect.fnUntraced(function* (options: StoreOptions) {
 
   // Take the SQLite write lock before reading the file. The registry is one atomic
   // file shared by all Projects and every server using this state directory.
-  const registryWrite = <A, E, R>(work: Effect.Effect<A, E, R>) =>
-    sql
-      .withTransaction(
-        sql`UPDATE project_move_fences SET move_id=move_id WHERE 0`.pipe(Effect.andThen(work)),
-      )
-      .pipe(
-        Effect.mapError((cause) =>
-          isRemoteAgentStoreError(cause) ? cause : fail("write registry")(cause),
-        ),
-      );
+  const registryWrite = makeRegistryWrite(sql);
   const written = makeCopyCounter("written");
   const wouldWrite = makeCopyCounter("would-write");
   /** Null while the file is in charge, which is decided once, at start. */
@@ -453,6 +444,7 @@ const make = Effect.fnUntraced(function* (options: StoreOptions) {
     notebook: makeLinkedAgentNotebook({
       sql,
       registryWrite,
+      active: database !== null,
       copyFailing: database?.copyFailing ?? Effect.succeed(false),
       unreadableRows: database?.unreadableRows ?? Effect.succeed(new Set<string>()),
     }),
