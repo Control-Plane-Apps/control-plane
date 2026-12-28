@@ -17,14 +17,16 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
 - `--deadline <seconds>` is how long a message may stay without an outcome (default 420). A home server
   gives an older peer 5 minutes to say what became of a message, so less than that reports false
   failures.
+- `--dead-machine-limit <seconds>` is how soon a sender has to hear that the other machine is gone
+  (default 60). Only `22-slow-link/*/dead-machine` uses it.
 - `--load` measures the home server's main thread instead. Compare builds only with runs made on
   the same machine while it was otherwise quiet. `--database small` makes a quick check of it.
 - `--out <new folder>` receives `results.md`, `results.json` and the homes of failed scenarios.
 - `--keep` also keeps the homes of scenarios that passed.
 
 A commit or tag is checked out and installed as `.worktrees/delivery-build-<commit>`, and that
-folder is used again later. The scenarios with an older server do the same for the released tags
-they need. Other worktrees are never used unless `--build` names their path. Let the first run on a
+folder is used again later. The scenarios with an older server do the same for the releases they
+need, which `RELEASES` in `scenarios.ts` lists by commit. Other worktrees are never used unless `--build` names their path. Let the first run on a
 commit finish installing before starting a second one.
 
 Each run folder also has `servers.log` (process ID, start time, home and build of every server) and,
@@ -72,7 +74,8 @@ a message of its own. All of them restart the server once more at the end, and n
 
 The `10-stopped-before-answer` scenarios stop the linked machine once it has stored a message and before
 it answers. The false notice of an older home is not accepted there: the machine under test must not
-run a message that its home reports as not arrived.
+run a message that its home reports as not arrived. With an older machine (`peer-`) the home under
+test has to find out what became of the message.
 
 `documented behaviour` is exactly two answers to these cut-off sends. The same words said on purpose a third time while the
 second is still waiting are answered as a duplicate and not sent. And a linked manager's repeat
@@ -109,11 +112,29 @@ Groups 17 to 21 look at links in trouble and at older releases:
   shuts down, before (`asking`) or after (`sending`) the home has said who the recipient is.
 - `20-between-agents`: a worker writes to a worker on the other machine and the answer is lost. The
   false notice of an older home is not accepted here, since this is no instruction.
-- `21-back-to-0.0.149`: one server goes back to that release and then to the build again, while the
+- `21-back-to-0.0.150`: one server goes back to that release and then to the build again, while the
   home holds a message, a start has been accepted but not begun, and a result is unread.
 
+Group 22 sends the same messages over a link that is slow in both directions:
+
+- `22-slow-link/rtt-750ms`: a round trip takes 750 ms, and a new connection costs one more.
+- `22-slow-link/request-1500ms`: every request takes 1.5 seconds, on an open connection too.
+
+The message goes to a worker that is `idle`, `busy` or `settled`, is the `first-start` of a new one,
+or is a `manager-follow-up` from a linked manager to its own worker, which crosses the link to the
+home and back. There the killed receiver is the home. The agents get ready on a fast link. Nothing
+is a known limit in this group, also not after a crash. Over a slow link that works, a single
+failure notice for a message that did not arrive is still a pass by the rule above, so read what
+`no-fault` says and not only its result.
+
+`link-down-60s` loses the message and then breaks every request in both directions for a minute. For
+`dead-machine` the machine is gone for good just before the send, and its address does not refuse
+connections but never opens them. The sender has to hear once, within `--dead-machine-limit`, that
+the message failed. "It may have arrived" is a FAIL there, because it never left.
+
 The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
-after 15. `17-flapping-link` takes between 5 and 13.
+after 15. `17-flapping-link` takes between 5 and 13, and `dead-machine` 9, since it watches for a second
+notice until the deadline.
 
 To leave out every pair with an older release: `--only '^(?!.*0\.0\.1)(?!.*idle-too-long)'`.
 

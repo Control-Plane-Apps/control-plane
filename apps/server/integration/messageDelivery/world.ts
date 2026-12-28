@@ -70,6 +70,8 @@ const MODEL = { instanceId: "codex", model: "harness-model" };
 
 export interface AgentRecord {
   readonly threadId: string;
+  readonly title: string;
+  readonly state: string;
   readonly queuedSends: Array<Record<string, unknown>>;
   readonly inFlight: Record<string, unknown> | null;
   readonly waitId?: string;
@@ -317,13 +319,16 @@ export class World {
     );
   }
 
-  record(threadId: string): AgentRecord | undefined {
+  record = (threadId: string) => this.records().find((agent) => agent.threadId === threadId);
+
+  /** What the home server keeps about every linked agent. */
+  records(): ReadonlyArray<AgentRecord> {
     const file = this.home.userdata("remote-agents.json");
-    if (!NodeFS.existsSync(file)) return undefined;
+    if (!NodeFS.existsSync(file)) return [];
     const { agents } = JSON.parse(NodeFS.readFileSync(file, "utf8")) as {
       agents: Array<AgentRecord>;
     };
-    return agents.find((agent) => agent.threadId === threadId);
+    return agents;
   }
 
   /** The latest turn of a thread is over in that server's own projection. */

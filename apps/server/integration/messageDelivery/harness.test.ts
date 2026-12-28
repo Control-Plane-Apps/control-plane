@@ -1,12 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
-import { assertSandboxHome, createRunRoot, sandboxEnv } from "./sandbox.ts";
-import { gradeReport } from "./scenarios.ts";
+import { LinkProxy } from "./proxy.ts";
+import { assertSandboxHome, createRunRoot, sandboxEnv, sleep } from "./sandbox.ts";
+import { gradeReport, RELEASES, SCENARIOS } from "./scenarios.ts";
 import {
   grade,
   isDoubtThenNotice,
@@ -57,6 +60,82 @@ describe("sandbox homes", () => {
     } finally {
       delete process.env.T3CODE_HOME;
     }
+  });
+});
+
+describe("a link in trouble", () => {
+  let arrived: Array<string>;
+  let machine: NodeHttp.Server;
+  let link: LinkProxy;
+  let url: string;
+  const portOf = (server: NodeHttp.Server) => (server.address() as NodeNet.AddressInfo).port;
+  beforeEach(async () => {
+    arrived = [];
+    machine = NodeHttp.createServer((req, res) => {
+      arrived.push(req.url ?? "");
+      res.end("ok");
+    });
+    await new Promise<void>((resolve) => machine.listen(0, "127.0.0.1", resolve));
+    link = new LinkProxy(() => `http://127.0.0.1:${portOf(machine)}`);
+    url = await link.listen(0);
+  });
+  afterEach(() => {
+    link.close();
+    machine.close();
+  });
+  const get = (path: string, agent: NodeHttp.Agent, timeoutMs?: number) =>
+    new Promise<number>((resolve, reject) => {
+      const from = performance.now();
+      const request = NodeHttp.get(`${url}${path}`, { agent }, (response) =>
+        response.resume().on("end", () => resolve(performance.now() - from)),
+      );
+      request.on("error", reject);
+      if (timeoutMs) void sleep(timeoutMs).then(() => request.destroy(new Error("gave up")));
+    });
+
+  it("charges a new connection one more round trip, and an open one none", async () => {
+    link.delay = { connectMs: 200, requestMs: 200 };
+    const agent = new NodeHttp.Agent({ keepAlive: true, maxSockets: 1 });
+    const [first, second] = [await get("/a", agent), await get("/b", agent)];
+    agent.destroy();
+    expect(first).toBeGreaterThanOrEqual(395);
+    expect(second).toBeGreaterThanOrEqual(195);
+    expect(second).toBeLessThan(first - 100);
+  });
+  it("still delivers what was on its way when the sender gave up", async () => {
+    link.delay = { connectMs: 0, requestMs: 400 };
+    const agent = new NodeHttp.Agent();
+    const reached = new Promise((resolve) => machine.once("request", resolve));
+    await expect(get("/late", agent, 50)).rejects.toThrow("gave up");
+    expect(arrived).toEqual([]);
+    await reached;
+    expect(arrived).toEqual(["/late"]);
+  });
+  // Needs the Linux kernel, like the harness itself.
+  it.runIf(NodeFS.existsSync("/proc/self"))(
+    "neither refuses nor opens a connection to a dead machine",
+    async () => {
+      await link.die();
+      const socket = NodeNet.connect(Number(new URL(url).port), "127.0.0.1");
+      const seen = await new Promise<string>((resolve) => {
+        socket.once("connect", () => resolve("opened"));
+        socket.once("error", (error) => resolve(String(error)));
+        void sleep(700).then(() => resolve("nothing"));
+      });
+      socket.destroy();
+      expect(seen).toBe("nothing");
+      expect(arrived).toEqual([]);
+    },
+  );
+});
+
+describe("the scenario list", () => {
+  it("names every scenario once and only uses releases it knows", () => {
+    const ids = SCENARIOS.map(({ id }) => id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const versions = SCENARIOS.flatMap(({ home, peer, earlier }) => [home, peer, earlier]);
+    const known = new Set([undefined, "build", ...Object.keys(RELEASES)]);
+    expect(versions.filter((version) => !known.has(version))).toEqual([]);
   });
 });
 

@@ -13,7 +13,7 @@ import * as NodeUtil from "node:util";
 import type { FixtureSize } from "../LargeDatabaseFixture.integration.ts";
 import { measureLoad } from "./load.ts";
 import { assertAnalyticsOff, createRunRoot, sandboxEnv } from "./sandbox.ts";
-import { SCENARIOS, gradeReport, type Report, type Scenario } from "./scenarios.ts";
+import { RELEASES, SCENARIOS, gradeReport, type Report, type Scenario } from "./scenarios.ts";
 import type { Grade } from "./verdict.ts";
 import { World } from "./world.ts";
 
@@ -24,6 +24,7 @@ const { values } = NodeUtil.parseArgs({
     repeat: { type: "string", default: "1" },
     concurrency: { type: "string", default: "8" },
     deadline: { type: "string", default: "420" },
+    "dead-machine-limit": { type: "string", default: "60" },
     out: { type: "string" },
     load: { type: "boolean", default: false },
     database: { type: "string", default: "mini" },
@@ -43,7 +44,13 @@ const git = (cwd: string, ...args: Array<string>) =>
 function checkout(ref: string): string {
   if (NodeFS.existsSync(NodePath.join(ref, "apps/server/src/bin.ts")))
     return NodeFS.realpathSync(ref);
-  const sha = git(REPO, "rev-parse", "--verify", `${ref}^{commit}`);
+  const commit = RELEASES[ref] ?? ref;
+  try {
+    git(REPO, "cat-file", "-e", `${commit}^{commit}`);
+  } catch {
+    git(REPO, "fetch", "--quiet", "origin", commit);
+  }
+  const sha = git(REPO, "rev-parse", "--verify", `${commit}^{commit}`);
   const main = NodePath.dirname(
     git(REPO, "rev-parse", "--path-format=absolute", "--git-common-dir"),
   );
@@ -167,6 +174,7 @@ async function runScenario(
     const report = await scenario.run({
       world,
       deadlineMs: Number(values.deadline) * 1000,
+      deadMachineMs: Number(values["dead-machine-limit"]) * 1000,
       oldPeer: scenario.home !== "build" || scenario.peer !== "build",
       build: builds.build!,
       earlier: scenario.earlier && builds[scenario.earlier],

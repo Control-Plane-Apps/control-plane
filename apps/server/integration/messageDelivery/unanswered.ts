@@ -6,7 +6,7 @@
 import { afterAnotherRestart } from "./cutOff.ts";
 import { prepare, settle, track, type Shipment } from "./message.ts";
 import { callTool } from "./provider.ts";
-import { until } from "./sandbox.ts";
+import { until, type SandboxServer } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
 import type { World } from "./world.ts";
 
@@ -21,6 +21,20 @@ export const UNANSWERED = [
   "manager-message",
 ] as const;
 export type Unanswered = (typeof UNANSWERED)[number];
+
+/** Whether the machine has stored a message that has not reached its agent. */
+function isStored(peer: SandboxServer, marker: string): boolean {
+  const rows = (sql: string, ...params: Array<string>) => peer.peek(sql, ...params).length > 0;
+  // An older machine keeps no list of what is still to start, only the message itself.
+  if (!rows("SELECT 1 FROM sqlite_master WHERE name = 'waiting_turn_starts'"))
+    return rows("SELECT 1 FROM projection_thread_messages WHERE instr(text, ?) > 0", marker);
+  return rows(
+    `SELECT 1 FROM waiting_turn_starts w JOIN projection_thread_messages m
+       ON m.thread_id = w.thread_id AND m.message_id = w.message_id
+     WHERE instr(m.text, ?) > 0 AND w.handed_over_at IS NULL`,
+    marker,
+  );
+}
 
 async function prepareSend(world: World, send: Unanswered): Promise<Shipment> {
   if (send === "instruction" || send === "queued") return prepare(world, send);
@@ -57,17 +71,7 @@ export async function stopBeforeAnswer(
       phase: "before",
       // Not awaited: the request goes on to the machine while this waits for it to be stored.
       run: () => {
-        stopped = peer.stopWhen(
-          () =>
-            peer.peek(
-              `SELECT 1 FROM waiting_turn_starts w JOIN projection_thread_messages m
-                 ON m.thread_id = w.thread_id AND m.message_id = w.message_id
-               WHERE instr(m.text, ?) > 0 AND w.handed_over_at IS NULL`,
-              message.marker,
-            ).length > 0,
-          answered,
-          signal,
-        );
+        stopped = peer.stopWhen(() => isStored(peer, message.marker), answered, signal);
       },
     });
     const fired = fire();

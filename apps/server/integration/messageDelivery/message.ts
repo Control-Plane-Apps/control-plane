@@ -27,8 +27,10 @@ export interface Message {
   /**
    * `own-worker`: the placed manager to a worker of its own. `user`: the user's own words.
    * `between-agents`: from a worker on one machine to a worker on the other.
+   * `first-start`: the first message of a new linked worker.
    */
-  readonly flow: Flow | "own-worker" | "user" | "between-agents";
+  readonly flow: Flow | "own-worker" | "user" | "between-agents" | "first-start";
+  /** The recipient's thread, or the title of an agent that does not exist yet. */
   readonly target: string;
   readonly sender: SandboxServer;
   readonly receiver: SandboxServer;
@@ -247,13 +249,13 @@ export function gather(
       : [],
   );
   notices.push(...pairReports(reports, entries));
-  // The home server also tells the coordinator in a message how a request ended.
+  // The home server also tells the agent that asked in a message how a request ended.
+  const asker = flow === "own-worker" ? "peer" : "home";
   for (const turn of world.provider.turns) {
-    if (turn.session.server !== "home" || turn.at < message.sentAt || turn.text.includes(marker))
+    if (turn.session.server !== asker || turn.at < message.sentAt || turn.text.includes(marker))
       continue;
     const report = isFailureReport.exec(turn.text)?.[0];
-    if (!report || flow === "manager" || flow === "own-worker" || flow === "between-agents")
-      continue;
+    if (!report || flow === "manager" || flow === "between-agents") continue;
     // This one says itself whether the message was not sent or may have arrived.
     const notStarted = flow !== "result" && turn.text.includes(`${report} to start`);
     const aboutDelivery =
@@ -262,7 +264,10 @@ export function gather(
       notices.push(readNotice("agent result", notStarted ? lineOf(turn.text, report) : report));
   }
 
-  const record = world.record(flow === "manager" ? world.manager : message.target);
+  const record =
+    flow === "first-start"
+      ? world.records().find(({ title }) => title === message.target)
+      : world.record(flow === "manager" ? world.manager : message.target);
   const holds = (value: unknown) => {
     const text = JSON.stringify(value) ?? "";
     return text.includes(marker) || (claim !== undefined && text.includes(claim));
@@ -270,7 +275,9 @@ export function gather(
   const pending =
     flow === "result"
       ? record?.inFlight != null
-      : flow !== "manager" && (holds(record?.queuedSends) || holds(record?.inFlight));
+      : flow === "first-start"
+        ? record?.state === "pending" || record?.inFlight != null
+        : flow !== "manager" && (holds(record?.queuedSends) || holds(record?.inFlight));
   return { deliveries, notices, pending, oldPeer };
 }
 
@@ -280,7 +287,7 @@ export interface Judged {
   readonly deliveries: number;
   readonly deliveredAt: number | null;
   readonly notices: ReadonlyArray<Notice>;
-  /** Milliseconds from the send to the delivery or notice. */
+  /** From the send to the delivery, or to the first notice that decides the outcome. */
   readonly seconds: number | null;
   readonly blockedBy: string | null;
   /** What the sending tool call answered. */
@@ -308,7 +315,7 @@ export async function settle(
     evidence = messages.map((message) => gather(world, message, messages, oldPeer));
     evidence.forEach((item, index) => {
       const { marker } = messages[index]!;
-      if (!firstSeen.has(marker) && (item.deliveries || item.notices.length))
+      if (!firstSeen.has(marker) && !judge(item).startsWith("silent"))
         firstSeen.set(marker, performance.now());
     });
     const state = JSON.stringify(evidence);

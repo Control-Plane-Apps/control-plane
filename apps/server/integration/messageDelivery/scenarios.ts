@@ -20,6 +20,7 @@ import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import { answerAgain, halfAnswer, refusedInShutdown, slowStart } from "./restarted.ts";
 import { goBack } from "./goingBack.ts";
+import { SLOW_FAULTS, SLOW_SENDS, SPEEDS, sendOverSlowLink, type Speed } from "./slowLink.ts";
 import { stopBeforeAnswer, UNANSWERED } from "./unanswered.ts";
 import {
   betweenAgents,
@@ -30,7 +31,18 @@ import {
 import { grade, isOldHomeNotice, worst, type Grade, type Outcome } from "./verdict.ts";
 import { asUser, type World } from "./world.ts";
 
-/** The build under test, or the tag of a release. */
+/**
+ * The older releases a mixed pair uses, by commit: a release can be out before it has a tag.
+ * Machines are updated one by one, so each of them can meet the build under test.
+ */
+export const RELEASES: Readonly<Record<string, string>> = {
+  "0.0.146": "925aeb661855a57114e440743cd57d22b62e655e",
+  "0.0.149": "8dc858a470d8c50ac78811a1b4bc5564e728d11b",
+  "0.0.150": "a8c1d1ae445aa1a926d8f364759705871d1b77b8",
+};
+const OLD = Object.keys(RELEASES);
+
+/** The build under test, or one of `RELEASES`. */
 type Version = string;
 
 export interface Report {
@@ -45,6 +57,8 @@ export interface Report {
 export interface Context {
   readonly world: World;
   readonly deadlineMs: number;
+  /** How long a sender may wait to hear that the other machine is gone. */
+  readonly deadMachineMs: number;
   readonly oldPeer: boolean;
   /** The checkout of the build under test, to upgrade an older server to. */
   readonly build: string;
@@ -473,18 +487,13 @@ const SIGNALS = [
   ["killed", "SIGKILL"],
   ["shut-down", "SIGTERM"],
 ] as const;
-/** The build under test on both sides, and with each of the last two releases on either side. */
-const PAIRS = [
-  ["both-build", {}],
-  ...(["0.0.146", "0.0.148"] as const).flatMap(
-    (old) =>
-      [
-        [`home-${old}`, { home: old }],
-        [`peer-${old}`, { peer: old }],
-      ] as const,
-  ),
-] as const;
-const OLD = ["0.0.143", "0.0.146", "0.0.148"] as const;
+type Pair = readonly [label: string, versions: { home?: Version; peer?: Version }];
+/** Each older release on either side of the build under test. */
+const MIXED = OLD.flatMap((old): ReadonlyArray<Pair> => [
+  [`home-${old}`, { home: old }],
+  [`peer-${old}`, { peer: old }],
+]);
+const PAIRS: ReadonlyArray<Pair> = [["both-build", {}], ...MIXED];
 
 export const SCENARIOS: ReadonlyArray<Scenario> = [
   ...faulted("0-healthy", { type: "none" }, "no-fault"),
@@ -584,13 +593,13 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
   ),
   // A message that ran although its older home reported a failure is what these look for, so
   // `oldHomeInstruction` stays off and that is a FAIL here.
-  ...(["build", "0.0.146", "0.0.148"] as const).flatMap((home) =>
-    (["SIGKILL", "SIGTERM"] as const).flatMap((signal) =>
+  ...PAIRS.flatMap(([pair, versions]) =>
+    SIGNALS.flatMap(([label, signal]) =>
       UNANSWERED.map((send) =>
         scenario(
-          `10-stopped-before-answer/home-${home}/${signal === "SIGKILL" ? "killed" : "shut-down"}/${send}`,
+          `10-stopped-before-answer/${pair}/${label}/${send}`,
           (context) => stopBeforeAnswer(context, send, signal),
-          { home, manager: send.startsWith("manager") },
+          { ...versions, manager: send.startsWith("manager") },
         ),
       ),
     ),
@@ -639,16 +648,15 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ),
   ),
-  ...(["late", "failed"] as const).map((start) =>
-    scenario(`17-flapping-link/both-build/${start}`, (context) =>
-      startOnFlappingLink(context, start),
+  ...PAIRS.flatMap(([pair, versions]) =>
+    // Only an older machine forgets a message it has stored.
+    (["late", versions.peer ? "forgotten" : "failed"] as const).map((start) =>
+      scenario(
+        `17-flapping-link/${pair}/${start}`,
+        (context) => startOnFlappingLink(context, start),
+        versions,
+      ),
     ),
-  ),
-  // Only an older machine forgets a message it has stored.
-  scenario(
-    "17-flapping-link/peer-0.0.148/forgotten",
-    (context) => startOnFlappingLink(context, "forgotten"),
-    { peer: "0.0.148" },
   ),
   ...(["cp_thread_send", "cp_agent_message"] as const).flatMap((tool) =>
     (["lost", "answer-lost"] as const).map((fate) =>
@@ -668,27 +676,34 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ),
   ),
-  ...(["home-agent", "linked-agent"] as const).flatMap((sender) => [
-    scenario(`20-between-agents/both-build/${sender}`, (context) => betweenAgents(context, sender)),
-    ...(["0.0.146", "0.0.148"] as const).flatMap((old) => [
-      scenario(
-        `20-between-agents/home-${old}/${sender}`,
-        (context) => betweenAgents(context, sender),
-        { home: old },
+  ...[...PAIRS, ...OLD.map((old): Pair => [`both-${old}`, { home: old, peer: old }])].flatMap(
+    ([pair, versions]) =>
+      (["home-agent", "linked-agent"] as const).map((sender) =>
+        scenario(
+          `20-between-agents/${pair}/${sender}`,
+          (context) => betweenAgents(context, sender),
+          versions,
+        ),
       ),
-      scenario(
-        `20-between-agents/both-${old}/${sender}`,
-        (context) => betweenAgents(context, sender),
-        { home: old, peer: old },
-      ),
-    ]),
-  ]),
+  ),
   ...(["home", "linked"] as const).map((side) =>
-    scenario(`21-back-to-0.0.149/${side}`, (context) => goBack(context, side), {
+    scenario(`21-back-to-0.0.150/${side}`, (context) => goBack(context, side), {
       manager: side === "linked",
       worker: true,
-      earlier: "0.0.149",
+      earlier: "0.0.150",
     }),
+  ),
+  // No known limits here: a slow link is no excuse for a doubtful answer.
+  ...(Object.keys(SPEEDS) as Array<Speed>).flatMap((speed) =>
+    SLOW_FAULTS.flatMap((fault) =>
+      SLOW_SENDS.map((send) =>
+        scenario(
+          `22-slow-link/${speed}/${fault}/${send}`,
+          (context) => sendOverSlowLink(context, speed, fault, send),
+          { manager: send === "manager-follow-up" },
+        ),
+      ),
+    ),
   ),
   scenario("8-halted-retry/stop", (context) => haltDuringRetry(context, "stop")),
   scenario("8-halted-retry/approval", (context) => haltDuringRetry(context, "approval")),
