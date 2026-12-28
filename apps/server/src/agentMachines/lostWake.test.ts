@@ -300,24 +300,38 @@ describe("a wake without an answer", () => {
   for (const texts of [
     ["One", "Two", "Three"],
     ["One", "Two", "Three", "Four"],
-    ["One", "Two", "Approved", "Three"],
-    // The answer again, which finds the first one waiting.
-    ["One", "Two", "Approved", "Three", "Approved"],
   ])
     test(`runs before every message that follows it: ${texts.join(", ")}`, (h) =>
+      Effect.gen(function* () {
+        yield* seed(h);
+        h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
+        for (const text of texts) expect(yield* send({ text })).toEqual({ queued: true });
+        const queue = (yield* saved).queuedSends;
+        expect(queue.map((item) => item.text)).toEqual(texts);
+        yield* poll(5);
+        expect(h.ran).toEqual(queue.map((item) => item.messageId));
+        expect((yield* saved).queuedSends).toEqual([]);
+      }));
+
+  // The last answer is the same one again, which finds the first still waiting.
+  for (const texts of [
+    ["One", "Two", "Approved", "Three"],
+    ["One", "Two", "Approved", "Three", "Approved"],
+    ["One", "Approved", "Three", "Four"],
+  ])
+    test(`and a user's answer do not drop each other: ${texts.join(", ")}`, (h) =>
       Effect.gen(function* () {
         yield* answeredByUser;
         yield* seed(h, settledManager());
         h.link.start = (n) => (n === 0 ? "never arrives" : "answered");
         for (const text of texts) expect(yield* send({ text })).not.toHaveProperty("dropped");
         const queue = (yield* saved).queuedSends;
-        const once = [...new Set(texts)];
-        expect(queue.map((item) => item.text)).toEqual(once);
-        expect(queue.filter((item) => item.decision).map((item) => item.text)).toEqual(
-          once.filter((text) => text === "Approved"),
-        );
+        expect(queue.map((item) => item.text)).toEqual([...new Set(texts)]);
         yield* poll(5);
-        expect(h.ran).toEqual(queue.map((item) => item.messageId));
+        // The newer work ended the assignment that the answer belongs to, and both hear so.
+        expect(h.ran).toEqual(queue.filter((item) => !item.decision).map((item) => item.messageId));
+        expect(h.pushes().filter((text) => text.includes("assignment changed"))).toHaveLength(1);
+        expect(h.activities("user-message.undelivered")).toHaveLength(1);
         expect(h.activities("agent-send.dropped")).toEqual([]);
         expect((yield* saved).queuedSends).toEqual([]);
       }));
@@ -470,9 +484,12 @@ describe("a machine that answers reads but never takes the message", () => {
       expect(h.pushes()[0]).not.toContain("not sent");
     }));
 
-  for (const [name, end] of [
+  // A Stop and a lost thread are reported to the sender, and noted in the activities. The
+  // other two are only noted.
+  for (const [name, reports, end] of [
     [
       "stopped",
+      1,
       () =>
         Effect.flatMap(RemoteAgents, (remote) =>
           Effect.flatMap(saved, (record) => remote.stop(record, { archive: false })),
@@ -480,14 +497,16 @@ describe("a machine that answers reads but never takes the message", () => {
     ],
     [
       "settled on its machine",
+      0,
       (h) =>
         Effect.sync(() =>
           h.peer.threads.set("remote-1", { ...awakeThread, settledAt: "1970-01-01T00:01:05.000Z" }),
         ),
     ],
-    ["gone from its machine", (h) => Effect.sync(() => h.peer.threads.delete("remote-1"))],
+    ["gone from its machine", 1, (h) => Effect.sync(() => h.peer.threads.delete("remote-1"))],
     [
       "dismissed",
+      0,
       () =>
         Effect.flatMap(RemoteAgentStore, (store) =>
           store.update("remote-1", (record) => ({
@@ -497,7 +516,7 @@ describe("a machine that answers reads but never takes the message", () => {
           })),
         ),
     ],
-  ] satisfies ReadonlyArray<[string, (h: Harness) => Effect.Effect<unknown, unknown, any>]>)
+  ] satisfies ReadonlyArray<[string, number, (h: Harness) => Effect.Effect<unknown, unknown, any>]>)
     test(`leaves it open after such an attempt when the agent is ${name}`, (h) =>
       Effect.gen(function* () {
         yield* turnAtHome;
@@ -511,15 +530,12 @@ describe("a machine that answers reads but never takes the message", () => {
         yield* poll(3);
         expect(h.asked).toHaveLength(1);
         expect(h.activities("agent-send.dropped")).toEqual([]);
-        const told = [
-          ...h.pushes(),
-          ...h
-            .activities("agent-send.failed")
-            .map((command) =>
-              command.type === "thread.activity.append" ? JSON.stringify(command.activity) : "",
-            ),
-        ];
-        expect(told).toEqual([expect.stringMatching(/may (or may not )?have arrived/)]);
+        expect(h.pushes()).toEqual(
+          Array.from({ length: reports }, () => expect.stringContaining("may have arrived")),
+        );
+        expect(h.activities("agent-send.failed")).toMatchObject([
+          { activity: { summary: "A message to Pricing may not have arrived" } },
+        ]);
         expect((yield* saved).queuedSends).toEqual([]);
       }));
 
