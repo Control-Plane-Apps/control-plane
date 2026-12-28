@@ -23,7 +23,6 @@ import {
   useSharedBrowserConnection,
 } from "~/browser/sharedBrowser/connections";
 import { useSharedBrowserEnvironment } from "~/browser/sharedBrowser/mode";
-import { SharedBrowserSurface } from "~/browser/sharedBrowser/SharedBrowserSurface";
 import { previewRuntimeTabId } from "~/browser/previewRuntimeTabId";
 import { Button } from "~/components/ui/button";
 import { toastManager } from "~/components/ui/toast";
@@ -42,6 +41,7 @@ import { useDeviceState } from "~/state/device";
 
 import { DeviceStreamView } from "../device/DeviceStreamView";
 import type { DeviceScreenSize } from "../device/deviceStream";
+import { SharedBrowserMiniPage } from "./SharedBrowserMiniPage";
 import { previewBridge } from "./previewBridge";
 import {
   clampPreviewMiniPlayerPosition,
@@ -276,8 +276,11 @@ function SharedBrowserMiniPlayer({
 }: Props & { readonly tabId: string }) {
   useSharedBrowserConnection(threadRef);
   const { client, state } = useExistingSharedBrowser(threadRef);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const page = state?.page?.tabId === tabId ? state.page : null;
+  const { machine } = useSharedBrowserEnvironment(threadRef.environmentId);
+  const current = state?.page?.tabId === tabId ? state.page : null;
+  // Keeps its size while the panel shows another tab.
+  const [page, setPage] = useState(current);
+  if (current && current !== page) setPage(current);
   const sourceSize = resolvePreviewMiniPlayerSourceSize(
     page ? { _tag: "freeform", width: page.width, height: page.height } : FILL_PREVIEW_VIEWPORT,
     null,
@@ -300,22 +303,7 @@ function SharedBrowserMiniPlayer({
           className="pointer-events-auto absolute inset-0 overflow-hidden rounded-[inherit]"
           style={{ zIndex: PREVIEW_MINI_PLAYER_WEBVIEW_Z_INDEX }}
         >
-          {client && state && !state.cleared ? (
-            <SharedBrowserSurface
-              client={client}
-              state={state}
-              tabId={tabId}
-              viewportKey={`shared-floating:${tabId}`}
-              viewport={FILL_PREVIEW_VIEWPORT}
-              fitted
-              canvasRef={canvasRef}
-            />
-          ) : null}
-          {!page || state?.connection.kind !== "connected" ? (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-muted text-xs text-muted-foreground">
-              Reconnecting preview…
-            </div>
-          ) : null}
+          <SharedBrowserMiniPage client={client} state={state} tabId={tabId} machine={machine} />
         </div>
       )}
     </MiniPlayerShell>

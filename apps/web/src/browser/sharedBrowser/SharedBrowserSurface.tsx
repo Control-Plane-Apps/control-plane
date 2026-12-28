@@ -137,14 +137,14 @@ export function SharedBrowserSurface({
       }
       image.close();
     };
-    const attachment = client.attach(tabId, draw);
+    const attachment = client.attach(tabId, draw, { background: fitted });
     attachmentRef.current = attachment;
     return () => {
       attachmentRef.current = null;
       attachment.detach();
       pointers.dispose();
     };
-  }, [canvasRef, client, pointers, tabId]);
+  }, [canvasRef, client, fitted, pointers, tabId]);
 
   const wanted = fitted ? null : viewportFor(size, effectiveViewport, layout.viewportScale);
   const { width: wantedWidth, height: wantedHeight, scale: wantedScale } = wanted ?? {};

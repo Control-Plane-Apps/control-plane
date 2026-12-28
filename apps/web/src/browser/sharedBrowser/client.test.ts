@@ -377,6 +377,31 @@ describe("pictures", () => {
   });
 });
 
+describe("two places for pictures", () => {
+  it("watches the panel first, whichever came last, then the floating player again", async () => {
+    const { client, owner, sent } = start();
+    owner.tabs = [...owner.tabs, sampleTab({ tabId: "tab-2", openerTabId: null })];
+    const panel = client.attach("tab-2", () => {});
+    const player = client.attach(tabId, () => {}, { background: true });
+    await settle();
+    expect(client.getState().watching).toBe("tab-2");
+    panel.detach();
+    expect(client.getState().watching).toBe(tabId);
+    const again = client.attach("tab-2", () => {});
+    expect(client.getState().watching).toBe("tab-2");
+    again.detach();
+    player.detach();
+    expect(client.getState().watching).toBeNull();
+    expect(sent().flatMap((message) => (message.type === "watch" ? [message.tabId] : []))).toEqual([
+      "tab-2",
+      tabId,
+      "tab-2",
+      tabId,
+      null,
+    ]);
+  });
+});
+
 describe("tabs", () => {
   const popUp = sampleTab({ tabId: "tab-2", openerTabId: tabId });
 

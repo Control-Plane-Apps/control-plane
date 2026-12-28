@@ -75,6 +75,25 @@ export function connectionText(
   }
 }
 
+/** What to show in place of the page in the floating player. null while it shows. */
+export function floatingText(
+  state: SharedBrowserState | null,
+  tabId: string,
+  machine: string,
+): Pick<ConnectionText, "heading" | "detail"> | null {
+  const hasPage = state?.page?.tabId === tabId;
+  const connection = connectionText(state?.connection ?? { kind: "connecting" }, machine, hasPage);
+  if (connection) return connection;
+  if (state?.tabs?.every((tab) => tab.tabId !== tabId)) {
+    return { heading: "This tab is closed", detail: null };
+  }
+  if (hasPage) return null;
+  // Only one tab at a time gets pictures, and the panel goes first.
+  return state?.watching && state.watching !== tabId
+    ? { heading: "Showing another tab in the panel", detail: null }
+    : { heading: "Loading preview…", detail: null };
+}
+
 function endedText(
   reason: Extract<SharedBrowserConnection, { kind: "ended" }>["reason"],
   machine: string,

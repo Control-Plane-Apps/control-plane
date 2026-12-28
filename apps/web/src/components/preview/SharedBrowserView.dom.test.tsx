@@ -4,6 +4,7 @@ import { BROWSER_STREAM_CLOSE, sensitive } from "@cp/shared/browserStream";
 import {
   SAMPLE_TAB_ID,
   SAMPLE_THREAD_ID,
+  sampleTab,
   startFakeStream,
   type FakeSocket,
 } from "@cp/shared/testing/browserStream";
@@ -20,10 +21,12 @@ vi.mock("~/browser/sharedBrowser/mode", async (original) => ({
 
 import { SharedBrowserClient } from "~/browser/sharedBrowser/client";
 import { setSharedBrowserClientFactoryForTests } from "~/browser/sharedBrowser/connections";
+import { browserMiniPlayerSource } from "~/previewMiniPlayerStore";
 import { applyPreviewServerSnapshot } from "~/previewStateStore";
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 
 import { SharedBrowserView } from "./SharedBrowserView";
+import { ThreadPreviewMiniPlayer } from "./ThreadPreviewMiniPlayer";
 
 let root: Root;
 let place: HTMLElement;
@@ -73,7 +76,7 @@ const open = async (connect?: () => Promise<FakeSocket>) => {
     );
   });
   await act(async () => vi.advanceTimersByTimeAsync(10));
-  return { ...stream, client, sockets };
+  return { ...stream, client, sockets, threadRef };
 };
 
 const everything = () =>
@@ -224,5 +227,73 @@ describe("the panel for a browser on another machine", () => {
     await act(async () => sockets[0]!.onClose(BROWSER_STREAM_CLOSE.silent.code));
     expect(document.querySelector("canvas")).not.toBeNull();
     expect(document.body.textContent).toContain("Reconnecting to");
+  });
+});
+
+describe("the floating player beside the panel", () => {
+  const miniPlayer = { source: browserMiniPlayerSource(SAMPLE_TAB_ID), width: 320, position: null };
+  const text = () => document.querySelector("section")!.textContent;
+  const watched = (owner: Awaited<ReturnType<typeof open>>["owner"]) =>
+    owner.received.flatMap((entry) =>
+      entry.type === "from-viewer" && entry.message.type === "watch" ? [entry.message.tabId] : [],
+    );
+  /** The panel shows one tab, or an empty place, while the player keeps the sample tab. */
+  const openBeside = async () => {
+    const opened = await open();
+    const { owner, threadRef } = opened;
+    const second = sampleTab({ tabId: "tab-2", openerTabId: null });
+    owner.tabs = [...owner.tabs, second];
+    await act(async () => owner.send({ type: "tabs", tabs: owner.tabs, profiles: [] }));
+    const show = (panel: string | null) =>
+      act(async () => {
+        root.render(
+          <AppAtomRegistryProvider>
+            <SharedBrowserView
+              threadRef={threadRef}
+              machine="Desk"
+              tabId={panel ?? "tab-2"}
+              visible={panel !== null}
+            />
+            <ThreadPreviewMiniPlayer
+              threadRef={threadRef}
+              miniPlayer={miniPlayer}
+              composerOverlayElement={null}
+            />
+          </AppAtomRegistryProvider>,
+        );
+      });
+    return { ...opened, show };
+  };
+
+  it("says that the panel shows another tab, and shows its page again afterwards", async () => {
+    const { owner, show } = await openBeside();
+    await show(null);
+    expect(text()).toBe("");
+    await show("tab-2");
+    // The machine sends the other tab's picture from now on.
+    await act(async () => owner.show(undefined, { tabId: "tab-2" }));
+    expect(watched(owner).at(-1)).toBe("tab-2");
+    expect(text()).toBe("Showing another tab in the panel");
+    await show(null);
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    expect(watched(owner).at(-1)).toBe(SAMPLE_TAB_ID);
+    expect(text()).toBe("");
+  });
+
+  it("says what happened to the connection, like the panel does", async () => {
+    const { owner, client, server, sockets, show } = await openBeside();
+    await show(null);
+    await act(async () => sockets[0]!.onClose(BROWSER_STREAM_CLOSE.silent.code));
+    expect(text()).toBe("Reconnecting to Sample desktop");
+    expect(document.querySelector("section canvas")).not.toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(2_000));
+    expect(text()).toBe("");
+    await act(async () => server.revoke(client.getState().viewerId!));
+    expect(text()).toContain("Access ended");
+    expect(document.querySelector("section canvas")).toBeNull();
+    await act(async () => client.retryNow());
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    await act(async () => owner.close());
+    expect(text()).toContain("The browser on Sample desktop is not running");
   });
 });

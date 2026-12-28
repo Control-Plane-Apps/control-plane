@@ -84,6 +84,8 @@ export interface SharedBrowserState {
   readonly tabs: ReadonlyArray<BrowserStreamTab> | null;
   /** Access ended: nothing of the browser is known until a new list arrives. */
   readonly cleared: boolean;
+  /** The one tab whose pictures this window gets now. */
+  readonly watching: string | null;
   readonly profiles: OwnerMessage<"tabs">["profiles"];
   readonly controlByTabId: Readonly<Record<string, SharedBrowserControl>>;
   readonly cursorByTabId: Readonly<Record<string, string>>;
@@ -137,6 +139,7 @@ const ATTEMPT_MS = 20_000;
 
 const DISCONNECTED = {
   viewerId: null,
+  watching: null,
   controlByTabId: {},
   cursorByTabId: {},
   pointer: null,
@@ -172,6 +175,7 @@ const emptied = ({ tabId, openerTabId, profileId }: BrowserStreamTab): BrowserSt
 interface Attachment {
   readonly tabId: string;
   readonly draw: DrawPicture;
+  readonly background: boolean;
   viewport: SharedBrowserViewport | null;
 }
 
@@ -269,10 +273,18 @@ export class SharedBrowserClient {
     void this.#connect();
   }
 
-  /** The newest attachment is watched. Older ones keep their last picture. */
-  attach(tabId: string, draw: DrawPicture): SharedBrowserAttachment {
-    const attachment: Attachment = { tabId, draw, viewport: null };
-    this.#attachments.push(attachment);
+  /**
+   * The newest attachment is watched. Older ones keep their last picture. One in
+   * the background, like the floating player, is watched only without another.
+   */
+  attach(
+    tabId: string,
+    draw: DrawPicture,
+    { background = false }: { readonly background?: boolean } = {},
+  ): SharedBrowserAttachment {
+    const attachment: Attachment = { tabId, draw, background, viewport: null };
+    const front = background ? this.#attachments.findIndex((entry) => !entry.background) : -1;
+    this.#attachments.splice(front === -1 ? this.#attachments.length : front, 0, attachment);
     this.#syncWatch(true);
     return {
       setViewport: (viewport) => {
@@ -769,6 +781,7 @@ export class SharedBrowserClient {
     this.#waitingPicture = null;
     this.#send({ type: "watch", tabId: wanted });
     this.#sendViewport();
+    this.#update({ watching: wanted });
   }
 
   #sendViewport(): void {
