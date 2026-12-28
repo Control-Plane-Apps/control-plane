@@ -25,6 +25,7 @@ import {
   RemoteAgentRecord,
   RemoteAgentStore,
   RemoteAgentStoreLive,
+  remoteAgentStoreLayer,
   type RemoteAgentStoreShape,
 } from "./RemoteAgentStore.ts";
 
@@ -55,18 +56,25 @@ const record = (
   ...overrides,
 });
 
-/** A store over a fixed base dir, so a second instance re-reads the same file. */
+/** What every store must do, whether the records are in the file or in the database. */
+const stores = [
+  { kind: "file", layer: RemoteAgentStoreLive, sqlite: SqlitePersistenceMemory },
+  { kind: "database", layer: remoteAgentStoreLayer({ switchOn: true }), sqlite: layerConfig },
+] as const;
+
+/** A store over a fixed base dir, so a second instance re-reads the same records. */
 const withStore = <A, E>(
   baseDir: string,
   body: (store: RemoteAgentStoreShape) => Effect.Effect<A, E>,
+  { layer, sqlite }: (typeof stores)[number] = stores[0],
 ) =>
   Effect.gen(function* () {
     const store = yield* RemoteAgentStore;
     return yield* body(store);
   }).pipe(
     Effect.provide(
-      RemoteAgentStoreLive.pipe(
-        Layer.provide(SqlitePersistenceMemory),
+      layer.pipe(
+        Layer.provide(sqlite),
         Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
       ),
     ),
@@ -101,83 +109,89 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
     }),
   );
 
-  it.effect(
-    "serializes registry updates from separate runtimes and preserves immutable agent identities",
-    () =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const { baseDir } = yield* setup;
-          const open = () =>
-            Layer.build(
-              RemoteAgentStoreLive.pipe(
-                Layer.provide(layerConfig),
-                Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
-              ),
-            ).pipe(Effect.map((ctx) => Context.get(ctx, RemoteAgentStore)));
-          const first = yield* open(),
-            second = yield* open();
-          assert.deepEqual(yield* first.list, []);
-          assert.deepEqual(yield* second.list, []);
-          yield* first.put(record("first"));
-          yield* second.put(record("second", { homeProjectId: "another-project" }));
-          const rename = yield* Effect.flip(
-            first.update("first", (agent) => ({ ...agent, threadId: "second" })),
-          );
-          assert.match(rename.detail, /preserve its thread/);
-          yield* second.update("second", (agent) => ({ ...agent, title: "New title" }));
-          yield* first.put(record("third"));
-          assert.deepEqual(
-            (yield* first.listForMove).map((agent) => [agent.threadId, agent.title]),
-            [
-              ["first", record("first").title],
-              ["second", "New title"],
-              ["third", record("third").title],
-            ],
-          );
-          assert.deepEqual(yield* second.list, yield* first.list);
-        }),
-      ),
-  );
-  it.effect("puts, gets, lists, updates and removes records", () =>
-    Effect.gen(function* () {
-      const { baseDir } = yield* setup;
-      yield* withStore(baseDir, (store) =>
-        Effect.gen(function* () {
-          yield* store.put(record("a"));
-          yield* store.put(record("b", { state: "pending" }));
-          assert.deepEqual(
-            (yield* store.list).map((r) => r.threadId),
-            ["a", "b"],
-          );
-          assert.deepEqual(yield* store.get("a"), Option.some(record("a")));
-          assert.isTrue(Option.isNone(yield* store.get("missing")));
+  for (const storage of stores)
+    it.effect(
+      `serializes ${storage.kind} updates from separate runtimes and preserves immutable agent identities`,
+      () =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { baseDir } = yield* setup;
+            const open = () =>
+              Layer.build(
+                storage.layer.pipe(
+                  Layer.provide(layerConfig),
+                  Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir)),
+                ),
+              ).pipe(Effect.map((ctx) => Context.get(ctx, RemoteAgentStore)));
+            const first = yield* open(),
+              second = yield* open();
+            assert.deepEqual(yield* first.list, []);
+            assert.deepEqual(yield* second.list, []);
+            yield* first.put(record("first"));
+            yield* second.put(record("second", { homeProjectId: "another-project" }));
+            const rename = yield* Effect.flip(
+              first.update("first", (agent) => ({ ...agent, threadId: "second" })),
+            );
+            assert.match(rename.detail, /preserve its thread/);
+            yield* second.update("second", (agent) => ({ ...agent, title: "New title" }));
+            yield* first.put(record("third"));
+            assert.deepEqual(
+              (yield* first.listForMove).map((agent) => [agent.threadId, agent.title]),
+              [
+                ["first", record("first").title],
+                ["second", "New title"],
+                ["third", record("third").title],
+              ],
+            );
+            assert.deepEqual(yield* second.list, yield* first.list);
+          }),
+        ),
+    );
 
-          // put replaces a record with the same thread id instead of adding one.
-          yield* store.put(record("a", { title: "Renamed" }));
-          assert.strictEqual((yield* store.list).length, 2);
-          assert.strictEqual(Option.getOrThrow(yield* store.get("a")).title, "Renamed");
+  for (const storage of stores)
+    it.effect(`puts, gets, lists, updates and removes records in the ${storage.kind}`, () =>
+      Effect.gen(function* () {
+        const { baseDir } = yield* setup;
+        yield* withStore(
+          baseDir,
+          (store) =>
+            Effect.gen(function* () {
+              yield* store.put(record("a"));
+              yield* store.put(record("b", { state: "pending" }));
+              assert.deepEqual(
+                (yield* store.list).map((r) => r.threadId),
+                ["a", "b"],
+              );
+              assert.deepEqual(yield* store.get("a"), Option.some(record("a")));
+              assert.isTrue(Option.isNone(yield* store.get("missing")));
 
-          const updated = yield* store.update("b", (r) => ({
-            ...r,
-            state: "open",
-            lastPhase: "running",
-          }));
-          assert.deepEqual(
-            updated,
-            Option.some(record("b", { state: "open", lastPhase: "running" })),
-          );
-          assert.strictEqual(Option.getOrThrow(yield* store.get("b")).lastPhase, "running");
+              // put replaces a record with the same thread id instead of adding one.
+              yield* store.put(record("a", { title: "Renamed" }));
+              assert.strictEqual((yield* store.list).length, 2);
+              assert.strictEqual(Option.getOrThrow(yield* store.get("a")).title, "Renamed");
 
-          yield* store.remove("a");
-          yield* store.remove("never-there");
-          assert.deepEqual(
-            (yield* store.list).map((r) => r.threadId),
-            ["b"],
-          );
-        }),
-      );
-    }),
-  );
+              const updated = yield* store.update("b", (r) => ({
+                ...r,
+                state: "open",
+                lastPhase: "running",
+              }));
+              assert.deepEqual(
+                updated,
+                Option.some(record("b", { state: "open", lastPhase: "running" })),
+              );
+              assert.strictEqual(Option.getOrThrow(yield* store.get("b")).lastPhase, "running");
+
+              yield* store.remove("a");
+              yield* store.remove("never-there");
+              assert.deepEqual(
+                (yield* store.list).map((r) => r.threadId),
+                ["b"],
+              );
+            }),
+          storage,
+        );
+      }),
+    );
 
   it.effect("update on a missing record returns none and writes nothing", () =>
     Effect.gen(function* () {
@@ -313,38 +327,45 @@ it.layer(NodeServices.layer)("RemoteAgentStore", (it) => {
       }),
   );
 
-  it.effect("prunes settled and lost records older than the retention on the next write", () =>
-    Effect.gen(function* () {
-      const { fs, baseDir, filePath } = yield* setup;
-      const expired = iso(NOW - REMOTE_AGENT_RETENTION_MS - 1);
-      const recent = iso(NOW - REMOTE_AGENT_RETENTION_MS + 60_000);
-      const seeded = [
-        record("held", { state: "settled", endedAt: expired, waitId: "held:1234" }),
-        record("manager", { state: "settled", manager: true, endedAt: expired }),
-        record("old-settled", { state: "settled", endedAt: expired }),
-        record("old-lost", { state: "lost", endedAt: iso(NOW - 30 * DAY_MS) }),
-        record("new-settled", { state: "settled", endedAt: recent }),
-        record("open", { createdAt: iso(NOW - 60 * DAY_MS) }),
-      ];
-      yield* fs.writeFileString(filePath, encodeJson({ version: 1, agents: seeded }));
-
-      yield* withStore(baseDir, (store) =>
+  for (const storage of stores)
+    it.effect(
+      `prunes settled and lost records older than the retention on the next ${storage.kind} write`,
+      () =>
         Effect.gen(function* () {
-          // Reading does not prune; the next write does.
-          assert.strictEqual((yield* store.list).length, 6);
-          yield* store.put(record("fresh"));
+          const { fs, baseDir, filePath } = yield* setup;
+          const expired = iso(NOW - REMOTE_AGENT_RETENTION_MS - 1);
+          const recent = iso(NOW - REMOTE_AGENT_RETENTION_MS + 60_000);
+          const seeded = [
+            record("held", { state: "settled", endedAt: expired, waitId: "held:1234" }),
+            record("manager", { state: "settled", manager: true, endedAt: expired }),
+            record("old-settled", { state: "settled", endedAt: expired }),
+            record("old-lost", { state: "lost", endedAt: iso(NOW - 30 * DAY_MS) }),
+            record("new-settled", { state: "settled", endedAt: recent }),
+            record("open", { createdAt: iso(NOW - 60 * DAY_MS) }),
+          ];
+          yield* fs.writeFileString(filePath, encodeJson({ version: 1, agents: seeded }));
+
+          yield* withStore(
+            baseDir,
+            (store) =>
+              Effect.gen(function* () {
+                // Reading does not prune; the next write does.
+                assert.strictEqual((yield* store.list).length, 6);
+                yield* store.put(record("fresh"));
+                assert.deepEqual(
+                  (yield* store.list).map((r) => r.threadId),
+                  ["held", "manager", "new-settled", "open", "fresh"],
+                );
+              }),
+            storage,
+          );
+          if (storage.kind === "database") return;
           assert.deepEqual(
-            (yield* store.list).map((r) => r.threadId),
+            decodeFile(yield* fs.readFileString(filePath)).agents.map((r) => r.threadId),
             ["held", "manager", "new-settled", "open", "fresh"],
           );
         }),
-      );
-      assert.deepEqual(
-        decodeFile(yield* fs.readFileString(filePath)).agents.map((r) => r.threadId),
-        ["held", "manager", "new-settled", "open", "fresh"],
-      );
-    }),
-  );
+    );
 
   it.effect("sets an unreadable file aside and starts empty", () =>
     Effect.gen(function* () {
