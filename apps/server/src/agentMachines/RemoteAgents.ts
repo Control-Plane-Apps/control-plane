@@ -3284,7 +3284,9 @@ const make = Effect.gen(function* () {
           const unsent =
             latest?.messageId === head.messageId &&
             !mayHaveArrived(latest) &&
-            !attemptLeft.has(head.messageId);
+            !attemptLeft.has(head.messageId) &&
+            // An earlier run of this server may have tried it without leaving a mark.
+            Date.parse(head.queuedAt) >= server.startedAt;
           yield* failHead(
             record,
             view,

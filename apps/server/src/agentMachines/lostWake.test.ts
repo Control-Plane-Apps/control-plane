@@ -416,27 +416,32 @@ describe("a machine that answers reads but never takes the message", () => {
       expect((yield* saved).queuedSends).toEqual([]);
     }));
 
-  test("says that nothing was sent when only the check before the send got no answer", (h) =>
-    Effect.gen(function* () {
-      const waiting: Send = {
-        messageId: "cp-remote-send:remote-1:waiting",
-        text: "Next part",
-        replyTo: COORDINATOR,
-        sender: { id: COORDINATOR, title: "Acme" },
-        queuedAt: TEST_NOW,
-      };
-      yield* seed(
-        h,
-        makeRecord({
-          queuedSends: [waiting],
-          resumeCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
-        }),
-        { ...settledThread, settledAt: null },
-      );
-      h.peer.state.workspaceTimeouts = Number.POSITIVE_INFINITY;
-      yield* poll(8);
-      expect(h.asked).toEqual([]);
-      expect(h.pushes()).toEqual([expect.stringContaining("It was not sent.")]);
-      expect(h.pushes()[0]).not.toContain("may have arrived");
-    }));
+  for (const [name, queuedAt, says, not] of [
+    ["says that nothing was sent", TEST_NOW, "It was not sent.", "may have arrived"],
+    // Before this server started, so it does not know every attempt.
+    ["leaves open", "1969-12-31T00:00:00.000Z", "may or may not have arrived", "not sent"],
+  ] as const)
+    test(`${name} when only the check before the send got no answer, queued ${queuedAt}`, (h) =>
+      Effect.gen(function* () {
+        const waiting: Send = {
+          messageId: "cp-remote-send:remote-1:waiting",
+          text: "Next part",
+          replyTo: COORDINATOR,
+          sender: { id: COORDINATOR, title: "Acme" },
+          queuedAt,
+        };
+        yield* seed(
+          h,
+          makeRecord({
+            queuedSends: [waiting],
+            resumeCheckpoint: { root: "/work/acme", branch: "main", commit: "a".repeat(40) },
+          }),
+          { ...settledThread, settledAt: null },
+        );
+        h.peer.state.workspaceTimeouts = Number.POSITIVE_INFINITY;
+        yield* poll(8);
+        expect(h.asked).toEqual([]);
+        expect(h.pushes()).toEqual([expect.stringContaining(says)]);
+        expect(h.pushes()[0]).not.toContain(not);
+      }));
 });
