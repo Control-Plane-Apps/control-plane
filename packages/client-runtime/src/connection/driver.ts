@@ -83,10 +83,10 @@ const MAX_FAILED_BEARER_UPGRADES = 2;
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const httpClient = yield* HttpClient.HttpClient;
   const resolver = yield* ConnectionResolver.ConnectionResolver;
   const sessions = yield* RpcSession.RpcSessionFactory;
   const override = yield* ConnectionDriverOverride;
-  const httpClient = yield* HttpClient.HttpClient;
   const failedUpgrades = new Map<string, number>();
 
   const openSession = Effect.fnUntraced(function* (prepared: PreparedConnection) {

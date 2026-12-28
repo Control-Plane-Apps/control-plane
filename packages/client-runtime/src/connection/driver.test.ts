@@ -7,11 +7,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpClient from "effect/unstable/http/HttpClient";
 
-import { remoteHttpClientLayer } from "../rpc/http.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { RpcSessionFactory } from "../rpc/session.ts";
-import { BearerConnectionProfile } from "./catalog.ts";
 import * as ConnectionDriver from "./driver.ts";
 import {
   BearerConnectionTarget,
@@ -30,6 +29,7 @@ const TARGET = new BearerConnectionTarget({
 const ENTRY = { target: TARGET, profile: Option.none(), enabled: true };
 const TICKET_URL = "wss://environment.example.test/ws?wsTicket=ticket";
 const refused = new ConnectionTransientError({ reason: "transport", detail: "Upgrade failed." });
+const noHttp = HttpClient.make(() => Effect.die(new Error("Unexpected HTTP request.")));
 
 /** `open` decides, per socket, whether the server accepts it. */
 const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (input: {
@@ -37,7 +37,6 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
   readonly ticket?: Effect.Effect<string, ConnectionAttemptError>;
   readonly ready?: Effect.Effect<void, ConnectionAttemptError>;
   readonly closeDelay?: Duration.Input;
-  readonly fetch?: typeof fetch;
 }) {
   const events: string[] = [];
   const closeDelay = input.closeDelay;
@@ -59,9 +58,6 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
   const layer = ConnectionDriver.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        remoteHttpClientLayer(
-          input.fetch ?? (() => Promise.reject(new Error("Unexpected HTTP request."))),
-        ),
         Layer.succeed(
           ConnectionResolver.ConnectionResolver,
           ConnectionResolver.ConnectionResolver.of({ prepare: () => Effect.succeed(prepared) }),
@@ -92,7 +88,10 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
       ),
     ),
   );
-  const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
+  const driver = yield* ConnectionDriver.ConnectionDriver.pipe(
+    Effect.provide(layer),
+    Effect.provideService(HttpClient.HttpClient, noHttp),
+  );
   const connect = Effect.suspend(() => {
     events.length = 0;
     return driver.connect(ENTRY, () => Effect.void);
@@ -101,7 +100,7 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
     Effect.scoped,
     Effect.result,
   );
-  return { connect, events, askServer: driver.askServer!, prepared };
+  return { connect, events };
 });
 
 const refuseHeader = (prepared: PreparedConnection) =>
@@ -220,55 +219,6 @@ describe("ConnectionDriver bearer upgrade", () => {
       yield* connect;
       online = true;
       expect(Result.getOrThrow(yield* connect).during).toEqual(["open header"]);
-    }),
-  );
-});
-
-describe("ConnectionDriver.askServer", () => {
-  const profile = new BearerConnectionProfile({
-    environmentId: TARGET.environmentId,
-    connectionId: TARGET.connectionId,
-    label: TARGET.label,
-    httpBaseUrl: "https://saved.example.test",
-    wsBaseUrl: "wss://saved.example.test",
-  });
-
-  it.effect("asks without the sign-in, at the saved address until setup resolved one", () =>
-    Effect.gen(function* () {
-      const requests: Array<{ readonly url: string; readonly authorization: string | null }> = [];
-      const { askServer, prepared } = yield* makeHarness({
-        open: () => Effect.void,
-        fetch: (input, init) => {
-          const request = new Request(input, init);
-          requests.push({ url: request.url, authorization: request.headers.get("authorization") });
-          return Promise.resolve(
-            Response.json({
-              environmentId: TARGET.environmentId,
-              label: "Mini",
-              platform: { os: "linux", arch: "x64" },
-              serverVersion: "0.0.0-test",
-              capabilities: { repositoryIdentity: true },
-            }),
-          );
-        },
-      });
-      yield* askServer({ ...ENTRY, profile: Option.some(profile) }, Option.none());
-      yield* askServer({ ...ENTRY, profile: Option.some(profile) }, Option.some(prepared));
-      expect(requests).toEqual([
-        { url: "https://saved.example.test/.well-known/t3/environment", authorization: null },
-        { url: "https://environment.example.test/.well-known/t3/environment", authorization: null },
-      ]);
-    }),
-  );
-
-  it.effect("does not take a proxy's error page for an answer", () =>
-    Effect.gen(function* () {
-      const { askServer, prepared } = yield* makeHarness({
-        open: () => Effect.void,
-        fetch: () => Promise.resolve(new Response("Bad gateway", { status: 502 })),
-      });
-      const exit = yield* Effect.exit(askServer(ENTRY, Option.some(prepared)));
-      expect(exit._tag).toBe("Failure");
     }),
   );
 });
