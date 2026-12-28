@@ -26,7 +26,8 @@ import { writeFileStringAtomically } from "../atomicWrite.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
-import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
+import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { TaskSyncService } from "../taskSync/TaskSyncService.ts";
@@ -91,7 +92,7 @@ const describe = (decision: TaskAuthorityDecision) => {
 export const TaskAuthorityLive = Layer.effectDiscard(
   Effect.gen(function* () {
     const reach = yield* Reach;
-    const snapshots = yield* ProjectionSnapshotQuery;
+    const projects = yield* ProjectionProjectRepository;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -137,10 +138,11 @@ export const TaskAuthorityLive = Layer.effectDiscard(
 
     const recompute = Effect.gen(function* () {
       const selfId = yield* environment.getEnvironmentId;
-      const snapshot = yield* snapshots.getShellSnapshot().pipe(Effect.option);
+      const rows = yield* projects.listAll().pipe(Effect.option);
       const localAssistant =
-        snapshot._tag === "Some" &&
-        findGlobalAssistantProject(snapshot.value.projects) !== undefined;
+        Option.isSome(rows) &&
+        findGlobalAssistantProject(rows.value.filter((row) => row.deletedAt === null)) !==
+          undefined;
       const selfAccount = Option.isSome(taskSync) ? yield* taskSync.value.syncedAccountKey : null;
       const settings = yield* settingsService.getSettings.pipe(Effect.option);
       const local = {
@@ -308,4 +310,4 @@ export const TaskAuthorityLive = Layer.effectDiscard(
       ),
     );
   }),
-);
+).pipe(Layer.provide(ProjectionProjectRepositoryLive));
