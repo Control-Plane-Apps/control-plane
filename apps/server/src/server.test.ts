@@ -6491,6 +6491,14 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
           canGoForward: false,
           updatedAt: "2026-01-01T00:00:00.000Z",
         };
+        const secret = {
+          ...snapshot,
+          navStatus: {
+            _tag: "Success" as const,
+            url: "https://a.test/reset/made-up-token",
+            title: "Made up inbox",
+          },
+        };
         const reach = <A>(name: string, value: A) =>
           Effect.sync(() => {
             reached.push(name);
@@ -6506,9 +6514,39 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
               refresh: () => reach("refresh", undefined),
               close: () => reach("close", undefined),
               reportStatus: () => reach("report", undefined),
+              list: () => Effect.succeed({ sessions: [secret], serverEpoch: "epoch", revision: 1 }),
+              events: Stream.make({
+                type: "opened" as const,
+                threadId: defaultThreadId,
+                tabId,
+                createdAt: secret.updatedAt,
+                revision: 1,
+                serverEpoch: "epoch",
+                snapshot: secret,
+              }),
             },
           },
         });
+        /** What a session learns about open tabs without asking for the pictures. */
+        const learns = (url: string) =>
+          Effect.scoped(
+            withWsRpcClient(url, (client) =>
+              Effect.all([
+                client[WS_METHODS.previewList]({ threadId: defaultThreadId }).pipe(
+                  Effect.map(({ sessions }) => sessions.length),
+                ),
+                client[WS_METHODS.subscribePreviewEvents]({}).pipe(
+                  Stream.take(1),
+                  Stream.runCollect,
+                  Effect.map((events) => events.length),
+                  Effect.timeoutOrElse({
+                    duration: "500 millis",
+                    orElse: () => Effect.succeed("silent" as const),
+                  }),
+                ),
+              ]),
+            ),
+          ).pipe(TestClock.withLive);
 
         const useEverything = (url: string) =>
           Effect.scoped(
@@ -6537,6 +6575,11 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         yield* useEverything(yield* ownerAppWsUrl);
         assert.deepEqual(reached.splice(0), [...commands, "report"]);
+        assert.deepEqual(yield* learns(yield* ownerAppWsUrl), [1, 1]);
+        const viewerScopes = ["orchestration:read", "terminal:operate"] as const;
+        assert.deepEqual(yield* learns(yield* pairedWsUrl([...viewerScopes])), [1, 1]);
+        const linked = yield* pairedWsUrl(["orchestration:read", "orchestration:operate"]);
+        assert.deepEqual(yield* learns(linked), sharedBrowser ? [0, "silent"] : [1, 1]);
 
         // Another person's app has full access but does not hold the real page.
         yield* useEverything(

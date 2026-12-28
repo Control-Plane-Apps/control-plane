@@ -798,6 +798,12 @@ const makeWsRpcLayer = (
        */
       const ifBrowserHost = <E, R>(effect: Effect.Effect<void, E, R>) =>
         sharedBrowser.enabled && !sharedBrowser.isOwner(currentSession) ? Effect.void : effect;
+      // Addresses and titles of a signed-in browser can hold secrets. Others get an empty list and a
+      // silent stream, not an error that older apps would retry.
+      const seesBrowserTabs =
+        !sharedBrowser.enabled ||
+        sharedBrowser.isOwner(currentSession) ||
+        sharedBrowser.mayWatch(currentSession);
       const toDispatchCommandError = (cause: unknown, fallbackMessage: string) =>
         isOrchestrationDispatchCommandError(cause)
           ? cause
@@ -4056,9 +4062,13 @@ const makeWsRpcLayer = (
             },
           ),
         [WS_METHODS.previewList]: (input) =>
-          observeRpcEffect(WS_METHODS.previewList, previewManager.list(input), {
-            "rpc.aggregate": "preview",
-          }),
+          observeRpcEffect(
+            WS_METHODS.previewList,
+            seesBrowserTabs
+              ? previewManager.list(input)
+              : previewManager.list(input).pipe(Effect.map((list) => ({ ...list, sessions: [] }))),
+            { "rpc.aggregate": "preview" },
+          ),
         [WS_METHODS.previewReportStatus]: (input) =>
           observeRpcEffect(
             WS_METHODS.previewReportStatus,
@@ -4086,9 +4096,11 @@ const makeWsRpcLayer = (
             { "rpc.aggregate": "preview-automation" },
           ),
         [WS_METHODS.subscribePreviewEvents]: (_input) =>
-          observeRpcStream(WS_METHODS.subscribePreviewEvents, previewManager.events, {
-            "rpc.aggregate": "preview",
-          }),
+          observeRpcStream(
+            WS_METHODS.subscribePreviewEvents,
+            seesBrowserTabs ? previewManager.events : Stream.never,
+            { "rpc.aggregate": "preview" },
+          ),
         [WS_METHODS.deviceConfigure]: (input) =>
           observeRpcEffect(WS_METHODS.deviceConfigure, deviceService.configure(input), {
             "rpc.aggregate": "device",
