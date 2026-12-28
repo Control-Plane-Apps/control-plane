@@ -102,6 +102,25 @@ describe("mobile SQLite environment cache store", () => {
     }),
   );
 
+  it.effect.each([
+    ["damaged", "{not-json"],
+    ["incomplete", '{"schemaVersion":1,"environmentId":"environment-1","snapshot":{"threads":[]}}'],
+  ] as const)("discards and removes a %s saved list", ([, payload]) =>
+    Effect.gen(function* () {
+      const memory = makeDatabase();
+      const store = yield* make().pipe(Effect.provideService(MobileDatabase, memory.database));
+      const hydrate = vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
+      const id = cacheId(ENVIRONMENT_ID, "shell", "snapshot");
+      memory.values.set(id, payload);
+      try {
+        expect(yield* store.loadShell(ENVIRONMENT_ID)).toEqual(Option.none());
+        expect(memory.removed).toEqual([id]);
+      } finally {
+        hydrate.mockRestore();
+      }
+    }),
+  );
+
   it.effect(
     "invalidates pre-thinking thread caches while preserving current snapshots and other caches",
     () =>

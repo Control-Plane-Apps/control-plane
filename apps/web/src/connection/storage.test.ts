@@ -1,9 +1,6 @@
-import {
-  ConnectionTransientError,
-  PrimaryConnectionTarget,
-} from "@cp/client-runtime/connection";
+import { ConnectionTransientError, PrimaryConnectionTarget } from "@cp/client-runtime/connection";
 import { EnvironmentId } from "@cp/contracts";
-import { ConnectionCatalogDocument } from "@cp/client-runtime/platform";
+import { ConnectionCatalogDocument, EnvironmentCacheStore } from "@cp/client-runtime/platform";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
@@ -12,7 +9,10 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { afterEach, vi } from "vite-plus/test";
 
+import { projectFaviconCache } from "../assets/projectFaviconCache";
+import { sealSaved, signInMark } from "../environments/primary/signInMark";
 import {
+  connectionStorageLayer,
   makeBrowserGitHubRoutingPermissions,
   makeCatalogBackend,
   makeCatalogStore,
@@ -196,5 +196,114 @@ describe("browser GitHub routing permissions", () => {
       );
       expect(yield* second.get(entry)).toBe("off");
     }).pipe(Effect.scoped),
+  );
+});
+
+describe("connectionStorageLayer loadShell", () => {
+  const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
+  const record = {
+    schemaVersion: 1,
+    environmentId: "environment-1",
+    snapshot: {
+      snapshotSequence: 42,
+      projects: [],
+      threads: [],
+      updatedAt: "2026-09-04T00:00:00.000Z",
+    },
+  };
+  const toJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+  /** Just enough IndexedDB to open the connection database and read or write one key. */
+  function stubIndexedDb(shell: ReadonlyMap<string, unknown>) {
+    const answer = (result: unknown) => {
+      const request = Object.assign(new EventTarget(), { result, error: null });
+      queueMicrotask(() => request.dispatchEvent(new Event("success")));
+      return request;
+    };
+    vi.stubGlobal("window", { localStorage: { getItem: () => null, setItem: () => {} } });
+    const open = (name: string) => {
+      if (name !== "t3code:connection-runtime") {
+        const request = Object.assign(new EventTarget(), {
+          error: new DOMException("Icons are unavailable", "UnknownError"),
+        });
+        queueMicrotask(() => request.dispatchEvent(new Event("error")));
+        return request;
+      }
+      return answer({
+        close: () => {},
+        transaction: (storeName: string) => ({
+          objectStore: () => ({
+            get: (key: string) => answer(storeName === "shell" ? shell.get(key) : undefined),
+          }),
+        }),
+      });
+    };
+    vi.stubGlobal("indexedDB", { open });
+  }
+
+  const loadShell = (saved: unknown) =>
+    Effect.gen(function* () {
+      stubIndexedDb(new Map([[ENVIRONMENT_ID, saved]]));
+      return yield* Effect.gen(function* () {
+        const cache = yield* EnvironmentCacheStore;
+        return yield* cache.loadShell(ENVIRONMENT_ID);
+      }).pipe(Effect.provide(connectionStorageLayer));
+    });
+
+  it.effect("returns the list while the icons are still loading", () =>
+    Effect.gen(function* () {
+      const stillLoading = new Promise<void>(() => {});
+      const hydrate = vi.spyOn(projectFaviconCache, "hydrate").mockReturnValue(stillLoading);
+
+      const shell = yield* loadShell(sealSaved(signInMark.page, toJson(record)));
+
+      expect(shell).toEqual(Option.some(record.snapshot));
+      expect(hydrate).toHaveBeenCalled();
+    }),
+  );
+
+  it.effect("returns the list when the saved icons cannot be read", () =>
+    Effect.gen(function* () {
+      const shell = yield* loadShell(sealSaved(signInMark.page, toJson(record)));
+
+      expect(shell).toEqual(Option.some(record.snapshot));
+      // The shared promise settles without rejecting, so nothing is left unhandled.
+      yield* Effect.promise(() => projectFaviconCache.hydrate());
+    }),
+  );
+
+  it.effect("never shows a list saved under another sign-in, or without one", () =>
+    Effect.gen(function* () {
+      vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
+
+      expect(yield* loadShell(sealSaved("another-sign-in", toJson(record)))).toEqual(Option.none());
+      expect(yield* loadShell(toJson(record))).toEqual(Option.none());
+    }),
+  );
+
+  it.effect("ignores a list saved for another environment", () =>
+    Effect.gen(function* () {
+      vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
+      const other = toJson({ ...record, environmentId: "environment-2" });
+
+      expect(yield* loadShell(sealSaved(signInMark.page, other))).toEqual(Option.none());
+    }),
+  );
+
+  it.effect("fails, without throwing, on a damaged list", () =>
+    Effect.gen(function* () {
+      vi.spyOn(projectFaviconCache, "hydrate").mockResolvedValue();
+      for (const damaged of [
+        "{not-json",
+        "null",
+        toJson({ ...record, snapshot: { threads: [] } }),
+      ]) {
+        const error = yield* loadShell(sealSaved(signInMark.page, damaged)).pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "ConnectionPersistenceError",
+          operation: "load-shell",
+        });
+      }
+    }),
   );
 });

@@ -1,6 +1,7 @@
 import {
   ConnectionPersistenceError,
   EnvironmentCacheStore,
+  decodeSavedShell,
   encodeShellSnapshotForCache,
 } from "@cp/client-runtime/platform";
 import {
@@ -51,9 +52,7 @@ const StoredVcsRefs = Schema.Struct({
   refs: VcsListRefsResult,
 });
 
-const decodeStoredShellSnapshot = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(StoredShellSnapshot),
-);
+const decodeStoredShellSnapshot = decodeSavedShell(Schema.decodeUnknownEffect(StoredShellSnapshot));
 const decodeStoredThreadSnapshot = Schema.decodeUnknownEffect(
   Schema.fromJsonString(StoredThreadSnapshot),
 );
