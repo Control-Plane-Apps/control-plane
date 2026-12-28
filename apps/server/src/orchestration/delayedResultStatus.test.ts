@@ -3031,6 +3031,104 @@ describe("Status writes in turns the server starts", () => {
   );
 
   test(
+    "closes a line only once the agents linked by the same save are finished too",
+    Effect.gen(function* () {
+      const f = yield* makeResultTurn((turn) => turn.set("plan"));
+      yield* f.finish("plan", "done");
+      yield* f.sql`INSERT INTO manager_phases(request_id,project_id,manager_id,coordinator_id,
+        assignment_id,phase_id,decision_id,destination_id,action,results_json,approved_sequence,
+        accepted,receipt_state,receipt_revision,scope_version)
+        VALUES ('open',${PROJECT},${REPORTER},${COORDINATOR},'open','open','open','open','x','[]',1,
+        1,'accepted',1,1)`;
+      const save = (agents: readonly ThreadId[], close?: "shipped") =>
+        f.dispatch({
+          type: "project.status.set",
+          commandId: CommandId.make(`mcp-status:${f.nextId("link")}`),
+          projectId: PROJECT,
+          actorThreadId: COORDINATOR,
+          change: {
+            kind: "upsert",
+            id: "plan",
+            statusKind: "done",
+            state: "done",
+            agents,
+            ...(close ? { close } : {}),
+          },
+          createdAt: NOW,
+        });
+      yield* f.refusedWith(save([REPORTER], "shipped"), "assignment that is not verified");
+      assert.isUndefined((yield* f.row).closed);
+      yield* save([REPORTER]);
+      // The save that unlinks the agent cannot also close the line. The next one can.
+      yield* f.refusedWith(save([], "shipped"), "assignment that is not verified");
+      yield* save([]);
+      yield* save([], "shipped");
+      assert.strictEqual((yield* f.row).closed?.as, "shipped");
+    }),
+  );
+
+  for (const [name, hiddenBy, begin] of [
+    ["an agent", "check-off", (f: Turns) => f.startTurn(COORDINATOR, PEER_ROOT, PEER)],
+    ["an agent", "status-expire:plan", (f: Turns) => f.startTurn(COORDINATOR, PEER_ROOT, PEER)],
+    [
+      "a schedule",
+      "check-off",
+      (f: Turns) => f.append(SCHEDULE, NOTICE).pipe(Effect.andThen(f.start(SCHEDULE))),
+    ],
+    ["the user", "check-off", (f: Turns) => f.startTurn(COORDINATOR, M("user"))],
+  ] as const)
+    test(
+      `${name === "the user" ? "reopens" : "does not reopen"} a line hidden by ${hiddenBy} in a turn started by ${name}`,
+      Effect.gen(function* () {
+        const f = yield* makeServerTurns;
+        const save = (close?: "reopen", revision?: string) =>
+          f.dispatch({
+            type: "project.status.set",
+            commandId: CommandId.make(`mcp-status:${f.nextId("hidden")}`),
+            projectId: PROJECT,
+            actorThreadId: COORDINATOR,
+            change: {
+              kind: "upsert",
+              id: "plan",
+              title: "Plan",
+              summary: "Built",
+              statusKind: "done",
+              state: "done",
+              ...(close ? { close } : {}),
+            },
+            ...(revision ? { expectedRevision: revision } : {}),
+            createdAt: NOW,
+          });
+        const row = f.sql<{ at: string; hidden: string | null }>`
+          SELECT json_extract(assistant_json,'$.statuses[0].updatedAt') AS at,
+            json_extract(assistant_json,'$.statuses[0].dismissedAt') AS hidden
+          FROM projection_projects WHERE project_id=${PROJECT}`.pipe(
+          Effect.map((rows) => rows[0]!),
+        );
+        yield* save();
+        yield* f.dispatch({
+          type: "project.status.dismiss",
+          commandId: CommandId.make(hiddenBy),
+          projectId: PROJECT,
+          statusId: "plan",
+          updatedAt: (yield* row).at,
+          dismissed: true,
+          createdAt: NOW,
+        });
+        yield* begin(f);
+        yield* f.beginTurn(COORDINATOR, TURN);
+        const reopen = save("reopen", (yield* row).at);
+        if (name === "the user") {
+          yield* reopen;
+          assert.isNull((yield* row).hidden);
+          return;
+        }
+        assert.include(String(yield* Effect.flip(reopen)), "in a turn the user started");
+        assert.strictEqual((yield* row).hidden, NOW);
+      }),
+    );
+
+  test(
     "checks a close in a handoff turn like any other line",
     Effect.gen(function* () {
       const f = yield* makeHandoffTurn;

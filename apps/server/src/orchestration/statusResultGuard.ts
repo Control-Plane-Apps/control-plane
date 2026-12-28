@@ -450,6 +450,10 @@ function isRoutineCoordinatorWrite(model: OrchestrationReadModel, command: Statu
   );
 }
 
+/** Hidden without a closed record: checked off, cleared by an older version, or closed before one edited it. */
+const isHiddenUnclosed = (row: ProjectStatus | undefined) =>
+  row?.dismissedAt !== undefined && row.dismissedAt !== row.closed?.at;
+
 const finishes = (change: StatusSetCommand["change"]) =>
   change.kind === "remove" || change.statusKind === "done" || change.state === "done";
 
@@ -537,11 +541,9 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
       return "This row changed since you last wrote it, or after the message that started this turn arrived. Read it with cp_status_list and includeHidden. If your update still holds, save it again with revision set to the row's updatedAt." as const;
   }
   // Checking a row off keeps its revision, so a matching one cannot show it.
-  if (
-    row.dismissedAt &&
-    row.dismissedAt !== row.closed?.at &&
-    (!finishes(change) || close === "reopen")
-  ) {
+  if (isHiddenUnclosed(row) && close === "reopen")
+    return "This row has no record that you closed it, so the user may have checked this row off. Reopen it only in a turn the user started." as const;
+  if (row.dismissedAt && isHiddenUnclosed(row) && !finishes(change)) {
     const last = yield* recordedStatusEvent(sql, model, projectId, change.id, "last");
     const [hidden] =
       last?.commandId?.startsWith("status-expire:") && last.occurredAt === row.dismissedAt
@@ -558,14 +560,17 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
     if (!hidden?.expired)
       return "The user checked this row off. Leave it hidden unless they ask for it." as const;
   }
-  // An agent's result is not proof its assigned work was accepted.
+  // An agent's result is not proof its assigned work was accepted. A save that
+  // closes the row answers for the agents it links as well as those already there.
+  const closing = change.kind === "upsert" && (close === "shipped" || close === "closed");
+  const agents = new Set([...(row.agents ?? []), ...((closing && change.agents) || [])]);
   if (
-    row.agents?.length &&
+    agents.size &&
     finishes(change) &&
     (change.kind === "remove" || close !== undefined || row.state !== "done")
   ) {
     const open = yield* Effect.forEach(
-      row.agents,
+      agents,
       (agent) => sql<{ open: number }>`
         SELECT q.receipt_state!='verified' AND NOT EXISTS (SELECT 1 FROM manager_phase_receipts r
           WHERE r.request_id=q.request_id AND r.scope_version=q.scope_version
@@ -697,11 +702,20 @@ const permitsResultStatusWrite = Effect.fn("permitsResultStatusWrite")(function*
     return !prior;
   }
   if (!isAgentPushMessageId(start.messageId)) {
+    // A notice is never the user asking, so it cannot bring back a row they may have hidden.
+    const needsUser =
+      change.kind === "upsert" &&
+      change.close === "reopen" &&
+      isHiddenUnclosed(
+        model.projects
+          .find((p) => p.id === projectId)
+          ?.assistant?.statuses?.find((s) => s.id === change.id),
+      );
     const [permitted] = yield* sql`SELECT 1 FROM orchestration_events request
       JOIN projection_thread_messages m ON m.thread_id=request.stream_id
         AND m.message_id=json_extract(request.payload_json,'$.messageId')
       WHERE request.sequence=${start.sequence}
-        AND ((${directMessage(sql)}) OR (${serverNotice(sql)}))`;
+        AND ((${directMessage(sql)}) OR (${needsUser ? sql`0` : serverNotice(sql)}))`;
     if (permitted && start.messageId.startsWith(recoveryPrefix))
       return yield* permitsHandoffWrite(
         sql,

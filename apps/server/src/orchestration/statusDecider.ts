@@ -500,10 +500,11 @@ export function applyStatusUpsert(input: {
     (state !== "done" || !stored || statusKindOf(stored) !== "done" || waitsOnAnswer(stored))
   )
     return "Only work already saved as done can be shipped, closed or reopened. Save it as done first.";
-  // The user's own check-off is theirs to undo.
   const hiddenByClose = stored !== undefined && isHiddenByClose(stored);
-  if (change.close === "reopen" && !hiddenByClose)
-    return "Only a shipped or closed row can be reopened.";
+  // An older version drops the closed record, so a hidden row may lack one. The
+  // guard lets only a turn the user started reopen those.
+  if (change.close === "reopen" && !stored?.dismissedAt)
+    return "Only a finished row that is off the board can be reopened.";
   const closed =
     change.close === "shipped" || change.close === "closed"
       ? stored?.closed?.as === change.close

@@ -2082,7 +2082,7 @@ describe("checking off finished workstreams", () => {
     ),
   );
 
-  it.effect("reopens only what was closed, never what the user checked off", () =>
+  it.effect("reopens any hidden finished line in a turn the user started", () =>
     withSeededEngine(
       Effect.gen(function* () {
         const tools = yield* statusTools;
@@ -2092,15 +2092,22 @@ describe("checking off finished workstreams", () => {
           expect((yield* close("reopen").pipe(Effect.flip)).message).toContain("can be reopened");
         });
         yield* tools.set(COORDINATOR, DONE);
+        yield* userMessage("Put payouts back on the board");
+        yield* refused;
+        // Hidden without a closed record, as after 0.0.149 edited a closed line.
+        yield* dismiss(true, (yield* payouts).updatedAt);
+        expect((yield* payouts).dismissedAt).toBeDefined();
+        yield* close("reopen");
+        expect((yield* payouts).dismissedAt).toBeUndefined();
         yield* refused;
         yield* dismiss(true, (yield* payouts).updatedAt);
         const { dismissedAt } = yield* payouts;
-        yield* refused;
         yield* TestClock.adjust("1 minute");
         yield* close("shipped");
         expect((yield* payouts).dismissedAt).toBe(dismissedAt);
-        yield* refused;
-        yield* dismiss(false, (yield* payouts).updatedAt);
+        yield* close("reopen");
+        expect((yield* payouts).dismissedAt).toBeUndefined();
+        expect((yield* payouts).closed).toBeUndefined();
         // Correcting how a row was closed leaves it possible to reopen.
         yield* close("shipped");
         yield* TestClock.adjust("1 minute");
