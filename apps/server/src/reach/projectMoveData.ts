@@ -307,6 +307,23 @@ function withoutStatusEvents(assistant: ProjectAssistant): ProjectAssistant {
   return rest;
 }
 
+// A machine from before finished lines were closed drops these two fields, so
+// they travel but stay out of the digest. Moving there loses only them.
+function withoutCloseRecords(assistant: ProjectAssistant | null | undefined) {
+  return (
+    assistant && {
+      ...assistant,
+      ...(assistant.statuses
+        ? {
+            statuses: assistant.statuses.map(
+              ({ closed: _closed, removedDeploy: _removed, ...status }) => status,
+            ),
+          }
+        : {}),
+    }
+  );
+}
+
 export const projectMoveDigest = (bundle: MoveManifest) =>
   hash({
     version: bundle.version,
@@ -317,7 +334,11 @@ export const projectMoveDigest = (bundle: MoveManifest) =>
     historyCount: bundle.historyCount,
     threads: bundle.threads,
     zone: bundle.project.assistant?.schedules?.length ? bundle.zone : null,
-    project: { ...bundle.project, projectId: portableId },
+    project: {
+      ...bundle.project,
+      assistant: withoutCloseRecords(bundle.project.assistant),
+      projectId: portableId,
+    },
     agents: bundle.agents.map((record) => ({ ...record, homeProjectId: portableId })),
   });
 

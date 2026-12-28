@@ -269,6 +269,30 @@ it.effect(
             agents: [agent],
           },
         });
+        // A line moved out of a release, finished and then closed.
+        for (const [step, change] of Object.entries({
+          planned: {
+            title: "Live",
+            summary: "Building",
+            statusKind: "in-progress",
+            nextDeploy: true,
+            deployVersion: "1.2.3",
+            outcomes: ["Built", "Tested", "In the build"].map((label) => ({
+              label,
+              complete: true,
+            })),
+          },
+          finished: { statusKind: "done", nextDeploy: false },
+          closed: { statusKind: "done", close: "shipped" },
+        } as const))
+          yield* src.fixture.dispatch({
+            type: "project.status.set",
+            actorThreadId: coordinator,
+            projectId: original,
+            commandId: CommandId.make("live-" + step),
+            createdAt: stamp,
+            change: { kind: "upsert", id: "live", ...change },
+          });
         const append = (id: string, text: string) => ({
           type: "thread.message.user.append" as const,
           commandId: CommandId.make(id),
@@ -325,7 +349,25 @@ it.effect(
         }>`SELECT json_extract(assistant_json,'$.statusEvents.tests.last') AS events
           FROM projection_projects WHERE project_id=${original}`;
         expect(board?.events).toBeTruthy();
-        expect(bundle.project.assistant?.statuses).toHaveLength(1);
+        const live = {
+          closed: { at: stamp, as: "shipped", by: "coordinator" },
+          removedDeploy: { version: "1.2.3", explicit: true },
+        };
+        expect(bundle.project.assistant?.statuses?.[1]).toMatchObject(live);
+        // An older machine drops these two fields and still has to agree on the digest.
+        const older = bundle.project.assistant!.statuses!.map(
+          ({ closed: _closed, removedDeploy: _removed, ...row }) => row,
+        );
+        const received = (statuses: typeof older) =>
+          src.data.digest({
+            ...bundle,
+            project: {
+              ...bundle.project,
+              assistant: { ...bundle.project.assistant!, statuses },
+            },
+          });
+        expect(received(older)).toBe(src.data.digest(bundle));
+        expect(received(older.slice(1))).not.toBe(src.data.digest(bundle));
         expect(bundle.project.assistant).not.toHaveProperty("statusEvents");
         expect(bundle.project.assistant?.scheduleRuns?.daily?.slot).toBe(stamp);
         expect(src.config.attachmentsDir).not.toBe(dst.config.attachmentsDir);
@@ -433,9 +475,9 @@ it.effect(
           undefined,
           read,
         );
-        expect((yield* dst.data.capture(destination)).project.assistant?.maxConcurrentAgents).toBe(
-          20,
-        );
+        const moved = (yield* dst.data.capture(destination)).project.assistant;
+        expect(moved?.maxConcurrentAgents).toBe(20);
+        expect(moved?.statuses?.[1]).toMatchObject(live);
         expect(dst.data.digest(yield* dst.data.capture(destination))).toBe(src.data.digest(bundle));
         expect(yield* dst.lineage.creatorOf(agent)).toBe(coordinator);
         expect(
