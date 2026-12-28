@@ -8,6 +8,7 @@ import {
   type ServerSettings,
 } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -465,5 +466,150 @@ describe("FleetResources", () => {
           "env-office-1",
         ]);
       }).pipe(Effect.provide(SqlitePersistenceMemory)),
+  );
+
+  /** One linked machine whose two reads end as given. Returns its row, read again after a first good one. */
+  const rowAfter = (options: {
+    readonly resources: PeerError["kind"] | "silent";
+    readonly shell: PeerError["kind"] | "silent";
+    readonly health?: Partial<MachineHealth>;
+    readonly seenAgoMs?: number;
+    readonly agent?: Partial<RemoteAgentRecord> | null;
+    readonly neverRead?: boolean;
+  }) =>
+    Effect.gen(function* () {
+      let failing = options.neverRead === true;
+      const read = <A>(kind: PeerError["kind"] | "silent", value: A) =>
+        Effect.suspend(() =>
+          !failing
+            ? Effect.succeed(value)
+            : kind === "silent"
+              ? Effect.never
+              : Effect.fail(new PeerError({ kind, detail: `Made-up ${kind}.` })),
+        );
+      const health: MachineHealth = {
+        status: "connected",
+        detail: null,
+        // The reads take 3 seconds, and the first one was at 60 seconds.
+        lastSeenAt: DateTime.formatIso(DateTime.makeUnsafe(63_000 - (options.seenAgoMs ?? 0))),
+        ...options.health,
+      };
+      const agents =
+        options.agent === null ? [] : [{ machineId: "slow", state: "open", ...options.agent }];
+      const fleet = yield* FleetResources.make().pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(HostResources.HostResources, { read: Effect.succeed(LOCAL_RESOURCES) }),
+            Layer.mock(ServerEnvironment)({
+              getDescriptor: Effect.succeed({
+                environmentId: EnvironmentId.make("env-local"),
+                label: "Home",
+              } as unknown as ExecutionEnvironmentDescriptor),
+            }),
+            Layer.mock(ServerSettingsService)({
+              getSettings: Effect.succeed({
+                ...DEFAULT_SERVER_SETTINGS,
+                agentPlacement: {
+                  ...DEFAULT_SERVER_SETTINGS.agentPlacement,
+                  machines: {
+                    slow: {
+                      label: "Slow",
+                      baseUrl: "http://slow.test",
+                      enabled: true,
+                      preference: 50,
+                    },
+                  },
+                },
+              }),
+            }),
+            Layer.mock(ProjectionSnapshotQuery)({
+              getShellSnapshot: () => Effect.succeed(makeShell()),
+            }),
+            Layer.mock(AgentMachines)({
+              peerHostResources: () =>
+                read(options.resources, { ...LOCAL_RESOURCES, sampledAt: 60_000 }),
+              shell: () => read(options.shell, makeShell()),
+              healthOf: () => Effect.succeed(health),
+            }),
+            Layer.mock(RemoteAgentStore)({
+              list: Effect.succeed(
+                agents.map((agent) => ({ threadId: "agent", queuedSends: [], ...agent }) as never),
+              ),
+            }),
+          ),
+        ),
+      );
+      yield* TestClock.setTime(60_000);
+      if (!failing) expect((yield* fleet.read()).machines[1]?.resourcesStale).toBe(false);
+      failing = true;
+      const pending = yield* Effect.forkChild(fleet.read({ fresh: true }));
+      // Never longer than the limit of one read.
+      yield* TestClock.adjust("3 seconds");
+      return { row: (yield* Fiber.join(pending)).machines[1]!, health };
+    }).pipe(Effect.provide(SqlitePersistenceMemory));
+
+  const silent = { resources: "silent", shell: "silent" } as const;
+
+  it.effect("shows a slow machine as connected with its last figures marked stale", () =>
+    Effect.gen(function* () {
+      for (const state of ["open", "pending"] as const) {
+        const { row, health } = yield* rowAfter({ ...silent, seenAgoMs: 25_000, agent: { state } });
+        expect(row).toMatchObject({
+          status: "connected",
+          resourcesStale: true,
+          runningAgents: null,
+          lastSeenAt: health.lastSeenAt,
+        });
+        expect(row.resources?.cpuCount).toBe(LOCAL_RESOURCES.cpuCount);
+      }
+      // The client's own time limit ends a read the same way.
+      const own = yield* rowAfter({ resources: "timeout", shell: "timeout" });
+      expect(own.row.status).toBe("connected");
+      const unread = yield* rowAfter({ ...silent, neverRead: true });
+      expect(unread.row).toMatchObject({
+        status: "connected",
+        resources: null,
+        resourcesStale: false,
+        runningAgents: null,
+      });
+    }),
+  );
+
+  it.effect("shows a silent machine as offline when nothing recent says it is up", () =>
+    Effect.gen(function* () {
+      const cases: Array<[string, Omit<Parameters<typeof rowAfter>[0], "resources" | "shell">]> = [
+        ["no agent there", { agent: null }],
+        ["agent settled", { agent: { state: "settled" } }],
+        ["agent on another machine", { agent: { machineId: "other" } }],
+        ["last answer too old", { seenAgoMs: 25_001 }],
+        ["never answered", { health: { lastSeenAt: null } }],
+        ["health not known", { health: { status: "unknown" } }],
+        ["agent poll missed it", { health: { status: "offline" } }],
+      ];
+      for (const [name, options] of cases)
+        expect((yield* rowAfter({ ...silent, ...options })).row.status, name).toBe("offline");
+    }),
+  );
+
+  it.effect("forgives nothing but a timeout of both reads", () =>
+    Effect.gen(function* () {
+      for (const [kind, status] of [
+        ["unreachable", "offline"],
+        ["rejected", "offline"],
+        ["unauthorized", "needs-relink"],
+        ["incompatible", "incompatible"],
+        ["wrong-environment", "wrong-environment"],
+      ] as const) {
+        expect((yield* rowAfter({ resources: kind, shell: kind })).row.status, kind).toBe(status);
+        expect((yield* rowAfter({ resources: kind, shell: "silent" })).row.status, kind).toBe(
+          status,
+        );
+        expect((yield* rowAfter({ resources: "silent", shell: kind })).row.status, kind).toBe(
+          "offline",
+        );
+      }
+      const relink = yield* rowAfter({ ...silent, health: { status: "needs-relink" } });
+      expect(relink.row.status).toBe("needs-relink");
+    }),
   );
 });
