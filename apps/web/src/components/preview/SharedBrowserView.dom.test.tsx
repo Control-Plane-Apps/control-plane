@@ -222,6 +222,26 @@ describe("the panel for a browser on another machine", () => {
     });
   });
 
+  it("shows that a download was interrupted while the line is down", async () => {
+    const { client, owner, sockets } = await open();
+    await act(async () =>
+      owner.send({
+        type: "download",
+        transferId: "file-1",
+        tabId: SAMPLE_TAB_ID,
+        name: sensitive("tides.pdf"),
+        mime: "",
+        size: 10,
+      }),
+    );
+    await act(async () => client.acceptDownload("file-1"));
+    await act(async () => sockets[0]!.onClose(BROWSER_STREAM_CLOSE.silent.code));
+    expect(document.body.textContent).toContain("Reconnecting to");
+    expect(document.body.textContent).toContain("The download did not finish.");
+    await act(async () => button("Close")!.click());
+    expect(document.body.textContent).not.toContain("The download did not finish.");
+  });
+
   it("keeps the last picture under a note while the line drops", async () => {
     const { sockets } = await open();
     await act(async () => sockets[0]!.onClose(BROWSER_STREAM_CLOSE.silent.code));

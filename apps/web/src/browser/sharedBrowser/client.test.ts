@@ -504,6 +504,47 @@ describe("files and copied text", () => {
     expect(client.getState().downloads[0]?.status).toBe("failed");
   });
 
+  it("says that a download was interrupted when the line drops, but not after access ended", async () => {
+    const { client, owner, sockets, server } = start();
+    const offer = (transferId: string) =>
+      owner.send({
+        type: "download",
+        transferId,
+        tabId,
+        name: sensitive("chart.pdf"),
+        mime: "",
+        size: 5,
+      });
+    await settle();
+    offer("running");
+    offer("offered");
+    client.acceptDownload("running");
+    sockets[0]!.onClose(1006);
+    expect(client.getState().downloads).toMatchObject([
+      { transferId: "running", status: "failed" },
+    ]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(client.getState().connection.kind).toBe("connected");
+    expect(client.getState().downloads).toHaveLength(1);
+    offer("running");
+    expect(client.getState().downloads).toMatchObject([{ status: "offered" }]);
+    client.acceptDownload("running");
+    server.revoke(client.getState().viewerId!);
+    expect(client.getState().downloads).toEqual([]);
+  });
+
+  it("tells the machine about Not now, once", async () => {
+    const { client, owner, sent } = start();
+    await settle();
+    const transferId = owner.offerDownload("chart.pdf", new Uint8Array(5));
+    client.dismissDownload(transferId);
+    client.dismissDownload(transferId);
+    expect(client.getState().downloads).toEqual([]);
+    expect(sent().filter(({ type }) => type === "transfer-cancel")).toEqual([
+      { type: "transfer-cancel", transferId, reason: "person" },
+    ]);
+  });
+
   it("copies only in control", async () => {
     const { client } = start();
     await settle();

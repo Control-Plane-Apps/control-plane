@@ -443,6 +443,37 @@ describe("prompts and files", () => {
     expect(session.downloads).toEqual([]);
   });
 
+  it("says that a running download was interrupted, and nothing about an offer", async () => {
+    const { session, owner, closeWith, reconnect, cancelled, told } = await startPhone();
+    const offer = () =>
+      owner.send({
+        type: "download",
+        transferId: "file-1",
+        tabId: SAMPLE_TAB_ID,
+        name: sensitive("tides.pdf"),
+        mime: "",
+        size: 10,
+      });
+    offer();
+    await closeWith("silent");
+    expect(told).toEqual([]);
+    await reconnect();
+    offer();
+    session.acceptDownload("file-1");
+    await closeWith("silent");
+    expect(told).toEqual(["The download did not finish."]);
+    expect(cancelled).toHaveBeenCalledTimes(1);
+    expect(session.downloads).toEqual([]);
+  });
+
+  it("tells the machine about Not now", async () => {
+    const { session, owner, sent } = await startPhone();
+    const transferId = owner.offerDownload("tides.pdf", new Uint8Array(10));
+    session.dismissDownload(transferId);
+    expect(session.downloads).toEqual([]);
+    expect(sent().at(-1)).toEqual({ type: "transfer-cancel", transferId, reason: "person" });
+  });
+
   it("copies the selection", async () => {
     const { session } = await startPhone();
     await expect(session.copy(false).then((value) => value.reveal())).resolves.toBe(

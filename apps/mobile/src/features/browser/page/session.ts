@@ -426,6 +426,7 @@ export class BrowserSession {
     this.#stopUploads();
     for (const { failed } of this.#copies.values()) failed();
     this.#copies.clear();
+    if (this.#receiving.size > 0) this.#host.tell("The download did not finish.");
     for (const receiver of this.#receiving.values()) receiver.cancel();
     this.#receiving.clear();
     this.downloads = [];
@@ -929,14 +930,12 @@ export class BrowserSession {
     this.#host.changed();
   }
 
-  /** An offer goes to everyone watching, so saying no only hides it here. */
+  /** The machine keeps an offered file until everyone who watches has answered. */
   dismissDownload(transferId: string): void {
-    const receiver = this.#receiving.get(transferId);
-    if (receiver) {
-      receiver.cancel();
-      this.#receiving.delete(transferId);
-      this.#send({ type: "transfer-cancel", transferId, reason: "person" });
-    }
+    if (!this.downloads.some((entry) => entry.transferId === transferId)) return;
+    this.#receiving.get(transferId)?.cancel();
+    this.#receiving.delete(transferId);
+    this.#send({ type: "transfer-cancel", transferId, reason: "person" });
     this.#dropDownload(transferId);
   }
 

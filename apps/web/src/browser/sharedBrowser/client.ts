@@ -402,7 +402,8 @@ export class SharedBrowserClient {
 
   dismissDownload(transferId: string): void {
     const download = this.#state.downloads.find((entry) => entry.transferId === transferId);
-    if (download?.status === "saving") {
+    // The machine keeps an offered file until everyone who watches has answered.
+    if (download && download.status !== "failed") {
       this.#send({ type: "transfer-cancel", transferId, reason: "person" });
     }
     this.#receiving.delete(transferId);
@@ -525,7 +526,13 @@ export class SharedBrowserClient {
       upload.wake();
     }
     this.#receiving.clear();
-    this.#update(DISCONNECTED);
+    this.#update({
+      ...DISCONNECTED,
+      // An offer is worth nothing now, but a file that was being saved needs a word.
+      downloads: this.#state.downloads.flatMap((download) =>
+        download.status === "offered" ? [] : [{ ...download, status: "failed" as const }],
+      ),
+    });
   }
 
   #end(reason: BrowserStreamCloseReason): void {
@@ -673,7 +680,9 @@ export class SharedBrowserClient {
       case "download": {
         const { transferId, tabId, name, size } = message;
         const offer = { transferId, tabId, name, size, status: "offered", received: 0 } as const;
-        return this.#update({ downloads: [...this.#state.downloads, offer] });
+        // IDs start over when the app there does.
+        const others = this.#state.downloads.filter((entry) => entry.transferId !== transferId);
+        return this.#update({ downloads: [...others, offer] });
       }
       case "transfer-ack": {
         const upload = this.#uploads.get(message.transferId);

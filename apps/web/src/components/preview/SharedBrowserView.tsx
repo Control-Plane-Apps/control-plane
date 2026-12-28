@@ -333,7 +333,8 @@ export function SharedBrowserView({
   const prompts = connected
     ? (state?.prompts ?? []).filter((prompt) => prompt.tabId === tabId)
     : [];
-  const downloads = connected ? (state?.downloads ?? []) : [];
+  // Without a connection only the ones that did not finish are left.
+  const downloads = state?.downloads ?? [];
   const pageShown =
     client !== null && tabId !== null && snapshot !== null && !cleared && !showEmptyState;
   const emptyState = (
