@@ -2,12 +2,14 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@cp/contracts";
 
+import { getLocalEnvironmentBearerToken } from "../ipc/methods/window.ts";
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
 import * as DesktopLocalEnvironmentAuth from "./DesktopLocalEnvironmentAuth.ts";
 
@@ -150,6 +152,27 @@ describe("DesktopLocalEnvironmentAuth", () => {
       attached.current = { ...config, bootstrap, httpBaseUrl: new URL("http://127.0.0.1:4773") };
       assert.strictEqual(yield* auth.getBearerToken, "made-up-session-2");
     }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("leaves no trace when it has the session already", () => {
+    const { layer } = setup(false);
+    const spans: Array<string> = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        spans.push(options.name);
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      yield* auth.getBearerToken;
+      assert.include(spans, "desktop.localEnvironmentAuth.startSession");
+      spans.length = 0;
+      yield* auth.getBearerToken;
+      yield* getLocalEnvironmentBearerToken.handler(undefined);
+      assert.deepStrictEqual(spans, []);
+      assert.strictEqual(getLocalEnvironmentBearerToken.trace, false);
+    }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
   });
 
   it.effect("replaces a session only once the server no longer takes it", () => {

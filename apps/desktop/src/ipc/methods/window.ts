@@ -162,7 +162,9 @@ export const getLocalEnvironmentBearerToken = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL,
   payload: Schema.UndefinedOr(Schema.String),
   result: Schema.String,
-  handler: Effect.fn("desktop.ipc.window.getLocalEnvironmentBearerToken")(function* (refused) {
+  // Asked for with every request of the window, the export of its own traces included.
+  trace: false,
+  handler: Effect.fnUntraced(function* (refused) {
     const localAuth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
     if (refused !== undefined) yield* localAuth.recheckToken(refused);
     return yield* localAuth.getBearerToken;
