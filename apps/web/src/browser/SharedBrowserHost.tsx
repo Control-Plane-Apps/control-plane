@@ -65,6 +65,7 @@ export function SharedBrowserHost() {
     threadIds: [],
   });
   useEffect(() => window.desktopBridge?.preview?.sharing?.onThreads(setThreads), []);
+  useTabRequests();
   if (environmentId === null || threadIds.length === 0) return null;
   return (
     <>
@@ -96,9 +97,6 @@ function ShareTabs({
     ),
   );
   const defaults = useBrowserDefaults();
-  const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
-  const closePreview = useAtomCommand(previewEnvironment.close, { reportFailure: false });
-
   const report = useMemo(
     () => sharedTabsReport(environmentId, threads, defaults),
     [environmentId, threads, defaults],
@@ -106,6 +104,16 @@ function ShareTabs({
   useEffect(() => {
     void window.desktopBridge?.preview?.sharing?.report(report).catch(() => undefined);
   }, [report]);
+  return null;
+}
+
+/**
+ * Opens and closes tabs for people elsewhere. Listens all the time: someone's
+ * first request arrives together with the news that they are there.
+ */
+function useTabRequests() {
+  const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
+  const closePreview = useAtomCommand(previewEnvironment.close, { reportFailure: false });
 
   const perform = useEffectEvent(
     async (request: DesktopPreviewSharedRequest): Promise<string | null> => {
@@ -138,5 +146,4 @@ function ShareTabs({
         .catch(() => undefined);
     });
   }, []);
-  return null;
 }
