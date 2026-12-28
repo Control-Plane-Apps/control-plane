@@ -7,6 +7,15 @@ const target = { environmentId, cwd: "/work/app", faviconPath: null };
 const otherTarget = { ...target, environmentId: EnvironmentId.make("environment-2") };
 const iconUrl = (name: string) => `http://localhost/api/assets/token/${name}.svg`;
 
+/** A promise that stays pending until the test resolves it. */
+function makeGate() {
+  let resolve = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 /** The part of IndexedDB the icon cache uses, shared by every page of one test. */
 function makeDatabase() {
   const records = new Map<string, unknown>();
@@ -180,7 +189,7 @@ describe("saved project icons", () => {
     await saveIcon(await loadPage(), kept);
     await settled();
     database.records.set(keyOf(target), unmarkedIcon);
-    const removal = Promise.withResolvers<void>();
+    const removal = makeGate();
     database.control.beforeWrite = () => removal.promise;
 
     const after = await loadPage();
@@ -196,7 +205,7 @@ describe("saved project icons", () => {
 
   it("of a new sign-in are not removed by a page of the earlier one", async () => {
     database.records.set(keyOf(target), unmarkedIcon);
-    const removal = Promise.withResolvers<void>();
+    const removal = makeGate();
     database.control.beforeWrite = () => removal.promise;
     const before = await loadPage();
     await before.icons.hydrate();
