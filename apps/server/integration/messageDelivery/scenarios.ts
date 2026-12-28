@@ -20,7 +20,15 @@ import type { Phase } from "./proxy.ts";
 import { sleep, until, type SandboxServer } from "./sandbox.ts";
 import { answerAgain, halfAnswer, refusedInShutdown, slowStart } from "./restarted.ts";
 import { goBack } from "./goingBack.ts";
-import { SLOW_FAULTS, SLOW_SENDS, SPEEDS, sendOverSlowLink, type Speed } from "./slowLink.ts";
+import {
+  isForMixedPairs,
+  isPossible,
+  SLOW_FAULTS,
+  SLOW_SENDS,
+  SPEEDS,
+  sendOverSlowLink,
+  type Speed,
+} from "./slowLink.ts";
 import { stopBeforeAnswer, UNANSWERED } from "./unanswered.ts";
 import {
   betweenAgents,
@@ -78,6 +86,8 @@ export interface Scenario {
   readonly knownLimits: ReadonlyArray<Outcome>;
   /** A direct instruction from a home server that stays on a released version throughout. */
   readonly oldHomeInstruction: boolean;
+  /** Only runs with `--all`. */
+  readonly extra: boolean;
   readonly run: (context: Context) => Promise<Report>;
 }
 
@@ -448,6 +458,7 @@ const scenario = (
     peer?: Version;
     knownLimits?: ReadonlyArray<Outcome>;
     oldHomeInstruction?: boolean;
+    extra?: boolean;
   } = {},
 ): Scenario => ({
   id,
@@ -459,6 +470,7 @@ const scenario = (
   earlier: options.earlier,
   knownLimits: options.knownLimits ?? [],
   oldHomeInstruction: options.oldHomeInstruction ?? false,
+  extra: options.extra ?? false,
 });
 
 /** After a crash, a message that was just being handed over is reported as unknown and not repeated. */
@@ -694,13 +706,22 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
     }),
   ),
   // No known limits here: a slow link is no excuse for a doubtful answer.
-  ...(Object.keys(SPEEDS) as Array<Speed>).flatMap((speed) =>
-    SLOW_FAULTS.flatMap((fault) =>
-      SLOW_SENDS.map((send) =>
-        scenario(
-          `22-slow-link/${speed}/${fault}/${send}`,
-          (context) => sendOverSlowLink(context, speed, fault, send),
-          { manager: send === "manager-follow-up" },
+  ...PAIRS.flatMap(([pair, versions]) =>
+    (Object.keys(SPEEDS) as Array<Speed>).flatMap((speed) =>
+      SLOW_FAULTS.flatMap((fault) =>
+        SLOW_SENDS.filter((send) => isPossible(fault, send)).map((send) =>
+          scenario(
+            `22-slow-link/${pair}/${speed}/${fault}/${send}`,
+            (context) => sendOverSlowLink(context, speed, fault, send),
+            {
+              ...versions,
+              manager: send === "manager-follow-up",
+              // Both are instructions that the home sends straight away.
+              oldHomeInstruction:
+                versions.home !== undefined && (send === "idle" || send === "settled"),
+              extra: pair !== "both-build" && !isForMixedPairs(fault, send),
+            },
+          ),
         ),
       ),
     ),

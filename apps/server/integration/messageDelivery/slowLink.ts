@@ -6,6 +6,7 @@
 import { occupyWorker, settle, track, type Message, type Shipment } from "./message.ts";
 import { callTool, type ToolOutcome, type Turn } from "./provider.ts";
 import type { LinkDelay } from "./proxy.ts";
+import { results } from "./restarted.ts";
 import { sleep, until } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
 import { grade } from "./verdict.ts";
@@ -21,10 +22,18 @@ export type Speed = keyof typeof SPEEDS;
 
 /**
  * The first four come from the coordinator: to a worker that is idle, in the middle of a turn
- * or settled, and the first message of a new one. The last is from a manager on the linked
- * machine to its own worker there. It crosses the link to the home and back.
+ * or settled, and the first message of a new one. `result` is the worker's answer, which the
+ * home collects. The last is from a manager on the linked machine to its own worker there. It
+ * crosses the link to the home and back.
  */
-export const SLOW_SENDS = ["idle", "busy", "settled", "first-start", "manager-follow-up"] as const;
+export const SLOW_SENDS = [
+  "idle",
+  "busy",
+  "settled",
+  "first-start",
+  "result",
+  "manager-follow-up",
+] as const;
 export type SlowSend = (typeof SLOW_SENDS)[number];
 
 /**
@@ -41,6 +50,16 @@ export const SLOW_FAULTS = [
   "dead-machine",
 ] as const;
 export type SlowFault = (typeof SLOW_FAULTS)[number];
+
+/** An answer that is still on a dead machine can neither arrive nor be known to have failed. */
+export const isPossible = (fault: SlowFault, send: SlowSend) =>
+  fault !== "dead-machine" || send !== "result";
+/**
+ * What a pair with an older release runs unless everything is asked for. A slow link already
+ * makes a sender miss answers, so the other faults mostly repeat what group 6 finds.
+ */
+export const isForMixedPairs = (fault: SlowFault, send: SlowSend) =>
+  fault === "no-fault" && send !== "manager-follow-up";
 
 /** Longer than a server remembers anything it read about a linked machine on the fast link. */
 const FORGET_MS = 65_000;
@@ -75,11 +94,23 @@ async function prepareSend(
   const { home, peer, provider, coordinator } = world;
   const byManager = send === "manager-follow-up";
   let busy: Turn | undefined;
-  if (send === "busy") busy = await occupyWorker(world);
+  if (send === "busy" || send === "result") busy = await occupyWorker(world);
   if (send === "settled") await settleWorker(world);
   if (byManager) await world.addOwnWorker();
   await slowDown();
 
+  if (send === "result") {
+    const message = track(world, "result", world.marker("result"));
+    return {
+      message,
+      link: world.toPeer,
+      match: (request) =>
+        request.path.startsWith(`/api/orchestration/threads/${world.worker}`) &&
+        busy!.finished &&
+        world.idle(peer, world.worker),
+      fire: async () => provider.finish(busy!, `Made-up result ${message.marker}`),
+    };
+  }
   const turn = await (byManager
     ? world.userTurn("manage", peer, world.manager)
     : world.userTurn("send"));
@@ -111,12 +142,23 @@ async function prepareSend(
 
 const describe = (tool: ToolOutcome | undefined) => JSON.stringify(tool) ?? "no answer yet";
 
-/** A new agent that was asked for on the linked machine must not run at home instead. */
-const startedAtHome = (world: World, { flow, marker, from }: Message) =>
-  flow === "first-start" &&
-  world.provider.deliveries("home", marker).some((turn) => turn.providerThreadId !== from)
-    ? ["the agent started on the home server"]
-    : [];
+/** What the outcome of the message alone does not show. */
+function findProblems(world: World, { flow, marker, from, sentAt }: Message, deliveries: number) {
+  // A new agent that was asked for on the linked machine must not run at home instead.
+  if (flow === "first-start")
+    return world.provider.deliveries("home", marker).some((turn) => turn.providerThreadId !== from)
+      ? ["the agent started on the home server"]
+      : [];
+  if (flow !== "result") return [];
+  // The machine is there and has the answer, so a report that it is missing is not enough.
+  const read = results(world, world.worker, sentAt);
+  return [
+    ...(deliveries === 1 ? [] : [`the real result came ${deliveries} times`]),
+    ...(read.length > 1
+      ? [`${read.length} results: ${read.map(({ outcome }) => outcome).join(" | ")}`]
+      : []),
+  ];
+}
 
 export async function sendOverSlowLink(
   { world, deadMachineMs, ...options }: Context,
@@ -129,8 +171,12 @@ export async function sendOverSlowLink(
     toPeer.delay = toHome.delay = SPEEDS[speed];
     await sleep(FORGET_MS);
   });
-  // The ends of the link. A manager's follow-up is for a worker on its own side of it.
-  const [near, far] = link === toPeer ? [home, peer] : [peer, home];
+  // The machine at the other end of the link from the one that sends the request.
+  const far = link === toPeer ? peer : home;
+  // The home asks for a result, but the worker's machine is the one that sends it. A manager's
+  // follow-up is for a worker on its own machine, and the home is what receives and passes it on.
+  const fromPeer = send === "result" || send === "manager-follow-up";
+  const [sender, receiver] = fromPeer ? [peer, home] : [home, peer];
 
   if (fault === "dead-machine") {
     await link.die();
@@ -145,7 +191,7 @@ export async function sendOverSlowLink(
     });
     await sending;
     const { notices, seconds } = messages[0]!;
-    const problems = startedAtHome(world, message);
+    const problems = findProblems(world, message, messages[0]!.deliveries);
     if (notices.some(({ meaning }) => meaning === "unconfirmed"))
       problems.push("the sender was left in doubt about a message that never left");
     const took = seconds === null ? 0 : seconds - before / 1000;
@@ -165,7 +211,7 @@ export async function sendOverSlowLink(
           toPeer.refuse = toHome.refuse = undefined;
         });
       } else if (fault !== "answer-lost") {
-        const server = fault === "receiver-killed" ? far : near;
+        const server = fault === "receiver-killed" ? receiver : sender;
         await server.kill();
         recovered = server.start();
       }
@@ -183,5 +229,5 @@ export async function sendOverSlowLink(
   // A refusal before the message left can be right, but then the fault was never tried.
   if (!struck && grade(messages[0]!.outcome) === "pass")
     throw new Error(`The message never reached the link: ${describe(message.tool)}`);
-  return { messages, problems: startedAtHome(world, message) };
+  return { messages, problems: findProblems(world, message, messages[0]!.deliveries) };
 }

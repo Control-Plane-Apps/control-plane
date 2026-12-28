@@ -29,6 +29,7 @@ const { values } = NodeUtil.parseArgs({
     load: { type: "boolean", default: false },
     database: { type: "string", default: "mini" },
     list: { type: "boolean", default: false },
+    all: { type: "boolean", default: false },
     keep: { type: "boolean", default: false },
   },
 });
@@ -192,11 +193,13 @@ async function runScenario(
   }
 }
 
+const chosen = SCENARIOS.filter(
+  ({ id, extra }) => (values.all || !extra) && new RegExp(values.only).test(id),
+);
 if (values.list) {
-  for (const { id } of SCENARIOS) console.log(id);
+  for (const { id } of chosen) console.log(id);
   process.exit(0);
 }
-const chosen = SCENARIOS.filter(({ id }) => new RegExp(values.only).test(id));
 const inherited = process.env.MESSAGE_DELIVERY_BUILDS;
 if (!inherited) {
   isolate({

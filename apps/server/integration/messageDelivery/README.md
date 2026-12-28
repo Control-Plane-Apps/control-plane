@@ -10,7 +10,8 @@ From the repository root, on Linux:
 node apps/server/integration/messageDelivery/run.ts --build <worktree path, commit or tag>
 ```
 
-- `--only <regex>` runs matching scenarios. `--list` prints them all.
+- `--only <regex>` runs matching scenarios. `--list` prints them instead of running them.
+- `--all` adds the scenarios of group 22 with an older release that are left out by default.
 - `--repeat <n>` runs each scenario n times. Killing a server races against its own work, so some
   failures only show in some runs. Use at least 3 for groups 4 and 5 before calling a fix good.
 - `--concurrency <n>` sets how many server pairs run at once (default 8, about 1 GB each).
@@ -18,7 +19,7 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
   gives an older peer 5 minutes to say what became of a message, so less than that reports false
   failures.
 - `--dead-machine-limit <seconds>` is how soon a sender has to hear that the other machine is gone
-  (default 60). Only `22-slow-link/*/dead-machine` uses it.
+  (default 60). Only the `dead-machine` scenarios of group 22 use it.
 - `--load` measures the home server's main thread instead. Compare builds only with runs made on
   the same machine while it was otherwise quiet. `--database small` makes a quick check of it.
 - `--out <new folder>` receives `results.md`, `results.json` and the homes of failed scenarios.
@@ -115,14 +116,16 @@ Groups 17 to 21 look at links in trouble and at older releases:
 - `21-back-to-0.0.150`: one server goes back to that release and then to the build again, while the
   home holds a message, a start has been accepted but not begun, and a result is unread.
 
-Group 22 sends the same messages over a link that is slow in both directions:
+Group 22 sends the same messages over a link that is slow in both directions. Its names are
+`22-slow-link/<pair>/<speed>/<fault>/<send>`:
 
-- `22-slow-link/rtt-750ms`: a round trip takes 750 ms, and a new connection costs one more.
-- `22-slow-link/request-1500ms`: every request takes 1.5 seconds, on an open connection too.
+- `rtt-750ms`: a round trip takes 750 ms, and a new connection costs one more.
+- `request-1500ms`: every request takes 1.5 seconds, on an open connection too.
 
 The message goes to a worker that is `idle`, `busy` or `settled`, is the `first-start` of a new one,
 or is a `manager-follow-up` from a linked manager to its own worker, which crosses the link to the
-home and back. There the killed receiver is the home. The agents get ready on a fast link. Nothing
+home and back. There the killed receiver is the home. `result` is the worker's answer on its way to the
+coordinator, who has to read the real one exactly once: a report that it is missing is a FAIL. The agents get ready on a fast link. Nothing
 is a known limit in this group, also not after a crash. Over a slow link that works, a single
 failure notice for a message that did not arrive is still a pass by the rule above, so read what
 `no-fault` says and not only its result.
@@ -131,6 +134,9 @@ failure notice for a message that did not arrive is still a pass by the rule abo
 `dead-machine` the machine is gone for good just before the send, and its address does not refuse
 connections but never opens them. The sender has to hear once, within `--dead-machine-limit`, that
 the message failed. "It may have arrived" is a FAIL there, because it never left.
+
+With an older release on one side only `no-fault` runs, without `manager-follow-up`. `--all` adds the
+rest, which takes hours. A `result` has no `dead-machine` scenario.
 
 The `idle-too-long` scenarios wait 16 minutes in real time, because an instruction is only outdated
 after 15. `17-flapping-link` takes between 5 and 13, and `dead-machine` 9, since it watches for a second
