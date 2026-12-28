@@ -154,6 +154,8 @@ interface Case {
   readonly laterStart?: "after" | "before";
   readonly failed?: unknown;
   readonly dropped?: { messageId: unknown; kind?: string; elsewhere?: true };
+  /** Other messages dropped in the same thread. */
+  readonly alsoDropped?: ReadonlyArray<string>;
   readonly stopped?: "accepted" | "rejected";
   readonly reported?: "accepted" | "rejected";
 }
@@ -248,6 +250,17 @@ const cases: Record<string, Case> = {
   "dropped, but another message": { owed: true, turns: [ended], dropped: { messageId: "other" } },
   "dropped without a message id": { owed: true, turns: [ended], dropped: { messageId: undefined } },
   "dropped with a null message id": { owed: true, turns: [ended], dropped: { messageId: null } },
+  "dropped, and another message too": {
+    owed: false,
+    turns: [ended],
+    dropped: { messageId: SELF },
+    alsoDropped: ["other"],
+  },
+  "two other messages dropped": {
+    owed: true,
+    turns: [ended],
+    alsoDropped: ["other", "another"],
+  },
   // The sender's thread gets a notice of the same kind, and can owe results itself.
   "dropped notice in another thread only": {
     owed: true,
@@ -380,6 +393,8 @@ const seed = Effect.gen(function* () {
           messageId: self(it.dropped.messageId),
         },
       );
+    for (const messageId of it.alsoDropped ?? [])
+      yield* activity(thread, "agent-send.dropped", { detail: "why", messageId });
   }
 });
 
