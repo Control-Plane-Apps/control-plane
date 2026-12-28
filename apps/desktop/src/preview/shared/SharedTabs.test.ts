@@ -187,7 +187,7 @@ describe("tabs people watch from elsewhere", () => {
     const last = (method: string) =>
       send.mock.calls.map(([sent]) => sent).lastIndexOf(method as never);
     expect(last("Page.enable")).toBeGreaterThan(last("Page.disable"));
-    expect(send.mock.calls.filter(([method]) => method === "Target.setAutoAttach").at(-1)).toEqual([
+    expect(send.mock.calls.findLast(([method]) => method === "Target.setAutoAttach")).toEqual([
       "Target.setAutoAttach",
       expect.objectContaining({ autoAttach: true }),
     ]);

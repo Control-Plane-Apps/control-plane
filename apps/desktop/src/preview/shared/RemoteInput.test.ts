@@ -131,7 +131,7 @@ describe("input from a person elsewhere", () => {
     await input.handle(key("down", "Enter"));
     input.pageChanged();
     await input.handle(key("up", "Enter"));
-    expect(log.filter((entry) => entry.startsWith("native")).at(0)).toBe("native keyDown");
+    expect(log.find((entry) => entry.startsWith("native"))).toBe("native keyDown");
     expect(log.at(-1)).toBe("native keyUp");
   });
 
