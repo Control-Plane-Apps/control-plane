@@ -568,4 +568,20 @@ describe("the Assistant across servers", () => {
       }),
     ),
   );
+
+  it.effect("a coordinator is told that a Project on another machine cannot be asked yet", () =>
+    run(
+      Effect.gen(function* () {
+        for (const target of [{ threadTitle: "Hometrace" }, { threadId: "ht-coord" }]) {
+          const sent = yield* send(LOCAL_COORD, { ...target, message: "Which port?" }).pipe(
+            Effect.flip,
+          );
+          expect(String((sent as { message?: string }).message)).toBe(
+            `No thread matched ${target.threadTitle ?? target.threadId} on this machine. The coordinator of a Project on another machine cannot be asked yet. Nothing was sent.`,
+          );
+        }
+        expect(scripted.calls.some((entry) => entry.op === "thread.send")).toBe(false);
+      }),
+    ),
+  );
 });
