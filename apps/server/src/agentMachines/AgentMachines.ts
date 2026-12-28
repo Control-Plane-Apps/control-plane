@@ -1893,7 +1893,8 @@ const make = Effect.gen(function* () {
         );
         const previous = (previousHold?.payload as { transcript?: unknown } | undefined)
           ?.transcript;
-        const transcript = source.messages
+        // Read after the fence: the original can still store text until it is archived.
+        const transcript = sealed.messages
           .filter(
             (message) =>
               (message.role === "user" || message.role === "assistant") &&
@@ -1927,7 +1928,7 @@ const make = Effect.gen(function* () {
           title: record.title,
           modelSelection: ready.modelSelection,
           runtimeMode: record.runtimeMode,
-          interactionMode: source.interactionMode,
+          interactionMode: sealed.interactionMode,
           branch: target.branch,
           worktreePath: null,
           createdAt: timestamp,
