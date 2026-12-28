@@ -376,6 +376,8 @@ const make = Effect.gen(function* () {
     );
 
   const threadModelSelections = new Map<string, ModelSelection>();
+  /** Changes that arrived during a Claude turn. The next start of an idle session applies them. */
+  const postponedModelSelections = new Map<ThreadId, ModelSelection>();
   const compactingThreadIds = new Set<ThreadId>();
   // Sends are forked. A steer arriving before acknowledgement must not
   // prepend the same recovery brief a second time.
@@ -1135,7 +1137,8 @@ const make = Effect.gen(function* () {
     }
 
     const desiredRuntimeMode = thread.runtimeMode;
-    const requestedModelSelection = options?.modelSelection;
+    const requestedModelSelection =
+      options?.modelSelection ?? postponedModelSelections.get(threadId);
     const resolveActiveSession = (threadId: ThreadId) =>
       providerService
         .listSessions()
@@ -1375,7 +1378,10 @@ const make = Effect.gen(function* () {
           },
           input?.fresh ? { fresh: true } : undefined,
         ),
-      ).pipe(Effect.tap(() => refreshWorkspaceSnapshot));
+      ).pipe(
+        Effect.tap(() => Effect.sync(() => postponedModelSelections.delete(threadId))),
+        Effect.tap(() => refreshWorkspaceSnapshot),
+      );
 
     const startProviderSession = (input?: { readonly resumeCursor?: unknown }) =>
       spawnProviderSession({
@@ -1753,15 +1759,27 @@ const make = Effect.gen(function* () {
       const modelChanged =
         requestedModelSelection !== undefined &&
         requestedModelSelection.model !== activeSession?.model;
-      const instanceChanged =
-        requestedModelSelection !== undefined &&
-        activeSession?.providerInstanceId !== requestedModelSelection.instanceId;
       const shouldRestartForModelChange = modelChanged && sessionModelSwitch === "unsupported";
-      const previousModelSelection = threadModelSelections.get(threadId);
-      const shouldRestartForModelSelectionChange =
+      // The binding records what the live session runs. The map is empty after a
+      // server restart and does not see sessions started without a choice.
+      const saved = binding?.runtimePayload;
+      const liveModelSelection =
+        saved && typeof saved === "object" && "modelSelection" in saved
+          ? saved.modelSelection
+          : threadModelSelections.get(threadId);
+      const modelSelectionChanged =
         preferredProvider === "claudeAgent" &&
         requestedModelSelection !== undefined &&
-        !Equal.equals(previousModelSelection, requestedModelSelection);
+        !Equal.equals(liveModelSelection, requestedModelSelection);
+      // Replacing the session would cut off a turn that is starting or running.
+      const postponeModelSelection =
+        modelSelectionChanged &&
+        (thread.session?.status === "starting" || thread.session?.status === "running");
+      const shouldRestartForModelSelectionChange = modelSelectionChanged && !postponeModelSelection;
+      const instanceChanged =
+        requestedModelSelection !== undefined &&
+        !postponeModelSelection &&
+        activeSession?.providerInstanceId !== requestedModelSelection.instanceId;
 
       if (
         !accountChanged &&
@@ -1772,8 +1790,10 @@ const make = Effect.gen(function* () {
         !shouldRestartForModelSelectionChange &&
         !assistantRoleChanged
       ) {
+        if (postponeModelSelection) postponedModelSelections.set(threadId, requestedModelSelection);
+        else postponedModelSelections.delete(threadId);
         yield* refreshWorkspaceSnapshot;
-        return { manager };
+        return { manager, postponeModelSelection };
       }
 
       const resumeCursor = shouldRestartForModelChange
@@ -2032,7 +2052,9 @@ const make = Effect.gen(function* () {
               model: activeSession.model,
             }
           : requestedModelSelection
-        : input.modelSelection;
+        : "postponeModelSelection" in ensured && ensured.postponeModelSelection
+          ? undefined
+          : input.modelSelection;
 
     const { manager } = ensured;
     const key =
