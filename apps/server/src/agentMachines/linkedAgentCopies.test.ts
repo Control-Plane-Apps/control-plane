@@ -226,9 +226,13 @@ it.layer(NodeServices.layer)("copies for older versions", (it) => {
           const before = yield* store.list;
           older((agents) => agents.map(cleared));
           yield* TestClock.adjust("1 minute");
+          // The check runs beside the test. The message goes out now, which is worth telling.
+          const found = yield* Effect.yieldNow.pipe(
+            Effect.andThen(differences(store)),
+            Effect.repeat({ until: (list) => list.length > 0 }),
+          );
+          assert.deepEqual(found, ["sent-now a"]);
           assert.deepEqual(yield* store.list, before);
-          // The message is still there and goes out now, which is worth telling.
-          assert.deepEqual(yield* differences(store), ["sent-now a"]);
         }),
       );
       older((agents) => agents);

@@ -100,6 +100,11 @@ const storeRow = (sql: SqlClient.SqlClient) =>
     reports: string;
   }>`SELECT active, revision, imported_at, import_error, unreadable, reports
     FROM linked_agent_store`.pipe(Effect.map((rows) => rows[0]!));
+/** The check that runs once a minute works beside the test. Ends when the list has what it took in. */
+const listOnce = (
+  store: RemoteAgentStore["Service"],
+  done: (agents: readonly RemoteAgentRecord[]) => boolean,
+) => Effect.yieldNow.pipe(Effect.andThen(store.list), Effect.repeat({ until: done }));
 const ids = (records: readonly RemoteAgentRecord[]) => records.map((agent) => agent.threadId);
 
 it.layer(NodeServices.layer)("linked agents in the database", (it) => {
@@ -584,9 +589,10 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
             yield* fresh.store.put(record("by-new"));
             yield* old.store.update("a", (agent) => ({ ...agent, title: "Old title" }));
             yield* TestClock.adjust("2 minutes");
-            const agents = yield* fresh.store.list;
+            const agents = yield* listOnce(fresh.store, (found) =>
+              found.some((agent) => agent.title === "Old title"),
+            );
             assert.sameMembers(ids(agents), ["a", "b", "by-old", "by-new"]);
-            assert.strictEqual(agents.find((agent) => agent.threadId === "a")!.title, "Old title");
             // And the other way round. This save returns once the file has everything.
             yield* fresh.store.update("by-new", (agent) => ({ ...agent, createAttempted: true }));
             assert.sameMembers(ids(yield* old.store.list), ["a", "b", "by-old", "by-new"]);
@@ -627,7 +633,8 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
                 assert.deepEqual(ids(yield* store.list), ["a"]);
                 yield* late.store.put(record("by-late"));
                 yield* TestClock.adjust("2 minutes");
-                assert.deepEqual(ids(yield* store.list), ["a", "by-late"]);
+                const agents = yield* listOnce(store, (found) => found.length > 1);
+                assert.deepEqual(ids(agents), ["a", "by-late"]);
               }),
             );
             yield* late.store.put(record("by-late-2"));
@@ -659,9 +666,8 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
           const overhead = (yield* changes) - bare;
           const before = yield* changes;
           yield* store.update("m", (agent) => ({ ...agent, ...withResults([...many, "new"]) }));
-          // The result, the agent and the revision. Then the copy: what it has of this agent, and
-          // the copy itself.
-          assert.strictEqual((yield* changes) - before - overhead, 5);
+          // The result, the agent and the revision. Then the note that a copy was written.
+          assert.strictEqual((yield* changes) - before - overhead, 4);
           assert.deepEqual(
             Option.getOrThrow(yield* store.get("m")),
             record("m", withResults([...many, "new"])),
