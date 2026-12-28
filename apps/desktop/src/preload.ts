@@ -82,8 +82,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   },
   getSystemLocale: () => syncIpcCache.getSystemLocale(),
   getLocalEnvironmentBootstraps: () => syncIpcCache.getLocalEnvironmentBootstraps(),
-  getLocalEnvironmentBearerToken: () =>
-    ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL),
+  getLocalEnvironmentBearerToken: (refused) =>
+    ipcRenderer.invoke(IpcChannels.GET_LOCAL_ENVIRONMENT_BEARER_TOKEN_CHANNEL, refused),
   getLocalEnvironmentEnabled: () => syncIpcCache.getLocalEnvironmentEnabled(),
   setLocalEnvironmentEnabled: (enabled) => {
     syncIpcCache.invalidateLocalEnvironment();

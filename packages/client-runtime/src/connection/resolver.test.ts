@@ -81,6 +81,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly authorizeBearer?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"];
   readonly authorizeDpop?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeDpop"];
   readonly primaryBearerToken?: string;
+  readonly replacePrimaryBearerToken?: (refused: string) => string;
   readonly primaryHasSession?: Effect.Effect<boolean>;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
   readonly descriptorProtocolVersion?: number | null | undefined;
@@ -176,6 +177,14 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
       ClientCapabilities.PrimaryEnvironmentAuth,
       ClientCapabilities.PrimaryEnvironmentAuth.of({
         bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
+        ...(options?.replacePrimaryBearerToken
+          ? {
+              replaceBearerToken: (refused: string) =>
+                Effect.sync(() =>
+                  Option.fromNullishOr(options.replacePrimaryBearerToken?.(refused)),
+                ),
+            }
+          : {}),
         ...(options?.primaryHasSession ? { hasSession: options.primaryHasSession } : {}),
       }),
     ),
@@ -357,6 +366,61 @@ describe("ConnectionResolver", () => {
       }),
     );
   }
+
+  it.effect("asks once for another primary token when the first one is refused", () =>
+    Effect.gen(function* () {
+      const target = new PrimaryConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Primary",
+        httpBaseUrl: "http://127.0.0.1:3777",
+        wsBaseUrl: "ws://127.0.0.1:3777",
+      });
+      const prepare = Effect.fnUntraced(function* (
+        reason: "authentication" | "permission",
+        replacement: string,
+      ) {
+        const tried: Array<string> = [];
+        const replaced: Array<string> = [];
+        const brokerLayer = yield* makeDependencies({
+          primaryBearerToken: "made-up-ended",
+          replacePrimaryBearerToken: (refused) => {
+            replaced.push(refused);
+            return replacement;
+          },
+          authorizeBearer: (input) => {
+            tried.push(input.bearerToken);
+            return input.bearerToken === "made-up-new"
+              ? Effect.succeed({
+                  environmentId: input.expectedEnvironmentId,
+                  label: "Primary",
+                  httpBaseUrl: input.httpBaseUrl,
+                  socketUrl: "ws://127.0.0.1:3777/ws",
+                  httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
+                })
+              : Effect.fail(new ConnectionBlockedError({ reason, detail: "Refused." }));
+          },
+        });
+        const result = yield* ConnectionResolver.ConnectionResolver.pipe(
+          Effect.flatMap((broker) => broker.prepare(catalogEntry(target))),
+          Effect.provide(brokerLayer),
+          Effect.result,
+        );
+        return { tried, replaced, result };
+      });
+
+      const renewed = yield* prepare("authentication", "made-up-new");
+      expect(renewed.tried).toEqual(["made-up-ended", "made-up-new"]);
+      expect(renewed.replaced).toEqual(["made-up-ended"]);
+      expect(renewed.result._tag).toBe("Success");
+
+      const same = yield* prepare("authentication", "made-up-ended");
+      expect([same.tried.length, same.result._tag]).toEqual([1, "Failure"]);
+      const alsoRefused = yield* prepare("authentication", "made-up-other");
+      expect([alsoRefused.tried.length, alsoRefused.result._tag]).toEqual([2, "Failure"]);
+      const permission = yield* prepare("permission", "made-up-new");
+      expect([permission.replaced.length, permission.result._tag]).toEqual([0, "Failure"]);
+    }),
+  );
 
   it.effect("checks the browser's sign-in only when reconnecting to the primary", () =>
     Effect.gen(function* () {

@@ -216,15 +216,18 @@ const capabilitiesLayer = Layer.effectContext(
     const identity = RelayDeviceIdentity.of({
       deviceId: Effect.succeed(Option.none()),
     });
-    const primaryAuth = PrimaryEnvironmentAuth.of({
-      bearerToken: Effect.tryPromise({
-        try: readDesktopPrimaryBearerToken,
+    const primaryBearerToken = (refused?: string) =>
+      Effect.tryPromise({
+        try: () => readDesktopPrimaryBearerToken(refused),
         catch: (cause) =>
           new ConnectionTransientError({
             reason: "remote-unavailable",
             detail: `Could not load the desktop primary credential: ${String(cause)}`,
           }),
-      }).pipe(Effect.map(Option.fromNullishOr)),
+      }).pipe(Effect.map(Option.fromNullishOr));
+    const primaryAuth = PrimaryEnvironmentAuth.of({
+      bearerToken: primaryBearerToken(),
+      replaceBearerToken: primaryBearerToken,
       hasSession: Effect.promise(hasPrimarySession),
     });
     const ssh = SshEnvironmentGateway.of({

@@ -1,6 +1,9 @@
-let desktopBearerTokenPromise: Promise<string> | null = null;
-
-export function readDesktopPrimaryBearerToken(): Promise<string | null> {
+/**
+ * The app's own session with the server on this machine. Asked for every time:
+ * the main process keeps it, and gets a new one when the server stops taking it.
+ * `refused` is a token the server just turned away.
+ */
+export function readDesktopPrimaryBearerToken(refused?: string): Promise<string | null> {
   if (typeof window === "undefined") {
     return Promise.resolve(null);
   }
@@ -9,13 +12,5 @@ export function readDesktopPrimaryBearerToken(): Promise<string | null> {
     return Promise.resolve(null);
   }
 
-  desktopBearerTokenPromise ??= bridge.getLocalEnvironmentBearerToken().catch((error) => {
-    desktopBearerTokenPromise = null;
-    throw error;
-  });
-  return desktopBearerTokenPromise;
-}
-
-export function __resetDesktopPrimaryAuthForTests(): void {
-  desktopBearerTokenPromise = null;
+  return bridge.getLocalEnvironmentBearerToken(refused);
 }

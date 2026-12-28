@@ -23,7 +23,6 @@ import { type RpcSession } from "@cp/client-runtime/rpc";
 import { EnvironmentRegistry } from "@cp/client-runtime/connection";
 import { ManagedRelay } from "@cp/client-runtime/relay";
 import { remoteHttpClientLayer } from "@cp/client-runtime/rpc";
-import { __resetDesktopPrimaryAuthForTests } from "../environments/primary/desktopAuth";
 
 import {
   linkPrimaryEnvironmentToCloud,
@@ -145,7 +144,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  __resetDesktopPrimaryAuthForTests();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();

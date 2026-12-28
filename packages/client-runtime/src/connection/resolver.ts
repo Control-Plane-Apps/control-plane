@@ -120,13 +120,26 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
       };
     }
 
-    const authorized = yield* remote.authorizeBearer({
-      expectedEnvironmentId: target.environmentId,
-      httpBaseUrl: target.httpBaseUrl,
-      wsBaseUrl: target.wsBaseUrl,
-      bearerToken: bearerToken.value,
-      connectionMethod: "direct",
-    });
+    const authorize = (token: string) =>
+      remote.authorizeBearer({
+        expectedEnvironmentId: target.environmentId,
+        httpBaseUrl: target.httpBaseUrl,
+        wsBaseUrl: target.wsBaseUrl,
+        bearerToken: token,
+        connectionMethod: "direct",
+      });
+    const authorized = yield* authorize(bearerToken.value).pipe(
+      Effect.catchTag("ConnectionBlockedError", (refused) =>
+        Effect.gen(function* () {
+          const replace = auth.replaceBearerToken;
+          if (refused.reason !== "authentication" || !replace) return yield* refused;
+          // The session ended while this window was connected. One new one, asked for once.
+          const next = yield* replace(bearerToken.value);
+          if (Option.isNone(next) || next.value === bearerToken.value) return yield* refused;
+          return yield* authorize(next.value);
+        }),
+      ),
+    );
     return {
       prepared: {
         environmentId: authorized.environmentId,

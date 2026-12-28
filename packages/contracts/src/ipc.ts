@@ -1314,7 +1314,8 @@ export interface DesktopBridge {
   setOpenAtLogin?: (enabled: boolean) => Promise<DesktopOpenAtLoginState>;
   getLocalEnvironmentEnabled?: () => boolean;
   setLocalEnvironmentEnabled?: (enabled: boolean) => Promise<void>;
-  getLocalEnvironmentBearerToken: () => Promise<string>;
+  /** With `refused`, a token the server turned away: another one if that session ended. */
+  getLocalEnvironmentBearerToken: (refused?: string) => Promise<string>;
   getClientSettings: () => Promise<ClientSettings | null>;
   setClientSettings: (settings: ClientSettings) => Promise<void>;
   getConnectionCatalog?: () => Promise<string | null>;

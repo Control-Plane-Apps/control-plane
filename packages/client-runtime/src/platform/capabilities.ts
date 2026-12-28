@@ -53,6 +53,10 @@ export class PrimaryEnvironmentAuth extends Context.Service<
   PrimaryEnvironmentAuth,
   {
     readonly bearerToken: Effect.Effect<Option.Option<string>, ConnectionAttemptError>;
+    /** The token to use after the primary refused this one. The same one when there is no other. */
+    readonly replaceBearerToken?: (
+      refused: string,
+    ) => Effect.Effect<Option.Option<string>, ConnectionAttemptError>;
     /**
      * Whether the primary still accepts this browser's cookie. A browser cannot
      * see why a WebSocket upgrade was refused, so reconnects ask here first.

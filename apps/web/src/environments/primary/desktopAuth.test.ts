@@ -1,7 +1,7 @@
 import type { DesktopBridge } from "@cp/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "@effect/vitest";
 
-import { __resetDesktopPrimaryAuthForTests, readDesktopPrimaryBearerToken } from "./desktopAuth";
+import { readDesktopPrimaryBearerToken } from "./desktopAuth";
 
 describe("desktop primary auth", () => {
   beforeEach(() => {
@@ -12,19 +12,21 @@ describe("desktop primary auth", () => {
   });
 
   afterEach(() => {
-    __resetDesktopPrimaryAuthForTests();
     Reflect.deleteProperty(globalThis, "window");
   });
 
-  it("reuses the main-process bearer token across renderer requests", async () => {
-    const getLocalEnvironmentBearerToken = vi.fn().mockResolvedValue("desktop-bearer-token");
+  it("follows the main process to a new token", async () => {
+    const getLocalEnvironmentBearerToken = vi
+      .fn()
+      .mockResolvedValueOnce("made-up-first")
+      .mockResolvedValueOnce("made-up-second");
     window.desktopBridge = {
       getLocalEnvironmentBearerToken,
     } as unknown as DesktopBridge;
 
-    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("desktop-bearer-token");
-    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("desktop-bearer-token");
-    expect(getLocalEnvironmentBearerToken).toHaveBeenCalledTimes(1);
+    await expect(readDesktopPrimaryBearerToken()).resolves.toBe("made-up-first");
+    await expect(readDesktopPrimaryBearerToken("made-up-first")).resolves.toBe("made-up-second");
+    expect(getLocalEnvironmentBearerToken.mock.calls).toEqual([[undefined], ["made-up-first"]]);
   });
 
   it("does not require desktop auth in a browser", async () => {

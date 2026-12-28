@@ -181,6 +181,24 @@ describe("DesktopLocalEnvironmentAuth", () => {
     }).pipe(Effect.provide(layer));
   });
 
+  it.effect("gets one new session for everyone who asks at the same time", () => {
+    const { server, layer } = setup(false);
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      const ask = Effect.all(
+        Array.from({ length: 20 }, () => auth.getBearerToken),
+        {
+          concurrency: "unbounded",
+        },
+      );
+      assert.deepStrictEqual([...new Set(yield* ask)], ["made-up-session-1"]);
+      server.accepted = "";
+      yield* auth.recheckToken("made-up-session-1");
+      assert.deepStrictEqual([...new Set(yield* ask)], ["made-up-session-2"]);
+      assert.strictEqual(server.exchanges, 2);
+    }).pipe(Effect.provide(layer));
+  });
+
   it.effect("asks for a new startup credential when the first one is too old", () => {
     const { server, layer } = setup(true);
     server.credential = "gone";
