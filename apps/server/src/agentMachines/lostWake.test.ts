@@ -68,6 +68,8 @@ const setup = () => {
     meanwhile: Effect.void as Effect.Effect<unknown>,
     /** The message id that a lookup on the machine proves absent. */
     uncommitted: undefined as string | undefined,
+    /** How many lists of threads it still answers. */
+    lists: Number.POSITIVE_INFINITY,
   };
   /** As a real machine does through its command receipts: the same id runs once. */
   const run = ({ message }: Turn) => {
@@ -90,6 +92,8 @@ const setup = () => {
   };
   const machines = Layer.succeed(AgentMachines, {
     ...peer.service,
+    shell: (...args) =>
+      Effect.suspend(() => (link.lists-- > 0 ? peer.service.shell(...args) : Effect.fail(lost))),
     thread: (...args) =>
       peer.service
         .thread(...args)
@@ -186,6 +190,18 @@ type Harness = ReturnType<typeof setup>;
 
 const saved = Effect.gen(function* () {
   return Option.getOrThrow(yield* (yield* RemoteAgentStore).get("remote-1"));
+});
+/** The coordinator's turn that gives an instruction. */
+const turnAtHome = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
+    VALUES ('project-1','Acme','/tmp','[]','{"coordinatorThreadId":"coordinator"}',${TEST_NOW},${TEST_NOW})`;
+  yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
+    VALUES ('coordinator','project-1','Acme','{}',${TEST_NOW},${TEST_NOW})`;
+  yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
+    VALUES ('coordinator','turn-one','completed',${TEST_NOW},'[]')`;
+  yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
+    VALUES ('one','coordinator','turn-one','info','agent-instruction.claim','','{"target":"remote-1"}',${TEST_NOW})`;
 });
 const seed = (h: Harness, record = settledRecord(), thread = settledThread) =>
   Effect.gen(function* () {
@@ -342,15 +358,7 @@ describe("a machine that answers reads but never takes the message", () => {
 
   test("ends an instruction too, although each check proves it did not arrive", (h) =>
     Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      yield* sql`INSERT INTO projection_projects(project_id,title,workspace_root,scripts_json,assistant_json,created_at,updated_at)
-        VALUES ('project-1','Acme','/tmp','[]','{"coordinatorThreadId":"coordinator"}',${TEST_NOW},${TEST_NOW})`;
-      yield* sql`INSERT INTO projection_threads(thread_id,project_id,title,model_selection_json,created_at,updated_at)
-        VALUES ('coordinator','project-1','Acme','{}',${TEST_NOW},${TEST_NOW})`;
-      yield* sql`INSERT INTO projection_turns(thread_id,turn_id,state,requested_at,checkpoint_files_json)
-        VALUES ('coordinator','turn-one','completed',${TEST_NOW},'[]')`;
-      yield* sql`INSERT INTO projection_thread_activities(activity_id,thread_id,turn_id,tone,kind,summary,payload_json,created_at)
-        VALUES ('one','coordinator','turn-one','info','agent-instruction.claim','','{"target":"remote-1"}',${TEST_NOW})`;
+      yield* turnAtHome;
       yield* seed(h);
       const messageId = "cp-remote-send:remote-1:instruction-one";
       h.link.uncommitted = messageId;
@@ -360,6 +368,27 @@ describe("a machine that answers reads but never takes the message", () => {
       expect(new Set(h.asked)).toEqual(new Set([messageId]));
       expect(h.pushes()).toHaveLength(1);
       expect((yield* saved).queuedSends).toEqual([]);
+    }));
+
+  test("never says that nothing was sent after an attempt that left no trace", (h) =>
+    Effect.gen(function* () {
+      yield* turnAtHome;
+      yield* seed(h);
+      const messageId = "cp-remote-send:remote-1:instruction-one";
+      h.link.uncommitted = messageId;
+      h.link.start = () => "never arrives";
+      yield* send({ receiptId: "instruction-one" });
+      yield* poll(0.1);
+      expect((yield* saved).queuedSends).toMatchObject([{ messageId }]);
+      expect((yield* saved).queuedSends[0]!.baselineTurnId).toBeUndefined();
+      // From here on each poll gets its list, and the check before a send gets nothing.
+      for (let step = 0; step < 48; step++) {
+        h.link.lists = 1;
+        yield* poll(0.1);
+      }
+      expect(h.asked).toEqual([messageId]);
+      expect(h.pushes()).toEqual([expect.stringMatching(/may or may not have arrived/)]);
+      expect(h.pushes()[0]).not.toContain("not sent");
     }));
 
   test("a message that did arrive is recognised instead of reported as doubtful", (h) =>
