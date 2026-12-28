@@ -1274,24 +1274,48 @@ describe("OrchestrationEngine", () => {
           createdAt,
           agentLifecycle: linked,
         });
+        // Its manager's Stop relies on these refusals too: it does not read the thread list first.
+        yield* create("pinned-worker", ThreadId.make("manager"));
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("orphan-pin-worker"),
+          threadId: ThreadId.make("pinned-worker"),
+        });
+        const managed = { ...linked, oneOffOnly: true };
         for (const [id, guard] of [
           ["archived-worker", linked],
           ["worker", { ...linked, createdAt: "2000-01-01T00:00:00.000Z" }],
+          ["pinned-worker", managed],
+          ["coordinator", managed],
+          ["archived-worker", managed],
+          ["worker", { ...managed, createdAt: "2000-01-01T00:00:00.000Z" }],
+          ["worker", { ...managed, projectId: ProjectId.make("another-project") }],
+          ["never-created", managed],
         ] as const)
-          expect(
-            yield* engine
-              .dispatch({
-                type: "thread.session.stop",
-                commandId: CommandId.make("cp-remote-session-stop:" + id + guard.createdAt),
-                threadId: ThreadId.make(id),
-                createdAt,
-                agentLifecycle: guard,
-              })
-              .pipe(Effect.flip),
-          ).toMatchObject({
-            _tag: "OrchestrationCommandInvariantError",
-            detail: "The agent or its management authority changed before dispatch.",
-          });
+          for (const type of ["thread.turn.interrupt", "thread.session.stop"] as const)
+            expect(
+              yield* engine
+                .dispatch({
+                  type,
+                  commandId: CommandId.make(
+                    [
+                      "cp-remote",
+                      type,
+                      id,
+                      guard.oneOffOnly,
+                      guard.createdAt,
+                      guard.projectId,
+                    ].join(":"),
+                  ),
+                  threadId: ThreadId.make(id),
+                  createdAt,
+                  agentLifecycle: guard,
+                })
+                .pipe(Effect.flip),
+            ).toMatchObject({
+              _tag: "OrchestrationCommandInvariantError",
+              detail: "The agent or its management authority changed before dispatch.",
+            });
       }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 
