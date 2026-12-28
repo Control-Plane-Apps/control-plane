@@ -30,6 +30,7 @@ import { PeerError } from "../agentMachines/AgentMachineClient.ts";
 import { AgentMachines, type AgentMachinesShape } from "../agentMachines/AgentMachines.ts";
 import { makeRemoteAgentBridge } from "../agentMachines/RemoteAgentBridge.ts";
 import { RemoteAgents, RemoteAgentsLive } from "../agentMachines/RemoteAgents.ts";
+import { failedSendId } from "../orchestration/resultHandover.ts";
 import { RemoteAgentStore, RemoteAgentStoreLive } from "../agentMachines/RemoteAgentStore.ts";
 import { verifiedRemoteManager } from "../agentMachines/remoteManager.ts";
 import {
@@ -184,7 +185,7 @@ const connect = Effect.fn("connect")(function* (
   const peerEngine = Context.get(peer, OrchestrationEngineService);
   const peerQuery = Context.get(peer, ProjectionSnapshotQuery);
   // Both command queues and projections are real. Simulate the link and its capability check.
-  const capabilities = { remoteManagerV1: true, returnLink: true };
+  const capabilities = { remoteManagerV1: true, returnLink: true, shellExtras: true };
   const dispatched: string[] = [];
   const refusals: PeerError[] = [];
   // Runs once on the peer, after the home's checks and before the peer admits the next turn.
@@ -194,8 +195,10 @@ const connect = Effect.fn("connect")(function* (
   // "old" is a machine from before archived threads could be read. "missing" answers without the
   // threads in `hidden`, for example while its Project moves.
   const silent: {
-    read?: "manager" | "worker" | "history" | "home" | "answer" | "old" | "missing";
+    read?: "manager" | "worker" | "history" | "home" | "answer" | "peer answer" | "old" | "missing";
     hidden?: ThreadId;
+    /** A thread whose session and latest turn are gone, as after a reset. */
+    reset?: ThreadId;
     shells: number;
   } = {
     shells: 0,
@@ -212,11 +215,28 @@ const connect = Effect.fn("connect")(function* (
           ? Effect.fail(timeout)
           : peerQuery.getShellSnapshot().pipe(
               Effect.orDie,
+              // An older machine sends only the original snapshot fields.
+              Effect.map((shell) =>
+                capabilities.shellExtras
+                  ? shell
+                  : {
+                      snapshotSequence: shell.snapshotSequence,
+                      projects: shell.projects,
+                      threads: shell.threads,
+                      updatedAt: shell.updatedAt,
+                    },
+              ),
               Effect.map((shell) =>
                 silent.read === "missing"
                   ? { ...shell, threads: shell.threads.filter((t) => t.id !== silent.hidden) }
                   : shell,
               ),
+              Effect.map((shell) => ({
+                ...shell,
+                threads: shell.threads.map((t) =>
+                  t.id === silent.reset ? { ...t, session: null, latestTurn: null } : t,
+                ),
+              })),
             ),
       ),
     thread: (_machine, threadId, turnLimit, beforeCursor, _decision, includeArchived) =>
@@ -282,25 +302,28 @@ const connect = Effect.fn("connect")(function* (
             ),
           );
         }
-        yield* peerEngine.dispatch(decoded, manager ? { remoteManager: manager } : {}).pipe(
-          // The home's authority never crosses the link. Both servers share this process.
-          Effect.updateContext((context: Context.Context<never>) =>
-            Context.omit(PlacedManagerAuthority)(
-              context as Context.Context<PlacedManagerAuthority>,
+        const accepted = yield* peerEngine
+          .dispatch(decoded, manager ? { remoteManager: manager } : {})
+          .pipe(
+            // The home's authority never crosses the link. Both servers share this process.
+            Effect.updateContext((context: Context.Context<never>) =>
+              Context.omit(PlacedManagerAuthority)(
+                context as Context.Context<PlacedManagerAuthority>,
+              ),
             ),
-          ),
-          // The peer answers a deferral as one that committed nothing.
-          Effect.catchTag("AgentCapacityDeferred", (error) =>
-            Effect.fail(new PeerError({ kind: "deferred", detail: error.detail })),
-          ),
-          Effect.catchIf((error) => error._tag !== "PeerError", Effect.die),
-        );
+            // The peer answers a deferral as one that committed nothing.
+            Effect.catchTag("AgentCapacityDeferred", (error) =>
+              Effect.fail(new PeerError({ kind: "deferred", detail: error.detail })),
+            ),
+            Effect.catchIf((error) => error._tag !== "PeerError", Effect.die),
+          );
         if (race.loseReply && command.type === "thread.turn.start") {
           race.loseReply = false;
           // Nothing else gets through until the test brings the link back.
           silent.read = "manager";
           return yield* timeout;
         }
+        return accepted;
       }),
   };
   const remote = yield* Layer.build(
@@ -349,14 +372,19 @@ const connect = Effect.fn("connect")(function* (
           ),
         );
         // The home finished the request, but its answer never came back.
-        if (silent.read === "answer")
+        const { action } = input as { action?: string };
+        if (silent.read === "answer" || (silent.read === "peer answer" && action === "answer"))
           return yield* new ReachError({
             kind: "offline",
             machineId: machine.id,
             machineLabel: machine.label,
             detail: `The connection to ${machine.label} dropped before it answered. It is unknown whether the message arrived.`,
           });
-        return yield* Schema.decodeUnknownEffect(result)(response).pipe(Effect.orDie);
+        // A home from before answers between agents does not list them.
+        const { answers: _, ...older } = response as Record<string, unknown>;
+        return yield* Schema.decodeUnknownEffect(result)(
+          silent.read === "old" ? older : response,
+        ).pipe(Effect.orDie);
       }),
   };
   const destination = yield* Layer.build(
@@ -2144,6 +2172,538 @@ for (const asked of ["coordinator", "manager"] as const)
       }),
     ),
   );
+
+/** `asker` asks `asked`, which asks back. `asker` is then in the turn that reads that. */
+const askBack = Effect.fnUntraced(function* (
+  team: Effect.Success<ReturnType<typeof makeTeam>>,
+  link: Link,
+  on: { readonly asker: Side; readonly asked: Side },
+) {
+  const place = Effect.fnUntraced(function* (title: string, side: Side) {
+    const { threadId } = yield* link.home(
+      team.owner.create({ title, message: title, machine: side === "peer" ? "peer" : "local" }),
+    );
+    team.place(threadId, side);
+    yield* team.begin(threadId, title);
+    yield* team.finish(threadId, title, "Ready");
+    yield* team.poll;
+    const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      side === "peer" ? link.destination(effect) : link.home(effect);
+    const tools = yield* run(toolsFor(side, threadId));
+    const message = (to: ThreadId, text: string) =>
+      run(tools.message({ to, message: text, notifyCoordinator: false }));
+    return { threadId, message };
+  });
+  const asker = yield* place("Asker", on.asker);
+  const asked = yield* place("Asked", on.asked);
+  yield* team.finish(coordinator, "plan", "Planned");
+  yield* team.human(asker.threadId, "Go on");
+  yield* team.begin(asker.threadId, "ask");
+  yield* asker.message(asked.threadId, "Can you take the review?");
+  yield* team.finish(asker.threadId, "ask", "Asked");
+  yield* team.poll;
+  yield* team.begin(asked.threadId, "ask-back");
+  yield* asked.message(asker.threadId, "Which branch should I review?");
+  // The final message goes back on its own when the asker is on the home machine.
+  yield* team.finish(asked.threadId, "ask-back", "Asked back");
+  yield* team.poll;
+  yield* team.begin(asker.threadId, "answer");
+  return { asker, asked };
+});
+
+for (const on of [
+  { asker: "peer", asked: "peer" },
+  { asker: "home", asked: "peer" },
+] as const)
+  it.effect(`a peer's question gets one answer (${on.asker} answers ${on.asked})`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const { asker, asked } = yield* askBack(team, link, on);
+        const answer = asker.message(asked.threadId, "The release branch. Fine?");
+        if (on.asker === "peer") {
+          // The home delivers it, but its reply is lost.
+          link.silent.read = "peer answer";
+          expect(yield* outcome(answer)).toContain("unknown whether the message arrived");
+          delete link.silent.read;
+          expect(yield* answer).toMatchObject({ answer: true, duplicate: true });
+        } else expect(yield* answer).toMatchObject({ answer: true, duplicate: false });
+        expect(yield* answer).toMatchObject({ answer: true, duplicate: true });
+        expect(yield* outcome(asker.message(asked.threadId, "No, main."))).toContain(
+          "already answered",
+        );
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked.threadId, "The release branch. Fine?")).toBe(1);
+        expect(yield* team.received(asked.threadId, "No, main.")).toBe(0);
+        expect(
+          yield* team.received(asked.threadId, 'to your message "Which branch should I review?"'),
+        ).toBe(1);
+        const before = yield* team.received(asker.threadId, "");
+        yield* team.begin(asked.threadId, "read");
+        expect(yield* outcome(asked.message(asker.threadId, "Yes. And now?"))).toContain(
+          "an answer cannot be answered",
+        );
+        // Not even the final message of that turn goes back.
+        yield* team.finish(asked.threadId, "read", "Noted, thanks.");
+        yield* team.poll;
+        expect(yield* team.received(asker.threadId, "")).toBe(before);
+      }),
+    ),
+  );
+
+for (const asker of ["peer", "home"] as const)
+  for (const second of ["The release branch.", "No, main."])
+    it.effect(`a refused answer can be sent again (${asker} sends "${second}")`, () =>
+      withTeam({ manager: "home", worker: "home" }, (team, link) =>
+        Effect.gen(function* () {
+          const pair = yield* askBack(team, link, { asker, asked: "peer" });
+          const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+          link.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted." }));
+          const refused = yield* outcome(answer("The release branch."));
+          expect(link.refusals).toEqual([]);
+          expect(refused).toContain("Not accepted.");
+          expect(refused).toContain("send your answer again");
+          if (asker === "peer") {
+            // The next attempt arrives, but the sender never hears so.
+            link.silent.read = "peer answer";
+            expect(yield* outcome(answer(second))).toContain("unknown whether the message arrived");
+            delete link.silent.read;
+            expect(yield* answer(second)).toMatchObject({ answer: true, duplicate: true });
+          } else expect(yield* answer(second)).toMatchObject({ answer: true, duplicate: false });
+          expect(yield* answer(second)).toMatchObject({ answer: true, duplicate: true });
+          expect(yield* outcome(answer("Neither."))).toContain("already answered");
+          yield* team.poll;
+          yield* team.poll;
+          expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(1);
+          expect(yield* team.received(pair.asked.threadId, second)).toBe(1);
+        }),
+      ),
+    );
+
+for (const asker of ["peer", "home"] as const) {
+  /** The answer goes out, but the one who sent it cannot tell whether it arrived. */
+  const unconfirmed = <A, E, R>(link: Link, answer: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      if (asker === "peer") link.silent.read = "peer answer";
+      else link.refusals.push(new PeerError({ kind: "rejected", detail: "No reply." }));
+      const failed = yield* answer;
+      expect(link.refusals).toEqual([]);
+      delete link.silent.read;
+      return failed;
+    });
+
+  type Pair = Effect.Success<ReturnType<typeof askBack>>;
+  /** The home's own record of the answer is gone, as after a new instruction to the recipient. */
+  const forget = ({ asked }: Pair) =>
+    Effect.gen(function* () {
+      const records = yield* RemoteAgentStore;
+      yield* records.update(asked.threadId, (record) => ({
+        ...record,
+        peerReceipts: [],
+        queuedSends: [],
+      }));
+    });
+
+  /** The linked machine accepted the answer and has not run it. The home knows nothing of it. */
+  const repeatUnread = Effect.fnUntraced(function* (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+  ) {
+    const pair = yield* askBack(team, link, { asker, asked: "peer" });
+    const asked = pair.asked.threadId;
+    const answer = pair.asker.message(asked, "The release branch.");
+    yield* unconfirmed(link, outcome(answer));
+    yield* team.poll;
+    yield* team.poll;
+    expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+    yield* forget(pair);
+    const records = yield* RemoteAgentStore;
+    yield* records.update(asked, (record) => ({ ...record, inFlight: null }));
+    return { answer, asked };
+  });
+
+  const instruct = Effect.fnUntraced(function* (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+    asked: ThreadId,
+  ) {
+    yield* team.human(coordinator, "Send the next task");
+    yield* team.begin(coordinator, "instruct");
+    yield* link.home(team.owner.send({ threadId: asked, message: "Now the changelog" }));
+    yield* team.finish(coordinator, "instruct", "Sent");
+  });
+
+  /** The coordinator's next instruction reaches `asked`, so nothing before it blocks the queue. */
+  const expectNextInstruction = (
+    team: Effect.Success<ReturnType<typeof makeTeam>>,
+    link: Link,
+    asked: ThreadId,
+    message = "Now the changelog",
+  ) =>
+    Effect.gen(function* () {
+      yield* team.human(coordinator, `Send: ${message}`);
+      yield* team.begin(coordinator, message);
+      yield* link.home(team.owner.send({ threadId: asked, message }));
+      yield* team.finish(coordinator, message, "Sent");
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(asked, message)).toBe(1);
+    });
+
+  it.effect(`other text is refused with the answer that did arrive (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+        yield* unconfirmed(link, outcome(answer("The release branch.")));
+        const other = yield* outcome(answer("No, main."));
+        expect(other).toContain("already answered");
+        expect(other).toContain('was accepted: "The release branch."');
+        expect(yield* answer("The release branch.")).toMatchObject({
+          answer: true,
+          duplicate: true,
+        });
+        expect(yield* outcome(answer("No, main."))).toContain("already answered");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(pair.asked.threadId, "The release branch.")).toBe(1);
+        expect(yield* team.received(pair.asked.threadId, "No, main.")).toBe(0);
+      }),
+    ),
+  );
+
+  it.effect(`an answer nobody can find stays unconfirmed (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+        const expectUnconfirmed = (refused: string) => {
+          expect(refused).toContain("may have arrived");
+          expect(refused).toContain("send exactly this text again:\n\nThe release branch.");
+        };
+        yield* unconfirmed(link, outcome(answer("The release branch.")));
+        yield* team.poll;
+        yield* team.poll;
+        yield* team.begin(pair.asked.threadId, "read");
+        yield* team.finish(pair.asked.threadId, "read", "Noted");
+        yield* team.poll;
+        yield* forget(pair);
+        if (asker === "peer") {
+          link.silent.read = "peer answer";
+          expectUnconfirmed(yield* outcome(answer("No, main.")));
+          delete link.silent.read;
+        }
+        expectUnconfirmed(yield* outcome(answer("No, main.")));
+        expectUnconfirmed(yield* outcome(answer("No, main.")));
+        yield* answer("The release branch.");
+        expect(yield* outcome(answer("No, main."))).toContain("already answered");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(pair.asked.threadId, "The release branch.")).toBe(1);
+        expect(yield* team.received(pair.asked.threadId, "No, main.")).toBe(0);
+      }),
+    ),
+  );
+
+  for (const end of ["settle", "Stop"] as const)
+    for (const arrived of [true, false])
+      it.effect(
+        `a refusal after a ${end} claims only what is known (${asker} answers, ${arrived ? "an earlier try arrived" : "first try"})`,
+        () =>
+          withTeam({ manager: "home", worker: "home" }, (team, link) =>
+            Effect.gen(function* () {
+              const pair = yield* askBack(team, link, { asker, asked: "peer" });
+              const answer = pair.asker.message(pair.asked.threadId, "The release branch.");
+              if (arrived) {
+                yield* unconfirmed(link, outcome(answer));
+                yield* team.poll;
+                yield* team.poll;
+                yield* team.begin(pair.asked.threadId, "read");
+                yield* team.finish(pair.asked.threadId, "read", "Noted");
+                yield* team.poll;
+                yield* forget(pair);
+              }
+              if (end === "settle") yield* team.settle(pair.asked.threadId);
+              else yield* link.home(team.owner.stop(pair.asked.threadId));
+              const refused = yield* outcome(answer);
+              if (arrived) {
+                expect(refused).toContain("An earlier try may have arrived");
+                expect(refused).not.toContain("did not use up");
+              } else expect(refused).toContain("did not use up your one answer");
+              expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(
+                arrived ? 1 : 0,
+              );
+            }),
+          ),
+      );
+
+  for (const arrived of [true, false])
+    it.effect(
+      `an answer the home gave up on goes again once (${asker} answers, ${arrived ? "had" : "had not"} arrived)`,
+      () =>
+        withTeam({ manager: "home", worker: "home" }, (team, link) =>
+          Effect.gen(function* () {
+            const records = yield* RemoteAgentStore;
+            const engine = yield* OrchestrationEngineService;
+            const pair = yield* askBack(team, link, { asker, asked: "peer" });
+            const asked = pair.asked.threadId;
+            const answer = (text: string) => pair.asker.message(asked, text);
+            yield* team.human(asked, "Own work");
+            yield* team.begin(asked, "own");
+            expect(yield* answer("The release branch.")).toMatchObject({ queued: true });
+            const { messageId } = Option.getOrThrow(yield* records.get(asked)).queuedSends[0]!;
+            if (arrived) {
+              yield* team.finish(asked, "own", "Done");
+              yield* team.poll;
+              yield* team.begin(asked, "read");
+              yield* team.finish(asked, "read", "Noted");
+              yield* team.poll;
+            } else {
+              yield* records.update(asked, (record) => ({
+                ...record,
+                queuedSends: record.queuedSends.map((send) => ({ ...send, superseded: true })),
+              }));
+              // Nothing follows while it leaves the queue.
+              expect(yield* outcome(answer("The release branch."))).toContain("taken out");
+              expect(yield* outcome(answer("No, main."))).toContain("taken out");
+            }
+            const id = failedSendId(messageId);
+            yield* engine.dispatch({
+              type: "thread.activity.append",
+              commandId: CommandId.make(id),
+              threadId: coordinator,
+              createdAt: TEST_NOW,
+              activity: {
+                id: EventId.make(id),
+                kind: "agent-send.failed",
+                tone: "info",
+                summary: "Queued message could not be delivered",
+                payload: { messageId },
+                turnId: null,
+                createdAt: TEST_NOW,
+              },
+            });
+            yield* forget(pair);
+            expect(yield* outcome(answer("No, main."))).toContain("may have arrived");
+            expect(yield* answer("The release branch.")).toMatchObject({ duplicate: false });
+            expect(yield* answer("The release branch.")).toMatchObject({ duplicate: true });
+            expect(yield* outcome(answer("No, main."))).toContain("already answered");
+            if (!arrived) yield* team.finish(asked, "own", "Done");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+            expect(yield* team.received(asked, "The release branch.")).toBe(1);
+            if (!arrived) {
+              yield* team.begin(asked, "read");
+              yield* team.finish(asked, "read", "Noted");
+              yield* team.poll;
+            }
+            yield* expectNextInstruction(team, link, asked);
+          }),
+        ),
+    );
+
+  it.effect(`an answer whose turn starts late is not cut off (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const records = yield* RemoteAgentStore;
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const asked = pair.asked.threadId;
+        yield* pair.asker.message(asked, "The release branch.");
+        yield* team.human(coordinator, "Send the next task");
+        yield* team.begin(coordinator, "next");
+        yield* link.home(team.owner.send({ threadId: asked, message: "Now the changelog" }));
+        for (let minute = 0; minute < 60; minute += 5) {
+          yield* TestClock.adjust("5 minutes");
+          yield* team.poll;
+        }
+        expect(Option.getOrThrow(yield* records.get(asked)).inFlight).toMatchObject({
+          noResult: true,
+        });
+        expect(yield* team.received(asked, "Now the changelog")).toBe(0);
+        yield* team.begin(asked, "read");
+        yield* team.finish(asked, "read", "Noted");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+        expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+      }),
+    ),
+  );
+
+  for (const machine of ["current", "older"] as const)
+    it.effect(
+      `a repeat of an answer that was read holds nothing back (${asker} answers, ${machine} machine)`,
+      () =>
+        withTeam({ manager: "home", worker: "home" }, (team, link) =>
+          Effect.gen(function* () {
+            link.capabilities.shellExtras = machine === "current";
+            const pair = yield* askBack(team, link, { asker, asked: "peer" });
+            const asked = pair.asked.threadId;
+            const answer = pair.asker.message(asked, "The release branch.");
+            yield* unconfirmed(link, outcome(answer));
+            yield* team.poll;
+            yield* team.poll;
+            yield* team.begin(asked, "read");
+            yield* team.finish(asked, "read", "Noted");
+            yield* team.poll;
+            // A new instruction clears the home's record of the answer.
+            yield* expectNextInstruction(team, link, asked);
+            yield* team.begin(asked, "next");
+            yield* team.finish(asked, "next", "Done");
+            yield* team.poll;
+            yield* answer;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+            yield* expectNextInstruction(team, link, asked, "And the notes");
+          }),
+        ),
+    );
+
+  for (const machine of ["current", "older"] as const)
+    it.effect(
+      `an instruction after a repeated answer gets its own result (${asker} answers, ${machine} machine)`,
+      () =>
+        withTeam({ manager: "home", worker: "home" }, (team, link) =>
+          Effect.gen(function* () {
+            link.capabilities.shellExtras = machine === "current";
+            const { answer, asked } = yield* repeatUnread(team, link);
+            yield* answer;
+            yield* team.poll;
+            yield* instruct(team, link, asked);
+            yield* team.poll;
+            // The machine accepted the answer, but its turn has not started.
+            expect(yield* team.received(asked, "Now the changelog")).toBe(0);
+            yield* team.begin(asked, "read");
+            yield* team.finish(asked, "read", "Noted");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+            yield* team.begin(asked, "next");
+            yield* team.finish(asked, "next", "Changelog written");
+            yield* team.poll;
+            yield* team.poll;
+            expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+            expect(yield* team.received(coordinator, "Noted")).toBe(0);
+            expect(yield* team.received(coordinator, "Changelog written")).toBe(1);
+          }),
+        ),
+    );
+
+  it.effect(`an answer with a lost reply is not taken for the next result (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const asked = pair.asked.threadId;
+        link.race.loseReply = true;
+        yield* outcome(pair.asker.message(asked, "The release branch."));
+        expect(link.race.loseReply).toBe(false);
+        delete link.silent.read;
+        yield* instruct(team, link, asked);
+        // The queue sends the answer again by itself before its turn starts.
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Now the changelog")).toBe(0);
+        yield* team.begin(asked, "read");
+        yield* team.finish(asked, "read", "Noted");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+        yield* team.begin(asked, "next");
+        yield* team.finish(asked, "next", "Did it");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+        expect(yield* team.received(coordinator, "Noted")).toBe(0);
+        expect(yield* team.received(coordinator, "Did it")).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(`a repeated answer to a reset agent holds nothing back (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const { answer, asked } = yield* repeatUnread(team, link);
+        yield* team.begin(asked, "read");
+        yield* team.finish(asked, "read", "Noted");
+        link.silent.reset = asked;
+        yield* answer;
+        yield* team.poll;
+        yield* instruct(team, link, asked);
+        yield* TestClock.adjust("3 minutes");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(asked, "Answer from agent")).toBe(1);
+        expect(yield* team.received(asked, "Now the changelog")).toBe(1);
+      }),
+    ),
+  );
+}
+
+for (const asker of ["peer", "home"] as const)
+  it.effect(`an answer refused after it waited can be sent again (${asker} answers)`, () =>
+    withTeam({ manager: "home", worker: "home" }, (team, link) =>
+      Effect.gen(function* () {
+        const pair = yield* askBack(team, link, { asker, asked: "peer" });
+        const answer = (text: string) => pair.asker.message(pair.asked.threadId, text);
+        yield* team.human(pair.asked.threadId, "Own work");
+        yield* team.begin(pair.asked.threadId, "own");
+        expect(yield* answer("The release branch.")).toMatchObject({ queued: true });
+        yield* team.finish(pair.asked.threadId, "own", "Done");
+        link.refusals.push(new PeerError({ kind: "turn-refused", detail: "Not accepted." }));
+        yield* team.poll;
+        expect(link.refusals).toEqual([]);
+        expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(0);
+        // The sender had recorded the first one as sent.
+        expect(yield* answer("No, main.")).toMatchObject({ answer: true, duplicate: false });
+        expect(yield* answer("No, main.")).toMatchObject({ answer: true, duplicate: true });
+        expect(yield* outcome(answer("The release branch."))).toContain("already answered");
+        yield* team.poll;
+        yield* team.poll;
+        expect(yield* team.received(pair.asked.threadId, "Answer from agent")).toBe(1);
+        expect(yield* team.received(pair.asked.threadId, "No, main.")).toBe(1);
+      }),
+    ),
+  );
+
+it.effect("a linked agent answers a home agent's question with its final message, once", () =>
+  withTeam({ manager: "home", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      const { asker, asked } = yield* askBack(team, link, { asker: "peer", asked: "home" });
+      expect(yield* outcome(asker.message(asked.threadId, "The release branch."))).toContain(
+        "Put your answer there. Nothing was sent now.",
+      );
+      yield* team.finish(asker.threadId, "answer", "The release branch.");
+      yield* team.poll;
+      yield* team.poll;
+      expect(yield* team.received(asked.threadId, "The release branch.")).toBe(1);
+      const before = yield* team.received(asker.threadId, "");
+      yield* team.begin(asked.threadId, "read");
+      yield* outcome(asked.message(asker.threadId, "And now?"));
+      yield* team.poll;
+      expect(yield* team.received(asker.threadId, "")).toBe(before);
+    }),
+  ),
+);
+
+it.effect("an older home refuses an answer clearly and delivers nothing", () =>
+  withTeam({ manager: "home", worker: "home" }, (team, link) =>
+    Effect.gen(function* () {
+      const { asker, asked } = yield* askBack(team, link, { asker: "peer", asked: "peer" });
+      link.silent.read = "old";
+      const refused = yield* outcome(asker.message(asked.threadId, "The release branch."));
+      expect(refused).toContain("Update Control Plane on Home");
+      expect(refused).toContain("Nothing was sent");
+      yield* team.poll;
+      expect(yield* team.received(asked.threadId, "The release branch.")).toBe(0);
+      // Once the home is updated, the same answer goes out.
+      delete link.silent.read;
+      yield* asker.message(asked.threadId, "The release branch.");
+      yield* team.poll;
+      expect(yield* team.received(asked.threadId, "The release branch.")).toBe(1);
+    }),
+  ),
+);
 
 for (const on of [
   { manager: "home", worker: "peer" },

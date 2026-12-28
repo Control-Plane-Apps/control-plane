@@ -622,7 +622,7 @@ export const dispatchPeerCommand = (
           const request = { headers: bearer(token), payload: command } as Parameters<
             typeof client.orchestration.dispatch
           >[0];
-          yield* (
+          const { sequence } = yield* (
             estimate && firstTurn
               ? client.orchestration.estimatedAgentStart({
                   headers: bearer(token),
@@ -653,6 +653,7 @@ export const dispatchPeerCommand = (
               ),
             ),
           );
+          return { sequence };
         }),
         command.type === "thread.turn.start" ? TURN_DISPATCH_TIMEOUT : PEER_REQUEST_TIMEOUT,
       )

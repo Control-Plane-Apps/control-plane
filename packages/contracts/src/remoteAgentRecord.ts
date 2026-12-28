@@ -34,6 +34,8 @@ export const RemoteAgentRequest = Schema.Struct({
   ),
   /** The peer thread's latest turn before the send, so its own turn can be told apart. */
   baselineTurnId: Schema.NullOr(Schema.String),
+  /** The peer already had this message, so its turn may have ended before `baselineTurnId`. */
+  repeated: Schema.optionalKey(Schema.Literal(true)),
   /** A stop cut the request off: its result is not pushed. */
   suppressed: Schema.Boolean,
 });

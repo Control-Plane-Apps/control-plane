@@ -190,7 +190,8 @@ export interface AgentMachinesShape {
     manager?: RemoteManagerIdentity,
     /** With a first turn: create the thread and start the turn under one peer launch check. */
     bundledCreate?: PeerCommand,
-  ) => Effect.Effect<void, PeerError>;
+    /** `sequence` is the original one when the peer already had this command. */
+  ) => Effect.Effect<{ readonly sequence: number } | void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
   readonly isReachable: (machineId: string) => Effect.Effect<boolean>;

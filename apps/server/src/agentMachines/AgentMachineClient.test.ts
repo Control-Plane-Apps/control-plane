@@ -641,6 +641,27 @@ describe("dispatchPeerCommand", () => {
       }),
   );
 
+  it.effect("returns the sequence the peer answered a turn with", () => {
+    const peer = fakePeer(() => ({ status: 200, body: { sequence: 7 } }));
+    return Effect.gen(function* () {
+      const sent = yield* dispatchPeerCommand(BASE_URL, "token", {
+        type: "thread.turn.start",
+        commandId: CommandId.make("answer"),
+        threadId: ThreadId.make("agent"),
+        message: {
+          messageId: MessageId.make("answer"),
+          role: "user",
+          text: "Yes",
+          attachments: [],
+        },
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        createdAt: "2026-09-29T12:00:00.000Z",
+      });
+      expect(sent).toEqual({ sequence: 7 });
+    }).pipe(Effect.provide(peer.layer));
+  });
+
   it.effect("never retries a manager create as an ordinary create on an older peer", () => {
     const peer = fakePeer(() => ({ status: 404, body: {} }));
     const manager = {
