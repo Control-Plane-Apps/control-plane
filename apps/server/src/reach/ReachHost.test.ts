@@ -10,6 +10,7 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  findGlobalAssistantProject,
   EventId,
   ProjectId,
   ProviderInstanceId,
@@ -50,6 +51,13 @@ import { OrchestrationEngineLive } from "../orchestration/Layers/OrchestrationEn
 import { OrchestrationProjectionPipelineLive } from "../orchestration/Layers/ProjectionPipeline.ts";
 import { OrchestrationProjectionSnapshotQueryLive } from "../orchestration/Layers/ProjectionSnapshotQuery.ts";
 import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { PersistenceSqlError } from "../persistence/Errors.ts";
+import {
+  isReachableProject,
+  overviewProjectsOf,
+  overviewWorkspacesOf,
+} from "../mcp/toolkits/assistant/handlers.ts";
 import * as ThreadBackgroundLiveness from "../orchestration/ThreadBackgroundLiveness.ts";
 import * as ThreadPlanProgress from "../orchestration/ThreadPlanProgress.ts";
 import { OrchestrationCommandReceiptRepositoryLive } from "../persistence/Layers/OrchestrationCommandReceipts.ts";
@@ -1889,6 +1897,480 @@ describe("ReachHost", () => {
         const result = yield* call("memory.sync", { bundle: "AAAA" }, MemorySyncResult);
         expect(result).toEqual({ ok: false, error: "This machine has no Memory Ledger." });
       }),
+    ),
+  );
+});
+
+const toWire = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+/** Strings close to an id that must not find it, including every kind of outer space. */
+const nearIds = (id: string) => [
+  ...[" ", "\t", "\n", "\r\n", "\u00a0", "\u2003", "\u2028", "\u3000", "\ufeff"].flatMap(
+    (space) => [`${space}${id}`, `${id}${space}`],
+  ),
+  "",
+  " ",
+  "\ufeff",
+  id.toUpperCase(),
+  `${id}\u0000`,
+  `${id}\u200b`,
+  `${id}\u0301`,
+  `${id}\ud800`,
+];
+
+/**
+ * More Projects and threads around `seed(true)`: settled, archived, deleted and missing ones,
+ * old copies of the Assistant, and more plain threads than the overview lists.
+ */
+const seedMixed = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const at = (minute: number) => `2026-11-21T10:${String(minute).padStart(2, "0")}:00.000Z`;
+  const project = (id: string, createdAt: string, assistant: object | null, deleted = false) =>
+    sql`INSERT INTO projection_projects
+      (project_id, title, workspace_root, scripts_json, assistant_json, created_at, updated_at, deleted_at)
+      VALUES (${id}, ${`Title ${id}`}, ${`/tmp/${id}`}, '[]',
+        ${assistant === null ? null : toWire(assistant)}, ${createdAt}, ${createdAt},
+        ${deleted ? AT : null})`;
+  const thread = (
+    id: string,
+    projectId: string,
+    state: "live" | "settled" | "archived" | "deleted" = "live",
+    title = `Title ${id}`,
+    updatedAt = at(0),
+  ) =>
+    sql`INSERT INTO projection_threads
+      (thread_id, project_id, title, model_selection_json, runtime_mode, interaction_mode,
+       created_at, updated_at, settled_at, settled_override, archived_at, deleted_at)
+      VALUES (${id}, ${projectId}, ${title}, '{"instanceId":"codex","model":"gpt-5.4"}',
+        'full-access', 'default', ${at(0)}, ${updatedAt}, ${state === "settled" ? AT : null},
+        ${state === "settled" ? "settled" : null}, ${state === "archived" ? AT : null},
+        ${state === "deleted" ? AT : null})`;
+  // Older than the live Assistant, so a read that forgets either filter finds these first.
+  const older = "2026-01-01T00:00:00.000Z";
+  const global = { scope: "global", coordinatorThreadId: "old-assistant" };
+  yield* project("old-deleted-home", older, global, true);
+  yield* project("old-archived-home", older, { ...global, archivedAt: AT });
+  yield* thread("old-assistant", "old-deleted-home");
+  for (const state of ["live", "settled", "archived", "deleted"] as const) {
+    yield* project(`p-${state}`, at(1), { coordinatorThreadId: `coord-${state}` });
+    yield* thread(`coord-${state}`, `p-${state}`, state);
+    yield* thread(`agent-${state}`, ACME, state);
+    yield* thread(`plain-${state}`, "workspace", state, "Same title", at(59));
+  }
+  yield* project("p-missing", at(1), { coordinatorThreadId: "coord-missing" });
+  yield* project("marker-archived", at(1), {
+    coordinatorThreadId: "coord-live",
+    archivedAt: AT,
+  });
+  yield* project("marker-retired", at(1), { coordinatorThreadId: "coord-live", retiredAt: AT });
+  yield* project("row-deleted", at(1), { coordinatorThreadId: "coord-live" }, true);
+  yield* project("workspace", at(2), null);
+  yield* project("a-workspace", at(3), null);
+  yield* project("deleted-workspace", at(3), null, true);
+  yield* thread("a-plain", "a-workspace", "live", "same TITLE", at(59));
+  yield* thread("orphan", "deleted-workspace", "live", "Same title", at(59));
+  for (let index = 0; index < 25; index += 1)
+    yield* thread(`many-${index}`, "workspace", "live", `Many ${index}`, at(index % 7));
+  // The last agent belongs to another Project, so it gets no title on this board.
+  const agents = ["live", "settled", "archived", "deleted", "missing"].map(
+    (name) => `agent-${name}`,
+  );
+  const statuses = [
+    { id: "row", state: "working", agents: [ACME_COORD, ...agents, "coord-settled"] },
+    { id: "second", state: "queued", agents: ["agent-settled"] },
+  ].map((row) => ({ ...row, title: row.id, summary: "Made up", updatedAt: AT }));
+  yield* sql`UPDATE projection_projects
+    SET assistant_json = json_set(assistant_json, '$.statuses', json(${toWire(statuses)}))
+    WHERE project_id = ${ACME}`;
+  // The list trims titles, and SQLite stores a lone surrogate as U+FFFD.
+  yield* sql`UPDATE projection_threads SET title = ' ' || title || ' '
+    WHERE thread_id IN ('coord-live', 'coord-settled', 'agent-settled')`;
+  yield* project("acme\ufffd", at(1), { coordinatorThreadId: "coord-live\ufffd" });
+  yield* thread("coord-live\ufffd", "acme\ufffd");
+});
+
+/** The answer exactly as it goes on the wire. */
+const wire = (op: ReachOp, input: unknown) =>
+  Effect.gen(function* () {
+    const host = yield* makeReachHost;
+    const response = yield* host.handle(
+      {
+        op,
+        requestId: `wire${(request += 1)}xyz`,
+        caller: { ...MINI, threadId: "mini-assistant", threadTitle: "Assistant" },
+        input,
+      },
+      { subject: `agent-machine:${MINI.environmentId}` },
+    );
+    return toWire(response);
+  });
+
+/** Runs with a snapshot service that refuses to load the full thread list. */
+const withoutFullList = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const snapshots = yield* ProjectionSnapshotQuery;
+    return yield* effect.pipe(
+      Effect.provideService(ProjectionSnapshotQuery, {
+        ...snapshots,
+        getShellSnapshot: (options) =>
+          options?.unsettledOnly === true
+            ? snapshots.getShellSnapshot(options)
+            : Effect.die(new Error("full thread list read")),
+      }),
+    );
+  });
+
+const ok = (result: unknown) => toWire({ ok: true, result });
+const refused = (error: string) => toWire({ ok: false, error });
+
+describe("ReachHost reads", () => {
+  for (const withAssistant of [true, false]) {
+    it.effect(
+      `answers as the full thread list would, ${withAssistant ? "with" : "without"} an Assistant`,
+      () =>
+        run(
+          Effect.gen(function* () {
+            yield* seedMixed;
+            const full = yield* (yield* ProjectionSnapshotQuery).getShellSnapshot();
+            const home = findGlobalAssistantProject(full.projects);
+            expect(home?.id).toBe(withAssistant ? HOME : undefined);
+
+            expect(yield* withoutFullList(wire("describe", {}))).toBe(
+              ok({
+                environmentId: SELF,
+                label: "MacBook",
+                linked: ["env-mini", "env-linked-peer"],
+                assistant:
+                  home === undefined
+                    ? null
+                    : {
+                        threadId: home.assistant!.coordinatorThreadId,
+                        projectId: home.id,
+                        createdAt: home.createdAt,
+                      },
+              }),
+            );
+
+            const overview = {
+              snapshotSequence: full.snapshotSequence,
+              projects: overviewProjectsOf(full),
+              workspaces: overviewWorkspacesOf(full),
+            };
+            // The data must cover what a smaller read could lose.
+            expect(
+              overview.projects.map(({ projectId, coordinatorPhase }) => [
+                projectId,
+                coordinatorPhase,
+              ]),
+            ).toEqual([
+              [ACME, "idle"],
+              ["acme\ufffd", "idle"],
+              ["p-archived", "missing"],
+              ["p-deleted", "missing"],
+              ["p-live", "idle"],
+              ["p-missing", "missing"],
+              ["p-settled", "idle"],
+            ]);
+            expect(overview.projects[0]!.agentTitles).toEqual({
+              [ACME_COORD]: "Acme",
+              "agent-live": "Title agent-live",
+              "agent-settled": "Title agent-settled",
+            });
+            expect(overview.workspaces).toHaveLength(20);
+            expect(yield* withoutFullList(wire("overview", {}))).toBe(ok(overview));
+
+            const refs = [
+              "Assistant",
+              "assistant",
+              "Same title",
+              "Title coord-settled",
+              "Title coord-live",
+              "Many 3",
+              "nothing",
+              "",
+            ];
+            for (const ref of refs) {
+              const own = full.threads.find(
+                (entry) => entry.id === home?.assistant?.coordinatorThreadId,
+              );
+              const matches =
+                ref.toLowerCase() === "assistant" && own !== undefined
+                  ? [own]
+                  : full.threads.filter(
+                      (entry) =>
+                        entry.settledAt == null &&
+                        entry.title.localeCompare(ref, undefined, { sensitivity: "accent" }) === 0,
+                    );
+              expect(yield* withoutFullList(wire("thread.find", { ref })), ref).toBe(
+                ok({ matches: matches.map(({ id, title }) => ({ threadId: id, title })) }),
+              );
+            }
+
+            const requests = [
+              ...full.threads.map((entry) => entry.id as string),
+              "coord-archived",
+              "coord-deleted",
+              "coord-missing",
+              ...nearIds("coord-live"),
+              "orphan",
+              "coord-live",
+            ].map((threadId, index) => ({ threadId, messageId: `m${index}` }));
+            const answered = [requests[0]!, requests.find((r) => r.threadId === "coord-archived")!];
+            const sql = yield* SqlClient.SqlClient;
+            for (const entry of answered)
+              yield* sql`INSERT INTO projection_thread_activities
+                (activity_id, thread_id, tone, kind, summary, payload_json, created_at)
+                VALUES (${agentPushId(entry.threadId, entry.messageId)}, ${entry.threadId}, 'info',
+                  ${REACH_RESULT_ACTIVITY_KIND}, 'Answer', '{"text":"Done"}', ${AT})`;
+            const titleOf = (id: string) => full.threads.find((entry) => entry.id === id)?.title;
+            expect(yield* withoutFullList(wire("results", { requests }))).toBe(
+              ok({
+                results: answered.map((entry) => ({
+                  ...entry,
+                  threadTitle: titleOf(entry.threadId) ?? "Coordinator",
+                  text: "Done",
+                })),
+                lost: requests.filter(
+                  (entry) => !answered.includes(entry) && titleOf(entry.threadId) === undefined,
+                ),
+              }),
+            );
+
+            for (const id of [
+              ...full.projects.map((entry) => entry.id as string),
+              "row-deleted",
+              "old-deleted-home",
+              "nope",
+              ...nearIds(ACME),
+            ]) {
+              const project = full.projects.find((entry) => entry.id === id);
+              const allowed = project !== undefined && isReachableProject(project);
+              const missing = refused(`'${id}' is not a Project on this machine.`);
+              const list = yield* withoutFullList(wire("status.list", { projectId: id }));
+              const schedules = yield* withoutFullList(
+                wire("schedule.list", { projectId: id, input: {} }),
+              );
+              if (allowed) {
+                expect(list, id).toContain('"ok":true');
+                expect(schedules, id).toBe(ok({ schedules: [] }));
+              } else {
+                expect(list, id).toBe(missing);
+                expect(schedules, id).toBe(missing);
+              }
+              const ask = yield* withoutFullList(
+                wire("ask", { askId: "abc123def456", projectId: id, question: "?" }),
+              );
+              const coordinatorId = project?.assistant?.coordinatorThreadId;
+              if (!allowed) expect(ask, id).toBe(missing);
+              else if (!full.threads.some((entry) => entry.id === coordinatorId))
+                expect(ask, id).toBe(refused("Its coordinator thread is gone."));
+              else expect(ask, id).not.toContain("coordinator thread is gone");
+            }
+          }),
+          withAssistant,
+        ),
+    );
+  }
+
+  it.effect("keeps the phase and failed answers of a settled coordinator", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedMixed;
+        const sql = yield* SqlClient.SqlClient;
+        const status = {
+          id: "q",
+          title: "Q",
+          state: "needs-you",
+          summary: "Made up",
+          updatedAt: AT,
+          decision: {
+            question: "Go?",
+            recommendation: "Go",
+            openedAt: AT,
+            answeredAt: AT,
+            answerMessageId: "answer-1",
+          },
+        };
+        const quiet = {
+          revision: 1,
+          updatedAt: AT,
+          decisions: [],
+          activity: [],
+          activeCount: 0,
+          readRevision: 0,
+          alertIds: [],
+          history: [],
+          items: [
+            {
+              id: "i",
+              projectId: "p-settled",
+              statusId: "q",
+              answerMessageId: "answer-1",
+              text: "Failed",
+              kind: "failed",
+              updatedAt: AT,
+            },
+          ],
+        };
+        yield* sql`UPDATE projection_projects
+          SET assistant_json = json_set(assistant_json, '$.statuses', json(${toWire([status])}))
+          WHERE project_id = 'p-settled'`;
+        yield* sql`UPDATE projection_threads
+          SET quiet_thread_json = ${toWire(quiet)}, pending_user_input_count = 1
+          WHERE thread_id = 'coord-settled'`;
+        const full = yield* (yield* ProjectionSnapshotQuery).getShellSnapshot();
+        const projects = overviewProjectsOf(full);
+        const settled = projects.find((entry) => entry.projectId === "p-settled");
+        expect(settled?.coordinatorPhase).toBe("waiting_for_input");
+        expect(settled?.failedAnswerIds).toEqual(["answer-1"]);
+        expect(yield* withoutFullList(wire("overview", {}))).toBe(
+          ok({
+            snapshotSequence: full.snapshotSequence,
+            projects,
+            workspaces: overviewWorkspacesOf(full),
+          }),
+        );
+
+        yield* sql`UPDATE projection_threads SET settled_at = ${AT}, settled_override = 'settled'
+          WHERE thread_id = ${ASSISTANT}`;
+        expect(yield* withoutFullList(wire("thread.find", { ref: "Assistant" }))).toBe(
+          ok({ matches: [{ threadId: ASSISTANT, title: "Assistant" }] }),
+        );
+        yield* sql`UPDATE projection_threads SET archived_at = ${AT} WHERE thread_id = ${ASSISTANT}`;
+        expect(yield* withoutFullList(wire("thread.find", { ref: "Assistant" }))).toBe(
+          ok({ matches: [] }),
+        );
+      }),
+      true,
+    ),
+  );
+
+  it.effect("ignores a damaged row it does not need and refuses on one it does", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedMixed;
+        const sql = yield* SqlClient.SqlClient;
+        const failed = refused("Could not read this machine's Projects.");
+        const damage = (id: string) =>
+          sql`UPDATE projection_threads SET model_selection_json = 'broken' WHERE thread_id = ${id}`;
+        yield* damage("plain-settled"); // settled and named by nobody
+        expect(yield* wire("overview", {})).toContain('"ok":true');
+        yield* damage("agent-settled"); // on Acme's board, which only needs its title
+        expect(yield* wire("overview", {})).toContain('"agent-settled":"Title agent-settled"');
+        yield* damage("coord-settled"); // a coordinator, needed whole
+        expect(yield* wire("overview", {})).toBe(failed);
+        yield* damage("many-1"); // unsettled, unrelated
+        expect(yield* wire("status.list", { projectId: ACME })).toContain('"ok":true');
+        expect(yield* wire("thread.find", { ref: "Many 3" })).toBe(failed);
+        yield* sql`UPDATE projection_projects SET assistant_json = 'broken' WHERE project_id = 'p-live'`;
+        expect(yield* wire("status.list", { projectId: "p-live" })).toBe(failed);
+        expect(yield* wire("describe", {})).toBe(failed);
+      }),
+      true,
+    ),
+  );
+
+  it.effect("runs asks, Status writes and notes without the full thread list", () =>
+    run(
+      withoutFullList(
+        Effect.gen(function* () {
+          // Titles come back trimmed, as the list returned them.
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE projection_projects SET title = ' ' || title || ' '`;
+          yield* sql`UPDATE projection_threads SET title = ' ' || title || ' '`;
+          expect(yield* call("thread.find", { ref: "Assistant" }, Schema.Unknown)).toEqual({
+            ok: true,
+            value: { matches: [{ threadId: ASSISTANT, title: "Assistant" }] },
+          });
+          const asked = yield* call(
+            "ask",
+            { askId: "abc123def456", projectId: ACME, question: "What is blocked?" },
+            AskResult,
+          );
+          expect(asked.ok && asked.value).toMatchObject({
+            projectId: ACME,
+            title: "Acme",
+            coordinatorThreadId: ACME_COORD,
+            startedNow: true,
+          });
+          const set = {
+            input: { id: "row", title: "Row", state: "working", kind: "in-progress", summary: "s" },
+            note: false,
+          };
+          expect(
+            yield* call("status.set", { projectId: ACME, ...set }, Schema.Unknown),
+          ).toMatchObject({ ok: true });
+          expect(yield* call("status.set", { projectId: HOME, ...set }, Schema.Unknown)).toEqual({
+            ok: false,
+            error: `'${HOME}' is not a Project on this machine.`,
+          });
+          const note = { kind: "message", text: "Hello", projectTitle: null };
+          expect((yield* call("assistant.note", note, ThreadSendResult)).ok).toBe(true);
+          expect(yield* call("status.history", {}, Schema.Unknown)).toEqual({
+            ok: false,
+            error: "Only the machine running the Assistant may send a user answer.",
+          });
+        }),
+      ),
+      true,
+    ),
+  );
+
+  it.effect("says that it could not read the Projects when a read fails", () =>
+    run(
+      Effect.gen(function* () {
+        yield* seedMixed;
+        const snapshots = yield* ProjectionSnapshotQuery;
+        const projects = yield* ProjectionProjectRepository;
+        const failure = Effect.fail(
+          new PersistenceSqlError({ operation: "made up", detail: "disk I/O error" }),
+        );
+        const set = {
+          id: "row",
+          title: "Row",
+          state: "working",
+          kind: "in-progress",
+          summary: "s",
+        };
+        const requests = [{ threadId: ACME_COORD, messageId: "m" }];
+        const ask = { askId: "abc123def456", projectId: ACME, question: "?" };
+        const note = { kind: "message", text: "Hello", projectTitle: null };
+        const failing = {
+          list: { getShellSnapshot: () => failure },
+          project: { getProjectShellById: () => failure },
+          thread: { getThreadRuntimeContext: () => failure },
+          coordinator: { getThreadShellById: () => failure },
+          rows: {},
+        };
+        const cases: ReadonlyArray<readonly [ReachOp, unknown, keyof typeof failing]> = [
+          ["describe", {}, "rows"],
+          ["assistant.note", note, "rows"],
+          ["status.history", {}, "rows"],
+          ["thread.find", { ref: "Assistant" }, "rows"],
+          ["thread.find", { ref: "Assistant" }, "thread"],
+          ["thread.find", { ref: "Same title" }, "list"],
+          ["overview", {}, "list"],
+          ["overview", {}, "coordinator"],
+          ["results", { requests }, "thread"],
+          ["ask", ask, "project"],
+          ["ask", ask, "thread"],
+          ["status.list", { projectId: ACME }, "project"],
+          ["status.set", { projectId: ACME, input: set, note: false }, "project"],
+          ["schedule.list", { projectId: ACME, input: {} }, "project"],
+        ];
+        for (const [op, input, broken] of cases) {
+          const answer = yield* wire(op, input).pipe(
+            Effect.provideService(ProjectionSnapshotQuery, { ...snapshots, ...failing[broken] }),
+            Effect.provideService(ProjectionProjectRepository, {
+              ...projects,
+              ...(broken === "rows" ? { listAll: () => failure } : {}),
+            }),
+          );
+          expect(answer, `${op} with ${broken}`).toBe(
+            refused("Could not read this machine's Projects."),
+          );
+        }
+      }),
+      true,
     ),
   );
 });

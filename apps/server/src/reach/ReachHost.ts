@@ -17,12 +17,13 @@ import {
   assistantAskSendSlot,
   CommandId,
   findGlobalAssistantProject,
+  isStatusBoardVisible,
   MessageId,
   REACH_RESULT_ACTIVITY_KIND,
   reachSendSlot,
   ThreadId,
   type OrchestrationProjectShell,
-  type OrchestrationShellSnapshot,
+  ProjectId,
   type ReachRemoteActor,
 } from "@cp/contracts";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +42,7 @@ import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSna
 import { ProjectionProjectRepositoryLive } from "../persistence/Layers/ProjectionProjects.ts";
 import { ProjectionThreadMessageRepositoryLive } from "../persistence/Layers/ProjectionThreadMessages.ts";
 import { ProjectionTurnRepositoryLive } from "../persistence/Layers/ProjectionTurns.ts";
+import { ProjectionProjectRepository } from "../persistence/Services/ProjectionProjects.ts";
 import { ProjectionTurnRepository } from "../persistence/Services/ProjectionTurns.ts";
 import {
   isReachableProject,
@@ -70,6 +72,7 @@ import { assistantNoteText, remoteSenderTitle } from "./reachText.ts";
 import { ProjectMoveStep } from "./projectMoveProtocol.ts";
 import { ProjectCoordinatorMove } from "./ProjectCoordinatorMove.ts";
 import { AssistantHome } from "./AssistantHome.ts";
+import { statusAgentTitles } from "./statusAgentTitles.ts";
 import { makeStatusUserAction } from "./statusUserAction.ts";
 import { makeStatusAnswerHold, makeStatusQuestionReply } from "./statusQuestionReply.ts";
 import {
@@ -125,11 +128,16 @@ const ResultActivityRow = Schema.Struct({
   activityId: Schema.String,
   payload: Schema.fromJsonString(Schema.Struct({ text: Schema.String })),
 });
+// Callers send plain strings and an id must match exactly. The id schemas accept outer spaces
+// and trim them on the way into SQL, so " acme" would otherwise find "acme".
+// Titles are the other difference: the full list trims them, the smaller reads do not.
+const canBeId = (value: string) => value !== "" && value === value.trim();
 const decodeResultActivityRow = Schema.decodeOption(ResultActivityRow);
 
 export const make = Effect.gen(function* () {
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
+  const projects = yield* ProjectionProjectRepository;
   const turns = yield* ProjectionTurnRepository;
   const card = yield* makeStatusCard;
   const statusAction = yield* makeStatusUserAction;
@@ -155,9 +163,16 @@ export const make = Effect.gen(function* () {
   );
 
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
-  const shell = snapshots
-    .getShellSnapshot()
-    .pipe(Effect.mapError(() => opFailed("Could not read this machine's Projects.")));
+  const readFailed = () => opFailed("Could not read this machine's Projects.");
+
+  /**
+   * This machine's own Assistant Project, if it runs one. Reads the stored rows, because
+   * Project shells also load the linked agents, which the marker does not need.
+   */
+  const ownAssistant = projects.listAll().pipe(
+    Effect.mapError(readFailed),
+    Effect.map((rows) => findGlobalAssistantProject(rows.filter((row) => row.deletedAt === null))),
+  );
 
   const decode =
     <A, I>(schema: Schema.Codec<A, I>) =>
@@ -173,16 +188,22 @@ export const make = Effect.gen(function* () {
   });
 
   /** A live, marked, non-global Project here, or an error naming it. */
-  const requireProject = (snapshot: OrchestrationShellSnapshot, projectId: string) => {
-    const project = snapshot.projects.find((entry) => entry.id === projectId);
-    return project !== undefined && isReachableProject(project)
-      ? Effect.succeed(
-          project as OrchestrationProjectShell & {
-            assistant: NonNullable<OrchestrationProjectShell["assistant"]>;
-          },
-        )
-      : Effect.fail(opFailed(`'${projectId}' is not a Project on this machine.`));
-  };
+  const requireProject = (projectId: string) =>
+    (canBeId(projectId)
+      ? snapshots.getProjectShellById(ProjectId.make(projectId)).pipe(Effect.mapError(readFailed))
+      : Effect.succeedNone
+    ).pipe(
+      Effect.flatMap((found) => {
+        const project = Option.getOrUndefined(found);
+        return project !== undefined && project.id === projectId && isReachableProject(project)
+          ? Effect.succeed(
+              project as OrchestrationProjectShell & {
+                assistant: NonNullable<OrchestrationProjectShell["assistant"]>;
+              },
+            )
+          : Effect.fail(opFailed(`'${projectId}' is not a Project on this machine.`));
+      }),
+    );
 
   /** Appends a held message; the reactor starts it now if the thread is idle. */
   const hold = (input: {
@@ -236,8 +257,7 @@ export const make = Effect.gen(function* () {
 
   const describe = Effect.gen(function* () {
     const descriptor = yield* environment.getDescriptor;
-    const snapshot = yield* shell;
-    const assistant = findGlobalAssistantProject(snapshot.projects);
+    const assistant = yield* ownAssistant;
     const tasks = describeTaskState(DateTime.toEpochMillis(yield* DateTime.now));
     return {
       environmentId: descriptor.environmentId,
@@ -249,17 +269,58 @@ export const make = Effect.gen(function* () {
           ? null
           : {
               threadId: assistant.assistant.coordinatorThreadId,
-              projectId: assistant.id,
+              projectId: assistant.projectId,
               createdAt: assistant.createdAt,
             },
     } satisfies DescribeResult;
   });
 
   const overview = Effect.gen(function* () {
-    const snapshot = yield* shell;
+    // The Projects, unsettled threads and sequence come from one transaction. Settled threads
+    // only matter when a Project names them, so those are read after it: they can be newer than
+    // the sequence, never older. A board can name many settled agents and shows only their
+    // titles, so one query fetches those. Only a coordinator needs its whole thread.
+    const snapshot = yield* snapshots
+      .getShellSnapshot({ unsettledOnly: true })
+      .pipe(Effect.mapError(readFailed));
+    const reachable = snapshot.projects.filter(isReachableProject);
+    const listed = new Set(snapshot.threads.map((thread) => thread.id));
+    const unlisted = (ids: ReadonlyArray<ThreadId>) =>
+      [...new Set(ids)].filter((threadId) => !listed.has(threadId));
+    const coordinators = yield* Effect.forEach(
+      unlisted(reachable.map(({ assistant }) => assistant!.coordinatorThreadId)),
+      (threadId) => snapshots.getThreadShellById(threadId).pipe(Effect.mapError(readFailed)),
+    );
+    const agents = unlisted(
+      reachable.flatMap(({ assistant }) =>
+        (assistant!.statuses ?? [])
+          .filter(isStatusBoardVisible)
+          .flatMap((status) => status.agents ?? []),
+      ),
+    );
+    const agentRows =
+      agents.length === 0
+        ? []
+        : yield* sql<{ id: ThreadId; projectId: ProjectId; title: string }>`
+            SELECT thread_id AS "id", project_id AS "projectId", title
+            FROM projection_threads
+            WHERE deleted_at IS NULL AND archived_at IS NULL AND ${sql.in("thread_id", agents)}
+          `.pipe(Effect.mapError(readFailed));
+    const titled = new Map(
+      [...snapshot.threads, ...agentRows].map(({ id, projectId, title }) => [
+        id,
+        { projectId, title: title.trim() },
+      ]),
+    );
     return {
       snapshotSequence: snapshot.snapshotSequence,
-      projects: overviewProjectsOf(snapshot),
+      projects: overviewProjectsOf({
+        ...snapshot,
+        threads: [...snapshot.threads, ...coordinators.flatMap(Option.toArray)],
+      }).map((project) => ({
+        ...project,
+        agentTitles: statusAgentTitles(project.projectId, project.statuses, titled),
+      })),
       workspaces: overviewWorkspacesOf(snapshot),
     } satisfies OverviewResult;
   });
@@ -267,11 +328,12 @@ export const make = Effect.gen(function* () {
   const ask = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(AskInput)(request.input);
-      const snapshot = yield* shell;
-      const project = yield* requireProject(snapshot, input.projectId);
+      const project = yield* requireProject(input.projectId);
       const coordinatorId = project.assistant.coordinatorThreadId;
-      const coordinator = snapshot.threads.find((thread) => thread.id === coordinatorId);
-      if (coordinator === undefined || coordinator.archivedAt != null) {
+      const coordinator = yield* snapshots
+        .getThreadRuntimeContext(coordinatorId)
+        .pipe(Effect.mapError(readFailed));
+      if (Option.isNone(coordinator)) {
         return yield* opFailed("Its coordinator thread is gone.");
       }
       // `ask:<askId>:` lets the Assistant's ask card match the answer;
@@ -289,7 +351,7 @@ export const make = Effect.gen(function* () {
       });
       return {
         projectId: project.id,
-        title: project.title,
+        title: project.title.trim(),
         coordinatorThreadId: coordinatorId,
         messageId,
         startedNow: !sent.queued,
@@ -311,15 +373,24 @@ export const make = Effect.gen(function* () {
         const parsed = decodeResultActivityRow(row);
         if (Option.isSome(parsed)) decoded.set(parsed.value.activityId, parsed.value.payload.text);
       }
-      const snapshot = yield* shell;
+      // After the answers: a thread that goes away in between is reported lost, as before.
+      const titles = new Map<string, string>();
+      for (const threadId of new Set(input.requests.map((entry) => entry.threadId))) {
+        if (!canBeId(threadId)) continue;
+        const thread = yield* snapshots
+          .getThreadRuntimeContext(ThreadId.make(threadId))
+          .pipe(Effect.mapError(readFailed));
+        if (Option.isSome(thread) && thread.value.id === threadId)
+          titles.set(threadId, thread.value.title.trim());
+      }
       const out: Array<ResultsResult["results"][number]> = [];
       const lost: Array<ResultsResult["lost"][number]> = [];
       for (const entry of input.requests) {
         const text = decoded.get(agentPushId(entry.threadId, entry.messageId));
-        const thread = snapshot.threads.find((candidate) => candidate.id === entry.threadId);
+        const title = titles.get(entry.threadId);
         if (text !== undefined) {
-          out.push({ ...entry, threadTitle: thread?.title ?? "Coordinator", text });
-        } else if (thread === undefined) {
+          out.push({ ...entry, threadTitle: title ?? "Coordinator", text });
+        } else if (title === undefined) {
           lost.push(entry);
         }
       }
@@ -331,7 +402,7 @@ export const make = Effect.gen(function* () {
       const input = yield* decode(
         Schema.Struct({ ...StatusListInput.fields, projectId: Schema.String }),
       )(request.input);
-      const project = yield* requireProject(yield* shell, input.projectId);
+      const project = yield* requireProject(input.projectId);
       return yield* statusCore.list(project.id, input);
     });
 
@@ -340,7 +411,7 @@ export const make = Effect.gen(function* () {
       const input = yield* decode(
         Schema.Struct({ projectId: Schema.String, input: StatusSetInput, note: Schema.Boolean }),
       )(request.input);
-      const project = yield* requireProject(yield* shell, input.projectId);
+      const project = yield* requireProject(input.projectId);
       return yield* statusCore.set(
         {
           actorThreadId: ThreadId.make(request.caller.threadId),
@@ -369,23 +440,25 @@ export const make = Effect.gen(function* () {
         if (Option.isSome(exact) && exact.value.archivedAt == null)
           return { matches: [{ threadId: exact.value.id, title: exact.value.title }] };
       }
-      const snapshot = yield* shell;
-      const live = snapshot.threads.filter(
-        (thread) => thread.archivedAt == null && thread.settledAt == null,
-      );
       // "Assistant" names the user's Assistant here, whatever its thread is titled.
       if (ref.localeCompare("Assistant", undefined, { sensitivity: "accent" }) === 0) {
-        const assistant = findGlobalAssistantProject(snapshot.projects)?.assistant;
+        const assistant = (yield* ownAssistant)?.assistant;
         const thread =
           assistant == null
-            ? undefined
-            : snapshot.threads.find((entry) => entry.id === assistant.coordinatorThreadId);
-        if (thread !== undefined) {
-          return { matches: [{ threadId: thread.id, title: thread.title }] };
+            ? Option.none()
+            : yield* snapshots
+                .getThreadRuntimeContext(assistant.coordinatorThreadId)
+                .pipe(Effect.mapError(readFailed));
+        if (Option.isSome(thread)) {
+          return { matches: [{ threadId: thread.value.id, title: thread.value.title.trim() }] };
         }
       }
+      // A title can belong to any Project, so this reads every unsettled thread.
+      const snapshot = yield* snapshots
+        .getShellSnapshot({ unsettledOnly: true })
+        .pipe(Effect.mapError(readFailed));
       return {
-        matches: live
+        matches: snapshot.threads
           .filter(
             (thread) => thread.title.localeCompare(ref, undefined, { sensitivity: "accent" }) === 0,
           )
@@ -412,7 +485,7 @@ export const make = Effect.gen(function* () {
   const assistantNote = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(AssistantNoteInput)(request.input);
-      const assistant = findGlobalAssistantProject((yield* shell).projects)?.assistant;
+      const assistant = (yield* ownAssistant)?.assistant;
       if (assistant == null) return yield* opFailed("This machine has no Assistant.");
       const from =
         input.projectTitle === null
@@ -442,7 +515,7 @@ export const make = Effect.gen(function* () {
   const scheduleScope = (request: ReachRequest) =>
     Effect.gen(function* () {
       const input = yield* decode(ProjectToolInput)(request.input);
-      const project = yield* requireProject(yield* shell, input.projectId);
+      const project = yield* requireProject(input.projectId);
       const scope: ScheduleScope = {
         project,
         actorThreadId: ThreadId.make(request.caller.threadId),
@@ -543,7 +616,7 @@ export const make = Effect.gen(function* () {
         return Effect.gen(function* () {
           const assistant = yield* reach.findAssistant;
           if (
-            findGlobalAssistantProject((yield* shell).projects) !== undefined ||
+            (yield* ownAssistant) !== undefined ||
             Option.isNone(assistant) ||
             assistant.value.machineId !== request.caller.environmentId
           ) {
