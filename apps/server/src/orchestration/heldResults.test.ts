@@ -389,6 +389,24 @@ describe("a second message for a turn that is about to run", () => {
     );
 });
 
+const PEER = ThreadId.make("peer");
+const createPeer = Effect.gen(function* () {
+  yield* (yield* OrchestrationEngineService).dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(nextId("create")),
+    threadId: PEER,
+    projectId: PROJECT,
+    title: PEER,
+    modelSelection: { instanceId: providerInstanceId, model: "gpt-5-codex" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdAt: yield* now,
+    createdByThreadId: COORDINATOR,
+  });
+});
+
 describe("a worker's result in a quiet Project", () => {
   it.effect("starts by itself, once, after a message joined the turn before it", () =>
     withTeam((fake) =>
@@ -573,11 +591,15 @@ describe("a worker's result in a quiet Project", () => {
         yield* settle;
         yield* fake.finish(WORKER, "The work is done.");
         yield* settle;
+        // Another agent has an unfinished request too. Only the next start may judge that one.
+        yield* createPeer;
+        yield* send(PEER, "mcp-agent-message:unrelated", ask);
+        yield* settle;
         // The older release ended before its provider took the result.
-        fake.forget(COORDINATOR);
+        for (const threadId of [COORDINATOR, PEER]) fake.forget(threadId);
         yield* sql`DELETE FROM waiting_turn_starts`;
         yield* sql`UPDATE projection_thread_sessions SET status = 'ready', active_turn_id = NULL
-          WHERE thread_id = ${COORDINATOR}`;
+          WHERE thread_id IN (${COORDINATOR}, ${PEER})`;
         yield* send(WORKER, "mcp-agent-message:next", ask);
         yield* settle;
         yield* fake.started(WORKER);
@@ -594,6 +616,11 @@ describe("a worker's result in a quiet Project", () => {
         assert.lengthOf(results(fake), 1);
         const more = fake.sentTo(COORDINATOR).filter(({ text }) => text.includes("More is done."));
         assert.lengthOf(more, 1);
+        assert.deepStrictEqual(
+          yield* sql`SELECT kind FROM projection_thread_activities
+            WHERE thread_id = ${PEER} AND kind = 'provider.turn.start.failed'`,
+          [],
+        );
       }),
     ),
   );
@@ -712,23 +739,6 @@ describe("a worker's result in a quiet Project", () => {
 });
 
 describe("a request that joins the running turn of its agent", () => {
-  const PEER = ThreadId.make("peer");
-  const createPeer = Effect.gen(function* () {
-    yield* (yield* OrchestrationEngineService).dispatch({
-      type: "thread.create",
-      commandId: CommandId.make(nextId("create")),
-      threadId: PEER,
-      projectId: PROJECT,
-      title: PEER,
-      modelSelection: { instanceId: providerInstanceId, model: "gpt-5-codex" },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdAt: yield* now,
-      createdByThreadId: COORDINATOR,
-    });
-  });
   const told = Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const rows = yield* sql<{ id: string; threadId: string; text: string }>`
