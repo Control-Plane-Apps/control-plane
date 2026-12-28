@@ -56,12 +56,19 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
 
-import { epochMs, sendDeadline, STALL_BUDGET_MS, stallDelayMs } from "./patientShell.ts";
+import {
+  epochMs,
+  LOCKED_SEND_MS,
+  sendDeadline,
+  STALL_BUDGET_MS,
+  stallDelayMs,
+  withSendDeadline,
+} from "./patientShell.ts";
 import { isSameSender, readSenderTurn } from "../orchestration/senderTurn.ts";
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import {
   CREATE_REFUSED,
-  NOT_SENT,
+  provesUnsent,
   PEER_REQUEST_TIMEOUT,
   PeerError,
   type PeerCommand,
@@ -274,6 +281,10 @@ const closedSince = (current: RemoteAgentRecord, seen: RemoteAgentRecord) =>
 const reopened = (record: RemoteAgentRecord): RemoteAgentRecord =>
   record.state === "settled" ? { ...record, state: "open", endedAt: null } : record;
 
+/** Sends under the agent's lock, for a limited time from when it got the lock. */
+const lockedSend = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
+  withRemoteAgentLock(threadId, withSendDeadline(effect, LOCKED_SEND_MS));
+
 /** What one attempt needs at least: a fresh shell, then the start. Earlier ones may read longer. */
 const ATTEMPT_MS = Duration.toMillis(Duration.sum(PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT));
 
@@ -294,7 +305,7 @@ const unavailable = (label: string, error: PeerError) =>
     ...(error.kind === "turn-refused" ? { final: true as const } : {}),
     ...(error.kind === "rejected" && !error.code ? { unexplained: true as const } : {}),
     ...(error.kind === "timeout" || error.kind === "unreachable"
-      ? { noAnswer: error.code === NOT_SENT ? ("not-sent" as const) : ("unknown" as const) }
+      ? { noAnswer: provesUnsent(error) ? ("not-sent" as const) : ("unknown" as const) }
       : {}),
     // A deferral commits nothing. One that no spare capacity can clear, such as a
     // Stop, is a refusal to the sender. A queued delivery keeps its place.
@@ -3905,7 +3916,7 @@ const make = Effect.gen(function* () {
         record.homeProjectId,
         Effect.gen(function* () {
           const caller = yield* captureCaller(record);
-          return yield* withRemoteAgentLock(
+          return yield* lockedSend(
             record.threadId,
             Effect.gen(function* () {
               const current = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
@@ -4142,7 +4153,7 @@ const make = Effect.gen(function* () {
               captured = true;
               if ((input.managedOneOff === true) !== (caller !== undefined))
                 return yield* placementChanged();
-              return yield* withRemoteAgentLock(
+              return yield* lockedSend(
                 record.threadId,
                 sendMessage(record, input, markDispatched, caller, attempt),
               );
@@ -4195,10 +4206,7 @@ const make = Effect.gen(function* () {
         );
       }),
     startQueued: (record, view, shell) =>
-      write(
-        record.homeProjectId,
-        withRemoteAgentLock(record.threadId, runQueued(record, view, shell)),
-      ),
+      write(record.homeProjectId, lockedSend(record.threadId, runQueued(record, view, shell))),
     failQueued: (record, view, reason) =>
       write(
         record.homeProjectId,

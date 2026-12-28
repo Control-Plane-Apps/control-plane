@@ -58,6 +58,8 @@ interface Peer {
   delayMs: number;
   /** How much longer a read of one thread takes. */
   threadMs: number;
+  /** How long its answer to a start takes. It has the message at once. */
+  startMs: number;
   /** How long the shell's body takes after its first bytes. */
   bodyMs: number;
   /** Where the peer stops: refuses connections, never answers, or goes silent this far into a body. */
@@ -76,6 +78,7 @@ interface Peer {
 const makePeer = (id: string): Peer => ({
   delayMs: LINK_DELAY_MS,
   threadMs: 0,
+  startMs: 0,
   bodyMs: 0,
   gone: null,
   status: 200,
@@ -148,6 +151,7 @@ const slowLink = <A, E>(
         if (request.method === "POST" && request.body._tag === "Uint8Array") {
           const command = decodeCommand(new TextDecoder().decode(request.body.body));
           if (!peer.took.includes(command.commandId)) peer.took.push(command.commandId);
+          yield* Effect.sleep(peer.startMs);
           return answer(encodeJson({ sequence: peer.took.length }));
         }
         const read = peer.threads.find((one) => url.pathname.endsWith(`/threads/${one.id}`));
@@ -669,6 +673,48 @@ describe("an order over a slow link", () => {
     ),
   );
 
+  it.effect("is never called failed when it went out and its answer comes too late", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        // The list takes most of the time, so the start gets less than its usual 13 s.
+        mini.bodyMs = 9_000;
+        mini.startMs = 20_000;
+        const result = yield* order(poll, yield* bound(message));
+        expect(result.sent).toBe(true);
+        expect(result.ms).toBeGreaterThan(20_000);
+        expect(result.ms).toBeLessThanOrEqual(23_250);
+        expect((yield* agent).queuedSends).toHaveLength(1);
+        mini.startMs = 0;
+        yield* poll(60_000);
+        // Asked about again under the same id only.
+        expect(mini.took).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("ends within 27 s, however each request drags on", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        yield* settled;
+        const send = yield* bound(message);
+        for (const [delayMs, bodyMs, startMs] of [
+          [2_500, 7_000, 60_000],
+          [2_900, 0, 60_000],
+          [6_000, 3_500, 60_000],
+          [9_500, 0, 0],
+        ] as const) {
+          Object.assign(mini, { delayMs, bodyMs, startMs });
+          const before = mini.took.length;
+          const result = yield* order(poll, send);
+          expect(result.ms).toBeLessThanOrEqual(27_000);
+          // It either went out, and is followed up, or the sender hears that it did not.
+          expect(result.sent).toBe(mini.took.length > before);
+          yield* settled;
+        }
+      }),
+    ),
+  );
+
   it.effect("ends after 3 s when the machine is known to be away", () =>
     slowLink(({ mini, poll }) =>
       Effect.gen(function* () {
@@ -701,21 +747,21 @@ describe("an order over a slow link", () => {
     ),
   );
 
-  it.effect("leaves less time to a request the later it begins, and never less than 3 s", () =>
+  it.effect("leaves less time to a request the later it begins, and none after 27 s", () =>
     Effect.gen(function* () {
       const limits: Array<number> = [];
       const at = (ms: number) =>
         Effect.gen(function* () {
           yield* Effect.sleep(ms);
-          limits.push(Duration.toMillis(yield* limitBeforeSend));
+          limits.push(Duration.toMillis(yield* limitBeforeSend(true)()));
         });
       const fiber = yield* withSendDeadline(
         Effect.all([at(0), at(6_000), at(3_000), at(15_000), at(9_000)]),
       ).pipe(Effect.forkChild);
       yield* TestClock.adjust(40_000);
       yield* Fiber.join(fiber);
-      expect(limits).toEqual([10_000, 8_000, 5_000, 3_000, 3_000]);
-      expect(Duration.toMillis(yield* limitBeforeSend)).toBe(3_000);
+      expect(limits).toEqual([10_000, 8_000, 5_000, 3_000, 0]);
+      expect(Duration.toMillis(yield* limitBeforeSend(true)())).toBe(3_000);
     }),
   );
 });

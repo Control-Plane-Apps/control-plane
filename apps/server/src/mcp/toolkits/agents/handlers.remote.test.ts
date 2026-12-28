@@ -544,7 +544,7 @@ describe("cp_agent_create placement", () => {
           miniCandidate(),
         ]),
         beforeStartReceipt: Effect.map(
-          limitBeforeSend,
+          limitBeforeSend(true)(),
           (limit) => void limits.push(Duration.toMillis(limit)),
         ),
       });

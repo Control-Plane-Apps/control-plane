@@ -144,6 +144,13 @@ const isPeerError = Schema.is(PeerError);
 
 /** `PeerError.code` when the request never left this machine, so it may be repeated. */
 export const NOT_SENT = "not-sent";
+/** `PeerError.code` when the time of the whole send was over, so this request was not made. */
+export const OUT_OF_TIME = "out-of-time";
+/** The same for a request that got less than its usual time: no proof that its machine is gone. */
+export const CUT_SHORT = "cut-short";
+/** Whether the machine cannot have received the request that failed with this. */
+export const provesUnsent = (error: PeerError) =>
+  error.code === NOT_SENT || error.code === OUT_OF_TIME;
 /** `PeerError.code` when the reach route itself turned the request away, such as an op it does not know. */
 export const REACH_REFUSED = "reach-refused";
 const CONNECT_FAILURES = new Set([
@@ -214,17 +221,42 @@ export function classifyPeerFailure(error: unknown): PeerError {
   });
 }
 
-/** How long a plain request may take, asked anew for each one. What comes before a send can get more. */
-export const PeerRequestLimit = Context.Reference<Effect.Effect<Duration.Duration>>(
-  "cp/agentMachines/PeerRequestLimit",
-  { defaultValue: () => Effect.succeed(PEER_REQUEST_TIMEOUT) },
-);
-const requestLimit = Effect.flatten(PeerRequestLimit);
+/**
+ * How long a request may take, asked anew for each one: its own limit if it has one, else the
+ * usual one. Inside a send, what comes first can get more and nothing outlasts the send.
+ */
+export const PeerRequestLimit = Context.Reference<
+  (own?: Duration.Duration) => Effect.Effect<Duration.Duration>
+>("cp/agentMachines/PeerRequestLimit", {
+  defaultValue: () => (own) => Effect.succeed(own ?? PEER_REQUEST_TIMEOUT),
+});
+/** Less than this is not worth a request. */
+const SHORTEST_REQUEST = Duration.seconds(1);
+const requestLimit = (own?: Duration.Duration) =>
+  Effect.gen(function* () {
+    const limit = yield* (yield* PeerRequestLimit)(own);
+    if (Duration.isLessThan(limit, SHORTEST_REQUEST))
+      return yield* new PeerError({
+        kind: "timeout",
+        code: OUT_OF_TIME,
+        detail: "The earlier requests took too long, so this one was not made.",
+      });
+    return limit;
+  });
+const isCut = (limit: Duration.Duration) => Duration.isLessThan(limit, PEER_REQUEST_TIMEOUT);
 
-const call = <A, E, R>(effect: Effect.Effect<A, E, R>, timeout?: Duration.Duration) =>
-  Effect.flatMap(timeout ? Effect.succeed(timeout) : requestLimit, (limit) =>
-    Effect.timeout(effect, limit),
-  ).pipe(noRedirects, Effect.mapError(classifyPeerFailure));
+const call = <A, E, R>(effect: Effect.Effect<A, E, R>, own?: Duration.Duration) =>
+  Effect.flatMap(requestLimit(own), (limit) =>
+    effect.pipe(
+      Effect.timeout(limit),
+      Effect.mapError((error) => {
+        const failure = classifyPeerFailure(error);
+        return isCut(limit) && failure.kind === "timeout" && !failure.code
+          ? new PeerError({ kind: "timeout", detail: failure.detail, code: CUT_SHORT })
+          : failure;
+      }),
+    ),
+  ).pipe(noRedirects);
 
 const makeClient = (baseUrl: string) => HttpApiClient.make(EnvironmentHttpApi, { baseUrl });
 
@@ -489,7 +521,7 @@ export const fetchPeerShell = (
   patient = false,
 ): Effect.Effect<OrchestrationShellSnapshot, PeerError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
-    const limitMs = Duration.toMillis(yield* requestLimit);
+    const limitMs = Duration.toMillis(yield* requestLimit());
     const startedAt = yield* Clock.currentTimeMillis;
     let bytesAt: number | undefined;
     // Only a JSON answer is the peer's. A proxy page gets the plain limit.
@@ -528,7 +560,9 @@ export const fetchPeerShell = (
             detail: "The linked machine did not answer in time.",
             ...(bytesAt !== undefined && now - bytesAt < STILL_ANSWERING_MS
               ? { code: patient ? ANSWER_TOO_LONG : STILL_ANSWERING }
-              : {}),
+              : limitMs < Duration.toMillis(PEER_REQUEST_TIMEOUT)
+                ? { code: CUT_SHORT }
+                : {}),
           });
         yield* Effect.sleep(deadline - now);
       }

@@ -10,7 +10,7 @@ import type { AgentMachinesShape } from "./AgentMachines.ts";
 export const STALL_BUDGET_MS = 25_000;
 /**
  * The most a tool that sends something holds its agent's turn, finding the
- * recipient included. Opening the link can add up to three seconds. The shortest
+ * recipient included. No request outlasts it. The shortest
  * tool time limit known for a provider is a minute.
  */
 export const TOOL_SEND_BUDGET_MS = 27_000;
@@ -32,21 +32,29 @@ export const sendDeadline = (budgetMs: number) =>
     return Math.min(yield* SendDeadline, (yield* epochMs) + budgetMs);
   });
 
+/** The longest a send holds its agent's lock, so a Stop never waits longer for it. */
+export const LOCKED_SEND_MS = 23_000;
 /** The longest one request before a send may take over a slow link. */
-export const SLOW_LINK_LIMIT_MS = 10_000;
+const SLOW_LINK_LIMIT_MS = 10_000;
 
 /**
- * How long a plain request may take now. Before a send it gets the time that the
- * send itself does not need, so a slow link has a chance. Elsewhere it stays short.
+ * How long a request may take now. Before a send, a plain one to a machine that may be
+ * waited for (`mayWait`) gets the time that the send itself does not need, so a slow link
+ * has a chance. Nothing gets more than what is left. Without a deadline it stays short.
  */
-export const limitBeforeSend = Effect.gen(function* () {
-  const deadline = yield* SendDeadline;
-  if (deadline === Number.POSITIVE_INFINITY) return PEER_REQUEST_TIMEOUT;
-  const spare = deadline - (yield* epochMs) - Duration.toMillis(TURN_DISPATCH_TIMEOUT);
-  return Duration.millis(
-    Math.min(SLOW_LINK_LIMIT_MS, Math.max(Duration.toMillis(PEER_REQUEST_TIMEOUT), spare)),
-  );
-});
+export const limitBeforeSend = (mayWait: boolean) => (own?: Duration.Duration) =>
+  Effect.gen(function* () {
+    const usual = own ?? PEER_REQUEST_TIMEOUT;
+    const deadline = yield* SendDeadline;
+    if (deadline === Number.POSITIVE_INFINITY) return usual;
+    const left = Math.max(0, deadline - (yield* epochMs));
+    const spare = left - Duration.toMillis(TURN_DISPATCH_TIMEOUT);
+    const limit =
+      own || !mayWait
+        ? Duration.toMillis(usual)
+        : Math.min(SLOW_LINK_LIMIT_MS, Math.max(Duration.toMillis(usual), spare));
+    return Duration.millis(Math.min(limit, left));
+  });
 
 /** Bounds every wait and retry in `effect` together. A tighter bound around it still holds. */
 export const withSendDeadline = <A, E, R>(
