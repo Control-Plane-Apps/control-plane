@@ -2417,7 +2417,7 @@ const make = Effect.gen(function* () {
       );
     });
 
-  const stop: RemoteAgentsShape["stop"] = (record, options) =>
+  const stop = (record: RemoteAgentRecord, options: LifecycleOptions, listed: boolean) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
       if (record.state === "pending" && record.createAttempted === false) {
@@ -2444,9 +2444,10 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(storeFailed));
       const key = `${record.threadId}:${record.stoppingAt ?? createdAt}`;
       // Only a refusal of the first step can release the queue. Later refusals
-      // cannot undo an acknowledged interrupt or session stop.
+      // cannot undo an acknowledged interrupt or session stop. An earlier Stop is only
+      // given up once the thread list was read: this one may be refused for its sender.
       const recoverFirstRefusal = (error: RemoteAgentError) =>
-        error.lifecycleRefused && (!record.stoppingAt || error.turnRefused)
+        error.lifecycleRefused && (!record.stoppingAt || (listed && error.turnRefused))
           ? store
               .update(record.threadId, (latest) => ({ ...latest, stoppingAt: null }))
               .pipe(Effect.mapError(storeFailed))
@@ -4084,7 +4085,7 @@ const make = Effect.gen(function* () {
                   .pipe(Effect.mapError(storeFailed));
                 return { stopped: true, archived: true };
               });
-            return stop(lifecycle, options).pipe(
+            return stop(lifecycle, options, listed).pipe(
               Effect.catch((error) =>
                 !listed
                   ? Effect.fail(error)

@@ -3785,34 +3785,38 @@ describe("remote lifecycle identity", () => {
     }),
   );
 
-  it.effect("a manager's Stop that the machine refuses changes nothing for a pinned agent", () =>
-    Effect.gen(function* () {
-      const { peer, run } = harness();
-      Object.assign(peer.service, {
-        dispatch: () => Effect.fail(new PeerError({ kind: "turn-refused", detail: "Refused." })),
-      });
-      yield* run(
+  for (const stoppingAt of [null, TEST_NOW])
+    it.effect(
+      `a manager's Stop that the machine refuses changes nothing for a pinned agent${stoppingAt ? " with an open Stop" : ""}`,
+      () =>
         Effect.gen(function* () {
-          const remote = yield* RemoteAgents;
-          const store = yield* RemoteAgentStore;
-          const record = makeRecord();
-          yield* store.put(record);
-          peer.threads.set(
-            record.threadId,
-            makePeerThread(record.threadId, { pinnedAt: TEST_NOW }),
-          );
-          const error = yield* Effect.flip(
-            remote.stop(record, { archive: false, oneOffOnly: true }),
-          );
-          expect(error.detail).toBe("This is no longer a managed one-off agent.");
-          expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
-            state: "open",
-            stoppingAt: null,
+          const { peer, run } = harness();
+          Object.assign(peer.service, {
+            dispatch: () =>
+              Effect.fail(new PeerError({ kind: "turn-refused", detail: "Refused." })),
           });
+          yield* run(
+            Effect.gen(function* () {
+              const remote = yield* RemoteAgents;
+              const store = yield* RemoteAgentStore;
+              const record = makeRecord({ stoppingAt });
+              yield* store.put(record);
+              peer.threads.set(
+                record.threadId,
+                makePeerThread(record.threadId, { pinnedAt: TEST_NOW }),
+              );
+              const error = yield* Effect.flip(
+                remote.stop(record, { archive: false, oneOffOnly: true }),
+              );
+              expect(error.detail).toBe("This is no longer a managed one-off agent.");
+              expect(Option.getOrThrow(yield* store.get(record.threadId))).toMatchObject({
+                state: "open",
+                stoppingAt,
+              });
+            }),
+          );
         }),
-      );
-    }),
-  );
+    );
 
   it.effect("refuses a recreated linked worker before issuing a command", () =>
     Effect.gen(function* () {
