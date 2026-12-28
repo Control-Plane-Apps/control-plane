@@ -215,6 +215,9 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     }
     const input = { key: event.key, modifiers: names } as PreviewAutomationPressInput;
     const keys = makePreviewAutomationKeySequence(input, { isMac: options.isMac });
+    // The engine cannot play keys it does not know, like AltGraph. The page would
+    // get a nameless key, which then looks like a press on this machine.
+    if (keys.keyDown.windowsVirtualKeyCode === 0) return;
     const command = keys.keyDown.commands?.[0];
     // The clipboard has its own messages, so these never touch the clipboard
     // of the machine the page runs on.

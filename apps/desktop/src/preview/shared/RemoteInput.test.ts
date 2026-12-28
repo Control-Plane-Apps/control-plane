@@ -318,4 +318,17 @@ describe("input from a person elsewhere", () => {
       send.mock.calls.some(([, params]) => params?.["expression"] === copyExpression(true)),
     ).toBe(false);
   });
+
+  it.each(["AltGraph", "ContextMenu", "F13", "AudioVolumeUp"])(
+    "does not play %s, which would reach the page without a name",
+    async (name) => {
+      const { input, contents, onSend } = setup();
+      await input.handle(key("down", name));
+      await input.handle(key("up", name));
+      expect(contents.sendInputEvent).not.toHaveBeenCalled();
+      expect(onSend).not.toHaveBeenCalled();
+      await input.handle(key("down", "Shift", 8));
+      expect(onSend).toHaveBeenCalledTimes(1);
+    },
+  );
 });
