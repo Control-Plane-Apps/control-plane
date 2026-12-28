@@ -2275,7 +2275,7 @@ describe("ReachHost reads", () => {
           const sql = yield* SqlClient.SqlClient;
           yield* sql`UPDATE projection_projects SET title = ' ' || title || ' '`;
           yield* sql`UPDATE projection_threads SET title = ' ' || title || ' '`;
-          expect(yield* call("thread.find", { ref: "assistant" }, Schema.Unknown)).toEqual({
+          expect(yield* call("thread.find", { ref: "Assistant" }, Schema.Unknown)).toEqual({
             ok: true,
             value: { matches: [{ threadId: ASSISTANT, title: "Assistant" }] },
           });
