@@ -43,6 +43,15 @@ const completedTurn = {
   completedAt: TEST_NOW,
   assistantMessageId: null,
 };
+const endedSession = {
+  threadId: ThreadId.make("remote-1"),
+  status: "error" as const,
+  providerName: "codex",
+  runtimeMode: "approval-required" as const,
+  activeTurnId: null,
+  lastError: "Made-up error.",
+  updatedAt: TEST_NOW,
+};
 const REQUEST_ID = "cp-agent-message:coordinator:r1";
 const request: NonNullable<RemoteAgentRecord["inFlight"]> = {
   messageId: REQUEST_ID,
@@ -348,28 +357,75 @@ describe("a slow answer", () => {
     ),
   );
 
-  it.effect("does not act on a hold, a new message or a Stop it cannot know about", () =>
+  it.effect("does not act on a send, hold, Stop, handoff or settle it cannot know about", () =>
     Effect.gen(function* () {
-      const changes: Array<Partial<RemoteAgentRecord>> = [
-        { waitId: "held" },
-        { stoppingAt: iso(4_000) },
-        { inFlight: { ...request, messageId: "cp-agent-message:coordinator:r2" } },
-        { queuedSends: [queued("m3", iso(4_000))] },
-        { state: "settled", endedAt: iso(4_000) },
+      const handoff = { placement: null, note: null, requestedAt: TEST_NOW };
+      const waiting = { queuedSends: [queued("m2")] };
+      const changes: Array<[Partial<RemoteAgentRecord>, Partial<RemoteAgentRecord>]> = [
+        [waiting, { queuedSends: [queued("m3", iso(4_000))] }],
+        [waiting, { waitId: "held" }],
+        [{ ...waiting, waitId: "held" }, { waitId: null }],
+        [waiting, { stoppingAt: iso(4_000) }],
+        [{ ...waiting, stoppingAt: TEST_NOW }, { stoppingAt: null }],
+        [{ ...waiting, handoff: handoff as never }, { handoff: null }],
+        [waiting, { state: "settled", endedAt: iso(4_000) }],
       ];
-      for (const change of changes)
+      for (const [before, change] of changes)
         yield* slowAnswer((h) =>
           Effect.gen(function* () {
             h.link.readMs = () => 8_000;
             h.peer.threads.set("remote-1", makePeerThread("remote-1"));
-            yield* h.store.put(makeRecord({ queuedSends: [queued("m2")] }));
+            yield* h.store.put(makeRecord(before));
             yield* h.poll(4_000);
             yield* h.store.update("remote-1", (record) => ({ ...record, ...change }));
             yield* h.poll(5_000);
-            expect(h.starts, JSON.stringify(change)).toHaveLength(0);
+            expect(h.reads.filter((read) => read.end !== null)).toHaveLength(1);
+            expect(h.starts, JSON.stringify([before, change])).toHaveLength(0);
+            expect((yield* get(h.store)).queuedSends).toHaveLength(1);
           }),
         );
     }),
+  );
+
+  it.effect(
+    "does not fail a request sent after it began, or lose an agent started or moved since",
+    () =>
+      slowAnswer((h) =>
+        Effect.gen(function* () {
+          h.link.readMs = () => 8_000;
+          const old = { createdAt: iso(-200_000), state: "pending" as const };
+          const sent = { inFlight: { ...request, sentAt: iso(4_000) } };
+          // What each agent was when the read began, and what it is once the machine has it.
+          const agents: Record<string, [Partial<RemoteAgentRecord>, Partial<RemoteAgentRecord>]> = {
+            sent: [{}, sent],
+            started: [{ state: "pending", createAttempted: true }, { state: "open" }],
+            created: [{ ...old, createAttempted: false }, { createAttempted: true }],
+            moved: [{ peerProjectId: "old-project" }, { peerProjectId: "peer-project" }],
+          };
+          h.peer.threads.set("sent", makePeerThread("sent", { session: endedSession }));
+          for (const [threadId, [before]] of Object.entries(agents))
+            yield* h.store.put(makeRecord({ threadId, ...before }));
+          yield* h.poll(4_000);
+          for (const [id, [before, change]] of Object.entries(agents)) {
+            const { createdAt } = makeRecord(before);
+            h.peer.threads.set(id, makePeerThread(id, { createdAt, latestTurn: completedTurn }));
+            h.peer.details.set(id, { messages: answered });
+            yield* h.store.update(id, (record) => ({ ...record, ...change }));
+          }
+          yield* h.poll(5_000);
+          expect(h.pushes()).toHaveLength(0);
+          for (const [id, state] of [
+            ["sent", "open"],
+            ["started", "open"],
+            ["created", "pending"],
+            ["moved", "open"],
+          ] as const)
+            expect((yield* get(h.store, id)).state, id).toBe(state);
+          yield* h.poll(20_000);
+          expect(h.pushes()).toHaveLength(1);
+          expect(JSON.stringify(h.pushes())).not.toContain("failed to start");
+        }),
+      ),
   );
 
   it.effect("does not end a message queued after it began", () =>
@@ -399,22 +455,14 @@ describe("a slow answer", () => {
     slowAnswer((h) =>
       Effect.gen(function* () {
         h.link.readMs = () => 14_000;
-        const session = {
-          threadId: ThreadId.make("remote-1"),
-          status: "stopped" as const,
-          providerName: "codex",
-          runtimeMode: "approval-required" as const,
-          activeTurnId: null,
-          lastError: null,
-          updatedAt: TEST_NOW,
-        };
+        const session = { ...endedSession, status: "stopped" as const };
         // Sent just before the read, which therefore cannot show its turn yet.
-        yield* TestClock.adjust(1);
         yield* finished(h, { inFlight: { ...request, sentAt: iso(-3_000) } });
         h.peer.threads.set("remote-1", makePeerThread("remote-1", { session }));
         yield* h.poll(2_000);
         h.peer.threads.set("remote-1", makePeerThread("remote-1", { latestTurn: completedTurn }));
-        yield* h.poll(14_000);
+        yield* h.poll(13_000);
+        expect(h.reads[0]!.end).toBe(14_001);
         expect(h.pushes()).toHaveLength(0);
         yield* h.poll(20_000);
         expect(h.pushes()).toHaveLength(1);
