@@ -50,7 +50,7 @@ export interface OwnerConnectionOptions {
 
 const FIRST_PAUSE_MS = 1_000;
 const LONGEST_PAUSE_MS = 30_000;
-/** For what does not pass by itself: an older server, or a session that was refused. */
+/** For what does not pass by itself: an older server, or no new session after a refusal. */
 const RARE_PAUSE_MS = 60_000;
 /** The server sends something every 15 seconds. */
 const SILENCE_MS = 45_000;
@@ -111,9 +111,10 @@ export const createOwnerConnection = (options: OwnerConnectionOptions) => {
         return;
       case "revoked":
       case "not-allowed":
+        // The app can often get a new session at once. The refused one is never sent again.
         refusedToken = token;
         doubtedToken = token;
-        return retryAfter(RARE_PAUSE_MS);
+        return retryLater();
       case "client-too-old":
       case "server-too-old":
         return retryAfter(RARE_PAUSE_MS);

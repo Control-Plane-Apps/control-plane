@@ -143,7 +143,7 @@ describe("the connection to this machine's server", () => {
       await wait(300_000);
       expect(sockets).toHaveLength(1);
       renew();
-      await wait(60_000);
+      await wait(2_000);
       expect(sockets.map(({ endpoint }) => endpoint.token)).toEqual([
         "made-up-token-1",
         "made-up-token-2",
@@ -151,21 +151,33 @@ describe("the connection to this machine's server", () => {
     },
   );
 
-  it("asks about a session that was refused, slowly, and goes on with the new one", async () => {
+  it("asks about a session that was refused at once, and goes on with the new one", async () => {
     const { start, sockets, latest, renew, recheck, connection } = setup();
     await start();
     recheck.mockImplementationOnce(async () => void renew());
     latest().events.closed(code("revoked"));
-    await wait(59_000);
-    expect(recheck).not.toHaveBeenCalled();
     await wait(1_000);
     expect(recheck.mock.calls).toEqual([["made-up-token-1"]]);
     expect(latest().endpoint.token).toBe("made-up-token-2");
     // Turned away before the first message: no reason is given for that.
     latest().events.closed(1006);
-    await wait(1_000);
+    await wait(2_000);
     expect(recheck.mock.calls).toEqual([["made-up-token-1"], ["made-up-token-2"]]);
     expect(sockets).toHaveLength(3);
+    connection.stop();
+  });
+
+  it("asks rarely while there is no new session", async () => {
+    const { start, sockets, latest, recheck, connection } = setup();
+    await start();
+    latest().events.closed(code("revoked"));
+    await wait(1_000);
+    expect(recheck).toHaveBeenCalledTimes(1);
+    await wait(59_000);
+    expect(recheck).toHaveBeenCalledTimes(1);
+    await wait(1_000);
+    expect(recheck).toHaveBeenCalledTimes(2);
+    expect(sockets).toHaveLength(1);
     connection.stop();
   });
 
