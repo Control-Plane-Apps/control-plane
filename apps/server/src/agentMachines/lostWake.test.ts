@@ -470,6 +470,59 @@ describe("a machine that answers reads but never takes the message", () => {
       expect(h.pushes()[0]).not.toContain("not sent");
     }));
 
+  for (const [name, end] of [
+    [
+      "stopped",
+      () =>
+        Effect.flatMap(RemoteAgents, (remote) =>
+          Effect.flatMap(saved, (record) => remote.stop(record, { archive: false })),
+        ),
+    ],
+    [
+      "settled on its machine",
+      (h) =>
+        Effect.sync(() =>
+          h.peer.threads.set("remote-1", { ...awakeThread, settledAt: "1970-01-01T00:01:05.000Z" }),
+        ),
+    ],
+    ["gone from its machine", (h) => Effect.sync(() => h.peer.threads.delete("remote-1"))],
+    [
+      "dismissed",
+      () =>
+        Effect.flatMap(RemoteAgentStore, (store) =>
+          store.update("remote-1", (record) => ({
+            ...record,
+            state: "lost" as const,
+            endedAt: LATER,
+          })),
+        ),
+    ],
+  ] satisfies ReadonlyArray<[string, (h: Harness) => Effect.Effect<unknown, unknown, any>]>)
+    test(`leaves it open after such an attempt when the agent is ${name}`, (h) =>
+      Effect.gen(function* () {
+        yield* turnAtHome;
+        yield* seed(h, settledRecord(), awakeThread);
+        h.link.uncommitted = "cp-remote-send:remote-1:instruction-one";
+        h.link.start = () => "never arrives";
+        yield* send({ receiptId: "instruction-one" });
+        yield* poll(0.1);
+        expect((yield* saved).queuedSends[0]!.baselineTurnId).toBeUndefined();
+        yield* end(h);
+        yield* poll(3);
+        expect(h.asked).toHaveLength(1);
+        expect(h.activities("agent-send.dropped")).toEqual([]);
+        const told = [
+          ...h.pushes(),
+          ...h
+            .activities("agent-send.failed")
+            .map((command) =>
+              command.type === "thread.activity.append" ? JSON.stringify(command.activity) : "",
+            ),
+        ];
+        expect(told).toEqual([expect.stringMatching(/may (or may not )?have arrived/)]);
+        expect((yield* saved).queuedSends).toEqual([]);
+      }));
+
   test("a message that did arrive is recognised instead of reported as doubtful", (h) =>
     Effect.gen(function* () {
       yield* seed(h);
