@@ -127,9 +127,10 @@ const ResultActivityRow = Schema.Struct({
   activityId: Schema.String,
   payload: Schema.fromJsonString(Schema.Struct({ text: Schema.String })),
 });
-// Callers send plain strings. One that cannot be an id here names nothing, as before.
-const isProjectId = Schema.is(ProjectId);
-const isThreadId = Schema.is(ThreadId);
+// Callers send plain strings and an id must match exactly. The id schemas accept outer spaces
+// and trim them on the way into SQL, so " acme" would otherwise find "acme".
+// Titles are the other difference: the full list trims them, the smaller reads do not.
+const canBeId = (value: string) => value !== "" && value === value.trim();
 const decodeResultActivityRow = Schema.decodeOption(ResultActivityRow);
 
 export const make = Effect.gen(function* () {
@@ -187,13 +188,13 @@ export const make = Effect.gen(function* () {
 
   /** A live, marked, non-global Project here, or an error naming it. */
   const requireProject = (projectId: string) =>
-    (isProjectId(projectId)
-      ? snapshots.getProjectShellById(projectId).pipe(Effect.mapError(readFailed))
+    (canBeId(projectId)
+      ? snapshots.getProjectShellById(ProjectId.make(projectId)).pipe(Effect.mapError(readFailed))
       : Effect.succeedNone
     ).pipe(
       Effect.flatMap((found) => {
         const project = Option.getOrUndefined(found);
-        return project !== undefined && isReachableProject(project)
+        return project !== undefined && project.id === projectId && isReachableProject(project)
           ? Effect.succeed(
               project as OrchestrationProjectShell & {
                 assistant: NonNullable<OrchestrationProjectShell["assistant"]>;
@@ -299,7 +300,12 @@ export const make = Effect.gen(function* () {
       snapshotSequence: snapshot.snapshotSequence,
       projects: overviewProjectsOf({
         ...snapshot,
-        threads: [...snapshot.threads, ...settled.flatMap(Option.toArray)],
+        threads: [
+          ...snapshot.threads,
+          ...settled
+            .flatMap(Option.toArray)
+            .map((thread) => ({ ...thread, title: thread.title.trim() })),
+        ],
       }),
       workspaces: overviewWorkspacesOf(snapshot),
     } satisfies OverviewResult;
@@ -331,7 +337,7 @@ export const make = Effect.gen(function* () {
       });
       return {
         projectId: project.id,
-        title: project.title,
+        title: project.title.trim(),
         coordinatorThreadId: coordinatorId,
         messageId,
         startedNow: !sent.queued,
@@ -356,11 +362,12 @@ export const make = Effect.gen(function* () {
       // After the answers: a thread that goes away in between is reported lost, as before.
       const titles = new Map<string, string>();
       for (const threadId of new Set(input.requests.map((entry) => entry.threadId))) {
-        if (!isThreadId(threadId)) continue;
+        if (!canBeId(threadId)) continue;
         const thread = yield* snapshots
-          .getThreadRuntimeContext(threadId)
+          .getThreadRuntimeContext(ThreadId.make(threadId))
           .pipe(Effect.mapError(readFailed));
-        if (Option.isSome(thread)) titles.set(threadId, thread.value.title);
+        if (Option.isSome(thread) && thread.value.id === threadId)
+          titles.set(threadId, thread.value.title.trim());
       }
       const out: Array<ResultsResult["results"][number]> = [];
       const lost: Array<ResultsResult["lost"][number]> = [];
@@ -429,7 +436,7 @@ export const make = Effect.gen(function* () {
                 .getThreadRuntimeContext(assistant.coordinatorThreadId)
                 .pipe(Effect.mapError(readFailed));
         if (Option.isSome(thread)) {
-          return { matches: [{ threadId: thread.value.id, title: thread.value.title }] };
+          return { matches: [{ threadId: thread.value.id, title: thread.value.title.trim() }] };
         }
       }
       // A title can belong to any Project, so this reads every unsettled thread.

@@ -1901,6 +1901,22 @@ describe("ReachHost", () => {
   );
 });
 
+const toWire = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+/** Strings close to an id that must not find it, including every kind of outer space. */
+const nearIds = (id: string) => [
+  ...[" ", "\t", "\n", "\r\n", "\u00a0", "\u2003", "\u2028", "\u3000", "\ufeff"].flatMap(
+    (space) => [`${space}${id}`, `${id}${space}`],
+  ),
+  "",
+  " ",
+  "\ufeff",
+  id.toUpperCase(),
+  `${id}\u0000`,
+  `${id}\u200b`,
+  `${id}\u0301`,
+  `${id}\ud800`,
+];
+
 /**
  * More Projects and threads around `seed(true)`: settled, archived, deleted and missing ones,
  * old copies of the Assistant, and more plain threads than the overview lists.
@@ -1912,7 +1928,7 @@ const seedMixed = Effect.gen(function* () {
     sql`INSERT INTO projection_projects
       (project_id, title, workspace_root, scripts_json, assistant_json, created_at, updated_at, deleted_at)
       VALUES (${id}, ${`Title ${id}`}, ${`/tmp/${id}`}, '[]',
-        ${assistant === null ? null : JSON.stringify(assistant)}, ${createdAt}, ${createdAt},
+        ${assistant === null ? null : toWire(assistant)}, ${createdAt}, ${createdAt},
         ${deleted ? AT : null})`;
   const thread = (
     id: string,
@@ -1963,11 +1979,14 @@ const seedMixed = Effect.gen(function* () {
     { id: "second", state: "queued", agents: ["agent-settled"] },
   ].map((row) => ({ ...row, title: row.id, summary: "Made up", updatedAt: AT }));
   yield* sql`UPDATE projection_projects
-    SET assistant_json = json_set(assistant_json, '$.statuses', json(${JSON.stringify(statuses)}))
+    SET assistant_json = json_set(assistant_json, '$.statuses', json(${toWire(statuses)}))
     WHERE project_id = ${ACME}`;
+  // The list trims titles, and SQLite stores a lone surrogate as U+FFFD.
+  yield* sql`UPDATE projection_threads SET title = ' ' || title || ' '
+    WHERE thread_id IN ('coord-live', 'coord-settled', 'agent-settled')`;
+  yield* project("acme\ufffd", at(1), { coordinatorThreadId: "coord-live\ufffd" });
+  yield* thread("coord-live\ufffd", "acme\ufffd");
 });
-
-const toWire = Schema.encodeSync(Schema.UnknownFromJsonString);
 
 /** The answer exactly as it goes on the wire. */
 const wire = (op: ReachOp, input: unknown) =>
@@ -2044,6 +2063,7 @@ describe("ReachHost reads", () => {
               ]),
             ).toEqual([
               [ACME, "idle"],
+              ["acme\ufffd", "idle"],
               ["p-archived", "missing"],
               ["p-deleted", "missing"],
               ["p-live", "idle"],
@@ -2090,8 +2110,7 @@ describe("ReachHost reads", () => {
               "coord-archived",
               "coord-deleted",
               "coord-missing",
-              "",
-              " coord-live",
+              ...nearIds("coord-live"),
               "orphan",
               "coord-live",
             ].map((threadId, index) => ({ threadId, messageId: `m${index}` }));
@@ -2121,9 +2140,7 @@ describe("ReachHost reads", () => {
               "row-deleted",
               "old-deleted-home",
               "nope",
-              "",
-              " acme",
-              "acme ",
+              ...nearIds(ACME),
             ]) {
               const project = full.projects.find((entry) => entry.id === id);
               const allowed = project !== undefined && isReachableProject(project);
@@ -2158,6 +2175,14 @@ describe("ReachHost reads", () => {
     run(
       withoutFullList(
         Effect.gen(function* () {
+          // Titles come back trimmed, as the list returned them.
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE projection_projects SET title = ' ' || title || ' '`;
+          yield* sql`UPDATE projection_threads SET title = ' ' || title || ' '`;
+          expect(yield* call("thread.find", { ref: "assistant" }, Schema.Unknown)).toEqual({
+            ok: true,
+            value: { matches: [{ threadId: ASSISTANT, title: "Assistant" }] },
+          });
           const asked = yield* call(
             "ask",
             { askId: "abc123def456", projectId: ACME, question: "What is blocked?" },
