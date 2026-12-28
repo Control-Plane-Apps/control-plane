@@ -14,9 +14,15 @@ import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeFS from "node:fs";
 
-import { fileDigest as digest, keepUnreadable, unreadableRegistry } from "./linkedAgentCopies.ts";
+import {
+  fileDigest as digest,
+  keepUnreadable,
+  readUnreadable,
+  unreadableRegistry,
+} from "./linkedAgentCopies.ts";
 import type { LinkedAgentRows } from "./linkedAgentDatabase.ts";
 import { addLinkedAgentReports } from "./linkedAgentReports.ts";
+import { canKeep } from "./linkedAgentRows.ts";
 import { RemoteAgentStoreError, storeFailure } from "./remoteAgentStoreError.ts";
 
 /**
@@ -73,6 +79,12 @@ export const importLinkedAgents = Effect.fn("linkedAgents.import")(function* (op
     try: () => (NodeFS.existsSync(filePath) ? NodeFS.readFileSync(filePath) : null),
     catch: storeFailure("read remote-agents.json"),
   });
+  // An earlier version, or this one in a run whose import failed, set a list aside. Nobody was told.
+  const aside = yield* Effect.try({
+    try: () => readUnreadable(stateDir),
+    catch: storeFailure("read remote-agents.json.unreadable"),
+  });
+  if (aside) yield* addLinkedAgentReports(sql, [unreadableRegistry(digest(aside))], at);
   if (bytes === null) return yield* switchOn(null, []);
   yield* Effect.try({
     try: () => keepUntouched(stateDir, bytes, DateTime.toEpochMillis(now)),
@@ -93,7 +105,7 @@ export const importLinkedAgents = Effect.fn("linkedAgents.import")(function* (op
   for (const [index, agent] of file.value.agents.entries()) {
     if (index % 50 === 49) yield* Effect.yieldNow;
     const record = decodeRecord(agent);
-    if (Option.isNone(record)) {
+    if (Option.isNone(record) || !canKeep(record.value)) {
       unreadable.push(encodeJson(agent));
       continue;
     }

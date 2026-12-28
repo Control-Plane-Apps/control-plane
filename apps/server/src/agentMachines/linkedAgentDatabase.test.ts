@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -171,7 +172,6 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
           yield* store.put(record("new"));
         }),
       );
-      assert.strictEqual(read(file), text);
       assert.strictEqual(read(untouched), text);
       assert.notStrictEqual(NodeFS.statSync(untouched).ino, NodeFS.statSync(file).ino);
       assert.deepEqual(files().toSorted(), [
@@ -180,7 +180,6 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
       ]);
 
       // The release before the switch, and any later start, use the database they find.
-      write(encodeWhole({ version: 1, agents: [record("stale")] }));
       for (const switchOn of [false, true])
         yield* server(switchOn, ({ store }) =>
           Effect.gen(function* () {
@@ -203,7 +202,7 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
           assert.deepEqual(ids(yield* store.list), ["a"]);
         }),
       );
-      assert.deepEqual(files(), []);
+      assert.deepEqual(files(), ["remote-agents.json"]);
     }),
   );
 
@@ -263,10 +262,10 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
         Effect.gen(function* () {
           assert.deepEqual(yield* store.list, []);
           assert.match((yield* Effect.flip(store.listForMove)).detail, /unreadable/);
-          assert.include((yield* storeRow(sql)).reports, "registry-unreadable");
+          assert.include((yield* storeRow(sql)).reports, "list:unreadable:");
         }),
       );
-      assert.isFalse(NodeFS.existsSync(file));
+      assert.strictEqual(read(file), "{ not json");
       assert.strictEqual(read(`${file}.unreadable`), "{ not json");
       assert.strictEqual(read(untouched), "{ not json");
     }),
@@ -419,6 +418,227 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
     }),
   );
 
+  it.effect.each([true, false])(
+    "keeps empty and missing result assignments apart (empty: %s)",
+    (empty) =>
+      Effect.gen(function* () {
+        const { server } = yield* setup;
+        const manager = record("m", {
+          manager: true,
+          resultReceipts: ["r1"],
+          ...(empty ? { resultAssignments: {}, resultPlacements: {} } : {}),
+        });
+        yield* server(true, ({ store }) => store.put(manager));
+        yield* server(true, ({ store }) =>
+          Effect.map(store.list, (agents) => assert.deepEqual(agents, [manager])),
+        );
+      }),
+  );
+
+  it.effect("puts a new agent after one that only a newer version can read", () =>
+    Effect.gen(function* () {
+      const { server } = yield* setup;
+      yield* server(true, ({ store, sql }) =>
+        Effect.gen(function* () {
+          yield* store.put(record("a"));
+          yield* store.put(record("b"));
+          yield* sql`UPDATE linked_agents SET revision = 100,
+            record = json_set(record, '$.state', 'sleeping') WHERE thread_id = 'b'`;
+          yield* sql`UPDATE linked_agent_store SET revision = 100`;
+          yield* store.put(record("c"));
+          assert.deepEqual(yield* sql`SELECT thread_id, position FROM linked_agents ORDER BY 2`, [
+            { thread_id: "a", position: 0 },
+            { thread_id: "b", position: 1 },
+            { thread_id: "c", position: 2 },
+          ]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("sets aside an agent whose id the database cannot hold, and saves the others", () =>
+    Effect.gen(function* () {
+      const { server, write } = yield* setup;
+      write(encodeWhole({ version: 1, agents: [record("a"), record("t\ud800x")] }));
+      yield* server(true, ({ store, sql }) =>
+        Effect.gen(function* () {
+          yield* store.update("a", (agent) => ({ ...agent, title: "New" }));
+          assert.deepEqual(yield* store.list, [record("a", { title: "New" })]);
+          assert.include((yield* storeRow(sql)).unreadable, "ud800x");
+        }),
+      );
+    }),
+  );
+
+  it.effect("does not import over what another server imported and saved meanwhile", () =>
+    Effect.gen(function* () {
+      const { server, stateDir, write } = yield* setup;
+      const text = encodeWhole({ version: 1, agents: [record("a")] });
+      write(text);
+      yield* server(true, ({ store }) => store.put(record("saved-later")));
+      // As this server finds it: not active yet, then switched on while it waits for the lock.
+      const other = new NodeSqlite.DatabaseSync(`${stateDir}/state.sqlite`);
+      other.exec("UPDATE linked_agent_store SET active = 0");
+      const all = NodeSqlite.StatementSync.prototype.all;
+      let asked = 0;
+      NodeSqlite.StatementSync.prototype.all = function (
+        this: NodeSqlite.StatementSync,
+        ...params
+      ) {
+        const rows = Reflect.apply(all, this, params) as ReturnType<typeof all>;
+        if (this.sourceSQL.startsWith("SELECT active FROM") && asked++ === 0)
+          other.exec("UPDATE linked_agent_store SET active = 1");
+        return rows;
+      } as typeof all;
+      yield* server(true, ({ store }) =>
+        Effect.map(store.list, (agents) => assert.deepEqual(ids(agents), ["a", "saved-later"])),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            NodeSqlite.StatementSync.prototype.all = all;
+            other.close();
+          }),
+        ),
+      );
+      assert.isAbove(asked, 1);
+    }),
+  );
+
+  /** The import's COMMIT fails as on a full disk, and SQLite undoes the transaction. */
+  const failImportCommit = Effect.acquireRelease(
+    Effect.sync(() => {
+      const { run } = NodeSqlite.StatementSync.prototype;
+      const { prepare } = NodeSqlite.DatabaseSync.prototype;
+      let database: NodeSqlite.DatabaseSync;
+      let imported = false;
+      NodeSqlite.DatabaseSync.prototype.prepare = function (this: NodeSqlite.DatabaseSync, text) {
+        database = this;
+        return Reflect.apply(prepare, this, [text]);
+      };
+      NodeSqlite.StatementSync.prototype.run = function (
+        this: NodeSqlite.StatementSync,
+        ...params
+      ) {
+        if (imported && this.sourceSQL === "COMMIT") {
+          imported = false;
+          database.exec("ROLLBACK");
+          throw new Error("disk I/O error (planted)");
+        }
+        if (this.sourceSQL.includes("SET active = 1")) imported = true;
+        return Reflect.apply(run, this, params) as ReturnType<typeof run>;
+      } as typeof run;
+      return { run, prepare };
+    }),
+    ({ run, prepare }) =>
+      Effect.sync(() => {
+        NodeSqlite.StatementSync.prototype.run = run;
+        NodeSqlite.DatabaseSync.prototype.prepare = prepare;
+      }),
+  );
+
+  it.effect("tells about an unreadable file even when the import that found it was not saved", () =>
+    Effect.gen(function* () {
+      const { file, read, server, untouched, write } = yield* setup;
+      write("{ not json");
+      yield* failImportCommit.pipe(
+        Effect.andThen(
+          server(true, ({ store, sql }) =>
+            Effect.gen(function* () {
+              const row = yield* storeRow(sql);
+              assert.strictEqual(row.active, 0);
+              assert.match(row.import_error!, /planted/);
+              // The file is in charge for this run and sets its own bad list aside.
+              yield* store.put(record("a"));
+              assert.include(read(file), '"threadId":"a"');
+            }),
+          ),
+        ),
+        Effect.scoped,
+      );
+      for (let start = 0; start < 2; start++)
+        yield* server(true, ({ store, sql }) =>
+          Effect.gen(function* () {
+            assert.deepEqual(ids(yield* store.list), ["a"]);
+            assert.lengthOf((yield* storeRow(sql)).reports.match(/list:unreadable:/g)!, 1);
+            assert.match((yield* Effect.flip(store.listForMove)).detail, /unreadable/);
+          }),
+        );
+      assert.strictEqual(read(`${file}.unreadable`), "{ not json");
+      assert.strictEqual(read(untouched).includes('"threadId":"a"'), true);
+    }),
+  );
+
+  // Which store a server uses is decided when it starts. One that still uses the file saves there,
+  // and the server on the database has to take that in.
+  it.effect("takes in what a server that already ran on the file saves after the switch", () =>
+    Effect.gen(function* () {
+      const { server, write } = yield* setup;
+      write(encodeWhole({ version: 1, agents: [record("a"), record("b")] }));
+      yield* server(false, (old) =>
+        server(true, (fresh) =>
+          Effect.gen(function* () {
+            yield* old.store.put(record("by-old"));
+            yield* fresh.store.put(record("by-new"));
+            yield* old.store.update("a", (agent) => ({ ...agent, title: "Old title" }));
+            yield* TestClock.adjust("2 minutes");
+            const agents = yield* fresh.store.list;
+            assert.sameMembers(ids(agents), ["a", "b", "by-old", "by-new"]);
+            assert.strictEqual(agents.find((agent) => agent.threadId === "a")!.title, "Old title");
+            // And the other way round. This save returns once the file has everything.
+            yield* fresh.store.update("by-new", (agent) => ({ ...agent, createAttempted: true }));
+            assert.sameMembers(ids(yield* old.store.list), ["a", "b", "by-old", "by-new"]);
+            yield* old.store.put(record("by-old-later"));
+          }),
+        ),
+      );
+      yield* server(true, ({ store }) =>
+        Effect.gen(function* () {
+          assert.sameMembers(ids(yield* store.list), [
+            "a",
+            "b",
+            "by-old",
+            "by-new",
+            "by-old-later",
+          ]);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "takes in what a server saves that gave up waiting for the import",
+    () =>
+      Effect.gen(function* () {
+        const { server, stateDir, write } = yield* setup;
+        write(encodeWhole({ version: 1, agents: [record("a")] }));
+        yield* server(false, () => Effect.void);
+        const other = new NodeSqlite.DatabaseSync(`${stateDir}/state.sqlite`);
+        other.exec("BEGIN IMMEDIATE");
+        yield* server(true, (late) =>
+          Effect.gen(function* () {
+            other.exec("COMMIT");
+            other.close();
+            assert.strictEqual((yield* storeRow(late.sql)).active, 0);
+            yield* server(true, ({ store }) =>
+              Effect.gen(function* () {
+                assert.deepEqual(ids(yield* store.list), ["a"]);
+                yield* late.store.put(record("by-late"));
+                yield* TestClock.adjust("2 minutes");
+                assert.deepEqual(ids(yield* store.list), ["a", "by-late"]);
+              }),
+            );
+            yield* late.store.put(record("by-late-2"));
+          }),
+        );
+        yield* server(true, ({ store }) =>
+          Effect.gen(function* () {
+            assert.deepEqual(ids(yield* store.list), ["a", "by-late", "by-late-2"]);
+          }),
+        );
+      }),
+    30_000,
+  );
+
   it.effect("writes one row for one new result", () =>
     Effect.gen(function* () {
       const { server } = yield* setup;
@@ -436,8 +656,9 @@ it.layer(NodeServices.layer)("linked agents in the database", (it) => {
           const overhead = (yield* changes) - bare;
           const before = yield* changes;
           yield* store.update("m", (agent) => ({ ...agent, ...withResults([...many, "new"]) }));
-          // The result, the agent and the revision.
-          assert.strictEqual((yield* changes) - before - overhead, 3);
+          // The result, the agent and the revision. Then the copy: what it has of this agent, and
+          // the copy itself.
+          assert.strictEqual((yield* changes) - before - overhead, 5);
           assert.deepEqual(
             Option.getOrThrow(yield* store.get("m")),
             record("m", withResults([...many, "new"])),

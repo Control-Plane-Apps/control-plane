@@ -21,6 +21,7 @@ import { makeLinkedAgentCopies } from "./linkedAgentCopies.ts";
 import { changeLinkedAgentReports } from "./linkedAgentReports.ts";
 import { fromRows, toRows } from "./linkedAgentRows.ts";
 import {
+  describeFailure,
   isRemoteAgentStoreError,
   RemoteAgentStoreError,
   storeFailure,
@@ -42,7 +43,7 @@ export interface Saved {
   readonly entries: ReadonlyMap<string, Entry>;
   readonly records: readonly RemoteAgentRecord[];
   /** Agents only another version can read. They are kept, never listed and never replaced. */
-  readonly unreadable: ReadonlySet<string>;
+  readonly unreadable: ReadonlyMap<string, { readonly position: number }>;
 }
 
 interface AgentRow {
@@ -59,7 +60,7 @@ const NOTHING: Saved = {
   checkedAt: 0,
   entries: new Map(),
   records: [],
-  unreadable: new Set(),
+  unreadable: new Map(),
 };
 
 /** Reads and writes the rows. Writes need the caller's transaction, with the write lock taken. */
@@ -68,7 +69,7 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
 
   const apply = Effect.fnUntraced(function* (base: Saved, rows: readonly AgentRow[], now: number) {
     const entries = new Map(base.entries);
-    const unreadable = new Set(base.unreadable);
+    const unreadable = new Map(base.unreadable);
     let revision = base.revision;
     for (const [index, row] of rows.entries()) {
       if (index % 50 === 49) yield* Effect.yieldNow;
@@ -80,7 +81,7 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
       if (Option.isSome(record))
         entries.set(row.thread_id, { record: record.value, position: row.position });
       else {
-        unreadable.add(row.thread_id);
+        unreadable.set(row.thread_id, { position: row.position });
         yield* Effect.logWarning("a linked agent's saved record could not be read", {
           threadId: row.thread_id,
         });
@@ -186,12 +187,13 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
 
   /**
    * Makes `next` the whole list, in this order, and writes only the agents that differ.
-   * `beforeRunning` gets the list as it was, before the first change after a complete copy.
+   * `beforeRunning` gets the list as it was, before the first change after a complete copy, and
+   * says whether the file now has exactly that.
    */
   const save = Effect.fnUntraced(
     function* (
       next: readonly RemoteAgentRecord[],
-      beforeRunning?: (saved: Saved) => Effect.Effect<void>,
+      beforeRunning?: (saved: Saved) => Effect.Effect<boolean>,
     ) {
       const saved = yield* read;
       for (const { threadId } of next) {
@@ -204,8 +206,9 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
           });
       }
       // Positions only grow, so an agent put at the end leaves the others alone.
-      const final = saved.records.at(-1);
-      let end = final ? saved.entries.get(final.threadId)!.position : -1;
+      let end = -1;
+      for (const { position } of [...saved.entries.values(), ...saved.unreadable.values()])
+        end = Math.max(end, position);
       let last = -1;
       const changes: { record: RemoteAgentRecord; position: number }[] = [];
       for (const record of next) {
@@ -220,9 +223,8 @@ export const makeLinkedAgentRows = (sql: SqlClient.SqlClient) => {
       if (changes.length + removed.length === 0)
         return { revision: saved.revision, changed: false, urgent: [] };
       const { revision, kind, copied } = yield* nextRevision;
-      const running = kind === "paused" || !beforeRunning;
-      if (!running) yield* beforeRunning(saved);
-      const inFile = running ? (copied ?? -1) : saved.revision;
+      const written = kind !== "paused" && beforeRunning ? yield* beforeRunning(saved) : false;
+      const inFile = written ? saved.revision : (copied ?? -1);
       const urgent: UrgentChange[] = [];
       for (const { record, position } of changes) {
         const previous = saved.entries.get(record.threadId)?.record;
@@ -283,7 +285,7 @@ export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
         (cause) => !Cause.hasInterrupts(cause),
         Effect.fnUntraced(function* (cause) {
           const error = Cause.squash(cause);
-          const detail = isRemoteAgentStoreError(error) ? error.detail : String(error);
+          const detail = describeFailure(error);
           yield* Effect.logError(
             "linked agents stay in remote-agents.json for this run; the import is tried again at the next start",
             { detail, cause: error },
@@ -367,6 +369,6 @@ export const openLinkedAgentDatabase = Effect.fnUntraced(function* (options: {
       ),
     afterSave: copies.afterSave,
     copyFailing: copies.failing,
-    unreadableRows: Effect.map(rows.read, (saved) => saved.unreadable),
+    unreadableRows: Effect.map(rows.read, (saved) => new Set(saved.unreadable.keys())),
   };
 });

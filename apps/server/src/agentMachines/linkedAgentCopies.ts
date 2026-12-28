@@ -22,7 +22,7 @@ import { copyBytes, readCopyMark, type CopyKind } from "./linkedAgentCopy.ts";
 import type { LinkedAgentRows, RegistryWrite, Saved } from "./linkedAgentDatabase.ts";
 import { adoptAgent, difference, mergeAgent, type Difference } from "./linkedAgentMerge.ts";
 import { addLinkedAgentReports } from "./linkedAgentReports.ts";
-import { fromRows, toRows } from "./linkedAgentRows.ts";
+import { canKeep, fromRows, toRows } from "./linkedAgentRows.ts";
 import { RemoteAgentStoreError, storeFailure } from "./remoteAgentStoreError.ts";
 
 const COPY_EVERY_MS = 60_000;
@@ -186,7 +186,8 @@ export const makeLinkedAgentCopies = (options: {
   const beforeRunning = (saved: Saved) =>
     Effect.gen(function* () {
       // The next check merges what an older release wrote. Until then its file stays.
-      if ((yield* readForeign(yield* readState)) !== null) return yield* wake.open;
+      if ((yield* readForeign(yield* readState)) !== null)
+        return yield* Effect.as(wake.open, false);
       const number = yield* holdNumber;
       const parts = yield* copyBytes({
         records: saved.records,
@@ -204,8 +205,12 @@ export const makeLinkedAgentCopies = (options: {
       );
       failures = 0;
       yield* options.onCopy("start", sizeOf(parts));
+      return true;
     }).pipe(
-      Effect.catchCauseIf((cause) => !Cause.hasInterrupts(cause), failed),
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterrupts(cause),
+        (cause) => Effect.as(failed(cause), false),
+      ),
       Effect.orDie,
     );
 
@@ -407,7 +412,8 @@ const mergeFile = Effect.fn("linkedAgents.merge")(function* (options: {
     const id = Option.getOrUndefined(decodeId(agent))?.threadId;
     if (id) present.add(id);
     const record = decodeRecord(agent);
-    if (Option.isSome(record)) inFile.set(record.value.threadId, record.value);
+    if (Option.isSome(record) && canKeep(record.value))
+      inFile.set(record.value.threadId, record.value);
     else if (!id || !saved.entries.has(id)) unreadable.push(encodeJson(agent));
   }
 
@@ -532,6 +538,12 @@ export const keepUnreadable = (stateDir: string, bytes: Buffer) =>
     try: () => NodeFS.writeFileSync(`${stateDir}/remote-agents.json.unreadable`, bytes),
     catch: storeFailure("set aside the unreadable remote-agents.json"),
   });
+
+/** The list that was set aside, or null. */
+export const readUnreadable = (stateDir: string) => {
+  const path = `${stateDir}/remote-agents.json.unreadable`;
+  return NodeFS.existsSync(path) ? NodeFS.readFileSync(path) : null;
+};
 
 export const unreadableRegistry = (hash: string): Omit<LinkedAgentDifference, "at"> => ({
   id: `list:unreadable:${hash}`,
