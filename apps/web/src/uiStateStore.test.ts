@@ -21,6 +21,7 @@ import {
   SIDEBAR_PROJECTS_SECTION_KEY,
   SIDEBAR_REPOSITORIES_SECTION_KEY,
   type UiState,
+  withUnlistedOrder,
 } from "./uiStateStore";
 
 function makeUiState(overrides: Partial<UiState> = {}): UiState {
@@ -425,5 +426,17 @@ describe("uiStateStore persistence", () => {
       localStorageStub.getItem(PERSISTED_STATE_KEY) ?? "{}",
     ) as PersistedUiState;
     expect(resolveProjectExpanded(persisted.projectExpandedById ?? {}, ["unknown"])).toBe(true);
+  });
+});
+
+describe("withUnlistedOrder", () => {
+  it("keeps keys of machines that are not listed yet where they were", () => {
+    expect(withUnlistedOrder(["a", "other-1", "b", "other-2"], ["b", "a", "new"])).toEqual([
+      "b",
+      "other-1",
+      "a",
+      "other-2",
+      "new",
+    ]);
   });
 });
