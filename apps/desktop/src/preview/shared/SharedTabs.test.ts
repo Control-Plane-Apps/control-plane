@@ -230,6 +230,32 @@ describe("tabs people watch from elsewhere", () => {
     expect(shared.usedRemotely("tab")).toBe(true);
   });
 
+  it("knows a remote press the page reports late, and a local one at once", async () => {
+    const { shared, watcher, send } = setup();
+    await shared.watch("tab", watcher);
+    shared.message(1, "Page.screencastFrame", frame, undefined);
+    const press = async (x: number) => {
+      const view = shared.view("tab") ?? 0;
+      const at = { x, y: 20, view, modifiers: 0, button: "left", clickCount: 1 } as const;
+      await shared.input("tab", { kind: "pointer", phase: "down", buttons: 1, ...at });
+      await shared.input("tab", { kind: "pointer", phase: "up", buttons: 0, ...at });
+    };
+    await press(10);
+    await press(40);
+    expect(send.mock.calls.filter(([method]) => method === "Input.dispatchMouseEvent")).not.toEqual(
+      [],
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    const reported = (x: number) =>
+      shared.noteInput("tab", { kind: "pointer", x, y: 20, button: 0 });
+    expect(reported(10)).toBe(true);
+    expect(reported(40)).toBe(true);
+    expect(shared.usedRemotely("tab")).toBe(true);
+    await press(10);
+    expect(reported(300)).toBe(false);
+    expect(shared.usedRemotely("tab")).toBe(false);
+  });
+
   it("gives questions to the person at this machine for 10 seconds after they act", async () => {
     const { shared, watcher, act, chooserEnabled } = setup();
     await shared.watch("tab", watcher);

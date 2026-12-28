@@ -1,6 +1,7 @@
 // @effect-diagnostics globalTimers:off -- Listener driven. Typed text and pictures must not reach spans or causes.
 import * as NodeCrypto from "node:crypto";
 
+import { inputSignalsMatch, type PreviewInputSignal } from "../InputSignal.ts";
 import {
   createPagePrompts,
   MAX_FILES,
@@ -123,8 +124,11 @@ export interface SharedTabsOptions {
 
 /** After this machine's own person acted, questions of the page go to them. */
 const LOCAL_TURN_MS = 10_000;
-/** Remote input comes back as events of the page within this time. */
+/** Chromium tells about remote input within this time, when it does not say which. */
 const REMOTE_ECHO_MS = 1_000;
+/** A busy page reports a press only when it gets to it. */
+const REPORT_WITHIN_MS = 30_000;
+const MAX_UNREPORTED = 200;
 const RECONNECT_MS = 1_000;
 /** A page that hangs must not keep the next connection waiting for ever. */
 const CLEAN_UP_MS = 5_000;
@@ -187,6 +191,8 @@ interface Tab {
   localInputAt: number;
   localTimer: ReturnType<typeof setTimeout> | undefined;
   remoteInputAt: number;
+  /** Remote presses the page has not reported yet. */
+  unreported: Array<{ readonly signal: PreviewInputSignal; readonly until: number }>;
   seq: number;
   /** The last `view` of an earlier run of the pictures, so it never goes back. */
   view: number;
@@ -233,6 +239,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         localInputAt: Number.NEGATIVE_INFINITY,
         localTimer: undefined,
         remoteInputAt: Number.NEGATIVE_INFINITY,
+        unreported: [],
         seq: 0,
         view: 0,
         downloads: new Map(),
@@ -368,6 +375,12 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
           root(tab).remoteInputAt = performance.now();
           root(tab).localInputAt = Number.NEGATIVE_INFINITY;
           await options.takeTurn(root(tab).tabId);
+        },
+        onSend: (signal) => {
+          // Only the pages of tabs report, not their pop-ups.
+          if (tab.popup) return;
+          tab.unreported.push({ signal, until: performance.now() + REPORT_WITHIN_MS });
+          if (tab.unreported.length > MAX_UNREPORTED) tab.unreported.shift();
         },
         onPress: (phase, at) => options.onPress(tab.tabId, phase, at),
         frameSession: (frameId) => frameSessions.get(frameId),
@@ -767,14 +780,22 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
 
     // The rest is called by the preview manager.
 
-    /** Input of a page arrived. True when it came from a remote person. */
-    noteInput: (tabId: string): boolean => {
+    /**
+     * Input of a page arrived. True when it came from a remote person. `signal` is
+     * what the page reported itself: anything not sent from here is local at once.
+     */
+    noteInput: (tabId: string, signal?: PreviewInputSignal): boolean => {
       const tab = tabs.get(tabId);
       if (!tab) {
         notify({ type: "local-input", tabId });
         return false;
       }
-      if (performance.now() - tab.remoteInputAt < REMOTE_ECHO_MS) return true;
+      if (signal) {
+        tab.unreported = tab.unreported.filter(({ until }) => until > performance.now());
+        const sent = tab.unreported.findIndex((each) => inputSignalsMatch(each.signal, signal));
+        // In order, so what was sent before it is not reported any more.
+        if (sent >= 0) return tab.unreported.splice(0, sent + 1).length > 0;
+      } else if (performance.now() - tab.remoteInputAt < REMOTE_ECHO_MS) return true;
       tab.localInputAt = performance.now();
       notify({ type: "local-input", tabId });
       clearTimeout(tab.localTimer);

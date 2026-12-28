@@ -61,6 +61,7 @@ const setup = () => {
   };
   const beforeAct = vi.fn(async () => void log.push("turn"));
   const onPress = vi.fn(async () => undefined);
+  const onSend = vi.fn();
   const input = createRemoteInput({
     send,
     contents: contents as never,
@@ -68,6 +69,7 @@ const setup = () => {
     view: () => state.view,
     beforeAct,
     onPress,
+    onSend,
     frameSession: (frameId) => (frameId === "frame-1" ? "frame-session" : undefined),
   });
   return {
@@ -78,6 +80,7 @@ const setup = () => {
     contents,
     beforeAct,
     onPress,
+    onSend,
     blockPress: () => {
       const { promise, resolve } = Promise.withResolvers<void>();
       block = promise;
@@ -89,6 +92,21 @@ const setup = () => {
 };
 
 describe("input from a person elsewhere", () => {
+  it("tells which presses the page is going to report", async () => {
+    const { input, onSend, state } = setup();
+    await input.handle(pointer("down", { button: "right", buttons: 2 }));
+    await input.handle(pointer("up", { button: "right" }));
+    await input.handle(key("down", "a"));
+    await input.handle(key("up", "a"));
+    await input.handle({ kind: "text", text: "b", replaceBefore: 0 });
+    state.foreignFrame = true;
+    await input.handle(key("down", "c"));
+    expect(onSend.mock.calls).toEqual([
+      [{ kind: "pointer", x: 10, y: 20, button: 2 }],
+      [{ kind: "key", key: "a", code: "KeyA" }],
+    ]);
+  });
+
   it("takes the turn before it presses, and not for pointing", async () => {
     const { input, log, beforeAct } = setup();
     await input.handle(pointer("move", { button: "none", buttons: 0 }));

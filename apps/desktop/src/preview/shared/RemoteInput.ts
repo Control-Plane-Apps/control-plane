@@ -6,6 +6,7 @@ import {
   makePreviewAutomationNativeKeySequence,
 } from "../PreviewKeyboard.ts";
 import { FOCUSED_FIELD_EXPRESSION } from "../HumanHold.ts";
+import type { PreviewInputSignal } from "../InputSignal.ts";
 import {
   copyExpression,
   editingCommandExpression,
@@ -71,12 +72,16 @@ export interface RemoteInputOptions {
   readonly beforeAct: () => Promise<void>;
   /** A press moves the keyboard focus of the window that hosts the page. */
   readonly onPress: (phase: "click" | "release", at: { x: number; y: number }) => Promise<void>;
+  /** The page itself will report this press, sooner or later. Not for frames of other sites. */
+  readonly onSend: (signal: PreviewInputSignal) => void;
   /** The session of a frame from another site, undefined when it has none. */
   readonly frameSession: (frameId: string) => string | undefined;
 }
 
 const BUTTON_BIT = { left: 1, right: 2, middle: 4, back: 8, forward: 16 } as const;
 type HeldButton = keyof typeof BUTTON_BIT;
+/** `button` of a pointer event. */
+const DOM_BUTTON = { left: 0, middle: 1, right: 2, back: 3, forward: 4 } as const;
 /** Keys that arrive while a composition runs, or that no page can use. */
 const IGNORED_KEYS = new Set(["Process", "Dead", "Unidentified", "Fn", "FnLock", ""]);
 /** Wheel events are only answered once the page has scrolled. */
@@ -212,6 +217,7 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     }
     const native = makePreviewAutomationNativeKeySequence(input, { isMac: options.isMac });
     heldKeys.set(held, async () => contents.sendInputEvent(native.keyUp));
+    options.onSend(native.signal);
     contents.sendInputEvent(native.keyDown);
     if (native.char) contents.sendInputEvent(native.char);
   };
@@ -285,6 +291,7 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     // A native drag would take over the mouse of the machine the page runs on.
     if (button === "left") await send("Input.setInterceptDrags", { enabled: true });
     heldButtons.set(button, at);
+    options.onSend({ kind: "pointer", ...at, button: DOM_BUTTON[button] });
     await dispatchMouse("mousePressed", at, {
       button,
       clickCount: Math.max(1, event.clickCount),
