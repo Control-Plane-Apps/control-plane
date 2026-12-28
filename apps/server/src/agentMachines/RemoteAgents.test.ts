@@ -839,7 +839,7 @@ describe("RemoteAgents.reserve and start", () => {
     );
   }
 
-  it.effect("pins the pending placement when authority is revoked after marking dispatch", () =>
+  it.effect("frees the placement when authority is revoked before anything is sent", () =>
     Effect.gen(function* () {
       const { peer, run } = harness();
       const input = createInput();
@@ -855,17 +855,224 @@ describe("RemoteAgents.reserve and start", () => {
           });
           expect(yield* Effect.flip(remote.start(input, record, recheck))).toBe(revoked);
           expect(peer.commands).toEqual([]);
-          const pending = { ...record, state: "pending", createAttempted: true };
-          expect(yield* store.list).toEqual([pending]);
+          expect(yield* store.list).toEqual([]);
 
           const retry = yield* remote.reserve(input);
-          expect(retry).toEqual({ existed: true, record: pending });
+          expect(retry).toEqual({ existed: false, record });
           const started = yield* remote.start(input, retry.record, Effect.void);
           expect(started.state).toBe("open");
           expect(peer.commands.map((command) => command.type)).toEqual([
             "thread.create",
             "thread.turn.start",
           ]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("leaves no record when the last check refuses and nothing was sent", () => {
+    const { peer, run } = harness();
+    const input = createInput();
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        const { record } = yield* remote.reserve(input);
+        const refusal = new RemoteAgentError({ detail: "Management changed. Nothing was sent." });
+        const recheck = Effect.gen(function* () {
+          const current = Option.getOrThrow(yield* remote.get(record.threadId));
+          if (current.createAttempted) return yield* refusal;
+        });
+        expect(yield* Effect.flip(remote.start(input, record, recheck))).toBe(refusal);
+        expect(peer.commands).toEqual([]);
+        expect(yield* remote.get(record.threadId)).toEqual(Option.none());
+        // The same request may be starting again, here or elsewhere.
+        expect((yield* Effect.flip(remote.read(record, 1))).detail).toBe(
+          "Pricing is no longer being launched on Mac Mini as it was. That launch was given up or placed again, there or on another machine. Check the agent list before launching it again.",
+        );
+      }),
+    );
+  });
+
+  for (const automatic of [false, true])
+    it.effect(`says a launch may still be starting while it is (bundled: ${automatic})`, () =>
+      Effect.gen(function* () {
+        const { run } = harness();
+        const input = createInput({ automatic });
+        yield* run(
+          Effect.gen(function* () {
+            const remote = yield* RemoteAgents;
+            const { record } = yield* remote.reserve(input);
+            const current = remote.get(record.threadId).pipe(Effect.map(Option.getOrThrow));
+            const said = (seen: RemoteAgentRecord) =>
+              remote.read(seen, 1).pipe(
+                Effect.flip,
+                Effect.orDie,
+                Effect.map((error) => error.detail),
+              );
+            const steps: Array<string> = [];
+            const recheck = Effect.gen(function* () {
+              const seen = yield* current;
+              if (seen.createAttempted === false && steps.length === 0)
+                steps.push(yield* said(seen));
+              // The reader looked the agent up before the launch was marked.
+              if (seen.createAttempted === true && steps.length === 1)
+                steps.push(yield* said(record));
+            });
+            yield* remote.start(input, record, recheck);
+            expect(steps).toEqual([
+              "Pricing has not started on Mac Mini yet, and may still be starting. Do not launch it again. Read it again in a moment.",
+              "Control Plane does not know whether Pricing started. Its thread is not on Mac Mini now. Check Mac Mini before launching it again.",
+            ]);
+          }),
+        );
+      }),
+    );
+
+  it.effect("reads what a pending launch became while the machine answered", () => {
+    const { run } = harness();
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        const store = yield* RemoteAgentStore;
+        const { record } = yield* remote.reserve(createInput());
+        const said = (next: Partial<RemoteAgentRecord>) =>
+          store.put({ ...record, ...next }).pipe(
+            Effect.andThen(Effect.flip(remote.read(record, 1))),
+            Effect.map((error) => error.detail),
+          );
+        expect(yield* said({ state: "open", createAttempted: true })).toBe(
+          "Pricing started on Mac Mini while it was being read. Read it again.",
+        );
+        // Another placement of the same request.
+        expect(yield* said({ machineId: "other" })).toContain("Check the agent list");
+        expect(yield* said({ state: "settled", endedAt: TEST_NOW })).toBe(
+          "Pricing never started on Mac Mini: nothing was sent.",
+        );
+      }),
+    );
+  });
+
+  it.effect("keeps the reservation when its thread is already on the other machine", () => {
+    const { peer, run } = harness();
+    const input = createInput({ automatic: true });
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        // This home lost its record of an earlier start with the same request.
+        const { record } = yield* remote.reserve(input);
+        peer.threads.set(record.threadId, makePeerThread(record.threadId));
+        expect((yield* Effect.flip(remote.start(input, record))).detail).toBe(
+          "The thread of Pricing is already on Mac Mini, but this machine has no record of starting it. Check there before launching it again, or the same work may run twice.",
+        );
+        expect(peer.commands).toEqual([]);
+        // It pins the next try to that machine, so the work cannot start on another one.
+        // The launcher has its answer, so there is nothing to report later.
+        expect(yield* remote.get(record.threadId)).toEqual(
+          Option.some({ ...record, createAttempted: true }),
+        );
+      }),
+    );
+  });
+
+  for (const automatic of [false, true])
+    it.effect(`keeps a launch that crashed between its mark and its send (${automatic})`, () => {
+      const { peer, run } = harness();
+      const input = createInput({ automatic });
+      return run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const store = yield* RemoteAgentStore;
+          const { record } = yield* remote.reserve(input);
+          let crashed: RemoteAgentRecord | undefined;
+          const recheck = Effect.gen(function* () {
+            const current = Option.getOrThrow(yield* remote.get(record.threadId));
+            if (!current.createAttempted) return;
+            crashed = current;
+            return yield* new RemoteAgentError({ detail: "Stopped." });
+          });
+          yield* Effect.flip(remote.start(input, record, recheck));
+          // A crash skips the cleanup, so the disk still has the mark.
+          yield* store.put(crashed!);
+          yield* Effect.flip(remote.start(input, crashed!, recheck));
+          expect(yield* remote.get(record.threadId)).toEqual(Option.some(crashed));
+          expect(peer.commands).toEqual([]);
+        }),
+      );
+    });
+
+  it.effect("keeps an earlier attempt's marks when a retry is refused before it sends", () => {
+    const { peer, run } = harness({ failOn: ["thread.create"] });
+    const input = createInput();
+    return run(
+      Effect.gen(function* () {
+        const remote = yield* RemoteAgents;
+        const { record } = yield* remote.reserve(input);
+        yield* Effect.flip(remote.start(input, record));
+        const first = Option.getOrThrow(yield* remote.get(record.threadId));
+        expect(first).toMatchObject({ createAttempted: true, startUnconfirmedAt: TEST_NOW });
+        expect((yield* Effect.flip(remote.read(first, 1))).detail).toBe(
+          "Control Plane does not know whether Pricing started. Its thread is not on Mac Mini now. Check Mac Mini before launching it again.",
+        );
+        yield* TestClock.adjust("1 minute");
+        const recheck = Effect.gen(function* () {
+          const current = Option.getOrThrow(yield* remote.get(record.threadId));
+          if (current.startUnconfirmedAt !== TEST_NOW)
+            return yield* new RemoteAgentError({ detail: "Nothing was sent." });
+        });
+        yield* Effect.flip(remote.start(input, first, recheck));
+        expect(Option.getOrThrow(yield* remote.get(record.threadId))).toEqual(first);
+        expect(peer.commands).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("lets a waiting retry see only what the start before it left", () =>
+    Effect.gen(function* () {
+      const { peer, run } = harness();
+      const input = createInput();
+      yield* run(
+        Effect.gen(function* () {
+          const remote = yield* RemoteAgents;
+          const { record } = yield* remote.reserve(input);
+          const marked = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const first = yield* remote
+            .start(
+              input,
+              record,
+              Effect.gen(function* () {
+                const current = Option.getOrThrow(yield* remote.get(record.threadId));
+                if (!current.createAttempted) return;
+                yield* Deferred.succeed(marked, undefined);
+                yield* Deferred.await(release);
+                return yield* new RemoteAgentError({ detail: "Nothing was sent." });
+              }),
+            )
+            .pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(marked);
+          let seen: RemoteAgentRecord | undefined;
+          const retry = yield* remote
+            .start(
+              input,
+              record,
+              Effect.gen(function* () {
+                seen ??= Option.getOrThrow(yield* remote.get(record.threadId));
+              }),
+            )
+            .pipe(Effect.flip, Effect.forkChild);
+          for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(first);
+          // The reservation it waited for is gone, so it sends nothing. The next retry starts.
+          expect((yield* Fiber.join(retry)).detail).toContain("no longer available");
+          expect(seen).toBeUndefined();
+          expect(peer.commands).toEqual([]);
+          const again = yield* remote.reserve(input);
+          expect((yield* remote.start(input, again.record)).state).toBe("open");
+          expect(peer.commands).toHaveLength(2);
+          expect(Option.getOrThrow(yield* remote.get(record.threadId))).not.toHaveProperty(
+            "startUnconfirmedAt",
+          );
         }),
       );
     }),

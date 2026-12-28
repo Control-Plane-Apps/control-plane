@@ -153,6 +153,8 @@ export const RemoteAgentRecord = Schema.Struct({
   workspaceCheckpoint: Schema.optionalKey(Schema.NullOr(AgentWorkspaceCheckpoint)),
   estimate: Schema.optionalKey(AgentWorkloadEstimate),
   createAttempted: Schema.optionalKey(Schema.Boolean),
+  /** When a start was sent whose outcome nobody knows and its launcher has not been told. */
+  startUnconfirmedAt: Schema.optionalKey(Schema.String),
   /** A settled, empty peer was proven during transfer. Retain the failed create without retrying. */
   unstartedMove: Schema.optionalKey(Schema.Literal(true)),
   firstMessageId: Schema.optionalKey(Schema.String),
