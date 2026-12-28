@@ -160,7 +160,7 @@ interface HarnessInput {
   readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
-  /** Applies the destination's lifecycle guard: no thread, archived, or another incarnation. */
+  /** Applies the destination's lifecycle guard: no thread, archived, pinned, or another incarnation. */
   readonly peerLifecycleGuard?: boolean;
   /**
    * The destination's answer to an admitted create: a refusal reason, "lost" for
@@ -289,7 +289,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         if (
           !thread ||
           thread.archivedAt !== null ||
-          thread.createdAt !== command.agentLifecycle.createdAt
+          thread.createdAt !== command.agentLifecycle.createdAt ||
+          (command.agentLifecycle.oneOffOnly && thread.pinnedAt != null)
         )
           return Effect.fail(new PeerError({ kind: "turn-refused", detail: LIFECYCLE_REFUSAL }));
       }
@@ -1591,6 +1592,7 @@ describe("linked settlement authority", () => {
   const next = homeThread("next");
   const setup = (caller: ThreadId, coordinatorThreadId = COORDINATOR_ID) =>
     makeHarness({
+      peerLifecycleGuard: true,
       caller,
       project: { ...defaultProject, assistant: { coordinatorThreadId } },
       threads: [homeThread("coordinator", { pinnedAt: LONG_AGO }), sales, research, next],
