@@ -1275,7 +1275,7 @@ describe("OrchestrationEngine", () => {
           agentLifecycle: linked,
         });
         // Its manager's Stop relies on these refusals too: it does not read the thread list first.
-        yield* create("pinned-worker", ThreadId.make("manager"));
+        yield* create("pinned-worker", ThreadId.make("coordinator"));
         yield* engine.dispatch({
           type: "thread.pin",
           commandId: CommandId.make("orphan-pin-worker"),
