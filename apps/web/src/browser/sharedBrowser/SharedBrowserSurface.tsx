@@ -15,6 +15,7 @@ import {
 } from "react";
 
 import { AgentBrowserCursorEvent } from "~/components/preview/AgentBrowserCursor";
+import { PAGE_FIELD } from "~/components/preview/usePromptFocus";
 import { resolveShortcutCommand } from "~/keybindings";
 import { cn, isMacPlatform } from "~/lib/utils";
 import { primaryServerKeybindingsAtom } from "~/state/server";
@@ -343,6 +344,7 @@ export function SharedBrowserSurface({
       <textarea
         ref={fieldRef}
         aria-label="Web page"
+        {...PAGE_FIELD}
         className="pointer-events-none absolute size-px resize-none overflow-hidden border-0 p-0 opacity-0 outline-none"
         style={{ left: 0, top: 0 }}
         autoCapitalize="off"

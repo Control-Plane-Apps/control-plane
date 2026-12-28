@@ -1,7 +1,7 @@
 "use client";
 
 import { BROWSER_STREAM_LIMITS, sensitive } from "@cp/shared/browserStream";
-import { type FormEvent, type ReactNode, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useId, useRef, useState } from "react";
 
 import type {
   SharedBrowserClient,
@@ -10,6 +10,8 @@ import type {
 } from "~/browser/sharedBrowser/client";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+
+import { PROMPT_FOCUS, usePromptFocus } from "./usePromptFocus";
 
 const siteName = (origin: string): string => {
   try {
@@ -24,10 +26,29 @@ const fileSize = (bytes: number): string =>
     ? `${Math.max(1, Math.round(bytes / 1024))} KB`
     : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 
-function Card(props: { readonly title: string; readonly children: ReactNode }) {
+const CARD_CLASS =
+  "pointer-events-auto w-full max-w-sm rounded-lg bg-popover p-4 text-sm text-popover-foreground shadow-md ring-1 ring-border/60";
+
+/** A question that stops the page until it is answered. */
+function Question(props: {
+  readonly title: string;
+  readonly disabled: boolean;
+  readonly children: ReactNode;
+}) {
+  const titleId = useId();
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const keys = usePromptFocus(cardRef, !props.disabled);
   return (
-    <div className="pointer-events-auto w-full max-w-sm rounded-lg bg-popover p-4 text-sm text-popover-foreground shadow-md ring-1 ring-border/60">
-      <h2 className="font-medium break-words">{props.title}</h2>
+    <div
+      ref={cardRef}
+      role="dialog"
+      aria-labelledby={titleId}
+      className={CARD_CLASS}
+      onKeyDownCapture={keys.onKeyDownCapture}
+    >
+      <h2 id={titleId} className="font-medium break-words">
+        {props.title}
+      </h2>
       {props.children}
     </div>
   );
@@ -79,7 +100,10 @@ export function SharedBrowserPromptCard(props: {
       event.currentTarget.reset();
     };
     return (
-      <Card title={prompt.proxy ? `Sign in to the proxy ${site}` : `Sign in to ${site}`}>
+      <Question
+        title={prompt.proxy ? `Sign in to the proxy ${site}` : `Sign in to ${site}`}
+        disabled={disabled}
+      >
         {prompt.realm ? (
           <p className="mt-1 break-words text-muted-foreground">{prompt.realm}</p>
         ) : null}
@@ -92,7 +116,7 @@ export function SharedBrowserPromptCard(props: {
             spellCheck={false}
             maxLength={BROWSER_STREAM_LIMITS.textLength}
             disabled={disabled}
-            autoFocus
+            {...PROMPT_FOCUS}
           />
           <Input
             name="password"
@@ -119,13 +143,13 @@ export function SharedBrowserPromptCard(props: {
             </Button>
           </div>
         </form>
-      </Card>
+      </Question>
     );
   }
 
   const leaving = prompt.style === "leave-page";
   return (
-    <Card title={leaving ? "Leave this page?" : `${site} says`}>
+    <Question title={leaving ? "Leave this page?" : `${site} says`} disabled={disabled}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -149,7 +173,7 @@ export function SharedBrowserPromptCard(props: {
             defaultValue={prompt.defaultText.reveal()}
             maxLength={BROWSER_STREAM_LIMITS.textLength}
             disabled={disabled}
-            autoFocus
+            {...PROMPT_FOCUS}
           />
         ) : null}
         {note}
@@ -165,12 +189,17 @@ export function SharedBrowserPromptCard(props: {
               {leaving ? "Stay" : "Cancel"}
             </Button>
           )}
-          <Button size="sm" type="submit" disabled={disabled}>
+          <Button
+            size="sm"
+            type="submit"
+            disabled={disabled}
+            {...(prompt.style === "prompt" ? {} : PROMPT_FOCUS)}
+          >
             {leaving ? "Leave" : "OK"}
           </Button>
         </div>
       </form>
-    </Card>
+    </Question>
   );
 }
 
@@ -212,7 +241,10 @@ function FilePicker(props: {
   };
 
   return (
-    <Card title={multiple ? `${site} asks for files` : `${site} asks for a file`}>
+    <Question
+      title={multiple ? `${site} asks for files` : `${site} asks for a file`}
+      disabled={disabled}
+    >
       <p className="mt-1 text-muted-foreground">
         {percent === null ? "Choose from this computer." : `Sending ${percent}%`}
       </p>
@@ -238,12 +270,13 @@ function FilePicker(props: {
           size="sm"
           type="button"
           disabled={disabled || percent !== null}
+          {...PROMPT_FOCUS}
           onClick={() => inputRef.current?.click()}
         >
           {multiple ? "Choose files" : "Choose file"}
         </Button>
       </div>
-    </Card>
+    </Question>
   );
 }
 
@@ -265,7 +298,8 @@ export function SharedBrowserDownloadCard(props: {
           ? "Save on this computer?"
           : `${fileSize(size)}. Save on this computer?`;
   return (
-    <Card title={download.name.reveal() || "Download"}>
+    <div className={CARD_CLASS}>
+      <h2 className="font-medium break-words">{download.name.reveal() || "Download"}</h2>
       <p className="mt-1 text-muted-foreground">{detail}</p>
       <div className="mt-3 flex justify-end gap-2">
         <Button
@@ -282,6 +316,6 @@ export function SharedBrowserDownloadCard(props: {
           </Button>
         ) : null}
       </div>
-    </Card>
+    </div>
   );
 }

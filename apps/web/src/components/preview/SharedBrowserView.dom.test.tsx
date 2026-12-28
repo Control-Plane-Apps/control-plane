@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { BROWSER_STREAM_CLOSE } from "@cp/shared/browserStream";
+import { BROWSER_STREAM_CLOSE, sensitive } from "@cp/shared/browserStream";
 import {
   SAMPLE_TAB_ID,
   SAMPLE_THREAD_ID,
@@ -20,6 +20,7 @@ vi.mock("~/browser/sharedBrowser/mode", async (original) => ({
 
 import { SharedBrowserClient } from "~/browser/sharedBrowser/client";
 import { setSharedBrowserClientFactoryForTests } from "~/browser/sharedBrowser/connections";
+import { applyPreviewServerSnapshot } from "~/previewStateStore";
 import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 
 import { SharedBrowserView } from "./SharedBrowserView";
@@ -54,6 +55,15 @@ const open = async (connect?: () => Promise<FakeSocket>) => {
       saveFile: () => undefined,
     });
     return client;
+  });
+  // The server's saved list knows the tab too.
+  applyPreviewServerSnapshot(threadRef, {
+    threadId: SAMPLE_THREAD_ID,
+    tabId: SAMPLE_TAB_ID,
+    navStatus: { _tag: "Success", url: "https://boats.example.test/", title: "Paper Boat Club" },
+    canGoBack: false,
+    canGoForward: false,
+    updatedAt: "2026-01-01T00:00:00.000Z",
   });
   await act(async () => {
     root.render(
@@ -116,6 +126,97 @@ describe("the panel for a browser on another machine", () => {
     expect(connect).toHaveBeenCalledTimes(2);
     await act(async () => button("Try again")!.click());
     expect(connect).toHaveBeenCalledTimes(3);
+  });
+
+  describe("a question from the page", () => {
+    const pageField = () => document.querySelector<HTMLElement>('[aria-label="Web page"]')!;
+    const confirm = {
+      kind: "dialog",
+      style: "confirm",
+      message: "Leave the harbour?",
+      defaultText: sensitive(""),
+    } as const;
+    /** True when nothing stopped the key, so the focused button would act on it. */
+    const press = async (key: string, repeat = false) => {
+      const event = new KeyboardEvent("keydown", {
+        key,
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => void document.activeElement!.dispatchEvent(event));
+      return !event.defaultPrevented;
+    };
+    const wait = (ms: number) => act(async () => vi.advanceTimersByTimeAsync(ms));
+
+    it("is a named dialog that takes the focus and gives it back", async () => {
+      const { owner } = await open();
+      pageField().focus();
+      await act(async () => void owner.ask(confirm));
+      const dialog = document.querySelector('[role="dialog"]')!;
+      const label = document.getElementById(dialog.getAttribute("aria-labelledby")!);
+      expect(label?.textContent).toBe("boats.example.test says");
+      expect(document.activeElement).toBe(button("OK"));
+      await act(async () => button("OK")!.click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(document.activeElement).toBe(pageField());
+    });
+
+    it("is not answered by a key that was meant for the page", async () => {
+      const { owner } = await open();
+      pageField().focus();
+      await act(async () => void owner.ask(confirm));
+      expect(await press("Enter")).toBe(false);
+      await wait(300);
+      // Still hammering the same key.
+      expect(await press("Enter")).toBe(false);
+      await wait(300);
+      expect(await press(" ")).toBe(false);
+      await wait(600);
+      expect(await press("Enter", true)).toBe(false);
+      await wait(600);
+      expect(await press("Enter")).toBe(true);
+      expect(await press("Tab")).toBe(true);
+    });
+
+    it("starts in the field when the page asks for text or a sign-in", async () => {
+      const { owner } = await open();
+      let id = "";
+      await act(async () => void (id = owner.ask({ ...confirm, style: "prompt" })));
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("Answer");
+      await act(async () =>
+        owner.send({ type: "prompt-closed", promptId: id, reason: "answered" }),
+      );
+      await act(async () => void owner.ask({ kind: "site-login", realm: "Harbour", proxy: false }));
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("User name");
+    });
+
+    it("leaves someone who is writing a message alone", async () => {
+      const { owner } = await open();
+      const message = document.createElement("textarea");
+      place.before(message);
+      message.focus();
+      let id = "";
+      await act(async () => void (id = owner.ask(confirm)));
+      expect(button("OK")).toBeDefined();
+      expect(document.activeElement).toBe(message);
+      await act(async () =>
+        owner.send({ type: "prompt-closed", promptId: id, reason: "answered" }),
+      );
+      expect(document.activeElement).toBe(message);
+      message.remove();
+    });
+
+    it("waits for control before it takes the focus", async () => {
+      const { owner, join } = await open();
+      pageField().focus();
+      await act(async () => join({ label: "Desk 2" }).click({ x: 5, y: 5 }));
+      await act(async () => void owner.ask(confirm));
+      expect(document.body.textContent).toContain("Desk 2 has control and can answer.");
+      expect(document.activeElement).toBe(pageField());
+      await act(async () => button("Take control")!.click());
+      expect(document.activeElement).toBe(button("OK"));
+    });
   });
 
   it("keeps the last picture under a note while the line drops", async () => {
