@@ -77,7 +77,7 @@ import {
   failedNotice,
   instructionClaim,
   markFailed,
-  mayHaveArrived,
+  attemptsLeft,
   userNotice,
 } from "./failedSends.ts";
 import { writtenBody } from "../orchestration/undeliveredSends.ts";
@@ -196,6 +196,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
   const machines = yield* AgentMachines;
   const remote = yield* RemoteAgents;
   const store = yield* RemoteAgentStore;
+  const attempts = attemptsLeft(store);
   const engine = yield* OrchestrationEngineService;
   const snapshots = yield* ProjectionSnapshotQuery;
   const reactor = yield* AgentCompletionReactor;
@@ -994,7 +995,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             send.messageId,
             {
               reason: `The agent's thread is gone from ${current.machineLabel}.`,
-              ...(mayHaveArrived(send) ? { uncertain: true as const } : {}),
+              ...(attempts.inDoubt(send) ? { uncertain: true as const } : {}),
             },
           ]),
         ),
@@ -1159,7 +1160,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const id = supersededId(send.messageId);
           const createdAt = yield* nowIso;
           const { summary, detail } = droppedNotice(record.title, send.text);
-          if (mayHaveArrived(send))
+          if (attempts.inDoubt(send))
             yield* recordFailed(
               record,
               send,
@@ -1462,7 +1463,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         tone: "error",
         kind: "agent-send.failed",
         summary:
-          send.failure?.uncertain || mayHaveArrived(send)
+          send.failure?.uncertain || attempts.inDoubt(send)
             ? `A message to ${record.title} may not have arrived`
             : `A message to ${record.title} was not delivered`,
         payload: { detail, agentThreadId: record.threadId, messageId: send.messageId },
@@ -1499,7 +1500,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
           const sender = Option.getOrNull(
             yield* snapshots.getThreadShellById(ThreadId.make(send.replyTo)),
           );
-          if (sender && sender.archivedAt === null && mayHaveArrived(send)) {
+          if (sender && sender.archivedAt === null && attempts.inDoubt(send)) {
             yield* recordFailed(
               current,
               send,

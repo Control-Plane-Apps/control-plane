@@ -5697,7 +5697,9 @@ for (const turn of ["continued", null])
           expect(told).toHaveLength(turn ? 0 : 1);
           expect(yield* home.messages(worker, "peer", WORDS)).toHaveLength(turn ? 1 : 0);
           if (turn) return;
-          expect(told[0]!.text).toContain("did not run");
+          // The machine had no trace of it when asked, but the start may still have been under way.
+          expect(told[0]!.text).toContain("may have arrived");
+          expect(told[0]!.text).not.toContain("did not run");
           // The report starts the next turn, which may say the same again.
           yield* home.session(coordinator, "home", "next");
           expect(yield* tellWorker(home, worker, "send")).toBe("sent");

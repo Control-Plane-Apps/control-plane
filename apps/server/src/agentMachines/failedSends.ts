@@ -73,6 +73,23 @@ export const ableSince = (
 export const mayHaveArrived = (send: RemoteAgentQueuedSend) =>
   send.baselineTurnId !== undefined && !send.decisionPrepared;
 
+const leftNoTrace = new WeakMap<object, Set<string>>();
+/**
+ * Messages of this store whose attempt mark was taken off because their machine had no
+ * trace of them. It may still have the start in hand, so nobody is told that they did
+ * not arrive. A restart forgets them.
+ */
+export const attemptsLeft = (store: object) => {
+  const known = leftNoTrace.get(store) ?? new Set<string>();
+  leftNoTrace.set(store, known);
+  return {
+    add: (id: string) => known.add(id),
+    delete: (id: string) => known.delete(id),
+    /** Whether a report on it must leave open that it arrived. */
+    inDoubt: (send: RemoteAgentQueuedSend) => mayHaveArrived(send) || known.has(send.messageId),
+  };
+};
+
 export interface SendFailure {
   readonly reason: string;
   /** An attempt may have arrived. */
