@@ -47,6 +47,7 @@ type CreateQuery = NonNullable<ClaudeAdapterLiveOptions["createQuery"]>;
 
 /** One Claude process. `gate` holds the next permission-mode request a send makes. */
 class StandIn {
+  readonly input: Parameters<CreateQuery>[0];
   readonly prompts: Array<SDKUserMessage> = [];
   readonly sessionId: string;
   readonly output: Array<SDKMessage> = [];
@@ -55,7 +56,8 @@ class StandIn {
   modeCalls = 0;
   gate: Promise<void> | undefined;
 
-  constructor(readonly input: Parameters<CreateQuery>[0]) {
+  constructor(input: Parameters<CreateQuery>[0]) {
+    this.input = input;
     this.sessionId = (input.options.resume ?? input.options.sessionId)!;
     void (async () => {
       for await (const prompt of input.prompt) this.prompts.push(prompt);
