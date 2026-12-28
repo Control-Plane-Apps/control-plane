@@ -92,6 +92,62 @@ const setup = () => {
 };
 
 describe("input from a person elsewhere", () => {
+  const typing = (text: string) => ({ kind: "text", text, replaceBefore: 0 }) as const;
+
+  it("never types into the next page what was meant for the last one", async () => {
+    const { input, contents, beforeAct, log, calls } = setup();
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    beforeAct.mockImplementationOnce(() => promise);
+    const waiting = [
+      input.handle(typing("made-up")),
+      input.handle(typing("-secret")),
+      input.handle(key("down", "a")),
+      input.handle(key("up", "a")),
+      input.handle({ kind: "paste", text: "made-up-paste" }),
+      input.handle({ kind: "command", command: "undo" }),
+    ];
+    input.pageChanged();
+    resolve(undefined);
+    await Promise.all(waiting);
+    expect(contents.insertText).not.toHaveBeenCalled();
+    expect(log.filter((entry) => entry !== "turn")).toEqual([]);
+    expect(calls("Runtime.evaluate")).toEqual([]);
+    await input.handle(typing("next"));
+    expect(contents.insertText.mock.calls).toEqual([["next"]]);
+  });
+
+  it("stops typing when the page changes while it looks for the field", async () => {
+    const { input, contents, send } = setup();
+    send.mockImplementationOnce(async () => {
+      input.pageChanged();
+      return {};
+    });
+    await input.handle(typing("made-up-secret"));
+    expect(contents.insertText).not.toHaveBeenCalled();
+  });
+
+  it("lets a key that opens the next page come up there", async () => {
+    const { input, log } = setup();
+    await input.handle(key("down", "Enter"));
+    input.pageChanged();
+    await input.handle(key("up", "Enter"));
+    expect(log.filter((entry) => entry.startsWith("native")).at(0)).toBe("native keyDown");
+    expect(log.at(-1)).toBe("native keyUp");
+  });
+
+  it("keeps a limited number of events for a page that does not keep up", async () => {
+    const { input, contents, beforeAct, log } = setup();
+    await input.handle(pointer("down"));
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    beforeAct.mockImplementationOnce(() => promise);
+    const waiting = Array.from({ length: 2_000 }, () => input.handle(typing("a")));
+    waiting.push(input.handle(pointer("up")));
+    resolve(undefined);
+    await Promise.all(waiting);
+    expect(contents.insertText).toHaveBeenCalledTimes(501);
+    expect(log).toContain("dispatchMouseEvent mouseReleased");
+  });
+
   it("tells which presses the page is going to report", async () => {
     const { input, onSend, state } = setup();
     await input.handle(pointer("down", { button: "right", buttons: 2 }));

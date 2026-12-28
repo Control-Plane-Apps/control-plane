@@ -256,6 +256,20 @@ describe("tabs people watch from elsewhere", () => {
     expect(shared.usedRemotely("tab")).toBe(false);
   });
 
+  it("drops typing that still waits when another page comes", async () => {
+    const { shared, watcher, act, takeTurn, contents } = setup();
+    await shared.watch("tab", watcher);
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    takeTurn.mockImplementationOnce(() => promise);
+    const waiting = [act(), act()];
+    contents.emit("did-navigate");
+    resolve(undefined);
+    await Promise.all(waiting);
+    expect(contents.insertText).not.toHaveBeenCalled();
+    await act();
+    expect(contents.insertText).toHaveBeenCalledOnce();
+  });
+
   it("gives questions to the person at this machine for 10 seconds after they act", async () => {
     const { shared, watcher, act, chooserEnabled } = setup();
     await shared.watch("tab", watcher);

@@ -87,6 +87,13 @@ const IGNORED_KEYS = new Set(["Process", "Dead", "Unidentified", "Fn", "FnLock",
 /** Wheel events are only answered once the page has scrolled. */
 const WHEEL_TIMEOUT_MS = 1_000;
 const MAX_FRAME_DEPTH = 8;
+/** Events for a page that does not keep up. More are dropped. */
+const MAX_WAITING = 500;
+
+const isLettingGo = (event: RemoteInputEvent) =>
+  event.kind === "release" || ("phase" in event && event.phase === "up");
+const isTyping = (event: RemoteInputEvent) =>
+  event.kind !== "pointer" && event.kind !== "wheel" && !isLettingGo(event);
 
 const modifierNames = (mask: Modifiers): PreviewAutomationPressInput["modifiers"] => {
   const names: Array<"Alt" | "Control" | "Meta" | "Shift"> = [];
@@ -108,8 +115,16 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
   const heldButtons = new Map<HeldButton, { x: number; y: number }>();
   const heldKeys = new Map<string, () => Promise<unknown>>();
   let drag: { readonly data: unknown; entered: boolean } | null = null;
-  const queue: Array<{ event: RemoteInputEvent; done: () => void }> = [];
+  const queue: Array<{ event: RemoteInputEvent; readonly page: number; done: () => void }> = [];
   let draining = false;
+  /** Rises when another document replaces the page. */
+  let page = 0;
+  /** The page the event that is being played was meant for. */
+  let meantFor = 0;
+  /** What was typed for one page never goes into the next. Ends the event. */
+  const stayOnPage = () => {
+    if (meantFor !== page) throw new Error("The page changed.");
+  };
 
   const buttonMask = () =>
     [...heldButtons.keys()].reduce((mask, button) => mask | BUTTON_BIT[button], 0);
@@ -141,12 +156,17 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     return sessionId;
   };
 
-  const evaluateInFocus = async (expression: string): Promise<unknown> =>
-    evaluateIn(await focusedSession(), expression);
+  const edit = async (expression: string): Promise<unknown> =>
+    evaluateIn(await focusedSession(), expression, stayOnPage);
 
-  const evaluateIn = async (sessionId: string | undefined, expression: string) => {
+  const evaluateIn = async (
+    sessionId: string | undefined,
+    expression: string,
+    check?: () => void,
+  ) => {
     // Editing needs a page that believes it has the focus.
     await send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+    check?.();
     const evaluated = (await send(
       "Runtime.evaluate",
       { expression, returnByValue: true, userGesture: true },
@@ -161,10 +181,12 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
       // On the page's own session this would type into whatever has the focus
       // in the hosting window. In a frame of another site it would crash the
       // page, so those go through their own session.
+      stayOnPage();
       await contents.insertText(text);
       return;
     }
     await send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+    stayOnPage();
     await send("Input.insertText", { text }, sessionId);
   };
 
@@ -191,22 +213,21 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     if (command === "copy" || command === "cut" || command === "paste") return;
     if (!options.isMac && (event.modifiers & 2) !== 0 && /^[cvx]$/i.test(event.key)) return;
     if (command === "selectAll" || command === "undo" || command === "redo") {
-      await evaluateInFocus(
-        editingCommandExpression(command === "selectAll" ? "select-all" : command),
-      );
+      await edit(editingCommandExpression(command === "selectAll" ? "select-all" : command));
       return;
     }
     if (command === "deleteToBeginningOfLine") {
-      await evaluateInFocus(editingCommandExpression("delete-line-backward"));
+      await edit(editingCommandExpression("delete-line-backward"));
       return;
     }
     if (event.key === "Backspace" && (event.modifiers & (options.isMac ? 1 : 2)) !== 0) {
-      await evaluateInFocus(editingCommandExpression("delete-word-backward"));
+      await edit(editingCommandExpression("delete-word-backward"));
       return;
     }
     const sessionId = await focusedSession();
     if (sessionId !== undefined) {
       await send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+      stayOnPage();
       heldKeys.set(held, () => send("Input.dispatchKeyEvent", keys.keyUp, sessionId));
       await send(
         "Input.dispatchKeyEvent",
@@ -215,6 +236,7 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
       );
       return;
     }
+    stayOnPage();
     const native = makePreviewAutomationNativeKeySequence(input, { isMac: options.isMac });
     heldKeys.set(held, async () => contents.sendInputEvent(native.keyUp));
     options.onSend(native.signal);
@@ -331,6 +353,7 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
       event.kind !== "release" &&
       !(event.kind === "pointer" && (event.phase === "up" || event.buttons === 0));
     if (acts) await options.beforeAct();
+    if (isTyping(event)) stayOnPage();
     switch (event.kind) {
       case "pointer":
         return pointer(event);
@@ -340,18 +363,18 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
         return pressKey(event);
       case "text":
         if (event.replaceBefore > 0) {
-          await evaluateInFocus(selectBeforeCaretExpression(event.replaceBefore));
+          await edit(selectBeforeCaretExpression(event.replaceBefore));
         }
         if (event.text !== "") return insertText(event.text);
         if (event.replaceBefore > 0) {
-          await evaluateInFocus(editingCommandExpression("delete-backward"));
+          await edit(editingCommandExpression("delete-backward"));
         }
         return;
       case "paste":
-        await evaluateInFocus(pasteExpression(event.text));
+        await edit(pasteExpression(event.text));
         return;
       case "command":
-        await evaluateInFocus(editingCommandExpression(event.command));
+        await edit(editingCommandExpression(event.command));
         return;
       case "release":
         return releaseAll();
@@ -362,6 +385,7 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     if (draining) return;
     draining = true;
     for (let entry = queue.shift(); entry; entry = queue.shift()) {
+      meantFor = entry.page;
       await perform(entry.event).catch(() => undefined);
       entry.done();
     }
@@ -399,15 +423,18 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     /** Resolves when the page has received the event, or it was dropped. */
     handle: (event: RemoteInputEvent): Promise<void> => {
       if (merge(event)) return Promise.resolve();
+      if (queue.length >= MAX_WAITING && !isLettingGo(event)) return Promise.resolve();
       return new Promise((done) => {
-        queue.push({ event, done });
+        queue.push({ event, page, done });
         void drain();
       });
     },
     /** The selected text. Null for a password or when nothing is selected. */
     copy: async (cut: boolean): Promise<string | null> => {
       if (cut) await options.beforeAct();
-      const text = await evaluateInFocus(copyExpression(cut)).catch(() => null);
+      const text = await focusedSession()
+        .then((sessionId) => evaluateIn(sessionId, copyExpression(cut)))
+        .catch(() => null);
       return typeof text === "string" ? text : null;
     },
     /** The field that takes the typing. Its place is unknown inside a frame of another site. */
@@ -429,11 +456,19 @@ export const createRemoteInput = (options: RemoteInputOptions) => {
     pressing: (): boolean =>
       heldButtons.size > 0 ||
       queue.some(({ event }) => event.kind === "pointer" && event.phase === "down"),
+    /** Another document replaced the page: drops what was typed for the last one. */
+    pageChanged: (): void => {
+      page += 1;
+      for (const entry of queue.splice(0)) {
+        if (isTyping(entry.event)) entry.done();
+        else queue.push(entry);
+      }
+    },
     /** Drops what waits and lets go of everything. */
     release: (): Promise<void> => {
       for (const entry of queue.splice(0)) entry.done();
       return new Promise((done) => {
-        queue.push({ event: { kind: "release" }, done });
+        queue.push({ event: { kind: "release" }, page, done });
         void drain();
       });
     },

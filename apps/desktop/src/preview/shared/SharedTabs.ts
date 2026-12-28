@@ -422,6 +422,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
       listen("dom-ready", preparePage);
       listen("did-frame-finish-load", () => runInFrames(contents, IN_PAGE_SELECT_EXPRESSION));
       listen("did-navigate", () => {
+        input.pageChanged();
         feed.pageChanged();
         prompts.pageChanged();
         reportFocus();
