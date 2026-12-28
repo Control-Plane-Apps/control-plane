@@ -6143,6 +6143,15 @@ describe("ProviderCommandReactor", () => {
     const sql = await h.runEffect(Effect.service(SqlClient.SqlClient));
     const createdAt = "2026-01-01T00:00:00.000Z";
     const recipients = [ThreadId.make("thread-1"), ThreadId.make("thread-2")];
+    // Only the first recipient owns the Status board.
+    await h.runEffect(
+      h.engine.dispatch({
+        type: "project.meta.update",
+        commandId: CommandId.make("batch-coordinator"),
+        projectId: asProjectId("project-1"),
+        assistant: { coordinatorThreadId: recipients[0]! },
+      }),
+    );
     // Old starts can have other command ids. The exact adopted, completed
     // recipient turn survives in the projection even without a cp-start receipt.
     for (const threadId of recipients) {
@@ -6231,8 +6240,11 @@ describe("ProviderCommandReactor", () => {
       expect(request.input.split("Same answer.")).toHaveLength(3);
       expect(request.input).toContain("Build blocked");
       expect(request.input).toContain("Which build?");
-      expect(request.input).toContain("one open row the result clearly concerns");
       expect(request.input).toContain("Never reopen completed work");
+      const owner = request.threadId === recipients[0];
+      const routine = "one open row the result clearly concerns";
+      expect(request.input.includes(routine)).toBe(owner);
+      expect(request.input.includes("Take no Status action for these results.")).toBe(!owner);
     }
     const receipts = await h.runEffect(sql`
       SELECT COUNT(*) AS total FROM orchestration_command_receipts

@@ -127,13 +127,35 @@ interface StatusEventRow {
   readonly author: string | null;
   readonly actor: string | null;
   readonly assignment: string | null;
+  /** `updatedAt` of the row this event stored, or null when it removed the row. */
+  readonly revision: string | null;
 }
 const statusEventColumns = (sql: SqlClient.SqlClient) => sql`sequence, command_id AS "commandId",
   occurred_at AS "occurredAt", json_extract(metadata_json,'$.statusAuthor') AS author,
   json_extract(payload_json,'$.update.actor') AS actor,
-  json_extract(metadata_json,'$.statusAssignment') AS assignment`;
+  json_extract(metadata_json,'$.statusAssignment') AS assignment,
+  json_extract(payload_json,'$.status.updatedAt') AS revision`;
 
-/** The newest revision of a row by anyone. Only a row without a recorded one is searched for, back to `from`. */
+/**
+ * An event found by searching, if it stored the row as the board has it now. A
+ * Project move that is rolled back returns the board with edits made on the
+ * other machine, which left no event here, beside the events from before it.
+ */
+const ifCurrent = (
+  model: OrchestrationReadModel,
+  projectId: ProjectId,
+  statusId: string,
+  found: StatusEventRow | undefined,
+) => {
+  const board = model.projects.find((p) => p.id === projectId)?.assistant;
+  const row = board?.statuses?.find((s) => s.id === statusId);
+  return found && row && found.revision === row.updatedAt ? found : undefined;
+};
+
+/**
+ * The newest revision of a row by anyone. Only a row without a recorded one is
+ * searched for, back to `from`, and only an event that matches the board counts.
+ */
 const newestRevision = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   model: OrchestrationReadModel,
@@ -148,7 +170,7 @@ const newestRevision = Effect.fnUntraced(function* (
       AND event_type='project.status-updated' AND sequence>=${from}
       AND json_extract(payload_json,'$.statusId')=${statusId}
     ORDER BY sequence DESC LIMIT 1`;
-  return found;
+  return ifCurrent(model, projectId, statusId, found);
 });
 
 const assignmentOf = (record: RemoteAgentRecord, coordinator: ThreadId, assignment: string) => ({
@@ -501,7 +523,7 @@ const refusesRoutineWrite = Effect.fnUntraced(function* (
   if (expectedRevision === undefined) {
     const edit =
       (yield* recordedStatusEvent(sql, model, projectId, change.id, "edit")) ??
-      (yield* newestEdit(from));
+      ifCurrent(model, projectId, change.id, yield* newestEdit(from));
     // Events from before authors were recorded name the coordinator only with
     // their text. An edit that cannot be found is never taken for its own.
     const own =
