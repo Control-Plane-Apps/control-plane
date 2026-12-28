@@ -174,6 +174,35 @@ describe("tabs people watch from elsewhere", () => {
     expect(types()).toContain("picture");
   });
 
+  it("finishes one connection to a page before it starts the next", async () => {
+    const { shared, watcher, send, stopPainting } = setup();
+    await shared.watch("tab", watcher);
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    stopPainting.mockImplementationOnce(() => promise);
+    const leaving = shared.unwatch("tab");
+    const watching = shared.watch("tab", watcher);
+    await vi.advanceTimersByTimeAsync(1_000);
+    resolve(undefined);
+    await Promise.all([leaving, watching]);
+    const last = (method: string) =>
+      send.mock.calls.map(([sent]) => sent).lastIndexOf(method as never);
+    expect(last("Page.enable")).toBeGreaterThan(last("Page.disable"));
+    expect(send.mock.calls.filter(([method]) => method === "Target.setAutoAttach").at(-1)).toEqual([
+      "Target.setAutoAttach",
+      expect.objectContaining({ autoAttach: true }),
+    ]);
+  });
+
+  it("does not wait for ever for a page that hangs", async () => {
+    const { shared, watcher, connect, stopPainting } = setup();
+    await shared.watch("tab", watcher);
+    stopPainting.mockImplementationOnce(() => new Promise(() => undefined));
+    void shared.unwatch("tab");
+    void shared.watch("tab", watcher);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(connect).toHaveBeenCalledTimes(2);
+  });
+
   it("stops for good when the watcher leaves while it connects", async () => {
     const { shared, connect, stopPainting, watcher, contents, send } = setup();
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -182,6 +211,7 @@ describe("tabs people watch from elsewhere", () => {
       return send;
     });
     const watching = shared.watch("tab", watcher);
+    await vi.advanceTimersByTimeAsync(0);
     await shared.unwatch("tab");
     resolve();
     await watching;

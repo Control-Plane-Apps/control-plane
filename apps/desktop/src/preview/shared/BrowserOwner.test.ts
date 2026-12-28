@@ -199,6 +199,28 @@ beforeEach(() => void vi.useFakeTimers());
 afterEach(() => void vi.useRealTimers());
 
 describe("tabs", () => {
+  it("still shows a page to someone who comes back while it is being stopped", async () => {
+    const { join, report, engine, watching } = setup();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    engine.watch.mockImplementationOnce(async (tabId, options) => {
+      watching.set(tabId, options);
+      await promise;
+    });
+    const first = join();
+    report({ [ONE]: ["a"] });
+    await flush();
+    first.close();
+    await flush();
+    join();
+    report({ [ONE]: ["a"] });
+    await flush();
+    resolve();
+    await flush();
+    expect(engine.unwatch).toHaveBeenCalledOnce();
+    expect(engine.watch).toHaveBeenCalledTimes(2);
+    expect(watching.has("a:a")).toBe(true);
+  });
+
   it("tells nothing about tabs until the list is known, then keeps the order", async () => {
     const { join, report, onThreads } = setup();
     const viewer = join();

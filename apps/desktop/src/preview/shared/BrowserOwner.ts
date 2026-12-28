@@ -103,7 +103,6 @@ interface OwnerTab {
   watched: boolean;
   mode: BrowserQualityMode;
   askedSize: string;
-  work: Promise<void>;
   focus: FocusedField | null;
   cursor: string | null;
   seq: number;
@@ -189,6 +188,20 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
   const usedUploads = new Map<Upload, { readonly tab: OwnerTab; readonly viewerId: string }>();
   /** Tabs the person at this machine used last, so a hold there is theirs. */
   const lastUsedHere = new Set<string>();
+  /**
+   * Starting and stopping of each page, one after the other. By the engine's name,
+   * because a thread that everyone left is forgotten before its pages have stopped.
+   */
+  const works = new Map<string, Promise<void>>();
+  const inTurn = (engineId: string, step: () => Promise<void>) => {
+    const work = (works.get(engineId) ?? Promise.resolve())
+      .then(step)
+      .catch(() => undefined)
+      .then(() => {
+        if (works.get(engineId) === work) works.delete(engineId);
+      });
+    works.set(engineId, work);
+  };
 
   // -------------------------------------------------------------------------
   // Sending
@@ -301,7 +314,6 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
       watched: false,
       mode: "normal",
       askedSize: "",
-      work: Promise.resolve(),
       focus: null,
       cursor: null,
       seq: 0,
@@ -457,7 +469,10 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
 
   /** Watches a page while someone looks at it, and never longer. */
   const syncWatch = (tab: OwnerTab, fresh = false) => {
-    const apply = async () => {
+    const { engineId } = tab;
+    inTurn(engineId, async () => {
+      // Loaded again under another name, which has steps of its own.
+      if (tab.engineId !== engineId) return;
       const watchers = watchersOf(tab);
       if (watchers.length === 0) {
         if (!tab.watched) return;
@@ -466,7 +481,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
         tab.focus = null;
         tab.cursor = null;
         forgetPictures(tab);
-        await engine.unwatch(tab.engineId);
+        await engine.unwatch(engineId);
         return;
       }
       const mode = watchers.some(({ quality }) => quality === "normal") ? "normal" : "low";
@@ -479,7 +494,6 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
       tab.watched = true;
       tab.mode = mode;
       forgetPictures(tab);
-      const { engineId } = tab;
       const watching = engine.watch(engineId, {
         mode,
         onEvent: (event) => {
@@ -488,8 +502,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
       });
       syncSize(tab);
       await watching;
-    };
-    tab.work = tab.work.then(apply).catch(() => undefined);
+    });
   };
 
   /** The page has the size of the screen of whoever controls it. */
@@ -1209,7 +1222,7 @@ export const createBrowserOwner = (options: BrowserOwnerOptions) => {
           // The server restarted, and the page is loaded again under a new name.
           endPage(known, "page-changed");
           const { engineId } = known;
-          known.work = known.work.then(() => engine.unwatch(engineId)).catch(() => undefined);
+          inTurn(engineId, () => engine.unwatch(engineId));
           known.engineId = runtimeTabId;
           known.watched = false;
           known.askedSize = "";

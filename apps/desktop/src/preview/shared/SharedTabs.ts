@@ -126,6 +126,8 @@ const LOCAL_TURN_MS = 10_000;
 /** Remote input comes back as events of the page within this time. */
 const REMOTE_ECHO_MS = 1_000;
 const RECONNECT_MS = 1_000;
+/** A page that hangs must not keep the next connection waiting for ever. */
+const CLEAN_UP_MS = 5_000;
 const FOCUS_REPORT_MS = 120;
 /**
  * The click that takes control also brings a new page size. Applied at once, the
@@ -180,6 +182,8 @@ interface Tab {
   /** Rises whenever the current page or its watcher changes. */
   generation: number;
   retry: ReturnType<typeof setTimeout> | undefined;
+  /** Settles when earlier connections of the page have started and cleaned up. */
+  busy: Promise<unknown>;
   localInputAt: number;
   localTimer: ReturnType<typeof setTimeout> | undefined;
   remoteInputAt: number;
@@ -225,6 +229,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
         live: null,
         generation: 0,
         retry: undefined,
+        busy: Promise.resolve(),
         localInputAt: Number.NEGATIVE_INFINITY,
         localTimer: undefined,
         remoteInputAt: Number.NEGATIVE_INFINITY,
@@ -321,6 +326,9 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     if (!contents || !watch || tab.live) return;
     const generation = ++tab.generation;
     const stale = () => tab.generation !== generation || tab.watch === null;
+    // The clean-up of an earlier connection would switch off what this one switches on.
+    await settled(tab);
+    if (stale()) return;
     const cleanups: Array<() => unknown> = [];
     const dispose = async () => {
       for (const cleanup of cleanups.splice(0).toReversed()) {
@@ -459,14 +467,28 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
       reportFocus();
       await feed.start(watch.mode);
     };
-    const failed = await open().then(
-      () => false,
-      () => true,
-    );
-    if (!failed && !stale()) return;
-    if (liveOf(tab)?.dispose === dispose) tab.live = null;
-    await dispose();
-    if (!stale()) retryLater(tab);
+    const attempt = async () => {
+      const failed = await open().then(
+        () => false,
+        () => true,
+      );
+      if (!failed && !stale()) return true;
+      if (liveOf(tab)?.dispose === dispose) tab.live = null;
+      await dispose();
+      return false;
+    };
+    if (!(await keepBusy(tab, attempt())) && !stale()) retryLater(tab);
+  };
+
+  const keepBusy = <T>(tab: Tab, work: Promise<T>): Promise<T> => {
+    tab.busy = Promise.allSettled([tab.busy, work]);
+    return work;
+  };
+  const settled = async (tab: Tab) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise((resolve) => (timer = setTimeout(resolve, CLEAN_UP_MS)));
+    await Promise.race([tab.busy, limit]);
+    clearTimeout(timer);
   };
 
   const retryLater = (tab: Tab) => {
@@ -479,7 +501,7 @@ export const createSharedTabs = (options: SharedTabsOptions) => {
     clearTimeout(tab.retry);
     const live = tab.live;
     tab.live = null;
-    await live?.dispose();
+    if (live) await keepBusy(tab, live.dispose());
   };
 
   /** `owner` is the tab that counts the download, see `root`. */
