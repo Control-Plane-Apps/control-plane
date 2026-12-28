@@ -1,0 +1,485 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { EnvironmentId, ExecutionEnvironmentDescriptor, ProjectId, ThreadId } from "@cp/contracts";
+import {
+  HostProcessEnvironment,
+  HostProcessHomeDirectory,
+  HostProcessPlatform,
+} from "@cp/shared/hostProcess";
+import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
+import * as HttpClient from "effect/unstable/http/HttpClient";
+import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
+
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { AgentCompletionReactor } from "../orchestration/AgentCompletionReactor.ts";
+import { OrchestrationEngineService } from "../orchestration/Services/OrchestrationEngine.ts";
+import { ProjectionSnapshotQuery } from "../orchestration/Services/ProjectionSnapshotQuery.ts";
+import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
+import { ProviderRegistry } from "../provider/Services/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { AGENT_MACHINE_PROTOCOL_VERSION, STILL_ANSWERING } from "./AgentMachineClient.ts";
+import { AgentMachines, AgentMachinesLive } from "./AgentMachines.ts";
+import { LocalStallMeter } from "./linkLiveness.ts";
+import { encodeTokenSecret } from "./machineToken.ts";
+import { makeRemoteAgentBridge, RemoteAgentBridge } from "./RemoteAgentBridge.ts";
+import { RemoteAgentsLive } from "./RemoteAgents.ts";
+import { RemoteAgentStore } from "./RemoteAgentStore.ts";
+import {
+  makePeerThread,
+  makeRecord,
+  MemoryRemoteAgentStore,
+  peerProject,
+  TEST_NOW,
+} from "./testFixtures.ts";
+
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+const LINK_DELAY_MS = 750;
+const CHUNK_MS = 500;
+const STEP_MS = 250;
+
+interface Peer {
+  /** How long the shell's body takes after its first bytes. */
+  bodyMs: number;
+  /** Where the peer stops: refuses connections, never answers, or goes silent this far into a body. */
+  gone: "refused" | "silent" | number | null;
+  status: number;
+  contentType: string;
+  environmentId: string;
+  threads: Array<ReturnType<typeof makePeerThread>>;
+  workspaceRoot: string;
+  /** When each shell was asked for. */
+  readonly shells: Array<number>;
+}
+
+const makePeer = (id: string): Peer => ({
+  bodyMs: 0,
+  gone: null,
+  status: 200,
+  contentType: "application/json",
+  environmentId: id,
+  threads: [makePeerThread(`${id}-agent`)],
+  workspaceRoot: "/work/acme",
+  shells: [],
+});
+
+const descriptor = (environmentId: string) => ({
+  environmentId,
+  label: environmentId,
+  platform: { os: "darwin", arch: "arm64" },
+  serverVersion: "0.0.149",
+  orchestrationProtocolVersion: AGENT_MACHINE_PROTOCOL_VERSION,
+  capabilities: {},
+});
+
+/** Lets every promise a body read is made of settle. Nothing here waits for time or the disk. */
+const settle = Effect.promise(async () => {
+  for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+});
+
+/** Real polling against made-up machines, on the test clock. */
+const slowLink = <A, E>(
+  use: (h: {
+    readonly mini: Peer;
+    readonly mac: Peer;
+    readonly stall: { ms: number };
+    /** Polls as the server does for this long and returns when `mini` was first marked, in ms. */
+    readonly poll: (ms: number) => Effect.Effect<number | null>;
+  }) => Effect.Effect<A, E, RemoteAgentBridge | RemoteAgentStore | AgentMachines>,
+) =>
+  Effect.gen(function* () {
+    const peers: Record<string, Peer> = { mini: makePeer("mini"), mac: makePeer("mac") };
+    const stall = { ms: 0 };
+    const scope = yield* Effect.scope;
+    const http = HttpClient.make((request, url) =>
+      Effect.gen(function* () {
+        const peer = peers[url.hostname.split(".")[0]!]!;
+        if (peer.gone === "refused") return yield* Effect.fail(new Error("ECONNREFUSED") as never);
+        const isShell = url.pathname === "/api/orchestration/shell";
+        if (isShell) peer.shells.push(yield* Clock.currentTimeMillis);
+        yield* Effect.sleep(LINK_DELAY_MS);
+        if (peer.gone === "silent") return yield* Effect.never;
+        const answer = (body: string | ReadableStream<Uint8Array>, status = 200) =>
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(body, { status, headers: { "content-type": peer.contentType } }),
+          );
+        if (url.pathname === "/.well-known/t3/environment")
+          return answer(encodeJson(descriptor(peer.environmentId)));
+        if (url.pathname.endsWith("/workspace"))
+          return answer(
+            encodeJson({
+              workspace: { root: peer.workspaceRoot, branch: "main", commit: "a".repeat(40) },
+              idle: true,
+            }),
+          );
+        if (!isShell) return answer("{}", 404);
+        if (peer.status !== 200) return answer("{}", peer.status);
+        const bytes = new TextEncoder().encode(
+          encodeJson({
+            snapshotSequence: 1,
+            projects: [peerProject],
+            threads: peer.threads,
+            updatedAt: TEST_NOW,
+          }),
+        );
+        const chunks = Math.ceil(peer.bodyMs / CHUNK_MS) + 1;
+        const size = Math.ceil(bytes.length / chunks);
+        let body!: ReadableStreamDefaultController<Uint8Array>;
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => void (body = controller),
+        });
+        yield* Effect.gen(function* () {
+          for (let sent = 0; sent < chunks; sent++) {
+            if (typeof peer.gone === "number" && sent * CHUNK_MS >= peer.gone) return;
+            if (sent > 0) yield* Effect.sleep(CHUNK_MS);
+            // The reader may have hung up, or the peer may be gone by now.
+            if (peer.gone === "silent" || body.desiredSize === null) return;
+            yield* Effect.try(() => body.enqueue(bytes.subarray(sent * size, (sent + 1) * size)));
+          }
+          yield* Effect.try(() => body.close());
+        }).pipe(Effect.ignore, Effect.forkIn(scope));
+        return answer(stream);
+      }),
+    );
+    const home = {
+      ...peerProject,
+      id: ProjectId.make("project-1"),
+      workspaceRoot: "/work/acme",
+      assistant: { coordinatorThreadId: ThreadId.make("coordinator") },
+    };
+    const link = (id: string) => ({
+      label: id,
+      baseUrl: `https://${id}.example.test`,
+      enabled: true,
+      preference: 50 as const,
+    });
+    const machines = AgentMachinesLive.pipe(
+      Layer.provide(Layer.succeed(LocalStallMeter, () => stall.ms)),
+      Layer.provide(Layer.mock(ProviderRegistry)({ getProviders: Effect.succeed([]) })),
+      Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+      Layer.provide(
+        ServerSettings.layerTest({
+          agentPlacement: { machines: { mini: link("mini"), mac: link("mac") } },
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("env-home")),
+          getDescriptor: Effect.succeed(decodeDescriptor(descriptor("env-home"))),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ServerSecretStore.ServerSecretStore)({
+          get: () =>
+            Effect.succeed(
+              Option.some(
+                new TextEncoder().encode(
+                  encodeTokenSecret({ token: "made-up", expiresAt: "2099-01-01T00:00:00.000Z" }),
+                ),
+              ),
+            ),
+        }),
+      ),
+      Layer.provide(Layer.succeed(HostProcessPlatform, "linux")),
+      Layer.provide(Layer.succeed(HostProcessEnvironment, {})),
+      Layer.provide(Layer.succeed(HostProcessHomeDirectory, "/synthetic/home")),
+    );
+    const layer = Layer.effect(RemoteAgentBridge, makeRemoteAgentBridge).pipe(
+      Layer.provide(RemoteAgentsLive),
+      Layer.provideMerge(machines),
+      Layer.provideMerge(MemoryRemoteAgentStore),
+      Layer.provide(
+        Layer.mock(ProjectionSnapshotQuery)({
+          getShellSnapshot: () =>
+            Effect.succeed({
+              snapshotSequence: 1,
+              projects: [home],
+              threads: [],
+              updatedAt: TEST_NOW,
+            }),
+          getProjectShellById: () => Effect.succeed(Option.some(home)),
+          getThreadShellById: () => Effect.succeed(Option.none()),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(OrchestrationEngineService)({
+          latestSequence: Effect.succeed(0),
+          dispatch: () => Effect.succeed({ sequence: 1 }),
+        }),
+      ),
+      Layer.provide(Layer.mock(AgentCompletionReactor)({ enqueueProject: () => Effect.void })),
+      Layer.provide(SqlitePersistenceMemory),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "cp-slow-link-" })),
+      Layer.provide(NodeServices.layer),
+    );
+    return yield* Effect.gen(function* () {
+      const bridge = yield* RemoteAgentBridge;
+      const store = yield* RemoteAgentStore;
+      yield* store.put(makeRecord({ threadId: "mini-agent", machineId: "mini" }));
+      yield* bridge.pollOnce.pipe(
+        Effect.andThen(Effect.sleep(3_000)),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+      const poll = (ms: number) =>
+        Effect.gen(function* () {
+          let marked: number | null = null;
+          for (let at = 0; at < ms; at += STEP_MS) {
+            yield* settle;
+            yield* TestClock.adjust(STEP_MS);
+            yield* settle;
+            const record = Option.getOrThrow(yield* store.get("mini-agent").pipe(Effect.orDie));
+            if (record.unreachableSince) marked ??= at + STEP_MS;
+          }
+          return marked;
+        });
+      // Starts from a link that works.
+      expect(yield* poll(5_000)).toBeNull();
+      return yield* use({ mini: peers.mini!, mac: peers.mac!, stall, poll });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped);
+
+const agent = Effect.gen(function* () {
+  const store = yield* RemoteAgentStore;
+  return Option.getOrThrow(yield* store.get("mini-agent"));
+});
+
+describe("a machine that answers slowly", () => {
+  for (const bodyMs of [2_000, 4_000, 8_000])
+    it.effect(`is polled to the end and never marked: ${bodyMs} ms body`, () =>
+      slowLink(({ mini, poll }) =>
+        Effect.gen(function* () {
+          mini.bodyMs = bodyMs;
+          const updatedAt = "2026-09-01T10:00:00.000Z";
+          mini.threads = [makePeerThread("mini-agent", { updatedAt })];
+          expect(yield* poll(60_000)).toBeNull();
+          expect((yield* agent).lastActivityAt).toBe(updatedAt);
+        }),
+      ),
+    );
+
+  it.effect("is marked when no whole answer comes for a minute, though bytes do", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        // The same for a peer too slow to finish and a proxy that trickles JSON.
+        mini.bodyMs = 600_000;
+        const asked = mini.shells.length;
+        expect(yield* poll(60_000)).toBeNull();
+        // Each read is given up after 15 s and asked again.
+        expect(mini.shells.length - asked).toBeGreaterThanOrEqual(3);
+        expect(yield* poll(60_000)).not.toBeNull();
+        // One whole answer starts the minute anew.
+        mini.bodyMs = 0;
+        yield* poll(40_000);
+        expect((yield* agent).unreachableSince).toBeUndefined();
+        mini.bodyMs = 600_000;
+        expect(yield* poll(60_000)).toBeNull();
+      }),
+    ),
+  );
+
+  it.effect("neither forgives misses nor brings a lost link back with a cut-off answer", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        mini.gone = "silent";
+        expect(yield* poll(10_000)).toBeNull();
+        mini.gone = null;
+        mini.bodyMs = 600_000;
+        expect(yield* poll(18_000)).toBeNull();
+        mini.gone = "silent";
+        expect(yield* poll(16_000)).not.toBeNull();
+        expect(yield* machines.isReachable("mini")).toBe(false);
+        mini.gone = null;
+        yield* poll(40_000);
+        expect(yield* machines.isReachable("mini")).toBe(false);
+      }),
+    ),
+  );
+
+  it.effect("is not marked while it flaps between fast, slow and one lost answer", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        for (let round = 0; round < 5; round++) {
+          mini.bodyMs = 0;
+          expect(yield* poll(6_000)).toBeNull();
+          mini.bodyMs = 8_000;
+          expect(yield* poll(16_000)).toBeNull();
+          mini.gone = "silent";
+          expect(yield* poll(4_000)).toBeNull();
+          mini.gone = null;
+        }
+      }),
+    ),
+  );
+
+  it.effect("stays up through callers that keep the short limit", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const machines = yield* AgentMachines;
+        mini.bodyMs = 8_000;
+        const kinds: Array<string | undefined> = [];
+        const waits: Array<number> = [];
+        yield* Effect.gen(function* () {
+          const from = yield* Clock.currentTimeMillis;
+          const error = yield* Effect.flip(machines.shell("mini", { fresh: true }));
+          kinds.push(`${error.kind} ${error.code}`);
+          waits.push((yield* Clock.currentTimeMillis) - from);
+        }).pipe(Effect.repeat({ times: 5 }), Effect.forkScoped);
+        expect(yield* poll(30_000)).toBeNull();
+        expect(kinds).toEqual(Array.from({ length: 6 }, () => `timeout ${STILL_ANSWERING}`));
+        expect(waits).toEqual(Array.from({ length: 6 }, () => 3_000));
+        expect(yield* machines.isReachable("mini")).toBe(true);
+      }).pipe(Effect.scoped),
+    ),
+  );
+
+  it.effect("loses the mark of an earlier outage and its hold", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.gone = "silent";
+        yield* poll(150_000);
+        const away = yield* agent;
+        expect(away.lastPhase).toBe("stale");
+        expect(away.waitId).toBeTruthy();
+        mini.gone = null;
+        mini.bodyMs = 4_000;
+        yield* poll(80_000);
+        const back = yield* agent;
+        expect(back.unreachableSince).toBeUndefined();
+        expect(back.lastPhase).toBe("idle");
+        expect(back.waitId).toBeNull();
+      }),
+    ),
+  );
+
+  it.effect("keeps the hold when another workspace answers", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.gone = "silent";
+        yield* poll(150_000);
+        mini.gone = null;
+        mini.bodyMs = 4_000;
+        mini.workspaceRoot = "/work/other";
+        yield* poll(80_000);
+        expect((yield* agent).waitId).toBeTruthy();
+      }),
+    ),
+  );
+
+  it.effect("does not hold up another machine", () =>
+    slowLink(({ mini, mac, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        yield* store.put(makeRecord({ threadId: "mac-agent", machineId: "mac" }));
+        mini.bodyMs = 12_000;
+        yield* poll(60_000);
+        const gaps = mac.shells.slice(1).map((at, index) => at - mac.shells[index]!);
+        expect(gaps.length).toBeGreaterThan(5);
+        expect(Math.max(...gaps)).toBeLessThanOrEqual(8_500);
+      }),
+    ),
+  );
+
+  it.effect("does not judge an agent by a read that began before it", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        mini.bodyMs = 8_000;
+        const asked = mini.shells.length;
+        for (let step = 0; step < 40 && mini.shells.length === asked; step++) yield* poll(STEP_MS);
+        expect(mini.shells.length).toBe(asked + 1);
+        // Created and started while the read is under way, so its answer lacks both.
+        yield* poll(6_000);
+        mini.threads = [makePeerThread("mini-agent"), makePeerThread("mini-new")];
+        yield* store.put(makeRecord({ threadId: "mini-new", machineId: "mini" }));
+        yield* poll(8_000);
+        expect(Option.getOrThrow(yield* store.get("mini-new")).state).toBe("open");
+        yield* poll(20_000);
+        expect(Option.getOrThrow(yield* store.get("mini-new")).state).toBe("open");
+      }),
+    ),
+  );
+});
+
+describe("a machine that is gone", () => {
+  // Before slow answers were waited for, the same cases took 12, 18 and 20 seconds.
+  for (const [name, gone, bodyMs, limitMs] of [
+    ["refuses connections", "refused", 0, 12_000],
+    ["never answers", "silent", 0, 18_500],
+    ["goes silent after the first bytes", CHUNK_MS, 8_000, 23_000],
+    ["goes silent in the middle of a slow body", 4_000, 8_000, 32_000],
+  ] as const)
+    it.effect(`is still marked: ${name}`, () =>
+      slowLink(({ mini, poll }) =>
+        Effect.gen(function* () {
+          mini.gone = gone;
+          mini.bodyMs = bodyMs;
+          const marked = yield* poll(60_000);
+          expect(marked).not.toBeNull();
+          expect(marked).toBeLessThanOrEqual(limitMs);
+        }),
+      ),
+    );
+
+  it.effect("is still marked when it vanishes in the middle of a slow body", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.bodyMs = 8_000;
+        const asked = mini.shells.length;
+        for (let step = 0; step < 40 && mini.shells.length === asked; step++) yield* poll(STEP_MS);
+        yield* poll(2_500);
+        mini.gone = "silent";
+        const marked = yield* poll(60_000);
+        expect(marked).not.toBeNull();
+        // Before slow answers were waited for, this took 12.5 seconds.
+        expect(marked).toBeLessThanOrEqual(20_000);
+      }),
+    ),
+  );
+
+  it.effect("is still marked when a page that is not the peer's trickles in", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.bodyMs = 30_000;
+        mini.contentType = "text/html";
+        expect(yield* poll(30_000)).not.toBeNull();
+      }),
+    ),
+  );
+
+  it.effect("is still marked when another machine answers or the token is refused", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        mini.status = 401;
+        expect(yield* poll(10_000)).not.toBeNull();
+        const machines = yield* AgentMachines;
+        expect((yield* machines.healthOf("mini")).status).toBe("needs-relink");
+        mini.environmentId = "someone-else";
+        yield* poll(70_000);
+        expect((yield* machines.healthOf("mini")).status).toBe("wrong-environment");
+        expect((yield* agent).unreachableSince).toBeTruthy();
+      }),
+    ),
+  );
+
+  it.effect("is not judged while this machine stalls", () =>
+    slowLink(({ mini, stall, poll }) =>
+      Effect.gen(function* () {
+        mini.gone = "silent";
+        for (let second = 0; second < 30; second++) {
+          stall.ms += 1_000;
+          expect(yield* poll(1_000)).toBeNull();
+        }
+      }),
+    ),
+  );
+});

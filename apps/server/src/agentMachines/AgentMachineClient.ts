@@ -40,9 +40,11 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as FetchHttpClient from "effect/unstable/http/FetchHttpClient";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
 import * as HttpApiClient from "effect/unstable/httpapi/HttpApiClient";
 
 import {
@@ -456,16 +458,76 @@ export const fetchPeerHostResources = (
     Effect.catch(() => Effect.succeed(undefined)),
   );
 
+/** `PeerError.code` of a timeout while the answer was still arriving: a slow peer, not a gone one. */
+export const STILL_ANSWERING = "still-answering";
+/** The same for a patient read, which had time for any useful answer. */
+export const ANSWER_TOO_LONG = "answer-too-long";
+/** Silence longer than this at the time limit counts as no answer. */
+const STILL_ANSWERING_MS = 2_000;
+/** The longest a patient shell read may take, however steadily its bytes arrive. */
+export const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
+
+/**
+ * The peer's shell. It grows with the number of threads, so a slow link can need
+ * several seconds for it. A caller gets `PEER_REQUEST_TIMEOUT` for the whole
+ * answer. A `patient` one gets that long for the first bytes and between any
+ * two, up to `PATIENT_SHELL_TIMEOUT` in total, so silence still ends it early.
+ */
 export const fetchPeerShell = (
   baseUrl: string,
   token: string,
+  patient = false,
 ): Effect.Effect<OrchestrationShellSnapshot, PeerError, HttpClient.HttpClient> =>
-  call(
-    Effect.gen(function* () {
-      const client = yield* makeClient(baseUrl);
-      return yield* client.orchestration.shellSnapshot({ headers: bearer(token) });
-    }),
-  );
+  Effect.gen(function* () {
+    const limitMs = Duration.toMillis(PEER_REQUEST_TIMEOUT);
+    const startedAt = yield* Clock.currentTimeMillis;
+    let bytesAt: number | undefined;
+    // Only a JSON answer is the peer's. A proxy page gets the plain limit.
+    const watchBody = (response: HttpClientResponse.HttpClientResponse) =>
+      response.status !== 200 || !response.headers["content-type"]?.startsWith("application/json")
+        ? Effect.succeed(response)
+        : Effect.gen(function* () {
+            const chunks: Array<Uint8Array> = [];
+            yield* Stream.runForEach(response.stream, (chunk) =>
+              Effect.map(Clock.currentTimeMillis, (now) => {
+                bytesAt = now;
+                chunks.push(chunk);
+              }),
+            );
+            return HttpClientResponse.fromWeb(
+              response.request,
+              new Response(Buffer.concat(chunks), { headers: response.headers }),
+            );
+          });
+    const client = yield* HttpApiClient.make(EnvironmentHttpApi, {
+      baseUrl,
+      transformClient: HttpClient.transformResponse(Effect.flatMap(watchBody)),
+    });
+    const giveUp = Effect.gen(function* () {
+      while (true) {
+        const now = yield* Clock.currentTimeMillis;
+        const deadline = patient
+          ? Math.min(
+              (bytesAt ?? startedAt) + limitMs,
+              startedAt + Duration.toMillis(PATIENT_SHELL_TIMEOUT),
+            )
+          : startedAt + limitMs;
+        if (now >= deadline)
+          return yield* new PeerError({
+            kind: "timeout",
+            detail: "The linked machine did not answer in time.",
+            ...(bytesAt !== undefined && now - bytesAt < STILL_ANSWERING_MS
+              ? { code: patient ? ANSWER_TOO_LONG : STILL_ANSWERING }
+              : {}),
+          });
+        yield* Effect.sleep(deadline - now);
+      }
+    });
+    return yield* Effect.raceFirst(
+      client.orchestration.shellSnapshot({ headers: bearer(token) }),
+      giveUp,
+    );
+  }).pipe(noRedirects, Effect.mapError(classifyPeerFailure));
 
 /** None when the peer has no such thread. */
 export const fetchPeerThread = (
