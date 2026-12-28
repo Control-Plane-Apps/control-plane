@@ -686,6 +686,48 @@ describe("an order over a slow link", () => {
     ),
   );
 
+  it.effect("leaves the queue once when the check after a slow list takes 4 s", () =>
+    slowLink(({ mini, poll }) =>
+      Effect.gen(function* () {
+        const store = yield* RemoteAgentStore;
+        mini.bodyMs = 4_000;
+        mini.threadMs = 4_000;
+        yield* store.update("mini-agent", (record) => ({
+          ...record,
+          queuedSends: [
+            {
+              messageId: "cp-remote-send:mini-agent:m2",
+              text: "Check the total",
+              replyTo: record.creatorThreadId,
+              queuedAt: TEST_NOW,
+            },
+          ],
+        }));
+        expect(yield* poll(60_000)).toBeNull();
+        expect(mini.took).toHaveLength(1);
+        expect((yield* agent).queuedSends).toHaveLength(0);
+        // Silence still counts, also with a message waiting.
+        yield* store.update("mini-agent", (record) => ({
+          ...record,
+          inFlight: null,
+          queuedSends: [
+            {
+              messageId: "cp-remote-send:mini-agent:m3",
+              text: "Check it again",
+              replyTo: record.creatorThreadId,
+              queuedAt: TEST_NOW,
+            },
+          ],
+        }));
+        mini.gone = "silent";
+        const marked = yield* poll(60_000);
+        expect(marked).not.toBeNull();
+        expect(marked).toBeLessThanOrEqual(32_000);
+        expect(mini.took).toHaveLength(1);
+      }),
+    ),
+  );
+
   it.effect("ends after 10 s when the machine is silent, and nothing was sent", () =>
     slowLink(({ mini, poll }) =>
       Effect.gen(function* () {

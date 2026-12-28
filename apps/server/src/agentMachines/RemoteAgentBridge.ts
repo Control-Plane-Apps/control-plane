@@ -82,6 +82,7 @@ import {
 } from "./failedSends.ts";
 import { writtenBody } from "../orchestration/undeliveredSends.ts";
 import { findAttempt } from "./attemptedResult.ts";
+import { withSendDeadline } from "./patientShell.ts";
 import { observedWorkspaceRoot, recoverOutageHold } from "./recoverOutageHold.ts";
 import { mayBeRepeated } from "../orchestration/cutSends.ts";
 import { withRemoteAgentLock } from "./remoteAgentLock.ts";
@@ -2335,7 +2336,23 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             continue;
           }
         }
-        yield* remote.startQueued(record, thread, snapshot.success).pipe(
+        // A slow answer can predate a settle or a turn there, and a message would wake or
+        // steer the agent. Ask again first. Without an answer the message stays queued.
+        const unchanged =
+          (yield* nowMs) - now <= LATE_ANSWER_MS
+            ? Effect.succeed(true)
+            : machines.thread(record.machineId, record.threadId, 1).pipe(
+                Effect.map((latest) => {
+                  const seen = Option.getOrNull(latest)?.thread;
+                  return (
+                    seen !== undefined &&
+                    seen.settledAt === thread.settledAt &&
+                    seen.latestTurn?.turnId === thread.latestTurn?.turnId
+                  );
+                }),
+                Effect.orElseSucceed(() => false),
+              );
+        const start = remote.startQueued(record, thread, snapshot.success).pipe(
           Effect.catch((error) =>
             Effect.logWarning("queued send to a remote agent was not started", {
               agentThreadId: record.threadId,
@@ -2349,6 +2366,8 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             ),
           ),
         );
+        // The time of a sending tool, so a slow link that delayed the answer lets these through.
+        yield* withSendDeadline(Effect.flatMap(unchanged, (same) => (same ? start : Effect.void)));
       }
     }
   });
