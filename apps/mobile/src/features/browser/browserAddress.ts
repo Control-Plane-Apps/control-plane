@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { environmentSession } from "../../state/session";
+import type { AddressProblem } from "./page/hostMessages";
 
 const WAIT_STEP_MS = 250;
 const WAIT_STEPS = 40;
@@ -41,7 +42,20 @@ export const browserAddressCommand = createRuntimeCommand(connectionAtomRuntime,
 
 export type BrowserAddressAnswer =
   | { readonly address: string }
-  | { readonly reason: "sign-in" | "unreachable" };
+  | { readonly reason: AddressProblem };
+
+/** Only "unreachable" can get better by trying again. */
+const reasonFor = (error: unknown): AddressProblem => {
+  if (typeof error !== "object" || error === null) return "unreachable";
+  const tag = "_tag" in error ? error._tag : null;
+  const status = "status" in error ? error.status : null;
+  if (tag === "EnvironmentAuthInvalidError" || status === 401) return "sign-in";
+  return tag === "EnvironmentScopeRequiredError" ||
+    tag === "EnvironmentOperationForbiddenError" ||
+    status === 403
+    ? "not-allowed"
+    : "unreachable";
+};
 
 /** What to tell the page. Says why it failed, never with what. */
 export function browserAddressAnswer(
@@ -50,7 +64,5 @@ export function browserAddressAnswer(
   if (result._tag === "Success") {
     return result.value === null ? { reason: "unreachable" } : { address: result.value };
   }
-  const error = squashAtomCommandFailure(result);
-  const tag = typeof error === "object" && error !== null && "_tag" in error ? error._tag : null;
-  return { reason: tag === "EnvironmentAuthInvalidError" ? "sign-in" : "unreachable" };
+  return { reason: reasonFor(squashAtomCommandFailure(result)) };
 }

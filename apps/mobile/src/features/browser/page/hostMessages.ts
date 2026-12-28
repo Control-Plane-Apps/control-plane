@@ -5,6 +5,9 @@
  * carries a connection ticket: hand it to the page, never print it.
  */
 
+/** Why there is no address: signed out, refused for good, or not reached this time. */
+export type AddressProblem = "sign-in" | "not-allowed" | "unreachable";
+
 export interface LivePageSetup {
   readonly type: "setup";
   readonly threadId: string;
@@ -29,7 +32,7 @@ export type AppToPage =
   | {
       readonly type: "address-failed";
       readonly request: number;
-      readonly reason: "sign-in" | "unreachable";
+      readonly reason: AddressProblem;
     }
   /**
    * "covered" hides the picture and keeps the connection, for a password sheet or

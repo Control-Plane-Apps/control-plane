@@ -72,6 +72,8 @@ export interface SessionHost {
 
 /** Thrown by `address` when the app is signed out of the machine. */
 export class SignInNeeded extends Error {}
+/** Thrown by `address` when the machine refuses this device. Asking again changes nothing. */
+export class NotAllowed extends Error {}
 
 export interface SessionSetup {
   readonly threadId: string;
@@ -262,6 +264,7 @@ export class BrowserSession {
           retry: true,
         });
       }
+      if (error instanceof NotAllowed) return this.#stop(this.#stopNotice("not-allowed"));
       return this.#reconnect(null);
     }
     if (attempt !== this.#attempt) return;

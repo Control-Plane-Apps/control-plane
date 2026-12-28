@@ -13,7 +13,13 @@ import {
   type FakeSocket,
 } from "@cp/shared/testing/browserStream";
 
-import { BrowserSession, SignInNeeded, shortName, type SessionHost } from "./session.ts";
+import {
+  BrowserSession,
+  NotAllowed,
+  SignInNeeded,
+  shortName,
+  type SessionHost,
+} from "./session.ts";
 
 /** Lets promises settle: the session itself has no timers. */
 const settle = async () => {
@@ -330,6 +336,24 @@ describe("a lost connection", () => {
     await settle();
     expect(session.phase).toBe("stopped");
     expect(waiting).toEqual([]);
+  });
+
+  it("stops asking once the machine refuses this phone, and can be told to try again", async () => {
+    const { session, failAddress, renewals, waiting } = await startPhone();
+    failAddress(new NotAllowed());
+    session.retry();
+    await settle();
+    expect(session).toMatchObject({ phase: "stopped", tabs: [] });
+    expect(session.notice).toMatchObject({
+      title: "This iPhone may not use this browser",
+      retry: true,
+    });
+    expect(waiting).toEqual([]);
+    expect(renewals).toHaveLength(2);
+    failAddress(null);
+    session.retry();
+    await settle();
+    expect(session.phase).toBe("live");
   });
 
   it.each([

@@ -7,11 +7,12 @@ import {
 import { resolveBrowserAddress } from "@cp/shared/browserAddress";
 
 import { button, h, icon, iconButton } from "./dom.ts";
-import type { AppToPage, LivePageSetup, PageToApp } from "./hostMessages.ts";
+import type { AddressProblem, AppToPage, LivePageSetup, PageToApp } from "./hostMessages.ts";
 import { PhoneKeyboard, type FieldKind } from "./keyboard.ts";
 import type { Picture } from "./pictureQueue.ts";
 import {
   BrowserSession,
+  NotAllowed,
   SignInNeeded,
   type DownloadTarget,
   type SessionHost,
@@ -38,6 +39,17 @@ const addresses = new Map<
 >();
 const writes = new Map<string, { readonly done: () => void; readonly failed: () => void }>();
 let requests = 0;
+
+const addressError = (reason: AddressProblem): Error => {
+  switch (reason) {
+    case "sign-in":
+      return new SignInNeeded();
+    case "not-allowed":
+      return new NotAllowed();
+    case "unreachable":
+      return new Error("unreachable");
+  }
+};
 
 const askForAddress = (renew: boolean) =>
   new Promise<string>((done, failed) => {
@@ -1035,9 +1047,7 @@ function receive(message: AppToPage): void {
       addresses.delete(message.request);
       return;
     case "address-failed":
-      addresses
-        .get(message.request)
-        ?.failed(message.reason === "sign-in" ? new SignInNeeded() : new Error("unreachable"));
+      addresses.get(message.request)?.failed(addressError(message.reason));
       addresses.delete(message.request);
       return;
     case "presence":

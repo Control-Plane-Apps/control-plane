@@ -29,13 +29,26 @@ describe("which machines have a browser", () => {
 });
 
 describe("the answer to the page's request for an address", () => {
-  it("separates being signed out from being unreachable", () => {
+  it("separates being signed out or refused from being unreachable", () => {
     const failed = (error: unknown) =>
       browserAddressAnswer(AsyncResult.failure(Cause.fail(error)) as never);
     expect(failed({ _tag: "EnvironmentAuthInvalidError" })).toEqual({ reason: "sign-in" });
     expect(failed({ _tag: "RemoteEnvironmentAuthTimeoutError" })).toEqual({
       reason: "unreachable",
     });
+    const answered = (status: number) =>
+      failed({ _tag: "RemoteEnvironmentAuthUndeclaredStatusError", status });
+    expect(answered(401)).toEqual({ reason: "sign-in" });
+    // A refusal is final. A broken network or server is worth another try.
+    expect(failed({ _tag: "EnvironmentScopeRequiredError" })).toEqual({ reason: "not-allowed" });
+    expect(failed({ _tag: "EnvironmentOperationForbiddenError" })).toEqual({
+      reason: "not-allowed",
+    });
+    expect(answered(403)).toEqual({ reason: "not-allowed" });
+    for (const status of [429, 500, 502, 503]) {
+      expect(answered(status)).toEqual({ reason: "unreachable" });
+    }
+    expect(failed({ _tag: "RemoteEnvironmentAuthFetchError" })).toEqual({ reason: "unreachable" });
     expect(browserAddressAnswer(AsyncResult.success(null) as never)).toEqual({
       reason: "unreachable",
     });
