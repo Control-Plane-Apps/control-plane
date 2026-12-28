@@ -199,8 +199,12 @@ describe("control", () => {
   });
 
   it("counts down the agent's wait and can end it", async () => {
-    const { session, pass } = await startPhone();
+    const { session, owner, pass } = await startPhone();
     session.click({ x: 400, y: 300 }, "left", 1);
+    // Using the page also holds it when there is no agent.
+    expect(session.control).toMatchObject({ agent: "idle", hold: "person" });
+    expect(session.agentWaits).toBeNull();
+    owner.setControl({ agent: "waiting" });
     expect(session.agentWaits).toBe(10);
     pass(3_500);
     expect(session.agentWaits).toBe(7);

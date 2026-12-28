@@ -637,7 +637,9 @@ export class BrowserSession {
   /** Seconds until the agent goes on, null without a wait. */
   get agentWaits(): number | null {
     const control = this.control;
-    if (control.hold === "none" || !("endsAt" in control) || control.endsAt === null) return null;
+    // A hold also exists while no agent is there to wait.
+    if (control.agent !== "waiting" || control.hold === "none") return null;
+    if (!("endsAt" in control) || control.endsAt === null) return null;
     const left = Math.ceil((control.endsAt - this.#host.now()) / 1000);
     return left > 0 ? left : null;
   }
