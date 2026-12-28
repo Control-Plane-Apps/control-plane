@@ -153,6 +153,8 @@ export const NOT_SENT = "not-sent";
 export const OUT_OF_TIME = "out-of-time";
 /** The same for a request that got less than its usual time: no proof that its machine is gone. */
 export const CUT_SHORT = "cut-short";
+/** `PeerError.code` when the longer time of a poll ran out without a byte. */
+export const POLL_UNANSWERED = "poll-unanswered";
 /** Whether the machine cannot have received the request that failed with this. */
 export const provesUnsent = (error: PeerError) =>
   error.code === NOT_SENT || error.code === OUT_OF_TIME;
@@ -256,9 +258,13 @@ const call = <A, E, R>(effect: Effect.Effect<A, E, R>, own?: Duration.Duration) 
       Effect.timeout(limit),
       Effect.mapError((error) => {
         const failure = classifyPeerFailure(error);
-        return isCut(limit) && failure.kind === "timeout" && !failure.code
-          ? new PeerError({ kind: "timeout", detail: failure.detail, code: CUT_SHORT })
-          : failure;
+        if (failure.kind !== "timeout" || failure.code) return failure;
+        const code = isCut(limit)
+          ? CUT_SHORT
+          : own === POLL_REQUEST_TIMEOUT
+            ? POLL_UNANSWERED
+            : undefined;
+        return code ? new PeerError({ kind: "timeout", detail: failure.detail, code }) : failure;
       }),
     ),
   ).pipe(noRedirects);
@@ -576,7 +582,9 @@ export const fetchPeerShell = (
               ? { code: patient ? ANSWER_TOO_LONG : STILL_ANSWERING }
               : limitMs < Duration.toMillis(PEER_REQUEST_TIMEOUT)
                 ? { code: CUT_SHORT }
-                : {}),
+                : patient && bytesAt === undefined
+                  ? { code: POLL_UNANSWERED }
+                  : {}),
           });
         yield* Effect.sleep(deadline - now);
       }

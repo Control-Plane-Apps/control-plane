@@ -23,6 +23,8 @@ export const MISSES_TO_DOWN = 3;
 export const ANSWERS_TO_UP = 2;
 /** Local stall during a timed-out call that makes the timeout inconclusive. */
 export const LOCAL_STALL_INCONCLUSIVE_MS = 1_000;
+/** The same where a poll waits twice as long, so a home that lags a little still notices silence. */
+export const POLL_STALL_INCONCLUSIVE_MS = 2_000;
 /**
  * Concurrent calls fail together in one network blip. Misses closer than this
  * to the last counted miss are the same event, so three misses span real time.
@@ -73,10 +75,12 @@ export function observeLink(
 }
 
 /** A failed call's observation: a timeout while this machine stalled is not the peer's miss. */
-export function classifyMiss(kind: string, localStallMs: number): LinkObservation {
-  return kind === "timeout" && localStallMs >= LOCAL_STALL_INCONCLUSIVE_MS
-    ? "inconclusive"
-    : "missed";
+export function classifyMiss(
+  kind: string,
+  localStallMs: number,
+  inconclusiveMs = LOCAL_STALL_INCONCLUSIVE_MS,
+): LinkObservation {
+  return kind === "timeout" && localStallMs >= inconclusiveMs ? "inconclusive" : "missed";
 }
 
 const SAMPLE_PERIOD_MS = 100;
