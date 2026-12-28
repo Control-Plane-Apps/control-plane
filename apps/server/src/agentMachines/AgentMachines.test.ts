@@ -1349,6 +1349,10 @@ describe("AgentMachines.manage unlink and check", () => {
     "post-fence recover",
     "changed destination before activation",
     "retry create and activation",
+    "late text",
+    "a late message",
+    "late text on a second move",
+    "late text missing from an older first attempt",
   ] as const)
     it.effect(`recovers a handoff after ${scenario}`, () => {
       const identity = {
@@ -1384,6 +1388,35 @@ describe("AgentMachines.manage unlink and check", () => {
       let fenceWait = waitId;
       let fenced = false;
       let created = false;
+      // Late scenarios store more on the original after the move first read it and before the fence.
+      const isLate = scenario.includes("late ");
+      const secondMove = scenario === "late text on a second move";
+      const olderAttempt = scenario === "late text missing from an older first attempt";
+      let arrived = false;
+      let createdMode: string | undefined;
+      const lateUpdatedAt = "2026-01-01T00:00:09.000Z";
+      const answer = (id: string, text: string) => ({
+        id,
+        role: "assistant",
+        text,
+        turnId: null,
+        streaming: false,
+        createdAt: TEST_NOW,
+        updatedAt: TEST_NOW,
+      });
+      const sourceMessages = () => {
+        if (!isLate)
+          return [answer("original-answer", "discarded" + "x".repeat(24_000) + "original answer")];
+        if (!arrived) return [answer("original-answer", "first half")];
+        return scenario === "a late message"
+          ? [answer("original-answer", "first half"), answer("late-answer", "second answer")]
+          : [answer("original-answer", "first half, second half")];
+      };
+      const lateTranscript =
+        (secondMove ? "user: earlier task\nassistant: earlier answer\n" : "") +
+        (scenario === "a late message"
+          ? "assistant: first half\nassistant: second answer"
+          : "assistant: first half, second half");
       const http = Layer.succeed(
         HttpClient.HttpClient,
         HttpClient.make((req, url) => {
@@ -1423,6 +1456,7 @@ describe("AgentMachines.manage unlink and check", () => {
               sourceReachable = false;
               return Effect.fail(new Error("source offline") as never);
             }
+            if (isLate && !to) arrived = true;
             return respond({ workspace: null, idle: true });
           }
           if (url.pathname.endsWith("/readiness"))
@@ -1454,19 +1488,9 @@ describe("AgentMachines.manage unlink and check", () => {
                 ...shell,
                 archivedAt: (to ? created && !activated : fenced) ? TEST_NOW : null,
                 deletedAt: null,
-                messages: to
-                  ? []
-                  : [
-                      {
-                        id: "original-answer",
-                        role: "assistant",
-                        text: "discarded" + "x".repeat(24_000) + "original answer",
-                        turnId: null,
-                        streaming: false,
-                        createdAt: TEST_NOW,
-                        updatedAt: TEST_NOW,
-                      },
-                    ],
+                messages: to ? [] : sourceMessages(),
+                updatedAt: !to && arrived ? lateUpdatedAt : shell.updatedAt,
+                interactionMode: !to && arrived ? "plan" : shell.interactionMode,
                 checkpoints: [],
                 activities:
                   to && hold
@@ -1481,25 +1505,44 @@ describe("AgentMachines.manage unlink and check", () => {
                           payload: hold,
                         },
                       ]
-                    : !to && fenced
-                      ? [
-                          {
-                            id: `cp-handoff-fence:${fenceWait}`,
-                            tone: "info",
-                            kind: "agent.handoff.fenced",
-                            summary: "Moved",
-                            createdAt: TEST_NOW,
-                            turnId: null,
-                            payload: { waitId: fenceWait, releaseHash: sourceHash },
-                          },
-                        ]
-                      : [],
+                    : [
+                        ...(!to && secondMove
+                          ? [
+                              {
+                                id: "cp-handoff-hold:earlier-move",
+                                tone: "info",
+                                kind: "agent.handoff.held",
+                                summary: "Held",
+                                createdAt: TEST_NOW,
+                                turnId: null,
+                                payload: {
+                                  waitId: "earlier-move",
+                                  transcript: "user: earlier task\nassistant: earlier answer",
+                                },
+                              },
+                            ]
+                          : []),
+                        ...(!to && fenced
+                          ? [
+                              {
+                                id: `cp-handoff-fence:${fenceWait}`,
+                                tone: "info",
+                                kind: "agent.handoff.fenced",
+                                summary: "Moved",
+                                createdAt: TEST_NOW,
+                                turnId: null,
+                                payload: { waitId: fenceWait, releaseHash: sourceHash },
+                              },
+                            ]
+                          : []),
+                      ],
               },
             });
           if (url.pathname.endsWith("/handoff-dispatch") && req.body._tag === "Uint8Array") {
             const cmd = JSON.parse(new TextDecoder().decode(req.body.body)) as {
               type: string;
               commandId: string;
+              interactionMode?: string;
               replaceHolds?: { waitId: string; key: string }[];
               handoff?: { releaseHash: string; waitId: string };
               handoffHold?: typeof hold;
@@ -1514,8 +1557,11 @@ describe("AgentMachines.manage unlink and check", () => {
             if (cmd.type === "thread.create" && !created) {
               created = true;
               hold = cmd.handoffHold;
+              createdMode = cmd.interactionMode;
               expect(hold?.waitId).toBe(waitId);
               expect(hold?.projectId).toBe(project.id);
+              if (olderAttempt) hold = { ...hold!, transcript: "assistant: first half" };
+              if (isLate) return Effect.fail(new Error("lost acknowledgement") as never);
               expect(hold?.transcript).toHaveLength(24_000);
               expect(hold?.transcript.endsWith("original answer")).toBe(true);
               expect(hold?.transcript).not.toContain("discarded");
@@ -1599,6 +1645,31 @@ describe("AgentMachines.manage unlink and check", () => {
           expect(fenced).toBe(true);
           expect(created).toBe(true);
           expect(activated).toBe(false);
+          if (olderAttempt) {
+            // The destination kept the short text, so the retry is refused and recovery still works.
+            expect((yield* Effect.result(move))._tag).toBe("Failure");
+            expect((yield* get).handoff?.phase).toBe("fenced");
+            yield* recover;
+            expect(fenced).toBe(false);
+            const recovered = yield* get;
+            expect(recovered.handoff).toBeNull();
+            yield* Effect.result(
+              machines.manage({
+                action: "resume",
+                threadId: tid,
+                waitId: recovered.waitId!,
+                destinationId: "target",
+              }),
+            );
+            expect(hold?.waitId).toBe(recovered.waitId);
+            expect(hold?.transcript).toBe(lateTranscript);
+            expect((yield* get).handoff?.phase).toBe("committed");
+            return;
+          }
+          if (isLate) {
+            expect(hold?.transcript).toBe(lateTranscript);
+            expect(createdMode).toBe("plan");
+          }
           if (scenario === "post-fence recover") {
             targetReachable = false;
             yield* recover;
@@ -1669,7 +1740,7 @@ describe("AgentMachines.manage unlink and check", () => {
           expect((yield* get).handoffContext).toBeNull();
           expect((yield* get).queuedSends).toEqual([ordinarySend]);
           expect(commandIds).toEqual([
-            `cp-handoff-fence:${waitId}:${shell.updatedAt}`,
+            `cp-handoff-fence:${waitId}:${isLate ? lateUpdatedAt : shell.updatedAt}`,
             `cp-handoff-create:${waitId}`,
             `cp-handoff-create:${waitId}`,
             `cp-handoff-release:destination:${waitId}`,
