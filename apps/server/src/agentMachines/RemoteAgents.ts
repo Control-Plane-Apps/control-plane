@@ -83,6 +83,7 @@ import {
   instructionClaim,
   managerClaim,
   markFailed,
+  attemptsLeft,
   mayHaveArrived,
   type SendFailure,
 } from "./failedSends.ts";
@@ -188,7 +189,11 @@ const isQueuedResult = (record: RemoteAgentRecord, send: QueuedSend) =>
  * so the bridge sends it to the coordinator. One that may have reached the agent
  * stays unmarked until its machine has answered.
  */
-const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled"): RemoteAgentRecord => {
+const endQueue = (
+  record: RemoteAgentRecord,
+  reason: "stopped" | "settled",
+  inDoubt: (send: QueuedSend) => boolean,
+): RemoteAgentRecord => {
   const unsent = record.queuedSends.filter(
     (send) => !isQueuedResult(record, send) && !send.superseded,
   );
@@ -200,7 +205,7 @@ const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled"): Rem
         send.messageId,
         {
           reason: `The agent was ${reason} before it took this message.`,
-          ...(mayHaveArrived(send) ? { uncertain: true as const } : {}),
+          ...(inDoubt(send) ? { uncertain: true as const } : {}),
         },
       ]),
     ),
@@ -219,7 +224,8 @@ const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled"): Rem
  * Marks requests that waited through a settle as out of date. Results still
  * count, and an attempt that may have arrived needs reconciling instead. A
  * user's decision is never dropped: it wakes the agent ahead of the new message,
- * while its assignment is still the current one.
+ * while its assignment is still the current one. Messages sent since the settle
+ * are as current as the new one and keep their order.
  */
 const supersede = (
   current: RemoteAgentRecord,
@@ -227,12 +233,18 @@ const supersede = (
   settledAt: string,
 ): RemoteAgentRecord => {
   const attempted = current.queuedSends.filter((send) => send.baselineTurnId !== undefined);
-  const waiting = current.queuedSends.filter((send) => send.baselineTurnId === undefined);
+  const since = current.queuedSends.filter(
+    (send) => send.baselineTurnId === undefined && send.wakes === settledAt,
+  );
+  const waiting = current.queuedSends.filter(
+    (send) => send.baselineTurnId === undefined && send.wakes !== settledAt,
+  );
   return {
     ...current,
     queuedSends: [
       ...attempted,
       ...waiting.filter((send) => send.decision).map((send) => ({ ...send, wakes: settledAt })),
+      ...since,
       ...waiting
         .filter((send) => !send.decision)
         .map((send) =>
@@ -245,10 +257,10 @@ const supersede = (
   };
 };
 
-/** What a waking message replaced. A failed send has its own report. */
-const replaced = (record: RemoteAgentRecord) => {
+/** What a waking message replaced. One that failed or may have arrived has its own report. */
+const replaced = (record: RemoteAgentRecord, inDoubt: (send: QueuedSend) => boolean) => {
   const dropped = record.queuedSends
-    .filter((send) => send.superseded && !send.failure)
+    .filter((send) => send.superseded && !send.failure && !inDoubt(send))
     .map(({ text }) =>
       (text.startsWith(answerPrefix) ? text.slice(answerPrefix.length) : text).trim(),
     );
@@ -726,6 +738,9 @@ const make = Effect.gen(function* () {
     );
   const machines = yield* AgentMachines;
   const store = yield* RemoteAgentStore;
+  const attempts = attemptsLeft(store);
+  const handOver = (record: RemoteAgentRecord, reason: "stopped" | "settled") =>
+    endQueue(record, reason, attempts.inDoubt);
   const server = yield* readServerStart(sql);
   const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 
@@ -3259,7 +3274,7 @@ const make = Effect.gen(function* () {
           !saved.value.queuedSends.some((entry) => entry.messageId === messageId)
         )
           return yield* placementChanged();
-        return { queued: true, ...(wakes ? replaced(saved.value) : {}) };
+        return { queued: true, ...(wakes ? replaced(saved.value, attempts.inDoubt) : {}) };
       }
       let handedOver = false;
       const kept = yield* startRequest(latest, {
@@ -3319,13 +3334,16 @@ const make = Effect.gen(function* () {
       if (kept)
         return {
           queued: true,
-          ...(wakes && Option.isSome(kept) ? replaced(kept.value) : {}),
+          ...(wakes && Option.isSome(kept) ? replaced(kept.value, attempts.inDoubt) : {}),
         };
       if (wakes && latest.queuedSends.length) {
         const saved = yield* store
           .update(record.threadId, (current) => supersede(current, latest, wakes))
           .pipe(Effect.mapError(storeFailed));
-        return { queued: false, ...(Option.isSome(saved) ? replaced(saved.value) : {}) };
+        return {
+          queued: false,
+          ...(Option.isSome(saved) ? replaced(saved.value, attempts.inDoubt) : {}),
+        };
       }
       return input.peer ? { queued: false, messageId } : { queued: false };
     });
@@ -3333,9 +3351,6 @@ const make = Effect.gen(function* () {
   // When this server first saw a head it could not explain. A restart starts
   // over, and so does any poll that got a clear answer about the head.
   const unresolved = new Map<string, { since: number; seen: boolean }>();
-  // Messages whose attempt mark was taken off because their machine had no trace of
-  // them. It may still have the start in hand, so nobody is told that it was not sent.
-  const attemptLeft = new Set<string>();
   /** Whether the head stayed unexplained for 5 minutes in which the agent could run it. */
   const unresolvedTooLong = (messageId: string, record: RemoteAgentRecord, view: PeerThreadView) =>
     DateTime.now.pipe(
@@ -3450,8 +3465,7 @@ const make = Effect.gen(function* () {
             : undefined;
           const unsent =
             latest?.messageId === head.messageId &&
-            !mayHaveArrived(latest) &&
-            !attemptLeft.has(head.messageId) &&
+            !attempts.inDoubt(latest) &&
             // An earlier run of this server may have tried it without leaving a mark.
             Date.parse(head.queuedAt) >= server.startedAt;
           yield* failHead(
@@ -3494,13 +3508,13 @@ const make = Effect.gen(function* () {
       yield* store.get(head.replyTo).pipe(Effect.mapError(storeFailed)),
     );
     const reasons = yield* failuresBehind(sql, current, view, manager, server);
+    reasons.set(head.messageId, failure);
     // Only a recorded refusal proves that an earlier attempt did not arrive.
-    reasons.set(
-      head.messageId,
-      refusal === undefined && (mayHaveArrived(head) || attemptLeft.has(head.messageId))
-        ? { ...failure, uncertain: true }
-        : failure,
-    );
+    for (const send of current.queuedSends) {
+      const reason = reasons.get(send.messageId);
+      if (reason && attempts.inDoubt(send) && (send !== head || refusal === undefined))
+        reasons.set(send.messageId, { ...reason, uncertain: true });
+    }
     yield* store
       .update(current.threadId, (latest) =>
         samePlacement(latest, current) &&
@@ -3511,7 +3525,7 @@ const make = Effect.gen(function* () {
       )
       .pipe(Effect.mapError(storeFailed));
     unresolved.delete(head.messageId);
-    attemptLeft.delete(head.messageId);
+    attempts.delete(head.messageId);
   });
 
   const startQueued: RemoteAgentsShape["startQueued"] = (record, view, shell = {}) =>
@@ -3698,7 +3712,7 @@ const make = Effect.gen(function* () {
             // Its machine still never took it, so the time it has left goes on.
             const waiting = unresolved.get(next.messageId);
             if (waiting) waiting.seen = true;
-            if (lookedUp) attemptLeft.add(next.messageId);
+            attempts.add(next.messageId);
             yield* store
               .update(current.threadId, (latest) => {
                 const head = latest.queuedSends[0];
