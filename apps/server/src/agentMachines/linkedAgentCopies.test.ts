@@ -746,7 +746,7 @@ it.live.each([
       const complete =
         step.startsWith("merge") ||
         (step.startsWith("first") && /half|before-rename/.test(step)) ||
-        (step.startsWith("quit") && step.includes("after"));
+        (step.startsWith("quit") && !/half|before-rename/.test(step));
       assert.lengthOf(found[1]!.queuedSends, complete ? 1 : 0);
       assert.strictEqual(found[1]!.waitId, complete ? undefined : "b:2");
 

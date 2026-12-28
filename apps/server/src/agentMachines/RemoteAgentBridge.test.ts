@@ -18,6 +18,7 @@ import {
   type OrchestrationThreadShell,
 } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -3546,7 +3547,7 @@ describe("RemoteAgentBridge routing", () => {
         const { stateDir } = yield* ServerConfig.ServerConfig.pipe(Effect.provide(config));
         const open = (switchOn: boolean) =>
           remoteAgentStoreLayer({ switchOn }).pipe(
-            Layer.provide(layerConfig),
+            Layer.provideMerge(layerConfig),
             Layer.provide(config),
             Layer.provide(NodeServices.layer),
             Layer.orDie,
@@ -3569,6 +3570,21 @@ describe("RemoteAgentBridge routing", () => {
         forward: fs.copyFile(older.file, killed.file).pipe(Effect.orDie),
       };
     });
+    /** One server: the store and everything around it on one database, as in the app. */
+    const server = (
+      layer: Layer.Layer<RemoteAgentStore | SqlClient.SqlClient>,
+      options: HarnessOptions = {},
+    ) =>
+      Effect.gen(function* () {
+        const context = yield* Layer.build(layer);
+        return harness({
+          ...options,
+          registry: {
+            store: Context.get(context, RemoteAgentStore),
+            sql: Context.get(context, SqlClient.SqlClient),
+          },
+        });
+      });
     const startsWith = (h: ReturnType<typeof harness>, text: string) =>
       [
         ...h.peer.commands.filter((command) => command.type === "thread.turn.start"),
@@ -3602,7 +3618,7 @@ describe("RemoteAgentBridge routing", () => {
             text,
           });
         });
-        const first = harness({ storeLayer: at.running.open(true) });
+        const first = yield* server(at.running.open(true));
         const { messageId } = yield* first.run(
           Effect.gen(function* () {
             yield* seed(first, { inFlight: null });
@@ -3624,7 +3640,7 @@ describe("RemoteAgentBridge routing", () => {
             { id: "a1", role: "assistant", text: "Reviewed.", streaming: false },
           ] as never,
         });
-        const older = harness({ storeLayer: at.older.open(false) });
+        const older = yield* server(at.older.open(false));
         samePeer(first, older);
         yield* older.run(
           Effect.gen(function* () {
@@ -3636,7 +3652,7 @@ describe("RemoteAgentBridge routing", () => {
         expect(startsWith(older, text)).toBe(0);
 
         yield* at.forward;
-        const again = harness({ storeLayer: at.killed.open(true) });
+        const again = yield* server(at.killed.open(true));
         samePeer(first, again);
         yield* again.run(
           Effect.gen(function* () {
@@ -3656,8 +3672,7 @@ describe("RemoteAgentBridge routing", () => {
           const manager = "linked-manager";
           const text = "Plan B wins.";
           const queued = yield* Deferred.make<void>();
-          const first = harness({
-            storeLayer: at.running.open(true),
+          const first = yield* server(at.running.open(true), {
             queuedReply: Deferred.succeed(queued, undefined).pipe(Effect.andThen(Effect.never)),
           });
           yield* first.run(
@@ -3689,11 +3704,11 @@ describe("RemoteAgentBridge routing", () => {
               ...(settled ? { settledAt: TEST_NOW } : {}),
             }),
           );
-          const older = harness({ storeLayer: at.older.open(false) });
+          const older = yield* server(at.older.open(false));
           samePeer(first, older);
           yield* older.run(poll);
           yield* at.forward;
-          const again = harness({ storeLayer: at.killed.open(true) });
+          const again = yield* server(at.killed.open(true));
           samePeer(first, again);
           const reported = yield* again.run(
             Effect.gen(function* () {
