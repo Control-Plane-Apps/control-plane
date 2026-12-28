@@ -2,7 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
+import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 import * as HttpClientRequest from "effect/unstable/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/unstable/http/HttpClientResponse";
@@ -31,67 +31,10 @@ const config = {
 };
 
 describe("DesktopLocalEnvironmentAuth", () => {
-  it.effect("exchanges once per attached desktop credential", () =>
-    Effect.gen(function* () {
-      const attached = yield* Ref.make(config);
-      const requestCount = yield* Ref.make(0);
-      const httpClientLayer = Layer.succeed(
-        HttpClient.HttpClient,
-        HttpClient.make((request) =>
-          Ref.update(requestCount, (count) => count + 1).pipe(
-            Effect.as(
-              HttpClientResponse.fromWeb(
-                request,
-                new Response(
-                  JSON.stringify({
-                    access_token: "desktop-bearer-token",
-                    issued_token_type: "urn:ietf:params:oauth:token-type:access_token",
-                    token_type: "Bearer",
-                    expires_in: 3600,
-                    scope: "orchestration:read",
-                  }),
-                  { status: 200, headers: { "content-type": "application/json" } },
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-      const poolLayer = Layer.succeed(DesktopBackendPool.DesktopBackendPool, {
-        list: Effect.succeed([
-          {
-            id: PRIMARY_LOCAL_ENVIRONMENT_ID,
-            label: Effect.succeed("Windows"),
-            currentConfig: Ref.get(attached).pipe(Effect.map(Option.some)),
-          },
-        ]),
-      } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]);
-      const testLayer = DesktopLocalEnvironmentAuth.layer.pipe(
-        Layer.provide(Layer.mergeAll(poolLayer, httpClientLayer)),
-      );
-
-      const [first, second] = yield* Effect.gen(function* () {
-        const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
-        const tokens = yield* Effect.all([auth.getBearerToken, auth.getBearerToken]);
-        assert.strictEqual(yield* Ref.get(requestCount), 1);
-        yield* Ref.set(attached, {
-          ...config,
-          bootstrap: { ...config.bootstrap, desktopBootstrapToken: "replacement" },
-        });
-        yield* auth.getBearerToken;
-        return tokens;
-      }).pipe(Effect.provide(testLayer));
-
-      assert.strictEqual(first, "desktop-bearer-token");
-      assert.strictEqual(second, "desktop-bearer-token");
-      assert.strictEqual(yield* Ref.get(requestCount), 2);
-    }),
-  );
-
   /** A server that takes one startup credential, and the app's backend that may renew it. */
   const setup = (canRenew: boolean) => {
     const server = { credential: "desktop-bootstrap-token", accepted: "", issued: 0, exchanges: 0 };
-    const attached = { current: config };
+    const attached: { current: typeof config | undefined } = { current: config };
     const json = (body: unknown, status = 200) =>
       new Response(JSON.stringify(body), {
         status,
@@ -155,7 +98,7 @@ describe("DesktopLocalEnvironmentAuth", () => {
         {
           id: PRIMARY_LOCAL_ENVIRONMENT_ID,
           label: Effect.succeed("made-up"),
-          currentConfig: Effect.sync(() => Option.some(attached.current)),
+          currentConfig: Effect.sync(() => Option.fromUndefinedOr(attached.current)),
           ...(canRenew ? { renewCredential } : {}),
         },
       ]),
@@ -163,8 +106,51 @@ describe("DesktopLocalEnvironmentAuth", () => {
     const layer = DesktopLocalEnvironmentAuth.layer.pipe(
       Layer.provide(Layer.mergeAll(poolLayer, httpClientLayer)),
     );
-    return { server, layer };
+    return { server, attached, layer };
   };
+
+  it.effect("keeps a good session while the server's status is not known", () => {
+    const { server, attached, layer } = setup(false);
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      attached.current = undefined;
+      const error = yield* Effect.flip(auth.getBearerToken);
+      assert.strictEqual(error._tag, "DesktopLocalEnvironmentAuthBackendNotConfiguredError");
+      attached.current = config;
+      const first = yield* auth.getBearerToken;
+      attached.current = undefined;
+      assert.strictEqual(yield* auth.getBearerToken, first);
+      yield* auth.recheckToken(first);
+      assert.strictEqual(yield* auth.getBearerToken, first);
+
+      // Revoked meanwhile: dropped, and replaced once the status is back.
+      server.accepted = "";
+      yield* auth.recheckToken(first);
+      yield* Effect.flip(auth.getBearerToken);
+      attached.current = config;
+      assert.strictEqual(yield* auth.getBearerToken, "made-up-session-2");
+      assert.strictEqual(server.exchanges, 2);
+
+      attached.current = undefined;
+      yield* TestClock.adjust("1 hour");
+      yield* Effect.flip(auth.getBearerToken);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("keeps the session through a new startup credential, never for another server", () => {
+    const { server, attached, layer } = setup(false);
+    return Effect.gen(function* () {
+      const auth = yield* DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth;
+      const first = yield* auth.getBearerToken;
+      server.credential = "made-up-reattached";
+      const bootstrap = { ...config.bootstrap, desktopBootstrapToken: server.credential };
+      attached.current = { ...config, bootstrap };
+      assert.strictEqual(yield* auth.getBearerToken, first);
+      assert.strictEqual(server.exchanges, 1);
+      attached.current = { ...config, bootstrap, httpBaseUrl: new URL("http://127.0.0.1:4773") };
+      assert.strictEqual(yield* auth.getBearerToken, "made-up-session-2");
+    }).pipe(Effect.provide(layer));
+  });
 
   it.effect("replaces a session only once the server no longer takes it", () => {
     const { server, layer } = setup(false);

@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/unstable/http/HttpClient";
 
+import type { DesktopBackendStartConfig } from "./DesktopBackendManager.ts";
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
 
 export class DesktopLocalEnvironmentAuthBackendNotConfiguredError extends Schema.TaggedError<DesktopLocalEnvironmentAuthBackendNotConfiguredError>()(
@@ -53,19 +54,17 @@ export const make = Effect.gen(function* () {
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
   const httpClient = yield* HttpClient.HttpClient;
   const tokenRef = yield* Ref.make(
-    Option.none<{ origin: string; credential: string; token: string; expiresAt: number }>(),
+    Option.none<{ origin: string; token: string; expiresAt: number }>(),
   );
   const mutex = yield* Semaphore.make(1);
 
   const startup = Effect.gen(function* () {
     const instances = yield* pool.list;
     const primary = instances.find((instance) => instance.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
-    const config = primary === undefined ? Option.none() : yield* primary.currentConfig;
-    const credential = Option.getOrUndefined(config)?.bootstrap.desktopBootstrapToken;
-    if (primary === undefined || Option.isNone(config) || !credential) {
+    if (primary === undefined) {
       return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
     }
-    return { primary, config: config.value, credential };
+    return { primary, config: Option.getOrUndefined(yield* primary.currentConfig) };
   });
   const exchange = (httpBaseUrl: string, credential: string) =>
     bootstrapRemoteBearerSession({
@@ -90,49 +89,57 @@ export const make = Effect.gen(function* () {
       }),
     );
 
-  const getBearerToken = mutex
-    .withPermits(1)(
-      Effect.gen(function* () {
-        const { primary, config, credential } = yield* startup;
-        const cached = yield* Ref.get(tokenRef);
-        const now = yield* Clock.currentTimeMillis;
-        if (
-          Option.isSome(cached) &&
-          cached.value.origin === config.httpBaseUrl.origin &&
-          cached.value.credential === credential &&
-          cached.value.expiresAt > now
-        )
-          return cached.value.token;
-        let used = credential;
-        const session = yield* exchange(config.httpBaseUrl.href, credential).pipe(
-          // The credential of the start is too old. One new one, asked for once.
-          Effect.catchTag("EnvironmentAuthInvalidError", (refused) =>
-            Effect.gen(function* () {
-              if (!(yield* primary.renewCredential ?? Effect.succeed(false))) return yield* refused;
-              used = (yield* startup).credential;
-              return yield* exchange(config.httpBaseUrl.href, used);
-            }),
-          ),
-          Effect.mapError(
-            (cause) =>
-              new DesktopLocalEnvironmentAuthSessionBootstrapError({
-                cause,
-              }),
-          ),
-        );
-        yield* Ref.set(
-          tokenRef,
-          Option.some({
-            origin: config.httpBaseUrl.origin,
-            credential: used,
-            token: session.access_token,
-            expiresAt: now + session.expires_in * 1000,
-          }),
-        );
-        return session.access_token;
+  const startSession = Effect.fn("desktop.localEnvironmentAuth.startSession")(function* (
+    primary: DesktopBackendPool.DesktopBackendInstance,
+    config: DesktopBackendStartConfig,
+    credential: string,
+    now: number,
+  ) {
+    const session = yield* exchange(config.httpBaseUrl.href, credential).pipe(
+      // The credential of the start is too old. One new one, asked for once.
+      Effect.catchTag("EnvironmentAuthInvalidError", (refused) =>
+        Effect.gen(function* () {
+          if (!(yield* primary.renewCredential ?? Effect.succeed(false))) return yield* refused;
+          const renewed = Option.getOrUndefined(yield* primary.currentConfig);
+          const next = renewed?.bootstrap.desktopBootstrapToken;
+          if (!next) return yield* refused;
+          return yield* exchange(config.httpBaseUrl.href, next);
+        }),
+      ),
+      Effect.mapError((cause) => new DesktopLocalEnvironmentAuthSessionBootstrapError({ cause })),
+    );
+    yield* Ref.set(
+      tokenRef,
+      Option.some({
+        origin: config.httpBaseUrl.origin,
+        token: session.access_token,
+        expiresAt: now + session.expires_in * 1000,
       }),
-    )
-    .pipe(Effect.withSpan("desktop.localEnvironmentAuth.getBearerToken"));
+    );
+    return session.access_token;
+  });
+
+  const getBearerToken = mutex.withPermits(1)(
+    Effect.gen(function* () {
+      const { primary, config } = yield* startup;
+      const cached = yield* Ref.get(tokenRef);
+      const now = yield* Clock.currentTimeMillis;
+      // Kept while the app does not know how the server is doing, and when only
+      // the startup credential is new: another session would end the one in use.
+      if (
+        Option.isSome(cached) &&
+        cached.value.expiresAt > now &&
+        (config === undefined || cached.value.origin === config.httpBaseUrl.origin)
+      ) {
+        return cached.value.token;
+      }
+      const credential = config?.bootstrap.desktopBootstrapToken;
+      if (config === undefined || !credential) {
+        return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
+      }
+      return yield* startSession(primary, config, credential, now);
+    }),
+  );
 
   return DesktopLocalEnvironmentAuth.of({ getBearerToken, recheckToken });
 });
