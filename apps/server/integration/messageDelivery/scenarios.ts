@@ -732,6 +732,11 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
     (context) => goBack(context, "linked", { coordinatorMoved: true }),
     { manager: true, worker: true, earlier: "0.0.150", namesModel: true },
   ),
+  scenario(
+    "21-back-to-0.0.150/linked/named-model/from-same-machine",
+    (context) => goBack(context, "linked", { fromSameMachine: true }),
+    { manager: true, worker: true, earlier: "0.0.150", namesModel: true },
+  ),
   // No known limits here: a slow link is no excuse for a doubtful answer.
   ...PAIRS.flatMap(([pair, versions]) =>
     (Object.keys(SPEEDS) as Array<Speed>).flatMap((speed) =>

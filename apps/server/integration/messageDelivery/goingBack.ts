@@ -3,7 +3,8 @@
  * build again, all on the same data. The older release does not know the build's own records.
  */
 import { afterAnotherRestart } from "./cutOff.ts";
-import { instruct, occupyWorker, settle, track, type Judged } from "./message.ts";
+import { instruct, occupyWorker, settle, track, type Judged, type Message } from "./message.ts";
+import { callTool } from "./provider.ts";
 import { polls, results, slowCheckout } from "./restarted.ts";
 import { sleep, until } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
@@ -13,11 +14,13 @@ import type { Context, Report } from "./scenarios.ts";
  * linked worker, a start that this server has accepted but not begun, and a result of the linked
  * worker that the home has not read. With `coordinatorMoved` the linked machine still has the old
  * thread of the coordinator, which must not be mistaken for a sender that it can tell itself.
+ * With `fromSameMachine` the linked worker sends the message that is not begun, instead of the
+ * coordinator. It goes through the home, but nobody is owed a result.
  */
 export async function goBack(
   context: Context,
   side: "home" | "linked",
-  { coordinatorMoved = false } = {},
+  { coordinatorMoved = false, fromSameMachine = false } = {},
 ): Promise<Report> {
   const { world, build, earlier, ...options } = context;
   const { home, peer, provider, toPeer, worker, coordinator } = world;
@@ -36,13 +39,24 @@ export async function goBack(
   if (!held.tool?.ok) throw new Error(`Not queued: ${held.tool?.error}`);
 
   const checkout = await slowCheckout(world, server, starter);
-  const sending = await world.userTurn("send");
-  const starting = {
-    ...track(world, "instruction", world.marker("instruction"), starter),
+  const sending = fromSameMachine ? busy : await world.userTurn("send");
+  const starting: Message = {
+    ...track(
+      world,
+      fromSameMachine ? "between-agents" : "instruction",
+      world.marker("instruction"),
+      starter,
+    ),
     receiver: server,
+    ...(fromSameMachine
+      ? { sender: server, senderThread: worker, from: busy.providerThreadId }
+      : {}),
   };
-  starting.tool = await world.instruct(sending, `Made-up instruction ${starting.marker}`, starter);
-  provider.finish(sending);
+  const words = `Made-up instruction ${starting.marker}`;
+  starting.tool = await (fromSameMachine
+    ? callTool(sending, "cp_agent_message", { to: starter, message: words })
+    : world.instruct(sending, words, starter));
+  if (!fromSameMachine) provider.finish(sending);
   await rest();
   if (!starting.tool.ok) throw new Error(`Not sent: ${starting.tool.error}`);
   await checkout.begun();
@@ -79,7 +93,8 @@ export async function goBack(
       { agent: starter, ran: second!.deliveries, other: 0 },
     ].flatMap(({ agent, ran, other }) => {
       const count = results(world, agent, since).length - other;
-      return count > 1 || (ran === 1 && count !== 1)
+      const owed = !(fromSameMachine && agent === starter);
+      return count > (owed ? 1 : 0) || (owed && ran === 1 && count !== 1)
         ? [`${count} results for the message to ${agent}, which ran ${ran} times`]
         : [];
     }),
