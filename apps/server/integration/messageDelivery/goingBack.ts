@@ -3,11 +3,22 @@
  * build again, all on the same data. The older release does not know the build's own records.
  */
 import { afterAnotherRestart } from "./cutOff.ts";
-import { instruct, occupyWorker, settle, track, type Judged, type Message } from "./message.ts";
+import {
+  gather,
+  instruct,
+  occupyWorker,
+  settle,
+  track,
+  type Judged,
+  type Message,
+} from "./message.ts";
 import { callTool } from "./provider.ts";
 import { polls, results, slowCheckout } from "./restarted.ts";
 import { sleep, until } from "./sandbox.ts";
 import type { Context, Report } from "./scenarios.ts";
+
+/** Longer than any wait after which a home could still act on a message by itself. */
+const KEEP_WATCHING_MS = 6.5 * 60_000;
 
 /**
  * One server goes back while three things are open: a message that the home holds for a busy
@@ -15,12 +26,13 @@ import type { Context, Report } from "./scenarios.ts";
  * worker that the home has not read. With `coordinatorMoved` the linked machine still has the old
  * thread of the coordinator, which must not be mistaken for a sender that it can tell itself.
  * With `fromSameMachine` the linked worker sends the message that is not begun, instead of the
- * coordinator. It goes through the home, but nobody is owed a result.
+ * coordinator. It goes through the home, but nobody is owed a result. With `keepWatching` both
+ * servers then stay up for some minutes, in which nothing more may be delivered or reported.
  */
 export async function goBack(
   context: Context,
   side: "home" | "linked",
-  { coordinatorMoved = false, fromSameMachine = false } = {},
+  { coordinatorMoved = false, fromSameMachine = false, keepWatching = false } = {},
 ): Promise<Report> {
   const { world, build, earlier, ...options } = context;
   const { home, peer, provider, toPeer, worker, coordinator } = world;
@@ -87,7 +99,21 @@ export async function goBack(
   const own = () => results(world, worker, since).filter(({ body }) => body.includes(result));
   await until("the unread result", () => own().length > 0, options.deadlineMs).catch(() => {});
   await polls(world);
+  const tally = () =>
+    JSON.stringify({
+      messages: [held, starting].map((message) => {
+        const { deliveries, notices, pending } = gather(world, message, [message], true);
+        return { deliveries, pending, notices: notices.map(({ text }) => text) };
+      }),
+      results: [worker, starter].map((agent) =>
+        results(world, agent, since).map(({ outcome }) => outcome),
+      ),
+    });
+  const early = tally();
+  if (keepWatching) await sleep(KEEP_WATCHING_MS);
+  const late = tally();
   const problems = [
+    ...(late === early ? [] : [`more happened later: ${early} became ${late}`]),
     ...(await afterAnotherRestart(world, [held, starting], "SIGTERM", server)),
     ...[
       { agent: worker, ran: first!.deliveries, other: own().length },

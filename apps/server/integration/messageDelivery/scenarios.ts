@@ -727,6 +727,13 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
       ),
     ),
   ),
+  ...[false, true].map((namesModel) =>
+    scenario(
+      `21-back-to-0.0.150/linked${namesModel ? "/named-model" : ""}/keep-watching`,
+      (context) => goBack(context, "linked", { keepWatching: true }),
+      { manager: true, worker: true, earlier: "0.0.150", namesModel },
+    ),
+  ),
   scenario(
     "21-back-to-0.0.150/linked/named-model/coordinator-moved",
     (context) => goBack(context, "linked", { coordinatorMoved: true }),
