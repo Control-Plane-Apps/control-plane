@@ -81,7 +81,8 @@ export async function goBack(
 
   // The older release leaves no proof of what it did, so doubt is allowed and listed apart.
   const judging = { ...options, oldPeer: true };
-  const [first] = await settle(world, [held, starting], judging);
+  // A result that says the start failed is only read as a notice when that message is judged alone.
+  const [first] = await settle(world, [held, starting], { ...judging, awaited: [held] });
   const [second] = await settle(world, [starting], judging);
   const own = () => results(world, worker, since).filter(({ body }) => body.includes(result));
   await until("the unread result", () => own().length > 0, options.deadlineMs).catch(() => {});

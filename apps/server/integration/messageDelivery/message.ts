@@ -309,7 +309,14 @@ export async function settle(
     oldPeer = false,
     deadlineMs,
     unchangedMs = Infinity,
-  }: { oldPeer?: boolean; deadlineMs: number; unchangedMs?: number },
+    awaited = messages,
+  }: {
+    oldPeer?: boolean;
+    deadlineMs: number;
+    unchangedMs?: number;
+    /** Ends when these have an outcome. The others only help to tell whose notice is whose. */
+    awaited?: ReadonlyArray<Message>;
+  },
 ): Promise<ReadonlyArray<Judged>> {
   const end = performance.now() + deadlineMs;
   const firstSeen = new Map<string, number>();
@@ -330,7 +337,10 @@ export async function settle(
       changedAt = performance.now();
     }
     last = state;
-    const decided = evidence.every((item) => !item.pending && !judge(item).startsWith("silent"));
+    const decided = evidence.every(
+      (item, index) =>
+        !awaited.includes(messages[index]!) || (!item.pending && !judge(item).startsWith("silent")),
+    );
     if (
       decided &&
       (world.toPeer.polls >= polls + 3 || performance.now() - changedAt >= unchangedMs)
