@@ -3,9 +3,11 @@ import { beforeEach, describe, expect, it } from "vite-plus/test";
 import {
   isQueuedMessageDue,
   latestCompletedToolActivityId,
+  mayQueuedMessageLeave,
   useQueuedMessageStore,
   type QueuedComposerMessage,
 } from "./queuedMessageStore";
+import { createSignInMark } from "./environments/primary/signInMark";
 
 function makeMessage(prompt: string): Omit<QueuedComposerMessage, "id"> {
   return {
@@ -84,6 +86,30 @@ describe("queuedMessageStore", () => {
     expect(
       isQueuedMessageDue({ message: queue[0]!, phase: "ready", latestToolActivityId: null }),
     ).toBe(false);
+  });
+
+  it("never sends a message queued under an earlier sign-in", () => {
+    const values = new Map<string, string>();
+    const load = () =>
+      createSignInMark(() => ({
+        getItem: (key) => values.get(key) ?? null,
+        setItem: (key, value) => void values.set(key, value),
+      }));
+    const openTab = load();
+    const message = useQueuedMessageStore.getState().enqueue("thread-a", makeMessage("mine"));
+    const due = { message, phase: "ready", latestToolActivityId: null } as const;
+    expect(mayQueuedMessageLeave(due, openTab)).toBe(true);
+
+    // Held from before the code is sent, so no new session can exist yet.
+    const refused = load().begin();
+    expect(mayQueuedMessageLeave(due, openTab)).toBe(false);
+    refused.refused();
+    expect(mayQueuedMessageLeave(due, openTab)).toBe(true);
+
+    const pairing = load().begin();
+    expect(mayQueuedMessageLeave(due, openTab)).toBe(false);
+    pairing.accepted();
+    expect(mayQueuedMessageLeave(due, openTab)).toBe(false);
   });
 
   it("drain empties one thread's queue in order", () => {

@@ -1,7 +1,8 @@
 import {
+  askSessionState,
   isPrimaryEnvironmentRequestError,
   isTransientBootstrapError,
-  requestSessionState,
+  lateStartupRefusalReporter,
 } from "./auth";
 
 const FIRST_WAIT_MS = 1_000;
@@ -18,14 +19,15 @@ function isLostServer(error: unknown): boolean {
 
 /**
  * After startup gave up on an unreachable server, asks that server again, up to
- * five seconds apart, and runs `onAnswer` once it answers. Any answer counts,
- * including a refusal, because loading again shows what the server said. Does
- * nothing for any other error, or once it restarted startup three times. The
- * error page keeps its buttons. Returns the cancel function, which stops the
+ * five seconds apart, and runs `onAnswer` once it answers. A request that stays
+ * silent is repeated beside the open one, see `askAgainWhenSilent`. Any answer
+ * counts, including a refusal, because loading again shows what the server said.
+ * Does nothing for any other error, or once it restarted startup three times.
+ * The error page keeps its buttons. Returns the cancel function, which stops the
  * asking.
  */
 export function recoverWhenServerAnswers(error: unknown, onAnswer: () => void): () => void {
-  let cancelled = false;
+  const cancel = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let wait = FIRST_WAIT_MS;
   const askLater = () => {
@@ -34,20 +36,23 @@ export function recoverWhenServerAnswers(error: unknown, onAnswer: () => void): 
   };
   const ask = async () => {
     try {
-      await requestSessionState();
+      await askSessionState({
+        onLateRefusal: lateStartupRefusalReporter(),
+        signal: cancel.signal,
+      });
     } catch (failure) {
       if (isLostServer(failure)) {
-        if (!cancelled) askLater();
+        if (!cancel.signal.aborted) askLater();
         return;
       }
     }
-    if (cancelled) return;
+    if (cancel.signal.aborted) return;
     restarts += 1;
     onAnswer();
   };
   if (isLostServer(error) && restarts < MOST_RESTARTS) askLater();
   return () => {
-    cancelled = true;
+    cancel.abort();
     clearTimeout(timer);
   };
 }

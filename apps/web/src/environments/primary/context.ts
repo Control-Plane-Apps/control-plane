@@ -6,8 +6,14 @@ import {
 import type { ExecutionEnvironmentDescriptor } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 
-import { PrimaryEnvironmentRequestError, retryTransientBootstrap } from "./auth";
-import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { type AskOptions, askAgainWhenSilent } from "./askAgain";
+import {
+  isRefusedRequest,
+  lateStartupRefusalReporter,
+  PrimaryEnvironmentRequestError,
+  retryTransientBootstrap,
+} from "./auth";
+import { pastBrowserCache, PrimaryEnvironmentHttpClient } from "./httpClient";
 
 import { runPrimaryHttp } from "../../lib/runtime";
 import { readPrimaryEnvironmentTarget } from "./target";
@@ -35,23 +41,36 @@ function createPrimaryKnownEnvironment(input: {
   );
 }
 
-async function fetchPrimaryEnvironmentDescriptor(): Promise<ExecutionEnvironmentDescriptor> {
-  return retryTransientBootstrap(async () => {
-    let descriptor: ExecutionEnvironmentDescriptor;
-    try {
-      descriptor = await runPrimaryHttp(
-        PrimaryEnvironmentHttpClient.pipe(Effect.flatMap((client) => client.metadata.descriptor())),
-      );
-    } catch (error) {
-      throw PrimaryEnvironmentRequestError.fromCause({
-        operation: "fetch-environment-descriptor",
-        cause: error,
-      });
-    }
+async function requestPrimaryEnvironmentDescriptor({
+  limitMs,
+  signal,
+}: AskOptions): Promise<ExecutionEnvironmentDescriptor> {
+  try {
+    const request = PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.metadata.descriptor()),
+      pastBrowserCache,
+    );
+    return await (limitMs === undefined
+      ? runPrimaryHttp(request, { signal })
+      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs)), { signal }));
+  } catch (error) {
+    throw PrimaryEnvironmentRequestError.fromCause({
+      operation: "fetch-environment-descriptor",
+      cause: error,
+    });
+  }
+}
 
-    writePrimaryEnvironmentDescriptor(descriptor);
-    return descriptor;
-  });
+async function fetchPrimaryEnvironmentDescriptor(): Promise<ExecutionEnvironmentDescriptor> {
+  const descriptor = await retryTransientBootstrap(() =>
+    askAgainWhenSilent({
+      ask: requestPrimaryEnvironmentDescriptor,
+      isRefusal: (outcome) => outcome.status === "rejected" && isRefusedRequest(outcome.reason),
+      onLateRefusal: lateStartupRefusalReporter(),
+    }),
+  );
+  writePrimaryEnvironmentDescriptor(descriptor);
+  return descriptor;
 }
 
 function readPrimaryEnvironmentDescriptor(): ExecutionEnvironmentDescriptor | null {

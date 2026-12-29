@@ -15,6 +15,7 @@ import type {
 } from "./model.ts";
 import { mapRemoteEnvironmentError } from "./errors.ts";
 import * as ConnectionResolver from "./resolver.ts";
+import { PrimaryEnvironmentAuth } from "../platform/capabilities.ts";
 import * as RpcSession from "../rpc/session.ts";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 
@@ -87,6 +88,7 @@ export const make = Effect.gen(function* () {
   const resolver = yield* ConnectionResolver.ConnectionResolver;
   const sessions = yield* RpcSession.RpcSessionFactory;
   const override = yield* ConnectionDriverOverride;
+  const primaryAuth = yield* PrimaryEnvironmentAuth;
   const failedUpgrades = new Map<string, number>();
 
   const openSession = Effect.fnUntraced(function* (prepared: PreparedConnection) {
@@ -148,6 +150,12 @@ export const make = Effect.gen(function* () {
       lastInboundAt: session.lastInboundAt,
     });
     yield* session.ready;
+    // Keep this last. The sign-in can change after the resolver checked it, while
+    // the socket opens, and that socket would then belong to the new one. Nobody
+    // has the session yet, so failing here closes it before the app can use it.
+    if (target._tag === "PrimaryConnectionTarget" && primaryAuth.confirmSignIn !== undefined) {
+      yield* primaryAuth.confirmSignIn;
+    }
     return { prepared, session } satisfies EnvironmentConnectionLease;
   });
 

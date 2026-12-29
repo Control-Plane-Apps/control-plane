@@ -1,5 +1,6 @@
 import { EnvironmentId } from "@cp/contracts";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -70,6 +71,19 @@ export class EnvironmentRegistry extends Context.Service<
     readonly entries: SubscriptionRef.SubscriptionRef<
       ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
     >;
+    /**
+     * Saved environments that exist but may not be listed or contacted yet, see
+     * `SavedEnvironmentsHold`. Missing from `entries` does not mean removed for
+     * these. Only present when this client started with some held back.
+     */
+    readonly heldEnvironmentIds?: SubscriptionRef.SubscriptionRef<ReadonlySet<EnvironmentId>>;
+    /**
+     * Whether environments with a still unknown id are held back too, so any id
+     * that is not listed may belong to one. Present along with the above.
+     */
+    readonly holdsUnidentified?: SubscriptionRef.SubscriptionRef<boolean>;
+    /** Completes once saved environments may be contacted. */
+    readonly released?: Effect.Effect<void>;
     readonly networkStatus: SubscriptionRef.SubscriptionRef<NetworkStatus>;
     readonly start: Effect.Effect<void>;
     readonly register: (
@@ -185,8 +199,21 @@ export const make = Effect.gen(function* () {
       { concurrency: "unbounded" },
     ),
   );
-  const entries =
-    yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(initialEntries);
+  const hold = yield* ClientCapabilities.SavedEnvironmentsHold;
+  const startsHeld = hold !== null && hold.isHeld();
+  const releaseDone = yield* Deferred.make<void>();
+  const released = startsHeld ? Deferred.await(releaseDone) : Effect.void;
+  const entries = yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
+    startsHeld ? new Map() : initialEntries,
+  );
+  const heldEntries = yield* Ref.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
+    startsHeld ? initialEntries : new Map(),
+  );
+  const heldEnvironmentIds = yield* SubscriptionRef.make<ReadonlySet<EnvironmentId>>(
+    new Set((yield* Ref.get(heldEntries)).keys()),
+  );
+  const readHoldsUnidentified = () => startsHeld && hold.hasUnidentified?.() === true;
+  const holdsUnidentified = yield* SubscriptionRef.make(readHoldsUnidentified());
   const networkStatus = yield* SubscriptionRef.make(yield* connectivity.status);
   const serviceScopes = yield* SubscriptionRef.make<
     ReadonlyMap<EnvironmentId, EnvironmentServiceScope>
@@ -249,6 +276,27 @@ export const make = Effect.gen(function* () {
           }),
         ),
     ).pipe(Effect.withSpan("EnvironmentRegistry.withLeaseLock"));
+
+  /** The entry whether or not it is held back, for work that contacts nothing. */
+  const findEntry = Effect.fn("EnvironmentRegistry.findEntry")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    return (
+      (yield* SubscriptionRef.get(entries)).get(environmentId) ??
+      (yield* Ref.get(heldEntries)).get(environmentId)
+    );
+  });
+
+  const dropHeld = Effect.fn("EnvironmentRegistry.dropHeld")(function* (
+    environmentId: EnvironmentId,
+  ) {
+    const held = yield* Ref.get(heldEntries);
+    if (!held.has(environmentId)) return;
+    const next = new Map(held);
+    next.delete(environmentId);
+    yield* Ref.set(heldEntries, next);
+    yield* SubscriptionRef.set(heldEnvironmentIds, new Set(next.keys()));
+  });
 
   const getEntry = Effect.fn("EnvironmentRegistry.getEntry")(function* (
     environmentId: EnvironmentId,
@@ -322,6 +370,7 @@ export const make = Effect.gen(function* () {
   const acquireSupervisor = Effect.fn("EnvironmentRegistry.acquireSupervisor")(function* (
     environmentId: EnvironmentId,
   ) {
+    if ((yield* Ref.get(heldEntries)).has(environmentId)) yield* released;
     return yield* withLeaseLock(
       environmentId,
       Effect.gen(function* () {
@@ -395,22 +444,36 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const connectSaved = Effect.forEach(
+    persistedTargets,
+    (target) =>
+      acquireSupervisor(target.environmentId).pipe(
+        Effect.catchTag("EnvironmentNotRegisteredError", () => Effect.void),
+      ),
+    {
+      concurrency: "unbounded",
+      discard: true,
+    },
+  );
+
   const start = Effect.gen(function* () {
     if (yield* Ref.getAndSet(started, true)) {
       return;
     }
-    yield* Effect.forEach(
-      persistedTargets,
-      (target) =>
-        acquireSupervisor(target.environmentId).pipe(
-          Effect.catchTag("EnvironmentNotRegisteredError", () => Effect.void),
-        ),
-      {
-        concurrency: "unbounded",
-        discard: true,
-      },
-    );
+    // Held environments connect when they are released.
+    if ((yield* Ref.get(heldEntries)).size > 0) return;
+    yield* connectSaved;
   }).pipe(Effect.withSpan("EnvironmentRegistry.start"));
+
+  const release = Effect.gen(function* () {
+    const held = yield* Ref.get(heldEntries);
+    // Listed before they stop counting as held, so none ever looks removed.
+    yield* SubscriptionRef.update(entries, (current) => new Map([...held, ...current]));
+    yield* Ref.set(heldEntries, new Map());
+    yield* SubscriptionRef.set(heldEnvironmentIds, new Set());
+    yield* Deferred.succeed(releaseDone, undefined);
+    if (yield* Ref.get(started)) yield* connectSaved;
+  }).pipe(Effect.withSpan("EnvironmentRegistry.release"));
 
   const installEntryLocked = Effect.fn("EnvironmentRegistry.installEntryLocked")(function* (
     entry: ConnectionCatalogEntry,
@@ -435,6 +498,7 @@ export const make = Effect.gen(function* () {
       next.set(target.environmentId, entry);
       return next;
     });
+    yield* dropHeld(target.environmentId);
     yield* createServiceScope(entry);
   });
 
@@ -444,6 +508,7 @@ export const make = Effect.gen(function* () {
   ) {
     const registered = connectionRegistrationCatalogEntry(registration);
     const environmentId = registered.target.environmentId;
+    yield* released;
     yield* withLeaseLock(
       environmentId,
       Effect.gen(function* () {
@@ -513,7 +578,7 @@ export const make = Effect.gen(function* () {
       yield* withLeaseLock(
         target.environmentId,
         Effect.gen(function* () {
-          const previous = (yield* SubscriptionRef.get(entries)).get(target.environmentId);
+          const previous = yield* findEntry(target.environmentId);
           const entry: ConnectionCatalogEntry =
             previous?.unsupportedReason !== undefined &&
             gitHubRoutingConnectionKey(previous) === gitHubRoutingConnectionKey(registered)
@@ -675,6 +740,8 @@ export const make = Effect.gen(function* () {
       { discard: true },
     );
     yield* Effect.forEach(platformRegistrations, installPlatformRegistration, { discard: true });
+    // After listing them, so none ever looks removed.
+    yield* SubscriptionRef.set(holdsUnidentified, readHoldsUnidentified());
   });
 
   const remove = Effect.fn("EnvironmentRegistry.remove")(function* (environmentId: EnvironmentId) {
@@ -686,7 +753,9 @@ export const make = Effect.gen(function* () {
             environmentId,
           });
         }
-        const target = (yield* getEntry(environmentId)).target;
+        const entry = yield* findEntry(environmentId);
+        if (entry === undefined) return yield* new EnvironmentNotRegisteredError({ environmentId });
+        const target = entry.target;
         const profile =
           target._tag === "BearerConnectionTarget" || target._tag === "SshConnectionTarget"
             ? yield* profiles.get(target.connectionId)
@@ -705,6 +774,7 @@ export const make = Effect.gen(function* () {
           next.delete(environmentId);
           return next;
         });
+        yield* dropHeld(environmentId);
         yield* Effect.all(
           [
             cache.clear(environmentId).pipe(
@@ -741,7 +811,10 @@ export const make = Effect.gen(function* () {
 
   const removeRelayEnvironments = Effect.fn("EnvironmentRegistry.removeRelayEnvironments")(
     function* () {
-      const relayEnvironmentIds = [...(yield* SubscriptionRef.get(entries)).values()]
+      const relayEnvironmentIds = [
+        ...(yield* SubscriptionRef.get(entries)).values(),
+        ...(yield* Ref.get(heldEntries)).values(),
+      ]
         .filter((entry) => entry.target._tag === "RelayConnectionTarget")
         .map((entry) => entry.target.environmentId);
 
@@ -760,7 +833,8 @@ export const make = Effect.gen(function* () {
   );
 
   const retryNow = (environmentId: EnvironmentId) =>
-    acquireSupervisor(environmentId).pipe(
+    getEntry(environmentId).pipe(
+      Effect.andThen(acquireSupervisor(environmentId)),
       Effect.flatMap((supervisor) => supervisor.retryNow),
       Effect.catchTag("EnvironmentNotRegisteredError", () => Effect.void),
       Effect.withSpan("EnvironmentRegistry.retryNow"),
@@ -893,8 +967,11 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  if (startsHeld) yield* hold.released.pipe(Effect.andThen(release), Effect.forkScoped);
+
   return EnvironmentRegistry.of({
     entries,
+    ...(startsHeld ? { heldEnvironmentIds, holdsUnidentified, released } : {}),
     networkStatus,
     start,
     register,

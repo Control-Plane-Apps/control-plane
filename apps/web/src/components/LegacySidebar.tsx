@@ -98,7 +98,11 @@ import {
   legacyProjectCwdPreferenceKey,
   resolveProjectExpanded,
   useUiStateStore,
+  withUnlistedOrder,
 } from "../uiStateStore";
+import { hasHeldEnvironments } from "@cp/client-runtime/state/connections";
+import { environmentCatalog } from "../connection/catalog";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   resolveShortcutCommand,
   shortcutLabelForCommand,
@@ -3384,9 +3388,16 @@ export default function LegacySidebar() {
         (member) => member.physicalProjectKey,
       );
       const overMemberKeys = overProject.memberProjects.map((member) => member.physicalProjectKey);
-      reorderProjects(orderedProjects.map(getProjectOrderKey), activeMemberKeys, overMemberKeys);
+      const shownOrder = orderedProjects.map(getProjectOrderKey);
+      reorderProjects(
+        hasHeldEnvironments(appAtomRegistry.get(environmentCatalog.catalogValueAtom))
+          ? withUnlistedOrder(projectOrder, shownOrder)
+          : shownOrder,
+        activeMemberKeys,
+        overMemberKeys,
+      );
     },
-    [orderedProjects, sidebarProjectSortOrder, reorderProjects, sidebarProjects],
+    [orderedProjects, projectOrder, sidebarProjectSortOrder, reorderProjects, sidebarProjects],
   );
 
   const handleProjectDragStart = useCallback(

@@ -1,5 +1,6 @@
 import {
   EnvironmentAuthInvalidError,
+  EnvironmentId,
   type AuthBrowserSessionResult,
   type AuthCreatePairingCredentialInput,
   type AuthSessionState,
@@ -317,6 +318,65 @@ describe("resolveInitialServerAuthGateState", () => {
     expect(attempts).toBe(4);
   });
 
+  it("gives up on one session check only when it was sent with a limit", async () => {
+    await installAuthApi({ session: () => authenticatedSession(LOOPBACK_AUTH) });
+    const { requestSessionState } = await import("./environments/primary/auth");
+    await expect(requestSessionState({ limitMs: 10_000 })).resolves.toMatchObject({
+      authenticated: true,
+    });
+
+    await disposeHttpTest?.();
+    const silent = await installEnvironmentHttpTest({ session: () => Effect.never });
+    disposeHttpTest = silent.dispose;
+    vi.useFakeTimers();
+    const limited = vi.fn();
+    const unlimited = vi.fn();
+    void requestSessionState({ limitMs: 10_000 }).catch(limited);
+    void requestSessionState().catch(unlimited);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(limited).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(limited).toHaveBeenCalledTimes(1);
+    expect(unlimited).not.toHaveBeenCalled();
+  });
+
+  it("asks less often once the server has been away for two seconds", async () => {
+    vi.useFakeTimers();
+    let requests = 0;
+    __setPrimaryHttpRunnerForTests((() => {
+      requests += 1;
+      return Promise.reject(unreachable());
+    }) as PrimaryHttpEffectRunner);
+    const { fetchSessionState } = await import("./environments/primary/auth");
+
+    const failed = fetchSessionState().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(requests).toBe(5);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(requests).toBe(12);
+    await failed;
+  });
+
+  it("does not call the desktop signed out when the server goes away during sign-in", async () => {
+    vi.useFakeTimers();
+    installDesktopBootstrap();
+    let calls = 0;
+    __setPrimaryHttpRunnerForTests(async <A>() => {
+      calls += 1;
+      if (calls > 1) throw unreachable();
+      return unauthenticatedSession(DESKTOP_AUTH) as A;
+    });
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+
+    const outcome = resolveInitialServerAuthGateState().then(
+      (state) => state,
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(16_000);
+
+    expect(await outcome).toMatchObject({ operation: "exchange-bootstrap-credential" });
+  });
+
   it("recovers a failed startup once the server answers again", async () => {
     vi.useFakeTimers();
     let reachable = false;
@@ -346,6 +406,186 @@ describe("resolveInitialServerAuthGateState", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(onAnswer).toHaveBeenCalledTimes(1);
     expect(onCancelled).not.toHaveBeenCalled();
+  });
+
+  it("keeps content from an earlier sign-in hidden after startup recovers", async () => {
+    vi.useFakeTimers();
+    let reachable = false;
+    __setPrimaryHttpRunnerForTests(async <A>() => {
+      if (!reachable) throw unreachable();
+      return authenticatedSession(LOOPBACK_AUTH) as A;
+    });
+    const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+    const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+    const { createSignInMark, openSaved, sealSaved } =
+      await import("./environments/primary/signInMark");
+    const { createStartupCheck } = await import("./environments/primary/startupCheck");
+    const { rememberPrimary } = await import("./environments/primary/rememberedPrimary");
+
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => void values.set(key, value),
+      removeItem: (key: string) => void values.delete(key),
+    };
+    const server = "http://localhost/";
+    const home = { environmentId: EnvironmentId.make("env-home"), label: "Home" };
+    const load = () => {
+      const mark = createSignInMark(() => storage);
+      const phases: string[] = [];
+      const check = createStartupCheck({
+        storage: () => storage,
+        signIn: mark.page,
+        checkSignIn: resolveInitialServerAuthGateState,
+        checkIdentity: () => Promise.resolve(home),
+        isRefusal: () => false,
+        publish: (state) => phases.push(state.phase),
+      });
+      return { mark, check, phases };
+    };
+
+    // The earlier sign-in saved content, then this browser paired anew.
+    const earlier = load();
+    const saved = sealSaved(earlier.mark.page, "earlier chat");
+    rememberPrimary(storage, { server, ...home, signIn: earlier.mark.page });
+    earlier.mark.begin().accepted();
+
+    const page = load();
+    expect(page.check.begin(server)).toBe(false);
+    const failed = resolveInitialServerAuthGateState().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    // Startup runs again after recovery, the same way the root route does it.
+    let restarted: Promise<void> | undefined;
+    recoverWhenServerAnswers(await failed, () => {
+      expect(page.check.begin(server)).toBe(false);
+      restarted = resolveInitialServerAuthGateState().then((state) => {
+        page.check.signInChecked(state);
+        page.check.identified(server, home);
+      });
+    });
+    reachable = true;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(restarted).toBeDefined();
+    await restarted;
+
+    expect(page.phases).toEqual([]);
+    expect(openSaved(page.mark.page, saved)).toBeNull();
+    // The next load starts from what the new sign-in saves, and still not from the old.
+    const next = load();
+    expect(next.check.begin(server)).toBe(true);
+    expect(openSaved(next.mark.page, sealSaved(page.mark.page, "new chat"))).toBe("new chat");
+    expect(openSaved(next.mark.page, saved)).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  describe("recovery from a server that takes requests without answering", () => {
+    type Request = { readonly answer: (value: unknown) => void };
+
+    async function startRecovery() {
+      vi.useFakeTimers();
+      const requests: Request[] = [];
+      __setPrimaryHttpRunnerForTests(
+        <A>() =>
+          new Promise<A>((resolve) => {
+            requests.push({ answer: (value) => resolve(value as A) });
+          }),
+      );
+      const { onLateStartupRefusal, PrimaryEnvironmentRequestError } =
+        await import("./environments/primary/auth");
+      const { recoverWhenServerAnswers } = await import("./environments/primary/startupRecovery");
+      const onLateRefusal = vi.fn();
+      onLateStartupRefusal(onLateRefusal);
+      const onAnswer = vi.fn();
+      const error = PrimaryEnvironmentRequestError.fromCause({
+        operation: "fetch-session-state",
+        cause: unreachable(),
+      });
+      const cancel = recoverWhenServerAnswers(error, onAnswer);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(requests).toHaveLength(1);
+      return { requests, onAnswer, onLateRefusal, cancel };
+    }
+
+    afterEach(async () => {
+      const { onLateStartupRefusal } = await import("./environments/primary/auth");
+      onLateStartupRefusal(() => {});
+    });
+
+    it("asks again, and starts again once the repeat is answered", async () => {
+      const { requests, onAnswer } = await startRecovery();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(requests).toHaveLength(2);
+      requests[1]!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts again on a late answer to the first request", async () => {
+      const { requests, onAnswer } = await startRecovery();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(requests).toHaveLength(2);
+      requests[0]!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    it("reports a late refusal after the repeat was accepted", async () => {
+      const { requests, onAnswer, onLateRefusal } = await startRecovery();
+      await vi.advanceTimersByTimeAsync(10_000);
+      requests[1]!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      requests[0]!.answer(unauthenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onLateRefusal).toHaveBeenCalledTimes(1);
+      expect(onAnswer).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends no repeat once cancelled", async () => {
+      const { requests, onAnswer, cancel } = await startRecovery();
+      cancel();
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(requests).toHaveLength(1);
+      expect(onAnswer).not.toHaveBeenCalled();
+    });
+
+    it("reports a late refusal of the check right after pairing", async () => {
+      const { requests, onLateRefusal, cancel } = await startRecovery();
+      cancel();
+      const { submitServerAuthCredential } = await import("./environments/primary");
+      const paired = submitServerAuthCredential("code");
+      requests.at(-1)!.answer(browserSession([]));
+      await vi.advanceTimersByTimeAsync(10_000);
+      const [first, repeat] = requests.slice(-2);
+      repeat!.answer(authenticatedSession(LOOPBACK_AUTH));
+      await paired;
+      expect(onLateRefusal).not.toHaveBeenCalled();
+
+      first!.answer(unauthenticatedSession(LOOPBACK_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onLateRefusal).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not count a refusal from before the desktop signed in again", async () => {
+      const { requests, onLateRefusal, cancel } = await startRecovery();
+      cancel();
+      installDesktopBootstrap();
+      const { resolveInitialServerAuthGateState } = await import("./environments/primary");
+      const started = resolveInitialServerAuthGateState();
+      for (const answer of [
+        unauthenticatedSession(DESKTOP_AUTH),
+        browserSession([]),
+        authenticatedSession(DESKTOP_AUTH),
+      ]) {
+        requests.at(-1)!.answer(answer);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      await expect(started).resolves.toEqual({ status: "authenticated" });
+
+      requests[0]!.answer(unauthenticatedSession(DESKTOP_AUTH));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onLateRefusal).not.toHaveBeenCalled();
+    });
   });
 
   it("stops asking the server as soon as recovery is cancelled", async () => {
@@ -802,6 +1042,38 @@ describe("resolveInitialServerAuthGateState", () => {
     });
 
     expect(testApi.calls.browserSession).toEqual([]);
+  });
+
+  it("changes the sign-in mark for a new pairing, but not when the code is refused", async () => {
+    let outcome: "accept" | "refuse" = "refuse";
+    await installAuthApi({
+      session: () => authenticatedSession(LOOPBACK_AUTH),
+      browserSession: () =>
+        outcome === "accept"
+          ? Effect.succeed(browserSession(["orchestration:read", "access:write"]))
+          : Effect.fail(
+              new EnvironmentAuthInvalidError({
+                code: "auth_invalid",
+                reason: "invalid_credential",
+                traceId: "trace-mark",
+              }),
+            ),
+    });
+    installTestBrowser("http://localhost/pair");
+    const { submitServerAuthCredential } = await import("./environments/primary");
+    const { signInMark } = await import("./environments/primary/signInMark");
+
+    const accepted = vi.fn();
+    const refused = vi.fn();
+    const begin = vi.spyOn(signInMark, "begin").mockReturnValue({ accepted, refused });
+
+    await expect(submitServerAuthCredential("wrong")).rejects.toThrow("Invalid pairing token");
+    expect([begin, refused, accepted].map((call) => call.mock.calls.length)).toEqual([1, 1, 0]);
+
+    outcome = "accept";
+    await submitServerAuthCredential("right");
+    expect([begin, refused, accepted].map((call) => call.mock.calls.length)).toEqual([2, 1, 1]);
+    begin.mockRestore();
   });
 
   it("reports a rejected URL token without caching false success", async () => {

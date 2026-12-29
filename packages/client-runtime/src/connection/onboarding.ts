@@ -354,21 +354,26 @@ export const make = Effect.gen(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const ssh = yield* ClientCapabilities.SshEnvironmentGateway;
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
+  // Pairing contacts the other environment before the registry hears of it.
+  const released = registry.released ?? Effect.void;
 
   return ConnectionOnboarding.of({
     registerPairing: (input) =>
-      registerPairingConnection(input).pipe(
+      released.pipe(
+        Effect.andThen(registerPairingConnection(input)),
         Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
         Effect.provideService(ClientCapabilities.ClientPresentation, presentation),
         Effect.provideService(HttpClient.HttpClient, httpClient),
       ),
     registerSsh: (input) =>
-      registerSshConnection(input).pipe(
+      released.pipe(
+        Effect.andThen(registerSshConnection(input)),
         Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
         Effect.provideService(ClientCapabilities.SshEnvironmentGateway, ssh),
       ),
     updateBearer: (input) =>
-      updateBearerConnection(input).pipe(
+      released.pipe(
+        Effect.andThen(updateBearerConnection(input)),
         Effect.provideService(EnvironmentRegistry.EnvironmentRegistry, registry),
         Effect.provideService(ConnectionCredentialStore.ConnectionCredentialStore, credentials),
       ),
