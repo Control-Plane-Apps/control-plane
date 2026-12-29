@@ -178,6 +178,7 @@ async function runScenario(
       peerBuild: builds[scenario.peer]!,
       peerThreads: scenario.peerThreads,
       agents: { worker: scenario.worker, manager: scenario.manager },
+      namesModel: scenario.namesModel,
     });
     const report = await scenario.run({
       world,

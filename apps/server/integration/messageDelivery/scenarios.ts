@@ -90,6 +90,8 @@ export interface Scenario {
   readonly peerThreads?: number | undefined;
   /** A release that a server goes back to in between. */
   readonly earlier?: Version | undefined;
+  /** Whether the agents were created with a named model. */
+  readonly namesModel: boolean;
   /** Outcomes the build under test documents as a gap. They are listed apart, not passed. */
   readonly knownLimits: ReadonlyArray<Outcome>;
   /** A home server that stays on a released version throughout sends a message right away itself. */
@@ -463,6 +465,7 @@ const scenario = (
     worker?: boolean;
     peerThreads?: number;
     earlier?: Version;
+    namesModel?: boolean;
     home?: Version;
     peer?: Version;
     knownLimits?: ReadonlyArray<Outcome>;
@@ -478,6 +481,7 @@ const scenario = (
   worker: options.worker ?? !options.manager,
   peerThreads: options.peerThreads,
   earlier: options.earlier,
+  namesModel: options.namesModel ?? false,
   knownLimits: options.knownLimits ?? [],
   oldHomeInstruction: options.oldHomeInstruction ?? false,
   extra: options.extra ?? false,
@@ -714,12 +718,19 @@ export const SCENARIOS: ReadonlyArray<Scenario> = [
         ),
       ),
   ),
-  ...(["home", "linked"] as const).map((side) =>
-    scenario(`21-back-to-0.0.150/${side}`, (context) => goBack(context, side), {
-      manager: side === "linked",
-      worker: true,
-      earlier: "0.0.150",
-    }),
+  ...(["home", "linked"] as const).flatMap((side) =>
+    [false, true].map((namesModel) =>
+      scenario(
+        `21-back-to-0.0.150/${side}${namesModel ? "/named-model" : ""}`,
+        (context) => goBack(context, side),
+        { manager: side === "linked", worker: true, earlier: "0.0.150", namesModel },
+      ),
+    ),
+  ),
+  scenario(
+    "21-back-to-0.0.150/linked/named-model/coordinator-moved",
+    (context) => goBack(context, "linked", { coordinatorMoved: true }),
+    { manager: true, worker: true, earlier: "0.0.150", namesModel: true },
   ),
   // No known limits here: a slow link is no excuse for a doubtful answer.
   ...PAIRS.flatMap(([pair, versions]) =>

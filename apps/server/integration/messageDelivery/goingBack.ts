@@ -11,13 +11,19 @@ import type { Context, Report } from "./scenarios.ts";
 /**
  * One server goes back while three things are open: a message that the home holds for a busy
  * linked worker, a start that this server has accepted but not begun, and a result of the linked
- * worker that the home has not read.
+ * worker that the home has not read. With `coordinatorMoved` the linked machine still has the old
+ * thread of the coordinator, which must not be mistaken for a sender that it can tell itself.
  */
-export async function goBack(context: Context, side: "home" | "linked"): Promise<Report> {
+export async function goBack(
+  context: Context,
+  side: "home" | "linked",
+  { coordinatorMoved = false } = {},
+): Promise<Report> {
   const { world, build, earlier, ...options } = context;
   const { home, peer, provider, toPeer, worker, coordinator } = world;
   if (!earlier) throw new Error("This needs an older release to go back to.");
   if (side === "home") await world.addLocalWorker();
+  if (coordinatorMoved) await world.leaveOldCoordinator();
   const [server, starter] = side === "home" ? [home, world.localWorker] : [peer, world.manager];
   const rest = () => until("the coordinator to rest", () => world.idle(home, coordinator));
   const since = performance.now();

@@ -77,6 +77,7 @@ export interface AgentRecord {
   readonly queuedSends: Array<Record<string, unknown>>;
   readonly inFlight: Record<string, unknown> | null;
   readonly waitId?: string;
+  readonly requiredModel?: string;
 }
 
 export interface WorldOptions {
@@ -87,6 +88,8 @@ export interface WorldOptions {
   /** Threads the Project on the linked machine already has. */
   readonly peerThreads?: number | undefined;
   readonly agents?: { readonly worker?: boolean; readonly manager?: boolean };
+  /** The coordinator names the model of each agent. Their messages then say which one they need. */
+  readonly namesModel?: boolean | undefined;
 }
 
 export class World {
@@ -105,6 +108,7 @@ export class World {
   toPeer!: LinkProxy;
   /** Requests the peer makes to the home server. */
   toHome!: LinkProxy;
+  private model: { readonly model?: string } = {};
   /** Both links are on this address, and nothing else is. */
   readonly linkAddress = newAddress();
   private serial = 0;
@@ -129,7 +133,9 @@ export class World {
     probeFile,
     peerThreads,
     agents,
+    namesModel,
   }: WorldOptions) {
+    if (namesModel) this.model = { model: MODEL.model };
     const launcher = await this.provider.listen(root);
     const server = (name: string, build: string, probe?: string) =>
       new SandboxServer({
@@ -164,9 +170,12 @@ export class World {
         message: `Say hello, ${role}.`,
         machine: "peer",
         ...(role === "manager" ? { manager: true } : {}),
+        ...this.model,
       });
       if (!created.ok) throw new Error(`Could not create the ${role}: ${created.error}`);
       this[role] = String(created.value.threadId);
+      if (this.record(this[role])?.requiredModel !== this.model.model)
+        throw new Error(`The ${role} does not have the model it was created with.`);
     }
 
     this.provider.finish(turn);
@@ -180,6 +189,7 @@ export class World {
       title: "Demo local worker",
       message: "Say hello, local worker.",
       machine: "local",
+      ...this.model,
     });
     if (!created.ok) throw new Error(`Could not create the local worker: ${created.error}`);
     this.localWorker = String(created.value.threadId);
@@ -227,8 +237,14 @@ export class World {
     });
   }
 
-  private async addCoordinator() {
-    await this.home.dispatch({
+  /**
+   * The coordinator worked on the linked machine before it moved home, and its old thread with
+   * the same ID is still there. The mark that a real move leaves on that Project is not made.
+   */
+  leaveOldCoordinator = () => this.createCoordinatorThread(this.peer);
+
+  private createCoordinatorThread(server: SandboxServer) {
+    return server.dispatch({
       type: "thread.create",
       threadId: this.coordinator,
       projectId: this.project,
@@ -240,6 +256,10 @@ export class World {
       worktreePath: null,
       createdAt: now(),
     });
+  }
+
+  private async addCoordinator() {
+    await this.createCoordinatorThread(this.home);
     await this.home.dispatch({
       type: "project.meta.update",
       projectId: this.project,
