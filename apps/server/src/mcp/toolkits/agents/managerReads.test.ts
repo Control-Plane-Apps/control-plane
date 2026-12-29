@@ -633,15 +633,17 @@ compare("lists the same agents for every manager, with the same creator lookups"
             .as(caller, f.last(f.toolkit.handle("cp_agent_list", { includeSettled })))
             .pipe(Effect.map((result) => decodeList(result)));
           expect(
-            agents.map(({ threadId, title, standing, phase, settled, lastActivityAt, machine }) => ({
-              threadId,
-              title,
-              standing,
-              phase,
-              settled,
-              lastActivityAt,
-              machine,
-            })),
+            agents.map(
+              ({ threadId, title, standing, phase, settled, lastActivityAt, machine }) => ({
+                threadId,
+                title,
+                standing,
+                phase,
+                settled,
+                lastActivityAt,
+                machine,
+              }),
+            ),
           ).toEqual(old.agents);
           expect(agents.length).toBeGreaterThan(1);
           expect(f.lookups).toEqual(old.looked);
