@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 
+import { PrimaryEnvironmentAuth } from "../platform/capabilities.ts";
 import { remoteHttpClientLayer } from "../rpc/http.ts";
 import { RpcSessionFactory } from "../rpc/session.ts";
 import * as ConnectionDriver from "./driver.ts";
@@ -33,6 +34,7 @@ const makeAskServer = Effect.fnUntraced(function* (respond: () => Response) {
       Layer.mergeAll(
         Layer.mock(ConnectionResolver.ConnectionResolver)({}),
         Layer.mock(RpcSessionFactory)({}),
+        Layer.succeed(PrimaryEnvironmentAuth, { bearerToken: Effect.succeedNone }),
         remoteHttpClientLayer((input, init) => {
           const request = new Request(input, init);
           requests.push({ url: request.url, authorization: request.headers.get("authorization") });
