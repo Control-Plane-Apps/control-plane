@@ -42,6 +42,7 @@ import { McpServer } from "effect/unstable/ai";
 
 import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { capacityWake } from "../../../agentMachines/launchCheck.ts";
+import { withSendDeadline } from "../../../agentMachines/patientShell.ts";
 import { type RemoteAgentRecord } from "../../../agentMachines/RemoteAgentStore.ts";
 import {
   RemoteAgentError,
@@ -1054,7 +1055,8 @@ export const makeAgentHandlers = Effect.gen(function* () {
                 if ("result" in outcome) return outcome.result;
                 refused.set(outcome.refusedBy.machineId, outcome.detail);
               }
-            }),
+              // The time starts here: waiting for another start does not use it up.
+            }).pipe((start) => withSendDeadline(start)),
           );
         });
         // Keep both generated and caller-supplied IDs stable across retries.

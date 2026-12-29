@@ -36,6 +36,7 @@ import * as Clock from "effect/Clock";
 import * as Layer from "effect/Layer";
 import { RpcClient, RpcSerialization } from "effect/unstable/rpc";
 import * as Socket from "effect/unstable/socket/Socket";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -56,6 +57,11 @@ import {
 /** Orchestration protocol this build speaks; a peer that differs is refused. */
 export const AGENT_MACHINE_PROTOCOL_VERSION = 1;
 export const PEER_REQUEST_TIMEOUT = Duration.seconds(3);
+/**
+ * The same for the identity check of a poll and the first bytes of its answer. A new
+ * connection needs two round trips, more with TLS, and each miss makes the next poll open one.
+ */
+export const POLL_REQUEST_TIMEOUT = Duration.seconds(6);
 // A destination may spend five seconds on each controller read, including
 // process startup and parsing. A turn reserves and then rechecks before commit.
 const READINESS_TIMEOUT = Duration.seconds(8);
@@ -143,6 +149,15 @@ const isPeerError = Schema.is(PeerError);
 
 /** `PeerError.code` when the request never left this machine, so it may be repeated. */
 export const NOT_SENT = "not-sent";
+/** `PeerError.code` when the time of the whole send was over, so this request was not made. */
+export const OUT_OF_TIME = "out-of-time";
+/** The same for a request that got less than its usual time: no proof that its machine is gone. */
+export const CUT_SHORT = "cut-short";
+/** `PeerError.code` when the longer time of a poll ran out without a byte. */
+export const POLL_UNANSWERED = "poll-unanswered";
+/** Whether the machine cannot have received the request that failed with this. */
+export const provesUnsent = (error: PeerError) =>
+  error.code === NOT_SENT || error.code === OUT_OF_TIME;
 /** `PeerError.code` when the reach route itself turned the request away, such as an op it does not know. */
 export const REACH_REFUSED = "reach-refused";
 const CONNECT_FAILURES = new Set([
@@ -213,14 +228,53 @@ export function classifyPeerFailure(error: unknown): PeerError {
   });
 }
 
-const call = <A, E, R>(effect: Effect.Effect<A, E, R>, timeout = PEER_REQUEST_TIMEOUT) =>
-  effect.pipe(Effect.timeout(timeout), noRedirects, Effect.mapError(classifyPeerFailure));
+/**
+ * How long a request may take, asked anew for each one: its own limit if it has one, else the
+ * usual one. Inside a send, what comes first can get more and nothing outlasts the send.
+ */
+export const PeerRequestLimit = Context.Reference<
+  (own?: Duration.Duration) => Effect.Effect<Duration.Duration>
+>("cp/agentMachines/PeerRequestLimit", {
+  defaultValue: () => (own) => Effect.succeed(own ?? PEER_REQUEST_TIMEOUT),
+});
+/** Less than this is not worth a request. */
+const SHORTEST_REQUEST = Duration.seconds(1);
+const requestLimit = (own?: Duration.Duration) =>
+  Effect.gen(function* () {
+    const limit = yield* (yield* PeerRequestLimit)(own);
+    if (Duration.isLessThan(limit, SHORTEST_REQUEST))
+      return yield* new PeerError({
+        kind: "timeout",
+        code: OUT_OF_TIME,
+        detail: "The earlier requests took too long, so this one was not made.",
+      });
+    return limit;
+  });
+const isCut = (limit: Duration.Duration) => Duration.isLessThan(limit, PEER_REQUEST_TIMEOUT);
+
+const call = <A, E, R>(effect: Effect.Effect<A, E, R>, own?: Duration.Duration) =>
+  Effect.flatMap(requestLimit(own), (limit) =>
+    effect.pipe(
+      Effect.timeout(limit),
+      Effect.mapError((error) => {
+        const failure = classifyPeerFailure(error);
+        if (failure.kind !== "timeout" || failure.code) return failure;
+        const code = isCut(limit)
+          ? CUT_SHORT
+          : own === POLL_REQUEST_TIMEOUT
+            ? POLL_UNANSWERED
+            : undefined;
+        return code ? new PeerError({ kind: "timeout", detail: failure.detail, code }) : failure;
+      }),
+    ),
+  ).pipe(noRedirects);
 
 const makeClient = (baseUrl: string) => HttpApiClient.make(EnvironmentHttpApi, { baseUrl });
 
 /** The peer's own descriptor. Its environment id is checked before any token is sent. */
 export const fetchPeerDescriptor = (
   baseUrl: string,
+  limit?: Duration.Duration,
 ): Effect.Effect<ExecutionEnvironmentDescriptor, PeerError, HttpClient.HttpClient> =>
   call(
     Effect.gen(function* () {
@@ -235,11 +289,16 @@ export const fetchPeerDescriptor = (
       }
       return descriptor;
     }),
+    limit,
   );
 
 /** Confirms the server at `baseUrl` is still the machine that was linked. */
-export const requirePeerIdentity = (baseUrl: string, environmentId: string) =>
-  fetchPeerDescriptor(baseUrl).pipe(
+export const requirePeerIdentity = (
+  baseUrl: string,
+  environmentId: string,
+  limit?: Duration.Duration,
+) =>
+  fetchPeerDescriptor(baseUrl, limit).pipe(
     Effect.flatMap((descriptor) =>
       descriptor.environmentId === environmentId
         ? Effect.succeed(descriptor)
@@ -469,9 +528,9 @@ export const PATIENT_SHELL_TIMEOUT = Duration.seconds(15);
 
 /**
  * The peer's shell. It grows with the number of threads, so a slow link can need
- * several seconds for it. A caller gets `PEER_REQUEST_TIMEOUT` for the whole
- * answer. A `patient` one gets that long for the first bytes and between any
- * two, up to `PATIENT_SHELL_TIMEOUT` in total, so silence still ends it early.
+ * several seconds for it. A caller gets `PeerRequestLimit` for the whole
+ * answer. A `patient` one gets `POLL_REQUEST_TIMEOUT` for the first bytes and the
+ * usual limit between any two, up to `PATIENT_SHELL_TIMEOUT` in total, so silence still ends it early.
  */
 export const fetchPeerShell = (
   baseUrl: string,
@@ -479,7 +538,10 @@ export const fetchPeerShell = (
   patient = false,
 ): Effect.Effect<OrchestrationShellSnapshot, PeerError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
-    const limitMs = Duration.toMillis(PEER_REQUEST_TIMEOUT);
+    const limitMs = Duration.toMillis(
+      yield* requestLimit(patient ? POLL_REQUEST_TIMEOUT : undefined),
+    );
+    const pauseMs = Math.min(limitMs, Duration.toMillis(PEER_REQUEST_TIMEOUT));
     const startedAt = yield* Clock.currentTimeMillis;
     let bytesAt: number | undefined;
     // Only a JSON answer is the peer's. A proxy page gets the plain limit.
@@ -508,7 +570,7 @@ export const fetchPeerShell = (
         const now = yield* Clock.currentTimeMillis;
         const deadline = patient
           ? Math.min(
-              (bytesAt ?? startedAt) + limitMs,
+              bytesAt === undefined ? startedAt + limitMs : bytesAt + pauseMs,
               startedAt + Duration.toMillis(PATIENT_SHELL_TIMEOUT),
             )
           : startedAt + limitMs;
@@ -518,7 +580,11 @@ export const fetchPeerShell = (
             detail: "The linked machine did not answer in time.",
             ...(bytesAt !== undefined && now - bytesAt < STILL_ANSWERING_MS
               ? { code: patient ? ANSWER_TOO_LONG : STILL_ANSWERING }
-              : {}),
+              : limitMs < Duration.toMillis(PEER_REQUEST_TIMEOUT)
+                ? { code: CUT_SHORT }
+                : patient && bytesAt === undefined
+                  ? { code: POLL_UNANSWERED }
+                  : {}),
           });
         yield* Effect.sleep(deadline - now);
       }
@@ -727,7 +793,7 @@ export const dispatchPeerCommand = (
           );
           return { sequence };
         }),
-        command.type === "thread.turn.start" ? TURN_DISPATCH_TIMEOUT : PEER_REQUEST_TIMEOUT,
+        command.type === "thread.turn.start" ? TURN_DISPATCH_TIMEOUT : undefined,
       )
     : Effect.fail(
         new PeerError({
@@ -754,42 +820,45 @@ export const postPeerReach = (
   body: unknown,
   timeout: Duration.Duration = REACH_REQUEST_TIMEOUT,
 ): Effect.Effect<unknown, PeerError, HttpClient.HttpClient> =>
-  Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
-    const request = HttpClientRequest.post(new URL(REACH_ROUTE_PATH, baseUrl).toString()).pipe(
-      HttpClientRequest.setHeader("authorization", `Bearer ${token}`),
-      HttpClientRequest.bodyJsonUnsafe(body),
-    );
-    const response = yield* client.execute(request);
-    const page = (response.headers["content-type"] ?? "").includes("text/html");
-    if (!page && (response.status === 401 || response.status === 403)) {
-      return yield* new PeerError({
-        kind: "unauthorized",
-        detail: "The linked machine rejected the token.",
-      });
-    }
-    if (!page && response.status === 404) {
-      return yield* new PeerError({
-        kind: "incompatible",
-        detail: "The linked machine does not serve cross-server reach yet. Update it.",
-      });
-    }
-    if (response.status < 200 || response.status >= 300) {
-      const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
-      const reason = text.trim().slice(0, 200);
-      if (page || reason.startsWith("<") || (response.status !== 400 && response.status !== 413))
+  call(
+    Effect.gen(function* () {
+      const client = yield* HttpClient.HttpClient;
+      const request = HttpClientRequest.post(new URL(REACH_ROUTE_PATH, baseUrl).toString()).pipe(
+        HttpClientRequest.setHeader("authorization", `Bearer ${token}`),
+        HttpClientRequest.bodyJsonUnsafe(body),
+      );
+      const response = yield* client.execute(request);
+      const page = (response.headers["content-type"] ?? "").includes("text/html");
+      if (!page && (response.status === 401 || response.status === 403)) {
+        return yield* new PeerError({
+          kind: "unauthorized",
+          detail: "The linked machine rejected the token.",
+        });
+      }
+      if (!page && response.status === 404) {
+        return yield* new PeerError({
+          kind: "incompatible",
+          detail: "The linked machine does not serve cross-server reach yet. Update it.",
+        });
+      }
+      if (response.status < 200 || response.status >= 300) {
+        const text = yield* response.text.pipe(Effect.orElseSucceed(() => ""));
+        const reason = text.trim().slice(0, 200);
+        if (page || reason.startsWith("<") || (response.status !== 400 && response.status !== 413))
+          return yield* new PeerError({
+            kind: "rejected",
+            detail: `The link answered with an error (${response.status}) that did not come from Control Plane there.`,
+          });
         return yield* new PeerError({
           kind: "rejected",
-          detail: `The link answered with an error (${response.status}) that did not come from Control Plane there.`,
+          code: REACH_REFUSED,
+          detail: `The linked machine refused the request (${response.status}${reason.length > 0 ? `: ${reason}` : ""}).`,
         });
-      return yield* new PeerError({
-        kind: "rejected",
-        code: REACH_REFUSED,
-        detail: `The linked machine refused the request (${response.status}${reason.length > 0 ? `: ${reason}` : ""}).`,
-      });
-    }
-    return yield* response.json;
-  }).pipe(Effect.timeout(timeout), noRedirects, Effect.mapError(classifyPeerFailure));
+      }
+      return yield* response.json;
+    }),
+    timeout,
+  );
 
 const RenewedTokenBody = Schema.Struct({
   access_token: Schema.String,

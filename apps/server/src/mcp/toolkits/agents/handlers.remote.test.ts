@@ -22,6 +22,7 @@ import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
 import { CREATE_REFUSED, PeerError } from "../../../agentMachines/AgentMachineClient.ts";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -39,6 +40,7 @@ import {
   RemoteAgentsLive,
   remoteSettlementBlocked,
 } from "../../../agentMachines/RemoteAgents.ts";
+import { limitBeforeSend } from "../../../agentMachines/patientShell.ts";
 import {
   RemoteAgentStore,
   type RemoteAgentStoreShape,
@@ -158,7 +160,7 @@ interface HarnessInput {
   readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
-  /** Applies the destination's lifecycle guard: no thread, archived, or another incarnation. */
+  /** Applies the destination's lifecycle guard: no thread, archived, pinned, or another incarnation. */
   readonly peerLifecycleGuard?: boolean;
   /**
    * The destination's answer to an admitted create: a refusal reason, "lost" for
@@ -287,7 +289,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         if (
           !thread ||
           thread.archivedAt !== null ||
-          thread.createdAt !== command.agentLifecycle.createdAt
+          thread.createdAt !== command.agentLifecycle.createdAt ||
+          (command.agentLifecycle.oneOffOnly && thread.pinnedAt != null)
         )
           return Effect.fail(new PeerError({ kind: "turn-refused", detail: LIFECYCLE_REFUSAL }));
       }
@@ -531,6 +534,25 @@ describe("cp_agent_create placement", () => {
     ])
       expect(valid({ ...request, estimate: { ...estimate, ...invalid } })).toBe(false);
   });
+
+  it.effect("gives the requests before a start the time of a sending tool", () =>
+    Effect.gen(function* () {
+      const limits: Array<number> = [];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          localCandidate(),
+          miniCandidate(),
+        ]),
+        beforeStartReceipt: Effect.map(
+          limitBeforeSend(true)(),
+          (limit) => void limits.push(Duration.toMillis(limit)),
+        ),
+      });
+      yield* h.create({ title: "Review", message: "go", machine: "mini" });
+      expect(limits).toEqual([10_000]);
+    }),
+  );
 
   const unsafe = "capacity controller: unsafe";
   const pressureRequest = {
@@ -1570,6 +1592,7 @@ describe("linked settlement authority", () => {
   const next = homeThread("next");
   const setup = (caller: ThreadId, coordinatorThreadId = COORDINATOR_ID) =>
     makeHarness({
+      peerLifecycleGuard: true,
       caller,
       project: { ...defaultProject, assistant: { coordinatorThreadId } },
       threads: [homeThread("coordinator", { pinnedAt: LONG_AGO }), sales, research, next],

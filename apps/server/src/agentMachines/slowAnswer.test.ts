@@ -87,6 +87,8 @@ const slowAnswer = <A, E>(
       readMs: (machine: string) => number;
       fails: PeerError | "dies" | null;
       short: PeerError | null;
+      /** How a read of one thread fails. */
+      detail: PeerError | null;
       workspaceMs: (machine: string) => number;
     };
     readonly reads: Array<Read>;
@@ -111,6 +113,7 @@ const slowAnswer = <A, E>(
       readMs: (_machine: string) => 0,
       fails: null as PeerError | "dies" | null,
       short: null as PeerError | null,
+      detail: null as PeerError | null,
       workspaceMs: (_machine: string) => 0,
     };
     const machines = Layer.succeed(AgentMachines, {
@@ -133,6 +136,10 @@ const slowAnswer = <A, E>(
             Effect.ensuring(Effect.map(Clock.currentTimeMillis, (now) => void (read.end = now))),
           );
         }),
+      thread: (...args) =>
+        Effect.suspend(() =>
+          link.detail ? Effect.fail(link.detail) : peer.service.thread(...args),
+        ),
       workspace: (machine, project, thread) =>
         Effect.gen(function* () {
           probes.push({ machine, thread: thread!, at: yield* Clock.currentTimeMillis });
@@ -467,6 +474,61 @@ describe("a slow answer", () => {
         yield* h.poll(20_000);
         expect(h.pushes()).toHaveLength(1);
         expect(JSON.stringify(h.pushes())).toContain("Plan B wins.");
+      }),
+    ),
+  );
+});
+
+describe("a message queued for an agent", () => {
+  const waiting = (h: { peer: ReturnType<typeof makeFakePeer>; store: RemoteAgentStoreShape }) => {
+    h.peer.threads.set("remote-1", makePeerThread("remote-1"));
+    return h.store.put(makeRecord({ queuedSends: [queued("m2")] }));
+  };
+  const cases = [
+    ["settled there during the read", { settledAt: iso(4_000) }],
+    [
+      "busy there since the read began",
+      { latestTurn: { ...completedTurn, state: "running" as const } },
+    ],
+  ] as const;
+  for (const [name, change] of cases)
+    it.effect(`does not reach one that was ${name}`, () =>
+      slowAnswer((h) =>
+        Effect.gen(function* () {
+          h.link.readMs = () => 14_000;
+          yield* waiting(h);
+          yield* h.poll(4_000);
+          h.peer.threads.set("remote-1", makePeerThread("remote-1", change));
+          yield* h.poll(11_000);
+          expect(h.starts).toHaveLength(0);
+          expect((yield* get(h.store)).queuedSends).toHaveLength(1);
+        }),
+      ),
+    );
+
+  it.effect("waits while that check gets no answer, then goes out once", () =>
+    slowAnswer((h) =>
+      Effect.gen(function* () {
+        h.link.readMs = () => 8_000;
+        h.link.detail = timeout();
+        yield* waiting(h);
+        yield* h.poll(40_000);
+        expect(h.starts).toHaveLength(0);
+        expect((yield* get(h.store)).queuedSends).toHaveLength(1);
+        h.link.detail = null;
+        yield* h.poll(40_000);
+        expect(h.starts).toHaveLength(1);
+      }),
+    ),
+  );
+
+  it.effect("needs no check after a quick answer", () =>
+    slowAnswer((h) =>
+      Effect.gen(function* () {
+        h.link.detail = timeout();
+        yield* waiting(h);
+        yield* h.poll(2_000);
+        expect(h.starts).toHaveLength(1);
       }),
     ),
   );

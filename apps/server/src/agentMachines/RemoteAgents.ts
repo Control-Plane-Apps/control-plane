@@ -56,12 +56,19 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
 
-import { epochMs, sendDeadline, STALL_BUDGET_MS, stallDelayMs } from "./patientShell.ts";
+import {
+  epochMs,
+  LOCKED_SEND_MS,
+  sendDeadline,
+  STALL_BUDGET_MS,
+  stallDelayMs,
+  withSendDeadline,
+} from "./patientShell.ts";
 import { isSameSender, readSenderTurn } from "../orchestration/senderTurn.ts";
 import { AgentMachines, type HomeProject } from "./AgentMachines.ts";
 import {
   CREATE_REFUSED,
-  NOT_SENT,
+  provesUnsent,
   PEER_REQUEST_TIMEOUT,
   PeerError,
   type PeerCommand,
@@ -286,7 +293,11 @@ const closedSince = (current: RemoteAgentRecord, seen: RemoteAgentRecord) =>
 const reopened = (record: RemoteAgentRecord): RemoteAgentRecord =>
   record.state === "settled" ? { ...record, state: "open", endedAt: null } : record;
 
-/** The longest one attempt takes: a fresh shell, then the start. */
+/** Sends under the agent's lock, for a limited time from when it got the lock. */
+const lockedSend = <A, E, R>(threadId: string, effect: Effect.Effect<A, E, R>) =>
+  withRemoteAgentLock(threadId, withSendDeadline(effect, LOCKED_SEND_MS));
+
+/** What one attempt needs at least: a fresh shell, then the start. Earlier ones may read longer. */
 const ATTEMPT_MS = Duration.toMillis(Duration.sum(PEER_REQUEST_TIMEOUT, TURN_DISPATCH_TIMEOUT));
 
 const unavailable = (label: string, error: PeerError) =>
@@ -306,7 +317,7 @@ const unavailable = (label: string, error: PeerError) =>
     ...(error.kind === "turn-refused" ? { final: true as const } : {}),
     ...(error.kind === "rejected" && !error.code ? { unexplained: true as const } : {}),
     ...(error.kind === "timeout" || error.kind === "unreachable"
-      ? { noAnswer: error.code === NOT_SENT ? ("not-sent" as const) : ("unknown" as const) }
+      ? { noAnswer: provesUnsent(error) ? ("not-sent" as const) : ("unknown" as const) }
       : {}),
     // A deferral commits nothing. One that no spare capacity can clear, such as a
     // Stop, is a refusal to the sender. A queued delivery keeps its place.
@@ -684,11 +695,15 @@ export interface RemoteAgentsShape {
     },
     RemoteAgentError
   >;
-  /** Starts the oldest queued send if the peer thread is idle. Used by the bridge. */
+  /**
+   * Starts the oldest queued send if the peer thread is idle. Used by the bridge. With
+   * `unchecked`, why the thread could not be read again, it only counts as a failed try.
+   */
   readonly startQueued: (
     record: RemoteAgentRecord,
     view: PeerThreadView,
     shell?: PeerCapabilities,
+    unchecked?: PeerError,
   ) => Effect.Effect<void, RemoteAgentError>;
   /** Marks the oldest queued send as one that can never be delivered. */
   readonly failQueued: (
@@ -2286,6 +2301,8 @@ const make = Effect.gen(function* () {
     record: RemoteAgentRecord,
     options: LifecycleOptions,
     settling: boolean,
+    /** Without the thread list, only the machine's own check of the command applies. */
+    listed = true,
   ) {
     if (options.oneOffOnly && record.manager)
       return yield* new RemoteAgentError({ detail: "Only the coordinator can manage this role." });
@@ -2294,7 +2311,11 @@ const make = Effect.gen(function* () {
     // commands must name that time; the record's identity stays unchanged.
     let observedPeerCreatedAt: string | undefined;
     // The registry owns lineage. The peer owns current pins and live requests.
-    if (options.oneOffOnly && !(record.state === "pending" && record.createAttempted === false)) {
+    if (
+      listed &&
+      options.oneOffOnly &&
+      !(record.state === "pending" && record.createAttempted === false)
+    ) {
       const shell = yield* machines
         .shell(record.machineId, { fresh: true })
         .pipe(Effect.mapError((error) => unavailable(record.machineLabel, error)));
@@ -2415,7 +2436,7 @@ const make = Effect.gen(function* () {
       );
     });
 
-  const stop: RemoteAgentsShape["stop"] = (record, options) =>
+  const stop = (record: RemoteAgentRecord, options: LifecycleOptions, listed: boolean) =>
     Effect.gen(function* () {
       const createdAt = yield* nowIso;
       if (record.state === "pending" && record.createAttempted === false) {
@@ -2442,9 +2463,10 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(storeFailed));
       const key = `${record.threadId}:${record.stoppingAt ?? createdAt}`;
       // Only a refusal of the first step can release the queue. Later refusals
-      // cannot undo an acknowledged interrupt or session stop.
+      // cannot undo an acknowledged interrupt or session stop. An earlier Stop is only
+      // given up once the thread list was read: this one may be refused for its sender.
       const recoverFirstRefusal = (error: RemoteAgentError) =>
-        error.lifecycleRefused && (!record.stoppingAt || error.turnRefused)
+        error.lifecycleRefused && (!record.stoppingAt || (listed && error.turnRefused))
           ? store
               .update(record.threadId, (latest) => ({ ...latest, stoppingAt: null }))
               .pipe(Effect.mapError(storeFailed))
@@ -3420,11 +3442,11 @@ const make = Effect.gen(function* () {
    * log it. The bridge then tells the senders. A result or a user's message that
    * nobody can confirm stays queued behind the others instead.
    */
-  const runQueued: RemoteAgentsShape["startQueued"] = (record, view, shell) => {
+  const runQueued: RemoteAgentsShape["startQueued"] = (record, view, shell, unchecked) => {
     const id = record.queuedSends[0]?.messageId ?? "";
     const entry = unresolved.get(id);
     if (entry) entry.seen = false;
-    return startQueued(record, view, shell).pipe(
+    return startQueued(record, view, shell, unchecked).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const head = record.queuedSends[0];
@@ -3510,7 +3532,7 @@ const make = Effect.gen(function* () {
     attempts.delete(head.messageId);
   });
 
-  const startQueued: RemoteAgentsShape["startQueued"] = (record, view, shell = {}) =>
+  const startQueued: RemoteAgentsShape["startQueued"] = (record, view, shell = {}, unchecked) =>
     Effect.gen(function* () {
       const expected = record.queuedSends[0];
       if (!expected || record.waitId || record.inFlight || isThreadBusy(view)) return;
@@ -3522,6 +3544,7 @@ const make = Effect.gen(function* () {
       if (!current || !next || current.inFlight || next.messageId !== expected.messageId) return;
       // A Stop may have ended it since the caller looked.
       if (next.handover || next.superseded) return;
+      if (unchecked) return yield* unavailable(current.machineLabel, unchecked);
       if (!samePlacement(current, record) || next.managedOneOff !== expected.managedOneOff)
         return yield* placementChanged();
       const answer = next.text.startsWith(answerPrefix);
@@ -3913,7 +3936,7 @@ const make = Effect.gen(function* () {
         record.homeProjectId,
         Effect.gen(function* () {
           const caller = yield* captureCaller(record);
-          return yield* withRemoteAgentLock(
+          return yield* lockedSend(
             record.threadId,
             Effect.gen(function* () {
               const current = yield* store.get(record.threadId).pipe(Effect.mapError(storeFailed));
@@ -4050,49 +4073,62 @@ const make = Effect.gen(function* () {
             }),
         ),
       ),
-    stop: (record, options) =>
-      write(
+    stop: (record, options) => {
+      const attempt = (listed: boolean) =>
+        lifecycleTarget(record, options, false, listed).pipe(
+          Effect.flatMap(({ current, lifecycle, reconcileArchive }) => {
+            if (reconcileArchive)
+              return Effect.gen(function* () {
+                yield* sendLifecycle(
+                  options,
+                  {
+                    type: "thread.archive",
+                    archiveReceiptOnly: true,
+                    commandId: CommandId.make(
+                      `cp-remote-archive:${current.threadId}:${current.stoppingAt}`,
+                    ),
+                    threadId: ThreadId.make(current.threadId),
+                  },
+                  current,
+                );
+                const endedAt = yield* nowIso;
+                yield* store
+                  .update(current.threadId, (latest) => ({
+                    ...handOver(latest, "stopped"),
+                    stoppingAt: null,
+                    state: "settled",
+                    archiveConfirmed: true,
+                    endedAt,
+                    inFlight: null,
+                  }))
+                  .pipe(Effect.mapError(storeFailed));
+                return { stopped: true, archived: true };
+              });
+            return stop(lifecycle, options, listed).pipe(
+              Effect.catch((error) =>
+                !listed
+                  ? Effect.fail(error)
+                  : retireRefused(current, error).pipe(
+                      Effect.as({ stopped: true, archived: false }),
+                    ),
+              ),
+            );
+          }),
+        );
+      // The machine checks placement, pin and role again before it stops anything, so a
+      // manager's Stop does not wait for the thread list. A refusal is looked into with it.
+      return write(
         record.homeProjectId,
         withRemoteAgentLock(
           record.threadId,
-          lifecycleTarget(record, options, false).pipe(
-            Effect.flatMap(({ current, lifecycle, reconcileArchive }) => {
-              if (reconcileArchive)
-                return Effect.gen(function* () {
-                  yield* sendLifecycle(
-                    options,
-                    {
-                      type: "thread.archive",
-                      archiveReceiptOnly: true,
-                      commandId: CommandId.make(
-                        `cp-remote-archive:${current.threadId}:${current.stoppingAt}`,
-                      ),
-                      threadId: ThreadId.make(current.threadId),
-                    },
-                    current,
-                  );
-                  const endedAt = yield* nowIso;
-                  yield* store
-                    .update(current.threadId, (latest) => ({
-                      ...handOver(latest, "stopped"),
-                      stoppingAt: null,
-                      state: "settled",
-                      archiveConfirmed: true,
-                      endedAt,
-                      inFlight: null,
-                    }))
-                    .pipe(Effect.mapError(storeFailed));
-                  return { stopped: true, archived: true };
-                });
-              return stop(lifecycle, options).pipe(
-                Effect.catch((error) =>
-                  retireRefused(current, error).pipe(Effect.as({ stopped: true, archived: false })),
-                ),
-              );
-            }),
-          ),
+          options.oneOffOnly && !options.archive
+            ? attempt(false).pipe(
+                Effect.catch((error) => (error.turnRefused ? attempt(true) : Effect.fail(error))),
+              )
+            : attempt(true),
         ),
-      ),
+      );
+    },
     settle: (record, options) =>
       write(
         record.homeProjectId,
@@ -4137,7 +4173,7 @@ const make = Effect.gen(function* () {
               captured = true;
               if ((input.managedOneOff === true) !== (caller !== undefined))
                 return yield* placementChanged();
-              return yield* withRemoteAgentLock(
+              return yield* lockedSend(
                 record.threadId,
                 sendMessage(record, input, markDispatched, caller, attempt),
               );
@@ -4189,11 +4225,8 @@ const make = Effect.gen(function* () {
           ),
         );
       }),
-    startQueued: (record, view, shell) =>
-      write(
-        record.homeProjectId,
-        withRemoteAgentLock(record.threadId, runQueued(record, view, shell)),
-      ),
+    startQueued: (...args) =>
+      write(args[0].homeProjectId, lockedSend(args[0].threadId, runQueued(...args))),
     failQueued: (record, view, reason) =>
       write(
         record.homeProjectId,
