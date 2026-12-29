@@ -24,6 +24,17 @@ node apps/server/integration/messageDelivery/run.ts --build <worktree path, comm
   the same machine while it was otherwise quiet. `--database small` makes a quick check of it.
 - `--out <new folder>` receives `results.md`, `results.json` and the homes of failed scenarios.
 - `--keep` also keeps the homes of scenarios that passed.
+- `--record <file>` appends one JSON line for each finished case and skips the cases that the file
+  already has. So the same command, with a new `--out`, continues an interrupted run. A case that was
+  cut off runs again. A line only counts for the same build commit, harness commit and time limits, and
+  nothing is recorded while the harness or a build has uncommitted changes. An earlier FAIL or ERROR
+  is not run again, but listed and counted in the totals and the exit code.
+- `--done <file>` skips the cases of another record file, for example from a second machine. It can be
+  given more than once. Two runs at the same time need different `--only` patterns.
+- `--order <regex>` runs matching scenarios first. Given more than once, in that order.
+- `--stop-file <file>` starts no new case once that file exists. Running ones finish. A FAIL or ERROR
+  creates it, except for an ERROR because of a time limit, or a notice that came but took too long.
+  The exit code is 3 if cases are left and none failed.
 
 A commit or tag is checked out and installed as `.worktrees/delivery-build-<commit>`, and that
 folder is used again later. The scenarios with an older server do the same for the releases they

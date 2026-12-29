@@ -12,6 +12,15 @@ import * as NodeUtil from "node:util";
 
 import type { FixtureSize } from "../LargeDatabaseFixture.integration.ts";
 import { measureLoad } from "./load.ts";
+import {
+  appendRecord,
+  brokeOnlyTimeLimit,
+  caseKey,
+  isBad,
+  openRecord,
+  readRecords,
+  type RecordLine,
+} from "./roundRecord.ts";
 import { assertAnalyticsOff, createRunRoot, sandboxEnv } from "./sandbox.ts";
 import { RELEASES, SCENARIOS, gradeReport, type Report, type Scenario } from "./scenarios.ts";
 import type { Grade } from "./verdict.ts";
@@ -31,6 +40,10 @@ const { values } = NodeUtil.parseArgs({
     list: { type: "boolean", default: false },
     all: { type: "boolean", default: false },
     keep: { type: "boolean", default: false },
+    record: { type: "string" },
+    done: { type: "string", multiple: true, default: [] },
+    order: { type: "string", multiple: true, default: [] },
+    "stop-file": { type: "string" },
   },
 });
 
@@ -256,19 +269,98 @@ const wanted = chosen.filter(
     !(id.startsWith("6-mixed") && sameBuild(home) && sameBuild(peer)),
 );
 const repeat = Number(values.repeat);
-const queue = Array.from({ length: repeat }, (_, round) =>
+const everything = Array.from({ length: repeat }, (_, round) =>
   wanted.map((scenario) => ({
     ...scenario,
     id: repeat > 1 ? `${scenario.id}#${round + 1}` : scenario.id,
+    case: scenario.id,
+    repeat: round + 1,
   })),
 ).flat();
-const total = queue.length;
+const total = everything.length;
 const rows: Array<Row> = [];
+
+const roundKey = {
+  build: head,
+  harness: git(REPO, "rev-parse", "HEAD"),
+  deadline: Number(values.deadline),
+  deadMachineLimit: Number(values["dead-machine-limit"]),
+};
+const recorded = [...(values.record ? [values.record] : []), ...values.done];
+if (recorded.length)
+  for (const path of [REPO, ...Object.values(builds)])
+    if (git(path, "status", "--porcelain") !== "")
+      throw new Error(`No record without a commit to name: ${path} has uncommitted changes.`);
+if (values.record) openRecord(values.record);
+const earlier = readRecords<Row>(recorded, roundKey);
+const versions = Object.fromEntries(
+  Object.entries(builds)
+    .filter(([version]) => version !== "build")
+    .map(([version, path]) => [version, git(path, "rev-parse", "HEAD")]),
+);
+const perHost = new Map<string, { earlier: number; now: number }>();
+const countHost = (host: string, when: "earlier" | "now") => {
+  const counts = perHost.get(host) ?? { earlier: 0, now: 0 };
+  counts[when] += 1;
+  perHost.set(host, counts);
+};
+const queue = everything.filter((item) => {
+  const line = earlier.finished.get(caseKey(item));
+  if (!line) return true;
+  rows.push({ ...line.row, id: item.id });
+  countHost(line.host, "earlier");
+  if (isBad(line.row))
+    console.log(
+      `Earlier ${line.verdict}, not run again: ${item.id} (${line.host}, ${line.endedAt}) ${describe(line.row)}`,
+    );
+  return false;
+});
+if (recorded.length)
+  console.log(
+    `Harness ${roundKey.harness}. ${rows.length} of ${total} cases finished earlier, ${queue.length} to run. Left out of the records: ${earlier.otherRound} lines of another build, harness or limit, ${earlier.unreadable} unreadable.`,
+  );
+if (earlier.doubled.length) console.log(`Recorded more than once: ${earlier.doubled.join(", ")}`);
+const place = (id: string) => {
+  const index = values.order.findIndex((pattern) => new RegExp(pattern).test(id));
+  return index < 0 ? values.order.length : index;
+};
+queue.sort((a, b) => place(a.id) - place(b.id));
+
+// A request to stop reaches the servers too. As the first process of its namespace this one would
+// ignore it, see them die, and record a failure that never was. Its own end takes all others along.
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
+  process.once(signal, () => process.exit(130));
+
+const stopFile = values["stop-file"];
+const stopped = () => stopFile !== undefined && NodeFS.existsSync(stopFile);
 await Promise.all(
   Array.from({ length: Math.min(Number(values.concurrency), queue.length) }, async () => {
-    for (let next = queue.shift(); next; next = queue.shift()) {
+    while (!stopped()) {
+      const next = queue.shift();
+      if (!next) break;
+      const startedAt = new Date().toISOString();
       const row = await runScenario(next, root, builds);
       rows.push(row);
+      const onlyTimeLimit = brokeOnlyTimeLimit(row);
+      const line: RecordLine<Row> = {
+        ...roundKey,
+        case: next.case,
+        repeat: next.repeat,
+        versions,
+        host: NodeOS.hostname(),
+        startedAt,
+        endedAt: new Date().toISOString(),
+        verdict: row.result,
+        onlyTimeLimit,
+        row,
+      };
+      countHost(line.host, "now");
+      if (values.record) appendRecord(values.record, line);
+      if (stopFile && isBad(row) && !onlyTimeLimit)
+        NodeFS.appendFileSync(
+          stopFile,
+          `${row.result} ${row.id} ${NodePath.join(root, row.id.replaceAll("/", "_"))}\n`,
+        );
       console.log(
         `${String(rows.length).padStart(3)}/${total} ${row.result.padEnd(11)} ${row.id} (${row.seconds}s) ${row.result === "pass" ? row.report?.messages.map(({ outcome }) => outcome).join("; ") : `${describe(row)}; ${describeLoad(row.machine.after)}`}`,
       );
@@ -291,4 +383,8 @@ const count = (result: Row["result"]) => rows.filter((row) => row.result === res
 console.log(
   `${count("pass")} passed, ${count("unconfirmed")} unconfirmed (old peer), ${count("documented behaviour")} documented behaviour, ${count("accepted old-version limit")} accepted old-version limit, ${count("known limit")} known limit, ${count("FAIL")} failed, ${count("ERROR")} did not run. ${out}/results.md`,
 );
-process.exit(count("FAIL") + count("ERROR") === 0 ? 0 : 1);
+if (recorded.length)
+  for (const [host, counts] of perHost)
+    console.log(`${host}: ${counts.earlier} finished earlier, ${counts.now} in this run.`);
+if (queue.length) console.log(`Stopped: ${queue.length} of ${total} cases were not started.`);
+process.exit(count("FAIL") + count("ERROR") > 0 ? 1 : queue.length ? 3 : 0);

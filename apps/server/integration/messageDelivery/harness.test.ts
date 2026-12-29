@@ -8,6 +8,14 @@ import * as NodePath from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import { LinkProxy } from "./proxy.ts";
+import {
+  appendRecord,
+  brokeOnlyTimeLimit,
+  openRecord,
+  readRecords,
+  type FinishedRow,
+  type RecordLine,
+} from "./roundRecord.ts";
 import { assertSandboxHome, createRunRoot, sandboxEnv, sleep } from "./sandbox.ts";
 import { gradeReport, RELEASES, SCENARIOS } from "./scenarios.ts";
 import {
@@ -308,5 +316,92 @@ describe("reports to the sender", () => {
     expect(pairReports([told], [entry, entry])).toHaveLength(2);
     expect(pairReports([told, told], [entry])).toHaveLength(2);
     expect(pairReports([], [entry])).toHaveLength(1);
+  });
+});
+
+describe("the record of a round", () => {
+  const key = { build: "b1", harness: "h1", deadline: 420, deadMachineLimit: 60 };
+  const line = (
+    name: string,
+    result: FinishedRow["result"] = "pass",
+    other: Partial<RecordLine<FinishedRow>> = {},
+  ): RecordLine<FinishedRow> => ({
+    ...key,
+    case: name,
+    repeat: 1,
+    versions: {},
+    host: "one",
+    startedAt: "",
+    endedAt: "",
+    verdict: result,
+    onlyTimeLimit: false,
+    row: { id: name, result },
+    ...other,
+  });
+  let folder: string;
+  const file = (name: string) => NodePath.join(folder, name);
+  const write = (name: string, ...lines: Array<RecordLine<FinishedRow>>) => {
+    openRecord(file(name));
+    for (const item of lines) appendRecord(file(name), item);
+    return file(name);
+  };
+  const names = (...paths: Array<string>) => [...readRecords(paths, key).finished.keys()];
+  beforeEach(() => {
+    folder = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "message-delivery-"));
+  });
+  afterEach(() => NodeFS.rmSync(folder, { recursive: true }));
+
+  it("runs a case with a half-written line again and keeps what is appended after it", () => {
+    const path = write("a", line("first"));
+    const half = JSON.stringify(line("cut off")).slice(0, -20);
+    NodeFS.appendFileSync(path, half);
+    expect(names(path)).toEqual(["first#1"]);
+    write("a", line("next"));
+    expect(names(path)).toEqual(["first#1", "next#1"]);
+    expect(readRecords([path], key).unreadable).toBe(1);
+  });
+  it("only takes lines of the same build, harness and limits", () => {
+    const path = write(
+      "a",
+      line("same"),
+      line("build", "pass", { build: "b2" }),
+      line("harness", "pass", { harness: "h2" }),
+      line("deadline", "pass", { deadline: 60 }),
+      line("limit", "pass", { deadMachineLimit: 90 }),
+    );
+    expect(names(path)).toEqual(["same#1"]);
+    expect(readRecords([path], key).otherRound).toBe(4);
+  });
+  it("joins several files and tells repeats apart", () => {
+    const one = write("a", line("x"), line("x", "pass", { repeat: 2 }));
+    const two = write("b", line("y"));
+    expect(names(one, two, one)).toEqual(["x#1", "x#2", "y#1"]);
+    expect(readRecords([one, two, one], key).doubled).toEqual([]);
+  });
+  it("does not let a pass hide a failure of the same case", () => {
+    const one = write("a", line("x", "FAIL"), line("y"));
+    const two = write("b", line("x"), line("y", "ERROR"));
+    const { finished, doubled } = readRecords([one, two], key);
+    expect([...finished.values()].map(({ verdict }) => verdict)).toEqual(["FAIL", "ERROR"]);
+    expect(doubled).toEqual(["x#1", "y#1"]);
+  });
+  it("takes only lateness for a time limit, never a lost or doubled message", () => {
+    const failed = (outcome: string, ...problems: Array<string>) =>
+      brokeOnlyTimeLimit({
+        id: "x",
+        result: "FAIL",
+        report: { messages: [{ outcome }], problems } as unknown as NonNullable<
+          FinishedRow["report"]
+        >,
+      });
+    const late = "the failure took 75s, more than 60s";
+    expect(failed("reported once", late)).toBe(true);
+    expect(failed("silent, still queued", late)).toBe(false);
+    expect(failed("duplicate delivery")).toBe(false);
+    expect(failed("reported once", late, "2 deliveries in all")).toBe(false);
+    const error = (text: string) => brokeOnlyTimeLimit({ id: "x", result: "ERROR", error: text });
+    expect(error("Error: Timed out waiting for 3 polls")).toBe(true);
+    expect(error("Error: Refusing to start")).toBe(false);
+    expect(brokeOnlyTimeLimit({ id: "x", result: "pass" })).toBe(false);
   });
 });
