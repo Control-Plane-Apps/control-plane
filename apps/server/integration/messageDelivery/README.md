@@ -117,6 +117,13 @@ Groups 17 to 21 look at links in trouble and at older releases:
   false notice of an older home is not accepted here, since this is no instruction.
 - `21-back-to-0.0.150`: one server goes back to that release and then to the build again, while the
   home holds a message, a start has been accepted but not begun, and a result is unread.
+  `unconfirmed` is the right outcome for the start on the linked machine: its sender is told once that it is
+  unknown whether the message was sent. With `named-model` the agents were created with a named
+  model, and an older home believes a failed start of those only with a mark of its own.
+  `keep-watching` leaves both servers up for 6.5 more minutes, in which nothing more may happen.
+  `coordinator-moved` puts an old thread with the coordinator's ID on the linked machine. It does not
+  move the Project, so it lacks the mark that a real move leaves there. In `from-same-machine` one
+  linked agent writes to another one on its own machine.
 
 Group 22 sends the same messages over a slow link to a machine whose Project has 600 threads. A home
 reads that list before it sends anything: about 900 KB, or 55 to 60 KB compressed. Its names are
