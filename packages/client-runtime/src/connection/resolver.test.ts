@@ -35,6 +35,7 @@ import {
   type ConnectionTarget,
 } from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
+import * as HttpClient from "effect/unstable/http/HttpClient";
 import { remoteHttpClientLayer } from "../rpc/http.ts";
 import * as RpcSession from "../rpc/session.ts";
 import {
@@ -519,6 +520,12 @@ describe("ConnectionResolver", () => {
             Layer.succeed(ClientCapabilities.PrimaryEnvironmentAuth, {
               bearerToken: Effect.succeedNone,
             }),
+          ),
+          Layer.provide(
+            Layer.succeed(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die(new Error("Unexpected HTTP request."))),
+            ),
           ),
           Layer.provide(
             Layer.succeed(
