@@ -253,10 +253,13 @@ const poll = (minutes: number) =>
       yield* TestClock.adjust("10 seconds");
     }
   });
-const test = (name: string, body: (h: Harness) => Effect.Effect<void, unknown, any>) =>
+const test = <E>(
+  name: string,
+  body: (h: Harness) => Effect.Effect<void, E, Layer.Success<Harness["layer"]>>,
+) =>
   it.effect(name, () => {
     const h = setup();
-    return body(h).pipe(Effect.provide(h.layer)) as Effect.Effect<void, unknown>;
+    return body(h).pipe(Effect.provide(h.layer));
   });
 
 describe("a wake without an answer", () => {

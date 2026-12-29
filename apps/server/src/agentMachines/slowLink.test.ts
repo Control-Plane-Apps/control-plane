@@ -1074,6 +1074,7 @@ describe("an order over a slow link", () => {
         Effect.andThen(
           machines.reach("mini", {}, { fresh: true, timeout: Duration.seconds(limitS) }),
         ),
+        Effect.asVoid,
         Effect.flip,
         Effect.flatMap((error) =>
           Effect.map(Clock.currentTimeMillis, (now) => ({ error, ms: now - from })),

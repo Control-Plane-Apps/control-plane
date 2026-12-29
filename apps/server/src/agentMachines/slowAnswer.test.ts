@@ -2,6 +2,7 @@
 import { EventId, ProjectId, ThreadId, type OrchestrationCommand } from "@cp/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -31,7 +32,7 @@ import {
 } from "./testFixtures.ts";
 
 const STEP_MS = 250;
-const iso = (ms: number) => new Date(ms).toISOString();
+const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
 const timeout = (code?: string) =>
   new PeerError({ kind: "timeout", detail: "Made-up timeout.", ...(code ? { code } : {}) });
 
@@ -387,6 +388,7 @@ describe("a slow answer", () => {
             yield* h.store.update("remote-1", (record) => ({ ...record, ...change }));
             yield* h.poll(5_000);
             expect(h.reads.filter((read) => read.end !== null)).toHaveLength(1);
+            // @effect-diagnostics-next-line preferSchemaOverJson:off - names the case in a failure.
             expect(h.starts, JSON.stringify([before, change])).toHaveLength(0);
             expect((yield* get(h.store)).queuedSends).toHaveLength(1);
           }),
@@ -430,6 +432,7 @@ describe("a slow answer", () => {
             expect((yield* get(h.store, id)).state, id).toBe(state);
           yield* h.poll(20_000);
           expect(h.pushes()).toHaveLength(1);
+          // @effect-diagnostics-next-line preferSchemaOverJson:off - looks for the words anywhere in the command.
           expect(JSON.stringify(h.pushes())).not.toContain("failed to start");
         }),
       ),
@@ -473,6 +476,7 @@ describe("a slow answer", () => {
         expect(h.pushes()).toHaveLength(0);
         yield* h.poll(20_000);
         expect(h.pushes()).toHaveLength(1);
+        // @effect-diagnostics-next-line preferSchemaOverJson:off - looks for the words anywhere in the command.
         expect(JSON.stringify(h.pushes())).toContain("Plan B wins.");
       }),
     ),

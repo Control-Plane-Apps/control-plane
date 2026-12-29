@@ -10,6 +10,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Scheduler from "effect/Scheduler";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
@@ -249,8 +250,11 @@ it.effect("runs no rollback and logs no warning after a good commit", () => {
     assert.deepEqual({ rollbacks: rollbacks(), warnings }, { rollbacks: 1, warnings: [] });
   }).pipe(
     Effect.scoped,
-    Effect.provide(SqliteClient.layerMemory()),
-    Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+    Effect.provide(
+      SqliteClient.layerMemory().pipe(
+        Layer.provideMerge(Logger.layer([logger], { mergeWithExisting: false })),
+      ),
+    ),
   );
 });
 

@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - compares the real registry file at the moment of a save, without an async step in between.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeFS from "node:fs";
 import * as FileSystem from "effect/FileSystem";
