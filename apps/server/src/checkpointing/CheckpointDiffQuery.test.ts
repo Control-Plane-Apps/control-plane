@@ -76,6 +76,8 @@ describe("CheckpointDiffQuery.layer", () => {
         Layer.provideMerge(
           Layer.succeed(ProjectionSnapshotQuery.ProjectionSnapshotQuery, {
             getHandoffActivities: () => Effect.die("unused"),
+            getActiveThreadTitles: () => Effect.die("unused"),
+            getActiveThreadShells: () => Effect.die("unused"),
             getUserInputActivity: () => Effect.die("unused"),
             listActivitiesByKind: () => Effect.die("unused"),
             getCommandReadModel: () =>
@@ -195,6 +197,8 @@ describe("CheckpointDiffQuery.layer", () => {
         Layer.provideMerge(
           Layer.succeed(ProjectionSnapshotQuery.ProjectionSnapshotQuery, {
             getHandoffActivities: () => Effect.die("unused"),
+            getActiveThreadTitles: () => Effect.die("unused"),
+            getActiveThreadShells: () => Effect.die("unused"),
             getUserInputActivity: () => Effect.die("unused"),
             listActivitiesByKind: () => Effect.die("unused"),
             getCommandReadModel: () =>
@@ -289,6 +293,8 @@ describe("CheckpointDiffQuery.layer", () => {
         Layer.provideMerge(
           Layer.succeed(ProjectionSnapshotQuery.ProjectionSnapshotQuery, {
             getHandoffActivities: () => Effect.die("unused"),
+            getActiveThreadTitles: () => Effect.die("unused"),
+            getActiveThreadShells: () => Effect.die("unused"),
             getUserInputActivity: () => Effect.die("unused"),
             listActivitiesByKind: () => Effect.die("unused"),
             getCommandReadModel: () =>
@@ -368,6 +374,8 @@ describe("CheckpointDiffQuery.layer", () => {
         Layer.provideMerge(
           Layer.succeed(ProjectionSnapshotQuery.ProjectionSnapshotQuery, {
             getHandoffActivities: () => Effect.die("unused"),
+            getActiveThreadTitles: () => Effect.die("unused"),
+            getActiveThreadShells: () => Effect.die("unused"),
             getUserInputActivity: () => Effect.die("unused"),
             listActivitiesByKind: () => Effect.die("unused"),
             getCommandReadModel: () =>
@@ -432,6 +440,8 @@ describe("CheckpointDiffQuery.layer", () => {
         Layer.provideMerge(
           Layer.succeed(ProjectionSnapshotQuery.ProjectionSnapshotQuery, {
             getHandoffActivities: () => Effect.die("unused"),
+            getActiveThreadTitles: () => Effect.die("unused"),
+            getActiveThreadShells: () => Effect.die("unused"),
             getUserInputActivity: () => Effect.die("unused"),
             listActivitiesByKind: () => Effect.die("unused"),
             getCommandReadModel: () =>
