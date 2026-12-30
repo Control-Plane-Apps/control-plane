@@ -142,6 +142,30 @@ Run it on a quiet machine at normal priority: other work, or a wrapper that lowe
 inflates the times. The time to open the database, migrations included, is printed but not judged. To see what
 new migrations cost, generate the database from the previous release first.
 
+### Response time check
+
+This starts a built server on a made-up copy of a busy coordinator machine's data and measures whether the
+app feels instant: 95% of every kind of client request under 100 ms, and no main thread stall over 250 ms.
+
+```sh
+(cd apps/server && vp pack)
+node apps/server/scripts/instant-feel-bench.ts --dir ~/cp-instant-feel --runs 3 --output result.json
+```
+
+The first run writes 1.6 GB of data into `--dir` and keeps it. To compare commits, name the `dist/bin.mjs` of
+each built checkout: `--server main=PATH --server change=PATH`. They take turns on the same data and end in one
+table. Generate the data from the oldest commit, because an older server cannot open a database with newer
+migrations. Add `--cache cold` to start with
+the database out of memory, as after a restart (Linux only).
+
+To find what caused a stall, add `--profile`. It lists the source lines that had the CPU during each stall and
+saves the CPU profile beside the result. Profiling slows the server, so take the timings from runs without it.
+Measure on a quiet machine: each run prints how busy the machine was, and other work inflates every number. A
+stall whose CPU time is far below its length was mostly the machine's doing.
+
+Agents, linked machines and `gh` are local stand-ins and the server's clock starts at the time of the data, so
+nothing outside the machine is contacted.
+
 ### Unused code
 
 `vp run knip:check` checks unused files and dependencies across the repo, then

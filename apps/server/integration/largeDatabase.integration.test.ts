@@ -6,9 +6,15 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import { HostProcessPlatform } from "@cp/shared/hostProcess";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 
+import { OrchestrationEventStoreLive } from "../src/persistence/Layers/OrchestrationEventStore.ts";
+import { makeSqlitePersistenceLive } from "../src/persistence/Layers/Sqlite.ts";
+import { OrchestrationEventStore } from "../src/persistence/Services/OrchestrationEventStore.ts";
 import {
   dropFileCache,
   type FileCacheDrop,
@@ -145,6 +151,24 @@ const passing: StallReport = {
 };
 const failuresWith = (coldStart: Partial<StallReport["coldStart"]>) =>
   stallFailures({ ...passing, coldStart: { ...passing.coldStart, ...coldStart } }, limits);
+
+it.live("writes events a real server can read back", () =>
+  Effect.gen(function* () {
+    const directory = yield* temporaryDirectory;
+    const file = NodePath.join(directory, "state.sqlite");
+    const manifest = yield* generateFixture(file, "small", 1);
+    const events = yield* OrchestrationEventStore.pipe(
+      Effect.flatMap((store) => Stream.runCount(store.readAll())),
+      Effect.provide(
+        OrchestrationEventStoreLive.pipe(
+          Layer.provide(makeSqlitePersistenceLive(file)),
+          Layer.provide(NodeServices.layer),
+        ),
+      ),
+    );
+    expect(events).toBe(manifest.counts.orchestration_events);
+  }),
+);
 
 it("holds a cold startup lookup to the same limits", () => {
   expect(failuresWith({})).toEqual([]);

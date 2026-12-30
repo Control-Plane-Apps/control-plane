@@ -19,17 +19,19 @@ import * as SqlClient from "effect/unstable/sql/SqlClient";
 import * as NodeSqliteClient from "@cp/shared/nodeSqliteClient";
 
 import {
+  AGENT_FIRST_MESSAGE_PREFIX,
   AGENT_SEND_MESSAGE_PREFIX,
   agentDeliveryRetryId,
   agentDeliveryStartId,
   agentPushId,
+  agentSendId,
   agentStopId,
 } from "../src/orchestration/agentProtocol.ts";
 import { ORCHESTRATION_PROJECTOR_NAMES } from "../src/orchestration/Layers/ProjectionPipeline.ts";
 import { ATTACHMENT_CLEANUP_PROJECTOR_NAME } from "../src/persistence/DatabaseRetentionState.ts";
 import { runMigrations } from "../src/persistence/Migrations.ts";
 
-const FIXTURE_VERSION = 2;
+const FIXTURE_VERSION = 5;
 
 /** The fixture's present. Every row is older, and the check runs its clock from here. */
 export const FIXTURE_NOW_MS = Date.parse("2026-12-20T12:00:00.000Z");
@@ -48,6 +50,15 @@ export interface FixtureShape {
   readonly otherEvents: number;
   readonly otherEventBytes: number;
   readonly projects: number;
+  /** Days of history, 9 unless given. Retention keeps five. */
+  readonly historyDays?: number;
+  /** Gives the first Projects most of the coordinator events, so several threads are long. */
+  readonly unevenCoordinators?: boolean;
+  /**
+   * Adds standing managers. Most workers belong to one, and every request to a worker is an
+   * assignment with its receipts in the thread that made it.
+   */
+  readonly managedWork?: boolean;
 }
 
 export const FIXTURE_SHAPES = {
@@ -58,6 +69,7 @@ export const FIXTURE_SHAPES = {
     otherEvents: 4_000,
     otherEventBytes: 500,
     projects: 4,
+    managedWork: true,
   },
   // Nick's Mac Mini: 1.7 GB, one thread with 197,000 events and 468 MB of event JSON.
   mini: {
@@ -76,6 +88,19 @@ export const FIXTURE_SHAPES = {
     otherEvents: 555_000,
     otherEventBytes: 1_300,
     projects: 8,
+  },
+  // The coordinator machine the speed targets are set for: many Projects and threads, and little
+  // that retention still has to delete. instant-feel-bench.ts runs a real server on it.
+  coordinator: {
+    longThreadEvents: 210_000,
+    longThreadEventBytes: 850,
+    otherThreads: 800,
+    otherEvents: 430_000,
+    otherEventBytes: 460,
+    projects: 40,
+    historyDays: 5,
+    unevenCoordinators: true,
+    managedWork: true,
   },
 } as const satisfies Record<string, FixtureShape>;
 
@@ -112,6 +137,10 @@ export interface FixtureManifest {
   readonly longProjectId: string;
   readonly caseProjectId: string;
   readonly projectIds: ReadonlyArray<string>;
+  /** Standing managers. Empty unless the shape has managed work. */
+  readonly managerIds: ReadonlyArray<string>;
+  /** Workers settled before their last assignment was verified, one in most Projects. */
+  readonly unverifiedIds: ReadonlyArray<string>;
   readonly cases: ReadonlyArray<{
     readonly name: DeliveryCase;
     readonly threadId: string;
@@ -122,7 +151,7 @@ export interface FixtureManifest {
   readonly counts: Readonly<Record<string, number>>;
 }
 
-interface Random {
+export interface Random {
   readonly next: () => number;
   readonly int: (min: number, max: number) => number;
   readonly uuid: () => string;
@@ -132,7 +161,7 @@ interface Random {
 
 const SIZE_SPREAD = 1.1;
 
-function makeRandom(seed: number): Random {
+export function makeRandom(seed: number): Random {
   let state = seed >>> 0;
   // mulberry32
   const next = () => {
@@ -185,7 +214,43 @@ type TurnFate =
   /** One of the long thread's failed starts. */
   | { readonly kind: "failed"; readonly retried: boolean }
   | { readonly kind: "case"; readonly name: DeliveryCase }
+  | { readonly kind: "receipt"; readonly receipt: AssignmentReceipt }
   | { readonly kind: "boundary"; readonly type: string; readonly commandId: string };
+
+/** One line of an assignment's history, kept in the thread that assigned it. */
+export interface AssignmentReceipt {
+  readonly managerId: string;
+  readonly target: string;
+  readonly assignmentId: string;
+  readonly requestId: string;
+  readonly scopeVersion: number;
+  readonly revision: number;
+  readonly state: "accepted" | "working" | "verified";
+  readonly evidence: string;
+}
+
+/** Receipts say what was done and checked, so most are a paragraph long. */
+export const receiptEvidence = (random: Random) =>
+  "Synthetic evidence of where this request stands. "
+    .repeat(21)
+    .slice(0, random.int(100, 1_000))
+    .trim();
+
+/** The activity of a receipt, under the ID the server looks it up by. */
+export const receiptActivity = (receipt: AssignmentReceipt) => {
+  const { managerId, target, requestId, scopeVersion, revision, state } = receipt;
+  const key = [managerId, target, requestId, scopeVersion, revision];
+  return {
+    id: `cp-assignment-receipt:${JSON.stringify(key)}`,
+    kind: "agent.assignment.receipt",
+    tone: "info",
+    turnId: null,
+    payload: {
+      ...receipt,
+      reporter: state === "verified" ? managerId : target,
+    },
+  };
+};
 
 interface PlannedTurn {
   readonly at: number;
@@ -218,9 +283,25 @@ const agentSource = (threadId: string, replyTo?: string) => ({
   ...(replyTo === undefined ? {} : { replyTo }),
 });
 
+const ASSIGNMENT_CONTEXT = {
+  criteria: ["The synthetic change works on every surface", "Its focused tests pass"],
+  dependencies: [],
+  approvalRefs: [],
+  nextAction: "Make the synthetic change and report the result",
+};
+
+const projectShares = (count: number) =>
+  Array.from({ length: count }, (_, index) => 1 / (index + 1)).reduce(
+    (sum, share) => sum + share,
+    0,
+  );
+
 function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
   const random = makeRandom(seed);
-  const historyStart = FIXTURE_NOW_MS - HISTORY_DAYS * DAY;
+  const historyDays = shape.historyDays ?? HISTORY_DAYS;
+  const historyStart = FIXTURE_NOW_MS - historyDays * DAY;
+  // The second Project gets a share of 1, the third a half, the fourth a third.
+  const shareTotal = projectShares(shape.projects - 1);
   const projectIds = Array.from({ length: shape.projects }, () => random.uuid());
   const longProjectId = projectIds[0]!;
   const caseProjectId = projectIds[1]!;
@@ -234,11 +315,15 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
       id: own.uuid(),
       projectId,
       // Retention keeps five days, so part of every coordinator is due for deletion.
-      start: FIXTURE_NOW_MS - (isLong ? 6.5 : 8) * DAY,
+      start: FIXTURE_NOW_MS - Math.min(historyDays, isLong ? 6.5 : 8) * DAY,
       end: FIXTURE_NOW_MS - 10 * 60 * SECOND,
       events: isLong
         ? shape.longThreadEvents
-        : Math.round((shape.otherEvents * 0.25) / Math.max(1, shape.projects - 1)),
+        : Math.round(
+            shape.unevenCoordinators === true
+              ? (shape.otherEvents * 0.25) / index / shareTotal
+              : (shape.otherEvents * 0.25) / Math.max(1, shape.projects - 1),
+          ),
       eventBytes: isLong ? shape.longThreadEventBytes : shape.otherEventBytes,
       turns: [],
       state: "live",
@@ -253,51 +338,90 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
   const workerEvents = shape.otherEvents * 0.75;
   let owed: FixtureManifest["owed"] | null = null;
 
+  const managers: Array<PlannedThread> = [];
+  const unverified = new Map<string, string>();
+  const managerCount = shape.managedWork === true ? Math.round(shape.otherThreads * 0.06) : 0;
+
   const workers = weights.map((weight, index): PlannedThread => {
     const own = nextRandom();
     const caseName = caseNames[index];
     const isOwed = index === caseNames.length;
     const isFixed = caseName !== undefined || isOwed;
+    const isManager = !isFixed && index <= caseNames.length + managerCount;
+    const isManaged = !isFixed && shape.managedWork === true;
     // Cases sit in a thread of ordinary length. The rest follow the long tail.
     const events = Math.max(
       24,
       Math.round(
         isFixed ? workerEvents / shape.otherThreads : (workerEvents * weight) / weightTotal,
       ),
+      // Every result of its workers lands in a manager's thread, so none of them is short.
+      isManager ? Math.round((workerEvents / shape.otherThreads) * 2) : 0,
     );
     // Half of the workers belong to the long thread's Project.
     const projectIndex = isFixed ? 1 : own.next() < 0.5 ? 0 : own.int(1, shape.projects - 1);
     const coordinator = coordinators[projectIndex]!;
     const start = isFixed
       ? FIXTURE_NOW_MS - 3 * DAY
-      : historyStart + own.next() * (HISTORY_DAYS * DAY - 6 * HOUR);
-    const end = Math.min(
-      FIXTURE_NOW_MS - HOUR,
-      start + (isFixed ? 2.5 * DAY : (1 + own.next() * 30) * HOUR),
-    );
+      : isManager
+        ? historyStart
+        : historyStart + own.next() * (historyDays * DAY - 6 * HOUR);
+    const end = isManager
+      ? coordinator.end
+      : Math.min(
+          FIXTURE_NOW_MS - HOUR,
+          start + (isFixed ? 2.5 * DAY : (1 + own.next() * 30) * HOUR),
+        );
     const id = own.uuid();
     const roll = own.next();
-    const state = isFixed
-      ? "live"
-      : roll < 0.15
-        ? "deleted"
-        : roll < 0.35
-          ? "archived"
-          : roll < 0.8
-            ? "settled"
-            : "live";
+    const state =
+      isFixed || isManager
+        ? "live"
+        : roll < 0.15
+          ? "deleted"
+          : roll < 0.35
+            ? "archived"
+            : roll < 0.8
+              ? "settled"
+              : "live";
+
+    // Three workers in four have a manager. The coordinator runs the rest, and the managers.
+    const ownManagers =
+      isManaged && !isManager
+        ? managers.filter((manager) => manager.projectId === coordinator.projectId)
+        : [];
+    const owner =
+      ownManagers.length > 0 && own.next() < 0.75
+        ? ownManagers[own.int(0, ownManagers.length - 1)]!
+        : coordinator;
+    const requests: Array<{ readonly id: string; readonly at: number; readonly doneAt: number }> =
+      [];
 
     const turnCount = Math.max(2, Math.round(events / 60));
     const span = (end - start) / turnCount;
     const turns: Array<PlannedTurn> = [];
     for (let i = 0; i < turnCount; i += 1) {
       const at = start + i * span;
-      const messageId = own.uuid();
-      const isRequest = own.next() < 0.5 || (isOwed && i === 0);
+      const uuid = own.uuid();
+      const isRequest = own.next() < 0.5 || ((isOwed || isManaged) && i === 0);
+      const isFollowUp = requests.length > 0;
+      const messageId =
+        !isManaged || !isRequest
+          ? uuid
+          : isFollowUp
+            ? agentSendId(id, uuid)
+            : `${AGENT_FIRST_MESSAGE_PREFIX}${owner.id}:${uuid}`;
       turns.push({
         at,
         messageId,
-        source: isRequest ? agentSource(coordinator.id, coordinator.id) : null,
+        source: isRequest
+          ? {
+              ...agentSource(owner.id, owner.id),
+              ...(isManaged ? { assignmentVersion: 1 } : {}),
+              ...(isManaged && isFollowUp ? { assignmentFollowUp: true } : {}),
+              ...(isManaged && !isFollowUp ? { assignmentContext: ASSIGNMENT_CONTEXT } : {}),
+            }
+          : null,
         fate: { kind: "completed" },
       });
       if (!isRequest) continue;
@@ -306,22 +430,59 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
         continue;
       }
       const deliveredAt = at + span + own.int(2, 60) * SECOND;
-      if (deliveredAt < coordinator.end - HOUR && deliveredAt > coordinator.start) {
-        coordinator.turns.push({
+      if (isManaged) requests.push({ id: messageId, at, doneAt: deliveredAt });
+      if (deliveredAt < owner.end - HOUR && deliveredAt > owner.start) {
+        owner.turns.push({
           at: deliveredAt,
           messageId: agentPushId(id, messageId),
           source: agentSource(id),
           fate: { kind: "completed" },
         });
       } else {
-        // Delivered outside the coordinator's kept history. Only the receipt is left.
-        coordinator.turns.push({
-          at: Math.max(coordinator.start, Math.min(deliveredAt, coordinator.end)),
+        // Delivered outside its owner's kept history. Only the receipt is left.
+        owner.turns.push({
+          at: Math.max(owner.start, Math.min(deliveredAt, owner.end)),
           messageId: agentPushId(id, messageId),
           source: null,
           fate: { kind: "boundary", type: "receipt-only", commandId: agentPushId(id, messageId) },
         });
       }
+    }
+    const isUnverified = state === "settled" && isManaged && !unverified.has(coordinator.projectId);
+    if (isUnverified) unverified.set(coordinator.projectId, id);
+    for (const [index, request] of requests.entries()) {
+      const isOpen = (state === "live" || isUnverified) && index === requests.length - 1;
+      const report = (at: number, revision: number, state: AssignmentReceipt["state"]) =>
+        owner.turns.push({
+          at: Math.max(owner.start, at),
+          messageId: "",
+          source: null,
+          fate: {
+            kind: "receipt",
+            receipt: {
+              managerId: owner.id,
+              target: id,
+              assignmentId: requests[0]!.id,
+              requestId: request.id,
+              scopeVersion: index + 1,
+              revision,
+              state,
+              evidence: receiptEvidence(own),
+            },
+          },
+        });
+      report(request.at + 5 * SECOND, 0, "accepted");
+      // Open work reported minutes ago, so a server that starts now has nobody to chase.
+      if (isOpen) {
+        report(FIXTURE_NOW_MS - own.int(60, 540) * SECOND, 1, "working");
+        continue;
+      }
+      const updates = own.int(0, 5);
+      for (let update = 1; update <= updates; update += 1) {
+        const share = update / (updates + 1);
+        report(request.at + share * (request.doneAt - request.at), update, "working");
+      }
+      report(request.doneAt + 30 * SECOND, updates + 1, "verified");
     }
     if (caseName !== undefined) {
       const worker = own.uuid();
@@ -337,7 +498,7 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
       });
       cases.push({ name: caseName, threadId: id, messageId });
     }
-    return {
+    const thread: PlannedThread = {
       id,
       projectId: projectIds[projectIndex]!,
       start,
@@ -348,6 +509,8 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
       state,
       random: own,
     };
+    if (isManager) managers.push(thread);
+    return thread;
   });
 
   for (const [index, coordinator] of coordinators.entries()) {
@@ -378,6 +541,8 @@ function planFixture(size: string, shape: FixtureShape, seed: number): Plan {
       longProjectId,
       caseProjectId,
       projectIds,
+      managerIds: managers.map((manager) => manager.id),
+      unverifiedIds: [...unverified.values()],
       cases,
       owed,
     },
@@ -482,13 +647,17 @@ function makeWriter(db: NodeSqlite.DatabaseSync, random: Random) {
     activity: (
       threadId: string,
       at: number,
-      input: { kind: string; tone: string; turnId: string | null; payload: unknown },
+      input: { id?: string; kind: string; tone: string; turnId: string | null; payload: unknown },
     ) => {
-      const id = random.uuid();
+      const id = input.id ?? random.uuid();
       const summary = "Synthetic activity";
-      const sequence = event(threadId, at, "thread.activity-appended", {
-        activity: { id, ...input, summary, createdAt: iso(at) },
-      });
+      const sequence = event(
+        threadId,
+        at,
+        "thread.activity-appended",
+        { activity: { ...input, id, summary, createdAt: iso(at) } },
+        input.id,
+      );
       insertActivity.run(
         id,
         threadId,
@@ -554,6 +723,20 @@ const turnStart = (messageId: string, at: number) => ({
   createdAt: iso(at),
 });
 
+const sessionState = (
+  threadId: string,
+  status: "running" | "ready",
+  activeTurnId: string | null,
+  at: number,
+) => ({
+  threadId,
+  status,
+  providerName: "synthetic",
+  activeTurnId,
+  lastError: null,
+  updatedAt: iso(at),
+});
+
 /** Everything one thread writes, in time order. */
 function* threadSteps(
   thread: PlannedThread,
@@ -566,6 +749,9 @@ function* threadSteps(
       w.event(id, thread.start, "thread.created", {
         projectId: thread.projectId,
         title: "Synthetic thread",
+        modelSelection: { instanceId: "synthetic", model: "synthetic" },
+        branch: null,
+        worktreePath: null,
         createdAt: iso(thread.start),
         updatedAt: iso(thread.start),
       }),
@@ -622,7 +808,7 @@ function* completedTurn(
         isDelivery ? agentDeliveryStartId(turn.messageId) : `server:${random.uuid()}`,
       );
       w.event(id, turn.at, "thread.session-set", {
-        session: { threadId: id, status: "running", activeTurnId: turnId, updatedAt: iso(turn.at) },
+        session: sessionState(id, "running", turnId, turn.at),
       });
     },
   };
@@ -672,7 +858,7 @@ function* completedTurn(
         source: null,
       });
       w.event(id, end, "thread.session-set", {
-        session: { threadId: id, status: "ready", activeTurnId: null, updatedAt: iso(end) },
+        session: sessionState(id, "ready", null, end),
       });
       w.turn(id, turnId, turn.messageId, turn.at, end);
     },
@@ -685,10 +871,23 @@ function writeSpecialTurn(w: Writer, thread: PlannedThread, turn: PlannedTurn) {
   let at = turn.at;
   const tick = () => (at += random.int(1, 20) * 100);
   const boundary = (type: string, commandId = `client:${random.uuid()}`) =>
-    w.event(id, tick(), type, { createdAt: iso(at) }, commandId);
+    w.event(
+      id,
+      tick(),
+      type,
+      type === "thread.settled"
+        ? { settledAt: iso(at), updatedAt: iso(at) }
+        : { createdAt: iso(at) },
+      commandId,
+    );
   if (fate.kind === "boundary") {
     if (fate.type === "receipt-only") w.receipt(fate.commandId, id, at, 0);
     else boundary(fate.type, `client:${fate.commandId}`);
+    return;
+  }
+
+  if (fate.kind === "receipt") {
+    w.activity(id, at, receiptActivity(fate.receipt));
     return;
   }
 

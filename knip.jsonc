@@ -24,6 +24,9 @@
         "scripts/cli.ts",
         "scripts/evaluate-thread-titles.ts",
         "scripts/large-database-check.ts",
+        "scripts/instant-feel-bench.ts",
+        // Started as processes of their own by the script above.
+        "integration/instantFeel/{serverPreload,stubAgent,stubMachines}.ts",
         "src/provider/testFixtures/*.mjs",
       ],
       // Keep the transitive Effect runtime pinned for standalone npm installs.
