@@ -5,12 +5,15 @@ import { afterEach, assert, it, vi } from "@effect/vitest";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scheduler from "effect/Scheduler";
@@ -70,7 +73,15 @@ const setup = Effect.gen(function* () {
 const mutableFs = NodeModule.createRequire(import.meta.url)("node:fs") as typeof NodeFS;
 
 /** Replaces a node:fs function for named imports as well, until the test ends. */
-const replaceFs = <K extends "readFileSync" | "writeFileSync" | "renameSync">(
+const replaceFs = <
+  K extends
+    | "readFileSync"
+    | "writeFileSync"
+    | "renameSync"
+    | "readdirSync"
+    | "lstatSync"
+    | "rmSync",
+>(
   name: K,
   implementation: (original: (typeof NodeFS)[K]) => (typeof NodeFS)[K],
 ) => {
@@ -434,6 +445,203 @@ it.layer(NodeServices.layer)("RemoteAgentStore saves", (it) => {
         assert.deepEqual(yield* store.list, model);
         if (step > 20) assert.strictEqual(contents(), encodeWhole({ version: 1, agents: model }));
       }
+    }),
+  );
+});
+
+const LEFTOVER = "remote-agents.json.4242.1766664000000.tmp";
+const cleanupFailed = /could not remove leftover/;
+/** Starts a store and returns it with the cleanup warnings it logged. */
+const startWithWarnings = <A, E, R>(start: Effect.Effect<A, E, R>) => {
+  const warnings: string[] = [];
+  const logger = Logger.make(({ message }) => {
+    const parts = Array.isArray(message) ? message : [message];
+    if (cleanupFailed.test(String(parts[0]))) warnings.push(String(parts[1]?.path));
+  });
+  return start.pipe(
+    Effect.map((started) => ({ started, warnings })),
+    Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+  );
+};
+
+/** A second server whose database is open, ready to start its store without any async work. */
+const secondServer = Effect.fn(function* (baseDir: string) {
+  const config = ServerConfig.layerTest(process.cwd(), baseDir);
+  const context = yield* Layer.build(layerConfig.pipe(Layer.provideMerge(config)));
+  // Give up on a held write lock at once. The tests hold it until the start returns.
+  yield* Context.get(context, SqlClient.SqlClient)`PRAGMA busy_timeout = 0`;
+  return startWithWarnings(Layer.build(RemoteAgentStoreLive).pipe(Effect.provideContext(context)));
+});
+
+it.layer(NodeServices.layer)("RemoteAgentStore leftovers", (it) => {
+  it.effect("removes leftover temp files at start and nothing else", () =>
+    Effect.gen(function* () {
+      const { file, stateDir, open, contents, seed } = yield* setup;
+      seed([record("a")]);
+      const saved = contents();
+      const second = "remote-agents.json.7.1.tmp";
+      for (const name of [LEFTOVER, second]) NodeFS.writeFileSync(`${stateDir}/${name}`, "{");
+      const lookAlikes = [
+        "remote-agents.json.unreadable",
+        "remote-agents.json.tmp",
+        "remote-agents.json.42.tmp",
+        "remote-agents.json.42.x1.tmp",
+        "remote-agents.json.-42.1.tmp",
+        "remote-agents.json.42.1.2.tmp",
+        "remote-agents.json.42.1.tmp.unreadable",
+        "remote-agents.json.42.1.copy.tmp",
+        "remote-agentsXjson.42.1.tmp",
+        "old-remote-agents.json.42.1.tmp",
+        "other.json.42.1.tmp",
+      ];
+      for (const name of lookAlikes) NodeFS.writeFileSync(`${stateDir}/${name}`, name);
+      const folder = `${file}.42.2.tmp`;
+      NodeFS.mkdirSync(folder);
+      NodeFS.writeFileSync(`${folder}/${LEFTOVER}`, "inside");
+      const target = `${stateDir}/link-target`;
+      NodeFS.writeFileSync(target, "target");
+      NodeFS.symlinkSync(target, `${file}.42.3.tmp`);
+      NodeFS.symlinkSync(`${stateDir}/missing`, `${file}.42.4.tmp`);
+
+      const { started, warnings } = yield* startWithWarnings(open);
+      const names = NodeFS.readdirSync(stateDir);
+      assert.notInclude(names, LEFTOVER);
+      assert.notInclude(names, second);
+      for (const name of lookAlikes)
+        assert.strictEqual(NodeFS.readFileSync(`${stateDir}/${name}`, "utf8"), name);
+      assert.strictEqual(NodeFS.readFileSync(`${folder}/${LEFTOVER}`, "utf8"), "inside");
+      assert.strictEqual(NodeFS.readFileSync(target, "utf8"), "target");
+      assert.isTrue(NodeFS.lstatSync(`${file}.42.3.tmp`).isSymbolicLink());
+      assert.isTrue(NodeFS.lstatSync(`${file}.42.4.tmp`).isSymbolicLink());
+      assert.strictEqual(contents(), saved);
+      assert.deepEqual(warnings, []);
+      assert.strictEqual((yield* started.store.list).length, 1);
+    }),
+  );
+
+  it.effect("keeps the temp file of a server that is in the middle of a save", () =>
+    Effect.gen(function* () {
+      const { baseDir, file, stateDir, open, contents } = yield* setup;
+      const first = yield* open;
+      yield* first.store.put(record("a", { title: "Before" }));
+      const start = yield* secondServer(baseDir);
+      const temps = () => NodeFS.readdirSync(stateDir).filter((name) => name.endsWith(".tmp"));
+
+      // The second server pauses at its first operation. The first server's save then runs the
+      // whole start between writing its temp file and moving it into place.
+      const steps: (() => void)[] = [];
+      let paused = false;
+      const pauseAtStart: Scheduler.Scheduler = {
+        executionMode: "async",
+        shouldYield: () => !paused && (paused = true),
+        makeDispatcher: () => ({ scheduleTask: (task) => void steps.push(task), flush: () => {} }),
+      };
+      const starting = yield* start.pipe(
+        Effect.provideService(Scheduler.Scheduler, pauseAtStart),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      assert.isTrue(paused);
+      assert.isUndefined(starting.pollUnsafe());
+
+      const saves: { before: string[]; after: string[]; started: boolean }[] = [];
+      replaceFs("renameSync", (original) => (from, to) => {
+        if (to === file) {
+          const before = temps();
+          while (steps.length > 0) steps.shift()!();
+          saves.push({ before, after: temps(), started: starting.pollUnsafe() !== undefined });
+        }
+        original(from, to);
+      });
+      yield* first.store.update("a", (agent) => ({ ...agent, title: "After" }));
+      const temp = `remote-agents.json.${process.pid}.${NOW}.tmp`;
+      assert.deepEqual(saves, [{ before: [temp], after: [temp], started: true }]);
+      assert.deepEqual((yield* Fiber.join(starting)).warnings, [stateDir]);
+      assert.strictEqual(decodeWhole(contents()).agents[0]!.title, "After");
+      assert.deepEqual(temps(), []);
+    }),
+  );
+
+  it.effect("starts and removes the others when one leftover cannot be deleted", () =>
+    Effect.gen(function* () {
+      const { file, stateDir, open } = yield* setup;
+      const stuck = `${file}.1.1.tmp`;
+      for (const path of [stuck, `${stateDir}/${LEFTOVER}`]) NodeFS.writeFileSync(path, "{");
+      replaceFs("rmSync", (original) => (path, options) => {
+        if (path === stuck) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+        original(path, options);
+      });
+      const { started, warnings } = yield* startWithWarnings(open);
+      assert.deepEqual(warnings, [stuck]);
+      assert.isTrue(NodeFS.existsSync(stuck));
+      assert.isFalse(NodeFS.existsSync(`${stateDir}/${LEFTOVER}`));
+      yield* started.store.put(record("a"));
+      assert.strictEqual((yield* started.store.list).length, 1);
+    }),
+  );
+
+  it.effect("starts when the cleanup cannot commit", () =>
+    Effect.gen(function* () {
+      const { baseDir, stateDir } = yield* setup;
+      const start = yield* secondServer(baseDir);
+      NodeFS.writeFileSync(`${stateDir}/${LEFTOVER}`, "{");
+      let failures = 0;
+      const run = NodeSqlite.StatementSync.prototype.run;
+      vi.spyOn(NodeSqlite.StatementSync.prototype, "run").mockImplementation(function (
+        this: NodeSqlite.StatementSync,
+        ...params: unknown[]
+      ) {
+        if (this.sourceSQL === "COMMIT" && failures++ === 0) throw new Error("disk I/O error");
+        return Reflect.apply(run, this, params);
+      } as never);
+      const { warnings } = yield* start;
+      assert.strictEqual(failures, 1);
+      assert.deepEqual(warnings, [stateDir]);
+    }),
+  );
+
+  it.effect("starts when the folder cannot be listed", () =>
+    Effect.gen(function* () {
+      const { stateDir, open } = yield* setup;
+      replaceFs(
+        "readdirSync",
+        (original) =>
+          ((...args: Parameters<typeof original>) => {
+            if (args[0] === stateDir) throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+            return original(...args);
+          }) as typeof original,
+      );
+      const { started, warnings } = yield* startWithWarnings(open);
+      assert.deepEqual(warnings, [stateDir]);
+      yield* started.store.put(record("a"));
+      assert.strictEqual((yield* started.store.list).length, 1);
+    }),
+  );
+
+  it.effect("only lists the folder when there is nothing to remove", () =>
+    Effect.gen(function* () {
+      const { baseDir, file, stateDir, open, seed } = yield* setup;
+      seed([record("a")]);
+      const first = yield* open;
+      const start = yield* secondServer(baseDir);
+      const calls: string[] = [];
+      for (const name of ["readdirSync", "lstatSync", "readFileSync", "rmSync"] as const)
+        replaceFs(
+          name,
+          (original) =>
+            ((...args: unknown[]) => {
+              if (String(args[0]).startsWith(stateDir)) calls.push(`${name} ${args[0]}`);
+              return (original as (...args: unknown[]) => unknown)(...args);
+            }) as never,
+        );
+      // Another server holds the write lock, so needing it here would fail and be logged.
+      const { warnings } = yield* first.sql.withTransaction(
+        first.sql`UPDATE project_move_fences SET move_id=move_id WHERE 0`.pipe(
+          Effect.andThen(start),
+        ),
+      );
+      assert.deepEqual(warnings, []);
+      assert.deepEqual(calls, [`readdirSync ${stateDir}`]);
+      assert.isTrue(NodeFS.existsSync(file));
     }),
   );
 });
