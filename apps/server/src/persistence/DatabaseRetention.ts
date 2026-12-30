@@ -1511,12 +1511,16 @@ const make = Effect.gen(function* () {
     deleteInSteps(sequences, (step) =>
       sql.withTransaction(
         Effect.gen(function* () {
-          const deleted = yield* sql<{ readonly sequence: number }>`
-            DELETE FROM orchestration_events
-            WHERE sequence IN ${sql.in(step)} AND ${due}
-            RETURNING sequence
-          `;
-          yield* advanceWatermarkTx(Math.max(0, ...deleted.map((row) => row.sequence)), nowIso);
+          // One row per statement and no RETURNING. Otherwise SQLite, inside a transaction, saves
+          // what a statement changes in a temporary file once that is over 64 KB, and creating
+          // the file can block the server for a second when the disk is busy.
+          const deleted: Array<number> = [];
+          for (const sequence of step) {
+            yield* sql`DELETE FROM orchestration_events WHERE sequence = ${sequence} AND ${due}`;
+            const [changed] = yield* sql<{ readonly rows: number }>`SELECT changes() AS rows`;
+            if (changed?.rows === 1) deleted.push(sequence);
+          }
+          yield* advanceWatermarkTx(Math.max(0, ...deleted), nowIso);
           return deleted;
         }),
       ),
