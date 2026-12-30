@@ -91,6 +91,7 @@ import {
   assignedStartRefusal,
   isThreadBusy,
   judgeRequest,
+  latestMessageRan,
   UNRECORDED_START_FAILURE_MS,
   UNRECORDED_START_LIMIT_MS,
   remotePhase,
@@ -2110,11 +2111,35 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         verdict.startFailure &&
         !request?.suppressed &&
         !request?.noResult;
+      // Older peers can restart ready with only the manager message persisted.
+      // Its presence rules out resending, but does not prove a provider turn.
+      const unresolved =
+        verdict?.kind === "waiting" &&
+        record.manager &&
+        request &&
+        isRemotePeerRequestId(request.messageId) &&
+        !request.startWarningSent &&
+        !request.suppressed &&
+        !request.noResult &&
+        !request.quarantined &&
+        !request.answers?.length &&
+        !request.answeredPeerMessageId &&
+        !thread.hasPendingApprovals &&
+        !thread.hasPendingUserInput &&
+        !thread.session?.activeTurnId &&
+        (thread.session?.status === "ready" || thread.session?.status === "idle") &&
+        thread.latestTurn?.state !== "running" &&
+        (thread.latestTurn?.turnId ?? null) === request.baselineTurnId &&
+        !latestMessageRan(thread);
       const startWait = startWaits.get(record.threadId);
-      if (!unstarted || !request) startWaits.delete(record.threadId);
+      if ((!unstarted && !unresolved) || !request) startWaits.delete(record.threadId);
       else if (startWait?.messageId !== request.messageId)
         startWaits.set(record.threadId, { messageId: request.messageId, first: now, since: now });
       else startWait.since ??= now;
+      const wait = startWaits.get(record.threadId);
+      const expired =
+        now - (wait?.since ?? now) >= UNRECORDED_START_FAILURE_MS ||
+        now - (wait?.first ?? now) >= UNRECORDED_START_LIMIT_MS;
       // The shell just answered, so the machine is reachable. A reply that cannot
       // be verified yet stays in flight and is reported to the recipient by
       // finishRequest; it must not read as "stale", which every client shows as Offline.
@@ -2147,7 +2172,7 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
         !thread.session?.activeTurnId &&
         thread.session?.status !== "running" &&
         (thread.latestTurn?.turnId ?? null) === request.baselineTurnId;
-      if (verdict?.kind === "done" || probe) {
+      if (verdict?.kind === "done" || probe || (unresolved && expired)) {
         const deferredDelivery = yield* withRemoteAgentLock(
           record.threadId,
           Effect.gen(function* () {
@@ -2168,10 +2193,6 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
               (!verdict.startFailure || current.inFlight.suppressed || current.inFlight.noResult)
             )
               return yield* finishRequest(current, thread, verdict);
-            const wait = startWaits.get(current.threadId);
-            const expired =
-              now - (wait?.since ?? now) >= UNRECORDED_START_FAILURE_MS ||
-              now - (wait?.first ?? now) >= UNRECORDED_START_LIMIT_MS;
             const detail = Option.getOrNull(
               yield* machines
                 .thread(current.machineId, current.threadId, 2)
@@ -2182,6 +2203,60 @@ export const makeRemoteAgentBridge = Effect.gen(function* () {
             if (own && (own.state !== "error" || !unstarted)) return;
             const refusal = detail && !own && assignedStartRefusal(current, detail.thread);
             if (!refusal) {
+              if (unresolved && expired && detail) {
+                const fresh = detail.thread;
+                const original = fresh.messages.at(-1);
+                if (
+                  fresh.id !== thread.id ||
+                  fresh.projectId !== thread.projectId ||
+                  fresh.createdAt !== thread.createdAt ||
+                  fresh.archivedAt ||
+                  fresh.deletedAt ||
+                  fresh.updatedAt !== thread.updatedAt ||
+                  fresh.session?.activeTurnId ||
+                  fresh.session?.status !== thread.session?.status ||
+                  (fresh.latestTurn?.turnId ?? null) !== request.baselineTurnId ||
+                  fresh.latestTurn?.state === "running" ||
+                  original?.id !== request.messageId ||
+                  original.role !== "user" ||
+                  original.turnId != null ||
+                  current.inFlight.startWarningSent ||
+                  current.inFlight.suppressed ||
+                  current.inFlight.noResult ||
+                  current.inFlight.answers?.length ||
+                  current.inFlight.answeredPeerMessageId
+                )
+                  return;
+                const recipient = yield* resolveRecipient(current, request.replyTo, true);
+                if (!recipient) return;
+                const id = `cp-start-unconfirmed:${request.messageId}`;
+                const createdAt = yield* nowIso;
+                yield* engine.dispatch({
+                  type: "thread.activity.append",
+                  commandId: CommandId.make(id),
+                  threadId: recipient.target,
+                  activity: {
+                    id: EventId.make(id),
+                    tone: "error",
+                    kind: "agent-send.unconfirmed",
+                    summary: `Could not confirm that ${current.title} started your message`,
+                    payload: {
+                      detail: `${current.machineLabel} stored your message but has not confirmed a turn. Check the thread before sending it again.`,
+                      agentThreadId: current.threadId,
+                      messageId: request.messageId,
+                    },
+                    turnId: null,
+                    createdAt,
+                  },
+                  createdAt,
+                });
+                yield* update(current, (latest) =>
+                  latest.inFlight?.messageId === request.messageId && !latest.stoppingAt
+                    ? { ...latest, inFlight: { ...latest.inFlight, startWarningSent: true } }
+                    : latest,
+                );
+                return;
+              }
               if (verdict?.kind !== "done") return;
               const recorded =
                 sessionHalt(thread) === "stopped" ||

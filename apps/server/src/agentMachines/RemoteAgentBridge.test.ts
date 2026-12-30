@@ -123,6 +123,7 @@ const completedTurn = (turnId = "turn-1") => ({
 });
 
 interface HarnessOptions {
+  readonly projectRequiredModel?: boolean;
   readonly startError?: () => PeerError | undefined;
   /** Runs before the machine takes a command. A failure means it never answered. */
   readonly beforeDispatch?: (command: PeerCommand) => Effect.Effect<void, PeerError>;
@@ -149,7 +150,7 @@ interface HarnessOptions {
 }
 
 const harness = (options: HarnessOptions = {}) => {
-  const peer = makeFakePeer();
+  const peer = makeFakePeer({ projectRequiredModel: options.projectRequiredModel ?? false });
   const detail = {
     failing: false,
     missing: false,
@@ -360,7 +361,7 @@ const seed = (
     role: string;
     text: string;
     streaming?: boolean;
-    turnId?: string;
+    turnId?: string | null;
   }> = [],
 ) =>
   Effect.gen(function* () {
@@ -2433,6 +2434,166 @@ describe("RemoteAgentBridge delivery", () => {
       updatedAt: TEST_NOW,
     },
   });
+  for (const requiredModel of [undefined, "gpt-6"] as const) {
+    it.effect(
+      `routes a result after the warning and two restarts (${requiredModel ?? "default"})`,
+      () =>
+        Effect.gen(function* () {
+          const h = harness({ projectRequiredModel: true });
+          const messageId = "cp-remote-send:remote-1:peer:case176";
+          const id = `cp-start-unconfirmed:${messageId}`;
+          const prior = completedTurn();
+          const original = { id: messageId, role: "user", text: "Do this.", turnId: null };
+          const queued = {
+            messageId: "cp-remote-send:remote-1:q1",
+            text: "Then annual.",
+            replyTo: "coordinator",
+            queuedAt: TEST_NOW,
+          };
+          const ready = {
+            latestTurn: prior,
+            session: { ...cutOffSession("ready").session, lastError: null },
+            latestUserMessageAt: "1970-01-01T00:00:01.000Z",
+          };
+          const codec = Schema.fromJsonString(RemoteAgentRecord);
+          let record = makeRecord({
+            manager: true,
+            ...(requiredModel ? { requiredModel } : {}),
+            inFlight: request({ messageId, baselineTurnId: prior.turnId }),
+            queuedSends: [queued],
+          });
+          // Each run builds a fresh bridge and store from the persisted registry.
+          for (const boot of [0, 1, 2]) {
+            record = yield* h.run(
+              Effect.gen(function* () {
+                const bridge = yield* RemoteAgentBridge;
+                const store = yield* RemoteAgentStore;
+                yield* seed(h, record, ready, [original]);
+                yield* bridge.pollOnce;
+                if (boot === 0)
+                  expect(h.appended.filter((c) => c.commandId === CommandId.make(id))).toHaveLength(
+                    0,
+                  );
+                yield* TestClock.adjust(UNRECORDED_START_FAILURE_MS);
+                yield* bridge.pollOnce;
+                yield* bridge.pollOnce;
+                const warnings = h.appended.filter(
+                  (c) => c.type === "thread.activity.append" && c.activity.tone === "error",
+                );
+                expect(warnings).toHaveLength(1);
+                expect(warnings[0]).toMatchObject({
+                  type: "thread.activity.append",
+                  commandId: id,
+                  threadId: COORDINATOR,
+                  activity: { id, kind: "agent-send.unconfirmed", payload: { messageId } },
+                });
+                expect(h.peer.commands).toHaveLength(0);
+                expect(h.pushes()).toHaveLength(0);
+                const saved = Option.getOrThrow(yield* store.get("remote-1"));
+                expect(saved.inFlight).toMatchObject({
+                  startWarningSent: true,
+                  messageId,
+                  replyTo: COORDINATOR,
+                  baselineTurnId: prior.turnId,
+                });
+                expect(saved.queuedSends).toEqual([queued]);
+                expect(saved.failedStartRequestId).toBeUndefined();
+                if (boot === 2) {
+                  const turn = completedTurn("fresh");
+                  h.peer.threads.set(
+                    "remote-1",
+                    makePeerThread("remote-1", { ...ready, latestTurn: turn }),
+                  );
+                  h.peer.details.set("remote-1", {
+                    messages: [original, { ...finishedMessages[1], turnId: turn.turnId }] as never,
+                  });
+                  yield* bridge.pollOnce;
+                  expect(h.pushes()).toHaveLength(1);
+                  expect(h.pushes()[0]?.threadId).toBe(COORDINATOR);
+                  expect(h.pushes()[0]?.message.text).toContain("Plan B wins.");
+                  expect(h.peer.commands).toHaveLength(0);
+                  yield* bridge.pollOnce;
+                  yield* bridge.pollOnce;
+                  expect(h.pushes()).toHaveLength(1);
+                  expect(h.peer.commands).toMatchObject([
+                    { type: "thread.turn.start", message: { messageId: queued.messageId } },
+                  ]);
+                }
+                return yield* Schema.decodeEffect(codec)(yield* Schema.encodeEffect(codec)(saved));
+              }),
+            );
+          }
+        }),
+    );
+    for (const start of ["late", "healthy", "receipt"] as const) {
+      it.effect(
+        `checks a stored manager message after restart (${requiredModel ?? "default"}, ${start} start)`,
+        () =>
+          Effect.gen(function* () {
+            const h = harness();
+            yield* h.run(
+              Effect.gen(function* () {
+                const bridge = yield* RemoteAgentBridge;
+                const prior = completedTurn();
+                const messageId = "cp-remote-send:remote-1:peer:case176";
+                const original = { id: messageId, role: "user", text: "Do this.", turnId: null };
+                const ready = {
+                  latestTurn: prior,
+                  session: { ...cutOffSession("ready").session, lastError: null },
+                  latestUserMessageAt: "1970-01-01T00:00:01.000Z",
+                };
+                yield* seed(
+                  h,
+                  {
+                    manager: true,
+                    ...(requiredModel ? { requiredModel } : {}),
+                    inFlight: request({ messageId, baselineTurnId: prior.turnId }),
+                  },
+                  ready,
+                  [original],
+                );
+                const notices = () =>
+                  h.appended.filter(
+                    (c) => c.type === "thread.activity.append" && c.activity.tone === "error",
+                  );
+                if (start !== "healthy") {
+                  yield* bridge.pollOnce;
+                  expect(notices()).toHaveLength(0);
+                  yield* TestClock.adjust(UNRECORDED_START_FAILURE_MS);
+                }
+                if (start === "receipt") {
+                  h.detail.agentTurns = [
+                    {
+                      requestId: MessageId.make(messageId),
+                      turnId: TurnId.make("joined"),
+                      state: "completed",
+                    },
+                  ];
+                } else {
+                  const turn = completedTurn("fresh");
+                  h.peer.threads.set(
+                    "remote-1",
+                    makePeerThread("remote-1", { ...ready, latestTurn: turn }),
+                  );
+                  h.peer.details.set("remote-1", {
+                    messages: [original, { ...finishedMessages[1], turnId: turn.turnId }] as never,
+                  });
+                }
+                yield* bridge.pollOnce;
+                yield* bridge.pollOnce;
+                expect(h.peer.commands).toHaveLength(0);
+                expect(notices()).toHaveLength(0);
+                if (start !== "receipt") {
+                  expect(h.pushes()).toHaveLength(1);
+                  expect(h.pushes()[0]?.message.text).toContain("Plan B wins.");
+                }
+              }),
+            );
+          }),
+      );
+    }
+  }
+
   const cutOffTurn = { ...completedTurn(), state: "error" as const };
 
   it.effect(

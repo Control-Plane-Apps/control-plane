@@ -21,6 +21,8 @@ export const RemoteAgentRequest = Schema.Struct({
   sentAt: Schema.String,
   /** Latest message from this worker that its manager answered during this request. */
   answeredPeerMessageId: Schema.optionalKey(Schema.String),
+  /** The sender was warned about an unconfirmed start. Keep routing any late result. */
+  startWarningSent: Schema.optionalKey(Schema.Literal(true)),
   quarantined: Schema.optionalKey(Schema.Literal(true)),
   answers: Schema.optionalKey(
     Schema.Array(
