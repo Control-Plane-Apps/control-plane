@@ -263,6 +263,27 @@ export interface ProjectionSnapshotQueryShape {
     handoff?: HandoffReadScope,
   ) => Effect.Effect<Option.Option<OrchestrationThreadShell>, ProjectionRepositoryError>;
 
+  /**
+   * The unarchived threads of one project, by title only, in shell snapshot order.
+   * Use it to find which threads a title names before reading their shells.
+   */
+  readonly getActiveThreadTitles: (
+    projectId: ProjectId,
+  ) => Effect.Effect<
+    ReadonlyArray<Pick<OrchestrationThreadShell, "id" | "projectId" | "title">>,
+    ProjectionRepositoryError
+  >;
+
+  /**
+   * The unarchived threads of one project, as `getShellSnapshot` lists them and in its
+   * order, without reading other projects. `withoutSettled` skips threads with a `settledAt`.
+   */
+  readonly getActiveThreadShells: (input: {
+    readonly projectId: ProjectId;
+    readonly threadIds?: ReadonlyArray<ThreadId>;
+    readonly withoutSettled?: boolean;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationThreadShell>, ProjectionRepositoryError>;
+
   /** Read the active thread and session facts used to ingest provider events. */
   readonly getThreadRuntimeContext: (
     threadId: ThreadId,
@@ -303,9 +324,11 @@ export interface ProjectionSnapshotQueryShape {
    * exactly matches the state reflected in `thread` (no interleaving projector
    * update between the two reads).
    *
-   * When `window` is provided, the thread's messages, activities, proposed
-   * plans, and checkpoints are bounded to a page of recent turns and the
-   * response carries `page` metadata (see `OrchestrationThreadDetailWindow`).
+   * When `window` is provided, the thread's messages and activities are
+   * bounded to a page of recent turns and the response carries `page` metadata
+   * (see `OrchestrationThreadDetailWindow`). The first page still has every
+   * proposed plan and checkpoint of the thread. A page behind a cursor has only
+   * those of its own turns.
    * Without a window the full thread is returned with no `page` field —
    * pagination is strictly opt-in.
    *

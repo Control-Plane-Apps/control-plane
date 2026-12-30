@@ -135,6 +135,7 @@ import {
   type ProviderCommandReactorShape,
 } from "../Services/ProviderCommandReactor.ts";
 import { forkParked, ServerActivation } from "../../serverActivation.ts";
+import { markAccepted, markHandedOver, removeWaitingStart } from "../waitingStarts.ts";
 import {
   formatThreadTitleContext,
   type ThreadTitleMessage,
@@ -148,6 +149,7 @@ import {
   MANAGER_PHASE_PREFIX,
   agentPushId,
   agentStopId,
+  REQUEST_JOINED_KIND,
 } from "../agentProtocol.ts";
 import { openStatusesForAgent } from "../statusFreshness.ts";
 import { AGENT_PEER_FYI_KIND, peerFyiDigest } from "../agentPeers.ts";
@@ -155,6 +157,7 @@ import {
   resolveSourceControlWriterModelSelection,
   ServerSettingsService,
 } from "../../serverSettings.ts";
+import { ServerShutdown } from "../../serverShutdown.ts";
 import { resolveProjectSettings } from "@cp/shared/projectSettings";
 import { VcsStatusBroadcaster } from "../../vcs/VcsStatusBroadcaster.ts";
 import { GitWorkflowService } from "../../git/GitWorkflowService.ts";
@@ -349,6 +352,7 @@ const make = Effect.gen(function* () {
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster;
   const textGeneration = yield* TextGeneration;
   const serverSettingsService = yield* ServerSettingsService;
+  const shutdown = yield* ServerShutdown;
   /** Environment settings with the thread's project overrides applied. */
   const projectSettingsForThread = Effect.fnUntraced(function* (threadId: ThreadId) {
     const settings = yield* serverSettingsService.getSettings;
@@ -618,6 +622,8 @@ const make = Effect.gen(function* () {
     readonly createdAt: string;
     /** Skip the write if the thread got a newer start or Stop after this event. */
     readonly unlessNewerThan?: number | undefined;
+    /** Skip the write while the thread runs a turn, whatever the caller read before. */
+    readonly unlessRunning?: true;
   }) =>
     serverCommandId("provider-session-set").pipe(
       Effect.flatMap((commandId) =>
@@ -629,9 +635,15 @@ const make = Effect.gen(function* () {
             session: input.session,
             createdAt: input.createdAt,
           },
-          input.unlessNewerThan === undefined
-            ? undefined
-            : { canceledPushSequence: input.unlessNewerThan },
+          input.unlessRunning
+            ? {
+                onlyIf: sql`SELECT 1 FROM projection_thread_sessions
+                  WHERE thread_id = ${input.threadId} AND status = 'running'
+                    AND active_turn_id IS NOT NULL`.pipe(Effect.map((rows) => !rows.length)),
+              }
+            : input.unlessNewerThan === undefined
+              ? undefined
+              : { canceledPushSequence: input.unlessNewerThan },
         ),
       ),
     );
@@ -1326,6 +1338,8 @@ const make = Effect.gen(function* () {
           updatedAt: createdAt,
         },
         createdAt,
+        // An earlier message can start its turn while this one is prepared.
+        unlessRunning: true,
       });
     }
     // A handoff starts a fresh session, so in-session model rules don't apply to it.
@@ -2597,8 +2611,22 @@ const make = Effect.gen(function* () {
       );
     }
 
+    /**
+     * From here on the provider may have the message, so a restart must not send it again.
+     * A server that shuts down keeps the message instead, and the next start sends it.
+     */
+    const handOver = Effect.suspend(() =>
+      shutdown.begun
+        ? Effect.interrupt
+        : markHandedOver(sql, thread.id, message.id, receivedEvent.sequence),
+    );
+    const noLongerWaiting = removeWaitingStart(sql, thread.id, message.id).pipe(
+      Effect.ignore({ log: true, message: "failed to clear a message that is no longer waiting" }),
+    );
+
     /** The user or a manager stopped this turn before it reached the agent. That is not an error. */
     const settleStoppedStart = Effect.gen(function* () {
+      yield* noLongerWaiting;
       const session = (yield* resolveThreadShell(thread.id))?.session;
       const live = (yield* providerService.listSessions()).some((s) => s.threadId === thread.id);
       const createdAt = DateTime.formatIso(yield* DateTime.now);
@@ -2636,7 +2664,8 @@ const make = Effect.gen(function* () {
     });
 
     const handleTurnStartFailure = (cause: Cause.Cause<unknown>) => {
-      if (Cause.hasInterruptsOnly(cause)) {
+      // A shutdown takes the provider down as well. The next start decides on the message.
+      if (shutdown.begun || Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
       const only = cause.reasons.length === 1 ? cause.reasons[0] : undefined;
@@ -2661,6 +2690,14 @@ const make = Effect.gen(function* () {
         return appendTurnStartFailure("Worker clarification was not sent", detail).pipe(
           Effect.asVoid,
         );
+      // The session is fine, and "error" would end the messages that still wait for it.
+      if (
+        only &&
+        Cause.isFailReason(only) &&
+        isProviderValidationError(only.error) &&
+        only.error.untracked
+      )
+        return appendTurnStartFailure("Provider turn start failed", detail).pipe(Effect.asVoid);
       return setThreadSessionErrorOnTurnStartFailure({
         threadId: event.payload.threadId,
         detail,
@@ -2732,10 +2769,12 @@ const make = Effect.gen(function* () {
         text: message.text,
         ...(phaseAuthorized ? { phaseAuthorized } : {}),
         hasAttachments: (message.attachments?.length ?? 0) > 0,
+        beforeHandover: Effect.orDie(handOver),
       });
       if (!handled) {
         return false;
       }
+      yield* noLongerWaiting;
 
       const instanceInfo = yield* providerService.getInstanceInfo(instanceId);
       yield* setThreadSession({
@@ -2831,7 +2870,7 @@ const make = Effect.gen(function* () {
 
     let compactionSessionEnsured = false;
     const handleCompactionFailure = (cause: Cause.Cause<unknown>) => {
-      if (Cause.hasInterruptsOnly(cause)) {
+      if (shutdown.begun || Cause.hasInterruptsOnly(cause)) {
         return Effect.void;
       }
       if (
@@ -2923,12 +2962,14 @@ const make = Effect.gen(function* () {
           if (event.payload.modelSelection !== undefined) {
             threadModelSelections.set(event.payload.threadId, event.payload.modelSelection);
           }
+          yield* handOver;
           yield* providerService.compactThread(
             event.payload.threadId,
             event.payload.modelSelection,
             event.payload.messageId,
             phaseAuthorized,
           );
+          yield* noLongerWaiting;
         }),
         "provider",
       ).pipe(
@@ -3150,6 +3191,7 @@ const make = Effect.gen(function* () {
                   }),
                 );
               }
+              yield* noLongerWaiting;
               // Skip success hooks and failure retries. Stop owns the transition.
               return yield* Effect.interrupt;
             }
@@ -3219,12 +3261,22 @@ const make = Effect.gen(function* () {
             return yield* Effect.interrupt;
           }
         }
+        yield* handOver;
         if (isStopped(thread.id, stoppable)) return yield* stoppedBeforeSend;
         markedSent = yield* markRotationSent(thread.id);
         dispatched = true;
         if (linked) resultDelivery = "uncertain";
-        return yield* phaseAuthorized || requiredModel !== undefined
+        // A turn that starts late, with no row left that names this request, would
+        // answer nobody. Its sender is told that it did not start instead.
+        const isTracked = sql`
+          SELECT 1 FROM projection_turns
+          WHERE thread_id = ${thread.id} AND pending_message_id = ${message.id} LIMIT 1`.pipe(
+          Effect.map((rows) => rows.length > 0),
+          Effect.orElseSucceed(() => false),
+        );
+        return yield* phaseAuthorized || requiredModel !== undefined || owner
           ? providerService.sendTurn(input, {
+              ...(owner ? { isTracked } : {}),
               ...(requiredModel !== undefined ? { requiredModel } : {}),
               ...(phaseAuthorized ? { phaseAuthorized } : {}),
               ...(answerTurnId ? { expectedTurnId: answerTurnId } : {}),
@@ -3255,25 +3307,45 @@ const make = Effect.gen(function* () {
       Effect.tap((accepted) => {
         // A same-turn steer leaves projection_turns.pending_message_id on
         // the original prompt. Record only an acknowledged user message.
-        if (
-          !thread.session?.activeTurnId ||
-          accepted.turnId !== thread.session.activeTurnId ||
-          accepted.threadId !== thread.id ||
-          message.source?.kind === "agent"
-        )
-          return Effect.void;
+        const userSteer =
+          !!thread.session?.activeTurnId &&
+          accepted.turnId === thread.session.activeTurnId &&
+          accepted.threadId === thread.id &&
+          message.source?.kind !== "agent";
         return Effect.gen(function* () {
+          const replyTo = message.source?.kind === "agent" ? message.source.replyTo : undefined;
+          const [joined] =
+            replyTo && accepted.threadId === thread.id
+              ? yield* sql<{ sameSender: number }>`
+                  SELECT json_extract(own.source_json, '$.replyTo') IS ${replyTo} AS "sameSender"
+                  FROM projection_turns t
+                  LEFT JOIN projection_thread_messages own ON own.message_id = t.pending_message_id
+                  WHERE t.thread_id = ${thread.id} AND t.turn_id = ${accepted.turnId}
+                    AND t.pending_message_id IS NOT ${message.id}`
+              : [];
+          yield* markAccepted(
+            sql,
+            { threadId: thread.id, messageId: message.id, sequence: receivedEvent.sequence },
+            accepted.turnId,
+            userSteer || !!joined,
+          ).pipe(Effect.ignore({ log: true, message: "failed to note an accepted message" }));
+          if (!userSteer && !joined) return;
           const createdAt = DateTime.formatIso(yield* DateTime.now);
           yield* orchestrationEngine.dispatch({
             type: "thread.activity.append",
-            commandId: yield* serverCommandId("user-steer"),
+            // The result of the turn answers both requests of one sender: this one is handled.
+            commandId: joined?.sameSender
+              ? CommandId.make(agentPushId(thread.id, message.id))
+              : yield* serverCommandId(joined ? "request-joined" : "user-steer"),
             threadId: thread.id,
             createdAt,
             activity: {
               id: yield* serverEventId(),
-              kind: "provider.user-steer.accepted",
+              kind: joined ? REQUEST_JOINED_KIND : "provider.user-steer.accepted",
               tone: "info",
-              summary: "User message delivered to the active turn",
+              summary: joined
+                ? "Request added to the running turn"
+                : "User message delivered to the active turn",
               turnId: accepted.turnId,
               createdAt,
               payload: { requestId: message.id },

@@ -72,15 +72,24 @@ import {
   fetchPeerWorkspace,
   fetchPeerThread,
   PeerError,
+  CUT_SHORT,
   NOT_SENT,
+  OUT_OF_TIME,
   postPeerReach,
   renewPeerToken,
   sendClaudePlanAssignment,
   requirePeerIdentity,
+  ANSWER_TOO_LONG,
+  PATIENT_SHELL_TIMEOUT,
+  PeerRequestLimit,
+  POLL_REQUEST_TIMEOUT,
+  POLL_UNANSWERED,
+  STILL_ANSWERING,
   retirePeerToken,
   validatePeerBaseUrl,
   type PeerCommand,
 } from "./AgentMachineClient.ts";
+import { limitBeforeSend } from "./patientShell.ts";
 import {
   LinkRenewRefusal,
   MAX_RENEWAL_SLEEP_MS,
@@ -100,6 +109,7 @@ import { recoverOutageHold } from "./recoverOutageHold.ts";
 import { resumeBlocker } from "./workspaceResume.ts";
 import {
   classifyMiss,
+  POLL_STALL_INCONCLUSIVE_MS,
   LINK_UP,
   LocalStallMeter,
   observeLink,
@@ -156,7 +166,12 @@ export interface AgentMachinesShape {
   /** Cached for a few seconds unless `fresh`; the bridge polls fresh. */
   readonly shell: (
     machineId: string,
-    options?: { readonly fresh?: boolean; readonly telemetry?: boolean },
+    options?: {
+      readonly fresh?: boolean;
+      readonly telemetry?: boolean;
+      /** Reads on while a slow answer keeps arriving. Only for callers that may wait. */
+      readonly patient?: boolean;
+    },
   ) => Effect.Effect<OrchestrationShellSnapshot, PeerError>;
   /** Peek only. Reading a title must never trigger a fetch from a peer. */
   readonly cachedShell?: (machineId: string) => OrchestrationShellSnapshot | undefined;
@@ -190,7 +205,8 @@ export interface AgentMachinesShape {
     manager?: RemoteManagerIdentity,
     /** With a first turn: create the thread and start the turn under one peer launch check. */
     bundledCreate?: PeerCommand,
-  ) => Effect.Effect<void, PeerError>;
+    /** `sequence` is the original one when the peer already had this command. */
+  ) => Effect.Effect<{ readonly sequence: number } | void, PeerError>;
   /** Marks a machine as needing a fresh link after the peer refused its token. */
   readonly markNeedsRelink: (machineId: string) => Effect.Effect<void>;
   readonly isReachable: (machineId: string) => Effect.Effect<boolean>;
@@ -200,6 +216,7 @@ export interface AgentMachinesShape {
   readonly statusCardFor?: (id: string) => boolean | undefined;
   readonly statusActionsFor?: (id: string) => boolean | undefined;
   readonly statusQuestionsFor?: (id: string) => boolean | undefined;
+  readonly managerInstructionsFor?: (id: string) => boolean | undefined;
   readonly linked: Effect.Effect<ReadonlyArray<{ readonly id: string; readonly label: string }>>;
   /** Posts one cross-server reach op; fails fast for a few seconds after a failed call. */
   readonly reach: (
@@ -241,6 +258,9 @@ export interface MachineHealth {
   /** ISO time of the last successful call, or null when none this run. */
   readonly lastSeenAt: string | null;
 }
+
+/** A machine that sends bytes but no whole answer for this long misses, like a silent one. */
+const UNFINISHED_LIMIT_MS = 60_000;
 
 /** Unguessable, since a retry with it gets the renewed token back: 128 random bits, hex. */
 function newRenewRequestId(): string {
@@ -317,6 +337,8 @@ const make = Effect.gen(function* () {
   /** Consecutive answers and misses; `health` turns offline only once this says down. */
   const liveness = new Map<string, LinkLiveness>();
   const lastSeen = new Map<string, number>();
+  /** When the first patient read began that never got a whole answer; gone with the next answer. */
+  const unfinishedSince = new Map<string, number>();
   // Other peer calls and token renewals update lastSeen without observing inventory.
   const lastReports = new Map<string, string>();
   const shells = new Map<string, { snapshot: OrchestrationShellSnapshot; atMs: number }>();
@@ -327,6 +349,7 @@ const make = Effect.gen(function* () {
       statusCard: boolean;
       statusActions: boolean;
       statusQuestions: boolean;
+      managerInstructions: boolean;
       remoteManagerV1: boolean;
     }
   >();
@@ -391,9 +414,12 @@ const make = Effect.gen(function* () {
     }) => Effect.Effect<A, PeerError, HttpClient.HttpClient>,
     freshIdentity: boolean | "remoteManager" = false,
     operation: "machine" | "plan" | "telemetry" = "machine",
+    identityLimit?: Duration.Duration,
   ): Effect.Effect<A, PeerError> =>
     Effect.suspend(() => {
       const stallAtStart = stallMeter();
+      // A machine already known to be away gets the usual time only.
+      const mayWait = operation === "machine" && !liveness.get(machineId)?.down;
       return Effect.gen(function* () {
         const config = yield* machineConfig(machineId);
         const stored = yield* readToken(machineId);
@@ -408,7 +434,7 @@ const make = Effect.gen(function* () {
         const verifiedAt = identities.get(machineId)?.verifiedAt;
         const now = yield* nowMs;
         if (freshIdentity || verifiedAt === undefined || now - verifiedAt > IDENTITY_TTL_MS) {
-          const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId);
+          const descriptor = yield* requirePeerIdentity(config.baseUrl, machineId, identityLimit);
           if (freshIdentity === "remoteManager" && descriptor.capabilities.remoteManagerV1 !== true)
             return yield* new PeerError({
               kind: "incompatible",
@@ -420,6 +446,7 @@ const make = Effect.gen(function* () {
               statusCard: descriptor.capabilities.statusCard === true,
               statusActions: supportsAssistantStatusActions(descriptor),
               statusQuestions: descriptor.capabilities.assistantStatusQuestions === true,
+              managerInstructions: descriptor.capabilities.managerInstructions === true,
               remoteManagerV1: descriptor.capabilities.remoteManagerV1 === true,
             });
         }
@@ -438,15 +465,29 @@ const make = Effect.gen(function* () {
           liveness.set(machineId, next);
           if (!next.down) yield* record(machineId, { status: "connected" });
           lastSeen.set(machineId, yield* nowMs);
+          unfinishedSince.delete(machineId);
         }
         return result;
       }).pipe(
+        Effect.provideService(PeerRequestLimit, limitBeforeSend(mayWait)),
         withHttp,
         Effect.tapError((error) =>
           Effect.flatMap(nowMs, (failedAt) => {
             if (operation === "telemetry") return Effect.void;
             // A local settings fault says nothing about the peer.
             if (error.code === LOCAL_SETTINGS_FAILURE) return Effect.void;
+            // Its answer was still arriving, so this is neither a miss nor a whole answer.
+            if (error.code === STILL_ANSWERING) return Effect.void;
+            // It got no request, or less than the usual time for its answer.
+            if (error.code === OUT_OF_TIME || error.code === CUT_SHORT) return Effect.void;
+            // Bytes alone do not keep a machine up: it must finish an answer now and then.
+            if (error.code === ANSWER_TOO_LONG) {
+              const since =
+                unfinishedSince.get(machineId) ??
+                failedAt - Duration.toMillis(PATIENT_SHELL_TIMEOUT);
+              unfinishedSince.set(machineId, since);
+              if (failedAt - since < UNFINISHED_LIMIT_MS) return Effect.void;
+            }
             // The peer answered: a refusal or deferral says nothing against its liveness.
             if (
               error.kind === "plan-forbidden" ||
@@ -456,7 +497,11 @@ const make = Effect.gen(function* () {
             )
               return Effect.void;
             if (error.kind === "timeout" || error.kind === "unreachable") {
-              const observation = classifyMiss(error.kind, stallMeter() - stallAtStart);
+              const observation = classifyMiss(
+                error.kind,
+                stallMeter() - stallAtStart,
+                error.code === POLL_UNANSWERED ? POLL_STALL_INCONCLUSIVE_MS : undefined,
+              );
               if (observation === "inconclusive") {
                 return Effect.logInfo("linked machine call timed out while this machine stalled", {
                   machineId,
@@ -521,8 +566,12 @@ const make = Effect.gen(function* () {
           false,
           "telemetry",
         );
-      const snapshot = yield* withPeer(machineId, ({ baseUrl, token }) =>
-        fetchPeerShell(baseUrl, token),
+      const snapshot = yield* withPeer(
+        machineId,
+        ({ baseUrl, token }) => fetchPeerShell(baseUrl, token, options?.patient),
+        false,
+        "machine",
+        options?.patient ? POLL_REQUEST_TIMEOUT : undefined,
       ).pipe(
         // A peer that answers but refuses the shell (such as a missing route on an
         // older build) cannot be polled: show it and let pollers back off.
@@ -1371,6 +1420,7 @@ const make = Effect.gen(function* () {
       if (agent.waitId !== waitId || agent.handoff) return yield* stale();
       const status = yield* waitingStatus(agent, waitId);
       if (!status.canResume) return yield* new AgentMachinesError({ detail: status.detail });
+      const availableSince = DateTime.formatIso(yield* DateTime.now);
       const updated = Option.getOrNull(
         yield* store
           .update(threadId, (current) =>
@@ -1381,6 +1431,7 @@ const make = Effect.gen(function* () {
               ? {
                   ...current,
                   waitId: null,
+                  availableSince,
                   lastResumedWaitId: waitId,
                   resumeCheckpoint: agent.workspaceCheckpoint ?? null,
                 }
@@ -2119,6 +2170,7 @@ const make = Effect.gen(function* () {
     statusCardFor: (id) => identities.get(id)?.statusCard,
     statusActionsFor: (id) => identities.get(id)?.statusActions,
     statusQuestionsFor: (id) => identities.get(id)?.statusQuestions,
+    managerInstructionsFor: (id) => identities.get(id)?.managerInstructions,
     linked: settingsService.getSettings.pipe(
       Effect.map((settings) =>
         Object.entries(settings.agentPlacement.machines).map(([id, config]) => ({
@@ -2155,7 +2207,8 @@ const make = Effect.gen(function* () {
           );
         }).pipe(
           Effect.mapError((error) =>
-            posted || error.code
+            // A check that was cut short came before the request, so this never left.
+            posted || (error.code && error.code !== CUT_SHORT)
               ? error
               : new PeerError({ kind: error.kind, detail: error.detail, code: NOT_SENT }),
           ),

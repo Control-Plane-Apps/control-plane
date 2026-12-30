@@ -236,7 +236,13 @@ peer's own reactor never mistakes them for deliveries.
 - `standing: true` stays on this machine; asking for a remote standing agent is an error.
 - `cp_agent_list` entries gain `machine` (label or null).
 - `cp_agent_read`, `cp_agent_stop`, `cp_thread_send` resolve a threadId or exact title across
-  local and remote agents the caller manages; their parameters do not change.
+  local and remote agents the caller manages.
+- What an agent sends an agent it created is new work unless it sets `as: "answer"`, whoever
+  started the sender's turn. The sender's choice decides, never the wording or the reply chain:
+  inferring an answer from a turn that a report had started turned new work into "existing
+  assignment only". `deliveredAs` reports the outcome. Update a manager's home before the
+  manager's machine: an older home refuses new work in such a turn, and an older manager's
+  machine still sends it as an answer, which the home says in the returned title.
 - `cp_agent_message` (and `cp_thread_send` from an agent that does not manage the target) reaches
   any open remote agent in the home Project as a peer message. A send from the home to a
   placed agent retains its result delivery for compatibility.
@@ -337,12 +343,19 @@ after handoff fails the turn without reporting a pre-send refusal or replaying i
 
 ### Resume a waiting agent
 
-A missed poll marks the machine unreachable. Polling backs off, and a continuous outage
-of at least one minute puts its open agents on hold. On reconnect, the home server can clear
-an outage hold after verifying the original machine, Project, thread and workspace root. This
-also works for an outstanding turn and for outage holds written by 0.0.107. The original
-request keeps its result recipient. A changed or unverified workspace, a pending stop or a
-handoff still needs attention.
+Three missed polls in a row mark the machine unreachable. A slow answer is not a miss while its
+bytes still arrive: the bridge reads on for up to 15 seconds. A new connection takes two round trips
+or more, so a poll waits 6 seconds for its identity check and for the first bytes. Without one whole answer for a minute,
+those cut-off reads count as misses too. Other callers keep their 3 second limit, except that a
+request before a send may take up to 10 seconds, inside the time of the whole send. One that got less
+than 3 seconds because that time ran out is not a miss. A slow answer
+shows the machine as it was when the read began, so it does not judge an agent that was sent to,
+started, stopped, settled, held or moved since, and no agent is judged by an answer older than 25
+seconds. Polling backs off, and a continuous outage of at least one minute puts its open agents on
+hold. On reconnect, the home server can clear an outage hold after verifying the original machine,
+Project, thread and workspace root. This also works for an outstanding turn and for outage holds
+written by 0.0.107. The original request keeps its result recipient. A changed or unverified
+workspace, a pending stop or a handoff still needs attention.
 
 For a hold that persists, open **Settings > Connections > Agent machines** on the coordinator's
 machine. **Waiting agents** shows the original machine, known branch and commit, and the current eligibility reason. After

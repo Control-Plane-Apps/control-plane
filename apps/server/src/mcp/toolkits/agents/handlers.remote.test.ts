@@ -22,6 +22,7 @@ import { AgentAdmission } from "../../../agentMachines/admission.ts";
 import { AgentCapacityDeferred } from "../../../orchestration/Errors.ts";
 import { CREATE_REFUSED, PeerError } from "../../../agentMachines/AgentMachineClient.ts";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -37,7 +38,9 @@ import {
   RemoteAgentError,
   RemoteAgents,
   RemoteAgentsLive,
+  remoteSettlementBlocked,
 } from "../../../agentMachines/RemoteAgents.ts";
+import { limitBeforeSend } from "../../../agentMachines/patientShell.ts";
 import {
   RemoteAgentStore,
   type RemoteAgentStoreShape,
@@ -51,6 +54,7 @@ import {
 } from "../../../agentMachines/testFixtures.ts";
 import { AgentLineage } from "../../../orchestration/agentLineage.ts";
 import { OrchestrationEngineService } from "../../../orchestration/Services/OrchestrationEngine.ts";
+import { activeThreadReads } from "../../../orchestration/activeThreads.testHelper.ts";
 import { ProjectionSnapshotQuery } from "../../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { ProjectionProjectRepository } from "../../../persistence/Services/ProjectionProjects.ts";
 import { ProjectionThreadMessageRepository } from "../../../persistence/Services/ProjectionThreadMessages.ts";
@@ -156,7 +160,7 @@ interface HarnessInput {
   readonly refusal?: string;
   readonly firstShortage?: "local" | "peer";
   readonly failPeerOn?: ReadonlyArray<"thread.create" | "thread.turn.start">;
-  /** Applies the destination's lifecycle guard: no thread, archived, or another incarnation. */
+  /** Applies the destination's lifecycle guard: no thread, archived, pinned, or another incarnation. */
   readonly peerLifecycleGuard?: boolean;
   /**
    * The destination's answer to an admitted create: a refusal reason, "lost" for
@@ -285,7 +289,8 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
         if (
           !thread ||
           thread.archivedAt !== null ||
-          thread.createdAt !== command.agentLifecycle.createdAt
+          thread.createdAt !== command.agentLifecycle.createdAt ||
+          (command.agentLifecycle.oneOffOnly && thread.pinnedAt != null)
         )
           return Effect.fail(new PeerError({ kind: "turn-refused", detail: LIFECYCLE_REFUSAL }));
       }
@@ -346,6 +351,7 @@ const makeHarness = Effect.fn("makeRemoteAgentsHarness")(function* (input: Harne
           threads: [...threads.values()],
           updatedAt: LONG_AGO,
         }),
+      ...activeThreadReads(() => threads.values()),
     }),
     Layer.mock(ProjectionTurnRepository)({ listByThreadId: () => Effect.succeed([]) }),
     Layer.mock(ProjectionProjectRepository)({}),
@@ -528,6 +534,25 @@ describe("cp_agent_create placement", () => {
     ])
       expect(valid({ ...request, estimate: { ...estimate, ...invalid } })).toBe(false);
   });
+
+  it.effect("gives the requests before a start the time of a sending tool", () =>
+    Effect.gen(function* () {
+      const limits: Array<number> = [];
+      const h = yield* makeHarness({
+        caller: COORDINATOR_ID,
+        placement: placement({ mode: "balanced", machines: { mini } }, [
+          localCandidate(),
+          miniCandidate(),
+        ]),
+        beforeStartReceipt: Effect.map(
+          limitBeforeSend(true)(),
+          (limit) => void limits.push(Duration.toMillis(limit)),
+        ),
+      });
+      yield* h.create({ title: "Review", message: "go", machine: "mini" });
+      expect(limits).toEqual([10_000]);
+    }),
+  );
 
   const unsafe = "capacity controller: unsafe";
   const pressureRequest = {
@@ -1567,6 +1592,7 @@ describe("linked settlement authority", () => {
   const next = homeThread("next");
   const setup = (caller: ThreadId, coordinatorThreadId = COORDINATOR_ID) =>
     makeHarness({
+      peerLifecycleGuard: true,
       caller,
       project: { ...defaultProject, assistant: { coordinatorThreadId } },
       threads: [homeThread("coordinator", { pinnedAt: LONG_AGO }), sales, research, next],
@@ -1675,11 +1701,15 @@ describe("linked settlement authority", () => {
       expect(h.peer.commands.slice(1)).toMatchObject([
         { type: "thread.session.stop", threadId: "queued" },
       ]);
-      expect(yield* h.records).toEqual(
-        settled.map((record) =>
+      const after = yield* h.records;
+      expect(after.find((record) => record.threadId === "queued")?.queuedSends).toMatchObject([
+        { messageId: "q", superseded: true, failure: { notice: "q" } },
+      ]);
+      const others = (records: typeof after) =>
+        records.map((record) =>
           record.threadId === "queued" ? { ...record, stoppingAt: null, queuedSends: [] } : record,
-        ),
-      );
+        );
+      expect(others(after)).toEqual(others(settled));
       expect(h.peer.threads.get("approval")?.hasPendingApprovals).toBe(true);
       expect(h.commands).toEqual([]);
     }),
@@ -1723,7 +1753,12 @@ describe("linked settlement authority", () => {
       const stopped = yield* h.stop({ agent: "remote-1" });
       expect(stopped).toMatchObject({ stopped: true, archived: false });
       expect(types(h.peer.commands)).toEqual(["thread.session.stop"]);
-      expect((yield* h.records)[0]?.queuedSends).toEqual([]);
+      // Its sender is still to be told, and that does not keep the agent from being settled.
+      const [left] = yield* h.records;
+      expect(left?.queuedSends).toMatchObject([
+        { messageId: "q", superseded: true, failure: { notice: "q" } },
+      ]);
+      expect(remoteSettlementBlocked(left!)).toBe(false);
     }),
   );
 });

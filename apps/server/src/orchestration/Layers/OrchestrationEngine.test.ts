@@ -983,6 +983,8 @@ describe("OrchestrationEngine", () => {
       Layer.provide(
         Layer.succeed(ProjectionSnapshotQuery, {
           getHandoffActivities: () => Effect.die("unused"),
+          getActiveThreadTitles: () => Effect.die("unused"),
+          getActiveThreadShells: () => Effect.die("unused"),
           getUserInputActivity: () => Effect.die("unused"),
           listActivitiesByKind: () => Effect.die("unused"),
           getCommandReadModel: () => Effect.succeed(commandReadModel),
@@ -1274,24 +1276,48 @@ describe("OrchestrationEngine", () => {
           createdAt,
           agentLifecycle: linked,
         });
+        // Its manager's Stop relies on these refusals too: it does not read the thread list first.
+        yield* create("pinned-worker", ThreadId.make("coordinator"));
+        yield* engine.dispatch({
+          type: "thread.pin",
+          commandId: CommandId.make("orphan-pin-worker"),
+          threadId: ThreadId.make("pinned-worker"),
+        });
+        const managed = { ...linked, oneOffOnly: true };
         for (const [id, guard] of [
           ["archived-worker", linked],
           ["worker", { ...linked, createdAt: "2000-01-01T00:00:00.000Z" }],
+          ["pinned-worker", managed],
+          ["coordinator", managed],
+          ["archived-worker", managed],
+          ["worker", { ...managed, createdAt: "2000-01-01T00:00:00.000Z" }],
+          ["worker", { ...managed, projectId: ProjectId.make("another-project") }],
+          ["never-created", managed],
         ] as const)
-          expect(
-            yield* engine
-              .dispatch({
-                type: "thread.session.stop",
-                commandId: CommandId.make("cp-remote-session-stop:" + id + guard.createdAt),
-                threadId: ThreadId.make(id),
-                createdAt,
-                agentLifecycle: guard,
-              })
-              .pipe(Effect.flip),
-          ).toMatchObject({
-            _tag: "OrchestrationCommandInvariantError",
-            detail: "The agent or its management authority changed before dispatch.",
-          });
+          for (const type of ["thread.turn.interrupt", "thread.session.stop"] as const) {
+            const command = {
+              type,
+              commandId: CommandId.make(
+                ["cp-remote", type, id, guard.oneOffOnly, guard.createdAt, guard.projectId].join(
+                  ":",
+                ),
+              ),
+              threadId: ThreadId.make(id),
+              createdAt,
+              agentLifecycle: guard,
+            };
+            expect(yield* engine.dispatch(command).pipe(Effect.flip)).toMatchObject({
+              _tag: "OrchestrationCommandInvariantError",
+              detail:
+                id === "never-created"
+                  ? expect.stringContaining("does not exist")
+                  : "The agent or its management authority changed before dispatch.",
+            });
+            // It is on record, which is how the linked home learns that it was refused.
+            expect(yield* engine.dispatch(command).pipe(Effect.flip)).toMatchObject({
+              _tag: "OrchestrationCommandPreviouslyRejectedError",
+            });
+          }
       }).pipe(Effect.provide(makeOrchestrationLayer())),
   );
 
@@ -1594,6 +1620,13 @@ describe("OrchestrationEngine", () => {
             }),
           );
         if (scenario === "newer pending steer") await steer("newer");
+        // Only a steer that may have reached the provider blocks the turn.
+        await system.run(
+          Effect.flatMap(
+            SqlClient.SqlClient,
+            (sql) => sql`UPDATE waiting_turn_starts SET handed_over_at=${createdAt}`,
+          ),
+        );
       }
       if (scenario === "intervening stop" || scenario.endsWith("then Stop"))
         await system.run(
@@ -1653,14 +1686,12 @@ describe("OrchestrationEngine", () => {
             WHERE thread_id=${threadId} AND turn_id IS NULL AND state='pending'`;
           }),
         );
-        expect(pending).toEqual(
-          accepted
-            ? []
-            : [{ pending_message_id: scenario === "newer pending steer" ? "newer" : "steer" }],
-        );
+        expect(pending).toEqual([]);
         const current = Option.getOrThrow(await system.readThread(threadId));
         if (scenario.endsWith("then Stop")) expect(current.session?.status).toBe("stopped");
-        if (!accepted) expect(current.session?.activeTurnId).toBe("resumed-second");
+        // Not continued, so it is ended: no provider runs that turn any more.
+        if (!accepted)
+          expect(current.session).toMatchObject({ status: "error", activeTurnId: null });
         expect(current.messages.filter((m) => m.id === "steer")).toHaveLength(1);
         // Rebuild only turns. The sessions projector already points at the
         // continuation, not the turn that received the historical steer.

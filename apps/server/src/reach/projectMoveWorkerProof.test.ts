@@ -1,15 +1,17 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { ProjectId } from "@cp/contracts";
+import { ProjectId, RemoteAgentRecord } from "@cp/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as SqlClient from "effect/unstable/sql/SqlClient";
-import { makePeerThread } from "../agentMachines/testFixtures.ts";
+import { makePeerThread, makeRecord, TEST_NOW } from "../agentMachines/testFixtures.ts";
 import { SqlitePersistenceMemory } from "../persistence/Layers/Sqlite.ts";
 import { unlinkedReach } from "./Reach.ts";
-import { checkWorkerRoute, verifyWorkers } from "./projectMoveAgentRoutes.ts";
+import { checkWorkerRoute, moveRecord, verifyWorkers } from "./projectMoveAgentRoutes.ts";
+import { projectMoveDigest } from "./projectMoveData.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -105,3 +107,32 @@ it.effect("keeps a destination-hosted wait blocked even if the link inventory co
     expect(result._tag).toBe("Failure");
   }),
 );
+
+it("keeps the checksum of a moved unanswered launch on an older version", () => {
+  // 0.0.149 has every field of this format except startUnconfirmedAt.
+  const older = Schema.Struct(Struct.omit(RemoteAgentRecord.fields, ["startUnconfirmedAt"]));
+  const moved = moveRecord(
+    makeRecord({
+      state: "pending",
+      createAttempted: true,
+      firstMessageId: "first",
+      startUnconfirmedAt: TEST_NOW,
+      lastPhase: "starting",
+    }),
+  );
+  expect(moved).toMatchObject({ state: "lost", unstartedMove: true });
+  const digest = (agent: RemoteAgentRecord) =>
+    projectMoveDigest({
+      version: 1,
+      coordinator: null,
+      roles: {},
+      memory: null,
+      historyDigest: "",
+      historyCount: 0,
+      threads: [],
+      zone: "UTC",
+      project: {},
+      agents: [agent],
+    } as never);
+  expect(digest(Schema.decodeUnknownSync(older)(moved))).toBe(digest(moved));
+});
