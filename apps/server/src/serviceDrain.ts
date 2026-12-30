@@ -46,6 +46,11 @@ export class ServiceDrain {
     this.idle = idle;
   }
 
+  /** True from the start of a drain attempt until the service resumes. */
+  get draining() {
+    return this.frozen || this.probing;
+  }
+
   enter() {
     if (this.frozen) return undefined;
     this.generation++;
