@@ -156,6 +156,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
       target: ConnectionTarget,
     ) => Effect.Effect<void, Persistence.ConnectionPersistenceError>;
     readonly initialDisabled?: ReadonlyArray<EnvironmentId>;
+    readonly hold?: ClientCapabilities.SavedEnvironmentsHoldShape;
   },
 ) {
   const storedTargets = yield* Ref.make(
@@ -420,6 +421,7 @@ const makeHarness = Effect.fn("TestEnvironmentRegistry.makeHarness")(function* (
         Layer.succeed(ConnectionDriver.ConnectionDriver, driver),
         cacheLayer,
         Layer.succeed(Persistence.EnvironmentOwnedDataCleanup, ownedDataCleanup),
+        Layer.succeed(ClientCapabilities.SavedEnvironmentsHold, options?.hold ?? null),
       ),
     ),
   );
@@ -1675,5 +1677,284 @@ describe("EnvironmentRegistry", () => {
         expect(yield* Ref.get(harness.disconnectedSshTargets)).toEqual([SSH_TARGET]);
       }).pipe(Effect.provide(harness.layer));
     }),
+  );
+});
+
+describe("saved environments held back", () => {
+  const PLATFORM = new PrimaryConnectionRegistration({ target: TARGET });
+
+  const makeHeld = Effect.fn("TestEnvironmentRegistry.makeHeld")(function* (
+    targets: ReadonlyArray<ConnectionTarget>,
+    options?: { readonly initialDisabled?: ReadonlyArray<EnvironmentId> },
+  ) {
+    const gate = yield* Deferred.make<void>();
+    const contacted: Array<EnvironmentId> = [];
+    const harness = yield* makeHarness(
+      targets,
+      [BEARER_PROFILE, SSH_PROFILE],
+      [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      {
+        ...options,
+        hold: { isHeld: () => true, released: Deferred.await(gate) },
+        beforeSessionConnect: (environmentId) =>
+          Effect.sync(() => void contacted.push(environmentId)),
+      },
+    );
+    return { ...harness, contacted, release: Deferred.succeed(gate, undefined) };
+  });
+
+  const settle = Effect.gen(function* () {
+    for (let turn = 0; turn < 50; turn++) yield* Effect.yieldNow;
+  });
+  const listed = (registry: EnvironmentRegistry.EnvironmentRegistry["Service"]) =>
+    SubscriptionRef.get(registry.entries).pipe(Effect.map((entries) => [...entries.keys()]));
+
+  it.effect("lists and contacts only the primary until released, then each saved one once", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeld([BEARER_TARGET, RELAY_TARGET, SSH_CONNECTION]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* registry.reconcilePlatform([PLATFORM]);
+        for (const { environmentId } of [BEARER_TARGET, RELAY_TARGET, SSH_CONNECTION]) {
+          yield* registry.retryNow(environmentId);
+          expect(Exit.isFailure(yield* Effect.exit(registry.setEnabled(environmentId, true)))).toBe(
+            true,
+          );
+          yield* registry.setCompatibility(environmentId, null);
+        }
+        yield* settle;
+        expect(yield* listed(registry)).toEqual([TARGET.environmentId]);
+        expect(harness.contacted).toEqual([TARGET.environmentId]);
+        expect(yield* Ref.get(harness.cacheClears)).toEqual([]);
+        expect(yield* Ref.get(harness.ownedDataClears)).toEqual([]);
+        expect((yield* Ref.get(harness.storedTargets)).size).toBe(3);
+
+        yield* harness.release;
+        yield* settle;
+        expect(yield* listed(registry)).toEqual([
+          BEARER_TARGET.environmentId,
+          RELAY_TARGET.environmentId,
+          SSH_CONNECTION.environmentId,
+          TARGET.environmentId,
+        ]);
+        expect([...harness.contacted].sort()).toEqual(
+          [BEARER_TARGET, RELAY_TARGET, SSH_CONNECTION, TARGET]
+            .map((target) => target.environmentId)
+            .sort(),
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("never has an environment missing from both the list and the held ones", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeld([BEARER_TARGET]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const missing: Array<string> = [];
+        const check = Effect.gen(function* () {
+          const held = yield* SubscriptionRef.get(registry.heldEnvironmentIds!);
+          const entries = yield* SubscriptionRef.get(registry.entries);
+          if (!held.has(BEARER_TARGET.environmentId) && !entries.has(BEARER_TARGET.environmentId))
+            missing.push("missing");
+        });
+        yield* Stream.merge(
+          SubscriptionRef.changes(registry.entries),
+          SubscriptionRef.changes(registry.heldEnvironmentIds!),
+        ).pipe(
+          Stream.runForEach(() => check),
+          Effect.forkScoped,
+        );
+        yield* registry.start;
+        yield* registry.reconcilePlatform([PLATFORM]);
+        yield* settle;
+        yield* harness.release;
+        yield* settle;
+        expect((yield* SubscriptionRef.get(registry.heldEnvironmentIds!)).size).toBe(0);
+        expect(missing).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("says it holds environments with an unknown id until the platform lists them", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>();
+      let unidentified = true;
+      const harness = yield* makeHarness([], [BEARER_PROFILE], [], {
+        hold: {
+          isHeld: () => true,
+          released: Deferred.await(gate),
+          hasUnidentified: () => unidentified,
+        },
+      });
+      const second = new BearerConnectionRegistration({
+        target: BEARER_TARGET,
+        profile: BEARER_PROFILE,
+        credential: BEARER_CREDENTIAL,
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const missing: Array<string> = [];
+        yield* SubscriptionRef.changes(registry.holdsUnidentified!).pipe(
+          Stream.runForEach((holds) =>
+            listed(registry).pipe(
+              Effect.map((ids) => {
+                if (!holds && !ids.includes(BEARER_TARGET.environmentId)) missing.push("missing");
+              }),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+        yield* registry.start;
+        yield* registry.reconcilePlatform([PLATFORM]);
+        yield* Deferred.succeed(gate, undefined);
+        yield* settle;
+        // Released, but the platform has not asked its own environments yet.
+        expect(yield* SubscriptionRef.get(registry.holdsUnidentified!)).toBe(true);
+
+        unidentified = false;
+        yield* registry.reconcilePlatform([PLATFORM, second]);
+        yield* settle;
+        expect(yield* SubscriptionRef.get(registry.holdsUnidentified!)).toBe(false);
+        expect(yield* listed(registry)).toContain(BEARER_TARGET.environmentId);
+        expect(missing).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("work for a held environment waits and then runs once", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeld([BEARER_TARGET]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        const sent: Array<string> = [];
+        yield* registry.start;
+        const send = yield* registry
+          .run(
+            BEARER_TARGET.environmentId,
+            Effect.sync(() => void sent.push("message")),
+          )
+          .pipe(Effect.forkChild);
+        yield* settle;
+        expect(sent).toEqual([]);
+        expect(harness.contacted).toEqual([]);
+
+        yield* harness.release;
+        yield* Fiber.join(send);
+        yield* settle;
+        expect(sent).toEqual(["message"]);
+        expect(harness.contacted).toEqual([BEARER_TARGET.environmentId]);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("a new pairing waits too", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeld([]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        const pairing = yield* registry
+          .register(
+            new BearerConnectionRegistration({
+              target: BEARER_TARGET,
+              profile: BEARER_PROFILE,
+              credential: BEARER_CREDENTIAL,
+            }),
+          )
+          .pipe(Effect.forkChild);
+        yield* settle;
+        expect(yield* listed(registry)).toEqual([]);
+        expect(harness.contacted).toEqual([]);
+
+        yield* harness.release;
+        yield* Fiber.join(pairing);
+        yield* settle;
+        expect(harness.contacted).toEqual([BEARER_TARGET.environmentId]);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps a switched-off environment off", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeld([BEARER_TARGET], {
+        initialDisabled: [BEARER_TARGET.environmentId],
+      });
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* harness.release;
+        yield* settle;
+        const entries = yield* SubscriptionRef.get(registry.entries);
+        expect(entries.get(BEARER_TARGET.environmentId)?.enabled).toBe(false);
+        expect(harness.contacted).toEqual([]);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("the primary still replaces a saved entry for the same server", () =>
+    Effect.gen(function* () {
+      const shadowed = new BearerConnectionTarget({
+        ...BEARER_TARGET,
+        environmentId: TARGET.environmentId,
+      });
+      const harness = yield* makeHeld([shadowed, RELAY_TARGET]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* registry.reconcilePlatform([PLATFORM]);
+        yield* settle;
+        expect([...(yield* SubscriptionRef.get(registry.heldEnvironmentIds!))]).toEqual([
+          RELAY_TARGET.environmentId,
+        ]);
+        // Only the shadowed one goes, and its saved data stays.
+        expect([...(yield* Ref.get(harness.storedTargets)).keys()]).toEqual([
+          RELAY_TARGET.environmentId,
+        ]);
+        expect(yield* Ref.get(harness.cacheClears)).toEqual([]);
+
+        yield* harness.release;
+        yield* settle;
+        const entries = yield* SubscriptionRef.get(registry.entries);
+        expect(entries.get(TARGET.environmentId)?.target._tag).toBe("PrimaryConnectionTarget");
+        expect([...harness.contacted].sort()).toEqual(
+          [TARGET.environmentId, RELAY_TARGET.environmentId].sort(),
+        );
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("signing out of the cloud account still removes its environments", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHeld([RELAY_TARGET, BEARER_TARGET]);
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.start;
+        yield* registry.removeRelayEnvironments();
+        yield* harness.release;
+        yield* settle;
+        expect(yield* listed(registry)).toEqual([BEARER_TARGET.environmentId]);
+        expect(harness.contacted).toEqual([BEARER_TARGET.environmentId]);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("a client without a hold lists and connects at once", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        expect(yield* listed(registry)).toEqual([BEARER_TARGET.environmentId]);
+        expect(registry.heldEnvironmentIds).toBeUndefined();
+        yield* registry.start;
+        yield* settle;
+        expect((yield* Ref.get(harness.sessions)).length).toBe(1);
+      }).pipe(Effect.provide(harness.layer));
+    }).pipe(Effect.scoped),
   );
 });

@@ -162,3 +162,25 @@ describe("project snapshot readiness", () => {
     registry.dispose();
   });
 });
+
+describe("saved environments held back", () => {
+  it("are not removed, unlike ones this browser does not know", () => {
+    const catalog = { ...catalogState([LOCAL]), heldEnvironmentIds: new Set([REMOTE]) };
+    expect(isEnvironmentRemoved(catalog, REMOTE, true)).toBe(false);
+    expect(isEnvironmentRemoved(catalog, EnvironmentId.make("unknown"), true)).toBe(true);
+  });
+
+  it("keep the project list from counting as complete", () => {
+    const registry = AtomRegistry.make();
+    const ready = (heldEnvironmentIds: ReadonlySet<EnvironmentId>) =>
+      registry.get(
+        createAllEnvironmentProjectSnapshotsReadyAtom({
+          catalogValueAtom: Atom.make({ ...catalogState([LOCAL]), heldEnvironmentIds }),
+          shellStateValueAtom: () => Atom.make(shellState("live")),
+          requiresPrimaryEnvironment: true,
+        }),
+      );
+    expect(ready(new Set([REMOTE]))).toBe(false);
+    expect(ready(new Set())).toBe(true);
+  });
+});

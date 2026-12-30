@@ -4,6 +4,7 @@ import {
   type EnvironmentPresentation as BaseEnvironmentPresentation,
 } from "@cp/client-runtime/connection";
 import { Discovery } from "@cp/client-runtime/relay";
+import { hasHeldEnvironments } from "@cp/client-runtime/state/connections";
 import type { EnvironmentId } from "@cp/contracts";
 import * as Option from "effect/Option";
 import { useMemo } from "react";
@@ -48,7 +49,8 @@ export function useEnvironments() {
   );
 
   return {
-    isReady: catalog.isReady,
+    // The list is not complete while other saved machines are held back.
+    isReady: catalog.isReady && !hasHeldEnvironments(catalog),
     networkStatus,
     environments,
     presentationById,

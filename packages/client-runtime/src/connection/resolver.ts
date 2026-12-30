@@ -312,6 +312,7 @@ const makeSshBroker = Effect.fn("clientRuntime.connection.broker.makeSsh")(funct
 
 /** @public Service construction is part of the canonical Effect module API. */
 export const make = Effect.gen(function* () {
+  const primaryAuth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
   const primary = yield* makePrimaryBroker();
   const bearer = yield* makeBearerBroker();
   const relay = yield* makeRelayBroker();
@@ -396,6 +397,11 @@ export const make = Effect.gen(function* () {
         });
         return next;
       });
+    }
+
+    // Keep this last: the sign-in can change during any request above.
+    if (target._tag === "PrimaryConnectionTarget" && primaryAuth.confirmSignIn !== undefined) {
+      yield* primaryAuth.confirmSignIn;
     }
 
     return {

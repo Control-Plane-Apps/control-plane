@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ClientCapabilities from "../platform/capabilities.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import { RpcSessionFactory } from "../rpc/session.ts";
 import * as ConnectionDriver from "./driver.ts";
@@ -15,6 +16,7 @@ import {
   BearerConnectionTarget,
   ConnectionBlockedError,
   ConnectionTransientError,
+  PrimaryConnectionTarget,
   type ConnectionAttemptError,
   type PreparedConnection,
 } from "./model.ts";
@@ -25,7 +27,12 @@ const TARGET = new BearerConnectionTarget({
   connectionId: "connection-1",
   label: "Test environment",
 });
-const ENTRY = { target: TARGET, profile: Option.none(), enabled: true };
+const PRIMARY_TARGET = new PrimaryConnectionTarget({
+  environmentId: EnvironmentId.make("environment-1"),
+  label: "Primary",
+  httpBaseUrl: "http://127.0.0.1:3777",
+  wsBaseUrl: "ws://127.0.0.1:3777",
+});
 const TICKET_URL = "wss://environment.example.test/ws?wsTicket=ticket";
 const refused = new ConnectionTransientError({ reason: "transport", detail: "Upgrade failed." });
 
@@ -35,23 +42,30 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
   readonly ticket?: Effect.Effect<string, ConnectionAttemptError>;
   readonly ready?: Effect.Effect<void, ConnectionAttemptError>;
   readonly closeDelay?: Duration.Input;
+  readonly primary?: boolean;
+  readonly confirmSignIn?: Effect.Effect<void, ConnectionAttemptError>;
 }) {
+  const target = input.primary ? PRIMARY_TARGET : TARGET;
   const events: string[] = [];
   const closeDelay = input.closeDelay;
   const prepared: PreparedConnection = {
-    environmentId: TARGET.environmentId,
-    label: TARGET.label,
+    environmentId: target.environmentId,
+    label: target.label,
     httpBaseUrl: "https://environment.example.test",
     socketUrl: "wss://environment.example.test/ws",
     httpAuthorization: { _tag: "Bearer", token: "bearer-token" },
-    target: TARGET,
-    socketUpgrade: {
-      bearerToken: "bearer-token",
-      ticketSocketUrl: Effect.suspend(() => {
-        events.push("ticket");
-        return input.ticket ?? Effect.succeed(TICKET_URL);
-      }),
-    },
+    target,
+    ...(input.primary
+      ? {}
+      : {
+          socketUpgrade: {
+            bearerToken: "bearer-token",
+            ticketSocketUrl: Effect.suspend(() => {
+              events.push("ticket");
+              return input.ticket ?? Effect.succeed(TICKET_URL);
+            }),
+          },
+        }),
   };
   const layer = ConnectionDriver.layer.pipe(
     Layer.provide(
@@ -60,6 +74,10 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
           ConnectionResolver.ConnectionResolver,
           ConnectionResolver.ConnectionResolver.of({ prepare: () => Effect.succeed(prepared) }),
         ),
+        Layer.succeed(ClientCapabilities.PrimaryEnvironmentAuth, {
+          bearerToken: Effect.succeedNone,
+          ...(input.confirmSignIn ? { confirmSignIn: input.confirmSignIn } : {}),
+        }),
         Layer.succeed(
           RpcSessionFactory,
           RpcSessionFactory.of({
@@ -89,7 +107,7 @@ const makeHarness = Effect.fn("TestConnectionDriver.makeHarness")(function* (inp
   const driver = yield* ConnectionDriver.ConnectionDriver.pipe(Effect.provide(layer));
   const connect = Effect.suspend(() => {
     events.length = 0;
-    return driver.connect(ENTRY, () => Effect.void);
+    return driver.connect({ target, profile: Option.none(), enabled: true }, () => Effect.void);
   }).pipe(
     Effect.map((lease) => ({ lease, during: [...events] })),
     Effect.scoped,
@@ -214,6 +232,46 @@ describe("ConnectionDriver bearer upgrade", () => {
       yield* connect;
       online = true;
       expect(Result.getOrThrow(yield* connect).during).toEqual(["open header"]);
+    }),
+  );
+});
+
+describe("ConnectionDriver sign-in check", () => {
+  const replaced = new ConnectionTransientError({
+    reason: "remote-unavailable",
+    detail: "This browser is signing in again.",
+  });
+
+  it.effect("closes a primary session when another sign-in starts while it gets ready", () =>
+    Effect.gen(function* () {
+      let current = true;
+      let pairDuringReady = true;
+      const { connect, events } = yield* makeHarness({
+        primary: true,
+        open: () => Effect.void,
+        ready: Effect.sync(() => {
+          if (pairDuringReady) current = false;
+        }),
+        confirmSignIn: Effect.suspend(() => (current ? Effect.void : Effect.fail(replaced))),
+      });
+
+      expect(yield* connect).toEqual(Result.fail(replaced));
+      expect(events).toEqual(["open ticket", "close ticket"]);
+
+      // The server refused the other code, so this sign-in stands again.
+      current = true;
+      pairDuringReady = false;
+      expect(Result.isSuccess(yield* connect)).toBe(true);
+    }),
+  );
+
+  it.effect("does not hold other connections to the primary's sign-in", () =>
+    Effect.gen(function* () {
+      const { connect } = yield* makeHarness({
+        open: () => Effect.void,
+        confirmSignIn: Effect.fail(replaced),
+      });
+      expect(Result.isSuccess(yield* connect)).toBe(true);
     }),
   );
 });

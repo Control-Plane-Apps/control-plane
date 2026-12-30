@@ -12,6 +12,8 @@ import {
 import {
   type EnvironmentCatalogState,
   enabledEnvironmentIds,
+  hasHeldEnvironments,
+  isEnvironmentHeld,
 } from "@cp/client-runtime/state/connections";
 import type { EnvironmentId } from "@cp/contracts";
 import * as Option from "effect/Option";
@@ -21,14 +23,22 @@ import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
+import { atRestWhileUnchecked, snapshotAtRest } from "./savedContent";
 
 export const shellEnvironment = createShellEnvironmentAtoms(connectionAtomRuntime);
 export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
-export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(environmentShell.stateAtom);
+export const environmentSnapshotAtom = createEnvironmentSnapshotAtom(
+  Atom.family((environmentId: EnvironmentId) =>
+    atRestWhileUnchecked(environmentShell.stateAtom(environmentId), environmentId, (state) => ({
+      ...state,
+      snapshot: Option.map(state.snapshot, snapshotAtRest),
+    })),
+  ),
+);
 
 export const allEnvironmentShellsBootstrappedAtom = Atom.make((get) => {
   const catalog = AsyncResult.value(get(environmentCatalog.catalogAtom));
-  if (Option.isNone(catalog)) {
+  if (Option.isNone(catalog) || hasHeldEnvironments(catalog.value)) {
     return false;
   }
   for (const environmentId of enabledEnvironmentIds(catalog.value)) {
@@ -80,6 +90,7 @@ export function isEnvironmentRemoved(
   requiresPrimaryEnvironment = expectsPrimaryEnvironment(),
 ): boolean {
   if (!catalog.isReady || catalog.entries.has(environmentId)) return false;
+  if (isEnvironmentHeld(catalog, environmentId)) return false;
   return catalogDiscoveryComplete(catalog, requiresPrimaryEnvironment);
 }
 
@@ -107,6 +118,7 @@ export function createAllEnvironmentProjectSnapshotsReadyAtom(input: {
     // The persisted catalog can emit before platform discovery registers the
     // primary environment. Neither that gap nor an empty catalog proves absence.
     if (!catalog.isReady || catalog.entries.size === 0) return false;
+    if (hasHeldEnvironments(catalog)) return false;
     if (!catalogDiscoveryComplete(catalog, input.requiresPrimaryEnvironment)) return false;
     for (const environmentId of enabledEnvironmentIds(catalog)) {
       const shell = get(input.shellStateValueAtom(environmentId));

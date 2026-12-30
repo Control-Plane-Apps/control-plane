@@ -27,11 +27,7 @@ import {
   restrictToVerticalAxis,
 } from "@dnd-kit/modifiers";
 import { CSS } from "@dnd-kit/utilities";
-import {
-  canSnooze,
-  effectiveSnoozed,
-  threadWokeAt,
-} from "@cp/client-runtime/state/thread-settled";
+import { canSnooze, effectiveSnoozed, threadWokeAt } from "@cp/client-runtime/state/thread-settled";
 import { isRemoteAgentOffline } from "@cp/client-runtime/state/assistants";
 import { useProjectAgentLists } from "../hooks/useProjectAgentLists";
 import { orderProjectsByKey } from "@cp/client-runtime/state/project-order";
@@ -127,7 +123,11 @@ import {
   resolveProjectExpanded,
   SIDEBAR_ASSISTANTS_SECTION_KEY,
   useUiStateStore,
+  withUnlistedOrder,
 } from "../uiStateStore";
+import { hasHeldEnvironments } from "@cp/client-runtime/state/connections";
+import { environmentCatalog } from "../connection/catalog";
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { useSidebarSettledViewStore } from "../sidebarSettledViewStore";
 import {
   getThreadKeysToDeselectAfterDelete,
@@ -4244,8 +4244,11 @@ export default function Sidebar() {
         void writeProjectOrder(writes);
         return;
       }
+      const shownOrder = assistantModels.map((model) => model.key);
       reorderAssistants(
-        assistantModels.map((model) => model.key),
+        hasHeldEnvironments(appAtomRegistry.get(environmentCatalog.catalogValueAtom))
+          ? withUnlistedOrder(useUiStateStore.getState().assistantOrder, shownOrder)
+          : shownOrder,
         activeKey,
         overKey,
       );

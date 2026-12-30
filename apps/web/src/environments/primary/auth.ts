@@ -18,8 +18,10 @@ import {
   stripPairingTokenFromUrl as stripPairingTokenUrl,
 } from "../../pairingUrl";
 
-import { PrimaryEnvironmentHttpClient } from "./httpClient";
+import { type AskOptions, askAgainWhenSilent } from "./askAgain";
+import { pastBrowserCache, PrimaryEnvironmentHttpClient } from "./httpClient";
 import { runPrimaryHttp } from "../../lib/runtime";
+import { signInMark } from "./signInMark";
 
 const PrimaryEnvironmentRequestOperation = Schema.Literals([
   "fetch-session-state",
@@ -177,17 +179,71 @@ function getDesktopBootstrapCredential(): string | null {
 }
 
 export function fetchSessionState(): Promise<AuthSessionState> {
-  return retryTransientBootstrap(requestSessionState);
+  return retryTransientBootstrap(() => askSessionState());
+}
+
+/** Asks for the session once, and again only while the server stays silent. */
+export function askSessionState(
+  options: { readonly onLateRefusal?: () => void; readonly signal?: AbortSignal } = {},
+): Promise<AuthSessionState> {
+  return askAgainWhenSilent({
+    ask: requestSessionState,
+    isRefusal: (outcome) =>
+      outcome.status === "fulfilled"
+        ? !outcome.value.authenticated
+        : isRefusedRequest(outcome.reason),
+    ...options,
+  });
+}
+
+let lateRefusalHandler: (stands: () => boolean) => void = () => {};
+let signInsHere = 0;
+
+/**
+ * Sets what happens when a startup request is refused after another one like it
+ * was already accepted. Startup has moved on by then, so its result cannot say so.
+ * `stands` turns false once this page signs in anew.
+ */
+export function onLateStartupRefusal(handler: (stands: () => boolean) => void): void {
+  lateRefusalHandler = handler;
+}
+
+/**
+ * Call when a startup question is asked, for its `onLateRefusal`. A refusal of
+ * a request from before this page signed in says nothing about that sign-in.
+ */
+export function lateStartupRefusalReporter(): () => void {
+  const askedAt = signInsHere;
+  const stands = () => askedAt === signInsHere;
+  return () => {
+    if (stands()) lateRefusalHandler(stands);
+  };
+}
+
+function askStartupSessionState(): Promise<AuthSessionState> {
+  return retryTransientBootstrap(() =>
+    askSessionState({ onLateRefusal: lateStartupRefusalReporter() }),
+  );
+}
+
+/** Whether the server answered that this browser may not ask. */
+export function isRefusedRequest(error: unknown): boolean {
+  return isPrimaryEnvironmentRequestError(error) && (error.status === 401 || error.status === 403);
 }
 
 /** Asks the server once, without retrying. */
-export async function requestSessionState(): Promise<AuthSessionState> {
+export async function requestSessionState({
+  limitMs,
+  signal,
+}: Partial<AskOptions> = {}): Promise<AuthSessionState> {
   try {
-    return await runPrimaryHttp(
-      PrimaryEnvironmentHttpClient.pipe(
-        Effect.flatMap((client) => client.auth.session({ headers: {} })),
-      ),
+    const request = PrimaryEnvironmentHttpClient.pipe(
+      Effect.flatMap((client) => client.auth.session({ headers: {} })),
+      pastBrowserCache,
     );
+    return await (limitMs === undefined
+      ? runPrimaryHttp(request, { signal })
+      : runPrimaryHttp(request.pipe(Effect.timeout(limitMs)), { signal }));
   } catch (error) {
     throw PrimaryEnvironmentRequestError.fromCause({
       operation: "fetch-session-state",
@@ -199,15 +255,17 @@ export async function requestSessionState(): Promise<AuthSessionState> {
 const SESSION_CHECK_TIMEOUT_MS = 5_000;
 
 /**
- * Asks the server once whether this browser is still signed in, which also
- * renews its cookie. Answers true when the server cannot be reached or fails:
- * only a definite "no" means the sign-in ended.
+ * Asks the server once whether this browser is still signed in. The answer sets
+ * a cookie only for a browser still on the old cookie name, to move it to the
+ * new one. A current cookie is left alone. Answers true when the server cannot
+ * be reached or fails: only a definite "no" means the sign-in ended.
  */
 export function hasPrimarySession(): Promise<boolean> {
   return runPrimaryHttp(
     PrimaryEnvironmentHttpClient.pipe(
       Effect.flatMap((client) => client.auth.session({ headers: {} })),
       Effect.map((session) => session.authenticated),
+      pastBrowserCache,
       Effect.timeout(SESSION_CHECK_TIMEOUT_MS),
     ),
   ).catch(() => true);
@@ -241,11 +299,13 @@ function readEnvironmentHttpErrorStatus(error: EnvironmentHttpCommonErrorType): 
 async function exchangeBootstrapCredential(credential: string): Promise<AuthBrowserSessionResult> {
   return retryTransientBootstrap(async () => {
     try {
-      return await runPrimaryHttp(
+      const session = await runPrimaryHttp(
         PrimaryEnvironmentHttpClient.pipe(
           Effect.flatMap((client) => client.auth.browserSession({ payload: { credential } })),
         ),
       );
+      signInsHere += 1;
+      return session;
     } catch (error) {
       if (
         isEnvironmentHttpCommonError(error) &&
@@ -273,11 +333,23 @@ function canResendCredential(error: unknown): boolean {
   return isTransientBootstrapError(error) && !gotNoResponse(error);
 }
 
+/** Pairs this browser anew, so content saved under an earlier sign-in stops showing. */
+async function exchangePairingCredential(credential: string): Promise<void> {
+  const change = signInMark.begin();
+  try {
+    await exchangeBootstrapCredential(credential);
+  } catch (error) {
+    if (isPrimaryEnvironmentPairingCredentialRejectedError(error)) change.refused();
+    throw error;
+  }
+  change.accepted();
+}
+
 async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionState> {
   const startedAt = Date.now();
 
   while (true) {
-    const session = await fetchSessionState();
+    const session = await askStartupSessionState();
     if (session.authenticated) {
       return session;
     }
@@ -296,7 +368,11 @@ async function waitForAuthenticatedSessionAfterBootstrap(): Promise<AuthSessionS
 
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
 const BOOTSTRAP_RETRY_TIMEOUT_MS = 15_000;
-const BOOTSTRAP_RETRY_STEP_MS = 500;
+// Quick at first, for a restart. Slower after that, because the check behind
+// saved content keeps asking for as long as the server is away.
+const BOOTSTRAP_RETRY_QUICK_FOR_MS = 2_000;
+const BOOTSTRAP_RETRY_QUICK_STEP_MS = 500;
+const BOOTSTRAP_RETRY_STEP_MS = 2_000;
 
 export async function retryTransientBootstrap<T>(
   operation: () => Promise<T>,
@@ -311,11 +387,16 @@ export async function retryTransientBootstrap<T>(
         throw error;
       }
 
-      if (Date.now() - startedAt >= BOOTSTRAP_RETRY_TIMEOUT_MS) {
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= BOOTSTRAP_RETRY_TIMEOUT_MS) {
         throw error;
       }
 
-      await waitForBootstrapRetry(BOOTSTRAP_RETRY_STEP_MS);
+      await waitForBootstrapRetry(
+        elapsedMs < BOOTSTRAP_RETRY_QUICK_FOR_MS
+          ? BOOTSTRAP_RETRY_QUICK_STEP_MS
+          : BOOTSTRAP_RETRY_STEP_MS,
+      );
     }
   }
 }
@@ -349,7 +430,7 @@ export function isTransientBootstrapError(error: unknown): boolean {
 }
 
 async function bootstrapServerAuth(urlCredential: string | null): Promise<ServerAuthGateState> {
-  const currentSession = await fetchSessionState();
+  const currentSession = await askStartupSessionState();
   if (currentSession.authenticated && !urlCredential) {
     return { status: "authenticated" };
   }
@@ -363,10 +444,16 @@ async function bootstrapServerAuth(urlCredential: string | null): Promise<Server
   }
 
   try {
-    await exchangeBootstrapCredential(bootstrapCredential);
+    // The desktop app's own credential is the same person starting it again.
+    await (urlCredential
+      ? exchangePairingCredential(urlCredential)
+      : exchangeBootstrapCredential(bootstrapCredential));
     await waitForAuthenticatedSessionAfterBootstrap();
     return { status: "authenticated" };
   } catch (error) {
+    // An unreachable server has not refused the desktop's own credential, so
+    // startup can try again. A token from the URL is used up by now.
+    if (!urlCredential && isTransientBootstrapError(error)) throw error;
     return {
       status: "requires-auth",
       auth: currentSession.auth,
@@ -384,7 +471,7 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   }
 
   resolvedAuthenticatedGateState = null;
-  await exchangeBootstrapCredential(trimmedCredential);
+  await exchangePairingCredential(trimmedCredential);
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
   bootstrapPromise = null;

@@ -43,6 +43,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
+import { openSaved, sealSaved, signInMark } from "../environments/primary/signInMark";
 
 const DATABASE_NAME = "t3code:connection-runtime";
 const DATABASE_VERSION = 4;
@@ -200,6 +201,22 @@ function writeDatabaseValue(
     });
     transaction.objectStore(storeName).put(value, key);
   }).pipe(Effect.withSpan("web.connectionStorage.writeDatabaseValue"));
+}
+
+/** Reads saved content, unless it was saved under another sign-in. */
+function readSavedValue(database: IDBDatabase, storeName: string, key: IDBValidKey) {
+  return readDatabaseValue(database, storeName, key).pipe(
+    Effect.map((saved) => openSaved(signInMark.page, saved)),
+  );
+}
+
+function writeSavedValue(
+  database: IDBDatabase,
+  storeName: string,
+  key: IDBValidKey,
+  value: string,
+) {
+  return writeDatabaseValue(database, storeName, key, sealSaved(signInMark.page, value));
 }
 
 function removeDatabaseValue(database: IDBDatabase, storeName: string, key: IDBValidKey) {
@@ -585,10 +602,10 @@ export const connectionStorageLayer = Layer.effectContext(
     });
     const cacheStore = EnvironmentCacheStore.of({
       loadShell: (environmentId) =>
-        readDatabaseValue(database, SHELL_STORE_NAME, environmentId).pipe(
+        readSavedValue(database, SHELL_STORE_NAME, environmentId).pipe(
           Effect.tap(() => Effect.promise(() => projectFaviconCache.hydrate())),
           Effect.flatMap((raw) => {
-            if (typeof raw !== "string") {
+            if (raw === null) {
               return Effect.succeed(Option.none());
             }
             return decodeStoredShellSnapshot(raw).pipe(
@@ -619,7 +636,7 @@ export const connectionStorageLayer = Layer.effectContext(
               } satisfies typeof StoredShellSnapshot.Encoded),
             catch: (cause) => persistenceError("save-shell", cause),
           });
-          yield* writeDatabaseValue(database, SHELL_STORE_NAME, environmentId, encoded);
+          yield* writeSavedValue(database, SHELL_STORE_NAME, environmentId, encoded);
         }).pipe(
           Effect.mapError((cause) =>
             cause._tag === "ConnectionPersistenceError"
@@ -628,9 +645,9 @@ export const connectionStorageLayer = Layer.effectContext(
           ),
         ),
       loadServerConfig: (environmentId) =>
-        readDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId).pipe(
+        readSavedValue(database, SERVER_CONFIG_STORE_NAME, environmentId).pipe(
           Effect.flatMap((raw) => {
-            if (typeof raw !== "string") {
+            if (raw === null) {
               return Effect.succeed(Option.none());
             }
             return decodeStoredServerConfig(raw).pipe(
@@ -653,7 +670,7 @@ export const connectionStorageLayer = Layer.effectContext(
             environmentId,
             config,
           }).pipe(Effect.mapError((cause) => persistenceError("save-server-config", cause)));
-          yield* writeDatabaseValue(database, SERVER_CONFIG_STORE_NAME, environmentId, encoded);
+          yield* writeSavedValue(database, SERVER_CONFIG_STORE_NAME, environmentId, encoded);
         }).pipe(
           Effect.mapError((cause) =>
             cause._tag === "ConnectionPersistenceError"
@@ -662,13 +679,9 @@ export const connectionStorageLayer = Layer.effectContext(
           ),
         ),
       loadThread: (environmentId, threadId) =>
-        readDatabaseValue(
-          database,
-          THREAD_STORE_NAME,
-          threadCacheKey(environmentId, threadId),
-        ).pipe(
+        readSavedValue(database, THREAD_STORE_NAME, threadCacheKey(environmentId, threadId)).pipe(
           Effect.flatMap((raw) => {
-            if (typeof raw !== "string") {
+            if (raw === null) {
               return Effect.succeed(Option.none());
             }
             return decodeStoredThreadSnapshot(raw).pipe(
@@ -694,7 +707,7 @@ export const connectionStorageLayer = Layer.effectContext(
             threadId: snapshot.thread.id,
             snapshot,
           }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
-          yield* writeDatabaseValue(
+          yield* writeSavedValue(
             database,
             THREAD_STORE_NAME,
             threadCacheKey(environmentId, snapshot.thread.id),
@@ -708,9 +721,9 @@ export const connectionStorageLayer = Layer.effectContext(
           ),
         ),
       loadVcsRefs: (environmentId, cwd) =>
-        readDatabaseValue(database, VCS_REFS_STORE_NAME, vcsRefsCacheKey(environmentId, cwd)).pipe(
+        readSavedValue(database, VCS_REFS_STORE_NAME, vcsRefsCacheKey(environmentId, cwd)).pipe(
           Effect.flatMap((raw) => {
-            if (typeof raw !== "string") {
+            if (raw === null) {
               return Effect.succeed(Option.none());
             }
             return decodeStoredVcsRefs(raw).pipe(
@@ -736,7 +749,7 @@ export const connectionStorageLayer = Layer.effectContext(
             cwd,
             refs,
           }).pipe(Effect.mapError((cause) => persistenceError("save-vcs-refs", cause)));
-          yield* writeDatabaseValue(
+          yield* writeSavedValue(
             database,
             VCS_REFS_STORE_NAME,
             vcsRefsCacheKey(environmentId, cwd),

@@ -59,8 +59,35 @@ export class PrimaryEnvironmentAuth extends Context.Service<
      * Must answer true whenever the server gives no definite answer.
      */
     readonly hasSession?: Effect.Effect<boolean>;
+    /**
+     * Fails when another sign-in replaced this one while the connection was
+     * being prepared. Runs right before the socket opens and again once the
+     * session is ready, right before the app gets it, so it must not wait.
+     */
+    readonly confirmSignIn?: Effect.Effect<void, ConnectionAttemptError>;
   }
 >()("@cp/client-runtime/platform/capabilities/PrimaryEnvironmentAuth") {}
+
+/**
+ * Holds back the other saved environments: while `isHeld`, they are neither
+ * listed nor contacted. `isHeld` is read once, when the registry is built, and
+ * `released` completes when they may be used. Clients that never hold them
+ * leave this unset.
+ *
+ * `hasUnidentified` tells whether the platform also holds back environments
+ * of its own whose id it only learns by contacting them. It is read again after
+ * each reconcile of the platform's environments.
+ */
+export interface SavedEnvironmentsHoldShape {
+  readonly isHeld: () => boolean;
+  readonly released: Effect.Effect<void>;
+  readonly hasUnidentified?: () => boolean;
+}
+
+export const SavedEnvironmentsHold = Context.Reference<SavedEnvironmentsHoldShape | null>(
+  "@cp/client-runtime/platform/capabilities/SavedEnvironmentsHold",
+  { defaultValue: () => null },
+);
 
 export class SshEnvironmentGateway extends Context.Service<
   SshEnvironmentGateway,

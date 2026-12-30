@@ -62,4 +62,35 @@ describe.sequential("primary environment HTTP layer", () => {
       expect(request.headers.get("authorization")).toBe("Bearer desktop-bearer-token");
     }).pipe(Effect.provide(makePrimaryEnvironmentHttpLayer()));
   });
+
+  // Through the real runtime, because the fetch client reads its options from the caller.
+  it("sends the session and identity checks past the browser's cache", async () => {
+    const calls: Array<{ readonly path: string; readonly init: RequestInit }> = [];
+    vi.stubGlobal("fetch", (input: string | URL, init: RequestInit) => {
+      calls.push({ path: new URL(input).pathname, init });
+      return new Promise((_, reject) => {
+        init.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    });
+    vi.stubGlobal("window", { location: new URL("http://127.0.0.1:3773/") });
+    vi.resetModules();
+    const { hasPrimarySession, requestSessionState } = await import("./auth");
+    const { resolveInitialPrimaryEnvironmentDescriptor } = await import("./context");
+
+    const cancel = new AbortController();
+    const cancelled = requestSessionState({ signal: cancel.signal }).catch(() => "cancelled");
+    void hasPrimarySession();
+    void resolveInitialPrimaryEnvironmentDescriptor().catch(() => {});
+    await vi.waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls.map(({ path, init }) => [path, init.cache])).toEqual([
+      ["/api/auth/session", "no-store"],
+      ["/api/auth/session", "no-store"],
+      ["/.well-known/t3/environment", "no-store"],
+    ]);
+
+    // Ending a request must reach the browser, or its connection stays taken.
+    cancel.abort();
+    await expect(cancelled).resolves.toBe("cancelled");
+    expect(calls[0]!.init.signal?.aborted).toBe(true);
+  });
 });
