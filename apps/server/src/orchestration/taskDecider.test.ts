@@ -185,6 +185,36 @@ it.layer(NodeServices.layer)("tasks", (it) => {
     }),
   );
 
+  it.effect("task.sync.apply compares a repeated id with the first stored row", () =>
+    Effect.gen(function* () {
+      const row = (title: string) =>
+        ({
+          id: TaskId.make("twin"),
+          title,
+          status: "todo",
+          home: { kind: "backlog", horizon: null },
+          createdAt: NOW,
+          updatedAt: NOW,
+        }) as unknown as Task;
+      const decide = (tasks: Task[], removedTaskIds: string[] = []) =>
+        decideOrchestrationCommand({
+          readModel: { ...baseModel, tasks: [row("first"), row("second")] },
+          command: cmd({
+            type: "task.sync.apply",
+            tasks,
+            removedTaskIds,
+            intents: [],
+            removedIntents: [],
+          } as never),
+        }).pipe(Effect.map((decided) => (Array.isArray(decided) ? decided : [decided])));
+      const unchanged = yield* decide([row("first")]).pipe(Effect.flip);
+      expect(unchanged.message).toContain("Nothing changed");
+      // Every record in the command is compared with the stored row, not with the one before it.
+      expect(yield* decide([row("second"), row("second")])).toHaveLength(2);
+      expect(yield* decide([], ["twin", "twin", "missing"])).toHaveLength(2);
+    }),
+  );
+
   it.effect("creates a task and fills a thread link's Project", () =>
     Effect.gen(function* () {
       const model = yield* run(baseModel, create("t1", { links: { threadId: AGENT_ID } }));

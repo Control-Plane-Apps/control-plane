@@ -31,6 +31,7 @@ import {
 } from "../taskSyncRecords.ts";
 
 import {
+  TASK_SYNC_MAX_ROWS,
   TaskSyncCloudError,
   type TaskSyncCloudClient,
   type WireMembershipFull,
@@ -57,6 +58,12 @@ export interface TaskSyncPersistedState {
    * the pull has brought that row in (period id to focus).
    */
   focusRetry?: Record<string, string>;
+  /**
+   * The mirror holds pulled records that have not reached the task list yet.
+   * Saved with the cursor, because the cloud will not send those rows again:
+   * after a failed page or a crash the next pull still applies them.
+   */
+  applyPending?: boolean;
   mirror: {
     tasks: Record<string, WireTaskWithSeq>;
     periods: Record<string, WirePeriodFull>;
@@ -110,7 +117,10 @@ export interface TaskSyncEngineDeps {
   readonly saveState: (state: TaskSyncPersistedState) => Promise<void>;
   readonly getToken: () => Promise<string | null>;
   readonly setToken: (token: string | null) => Promise<void>;
-  /** Applies pulled records to the event store (`task.sync.apply`). */
+  /**
+   * Applies pulled records to the event store (`task.sync.apply`). Must reject
+   * when they were not stored, so the next sync applies them again.
+   */
   readonly apply: (changes: TaskSyncApply) => Promise<void>;
   /** The server's current tasks and intents. */
   readonly readLocal: () => Promise<{
@@ -177,6 +187,8 @@ export class TaskSyncEngine {
   /** Whether `/changes` reported the account's week start since this process started. */
   private weekStartReceived = false;
   private appliedSinceNotify = false;
+  /** Counts changes marked `applyPending`, so an apply never clears a later one's mark. */
+  private unappliedChanges = 0;
   /** The last availability check could not reach the service (offline). */
   private availabilityUnreachable = false;
   private readonly deps: TaskSyncEngineDeps;
@@ -191,8 +203,12 @@ export class TaskSyncEngine {
 
   private async load(): Promise<TaskSyncPersistedState> {
     if (this.state === null) {
-      this.state = await this.deps.loadState();
-      this.deps.onWeekStart?.(this.state.weekStartsOn);
+      const loaded = await this.deps.loadState();
+      // Two first callers must share one state, or one caller's edits are lost.
+      if (this.state === null) {
+        this.state = loaded;
+        this.deps.onWeekStart?.(loaded.weekStartsOn);
+      }
     }
     return this.state;
   }
@@ -350,7 +366,8 @@ export class TaskSyncEngine {
     this.lastError = undefined;
     await this.save();
     await this.refreshSubscription().catch(() => undefined);
-    await this.sync();
+    // Not `sync`: one that began before the sign-in would skip the merge.
+    await this.syncFresh();
     return this.status();
   }
 
@@ -397,6 +414,25 @@ export class TaskSyncEngine {
 
   async sync(): Promise<void> {
     if (this.syncing || this.deps.client === null) return;
+    // Claimed before the first await, so two callers never sync at once.
+    this.syncing = true;
+    let settleSync = () => {};
+    this.syncSettled = new Promise((resolve) => {
+      settleSync = resolve;
+    });
+    try {
+      await this.syncOnce();
+    } finally {
+      this.syncing = false;
+      settleSync();
+    }
+    if (this.appliedSinceNotify) {
+      this.appliedSinceNotify = false;
+      this.deps.onApplied?.();
+    }
+  }
+
+  private async syncOnce(): Promise<void> {
     if (!(await this.refreshAvailability())) {
       if (this.availabilityUnreachable && (await this.load()).account !== undefined) {
         this.lastError = OFFLINE_MESSAGE;
@@ -406,11 +442,6 @@ export class TaskSyncEngine {
     const token = await this.deps.getToken();
     const state = await this.load();
     if (token === null || state.account === undefined) return;
-    this.syncing = true;
-    let settleSync = () => {};
-    this.syncSettled = new Promise((resolve) => {
-      settleSync = resolve;
-    });
     try {
       if (state.initialMergeDone === true) await this.push(token);
       const requeued = await this.pull(token);
@@ -418,7 +449,6 @@ export class TaskSyncEngine {
       if (requeued && state.initialMergeDone === true) await this.push(token);
       if (state.initialMergeDone !== true) {
         await this.uploadLocalOnly();
-        state.initialMergeDone = true;
         await this.push(token);
       }
       const wasInactive = state.inactive === true || state.subscription?.status === "inactive";
@@ -427,6 +457,8 @@ export class TaskSyncEngine {
       // Just subscribed: read the renewal date and manage link once.
       if (wasInactive) await this.refreshSubscription().catch(() => undefined);
       this.lastError = undefined;
+      // The one write of a check that found nothing: `lastSyncedAt` is shown
+      // to the user and must survive a restart.
       await this.save();
     } catch (error) {
       if (error instanceof TaskSyncCloudError && error.reason === "inactive") {
@@ -447,30 +479,43 @@ export class TaskSyncEngine {
             : "Sync failed. Changes are saved here and will sync.";
         this.deps.log?.("task sync failed", error);
       }
-    } finally {
-      this.syncing = false;
-      settleSync();
-    }
-    if (this.appliedSinceNotify) {
-      this.appliedSinceNotify = false;
-      this.deps.onApplied?.();
     }
   }
 
+  /**
+   * Sends what is in the outbox now, periods first and memberships last, so a
+   * row never goes up before the ones it points at. Each batch is saved as
+   * done on its own: a failure or a crash resumes at the first unsent row.
+   */
   private async push(token: string): Promise<void> {
     const state = await this.load();
-    if (this.pendingCount(state) === 0) return;
-    const sent = {
-      tasks: { ...state.outbox.tasks },
-      periods: { ...state.outbox.periods },
-      memberships: { ...state.outbox.memberships },
-    };
-    const batch = {
+    const waiting = (["periods", "tasks", "memberships"] as const).flatMap((kind) =>
+      Object.keys(state.outbox[kind]).map((id) => ({ kind, id })),
+    );
+    for (let start = 0; start < waiting.length; start += TASK_SYNC_MAX_ROWS) {
+      // Signed out meanwhile: the rest is not this account's to send.
+      if (this.state !== state) return;
+      await this.pushBatch(token, state, waiting.slice(start, start + TASK_SYNC_MAX_ROWS));
+    }
+  }
+
+  private async pushBatch(
+    token: string,
+    state: TaskSyncPersistedState,
+    rows: ReadonlyArray<{ kind: keyof TaskSyncPersistedState["outbox"]; id: string }>,
+  ): Promise<void> {
+    // Read now, not when the push began: an earlier batch may have replaced a
+    // period id, and an edit may have replaced a row.
+    const sent: TaskSyncPersistedState["outbox"] = { tasks: {}, periods: {}, memberships: {} };
+    for (const { kind, id } of rows) {
+      const record = state.outbox[kind][id];
+      if (record !== undefined) sent[kind][id] = record;
+    }
+    const result = await this.requireClient().push(token, {
       periods: Object.values(sent.periods),
       tasks: Object.values(sent.tasks),
       memberships: Object.values(sent.memberships),
-    };
-    const result = await this.requireClient().push(token, batch);
+    });
     for (const remap of result.remaps?.periods ?? []) {
       // Another device created the same period first: adopt its id.
       const period = state.mirror.periods[remap.from];
@@ -495,13 +540,21 @@ export class TaskSyncEngine {
         if (state.outbox[kind][id] === record) delete state.outbox[kind][id];
       }
     }
+    // What stays may point at a period the cloud just replaced.
+    for (const remap of result.remaps?.periods ?? []) {
+      for (const [id, membership] of Object.entries(state.outbox.memberships)) {
+        if (membership.periodId === remap.from) {
+          state.outbox.memberships[id] = { ...membership, periodId: remap.to };
+        }
+      }
+    }
     await this.save();
   }
 
   /** Pulls the cloud's changes; true when it queued a focus to put back (see `focusRetry`). */
   private async pull(token: string): Promise<boolean> {
     const state = await this.load();
-    let changed = false;
+    let unsaved = state.focusRetry !== undefined;
     const pulledPeriodIds = new Set<string>();
     for (let page = 0; page < PULL_PAGE_GUARD; page += 1) {
       const result = await this.requireClient().changes(token, state.cursor);
@@ -525,7 +578,8 @@ export class TaskSyncEngine {
         state.mirror.memberships[membership.id] = membership;
       }
       if (result.tasks.length + result.periods.length + result.memberships.length > 0) {
-        changed = true;
+        this.markUnapplied(state);
+        unsaved = true;
       }
       const weekStartsOn = result.settings?.weekStartsOn;
       if (typeof weekStartsOn === "number") {
@@ -535,16 +589,31 @@ export class TaskSyncEngine {
         }
         if (weekStartsOn !== state.weekStartsOn) {
           state.weekStartsOn = weekStartsOn;
+          unsaved = true;
           this.deps.onWeekStart?.(weekStartsOn);
         }
       }
-      state.cursor = result.nextSince;
+      if (result.nextSince !== state.cursor) {
+        state.cursor = result.nextSince;
+        unsaved = true;
+      }
       if (!result.hasMore) break;
     }
     const requeued = this.requeueLostFocus(state, pulledPeriodIds);
-    await this.save();
-    if (changed) {
-      await this.applyMirror();
+    if (unsaved) await this.save();
+    if (state.applyPending === true) {
+      try {
+        await this.applyMirror();
+      } catch (error) {
+        // The records stay marked for the next sync. Finish the first merge
+        // anyway: until then edits made here are not queued, and one cloud
+        // record that never stores would hold back everything local.
+        if (state.initialMergeDone !== true && this.state === state) {
+          await this.uploadLocalOnly();
+          await this.push(token);
+        }
+        throw error;
+      }
       this.appliedSinceNotify = true;
     }
     return requeued;
@@ -589,9 +658,18 @@ export class TaskSyncEngine {
     return true;
   }
 
-  /** Every cloud record as Control Plane sees it, applied in one command. */
+  private markUnapplied(state: TaskSyncPersistedState): void {
+    state.applyPending = true;
+    this.unappliedChanges += 1;
+  }
+
+  /**
+   * Every cloud record as Control Plane sees it, applied in one command.
+   * Clears `applyPending` once that worked, unless rows arrived meanwhile.
+   */
   private async applyMirror(): Promise<void> {
     const state = await this.load();
+    const changes = this.unappliedChanges;
     const mirror = {
       tasks: Object.values(state.mirror.tasks),
       periods: Object.values(state.mirror.periods),
@@ -614,6 +692,7 @@ export class TaskSyncEngine {
       )
       .map((period) => ({ horizon: period.horizon as TaskHorizon, startsOn: period.startsOn }));
     await this.deps.apply({ tasks, removedTaskIds, removedTaskVersions, intents, removedIntents });
+    if (changes === this.unappliedChanges) delete state.applyPending;
   }
 
   private localDate(): string {
@@ -672,6 +751,7 @@ export class TaskSyncEngine {
         deletedAt: null,
       });
     }
+    this.markUnapplied(state);
     await this.save();
     await this.applyMirror();
     return {
@@ -682,17 +762,31 @@ export class TaskSyncEngine {
     };
   }
 
-  /** After the first pull: tasks that exist only here go up to the account. */
+  /**
+   * After the first pull: tasks that exist only here go up to the account.
+   * Where the cloud has a record it wins, also when it could not be stored
+   * here yet and the local list still shows an older one.
+   */
   private async uploadLocalOnly(): Promise<void> {
     const state = await this.load();
     const local = await this.deps.readLocal();
+    // Read before the tasks below add periods of their own.
+    const unstoredPeriods = new Set(
+      state.applyPending === true
+        ? Object.values(state.mirror.periods).map((p) => `${p.horizon}:${p.startsOn}`)
+        : [],
+    );
     for (const task of local.tasks) {
       if (isProposedTask(task) || state.mirror.tasks[task.id] !== undefined) continue;
       await this.recordLocalTask(task, local.tasks, false);
     }
     for (const intent of local.intents) {
+      if (unstoredPeriods.has(`${intent.horizon}:${intent.startsOn}`)) continue;
       await this.recordLocalIntent(intent.horizon, intent.startsOn, intent.text, false);
     }
+    // Saved together with the queued uploads: edits made after a restart must
+    // queue even if the first push never got an answer.
+    state.initialMergeDone = true;
     await this.save();
   }
 
