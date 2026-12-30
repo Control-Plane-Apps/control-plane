@@ -301,7 +301,7 @@ const makeRotatingLogFileWriter = Effect.fn("makeRotatingLogFileWriter")(functio
           yield* rotate;
         }
 
-        yield* fileSystem.writeFile(input.filePath, chunk, { flag: "a" });
+        yield* fileSystem.writeFile(input.filePath, chunk, { flag: "a", mode: 0o600 });
         const afterSize = (yield* Ref.get(currentSize)) + chunk.byteLength;
         yield* Ref.set(currentSize, afterSize);
 

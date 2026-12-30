@@ -168,6 +168,7 @@ import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts";
+import { ObservabilityLive } from "./observability/Layers/Observability.ts";
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as ProjectFaviconResolver from "./project/ProjectFaviconResolver.ts";
 import * as T3ProjectFileLoader from "./project/T3ProjectFileLoader.ts";
@@ -525,6 +526,8 @@ const makeBrowserOtlpPayload = (spanName: string) =>
   });
 
 const buildAppUnderTest = (options?: {
+  /** Use the production tracer, writing to `config.serverTracePath` and `config.otlpTracesUrl`. */
+  tracing?: boolean;
   onPairingChangesSubscribed?: Effect.Effect<void>;
   config?: Partial<ServerConfig.ServerConfig["Service"]>;
   layers?: {
@@ -1236,7 +1239,14 @@ const buildAppUnderTest = (options?: {
       }),
       Layer.provideMerge(makeAuthTestLayer()),
       Layer.provideMerge(ServerSecretStore.layer),
-      Layer.provide(workspaceAndProjectServicesLayer),
+      Layer.provide(
+        Layer.mergeAll(
+          workspaceAndProjectServicesLayer,
+          options?.tracing
+            ? ObservabilityLive.pipe(Layer.provide(ResourceAttribution.layer))
+            : Layer.empty,
+        ),
+      ),
       Layer.provideMerge(FetchHttpClient.layer),
       Layer.provide(GitHubCli.layer.pipe(Layer.provideMerge(VcsProcess.layer))),
       Layer.provide(layerConfig),
@@ -5168,6 +5178,135 @@ it.layer(NodeServices.layer)("server router seam", (it) => {
 
         assert.equal(response.environment.environmentId, testEnvironmentDescriptor.environmentId);
         assert.equal(response.auth.policy, "desktop-managed-local");
+      }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+  );
+
+  it.effect.each(["http/json", "http/protobuf"] as const)(
+    "keeps websocket tickets out of the trace file and %s exports",
+    (otlpProtocol) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cp-trace-ticket-" });
+        const exported: Buffer[] = [];
+        const collector = yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            const NodeHttp = await import("node:http");
+            const server = NodeHttp.createServer((request, response) => {
+              request.on("data", (chunk: Buffer) => exported.push(chunk));
+              request.on("end", () => response.writeHead(204).end());
+            });
+            await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+            return server;
+          }),
+          (server) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  server.closeAllConnections();
+                  server.close(() => resolve());
+                }),
+            ),
+        );
+        const { port } = collector.address() as { readonly port: number };
+        const rejectedTicket = "rejected-made-up.ticket-value";
+
+        // Closing this scope stops the server, which flushes the file and the exporter.
+        const { config, ticket } = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const config = yield* buildAppUnderTest({
+              tracing: true,
+              config: {
+                baseDir,
+                otlpProtocol,
+                otlpTracesUrl: `http://127.0.0.1:${port}/v1/traces`,
+              },
+            });
+            const bearerToken = yield* getAuthenticatedBearerSessionToken();
+            const issued = yield* fetchEffect(
+              yield* getHttpServerUrl("/api/auth/websocket-ticket"),
+              { method: "POST", headers: { authorization: `Bearer ${bearerToken}` } },
+            );
+            const { ticket } = yield* responseJsonEffect<{ readonly ticket: string }>(issued);
+            const status = (path: string) =>
+              Effect.flatMap(getHttpServerUrl(path), (url) => fetchEffect(url)).pipe(
+                Effect.map((response) => response.status),
+              );
+            const socketUrl = yield* getWsServerUrl("/ws", { authenticated: false });
+
+            yield* Effect.scoped(
+              withWsRpcClient(`${socketUrl}?wsTicket=${ticket}&connectionMethod=relay`, (client) =>
+                client[WS_METHODS.serverGetConfig]({}),
+              ),
+            );
+            // The server decodes parameter names, so an encoded one authenticates too.
+            yield* Effect.scoped(
+              withWsRpcClient(
+                `${socketUrl}?connectionMethod=direct&ws%54icke%74=${ticket}`,
+                (client) => client[WS_METHODS.serverGetConfig]({}),
+              ),
+            );
+            assert.equal(yield* status(`/ws?wsTicket=${rejectedTicket}`), 401);
+            // Not an upgrade, so the request fails with an error that names its URL.
+            assert.equal(yield* status(`/ws?wsTicket=${ticket}`), 400);
+            // Only the first two parts of a ticket are verified, so this one is accepted. Sent
+            // with node:http because URL parsing would encode the quote.
+            const { port: serverPort } = new URL(yield* getHttpServerUrl());
+            const quotedStatus = yield* Effect.promise(async () => {
+              const NodeHttp = await import("node:http");
+              return await new Promise<number | undefined>((resolve, reject) => {
+                NodeHttp.get(
+                  {
+                    host: "127.0.0.1",
+                    port: serverPort,
+                    path: `/ws?quoted=1&wsTicket=${ticket}.'${ticket}`,
+                    agent: false,
+                  },
+                  (response) => {
+                    response.resume();
+                    resolve(response.statusCode);
+                  },
+                ).on("error", reject);
+              });
+            });
+            assert.equal(quotedStatus, 400);
+            const devicePath = `${DeviceService.DEVICE_HUB_ROUTE_PREFIX}/api/devices`;
+            assert.equal(yield* status(`${devicePath}?wsTicket=${ticket}`), 503);
+            assert.equal(yield* status(`${devicePath}?wsTicket=${rejectedTicket}`), 401);
+            assert.equal(yield* status("/.well-known/t3/environment?ordinary=kept"), 200);
+            return { config, ticket };
+          }),
+        ).pipe(TestClock.withLive);
+
+        const traceFile = yield* fileSystem.readFileString(config.serverTracePath);
+        for (const [output, text] of [
+          ["file", traceFile],
+          ["export", Buffer.concat(exported).toString("latin1")],
+        ] as const) {
+          // Booleans, so a failure does not print the trace.
+          assert.isFalse(text.includes(ticket), `${output} holds the accepted ticket`);
+          assert.isFalse(text.includes(rejectedTicket), `${output} holds the rejected ticket`);
+          assert.isTrue(text.includes("ordinary=kept"), `${output} lost an ordinary request`);
+          assert.isTrue(
+            text.includes("wsTicket=REDACTED&connectionMethod=relay"),
+            `${output} lost the socket request`,
+          );
+          assert.isTrue(
+            text.includes("connectionMethod=direct&wsTicket=REDACTED"),
+            `${output} lost the encoded socket request`,
+          );
+          assert.isTrue(
+            text.includes("GET /ws?wsTicket=REDACTED"),
+            `${output} lost the request error`,
+          );
+          assert.isTrue(
+            text.includes("quoted=1&wsTicket=REDACTED"),
+            `${output} lost the quoted request`,
+          );
+          assert.isTrue(
+            text.includes("/api/devices?wsTicket=REDACTED"),
+            `${output} lost the device request`,
+          );
+        }
       }).pipe(Effect.provide(NodeHttpServer.layerTest)),
   );
 

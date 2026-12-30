@@ -49,6 +49,10 @@ records instead carry OTLP resource, scope, and optional status fields.
 The `TraceRecord`, `EffectTraceRecord`, and `OtlpTraceRecord` schemas live in
 `packages/shared/src/observability.ts`.
 
+The value of a `wsTicket` query parameter is replaced with `REDACTED` wherever it appears in a record
+or an OTLP trace export, including error text. A new query parameter that carries a credential needs
+the same treatment in `packages/shared/src/observability.ts`: Effect records full request URLs.
+
 DPoP proof failures include the safe `environment.dpop.failure_code` span
 attribute. A `time_window` failure means that a signed proof was too old or too
 far in the future for the environment server's allowed window. It can point to
