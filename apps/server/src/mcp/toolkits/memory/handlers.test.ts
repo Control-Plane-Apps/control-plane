@@ -356,3 +356,64 @@ describe("memory toolkit", () => {
     ).pipe(Effect.scoped),
   );
 });
+
+it.effect("an explicit scope can name another Project", () =>
+  withRoot((root) =>
+    Effect.gen(function* () {
+      const quote = "Remember the release day";
+      const harness = yield* makeHarness(root, [quote]);
+      const saved = yield* harness.call("memory_record", {
+        type: "decision",
+        title: "Release day",
+        body: "Friday",
+        scope: "projects/other",
+        origin: "user",
+        quote,
+      });
+      const named = yield* harness.call("memory_recall", {
+        query: "release",
+        scope: "projects/other",
+      });
+      expect(named.hits.map((hit) => hit.id)).toEqual([saved.id]);
+      const usual = yield* harness.call("memory_recall", { query: "release" });
+      expect(usual.hits).toEqual([]);
+    }),
+  ).pipe(Effect.scoped),
+);
+
+it.effect("simultaneous tools from separate layers share the queue and release the lease", () =>
+  withRoot((root) =>
+    Effect.gen(function* () {
+      const quote = "Remember the report format";
+      const a = yield* makeHarness(root, [quote]);
+      const b = yield* makeHarness(root, [quote]);
+      const rule = {
+        type: "decision",
+        title: "Report format",
+        body: "CSV",
+        origin: "user",
+        quote,
+      } as const;
+      const old = yield* a.call("memory_record", rule);
+      const [current, extra] = yield* Effect.all(
+        [
+          a.call("memory_supersede", {
+            ...rule,
+            type: "correction",
+            body: "JSON",
+            supersedes: [old.id],
+          }),
+          b.call("memory_record", { ...rule, scope: "global", body: "PDF" }),
+        ],
+        { concurrency: 2 },
+      );
+      const { hits } = yield* a.call("memory_recall", { query: "report format" });
+      expect(hits.map((h) => h.id).toSorted()).toEqual([current.id, extra.id].toSorted());
+      const notes = hits.flatMap((h) => h.notes).join(" ");
+      expect(notes).toContain("Possible conflict");
+      expect(notes).not.toContain(old.id);
+      const files = yield* Effect.promise(() => NodeFSP.readdir(NodePath.join(root, ".git")));
+      expect(files).not.toContain("ledger-writer.lock");
+    }),
+  ).pipe(Effect.scoped),
+);

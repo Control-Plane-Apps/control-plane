@@ -13,6 +13,7 @@ import {
   type MemoryType,
   parseMemoryFile,
 } from "./schema.ts";
+import { recallNotes } from "./recallNotes.ts";
 
 // Fork-owned. Read side of the Memory Ledger. Pure file reads, no git and no
 // writer lock, so any process (the week 1 context loader, tests, the doctor)
@@ -151,6 +152,8 @@ export interface RecallOptions {
 }
 
 export interface RecallHit {
+  /** Copies of this memory and possible conflicts with it, for the reader to compare. */
+  readonly notes: ReadonlyArray<string>;
   readonly id: string;
   readonly title: string;
   readonly type: MemoryType;
@@ -201,7 +204,7 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
     ...(options.scopes ? { scopes: options.scopes } : {}),
     ...(options.types ? { types: options.types } : {}),
   });
-  const hits: RecallHit[] = [];
+  const hits: Array<{ memory: LedgerMemory; score: number }> = [];
   for (const memory of memories) {
     const head = tokenize(
       `${memory.title} ${memory.description ?? ""} ${memory.name ?? ""} ${memory.id} ${memory.scope} ${(memory.keywords ?? []).join(" ")}`,
@@ -215,21 +218,29 @@ export async function recall(root: string, options: RecallOptions): Promise<Reca
       score += Math.min(bodyCount, 3);
     }
     if (terms.length > 0 && score === 0) continue;
-    hits.push({
-      id: memory.id,
-      title: memory.title,
-      type: memory.type,
-      scope: memory.scope,
-      path: memory.path,
-      validFrom: memory.validFrom,
-      score,
-      excerpt: memory.body.split("\n").slice(0, 3).join("\n").slice(0, 400),
-      body: memory.body,
-    });
+    hits.push({ memory, score });
   }
   hits.sort(
     (a, b) =>
-      b.score - a.score || b.validFrom.localeCompare(a.validFrom) || a.id.localeCompare(b.id),
+      b.score - a.score ||
+      b.memory.validFrom.localeCompare(a.memory.validFrom) ||
+      a.memory.id.localeCompare(b.memory.id),
   );
-  return hits.slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)));
+  const shown = hits.slice(0, Math.max(1, Math.min(options.limit ?? 10, 50)));
+  const notes = recallNotes(
+    shown.map((hit) => hit.memory),
+    memories,
+  );
+  return shown.map(({ memory, score }, index) => ({
+    notes: notes[index] ?? [],
+    id: memory.id,
+    title: memory.title,
+    type: memory.type,
+    scope: memory.scope,
+    path: memory.path,
+    validFrom: memory.validFrom,
+    score,
+    excerpt: memory.body.split("\n").slice(0, 3).join("\n").slice(0, 400),
+    body: memory.body,
+  }));
 }

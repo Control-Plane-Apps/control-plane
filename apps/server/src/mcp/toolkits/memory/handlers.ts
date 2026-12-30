@@ -103,8 +103,12 @@ const make = Effect.gen(function* () {
   const requireProposal = Effect.fn("MemoryToolkit.requireProposal")(function* (id: string) {
     const found = yield* ledger.find(id).pipe(Effect.mapError(ledgerFailed));
     if (!found || found.location !== "inbox") {
-      const where = found ? ` It is ${found.location === "live" ? "current" : found.location}.` : "";
-      return yield* new MemoryInvalidInputError({ detail: `No proposal ${id} in the inbox.${where}` });
+      const where = found
+        ? ` It is ${found.location === "live" ? "current" : found.location}.`
+        : "";
+      return yield* new MemoryInvalidInputError({
+        detail: `No proposal ${id} in the inbox.${where}`,
+      });
     }
     return found.memory;
   });
@@ -128,6 +132,7 @@ const make = Effect.gen(function* () {
         return {
           scopes,
           hits: hits.map((hit) => ({
+            notes: hit.notes,
             id: hit.id,
             title: hit.title,
             type: hit.type,

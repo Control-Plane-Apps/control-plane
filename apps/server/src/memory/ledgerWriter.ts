@@ -28,11 +28,13 @@ import {
   parseMemoryFile,
   serializeMemory,
 } from "./schema.ts";
+import { acquireWriterLock } from "./writerLock.ts";
 import { scrubSecrets } from "./secrets.ts";
 
 // Fork-owned. The only code that changes the Memory Ledger. One writer per
-// machine: an in-process queue serializes every change, and a lock file in
-// .git stops a second server process from writing the same folder. Each
+// machine: an in-process queue serializes every change, and a lock in .git
+// (writerLock.ts), held for one change at a time, stops a second server
+// process from writing the same folder at once. Each
 // change is exactly one git commit, and a failed change is rolled back to the
 // last commit so the folder never holds half a supersede. Agents never
 // delete: superseded memories move to archive/ and dropped proposals move to
@@ -42,20 +44,22 @@ const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 export const LEDGER_GIT_NAME = "Control Plane Memory Ledger";
 export const LEDGER_GIT_EMAIL = "memory-ledger@control-plane.local";
-const LOCK_FILE = "ledger-writer.lock";
+export { LedgerLockedError } from "./writerLock.ts";
 
-export class LedgerLockedError extends Error {
-  readonly holder: string;
-  constructor(holder: string) {
-    super(`Another Memory Ledger writer holds the lock (${holder}).`);
-    this.holder = holder;
-    this.name = "LedgerLockedError";
+/** A git lock file is in the way: a git command is running here, or one was killed. */
+export class LedgerGitLockError extends Error {
+  constructor(path: string, cause: unknown) {
+    super(
+      `Git's lock file ${path} is in the way, so the memory folder can't be changed. Try again in a moment. If it stays, delete that file, but only when no git process and no Control Plane is using the folder.`,
+      { cause },
+    );
+    this.name = "LedgerGitLockError";
   }
 }
 
 export class LedgerConflictError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
     this.name = "LedgerConflictError";
   }
 }
@@ -136,7 +140,10 @@ export class LedgerWriter {
   private readonly indexBudgetBytes: number | undefined;
   private readonly onCommit: ((commit: string) => void) | undefined;
   private queue: Promise<unknown> = Promise.resolve();
-  private lockPath: string | null = null;
+  private lock: Awaited<ReturnType<typeof acquireWriterLock>> | null = null;
+  private closed = false;
+  /** The folder may hold half a change. True until a rollback succeeds. */
+  private needsRecovery = true;
 
   constructor(options: LedgerWriterOptions) {
     this.root = options.root;
@@ -150,36 +157,75 @@ export class LedgerWriter {
     return this.root;
   }
 
-  /** Creates the repo when missing and takes the writer lock. */
+  /** Explicit sessions are for batch callers. Services lease per queued operation. */
   async open(): Promise<void> {
-    await NodeFSP.mkdir(this.root, { recursive: true });
-    const hasRepo = await NodeFSP.stat(NodePath.join(this.root, ".git")).then(
-      () => true,
-      () => false,
-    );
-    if (!hasRepo) {
-      await this.git(["init", "-q", "-b", "main"]);
-    }
-    await this.acquireLock();
-    if (!hasRepo) {
-      await this.writeFile("README.md", README);
-      await this.writeFile(
-        NodePath.posix.join(indexDirOf("global"), INDEX_FILE),
-        renderIndex("global", [], this.indexBudgetBytes),
+    this.closed = false;
+    const run = this.queue.then(async () => {
+      if (!this.lock) await this.start();
+    });
+    this.queue = run.catch(() => undefined);
+    await run;
+  }
+
+  private async start() {
+    const lock = await acquireWriterLock(this.root);
+    if (lock.recovered) this.needsRecovery = true;
+    try {
+      const head = NodePath.join(this.root, ".git", "HEAD");
+      await NodeFSP.access(head).catch(async (error) => {
+        if (error.code !== "ENOENT") throw error;
+        await this.git(["init", "-q", "-b", "main"]);
+      });
+      // Also refuses a folder git can't read, before anything is written to it.
+      const hasMain = await this.git(["show-ref", "--verify", "--quiet", "refs/heads/main"]).then(
+        () => true,
+        (error) => {
+          if (error.code !== 1) throw error;
+          return false;
+        },
       );
-      await this.commit("memory: create ledger", []);
-    } else {
-      // A crash can leave a change half applied; the last commit is the truth.
-      await this.rollback();
+      // A main that can't be read but has a history log is damage, not a new ledger.
+      const unborn =
+        !hasMain &&
+        (await this.git(["symbolic-ref", "-q", "HEAD"]).catch(() => "")).trim() ===
+          "refs/heads/main" &&
+        (await this.git(["reflog", "exists", "refs/heads/main"]).then(
+          () => false,
+          (error) => {
+            if (error.code !== 1) throw error;
+            return true;
+          },
+        ));
+      if (unborn) {
+        await this.writeFile("README.md", README);
+        await this.writeFile(
+          NodePath.posix.join(indexDirOf("global"), INDEX_FILE),
+          renderIndex("global", [], this.indexBudgetBytes),
+        );
+        await this.commit("memory: create ledger", []);
+        this.needsRecovery = false;
+      } else if (this.needsRecovery) {
+        // A crash can leave a change half applied; the last commit is the truth.
+        // Not on every lease: that would discard a hand edit made in between.
+        await this.rollback();
+      }
+      this.lock = lock;
+    } catch (error) {
+      await lock.release(this.needsRecovery);
+      throw error;
     }
   }
 
   async close(): Promise<void> {
-    await this.queue.catch(() => undefined);
-    if (this.lockPath) {
-      await NodeFSP.rm(this.lockPath, { force: true });
-      this.lockPath = null;
-    }
+    this.closed = true;
+    await this.queue;
+    await this.finish();
+  }
+
+  private async finish() {
+    const lock = this.lock;
+    this.lock = null;
+    await lock?.release(this.needsRecovery);
   }
 
   /** Saves a memory: current goes live (applying supersedes), proposed goes to inbox/. */
@@ -223,7 +269,7 @@ export class LedgerWriter {
       try {
         const path = input.status === "current" ? livePathOf(scope, id) : inboxPathOf(scope, id);
         await this.writeFile(path, serializeMemory(memory));
-        await this.archive(superseded, id, now);
+        const archived = await this.archive(superseded, id, now);
         const touched = new Set([
           indexScopeOf(scope),
           ...superseded.map((m) => indexScopeOf(m.scope)),
@@ -234,7 +280,10 @@ export class LedgerWriter {
           superseded.length > 0
             ? `memory: ${verb} ${id}, supersede ${superseded.map((m) => m.id).join(", ")}`
             : `memory: ${verb} ${id} (${input.type}) in ${scope}`;
-        const commit = await this.commit(subject, this.trailers(memory));
+        const commit = await this.commit(subject, this.trailers(memory), {
+          added: [path, ...archived],
+          removed: superseded.map((m) => m.path),
+        });
         return {
           memory: { ...memory, path },
           superseded: superseded.map((m) => m.id),
@@ -287,14 +336,18 @@ export class LedgerWriter {
       try {
         await this.removeFile(inboxPath);
         await this.writeFile(livePathOf(memory.scope, id), serializeMemory(memory));
-        await this.archive(superseded, id, now);
+        const archived = await this.archive(superseded, id, now);
         await this.regenerateIndexes(
           new Set([indexScopeOf(memory.scope), ...superseded.map((m) => indexScopeOf(m.scope))]),
         );
-        const commit = await this.commit(`memory: keep proposal ${id}`, [
-          ...this.trailers(memory),
-          `Decided-by: ${decidedBy}`,
-        ]);
+        const commit = await this.commit(
+          `memory: keep proposal ${id}`,
+          [...this.trailers(memory), `Decided-by: ${decidedBy}`],
+          {
+            added: [livePathOf(memory.scope, id), ...archived],
+            removed: [inboxPath, ...superseded.map((m) => m.path)],
+          },
+        );
         return {
           memory: { ...memory, path: livePathOf(memory.scope, id) },
           superseded: superseded.map((m) => m.id),
@@ -360,6 +413,7 @@ export class LedgerWriter {
             `Reason: ${memory.dropReason!.replace(/\n/g, " ")}`,
             `Machine: ${this.machine}`,
           ],
+          { added: [path], removed: [inboxPath] },
         );
         return { commit, memory: { ...memory, path } };
       } catch (cause) {
@@ -398,6 +452,7 @@ export class LedgerWriter {
       const prefix = input.idPrefix ?? "";
       const withPrefix = (id: string) => `${prefix}${id}`.slice(0, 80);
       const imported: string[] = [];
+      const added: string[] = [];
       const skipped: string[] = [];
       const redacted: string[] = [];
       const files: string[] = [];
@@ -463,6 +518,7 @@ export class LedgerWriter {
                 : livePathOf(scope, id);
           await this.writeFile(target, serializeMemory(memory));
           imported.push(id);
+          added.push(target);
           existing.add(id);
         }
         if (imported.length === 0) return { imported, skipped, redacted, commit: null };
@@ -470,6 +526,7 @@ export class LedgerWriter {
         const commit = await this.commit(
           `memory: import ${imported.length} memories into ${scope}`,
           [`Recorded-by: ${input.recordedBy}`, `Machine: ${this.machine}`],
+          { added, removed: [] },
         );
         return { imported, skipped, redacted, commit };
       } catch (cause) {
@@ -597,7 +654,20 @@ export class LedgerWriter {
   // Internals
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(fn, fn);
+    if (this.closed) return Promise.reject(new Error("Memory Ledger writer closed"));
+    const run = this.queue.then(async () => {
+      if (this.lock) {
+        await this.lock.check();
+        if (this.needsRecovery) await this.rollback();
+        return fn();
+      }
+      await this.start();
+      try {
+        return await fn();
+      } finally {
+        await this.finish();
+      }
+    });
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -627,12 +697,16 @@ export class LedgerWriter {
     return out;
   }
 
+  /** Moves memories to archive/ and returns their paths there. */
   private async archive(memories: ReadonlyArray<LedgerMemory>, byId: string, now: Date) {
+    const archived: string[] = [];
     for (const old of memories) {
       const { path, ...rest } = old;
+      const target = archivePathOf(old.scope, old.id);
       await this.removeFile(path);
+      archived.push(target);
       await this.writeFile(
-        archivePathOf(old.scope, old.id),
+        target,
         serializeMemory({
           ...rest,
           status: "superseded",
@@ -641,6 +715,7 @@ export class LedgerWriter {
         }),
       );
     }
+    return archived;
   }
 
   private async regenerateIndexes(indexScopes: ReadonlySet<string>) {
@@ -745,11 +820,57 @@ export class LedgerWriter {
     ];
   }
 
-  private async commit(subject: string, trailers: ReadonlyArray<string>): Promise<string> {
+  /**
+   * Commits the folder. A save names the files it `added` and `removed`: an older
+   * version starting up resets the folder without looking, so they are checked before
+   * the commit, to keep out half a change, and in it, before success is reported.
+   */
+  private async commit(
+    subject: string,
+    trailers: ReadonlyArray<string>,
+    save?: { readonly added: ReadonlyArray<string>; readonly removed: ReadonlyArray<string> },
+  ): Promise<string> {
+    const confirm = async (list: string[]) => {
+      if (!save) return;
+      const listed = await this.git([...list, "--", ...save.added, ...save.removed]);
+      const found = new Set(listed.split("\0"));
+      if (
+        save.added.some((path) => !found.has(path)) ||
+        save.removed.some((path) => found.has(path))
+      ) {
+        throw new LedgerConflictError(
+          "Something else changed the memory folder during this save, so it was undone. Try again.",
+        );
+      }
+    };
     await this.git(["add", "-A"]);
+    await confirm(["ls-files", "-z"]);
     const message = trailers.length > 0 ? `${subject}\n\n${trailers.join("\n")}` : subject;
-    await this.git(["commit", "-q", "--no-verify", "--allow-empty", "-m", message]);
-    const commit = (await this.git(["rev-parse", "HEAD"])).trim();
+    // Git names the commit it made as "[main <id>] subject". HEAD may already be another one.
+    const made = await this.git([
+      "-c",
+      "core.abbrev=40",
+      "-c",
+      "i18n.logOutputEncoding=UTF-8",
+      "commit",
+      "--no-verify",
+      "-m",
+      message,
+    ]);
+    const id = /^\[[^\]\n]* ([0-9a-f]{40,})\]/m.exec(made)?.[1];
+    if (!id) throw new Error("git commit did not name the commit it made");
+    const commit = (await this.git(["rev-parse", "--verify", id])).trim();
+    await confirm(["ls-tree", "-r", "-z", "--name-only", commit]).catch(async (error) => {
+      // The caller's rollback goes to HEAD, which must not be this commit. Git refuses
+      // when HEAD has moved on, so nobody else's commit is dropped.
+      await this.git(["update-ref", "HEAD", `${commit}^`, commit]).catch((cause) => {
+        throw new LedgerConflictError(
+          "Something else changed the memory folder during this save, and it could not be undone. Check which memories are there before trying again.",
+          { cause },
+        );
+      });
+      throw error;
+    });
     try {
       this.onCommit?.(commit);
     } catch {
@@ -759,13 +880,10 @@ export class LedgerWriter {
   }
 
   private async rollback() {
-    const hasHead = await this.git(["rev-parse", "--verify", "-q", "HEAD"]).then(
-      () => true,
-      () => false,
-    );
-    if (!hasHead) return;
+    this.needsRecovery = true;
     await this.git(["reset", "-q", "--hard", "HEAD"]);
     await this.git(["clean", "-q", "-fd"]);
+    this.needsRecovery = false;
   }
 
   private async git(args: string[]): Promise<string> {
@@ -786,10 +904,14 @@ export class LedgerWriter {
       ],
       {
         cwd: this.root,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+        // Git's own words, not translated: the lock error below is read from them.
+        env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
         maxBuffer: 16 * 1024 * 1024,
       },
-    );
+    ).catch((error) => {
+      const lock = /Unable to create '(.+\.lock)': File exists/.exec(String(error.stderr))?.[1];
+      throw lock ? new LedgerGitLockError(lock, error) : error;
+    });
     return stdout;
   }
 
@@ -812,37 +934,6 @@ export class LedgerWriter {
       await NodeFSP.rmdir(full).catch(() => undefined);
       dir = NodePath.dirname(dir);
     }
-  }
-
-  private async acquireLock() {
-    const lockPath = NodePath.join(this.root, ".git", LOCK_FILE);
-    const me = JSON.stringify({ pid: process.pid, host: NodeOS.hostname() });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        await NodeFSP.writeFile(lockPath, me, { flag: "wx" });
-        this.lockPath = lockPath;
-        return;
-      } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause;
-        const holder = await NodeFSP.readFile(lockPath, "utf8").catch(() => "");
-        if (!isStaleLock(holder)) throw new LedgerLockedError(holder);
-        await NodeFSP.rm(lockPath, { force: true });
-      }
-    }
-    throw new LedgerLockedError("unknown");
-  }
-}
-
-function isStaleLock(holder: string): boolean {
-  try {
-    const parsed = JSON.parse(holder) as { pid?: number; host?: string };
-    if (parsed.host !== NodeOS.hostname() || typeof parsed.pid !== "number") return false;
-    if (parsed.pid === process.pid) return false;
-    process.kill(parsed.pid, 0);
-    return false;
-  } catch (cause) {
-    // ESRCH: the holder is gone. Unparseable: a torn write from a crash.
-    return (cause as NodeJS.ErrnoException).code === "ESRCH" || cause instanceof SyntaxError;
   }
 }
 
