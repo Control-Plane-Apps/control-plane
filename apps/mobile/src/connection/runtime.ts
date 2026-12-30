@@ -38,6 +38,9 @@ const providedClientConnectionLayer = snapshotLoaderLayer.pipe(
       usageLimitSources: true,
       usageLimitsCommand: true,
       socketUpgradeHeaders: true,
+      // As long as the supervisor's health check after a return waits for a
+      // silent server, so this timer does not close the socket first.
+      thawGraceMs: 15_000,
     }),
   ),
   Layer.provideMerge(
