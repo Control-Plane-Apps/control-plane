@@ -651,12 +651,14 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       : Effect.succeed(detectedManager),
   );
 
+  // launchd and systemd append to an existing log and keep its mode, but create a missing one
+  // readable by every local user. The mode applies only when this creates the file.
+  const appendLog = (text: string) =>
+    fs.writeFileString(logPath, text, { flag: "a", mode: 0o600 }).pipe(Effect.ignore);
+
   const logFailure = (error: { readonly message: string }) =>
     DateTime.now.pipe(
-      Effect.flatMap((now) =>
-        fs.writeFileString(logPath, `${DateTime.formatIso(now)} ${error.message}\n`, { flag: "a" }),
-      ),
-      Effect.ignore,
+      Effect.flatMap((now) => appendLog(`${DateTime.formatIso(now)} ${error.message}\n`)),
     );
 
   const runStep = Effect.fn("cloud.boot_service.run_step")(function* (
@@ -766,6 +768,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     yield* fs
       .makeDirectory(input.logsDir, { recursive: true })
       .pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+    yield* appendLog("");
 
     // A permissions failure must not leave a partial install or stop a working server.
     if (manager.kind === "systemd") {
@@ -924,6 +927,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     if (installedBaseDir === undefined || !sameHomeDirectory(installedBaseDir, input.baseDir)) {
       return false;
     }
+    yield* appendLog("");
     yield* runSteps(manager.stop);
     yield* runSteps(manager.activate).pipe(
       // Same recovery as a failed repair: a service that was running should

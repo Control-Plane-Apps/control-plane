@@ -168,6 +168,8 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
     failCommand: string | undefined;
     legacyReader?: boolean;
     stateAfterStop?: string;
+    /** Runs when the service manager is told to start the service. */
+    onStart?: Effect.Effect<void>;
     linger: string;
     enabled: boolean;
     active: boolean;
@@ -189,6 +191,13 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
         control.linger = "yes";
       if (!failed && command === "systemctl --user enable t3code.service") control.enabled = true;
       if (!failed && command === "systemctl --user restart t3code.service") control.active = true;
+      if (
+        control.onStart !== undefined &&
+        (command === "systemctl --user restart t3code.service" ||
+          command.startsWith("launchctl bootstrap "))
+      ) {
+        yield* control.onStart;
+      }
       if (
         control.stateAfterStop !== undefined &&
         (command === "systemctl --user stop t3code.service" ||
@@ -433,6 +442,35 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
         Duration.seconds(120),
       );
     }),
+  );
+
+  it.effect.each(["linux", "darwin"] as const)(
+    "creates an owner-only log before %s opens it, and leaves an existing one alone",
+    (platform) =>
+      Effect.gen(function* () {
+        // Windows has no owner-only mode bits, and no service manager here either.
+        if (HostProcessPlatform.defaultValue() === "win32") return;
+        const { service, fs, control } = yield* makeHarness(platform);
+        const { logPath } = yield* service.status;
+        const modeAtStart: Array<number | undefined> = [];
+        control.onStart = fs.stat(logPath).pipe(
+          Effect.map((info) => info.mode & 0o777),
+          Effect.orElseSucceed(() => undefined),
+          Effect.map((mode) => void modeAtStart.push(mode)),
+        );
+
+        yield* service.install();
+        yield* fs.remove(logPath);
+        yield* service.restart;
+        expect(modeAtStart).toEqual([0o600, 0o600]);
+
+        yield* fs.writeFileString(logPath, "kept");
+        yield* fs.chmod(logPath, 0o644);
+        yield* service.install();
+        yield* service.restart;
+        expect(modeAtStart.slice(2)).toEqual([0o644, 0o644]);
+        expect(yield* fs.readFileString(logPath)).toBe("kept");
+      }),
   );
 
   it.effect.each(["linux", "darwin"] as const)(
